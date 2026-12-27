@@ -2,14 +2,18 @@
 {"seq":1,"ts":"*","agent":"t","type":"turn_start","turn":1}
 {"seq":2,"ts":"*","agent":"t","type":"plan","schema":1,"revision":1,"task":1,"turn":1,"steps":[{"id":"s1","title":"Read the module","status":"pending"},{"id":"s2","title":"Change the parser","status":"pending"},{"id":"s3","title":"Run the tests","status":"pending"}]}
 {"seq":3,"ts":"*","agent":"t","type":"plan","schema":1,"revision":2,"task":1,"turn":1,"steps":[{"id":"s1","title":"Read the module","status":"in_progress"},{"id":"s2","title":"Change the parser","status":"pending"},{"id":"s3","title":"Run the tests","status":"pending"}]}
-{"seq":4,"ts":"*","agent":"t","type":"tool_call","id":"c1","name":"read_file","input":"{\"path\":\"src/lib.rs\"}","step_id":"s1"}
-{"seq":5,"ts":"*","agent":"t","type":"tool_result","id":"c1","output":"ok","is_error":false}
-{"seq":6,"ts":"*","agent":"t","type":"plan","schema":1,"revision":3,"task":1,"turn":1,"steps":[{"id":"s1","title":"Read the module","status":"done"},{"id":"s2","title":"Change the parser","status":"in_progress"},{"id":"s3","title":"Run the tests","status":"pending"}]}
-{"seq":7,"ts":"*","agent":"t","type":"tool_call","id":"c2","name":"bash","input":"{\"command\":\"cargo test\"}","step_id":"s2"}
-{"seq":8,"ts":"*","agent":"t","type":"tool_result","id":"c2","output":"failed","is_error":true}
-{"seq":9,"ts":"*","agent":"t","type":"plan","schema":1,"revision":4,"task":1,"turn":1,"steps":[{"id":"s1","title":"Read the module","status":"done"},{"id":"s2","title":"Change the parser","status":"failed"},{"id":"s3","title":"Run the tests","status":"pending"}]}
-{"seq":10,"ts":"*","agent":"t","type":"plan_step_status","schema":1,"revision":4,"task":1,"turn":1,"id":"s2","status":"failed","source":"reported"}
-{"seq":11,"ts":"*","agent":"t","type":"tool_call","id":"c3","name":"bash","input":"{\"command\":\"git status\"}"}
-{"seq":12,"ts":"*","agent":"t","type":"tool_result","id":"c3","output":"clean","is_error":false}
-{"seq":13,"ts":"*","agent":"t","type":"plan","schema":1,"revision":5,"task":1,"turn":1,"steps":[{"id":"s1","title":"Read the module","status":"done"},{"id":"s2","title":"Change the parser","status":"failed"},{"id":"s3","title":"Run the tests","status":"failed"}]}
-{"seq":14,"ts":"*","agent":"t","type":"turn_end","stop_reason":"interrupted"}
+{"seq":4,"ts":"*","agent":"t","type":"tool_call","id":"c1","name":"propose_plan","input":"{\"steps\":[{\"id\":\"a\",\"title\":\"Read the module\"},{\"id\":\"b\",\"title\":\"Change the parser\"},{\"id\":\"c\",\"title\":\"Run the tests\"}]}","step_id":"s1"}
+{"seq":5,"ts":"*","agent":"t","type":"plan_proposed","plan_id":"plan-1-0a1b2c3d","plan_hash":"abababababababababababababababababababababababababababababababab","steps":[{"id":"a","title":"Read the module"},{"id":"b","title":"Change the parser"},{"id":"c","title":"Run the tests"}]}
+{"seq":6,"ts":"*","agent":"t","type":"tool_result","id":"c1","output":"approved","is_error":false}
+{"seq":7,"ts":"*","agent":"t","type":"tool_call","id":"c2","name":"read_file","input":"{\"path\":\"src/lib.rs\"}","step_id":"s1"}
+{"seq":8,"ts":"*","agent":"t","type":"tool_result","id":"c2","output":"ok","is_error":false}
+{"seq":9,"ts":"*","agent":"t","type":"plan","schema":1,"revision":3,"task":1,"turn":1,"steps":[{"id":"s1","title":"Read the module","status":"done"},{"id":"s2","title":"Change the parser","status":"in_progress"},{"id":"s3","title":"Run the tests","status":"pending"}]}
+{"seq":10,"ts":"*","agent":"t","type":"tool_call","id":"c3","name":"plan_step","input":"{\"step_id\":\"b\",\"status\":\"failed\"}","step_id":"s2"}
+{"seq":11,"ts":"*","agent":"t","type":"plan","schema":1,"revision":4,"task":1,"turn":1,"steps":[{"id":"s1","title":"Read the module","status":"done"},{"id":"s2","title":"Change the parser","status":"failed"},{"id":"s3","title":"Run the tests","status":"pending"}]}
+{"seq":12,"ts":"*","agent":"t","type":"plan_step_status","schema":1,"revision":4,"task":1,"turn":1,"id":"s2","status":"failed","source":"reported"}
+{"seq":13,"ts":"*","agent":"t","type":"plan_progress","plan_id":"plan-1-0a1b2c3d","step_id":"b","status":"failed"}
+{"seq":14,"ts":"*","agent":"t","type":"tool_result","id":"c3","output":"Recorded step b.","is_error":false}
+{"seq":15,"ts":"*","agent":"t","type":"tool_call","id":"c4","name":"bash","input":"{\"command\":\"git status\"}"}
+{"seq":16,"ts":"*","agent":"t","type":"tool_result","id":"c4","output":"clean","is_error":false}
+{"seq":17,"ts":"*","agent":"t","type":"plan","schema":1,"revision":5,"task":1,"turn":1,"steps":[{"id":"s1","title":"Read the module","status":"done"},{"id":"s2","title":"Change the parser","status":"failed"},{"id":"s3","title":"Run the tests","status":"failed"}]}
+{"seq":18,"ts":"*","agent":"t","type":"turn_end","stop_reason":"interrupted"}

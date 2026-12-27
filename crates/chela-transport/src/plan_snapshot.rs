@@ -2,8 +2,11 @@
 //! checklist gets the whole list every time it changes, a `revision` that only goes up, and
 //! a final state at every turn end. This module holds the per-session state (revision, the
 //! latest snapshot, the task and turn it belongs to); the emitter calls it so every
-//! `turn_end` site closes open steps by construction.
+//! `turn_end` site closes open steps by construction. It also stamps `tool_call.step_id`
+//! and turns a step the model reported through `plan_step` into an explicit status
+//! (`plan_step_status`), which the inferred statuses no longer overwrite.
 
+use std::borrow::Cow;
 use std::sync::PoisonError;
 
 use serde::Serialize;
@@ -71,6 +74,42 @@ pub(crate) struct PlanState {
     deferred: Option<(Vec<PlanStepWire>, bool)>,
     /// chela#417: a `task_start` held until the prompt's first `turn_start`.
     pending_task_start: Option<Event>,
+    /// chela#34 Design B: statuses the model reported, as `(id, title, status)`; a status
+    /// holds while the step still has that id and title.
+    explicit: Vec<(String, String, StepStatus)>,
+    /// The latest `plan_proposed` as `(plan_id, [(step id, title)])`, to find the title of a
+    /// step a `plan_progress` names.
+    proposed: Option<(String, Vec<(String, String)>)>,
+}
+
+/// The step status a `plan_progress` status stands for; any other value says nothing about
+/// one step.
+fn reported_status(status: &str) -> Option<StepStatus> {
+    match status {
+        "started" => Some(StepStatus::InProgress),
+        "done" => Some(StepStatus::Done),
+        "failed" => Some(StepStatus::Failed),
+        "retry_requested" => Some(StepStatus::Pending),
+        _ => None,
+    }
+}
+
+/// Lay the reported statuses over `steps`. A reported status that is still open yields to an
+/// inferred `done`; a reported `done`, `failed` or `skipped` always holds. A report whose id
+/// or title no longer matches a step is dropped.
+fn apply_explicit(explicit: &mut Vec<(String, String, StepStatus)>, steps: &mut [PlanStepWire]) {
+    explicit.retain(|(id, title, _)| steps.iter().any(|s| &s.id == id && &s.title == title));
+    explicit.retain(|(id, _, status)| {
+        let step = steps.iter_mut().find(|s| &s.id == id);
+        match step {
+            Some(s) if status.is_open() && s.status == StepStatus::Done => false,
+            Some(s) => {
+                s.status = *status;
+                true
+            }
+            None => false,
+        }
+    });
 }
 
 impl PlanState {
@@ -135,7 +174,8 @@ impl StreamEmitter {
 
     /// Record `steps` as the latest snapshot and emit it with the next revision, unless it
     /// equals the latest one (same steps, flag and task).
-    fn plan_commit(&self, state: &mut PlanState, steps: Vec<PlanStepWire>, truncated: bool) {
+    fn plan_commit(&self, state: &mut PlanState, mut steps: Vec<PlanStepWire>, truncated: bool) {
+        apply_explicit(&mut state.explicit, &mut steps);
         let same = match &state.latest {
             Some(l) => l.steps == steps && l.truncated == truncated && l.task == state.task,
             None => steps.is_empty(),
@@ -153,6 +193,79 @@ impl StreamEmitter {
         });
         if let Some(event) = state.event(false) {
             self.emit_lossy(&event);
+        }
+    }
+
+    /// chela#34 Design B: the model reported `title`'s step as `status`. Matches the first
+    /// step of the latest snapshot with that title; nothing when there is none, when the
+    /// plan is closed, or when the step already has that status. Otherwise a new revision
+    /// goes out as a `plan` snapshot, then a `plan_step_status` for the step.
+    fn plan_report(&self, title: &str, status: StepStatus) {
+        let mut state = self.plan_state();
+        if state.closed {
+            return;
+        }
+        let turn = state.turn;
+        let Some(latest) = state.latest.as_mut() else {
+            return;
+        };
+        let Some(step) = latest.steps.iter_mut().find(|s| s.title == title) else {
+            return;
+        };
+        let (id, was) = (step.id.clone(), step.status);
+        step.status = status;
+        latest.turn = turn;
+        state.explicit.retain(|(i, _, _)| *i != id);
+        state.explicit.push((id.clone(), title.to_string(), status));
+        if was == status {
+            return;
+        }
+        state.revision += 1;
+        if let Some(event) = state.event(false) {
+            self.emit_lossy(&event);
+        }
+        self.emit_lossy(&Event::PlanStepStatus {
+            schema: PLAN_SCHEMA,
+            revision: state.revision,
+            task: state.task,
+            turn,
+            id,
+            status,
+            source: "reported",
+        });
+    }
+
+    /// The id of the step in progress: what a `tool_call` emitted now belongs to. A closed
+    /// plan has none (the turn-end close left no open step).
+    fn plan_current_step(&self) -> Option<String> {
+        let state = self.plan_state();
+        let latest = state.latest.as_ref()?;
+        let step = latest
+            .steps
+            .iter()
+            .find(|s| s.status == StepStatus::InProgress)?;
+        Some(step.id.clone())
+    }
+
+    /// `event` with `step_id` set when it is a `tool_call` that carries none and a step is
+    /// in progress; any other event unchanged.
+    pub(crate) fn plan_stamp<'a>(&self, event: &'a Event) -> Cow<'a, Event> {
+        match event {
+            Event::ToolCall {
+                id,
+                name,
+                input,
+                step_id: None,
+            } => match self.plan_current_step() {
+                Some(step) => Cow::Owned(Event::ToolCall {
+                    id: id.clone(),
+                    name: name.clone(),
+                    input: input.clone(),
+                    step_id: Some(step),
+                }),
+                None => Cow::Borrowed(event),
+            },
+            _ => Cow::Borrowed(event),
         }
     }
 
@@ -201,6 +314,29 @@ impl StreamEmitter {
                 state.started = true;
             }
             Event::TurnEnd { stop_reason, .. } => self.plan_close(stop_reason),
+            Event::PlanProposed { plan_id, steps, .. } => {
+                let steps = steps
+                    .iter()
+                    .map(|s| (s.id.clone(), clean_title(&s.title, 0)))
+                    .collect();
+                self.plan_state().proposed = Some((plan_id.clone(), steps));
+            }
+            Event::PlanProgress {
+                plan_id,
+                step_id: Some(step_id),
+                status,
+            } => {
+                let title = match &self.plan_state().proposed {
+                    Some((id, steps)) if id == plan_id => steps
+                        .iter()
+                        .find(|(s, _)| s == step_id)
+                        .map(|(_, title)| title.clone()),
+                    _ => None,
+                };
+                if let (Some(title), Some(status)) = (title, reported_status(status)) {
+                    self.plan_report(&title, status);
+                }
+            }
             _ => {}
         }
     }
@@ -776,5 +912,350 @@ mod tests {
                 }
             }
         }
+    }
+    fn tool_call(id: &str) -> Event {
+        Event::ToolCall {
+            id: id.into(),
+            name: "bash".into(),
+            input: "{}".into(),
+            step_id: None,
+        }
+    }
+
+    fn calls(sink: &Capture) -> Vec<serde_json::Value> {
+        sink.events()
+            .into_iter()
+            .filter(|e| e["type"] == "tool_call")
+            .collect()
+    }
+
+    fn statuses(sink: &Capture) -> Vec<serde_json::Value> {
+        sink.events()
+            .into_iter()
+            .filter(|e| e["type"] == "plan_step_status")
+            .collect()
+    }
+
+    fn proposed(emitter: &StreamEmitter, plan_id: &str, steps: &[(&str, &str)]) {
+        emitter.emit_lossy(&Event::PlanProposed {
+            plan_id: plan_id.into(),
+            plan_hash: "ab".repeat(32),
+            steps: steps
+                .iter()
+                .map(|(id, title)| crate::session_spool::plans::PlanStep {
+                    id: (*id).into(),
+                    title: (*title).into(),
+                })
+                .collect(),
+        });
+    }
+
+    fn progress(emitter: &StreamEmitter, plan_id: &str, step: Option<&str>, status: &str) {
+        emitter.emit_lossy(&Event::PlanProgress {
+            plan_id: plan_id.into(),
+            step_id: step.map(Into::into),
+            status: status.into(),
+        });
+    }
+
+    /// chela#34: a `tool_call` carries the id of the step in progress, and only then.
+    #[test]
+    fn tool_call_carries_the_step_in_progress() {
+        let (emitter, sink) = live();
+        emitter.emit_lossy(&tool_call("c0"));
+        emitter.plan_snapshot(items(&[("a", Pending), ("b", Pending)]));
+        emitter.emit_lossy(&tool_call("c1"));
+        emitter.plan_snapshot(items(&[("a", InProgress), ("b", Pending)]));
+        emitter.emit_lossy(&tool_call("c2"));
+        emitter.plan_snapshot(items(&[("a", Done), ("b", InProgress)]));
+        emitter.emit_lossy(&tool_call("c3"));
+        emitter.plan_snapshot(items(&[("a", Done), ("b", Done)]));
+        emitter.emit_lossy(&tool_call("c4"));
+        let got = calls(&sink);
+        assert_eq!(got.len(), 5);
+        assert!(got[0].get("step_id").is_none(), "no plan yet");
+        assert!(got[1].get("step_id").is_none(), "nothing in progress");
+        assert_eq!(got[2]["step_id"], "s1");
+        assert_eq!(got[3]["step_id"], "s2");
+        assert!(got[4].get("step_id").is_none(), "every step is done");
+    }
+
+    /// The first step in plan order wins when two are in progress, a `step_id` already on
+    /// the event is kept, and a closed plan stamps nothing.
+    #[test]
+    fn step_id_boundaries() {
+        let (emitter, sink) = live();
+        emitter.plan_snapshot(items(&[("a", Done), ("b", InProgress), ("c", InProgress)]));
+        emitter.emit_lossy(&tool_call("c1"));
+        emitter.emit_lossy(&Event::ToolCall {
+            id: "c2".into(),
+            name: "bash".into(),
+            input: "{}".into(),
+            step_id: Some("sX".into()),
+        });
+        emitter.emit_lossy(&turn_end("done"));
+        emitter.emit_lossy(&tool_call("c3"));
+        let got = calls(&sink);
+        assert_eq!(got[0]["step_id"], "s2");
+        assert_eq!(got[1]["step_id"], "sX");
+        assert!(got[2].get("step_id").is_none());
+    }
+
+    /// A replay does not stamp or change anything about later calls; a step shown in a
+    /// replayed snapshot is the step later calls belong to.
+    #[test]
+    fn step_id_follows_the_latest_snapshot_after_a_replay() {
+        let (emitter, sink) = live();
+        emitter.plan_snapshot(items(&[("a", InProgress)]));
+        emitter.replay_plan();
+        emitter.emit_lossy(&tool_call("c1"));
+        assert_eq!(calls(&sink)[0]["step_id"], "s1");
+    }
+
+    /// chela#34 Design B: a step the model reports through `plan_step` becomes an explicit
+    /// status: a new revision, then one `plan_step_status` carrying that revision.
+    #[test]
+    fn a_reported_step_status_is_explicit() {
+        let (emitter, sink) = live();
+        emitter.plan_snapshot(items(&[("Read", InProgress), ("Edit", Pending)]));
+        proposed(&emitter, "p1", &[("x", "Read"), ("y", "Edit")]);
+        progress(&emitter, "p1", Some("y"), "failed");
+        let plans = sink.plans();
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[1]["revision"], 2);
+        assert_eq!(plans[1]["steps"][1]["status"], "failed");
+        let reported = statuses(&sink);
+        assert_eq!(reported.len(), 1);
+        for (key, want) in [
+            ("schema", serde_json::json!(1)),
+            ("revision", serde_json::json!(2)),
+            ("task", serde_json::json!(1)),
+            ("turn", serde_json::json!(1)),
+            ("id", serde_json::json!("s2")),
+            ("status", serde_json::json!("failed")),
+            ("source", serde_json::json!("reported")),
+        ] {
+            assert_eq!(reported[0][key], want, "{key}");
+        }
+        assert_eq!(
+            kinds(&sink),
+            [
+                "task_start",
+                "turn_start",
+                "plan",
+                "plan_proposed",
+                "plan",
+                "plan_step_status",
+                "plan_progress"
+            ]
+        );
+    }
+
+    /// Each reported status maps to one step status; anything else says nothing.
+    #[test]
+    fn reported_statuses_map_to_the_closed_set() {
+        for (reported, want) in [
+            ("started", "in_progress"),
+            ("done", "done"),
+            ("failed", "failed"),
+            ("retry_requested", "pending"),
+        ] {
+            let (emitter, sink) = live();
+            // The inferred offer leaves the step in the other open state, so each maps.
+            let from = if want == "pending" {
+                InProgress
+            } else {
+                Pending
+            };
+            emitter.plan_snapshot(items(&[("Read", from)]));
+            proposed(&emitter, "p1", &[("x", "Read")]);
+            progress(&emitter, "p1", Some("x"), reported);
+            let last = sink.plans().pop().unwrap();
+            assert_eq!(last["steps"][0]["status"], want, "{reported}");
+            assert_eq!(statuses(&sink)[0]["status"], want, "{reported}");
+        }
+        for ignored in ["cancelled", "superseded", "no_human", "", "DONE"] {
+            let (emitter, sink) = live();
+            emitter.plan_snapshot(items(&[("Read", Pending)]));
+            proposed(&emitter, "p1", &[("x", "Read")]);
+            progress(&emitter, "p1", Some("x"), ignored);
+            assert_eq!(sink.plans().len(), 1, "{ignored}");
+            assert!(statuses(&sink).is_empty(), "{ignored}");
+        }
+    }
+
+    /// Nothing is reported for a plan-level progress, another plan, an unknown step id, a
+    /// title that is not a step of the snapshot, a status the step already has, or a closed
+    /// plan.
+    #[test]
+    fn reports_that_match_no_step_change_nothing() {
+        let (emitter, sink) = live();
+        emitter.plan_snapshot(items(&[("Read", InProgress)]));
+        proposed(&emitter, "p1", &[("x", "Read"), ("z", "Other")]);
+        progress(&emitter, "p1", None, "failed");
+        progress(&emitter, "p2", Some("x"), "failed");
+        progress(&emitter, "p1", Some("nope"), "failed");
+        progress(&emitter, "p1", Some("z"), "failed");
+        progress(&emitter, "p1", Some("x"), "started");
+        assert_eq!(sink.plans().len(), 1);
+        assert!(statuses(&sink).is_empty());
+        emitter.emit_lossy(&turn_end("done"));
+        let before = (sink.plans().len(), statuses(&sink).len());
+        progress(&emitter, "p1", Some("x"), "failed");
+        assert_eq!((sink.plans().len(), statuses(&sink).len()), before);
+        // No plan at all: nothing either.
+        let (emitter, sink) = live();
+        proposed(&emitter, "p1", &[("x", "Read")]);
+        progress(&emitter, "p1", Some("x"), "failed");
+        assert!(sink.plans().is_empty() && statuses(&sink).is_empty());
+    }
+
+    /// A step title is matched as it is on the wire (scrubbed, one line), and the first of
+    /// two equal titles is the one reported.
+    #[test]
+    fn titles_match_as_sent_and_the_first_duplicate_wins() {
+        let (emitter, sink) = live();
+        emitter.plan_snapshot(items(&[
+            ("Read\nit", Pending),
+            ("Same", Pending),
+            ("Same", Pending),
+        ]));
+        proposed(&emitter, "p1", &[("x", "Read\nit"), ("y", "Same")]);
+        progress(&emitter, "p1", Some("x"), "started");
+        progress(&emitter, "p1", Some("y"), "failed");
+        let last = sink.plans().pop().unwrap();
+        assert_eq!(last["steps"][0]["status"], "in_progress");
+        assert_eq!(last["steps"][1]["status"], "failed");
+        assert_eq!(last["steps"][2]["status"], "pending");
+    }
+
+    /// An explicit terminal status survives a later inferred offer; an explicit open
+    /// status yields to an inferred `done`; a changed title drops the report.
+    #[test]
+    fn explicit_statuses_hold_against_inferred_offers() {
+        let (emitter, sink) = live();
+        emitter.plan_snapshot(items(&[("a", InProgress), ("b", Pending)]));
+        proposed(&emitter, "p1", &[("x", "a"), ("y", "b")]);
+        progress(&emitter, "p1", Some("x"), "failed");
+        progress(&emitter, "p1", Some("y"), "started");
+        let n = sink.plans().len();
+        // The same inferred offer again: no new revision, the report holds.
+        emitter.plan_snapshot(items(&[("a", InProgress), ("b", Pending)]));
+        assert_eq!(sink.plans().len(), n);
+        // Inference moves on: `a` stays failed, `b` (reported started) is done.
+        emitter.plan_snapshot(items(&[("a", Done), ("b", Done)]));
+        let last = sink.plans().pop().unwrap();
+        assert_eq!(last["steps"][0]["status"], "failed");
+        assert_eq!(last["steps"][1]["status"], "done");
+        // `b`'s open report was dropped for good: a later in_progress offer shows.
+        emitter.plan_snapshot(items(&[("a", Done), ("b", InProgress)]));
+        assert_eq!(
+            sink.plans().pop().unwrap()["steps"][1]["status"],
+            "in_progress"
+        );
+        // A new plan with a different title at s1 drops the failed report.
+        emitter.plan_snapshot(items(&[("a2", InProgress), ("b", InProgress)]));
+        assert_eq!(
+            sink.plans().pop().unwrap()["steps"][0]["status"],
+            "in_progress"
+        );
+    }
+
+    /// A report is part of the snapshot a replay repeats, and the turn-end close leaves a
+    /// reported `failed` or `done` alone.
+    #[test]
+    fn replay_and_close_keep_reported_statuses() {
+        let (emitter, sink) = live();
+        emitter.plan_snapshot(items(&[("a", InProgress), ("b", Pending)]));
+        proposed(&emitter, "p1", &[("x", "a")]);
+        progress(&emitter, "p1", Some("x"), "failed");
+        emitter.replay_plan();
+        let replay = sink.plans().pop().unwrap();
+        assert_eq!(replay["replay"], true);
+        assert_eq!(replay["steps"][0]["status"], "failed");
+        assert_eq!(replay["revision"], 2);
+        emitter.emit_lossy(&turn_end("done"));
+        let closed = sink.plans().pop().unwrap();
+        assert_eq!(closed["steps"][0]["status"], "failed");
+        assert_eq!(closed["steps"][1]["status"], "skipped");
+    }
+
+    /// A report carries the turn current when it was made, on the snapshot and on the
+    /// `plan_step_status`, and a replay repeats it.
+    #[test]
+    fn a_report_carries_the_current_turn() {
+        let (emitter, sink) = live();
+        emitter.plan_snapshot(items(&[("a", InProgress)]));
+        emitter.emit_lossy(&Event::TurnStart { turn: 3 });
+        proposed(&emitter, "p1", &[("x", "a")]);
+        progress(&emitter, "p1", Some("x"), "failed");
+        assert_eq!(sink.plans().pop().unwrap()["turn"], 3);
+        assert_eq!(statuses(&sink)[0]["turn"], 3);
+        emitter.replay_plan();
+        assert_eq!(sink.plans().pop().unwrap()["turn"], 3);
+    }
+
+    /// The documented fixture for the step events (`tests/golden/plan_step_events.jsonl`):
+    /// byte for byte what the emitter writes for this session, `ts` aside.
+    #[test]
+    fn step_fixture_matches_the_emitter() {
+        let titles = ["Read the module", "Change the parser", "Run the tests"];
+        let (emitter, sink) = fresh();
+        task_start(&emitter, 1);
+        emitter.emit_lossy(&Event::TurnStart { turn: 1 });
+        let offer = |a, b, c| {
+            emitter.plan_snapshot(items(&[(titles[0], a), (titles[1], b), (titles[2], c)]));
+        };
+        let call = |id: &str, name: &str, input: &str| {
+            emitter.emit_lossy(&Event::ToolCall {
+                id: id.into(),
+                name: name.into(),
+                input: input.into(),
+                step_id: None,
+            });
+        };
+        let result = |id: &str, output: &str| {
+            emitter.emit_lossy(&Event::ToolResult {
+                id: id.into(),
+                output: output.into(),
+                is_error: false,
+                status: None,
+            });
+        };
+        offer(Pending, Pending, Pending);
+        offer(InProgress, Pending, Pending);
+        call(
+            "c1",
+            "propose_plan",
+            r#"{"steps":[{"id":"a","title":"Read the module"},{"id":"b","title":"Change the parser"},{"id":"c","title":"Run the tests"}]}"#,
+        );
+        proposed(
+            &emitter,
+            "plan-1-0a1b2c3d",
+            &[("a", titles[0]), ("b", titles[1]), ("c", titles[2])],
+        );
+        result("c1", "approved");
+        call("c2", "read_file", r#"{"path":"src/lib.rs"}"#);
+        result("c2", "ok");
+        offer(Done, InProgress, Pending);
+        call("c3", "plan_step", r#"{"step_id":"b","status":"failed"}"#);
+        progress(&emitter, "plan-1-0a1b2c3d", Some("b"), "failed");
+        result("c3", "Recorded step b.");
+        call("c4", "bash", r#"{"command":"git status"}"#);
+        result("c4", "clean");
+        emitter.emit_lossy(&turn_end("interrupted"));
+        let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        let normalized: String = text
+            .lines()
+            .map(|line| {
+                let value: serde_json::Value = serde_json::from_str(line).unwrap();
+                let ts = value["ts"].as_str().unwrap();
+                format!("{}\n", line.replace(ts, "*"))
+            })
+            .collect();
+        assert_eq!(
+            normalized,
+            include_str!("../tests/golden/plan_step_events.jsonl")
+        );
     }
 }

@@ -30,12 +30,13 @@ def check(events):
 def test_golden_streams_validate_with_no_unknown_type_note(name):
     errors, notes = check(load(name))
     assert errors == [], errors
-    assert not [n for n in notes if "plan" in n], notes
+    assert not [n for n in notes if "'plan'" in n or "'plan_step_status'" in n], notes
 
 
 def test_stream_without_plan_events_or_step_id_stays_valid():
     old = [e for e in load("plan_step_events.jsonl") if e["type"] in (
         "turn_start", "tool_call", "tool_result", "turn_end")]
+    assert any("step_id" in e for e in old)
     for event in old:
         event.pop("step_id", None)
     errors, notes = check(old)
@@ -112,11 +113,11 @@ def test_turn_end_with_an_open_step_is_rejected():
 
 
 def test_plan_step_status_fields_and_closed_sets():
-    errors, _ = check(mutated("plan_step_events.jsonl", 10, status="started"))
+    errors, _ = check(mutated("plan_step_events.jsonl", 12, status="started"))
     assert any("plan_step_status.status 'started'" in e for e in errors), errors
-    errors, _ = check(mutated("plan_step_events.jsonl", 10, source="guessed"))
+    errors, _ = check(mutated("plan_step_events.jsonl", 12, source="guessed"))
     assert any("plan_step_status.source 'guessed'" in e for e in errors), errors
-    errors, _ = check(mutated("plan_step_events.jsonl", 10, id=KeyError))
+    errors, _ = check(mutated("plan_step_events.jsonl", 12, id=KeyError))
     assert any("missing required field 'id'" in e for e in errors), errors
-    errors, _ = check(mutated("plan_step_events.jsonl", 10, extra=1))
+    errors, _ = check(mutated("plan_step_events.jsonl", 12, extra=1))
     assert any("unexpected field 'extra'" in e for e in errors), errors

@@ -3585,6 +3585,7 @@ impl TurnObserver for StreamObserver {
             id: wire_id(&self.redactor, id),
             name: wire_tool_name(name),
             input: redact_tool_input(&self.redactor, input),
+            step_id: None,
         });
     }
 

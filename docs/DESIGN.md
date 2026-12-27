@@ -569,9 +569,40 @@ resume(session_id) -> session                           # reattach from SQLite s
     **Replay:** an accepted `attach_hello` is answered by `attach_changed` and then by the
     latest snapshot unchanged (same `revision`) with `replay: true`. A client that
     reconnects with `--attach --from-seq n` past the original event still gets it this way;
-    the attach client itself does not synthesize one. Not in this version:
-    `tool_call.step_id`. Fixture: `crates/chela-transport/tests/golden/plan_events.jsonl`
-    (one session; the test `fixture_matches_the_emitter` pins it byte for byte).
+    the attach client itself does not synthesize one.
+    **`tool_call.step_id` (chela#34, additive).** A `tool_call` carries `step_id`, the `id`
+    of the step of the latest `plan` that is `in_progress` when the call is emitted (the
+    first one in plan order when several are); the key is absent when no plan was emitted
+    yet, no step is in progress, or the turn has closed its plan. The emitter sets it, so
+    every `tool_call` of a session is covered. It is the step as the stream last showed it:
+    a `report_phase` call that moves the plan on is itself attributed to the step it
+    leaves. A client groups a `tool_call` and its `tool_result` (same `id`) under that step.
+    **`plan_step_status` event (chela#34 Design B, additive).** When the model reports a
+    step through `plan_step` (plan mode, `--approval-channel`), the status is explicit, not
+    inferred: `{type: "plan_step_status", schema, revision, task, turn, id, status,
+    source: "reported"}`. It follows the `plan` snapshot that carries the change and has
+    that snapshot's `revision`; `id` and `status` are the step as in `steps`; `source` is
+    `reported` (the only value so far). The report is matched to a step of the snapshot by
+    title: the title the model gave the step in `plan_proposed`, equal to the title on the
+    wire (the first step with that title when several have it). A `plan_progress` that
+    names a step with no such title, another plan than the latest proposal, a plan-level
+    end, or a status other than `started` (`in_progress`), `done`, `failed` or
+    `retry_requested` (`pending`) changes nothing here. Nothing is emitted when the step
+    already has that status or the plan is closed. The snapshot, the `plan_step_status` and
+    then the `plan_progress` that caused them are written in that order. An explicit
+    `done`, `failed` or `skipped` holds against later inferred snapshots; an explicit
+    `pending` or `in_progress` yields to an inferred `done`; a report is dropped when the
+    step's id or title changes. Statuses the model never reports stay inferred. A client
+    that ignores `plan_step_status` still gets every status from the `plan` snapshot.
+    **`task` in `--session-dir` mode:** `task` is `null` when no `task_start` has been seen
+    for the plan. `--session-dir` mode emitted none before chela#417; it now emits one per
+    prompt that reaches a turn (above), so the gap is closed in this version, but a client
+    must still accept `task: null` (an older chela, or a plan before any `task_start`).
+    Fixtures: `crates/chela-transport/tests/golden/plan_events.jsonl` (one session; the test
+    `fixture_matches_the_emitter` pins it byte for byte) and
+    `crates/chela-transport/tests/golden/plan_step_events.jsonl` (`step_id`, a reported
+    step; pinned by `step_fixture_matches_the_emitter`). `bench/validate_stream.py` checks
+    both.
   - **`process_start` discovery metadata (chela#1392, chela#1322).** `skill_count` still
     counts all discovered filesystem skills, including names omitted from `skills`.
     `skills` is an array of `{name, source, description}` in `/skills` order, restricted to names matching
