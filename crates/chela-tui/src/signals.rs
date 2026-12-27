@@ -50,6 +50,12 @@ mod unix {
         Some(SIGNAL.load(SeqCst)).filter(|signal| *signal != 0)
     }
 
+    /// A signal as `keep` leaves it, with no watchdog to end the process.
+    #[cfg(test)]
+    pub fn set_pending(signal: i32) {
+        SIGNAL.store(signal, SeqCst);
+    }
+
     pub fn session(pid: u32) {
         SESSION.store(pid as i32, SeqCst);
     }

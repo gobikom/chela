@@ -1645,25 +1645,21 @@ impl TextRenderer {
     /// `error_type`, `message` and raw body — so it passes through
     /// [`sanitize_one_line`] before it reaches the terminal.
     pub fn render_error(&mut self, code: &str, message: &str, _fatal: bool) {
+        let display = self.display_redactor.clone();
+        let redact = |text: &str| {
+            display
+                .as_ref()
+                .map_or_else(|| text.to_string(), |r| r(text))
+        };
+        self.render_error_line(&error_line(code, message, &redact));
+    }
+
+    /// chela#541: an error line built already ([`error_line`], or from the same text).
+    pub fn render_error_line(&mut self, line: &str) {
         self.stop_spinner();
         // chela#1011 UX2 v2: the open run's summary comes before the error line.
         self.flush_run();
-        // chela#1378: a provider HTTP-error body can echo a registered secret value.
-        // Apply the display redactor (registered values, plus the pattern scrub it
-        // already includes) before the terminal-only credential scrub below.
-        let (code, message) = match self.display_redactor.clone() {
-            Some(redact) => (redact(code), redact(message)),
-            None => (code.to_string(), message.to_string()),
-        };
-        // chela#464: a JSON body's message, read from the redacted line (else the line).
-        let redact = |text: &str| match &self.display_redactor {
-            Some(redact) => redact(text),
-            None => text.to_string(),
-        };
-        let message = crate::scrub::error_message_line(&message, &redact)
-            .unwrap_or_else(|| error_text_line(&message, &redact));
-        let line = format!("✗ [{}] {message}", crate::scrub::scrub_one_line(&code));
-        self.write_line(&self.fmt_color("31", &line));
+        self.write_line(&self.fmt_color("31", line));
     }
 
     pub fn render_compact(&mut self, before: usize, after: usize) {
@@ -4077,6 +4073,17 @@ pub fn separator_forms(text: &str) -> SeparatorForms {
         joined,
         joined_at,
     }
+}
+
+/// [`TextRenderer::render_error`]'s line, uncoloured. chela#1378: a provider error body can
+/// echo a registered value, so `redact` runs before the scrub; chela#464: a JSON body's
+/// message, read from the redacted line (else the line).
+#[must_use]
+pub fn error_line(code: &str, message: &str, redact: &dyn Fn(&str) -> String) -> String {
+    let (code, message) = (redact(code), redact(message));
+    let message = crate::scrub::error_message_line(&message, redact)
+        .unwrap_or_else(|| error_text_line(&message, redact));
+    format!("✗ [{}] {message}", crate::scrub::scrub_one_line(&code))
 }
 
 /// chela#541 item 6: the error line of a body that is not a JSON message. `redacted` is the

@@ -1,8 +1,14 @@
 //! `--plain` / no-TTY passthrough (AC-651-E): hand the terminal to the installed
 //! `chela --interactive` with the same arguments. Nothing is written before the exec.
 
-/// chela-tui's own options (`--plain` takes no value, the others take one).
-const OWN: [&str; 4] = ["--plain", "--replay", "--delay-ms", "--sara-am"];
+/// chela-tui's own options (the first two take no value, the others take one).
+const OWN: [&str; 5] = [
+    "--plain",
+    "--answer-approvals",
+    "--replay",
+    "--delay-ms",
+    "--sara-am",
+];
 
 /// How many leading arguments chela-tui owns: its own options (and their values) and
 /// `-h`. The first other argument is chela's, and it and everything after it reach
@@ -11,7 +17,7 @@ fn lead(argv: &[String]) -> usize {
     let mut i = 0;
     while let Some(a) = argv.get(i) {
         match a.as_str() {
-            "-h" | "--help" | "--plain" => i += 1,
+            "-h" | "--help" | "--plain" | "--answer-approvals" => i += 1,
             "--replay" | "--delay-ms" | "--sara-am" => i += 2,
             _ => break,
         }
@@ -21,7 +27,7 @@ fn lead(argv: &[String]) -> usize {
 
 /// Arguments for `chela --interactive` when the plain REPL must run, else `None`.
 /// Invariant: the same rule as the TUI path. chela-tui's own options (`--plain`, `--sara-am`,
-/// `--delay-ms`, `--replay`, each with its value) count only before the first argument that
+/// `--answer-approvals`, `--delay-ms`, `--replay`, each with its value) count only before the first argument that
 /// is chela's, and are dropped; that argument and the rest reach chela verbatim (a leading
 /// `--` is consumed).
 pub fn plain_args(argv: &[String], tty: bool) -> Option<Vec<String>> {
@@ -37,6 +43,11 @@ pub fn plain_args(argv: &[String], tty: bool) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// Whether `--answer-approvals` is one of chela-tui's own arguments (chela#471).
+pub fn wants_answers(argv: &[String]) -> bool {
+    argv[..lead(argv)].iter().any(|a| a == "--answer-approvals")
+}
+
 /// True when `-h` / `--help` comes before anything chela-tui does not own, so chela-tui's
 /// own help wins, on a terminal or not. Past the first argument that is chela's, `-h` is
 /// chela's (the same rule as the pass-through in `parse_args`).
@@ -45,7 +56,7 @@ pub fn wants_help(argv: &[String]) -> bool {
     while let Some(a) = argv.get(i) {
         match a.as_str() {
             "-h" | "--help" => return true,
-            "--plain" => i += 1,
+            "--plain" | "--answer-approvals" => i += 1,
             "--replay" | "--delay-ms" | "--sara-am" => i += 2,
             _ => return false,
         }

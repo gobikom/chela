@@ -856,7 +856,8 @@ pub(crate) mod tests {
         assert_eq!(LIMITS, (1024 * 1024, Duration::from_secs(5)));
     }
 
-    /// A missing chela is one error; on every system.
+    /// A missing chela is one error.
+    #[cfg(unix)] // off unix the MCP tab, which it also reads, starts no read
     #[test]
     fn missing_chela_is_an_error_not_a_panic() {
         let up = "../".repeat(std::env::current_dir().unwrap().components().count());
@@ -889,6 +890,7 @@ pub(crate) mod tests {
         assert_eq!(got.1.as_ref().unwrap_err(), "the read broke off");
     }
 
+    #[cfg(unix)]
     fn reads_of(bin: impl Into<PathBuf>, dir: Option<PathBuf>) -> Reads {
         let mut reads = Reads::default();
         (reads.bin, reads.dir, reads.act_for) = (bin.into(), dir, ACT_FOR);
@@ -2458,7 +2460,9 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
                 let _ = (parse(0, text), parse(1, text), request("1", text));
             }
         };
-        let thread = std::thread::Builder::new().stack_size(256 * 1024);
+        // A debug build on Windows needs more for the same depth; the readers have 2 MiB.
+        let kib = if cfg!(windows) { 1024 } else { 256 };
+        let thread = std::thread::Builder::new().stack_size(kib * 1024);
         thread.spawn(run).unwrap().join().unwrap();
     }
 
@@ -2992,6 +2996,7 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
 
     /// #545 (521-16): a child gets the names of `ENV` (the locale ones by name) and no other, whatever else the UI
     /// has: a random mix of names (seed 545), none of the secret ones passes.
+    #[cfg(unix)] // the fake chela is a shell script
     #[test]
     fn a_child_of_a_read_has_only_the_names_it_needs() {
         let mut seed = 545u64;

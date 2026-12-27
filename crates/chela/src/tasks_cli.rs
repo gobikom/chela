@@ -1732,6 +1732,31 @@ mod tests {
         assert!(now_ms(SystemTime::now()).unwrap() > 0);
     }
 
+    /// chela#158: `run_with` reads the real clock for its ages. A `now` of 0 (or any fixed past
+    /// time) would print every age as `0s`. Two and a half hours leaves 30 minutes of slack each
+    /// way inside the `2h` bucket.
+    #[test]
+    fn list_and_show_ages_come_from_the_system_clock() {
+        struct Earlier;
+        impl ledger::LedgerClock for Earlier {
+            fn now_ms(&self) -> Result<i64, ledger::LedgerError> {
+                Ok(SystemClock.now_ms()? - 150 * 60 * 1000)
+            }
+        }
+        let home = temp_home("clock");
+        let db = home.join("sessions.db");
+        let mut conn = rusqlite::Connection::open(&db).unwrap();
+        chela_context::store::ensure_schema(&conn).unwrap();
+        let id = sub(&mut Ledger::new(&mut conn, &Earlier), &a(), "key-old", "{}");
+        drop(conn);
+        let out = ok(&db, "list");
+        assert!(out.lines().next().unwrap().ends_with("  2h"), "{out}");
+        let out = ok(&db, &format!("show {id}"));
+        assert!(out.contains("created: 2h ago  updated: 2h ago"), "{out}");
+        assert!(out.contains("  2h ago"), "event age: {out}");
+        let _ = fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn show_fields_and_events() {
         let s = seed("fields");
