@@ -155,6 +155,11 @@ fn a_disabled_only_skill_is_refused_and_not_served_by_the_builtin() {
     let off = Command::new(env!("CARGO_BIN_EXE_chela"))
         .args(["skills", "disable", NAME])
         .current_dir(&project)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", root.join("home"))
+        .env("CLAUDE_CONFIG_HOME", root.join("no-claude-store"))
+        .env("TMPDIR", root.join("tmp"))
         .env("CHELA_HOME", root.join("chela-home"))
         .status()
         .unwrap();

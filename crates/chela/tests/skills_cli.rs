@@ -757,3 +757,45 @@ fn a_refused_enable_takes_no_lock_and_creates_nothing() {
     fs::write(f.home.join("config.json"), "{").unwrap();
     refused(&f, &["enable", "plan", "--json"], 3, "invalid_config");
 }
+
+#[test]
+fn a_hard_linked_source_file_is_refused() {
+    let f = fixture();
+    let file = source(&f, "one.md");
+    fs::write(&file, SKILL_MD).unwrap();
+    let elsewhere = source(&f, "elsewhere.md");
+    fs::hard_link(&file, &elsewhere).unwrap();
+    refused(
+        &f,
+        &["import", file.to_str().unwrap(), "--json"],
+        1,
+        "hardlink",
+    );
+    let pack = source(&f, "pack");
+    fs::create_dir_all(&pack).unwrap();
+    fs::write(pack.join("SKILL.md"), SKILL_MD).unwrap();
+    fs::hard_link(pack.join("SKILL.md"), pack.join("copy.md")).unwrap();
+    refused(
+        &f,
+        &["import", pack.to_str().unwrap(), "--json"],
+        1,
+        "hardlink",
+    );
+    assert_untouched(&f);
+    assert!(!f.project.join(".claude/skills").exists());
+}
+
+#[test]
+fn a_broken_config_is_invalid_config_for_import() {
+    let f = fixture();
+    fs::write(f.home.join("config.json"), "{").unwrap();
+    let file = source(&f, "one.md");
+    fs::write(&file, SKILL_MD).unwrap();
+    refused(
+        &f,
+        &["import", file.to_str().unwrap(), "--json"],
+        3,
+        "invalid_config",
+    );
+    assert!(!f.project.join(".claude").exists());
+}
