@@ -2171,16 +2171,20 @@ impl PolicyEngine for PolicyChain {
 /// Each check reads the command twice and refuses if either reading does: split
 /// on whitespace only, then split into simple commands at unquoted `;` `&` `|`
 /// `(` `)` and newline, with redirects ending a word (chela#637). The `safe-merge`
-/// exemption is read from the whitespace split alone. The following bypass
-/// classes are structurally undetectable:
+/// exemption is read from the whitespace split alone. Each simple command is also
+/// read with the options before a git or gh subcommand dropped, and with `f` in a
+/// `git push` short-flag group taken as `-f` (chela#639). The following bypass
+/// classes are not seen:
 /// - Variable indirection: `REF=main; git push origin $REF`
 /// - Shell quoting: `git push origin "main"`
 /// - Backticks, a command inside double quotes (`"$(...)"`), and here-document
 ///   text or nested double quotes that throw off the quote reading
 ///   (`x="$(foo "n #1")"; git push origin main; echo done` is allowed)
-/// - Not covered yet, tracked separately: `git -C <dir> push`, combined short
-///   flags (`git push -uf`) and `gh -R o/r pr merge`
 /// - Path-qualified binary: `/usr/bin/git push origin main`
+/// - A global option not listed in `plain_words` that takes its value as the next
+///   word, an alias (`git -c alias.p=push p`), or a redirect before the subcommand
+/// - The chela#639 shapes wherever only the whitespace split would reach them
+///   (inside quotes, or after quoting that throws off the quote reading)
 ///
 /// Here-document prose and a redirect to a file named `main` can be refused;
 /// that is accepted.
@@ -4207,13 +4211,52 @@ fn gh_api_read(args: &[&str]) -> bool {
 }
 
 /// chela#637: whether `refused` holds for the whitespace split of `command`, or
-/// for any one simple command of it. The first reading is the older one, so the
-/// second can only add refusals.
+/// for any one simple command of it, as written or as `plain_words` (chela#639).
+/// The first reading is the oldest one, so the others can only add refusals.
 fn either_reading(command: &str, refused: fn(&[&str]) -> bool) -> bool {
     refused(&command.split_whitespace().collect::<Vec<_>>())
-        || separated_words(command, true)
-            .iter()
-            .any(|words| refused(&words.iter().map(String::as_str).collect::<Vec<_>>()))
+        || separated_words(command, true).iter().any(|words| {
+            let words: Vec<_> = words.iter().map(String::as_str).collect();
+            refused(&words) || refused(&plain_words(&words))
+        })
+}
+
+/// chela#639: a simple command without the options before a git or gh subcommand,
+/// and with a short-flag group that holds `f` written as `-f` (read for `git push`).
+fn plain_words<'a>(words: &[&'a str]) -> Vec<&'a str> {
+    // The options that take the next word as their value.
+    const GIT: &[&str] = &[
+        "-C",
+        "-c",
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--super-prefix",
+        "--config-env",
+        "--attr-source",
+    ];
+    const GH: &[&str] = &["-R", "--repo"];
+    let mut plain: Vec<&str> = Vec::with_capacity(words.len());
+    let mut words = words.iter().copied();
+    while let Some(word) = words.next() {
+        let valued = match plain[..] {
+            [.., "git"] => GIT,
+            [.., "gh"] | [.., "gh", "pr"] => GH,
+            _ => &[],
+        };
+        if !valued.is_empty() && word.starts_with('-') {
+            if valued.contains(&word) {
+                words.next();
+            }
+            continue;
+        }
+        // `-o` takes the rest of its group as its value, so `-of` is not force.
+        let forced = word.strip_prefix('-').is_some_and(|group| {
+            !group.starts_with('-') && group.chars().take_while(|&c| c != 'o').any(|c| c == 'f')
+        });
+        plain.push(if forced { "-f" } else { word });
+    }
+    plain
 }
 
 /// The words of each simple command. Quotes and backslashes stay in the word, so a
@@ -9514,6 +9557,128 @@ mod tests {
         ] {
             assert_eq!(git_refusal(row), None, "{row:?}");
         }
+    }
+
+    #[test]
+    fn git_safety_sees_past_git_global_options() {
+        assert_git_rows(
+            Some("git-safety.push-main"),
+            &[
+                "git -C d push origin main",
+                "git -C \"my dir\" push origin main",
+                "git -c k=v push origin main",
+                "git -c user.name='A B' push origin main",
+                "git --git-dir=x push origin main",
+                "git --git-dir x push origin main",
+                "git --work-tree x push origin main",
+                "git --namespace x push origin main",
+                "git --super-prefix x push origin main",
+                "git --config-env k=V push origin main",
+                "git --attr-source x push origin main",
+                "git --exec-path=/x push origin main",
+                "git --no-pager push origin main",
+                "git -P -C d -c k=v push origin HEAD:main",
+                "git -C git push origin main",
+                "x;git -C d push origin main;echo y",
+                "git -C d \\\npush origin main",
+            ],
+        );
+        assert_git_rows(
+            Some("git-safety.force-push"),
+            &[
+                "git -C d push --force",
+                "git -C d push origin +topic",
+                "git -C d push -uf origin topic",
+            ],
+        );
+    }
+
+    #[test]
+    fn git_safety_reads_f_in_a_push_flag_group() {
+        assert_git_rows(
+            Some("git-safety.force-push"),
+            &[
+                "git push -uf origin feature",
+                "git push -fu origin feature",
+                "git push -qfo x origin feature",
+                "git push origin feature -nf",
+                "git push -uf;echo x",
+                "(git push -uf)",
+            ],
+        );
+        assert_git_rows(
+            None,
+            &[
+                "git push -of origin feature",
+                "git push -uof origin feature",
+                "git push -o f origin feature",
+                "git push -uq origin feature",
+                "git push --follow-tags origin feature",
+                "git push origin feature && rm -rf y",
+                "git push origin feature; tar -xf a.tar",
+                "rm -rf y; git status",
+                "git commit -uf",
+            ],
+        );
+    }
+
+    #[test]
+    fn git_safety_sees_past_gh_options() {
+        assert_git_rows(
+            Some("git-safety.direct-merge"),
+            &[
+                "gh -R owner/repo pr merge 1",
+                "gh --repo x pr merge 1",
+                "gh --repo=x pr merge 1",
+                "gh -Ro/r pr merge 1",
+                "gh pr -R o/r merge 1",
+                "gh pr --repo x merge 1",
+                "gh -R o/r pr --repo=x merge 1",
+                "x;gh -R o/r pr merge 1",
+                "gh -R o/r pr merge 1;safe-merge",
+            ],
+        );
+        assert_git_rows(
+            None,
+            &[
+                "gh -R o/r pr view 1",
+                "gh pr list",
+                "gh pr list --search merge",
+                "gh -R pr merge 1",
+                "gh pr -R merge view 1",
+                "gh -R o/r issue view 1; echo pr merge",
+                "safe-merge 1; gh -R o/r pr view 1",
+            ],
+        );
+    }
+
+    #[test]
+    fn git_safety_global_options_add_no_other_refusal() {
+        assert_git_rows(
+            None,
+            &[
+                "git -C d status",
+                "git -C d push origin feature",
+                "git -C main push origin feature",
+                "git -C push status",
+                "git -C push origin main",
+                "git -c push origin main",
+                "git --git-dir push origin main",
+                "git log --grep push main",
+                "git commit -m \"push origin main\"",
+                "git -C d commit -m 'x;git -C d push origin main'",
+                "git -C d push origin feature && git checkout main",
+                "git -C d push -d origin main",
+            ],
+        );
+    }
+
+    #[test]
+    fn git_safety_reads_long_and_odd_input() {
+        let long = "git -C ".repeat(100_000) + "é -ü 'x";
+        assert_eq!(git_refusal(&long), None);
+        let long = "git ".to_string() + &"-P ".repeat(100_000) + "push origin main";
+        assert_eq!(git_refusal(&long).as_deref(), Some("git-safety.push-main"));
     }
 
     #[test]
