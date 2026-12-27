@@ -3281,13 +3281,13 @@ fn macos_refusal_comes_before_the_key_is_read() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// `scripts/sign-macos.sh` refuses a file that is not a program and leaves it untouched.
+/// `tools/sign-macos.sh` refuses a file that is not a program and leaves it untouched.
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_sign_script_refuses_a_non_mach_o_file() {
     let file = std::env::temp_dir().join(format!("chela-609-script-{}", std::process::id()));
     std::fs::write(&file, "#!/bin/sh\n").expect("write");
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/sign-macos.sh");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/sign-macos.sh");
     let out = Command::new(script)
         .arg(&file)
         .output()

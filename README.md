@@ -71,7 +71,7 @@ Notes. The Linux binaries are built against glibc 2.35 (Ubuntu 22.04), so they n
 `chela --interactive --approval-channel` lets a client such as an app answer approval requests over signed frames. On macOS a plain build or download keeps refusing it. It is offered only to a chela signed with [hardened runtime](https://developer.apple.com/documentation/security/hardened-runtime) and no entitlements:
 
 ```sh
-scripts/sign-macos.sh ~/.cargo/bin/chela
+tools/sign-macos.sh ~/.cargo/bin/chela
 ```
 
 The script is in this repository; without a checkout, run `codesign -f -s - -o runtime <path to chela>`. Sign again after every install or update. A client asks `chela doctor --json` and reads `approval_channel.available`.

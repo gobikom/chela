@@ -466,7 +466,7 @@ pub(crate) fn approval_channel_available() -> Result<(), String> {
 /// untrusted-kext, NVRAM (AMFI boot arguments), Apple-internal, executable-policy and
 /// unauthenticated-root bits each open another way around the signature. No bit is
 /// needed for normal use, so every one, known or not, refuses. Any entitlement refuses:
-/// `scripts/sign-macos.sh` adds none, and several (`get-task-allow`,
+/// `tools/sign-macos.sh` adds none, and several (`get-task-allow`,
 /// `allow-dyld-environment-variables`, `disable-library-validation`, `cs.debugger`)
 /// weaken hardened runtime.
 // Off macOS only its tests call it.
@@ -482,7 +482,7 @@ fn approval_channel_code_signing(
     const CS_RUNTIME: u32 = 0x0001_0000;
     const CS_DEBUGGED: u32 = 0x1000_0000;
     const SIGN: &str = "sign it with `codesign -f -s - -o runtime <path to chela>` \
-         (scripts/sign-macos.sh in the source tree) and start again";
+         (tools/sign-macos.sh in the source tree) and start again";
     if sip != Some(0) {
         let state = sip.map_or("could not be read".to_string(), |bits| {
             format!("is relaxed (configuration {bits:#x})")

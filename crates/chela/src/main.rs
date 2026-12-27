@@ -216,7 +216,7 @@ OPTIONS:
                           advisory propose_plan tool: skip, cancel and decline never
                           block a tool, and plan approval is not a permission boundary.
                           macOS: chela must be signed with hardened runtime
-                          (scripts/sign-macos.sh) instead. With --policy allow-all a
+                          (tools/sign-macos.sh) instead. With --policy allow-all a
                           command has your full access, so the channel is not a
                           security boundary.
         --approval-commands <ask|auto>  With --approval-channel. ask (default): each

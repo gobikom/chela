@@ -55,7 +55,7 @@ pub fn chela_bin(approval_channel: bool) -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_chela"))
 }
 
-/// Copies the built binary and signs the copy with `scripts/sign-macos.sh`. The path has a
+/// Copies the built binary and signs the copy with `tools/sign-macos.sh`. The path has a
 /// space on purpose. Signing goes to a private name first and is renamed into place, so a
 /// test process running the previous copy keeps its own file.
 #[cfg(target_os = "macos")]
@@ -66,7 +66,7 @@ fn signed_chela() -> PathBuf {
     let signed = dir.join("chela");
     let _ = std::fs::remove_file(&staged);
     std::fs::copy(env!("CARGO_BIN_EXE_chela"), &staged).expect("copy chela");
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/sign-macos.sh");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/sign-macos.sh");
     let status = std::process::Command::new(script)
         .arg(&staged)
         .status()

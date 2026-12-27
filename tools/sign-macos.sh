@@ -10,7 +10,7 @@ fail() {
 }
 
 [ "$(uname -s)" = Darwin ] || fail "macOS only"
-[ "$#" -eq 1 ] || fail "usage: scripts/sign-macos.sh <path to chela>"
+[ "$#" -eq 1 ] || fail "usage: tools/sign-macos.sh <path to chela>"
 bin=$1
 case $bin in -*) bin=./$bin ;; esac
 [ -f "$bin" ] || fail "no such file: $bin"
