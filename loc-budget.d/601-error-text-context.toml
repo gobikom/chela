@@ -1,0 +1,3 @@
+# chela#601, crates/chela-context/src/redactor.rs: display_json_sink_spans, the spans redact_for_display_json masks, made public so the error sinks can mask the JSON-escaped spellings once with the scrub. Measured with scripts/loc-gate.sh: chela-context 13870 -> 13873 on origin/main a9e8a66.
+[budgets]
+chela-context = 3

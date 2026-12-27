@@ -876,14 +876,16 @@ Running sessions are unaffected.
 `chela skills import <dir|file.md> [--name NAME] [--replace] [--json]` copies one skill into the
 current folder's project as `.claude/skills/NAME/SKILL.md` (skills are per project; there is no global
 skills directory). A `file.md` becomes `SKILL.md`; a directory must hold a `SKILL.md`, and every regular
-file under it is copied with its relative path. The name is `--name`, else the directory name or file
+file under it is copied with its relative path, except `.DS_Store` (macOS Finder metadata): a regular file of
+that exact name with no other hard link is skipped at any depth, and is neither counted in `files` nor in the
+limits below. The name is `--name`, else the directory name or file
 stem; it must be a plain skill name (`invalid_name` otherwise) and not one of the built-in skills
 (`reserved`). Nothing is executed. A symlink anywhere in the source, or in `.claude` or
 `.claude/skills` of the target, is refused (`symlink`), never followed; a directory or file swapped for a link while the copy runs is refused too (every file is opened without following links or blocking, and must still be the same file and directory it was when listed). A source file with more than one hard link is refused (`hardlink`). Limits: at most 4 path
 components below the source directory, 64 entries (files and directories) and 1 MiB of file bytes
 (`too_large`). A source that holds a file that is not a regular file or a directory, a name that is not
 printable UTF-8, a `file.md` that does not end in `.md`, or a `SKILL.md` that is not UTF-8 is
-`invalid_skill`; nothing is skipped silently. Copied files are mode 0644 and directories 0755.
+`invalid_skill`; apart from `.DS_Store`, nothing is skipped silently. Copied files are mode 0644 and directories 0755.
 
 If the name is taken (a package of that name, or a `.claude/commands` skill of that name at this
 level, which would hide the package) the import is refused with `exists`. `--replace` swaps a package
@@ -1375,9 +1377,19 @@ When a provider error line reads `<provider> returned <status>: <body>` and the 
 object with a message (`error.message`, `detail` or `message`), the terminal and the `error`
 event show that message in place of the body (`codex returned 400 Bad Request: <message>`): the
 first 300 characters, then `…` if it is longer. The message is taken from the line after it was
-redacted, so it shows nothing the whole line did not show. The line is shown whole, as before,
-when the body is not such JSON (plain text, HTML, a body cut short at 64 KiB) or when the
-message is spelled with JSON escapes (`\"`, `\n`, `\u…`). The text that retry and compaction
+masked, so it shows nothing the whole line did not show; a cut that falls in a `[REDACTED:…]`
+mark keeps the mark whole, then ` …`. The line is shown whole, as before, when the body is not
+such JSON (plain text, HTML, a body cut short at 64 KiB) or when the message's own string is
+spelled with JSON escapes (`\"`, `\n`, `\u…`). The line is masked once for the credential scrub,
+the registered-secret redaction and the JSON-escaped spelling (`sk\u002dant…`, a key split by an
+escaped zero-width space, a registered value written as `\u…` escapes), and the terminal line
+shows the same text as the `error` event. Both are checked against the text the release before
+this one showed: when either would show any run of characters the old one did not, both show the
+old text, with the JSON-escaped spellings masked on it (the whole text masked as
+`[REDACTED:unaligned]` when a piece would still show); there the two can differ in invisible
+characters, such as the joiners inside an emoji. The early stderr line (before the terminal
+is set up) and a credit refusal are not part of this: they show what they showed before, so a
+credential spelled with JSON escapes can still be read there. The text that retry and compaction
 decisions read is the whole body in every case. A line longer than 4,000 characters (a very
 large body) is cut after redaction to its first 3,500 characters, a count of what was left out
 and its last 500 characters, and a provider status with no name (`529`) or an empty body reads
