@@ -2167,11 +2167,17 @@ impl PolicyEngine for PolicyChain {
 ///
 /// # Known Limitations (same class as HeadlessPolicy L2)
 ///
-/// This policy operates on whitespace-tokenized command strings, NOT parsed
-/// shell AST. The following bypass classes are structurally undetectable:
+/// This policy operates on tokenized command strings, NOT parsed shell AST.
+/// Each check reads the command twice and refuses if either reading does: split
+/// on whitespace only, then split into simple commands at unquoted `;` `&` `|`
+/// `(` `)` and newline, with redirects ending a word (chela#637). The `safe-merge`
+/// exemption is read from the whitespace split alone. The following bypass
+/// classes are structurally undetectable:
 /// - Variable indirection: `REF=main; git push origin $REF`
 /// - Shell quoting: `git push origin "main"`
 /// - Line continuation: `git \\\npush origin main`
+/// - Backticks, a command inside double quotes (`"$(...)"`), and here-document
+///   text whose quotes throw off the separator reading
 /// - Path-qualified binary: `/usr/bin/git push origin main`
 ///
 /// Text-level command scanning is a best-effort guardrail, not a security
@@ -4195,8 +4201,79 @@ fn gh_api_read(args: &[&str]) -> bool {
     endpoint
 }
 
+/// chela#637: whether `refused` holds for the whitespace split of `command`, or
+/// for any one simple command of it. The first reading is the older one, so the
+/// second can only add refusals.
+fn either_reading(command: &str, refused: fn(&[&str]) -> bool) -> bool {
+    refused(&command.split_whitespace().collect::<Vec<_>>())
+        || separated_words(command, true)
+            .iter()
+            .any(|words| refused(&words.iter().map(String::as_str).collect::<Vec<_>>()))
+}
+
+/// The words of each simple command. Quotes and backslashes stay in the word, so a
+/// quoted separator ends nothing. With an unterminated quote the command is read
+/// again with `quotes` off, where every separator counts.
+fn separated_words(command: &str, quotes: bool) -> Vec<Vec<String>> {
+    let mut commands = vec![Vec::new()];
+    let mut word = String::new();
+    let mut quote = None;
+    let mut previous = ' ';
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        let before = std::mem::replace(&mut previous, ' ');
+        if c == '\\' && quote != Some('\'') {
+            match chars.next() {
+                Some('\n') => {}
+                next => {
+                    word.push(c);
+                    word.extend(next);
+                }
+            }
+        } else if let Some(q) = quote {
+            word.push(c);
+            if c == q {
+                quote = None;
+            }
+        } else if quotes && matches!(c, '\'' | '"') {
+            quote = Some(c);
+            word.push(c);
+        } else if c == '#' && word.is_empty() {
+            while chars.next_if(|&c| c != '\n').is_some() {}
+        } else if c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>') {
+            previous = c;
+            // `>&`, `<&`, `>|` and `&>` are redirects: they end a word, not a command.
+            let redirect = matches!(c, '&' | '|') && matches!(before, '<' | '>')
+                || c == '&' && chars.peek() == Some(&'>');
+            let ends_command = matches!(c, '\n' | ';' | '&' | '|' | '(' | ')') && !redirect;
+            if let Some(words) = commands.last_mut() {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            if ends_command {
+                commands.push(Vec::new());
+            }
+        } else {
+            word.push(c);
+        }
+    }
+    if quote.is_some() {
+        return separated_words(command, false);
+    }
+    if let Some(words) = commands.last_mut() {
+        if !word.is_empty() {
+            words.push(word);
+        }
+    }
+    commands
+}
+
 fn is_push_to_protected(command: &str) -> bool {
-    let tokens: Vec<&str> = command.split_whitespace().collect();
+    either_reading(command, words_push_to_protected)
+}
+
+fn words_push_to_protected(tokens: &[&str]) -> bool {
     let mut i = 0;
     while i < tokens.len() {
         if tokens[i] == "git" && i + 1 < tokens.len() && tokens[i + 1] == "push" {
@@ -4236,7 +4313,10 @@ fn is_protected_ref(token: &str) -> bool {
 }
 
 fn is_force_push(command: &str) -> bool {
-    let tokens: Vec<&str> = command.split_whitespace().collect();
+    either_reading(command, words_force_push)
+}
+
+fn words_force_push(tokens: &[&str]) -> bool {
     let mut i = 0;
     while i < tokens.len() {
         if tokens[i] == "git" && i + 1 < tokens.len() && tokens[i + 1] == "push" {
@@ -4257,26 +4337,15 @@ fn is_force_push(command: &str) -> bool {
 }
 
 fn is_direct_pr_merge(command: &str) -> bool {
-    let tokens: Vec<&str> = command.split_whitespace().collect();
     // safe-merge as an actual command token (not substring) exempts the call.
-    if tokens
-        .iter()
-        .any(|&t| t == "safe-merge" || t.ends_with("/safe-merge"))
-    {
-        return false;
-    }
-    let mut i = 0;
-    while i < tokens.len() {
-        if tokens[i] == "gh"
-            && i + 2 < tokens.len()
-            && tokens[i + 1] == "pr"
-            && tokens[i + 2] == "merge"
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
+    !command
+        .split_whitespace()
+        .any(|t| t == "safe-merge" || t.ends_with("/safe-merge"))
+        && either_reading(command, words_pr_merge)
+}
+
+fn words_pr_merge(tokens: &[&str]) -> bool {
+    tokens.windows(3).any(|w| w == ["gh", "pr", "merge"])
 }
 
 /// chela#286: denies all tools when budget exhausted. Uses output tokens
@@ -9304,6 +9373,133 @@ mod tests {
             git_check("/usr/local/bin/safe-merge 42"),
             PolicyDecision::Allow
         );
+    }
+
+    /// The sub-id git-safety refuses `command` with, `None` when it allows it.
+    fn git_refusal(command: &str) -> Option<String> {
+        match git_check(command) {
+            PolicyDecision::Deny { policy_id, .. } => Some(policy_id),
+            _ => None,
+        }
+    }
+
+    #[track_caller]
+    fn assert_git_rows(expected: Option<&str>, rows: &[&str]) {
+        let wrong: Vec<_> = rows
+            .iter()
+            .map(|row| (*row, git_refusal(row)))
+            .filter(|(_, got)| got.as_deref() != expected)
+            .collect();
+        assert!(wrong.is_empty(), "expected {expected:?}: {wrong:#?}");
+    }
+
+    #[test]
+    fn git_safety_separators_end_a_protected_ref() {
+        assert_git_rows(
+            Some("git-safety.push-main"),
+            &[
+                "git push origin main; echo x",
+                "git push origin main;",
+                "git push origin main&& echo x",
+                "git push origin main||true",
+                "git push origin main&",
+                "git push origin main|tee log",
+                "(git push origin main)",
+                "x;git push origin main",
+                "x&&git push origin main",
+                "x\n(git push origin master)",
+                "echo $(git push origin main)",
+                "git push origin HEAD:main;echo x",
+                "git push origin main>log",
+                "git push origin main<in",
+                "x;git push origin main 2>&1",
+                "x;git push origin 2>&1 main",
+                "x;git push >&2 origin main",
+                "x;git push &>log origin main",
+                "x;git push >|log origin main",
+                "x;git push origin \\\nmain",
+                // Quotes elsewhere, a comment's apostrophe, an unterminated quote.
+                "echo 'a;b';git push origin main",
+                "echo \\\";git push origin main",
+                "# don't\nx;git push origin main",
+                "git push origin main;echo 'x",
+            ],
+        );
+    }
+
+    #[test]
+    fn git_safety_separators_end_a_force_flag() {
+        assert_git_rows(
+            Some("git-safety.force-push"),
+            &[
+                "git push --force;",
+                "git push -f&& echo x",
+                "(git push origin topic --force)",
+                "x;git push --force",
+                "x|git push origin +topic",
+                "git push --force>log",
+            ],
+        );
+    }
+
+    #[test]
+    fn git_safety_separators_do_not_hide_a_direct_merge() {
+        assert_git_rows(
+            Some("git-safety.direct-merge"),
+            &[
+                "gh pr merge 1;",
+                "x&&gh pr merge 1",
+                "(gh pr merge)",
+                "x\n(gh pr merge 1)",
+                "gh pr merge>log",
+                // The exemption still needs a whitespace-delimited safe-merge word.
+                "gh pr merge 1;safe-merge",
+                "x;gh pr merge 1 && echo;safe-merge",
+                "(safe-merge) && x;gh pr merge 1",
+            ],
+        );
+    }
+
+    /// Refused when words were split on whitespace only, so refused still.
+    #[test]
+    fn git_safety_separators_keep_earlier_refusals() {
+        assert_git_rows(
+            Some("git-safety.push-main"),
+            &[
+                "git push origin feature; git checkout main",
+                "git push origin feature && echo main",
+                "git push origin feature;git checkout main",
+                "# git push origin main",
+                "git push origin \\\n main",
+            ],
+        );
+        assert_git_rows(Some("git-safety.force-push"), &["git push x; rm -f y"]);
+        assert_git_rows(
+            Some("git-safety.direct-merge"),
+            &["echo \"; gh pr merge 1\""],
+        );
+    }
+
+    #[test]
+    fn git_safety_separators_add_no_refusal_across_commands() {
+        for row in [
+            "git commit -m \"a;main\"",
+            "git commit -m 'x;git push origin main'",
+            "git commit -m \"x;git push origin main;\"",
+            "git commit -m 'x;git push --force;'",
+            "echo 'git push origin main'",
+            "echo \"a\\\";git push --force\"",
+            "echo a\\;git push origin main",
+            "(git push origin feature) && git checkout main",
+            "x;git push origin feature; git checkout main",
+            "x;git push origin feature && rm -f y",
+            "git push origin feature;",
+            "git push origin mainline;echo x",
+            "x # ;git push origin main",
+            "safe-merge 1; x&&gh pr merge 1",
+        ] {
+            assert_eq!(git_refusal(row), None, "{row:?}");
+        }
     }
 
     #[test]
