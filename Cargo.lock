@@ -440,6 +440,7 @@ dependencies = [
 name = "chela-tui"
 version = "1.64.0"
 dependencies = [
+ "chela-policy",
  "chela-transport",
  "libc",
  "ratatui",

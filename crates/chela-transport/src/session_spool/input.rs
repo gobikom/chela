@@ -90,6 +90,22 @@ impl SessionKey {
         base64_encode(&self.0)
     }
 
+    /// Writes the client's `auth_init` line in one write, then wipes both copies of K (chela#471).
+    ///
+    /// # Errors
+    /// The write error.
+    pub fn write_auth_init(&self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+        let mut key = self.base64().into_bytes();
+        let mut line = Vec::with_capacity(AUTH_INIT_MAX_BYTES); // it never grows: no stray copy
+        line.extend_from_slice(br#"{"type":"auth_init","key":""#);
+        line.extend_from_slice(&key);
+        line.extend_from_slice(b"\"}\n");
+        let sent = out.write_all(&line).and_then(|()| out.flush());
+        wipe(&mut key);
+        wipe(&mut line);
+        sent
+    }
+
     /// Decode a base64 `auth_init` key payload (exactly 32 bytes).
     #[must_use]
     pub fn from_base64(text: &str) -> Option<Self> {
@@ -558,7 +574,7 @@ impl FrameVerifier {
     }
 }
 
-/// Sign a frame (the CLIENT side — used by tests and, later, chela-tui).
+/// Sign a frame (the CLIENT side: chela-tui with `--answer-approvals`, and tests).
 #[must_use]
 pub fn sign_frame(key: &SessionKey, frame: &serde_json::Value) -> String {
     let mut unsigned = frame.clone();
@@ -652,6 +668,17 @@ mod tests {
 
     fn key() -> SessionKey {
         SessionKey::new([7u8; 32])
+    }
+
+    /// chela#471: the client's first line is one write that chela reads back as the same key.
+    #[test]
+    fn the_client_writes_the_auth_init_line_chela_reads() {
+        let mut out = Vec::new();
+        key().write_auth_init(&mut out).unwrap();
+        let line = String::from_utf8(out).unwrap();
+        assert!(line.len() <= AUTH_INIT_MAX_BYTES && line.matches('\n').count() == 1);
+        let read = parse_auth_init_line(&line).unwrap();
+        assert_eq!(read.0, key().0);
     }
 
     fn signed_frame(kind: &str, id: &str, epoch: u64, n: u64) -> String {
