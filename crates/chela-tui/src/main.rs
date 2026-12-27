@@ -952,18 +952,34 @@ fn transcript_rows(
     lines: impl IntoIterator<Item = events::Logical>,
     width: u16,
 ) -> Vec<Line<'static>> {
+    let mark = opened_mark();
     lines
         .into_iter()
-        .map(|l| {
-            l.into_iter()
+        .flat_map(|l| {
+            let opened = l.first() == Some(&mark);
+            let bar = opened.then(|| opened_bar(width)).flatten();
+            let room = width.saturating_sub(bar.as_ref().map_or(0, |b| cells(&b.content) as u16));
+            let l: Vec<Span<'static>> = l
+                .into_iter()
+                .skip(usize::from(opened))
                 .map(|s| {
                     let text = thai_words::paint_safe(&s.content);
                     Span::styled(thai::display(&text).into_owned(), s.style)
                 })
+                .collect();
+            wrap::wrap(&l, room)
+                .into_iter()
+                .flat_map(|row| events::fence_row(row, room))
+                .map(|row| match &bar {
+                    Some(bar) => Line::from(
+                        std::iter::once(bar.clone())
+                            .chain(row.spans)
+                            .collect::<Vec<_>>(),
+                    ),
+                    None => row,
+                })
                 .collect::<Vec<_>>()
         })
-        .flat_map(|l| wrap::wrap(&l, width))
-        .flat_map(|row| events::fence_row(row, width))
         .collect()
 }
 
@@ -1025,15 +1041,24 @@ fn flush_with<E>(
     Ok(())
 }
 
-/// T2: opened output (ctrl+o) is wrapped here and every row starts with a dim bar, so a
-/// continuation row cannot pass as one of the screen's own rows. The space before the bar keeps
-/// the row clear of `fence_row`'s mark fence.
-fn opened_rows(full: Vec<events::Logical>, width: u16) -> Vec<events::Logical> {
-    let bar = Span::styled(format!(" {} ", events::glyph("│", "|")), events::dim());
-    let rows = transcript_rows(full, width.saturating_sub(cells(&bar.content) as u16));
-    rows.into_iter()
-        .map(|row| std::iter::once(bar.clone()).chain(row.spans).collect())
-        .collect()
+/// T2: a row of opened output (ctrl+o) starts with this empty span. `transcript_rows` wraps such a
+/// row once, at the width of the flush, and puts a dim bar on every row it takes, so a continuation
+/// row cannot pass as one of the screen's own rows. Nothing the model writes has this style.
+fn opened_mark() -> Span<'static> {
+    Span::styled("", Style::new().add_modifier(Modifier::RAPID_BLINK))
+}
+
+/// The bar of an opened row at `width`: a space either side of it (the space before keeps the
+/// row clear of `fence_row`'s mark fence), the bar alone below 6 columns, none below 4, where
+/// the payload could not keep the 2 cells its widest cluster needs.
+fn opened_bar(width: u16) -> Option<Span<'static>> {
+    let bar = events::glyph("│", "|");
+    let text = match width {
+        6.. => format!(" {bar} "),
+        4..=5 => bar.to_string(),
+        _ => return None,
+    };
+    Some(Span::styled(text, events::dim()))
 }
 
 fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
@@ -1066,7 +1091,8 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io:
         // #456: the two are never both set (`events::apply`): the most recent one opens.
         let diff = app.live.last_collapsed_diff.take();
         if let Some(full) = diff.or_else(|| app.live.last_output.take()) {
-            app.pending.extend(opened_rows(full, app.width));
+            let mark = |row: events::Logical| std::iter::once(opened_mark()).chain(row).collect();
+            app.pending.extend(full.into_iter().map(mark));
         }
         return Ok(());
     }
@@ -4544,7 +4570,7 @@ mod queue_tests {
             80,
         );
         app.pending.clear();
-        for expected in [vec![" │     a", " │     b", " │     c"], vec![]] {
+        for expected in [vec!["    a", "    b", "    c"], vec![]] {
             press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL, None);
             assert_eq!(pending_text(&app), expected);
             app.pending.clear();
@@ -4557,7 +4583,7 @@ mod queue_tests {
         );
         app.pending.clear();
         press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL, None);
-        assert_eq!(pending_text(&app), [" │ +x", " │ -y"]);
+        assert_eq!(pending_text(&app), ["+x", "-y"]);
     }
 
     /// T2: opened output that wraps carries a bar on every row it takes, so a continuation
@@ -4654,6 +4680,40 @@ mod queue_tests {
                 let text = row.to_string();
                 assert!(!text.ends_with('\u{E4D}'), "{width}: {text}");
             }
+        }
+    }
+
+    /// T2: the rows are wrapped once, at the width of the flush. At 4 to 6 columns (a wide
+    /// character and a long line) and after the terminal shrank between ctrl+o and the flush,
+    /// every row still starts with the bar and fits.
+    #[test]
+    fn opened_output_is_marked_at_narrow_widths_and_after_a_shrink() {
+        let _g = events::display_test_lock();
+        let open = |width: u16| {
+            let mut app = new_app(true);
+            let out = serde_json::json!({"type": "tool_result", "id": "1", "output": "日本語の長い行 abcdefghijkl\nxy"});
+            on_line(&mut app, &out.to_string(), 80);
+            app.pending.clear();
+            app.width = width;
+            press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL, None);
+            app
+        };
+        for (opened_at, flushed_at, bar) in [
+            (4, 4, "│"),
+            (5, 5, "│"),
+            (6, 6, " │ "),
+            (80, 12, " │ "),
+            (80, 5, "│"),
+        ] {
+            let app = open(opened_at);
+            let rows = transcript_rows(app.pending.iter().cloned(), flushed_at);
+            let text: Vec<String> = rows.iter().map(|r| r.to_string()).collect();
+            assert!(text.len() > 2, "{text:?}");
+            assert!(
+                text.iter()
+                    .all(|r| r.starts_with(bar) && cells(r) <= usize::from(flushed_at)),
+                "{opened_at}/{flushed_at}: {text:?}"
+            );
         }
     }
 
@@ -7472,7 +7532,7 @@ mod panel_tests {
         ctrl(&mut app, 't', &mut w);
         app.live.last_output = Some(vec![vec![Span::raw("kept output")]]);
         ctrl(&mut app, 'o', &mut w);
-        assert_eq!(notices(&app), [" │ kept output"]);
+        assert_eq!(notices(&app), ["kept output"]);
         assert!(app.panel.is_some());
         ctrl(&mut app, 'c', &mut w);
         assert_eq!(
