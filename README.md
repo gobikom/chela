@@ -205,7 +205,9 @@ carries `"sandbox":"workspace-write","sandbox_default":true`. Commands may then 
 the work folder (operator verify commands excepted, see below), and on macOS they have no network and cannot read the home directory outside
 the work folder. To opt out, start with `--sandbox danger-full-access` or `--policy allow-all`:
 `--sandbox danger-full-access` turns the default off, but commands then stay refused as without
-it; only `--policy allow-all` gives unconfined commands. A policy override of
+it; only `--policy allow-all` gives unconfined commands. Under it chela still refuses the pushes to
+`main`/`master` it recognises, but that check reads command text and can be missed: protect
+important branches on the server (branch protection) before you use it. A policy override of
 `headless.bash-capability` (the committed file or `CHELA_POLICY_OVERRIDE`) does not turn the
 default off: under it commands stay confined.
 Where that sandbox cannot start (Windows, no user namespaces or no trusted `sandbox-exec`, a
@@ -959,8 +961,16 @@ confined command has no network access. It may read the workspace, the system di
 directory outside the workspace included (file metadata such as `stat` stays readable
 everywhere, subject to ordinary file permissions). The workspace grant comes last, so a workspace inside one of the excluded
 directories is still readable. `--sandbox workspace-write` may also write the workspace;
-`--sandbox read-only` may write only `/dev/null`. The workspace is resolved first and must
-not be `/`. The backend is used only after a probe shows on this host that both profiles
+`--sandbox read-only` may write only `/dev/null`. `/usr/bin/git` and the other developer
+shims load the selected developer directory, and a full Xcode is outside this list, so when
+the root-owned Command Line Tools exist (`/Library/Developer/CommandLineTools`) a confined
+command gets `DEVELOPER_DIR` set to them (chela#638; a `DEVELOPER_DIR` you set wins). The
+confined toolchain is then theirs, not Xcode's: `xcodebuild` and the iOS SDKs are not
+available to confined commands. Under `--sandbox read-only` a `git` that succeeds (exit 0)
+also prints `git: warning: confstr() failed…` and `git: error: couldn't create cache file
+'/tmp/xcrun_db-…'` on stderr; both lines are harmless. With only Xcode installed and selected,
+`git` still fails in a confined command: install the Command Line Tools. The workspace is
+resolved first and must not be `/`. The backend is used only after a probe shows on this host that both profiles
 confine (a read and a write outside the workspace are denied, the workspace reads and,
 for `workspace-write`, writes); the verdict is cached like the Linux one. The probe itself
 runs `sandbox-exec` with `/bin/sh` (and the `/bin` tools its script calls) on a scratch
