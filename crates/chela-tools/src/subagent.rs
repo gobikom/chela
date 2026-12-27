@@ -4518,7 +4518,9 @@ pub(crate) mod tests {
                     ContentBlock::ToolResult { tool_use_id, .. } => {
                         assert!(pending.remove(tool_use_id));
                     }
-                    ContentBlock::Text { .. } | ContentBlock::Reasoning { .. } => {}
+                    ContentBlock::Text { .. }
+                    | ContentBlock::Reasoning { .. }
+                    | ContentBlock::Image(_) => {}
                 }
             }
             assert!(

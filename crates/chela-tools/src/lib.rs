@@ -1923,6 +1923,8 @@ pub struct ChelaToolExecutor {
     /// chela#1142: the display of the call `execute` just ran, built from its complete
     /// pre-budget output; reset at every call, drained by `take_display`.
     last_display: Option<chela_context::ToolDisplay>,
+    /// chela#10: the images of the MCP call `execute` just ran; drained by `take_images`.
+    last_images: Vec<chela_context::session::ToolImage>,
     /// chela#43 P2-c2b: a subagent child's route to its parent; `None` leaves `msg_send`
     /// unavailable.
     mailbox: Option<msg_send::MailboxSender>,
@@ -2665,6 +2667,10 @@ impl ToolExecutor for ChelaToolExecutor {
         self.last_display.take()
     }
 
+    fn take_images(&mut self) -> Vec<chela_context::session::ToolImage> {
+        std::mem::take(&mut self.last_images)
+    }
+
     fn take_notices(&mut self) -> Vec<String> {
         let Some(ctx) = &self.subagents else {
             return Vec::new();
@@ -2695,6 +2701,7 @@ impl ToolExecutor for ChelaToolExecutor {
     fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError> {
         // chela#1142: a stub, an error or a skill never inherits an earlier call's display.
         self.last_display = None;
+        self.last_images.clear();
         if let Some(allowed) = &self.allowed_tools {
             if !allowed.contains(tool_name) {
                 return Err(ToolError::new(format!("tool `{tool_name}` is not enabled")));
@@ -2776,10 +2783,13 @@ impl ToolExecutor for ChelaToolExecutor {
                 // `rt.block_on()` panics with "Cannot start a runtime from
                 // within a runtime". The direct-API path (non-bridge) calls
                 // `execute` from sync code where this is a no-op.
-                let raw =
-                    tokio::task::block_in_place(|| rt.block_on(registry.call(tool_name, input)))
-                        .map_err(|e| ToolError::new(e.to_string()))?;
-                let raw = self.redact_if_needed(raw);
+                let output = tokio::task::block_in_place(|| {
+                    rt.block_on(registry.call_content(tool_name, input))
+                })
+                .map_err(|e| ToolError::new(e.to_string()))?;
+                // chela#10: the text (placeholders included) is redacted; the bytes are not.
+                self.last_images = mcp_tool_images(output.images);
+                let raw = self.redact_if_needed(output.text);
                 // chela#1142: the preview comes from the complete text, before the cut.
                 self.last_display = self.build_display(tool_name, &raw, "");
                 let max_chars = self.budgets.for_tool(tool_name);
@@ -4978,7 +4988,23 @@ fn merge_usage(accumulated: Option<TokenUsage>, incoming: &Usage) -> TokenUsage 
     }
 }
 
-fn convert_messages(messages: &[ConversationMessage]) -> Vec<InputMessage> {
+/// chela#10: `vision` — the model takes images; otherwise each image becomes a text note.
+/// chela#10: MCP images into session images; `ToolImage::new` re-checks the size bounds.
+fn mcp_tool_images(
+    images: Vec<chela_rpc::mcp::McpImage>,
+) -> Vec<chela_context::session::ToolImage> {
+    images
+        .into_iter()
+        .filter_map(|image| {
+            let kind = chela_context::session::ImageMediaType::from_mime(image.mime())?;
+            let len = image.decoded_len();
+            chela_context::session::ToolImage::new(kind, image.into_base64(), len)
+        })
+        .collect()
+}
+
+fn convert_messages(messages: &[ConversationMessage], vision: bool) -> Vec<InputMessage> {
+    let mut images = chela_providers::types::ImagePlan::new(messages, vision);
     messages
         .iter()
         .filter_map(|message| {
@@ -4986,10 +5012,13 @@ fn convert_messages(messages: &[ConversationMessage]) -> Vec<InputMessage> {
                 MessageRole::System | MessageRole::User | MessageRole::Tool => "user",
                 MessageRole::Assistant => "assistant",
             };
-            let content = message
-                .blocks
-                .iter()
-                .filter_map(|block| match block {
+            let mut content = Vec::new();
+            for block in &message.blocks {
+                let converted = match block {
+                    ContentBlock::Image(image) => {
+                        images.push_anthropic(&mut content, image);
+                        None
+                    }
                     // DeepSeek/OpenCode reasoning has no Anthropic wire form.
                     ContentBlock::Reasoning { .. } => None,
                     ContentBlock::Text { text } => Some(InputContentBlock::Text {
@@ -5015,8 +5044,9 @@ fn convert_messages(messages: &[ConversationMessage]) -> Vec<InputMessage> {
                         is_error: *is_error,
                         cache_control: None,
                     }),
-                })
-                .collect::<Vec<_>>();
+                };
+                content.extend(converted);
+            }
             (!content.is_empty()).then(|| InputMessage {
                 role: role.to_string(),
                 content,
@@ -5162,13 +5192,15 @@ fn openai_messages_for_request(
     request: &ApiRequest,
     system: Option<&str>,
     echo_reasoning: bool,
+    vision: bool,
 ) -> Vec<chela_providers::openai::OpenAIMessage> {
     let tail = request_tail_text(request);
-    chela_providers::openai::messages_to_openai(
+    chela_providers::openai::messages_to_openai_with_images(
         system,
         &request.messages,
         tail.as_deref(),
         echo_reasoning,
+        vision,
     )
 }
 
@@ -5254,7 +5286,13 @@ fn build_anthropic_request(
     let mut msg_request = MessageRequest {
         model: model.to_string(),
         max_tokens: max_output_tokens,
-        messages: convert_messages(&request.messages),
+        messages: convert_messages(
+            &request.messages,
+            chela_providers::types::supports_vision(
+                chela_providers::ProviderKind::Anthropic,
+                model,
+            ),
+        ),
         system,
         tools: (!tools.is_empty()).then_some(tools),
         tool_choice: (!allowed_tools.is_empty()).then_some(ToolChoice::Auto),
@@ -5638,8 +5676,12 @@ impl ApiClient for OpenAIRuntimeClient {
         let thinking = self
             .thinking_enabled()
             .then(|| serde_json::json!({"type": "enabled"}));
-        let openai_messages =
-            openai_messages_for_request(&request, system.as_deref(), thinking.is_some());
+        let openai_messages = openai_messages_for_request(
+            &request,
+            system.as_deref(),
+            thinking.is_some(),
+            chela_providers::types::supports_vision(kind, &wire_model),
+        );
         let chat_request = chela_providers::openai::OpenAIChatRequest {
             model: wire_model,
             messages: openai_messages,
@@ -5757,10 +5799,14 @@ impl ChatGptCodexRuntimeClient {
         let tail = request_tail_text(request);
         chela_providers::responses_api::ResponsesApiRequest {
             model: self.model.clone(),
-            input: chela_providers::responses_api::messages_to_responses_input(
+            input: chela_providers::responses_api::messages_to_responses_input_with_images(
                 system.as_deref(),
                 &request.messages,
                 tail.as_deref(),
+                chela_providers::types::supports_vision(
+                    chela_providers::ProviderKind::detect(&self.model),
+                    chela_providers::responses_api::wire_model(&self.model),
+                ),
             ),
             // `loop_config.max_output_tokens` is deliberately NOT mapped:
             // the subscription endpoint rejects `max_output_tokens` with
@@ -7772,7 +7818,7 @@ mod tests {
         assert_eq!(last_block["text"], serde_json::json!(wrapped), "anthropic");
 
         // OpenAI-compatible: the tail is the last message's string content.
-        let openai = super::openai_messages_for_request(&request, Some("sys"), false);
+        let openai = super::openai_messages_for_request(&request, Some("sys"), false, false);
         let last = openai.last().unwrap();
         assert_eq!(last.role, "user", "openai");
         assert_eq!(
@@ -9279,6 +9325,23 @@ mod tests {
         }
     }
 
+    /// chela#10: an MCP image joins its tool result for a vision model, a note otherwise.
+    #[test]
+    fn anthropic_conversion_puts_an_mcp_image_inside_its_tool_result() {
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ";
+        let raw = serde_json::json!({"content": [
+            {"type": "image", "mimeType": "image/png", "data": PNG}]});
+        let images = super::mcp_tool_images(chela_rpc::mcp::parse_tool_result(raw).unwrap().images);
+        let mut result = ConversationMessage::tool_result("t1", "mcp__s__shot", "shot", false);
+        result.attach_tool_images(images);
+        let messages = vec![result];
+        let sent = serde_json::to_value(convert_messages(&messages, true)).unwrap();
+        assert_eq!(sent[0]["content"][0]["content"][1]["source"]["data"], PNG);
+        let blind = serde_json::to_string(&convert_messages(&messages, false)).unwrap();
+        assert!(!blind.contains(PNG), "{blind}");
+        assert!(blind.contains(chela_providers::types::IMAGE_NOT_SUPPORTED));
+    }
+
     /// DeepSeek reasoning has no Anthropic wire form: dropped, and a message left empty by it
     /// is omitted rather than sent with no content.
     #[test]
@@ -9296,7 +9359,7 @@ mod tests {
                 text: "only reasoning".to_string(),
             }]),
         ];
-        let converted = convert_messages(&messages);
+        let converted = convert_messages(&messages, false);
         assert_eq!(converted.len(), 1);
         assert_eq!(converted[0].content.len(), 1);
         assert!(!serde_json::to_string(&converted[0].content)
@@ -9316,7 +9379,7 @@ mod tests {
             ConversationMessage::tool_result("t1", "read_file", "contents", false),
         ];
 
-        let converted = convert_messages(&messages);
+        let converted = convert_messages(&messages, false);
 
         assert_eq!(converted.len(), 3);
         assert_eq!(converted[0].role, "user");
@@ -9340,7 +9403,7 @@ mod tests {
                 "[plan] plan-1-a: the user cancelled the plan; stop executing its steps.",
             ),
         ];
-        let converted = convert_messages(&messages);
+        let converted = convert_messages(&messages, false);
         assert_eq!(converted.len(), 3);
         assert_eq!(
             (converted[1].role.as_str(), converted[1].content.len()),

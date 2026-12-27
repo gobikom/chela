@@ -568,8 +568,23 @@ pub fn messages_to_openai(
     task_state: Option<&str>,
     echo_reasoning: bool,
 ) -> Vec<OpenAIMessage> {
+    messages_to_openai_with_images(system, messages, task_state, echo_reasoning, false)
+}
+
+/// chela#10: [`messages_to_openai`] for a model that may take images (`vision`). A tool
+/// message cannot carry one, so a run of tool messages is followed by one user message
+/// holding their images; a note takes the place of an image that is not sent.
+pub fn messages_to_openai_with_images(
+    system: Option<&str>,
+    messages: &[chela_context::ConversationMessage],
+    task_state: Option<&str>,
+    echo_reasoning: bool,
+    vision: bool,
+) -> Vec<OpenAIMessage> {
     let mut result = Vec::new();
     let loop_start = chela_context::echoed_reasoning_start(messages);
+    let mut plan = crate::types::ImagePlan::new(messages, vision);
+    let mut images: Vec<Value> = Vec::new();
 
     if let Some(sys) = system {
         result.push(OpenAIMessage {
@@ -580,6 +595,9 @@ pub fn messages_to_openai(
     }
 
     for (index, msg) in messages.iter().enumerate() {
+        if msg.role != chela_context::MessageRole::Tool {
+            flush_tool_images(&mut result, &mut images);
+        }
         match msg.role {
             chela_context::MessageRole::User => {
                 let text: String = msg
@@ -625,7 +643,8 @@ pub fn messages_to_openai(
                                 },
                             });
                         }
-                        chela_context::ContentBlock::ToolResult { .. } => {}
+                        chela_context::ContentBlock::ToolResult { .. }
+                        | chela_context::ContentBlock::Image(_) => {}
                     }
                 }
 
@@ -648,23 +667,38 @@ pub fn messages_to_openai(
             chela_context::MessageRole::System => {}
             chela_context::MessageRole::Tool => {
                 for block in &msg.blocks {
-                    if let chela_context::ContentBlock::ToolResult {
-                        tool_use_id,
-                        output,
-                        ..
-                    } = block
-                    {
-                        result.push(OpenAIMessage {
+                    match block {
+                        chela_context::ContentBlock::ToolResult {
+                            tool_use_id,
+                            output,
+                            ..
+                        } => result.push(OpenAIMessage {
                             role: "tool".to_string(),
                             content: Some(Value::String(output.clone())),
                             tool_call_id: Some(tool_use_id.clone()),
                             ..Default::default()
-                        });
+                        }),
+                        chela_context::ContentBlock::Image(image) => match plan.next(image) {
+                            Ok(image) => images.push(serde_json::json!({
+                                "type": "image_url",
+                                "image_url": { "url": image.data_url() },
+                            })),
+                            Err(note) => {
+                                if let Some(Value::String(text)) =
+                                    result.last_mut().and_then(|m| m.content.as_mut())
+                                {
+                                    text.push('\n');
+                                    text.push_str(note);
+                                }
+                            }
+                        },
+                        _ => {}
                     }
                 }
             }
         }
     }
+    flush_tool_images(&mut result, &mut images);
 
     // chela#862: send state after the full conversation, not inside the cached prefix.
     if let Some(state) = task_state {
@@ -676,6 +710,23 @@ pub fn messages_to_openai(
     }
     result
 }
+
+/// chela#10: the images of the tool messages just written, as one user message.
+fn flush_tool_images(result: &mut Vec<OpenAIMessage>, images: &mut Vec<Value>) {
+    if images.is_empty() {
+        return;
+    }
+    let mut content = vec![serde_json::json!({ "type": "text", "text": TOOL_IMAGES_LABEL })];
+    content.append(images);
+    result.push(OpenAIMessage {
+        role: "user".to_string(),
+        content: Some(Value::Array(content)),
+        ..Default::default()
+    });
+}
+
+/// chela#10: heads the user message that carries tool images (OpenAI, Responses).
+pub const TOOL_IMAGES_LABEL: &str = "Images returned by the tool results above:";
 
 /// Convert OpenAI stream chunks to AssistantEvents.
 fn openai_chunks_to_events(chunks: Vec<OpenAIStreamChunk>) -> (Vec<AssistantEvent>, bool) {

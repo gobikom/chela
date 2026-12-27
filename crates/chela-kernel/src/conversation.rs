@@ -941,6 +941,12 @@ pub trait ToolExecutor {
         None
     }
 
+    /// chela#10: the images of the call `execute`/`execute_call` just ran (drained once).
+    /// Only an MCP tool returns any; they never reach the observer, only the session.
+    fn take_images(&mut self) -> Vec<chela_context::session::ToolImage> {
+        Vec::new()
+    }
+
     /// chela#1378: redact a line for a terminal/stderr display with the registered
     /// secret set. The default is the identity — executors with no secrets have none.
     /// The skill-prepare failure line prints a model-supplied name, which can carry a
@@ -3195,6 +3201,9 @@ pub struct ConversationRuntime<C, T> {
     /// chela#288: kernel-internal MCP handle for memory recall/learn. Separate
     /// from tool_executor's McpRegistry (which serves model tool dispatch).
     memory_mcp: Option<chela_rpc::McpRegistry>,
+    /// chela#10: the images of the last tracked call, with its call id; attached only to
+    /// that call's result.
+    call_images: Option<(String, Vec<chela_context::session::ToolImage>)>,
     /// chela#288: tokio runtime for memory MCP calls. Stored here because
     /// the main binary is sync (no #[tokio::main]), so Handle::current() panics.
     memory_runtime: Option<tokio::runtime::Runtime>,
@@ -3468,6 +3477,7 @@ where
             verify_attempt_count: 0,
             memory_config: crate::config::MemoryConfig::default(),
             memory_mcp: None,
+            call_images: None,
             memory_runtime: None,
             memory_warned_servers: HashSet::new(),
             max_retries: 2,
@@ -3940,6 +3950,8 @@ where
             Some(id) => self.tool_executor.execute_call(id, tool, input),
             None => self.tool_executor.execute(tool, input),
         };
+        // chela#10: a replay never enters the model's context, nor do its images.
+        drop(self.tool_executor.take_images());
         match result {
             Ok(output) => ApprovedOutcome::Ran { ok: true, output },
             Err(error) => ApprovedOutcome::Ran {
@@ -4321,6 +4333,7 @@ where
             return Err(ToolError::new(INTERRUPT_NOT_STARTED));
         }
         let result = self.tool_executor.execute_call(call_id, tool_name, input);
+        self.call_images = Some((call_id.to_string(), self.tool_executor.take_images()));
         if let Some(display) = self.tool_executor.take_display() {
             self.observer.on_tool_display(call_id, &display);
         }
@@ -7515,7 +7528,9 @@ where
                         self.observer.on_tool_call(id, name, input);
                     }
                     // Reasoning is echoed to the provider only; no observer sees it.
-                    ContentBlock::Reasoning { .. } | ContentBlock::ToolResult { .. } => {}
+                    ContentBlock::Reasoning { .. }
+                    | ContentBlock::ToolResult { .. }
+                    | ContentBlock::Image(_) => {}
                 }
             }
 
@@ -8142,6 +8157,18 @@ where
                     }
                 }
 
+                // chela#10: only the images of this result's own tracked call; anything else
+                // pending (a batch, an untracked call) is dropped here.
+                let images = match (self.call_images.take(), result_message.blocks.first()) {
+                    (Some((id, images)), Some(ContentBlock::ToolResult { tool_use_id, .. }))
+                        if *tool_use_id == id =>
+                    {
+                        images
+                    }
+                    _ => Vec::new(),
+                };
+                drop(self.tool_executor.take_images());
+                result_message.attach_tool_images(images);
                 self.session.push(result_message.clone());
                 tool_results.push(result_message);
             }

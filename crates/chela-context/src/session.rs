@@ -51,6 +51,114 @@ pub enum ContentBlock {
         output: String,
         is_error: bool,
     },
+    /// chela#10: an image a tool returned, after the `ToolResult` of the same message.
+    /// Held in memory only: never persisted, searched or shown (the result's `output` text
+    /// carries its placeholder), and sent only to a provider that takes images.
+    Image(ToolImage),
+}
+
+/// chela#10: an image format a tool result may carry. Anything else never becomes an image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageMediaType {
+    Png,
+    Jpeg,
+    Gif,
+    Webp,
+}
+
+impl ImageMediaType {
+    /// The allowlisted MIME type, ASCII case-insensitive; `None` for any other.
+    #[must_use]
+    pub fn from_mime(mime: &str) -> Option<Self> {
+        [Self::Png, Self::Jpeg, Self::Gif, Self::Webp]
+            .into_iter()
+            .find(|kind| kind.mime().eq_ignore_ascii_case(mime))
+    }
+
+    #[must_use]
+    pub fn mime(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Gif => "image/gif",
+            Self::Webp => "image/webp",
+        }
+    }
+
+    #[must_use]
+    pub fn short(self) -> &'static str {
+        &self.mime()["image/".len()..]
+    }
+}
+
+/// chela#10 (decision B): a validated tool image, at most [`ToolImage::MAX_BYTES`] decoded.
+/// The bytes stay base64 and are never redacted (documented). `Debug` prints only the
+/// placeholder, so a logged message never carries them.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ToolImage {
+    media_type: ImageMediaType,
+    base64: String,
+    decoded_len: usize,
+}
+
+impl ToolImage {
+    /// The per-image cap on the decoded size: 5 MB.
+    pub const MAX_BYTES: usize = 5 * 1024 * 1024;
+    /// The longest base64 text a [`Self::MAX_BYTES`] image can need.
+    pub const MAX_BASE64_LEN: usize = Self::MAX_BYTES.div_ceil(3) * 4;
+
+    /// Wrap base64 the caller has validated (`chela_rpc::mcp` does). `None` when the sizes
+    /// break the cap or disagree with each other: a cheap guard, not a re-validation.
+    #[must_use]
+    pub fn new(media_type: ImageMediaType, base64: String, decoded_len: usize) -> Option<Self> {
+        let fits = decoded_len <= Self::MAX_BYTES
+            && base64.len() <= Self::MAX_BASE64_LEN
+            && base64.len() == decoded_len.div_ceil(3) * 4;
+        fits.then_some(Self {
+            media_type,
+            base64,
+            decoded_len,
+        })
+    }
+
+    #[must_use]
+    pub fn media_type(&self) -> ImageMediaType {
+        self.media_type
+    }
+
+    #[must_use]
+    pub fn base64(&self) -> &str {
+        &self.base64
+    }
+
+    #[must_use]
+    pub fn decoded_len(&self) -> usize {
+        self.decoded_len
+    }
+
+    /// `data:` URL for the OpenAI-style wire formats.
+    #[must_use]
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.media_type.mime(), self.base64)
+    }
+
+    /// The text that stands for this image everywhere outside a vision request.
+    #[must_use]
+    pub fn placeholder(&self) -> String {
+        image_placeholder(self.media_type, self.decoded_len)
+    }
+}
+
+/// `[image: png, N bytes]` — the one spelling of an image in text.
+#[must_use]
+pub fn image_placeholder(media_type: ImageMediaType, decoded_len: usize) -> String {
+    format!("[image: {}, {decoded_len} bytes]", media_type.short())
+}
+
+impl std::fmt::Debug for ToolImage {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.placeholder())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -449,6 +557,21 @@ impl ConversationMessage {
         }
     }
 
+    /// chela#10: put a tool's images after its result. An error result drops them: the model
+    /// reads the error, and nothing is kept for a later message to pick up.
+    pub fn attach_tool_images(&mut self, images: Vec<ToolImage>) {
+        if matches!(
+            self.blocks.first(),
+            Some(ContentBlock::ToolResult {
+                is_error: false,
+                ..
+            })
+        ) {
+            self.blocks
+                .extend(images.into_iter().map(ContentBlock::Image));
+        }
+    }
+
     /// Flat plain-text projection of every block, newline-joined.
     ///
     /// This is the value persisted as the `content` column and is the column a
@@ -485,7 +608,14 @@ impl ConversationMessage {
         );
         object.insert(
             "blocks".to_string(),
-            JsonValue::Array(self.blocks.iter().map(ContentBlock::to_json).collect()),
+            // chela#10: an image is never written; the result's output holds its placeholder.
+            JsonValue::Array(
+                self.blocks
+                    .iter()
+                    .filter(|block| !matches!(block, ContentBlock::Image(_)))
+                    .map(ContentBlock::to_json)
+                    .collect(),
+            ),
         );
         // Denormalised plain-text column: derived from `blocks`, written for
         // FTS5-readiness, ignored on load.
@@ -576,6 +706,7 @@ impl ContentBlock {
             Self::ToolResult {
                 tool_name, output, ..
             } => format!("{tool_name} {output}"),
+            Self::Image(_) => String::new(),
         }
     }
 
@@ -623,6 +754,11 @@ impl ContentBlock {
                 );
                 object.insert("output".to_string(), JsonValue::String(output.clone()));
                 object.insert("is_error".to_string(), JsonValue::Bool(*is_error));
+            }
+            // Not reached from `ConversationMessage::to_json`; never the bytes in any case.
+            Self::Image(image) => {
+                object.insert("type".to_string(), JsonValue::String("text".to_string()));
+                object.insert("text".to_string(), JsonValue::String(image.placeholder()));
             }
         }
         JsonValue::Object(object)
@@ -1807,5 +1943,71 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUg==";
+
+    fn png() -> ToolImage {
+        ToolImage::new(ImageMediaType::Png, PNG.to_string(), 16).unwrap()
+    }
+
+    #[test]
+    fn new_refuses_sizes_over_the_cap_or_out_of_step() {
+        let cap = ToolImage::MAX_BYTES;
+        let at_cap = "A".repeat(ToolImage::MAX_BASE64_LEN);
+        assert!(ToolImage::new(ImageMediaType::Png, at_cap.clone(), cap).is_some());
+        assert!(ToolImage::new(ImageMediaType::Png, at_cap, cap + 1).is_none());
+        assert!(ToolImage::new(ImageMediaType::Png, PNG.to_string(), 15).is_none());
+        assert!(ToolImage::new(ImageMediaType::Png, PNG.to_string(), 18).is_some());
+    }
+
+    #[test]
+    fn media_types_are_an_allowlist() {
+        assert_eq!(
+            ImageMediaType::from_mime("IMAGE/WEBP"),
+            Some(ImageMediaType::Webp)
+        );
+        assert_eq!(ImageMediaType::from_mime("image/svg+xml"), None);
+        assert_eq!(ImageMediaType::Jpeg.short(), "jpeg");
+    }
+
+    #[test]
+    fn an_image_is_never_written_shown_or_debug_printed() {
+        let mut message = ConversationMessage::tool_result("t1", "mcp__s__shot", "x", false);
+        message.attach_tool_images(vec![png()]);
+        assert!(matches!(message.blocks[1], ContentBlock::Image(_)));
+        let json = message.to_json().render();
+        assert!(!json.contains(PNG), "{json}");
+        assert_eq!(message.plain_text(), "mcp__s__shot x");
+        assert!(!format!("{message:?}").contains(PNG));
+        let loaded = ConversationMessage::from_json(&JsonValue::parse(&json).unwrap()).unwrap();
+        assert_eq!(loaded.blocks.len(), 1);
+        let block = ContentBlock::Image(png()).to_json().render();
+        assert!(block.contains("[image: png, 16 bytes]") && !block.contains(PNG));
+        assert_eq!(png().data_url(), format!("data:image/png;base64,{PNG}"));
+    }
+
+    #[test]
+    fn an_image_is_dropped_with_its_unmatched_result() {
+        let mut orphan = ConversationMessage::tool_result("gone", "mcp__s__shot", "x", false);
+        orphan.attach_tool_images(vec![png()]);
+        let mut messages = vec![orphan];
+        assert_eq!(crate::compaction::drop_unmatched_results(&mut messages), 1);
+        assert!(messages.is_empty(), "{messages:?}");
+    }
+
+    #[test]
+    fn an_error_result_takes_no_images() {
+        let mut message = ConversationMessage::tool_result("t1", "mcp__s__shot", "x", true);
+        message.attach_tool_images(vec![png()]);
+        assert_eq!(message.blocks.len(), 1);
+        let mut text = ConversationMessage::user_text("hi");
+        text.attach_tool_images(vec![png()]);
+        assert_eq!(text.blocks.len(), 1);
     }
 }
