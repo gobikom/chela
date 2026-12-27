@@ -808,6 +808,29 @@ Keep secrets in `env`, not arguments, and keep config and backups private. Edits
 | 2 | Invalid flags or configuration; the edit was refused, including a file-identity refusal. Token-file errors identify the path and cause (E11); values starting with `-` are invalid for `--command`, `--url`, and `--auth-token-file` (E13). |
 | 3 | Config path, lock, concurrent edit, or I/O failure. If directory sync fails after rename, the edit is committed but not confirmed durable: stderr says `config.json updated, but directory sync failed`. |
 
+## Skills on/off (`chela skills`, chela#45)
+
+`chela skills list [--json]` lists the skills found from the current directory (`.claude/commands` and
+`.claude/skills`, up to the repository root) with `enabled`, `source` (`project_commands` or
+`project_skills`) and `location` (`cwd` or `parent`), the built-in skills, and `disabled_unknown`
+(names on the list that no skill here carries). `chela skills disable NAME` and `enable NAME` switch
+one skill off or on; `--json` prints exactly one JSON line, and a failure prints
+`{"ok":false,"error":"<code>"}` plus one fixed stderr line, never a path or skill text.
+
+The switch is the top-level `disabled_skills` array in `config.json` (at most 256 names). It is **global
+by name**, not per project (JSON says `"scope":"global"`), and skill files are never edited. A disabled
+name is refused by the `skill` tool (`skill disabled: NAME`) and does not fall back to a built-in skill
+of the same name or alias (for example `prp-core:prp-plan`). A chela older than this key ignores it and
+keeps every skill on. Built-in skills cannot be disabled; `enable` removes a stale built-in entry from a
+hand-edited list. A skill whose name `list` hides (not a plain shape, or key-shaped) cannot be toggled.
+Running sessions are unaffected.
+
+| Exit | Codes |
+| --- | --- |
+| 1 | `not_found` (disable of a name not found here; enable of a name neither found nor listed), `not_toggleable`, `too_many` (the list already holds 256 names). |
+| 2 | `usage`, `invalid_name`. |
+| 3 | `invalid_config`, `config_locked`, `config_changed`, `io_error`, `home_unresolved`, `cwd_unresolved`. |
+
 ## Model registry (agent-devops#1348)
 
 `--model`, `--fallback`, and interactive `/model <name>` accept registry aliases;

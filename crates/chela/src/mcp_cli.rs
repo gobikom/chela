@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 
 const USAGE: &str = "Usage: chela mcp list [--json [--show-paths]] | add NAME [options] | remove NAME | check | enable NAME [--json] | disable NAME [--json] | test NAME [--json]\nadd file identity: --auth-token-file-id DEV:INO (with --auth-token-file) and --env-file-id DEV:INO (with --env-file), decimal st_dev:st_ino; every path component is opened without following symlinks and a non-regular file or an identity mismatch is refused (exit 2)";
 type Failure = (u8, String);
+/// The two messages `chela skills` maps to `config_locked` and `config_changed` (chela#45).
+pub(crate) const LOCKED: &str = "config.json is locked";
+pub(crate) const CHANGED: &str = "config.json changed during edit, nothing written";
 
 fn usage(message: &str) -> Failure {
     (2, message.into())
@@ -427,7 +430,7 @@ fn validate(home: &Path, value: &Value) -> Result<ChelaConfig, Failure> {
     Ok(config)
 }
 
-fn read_config(home: &Path) -> Result<ChelaConfig, Failure> {
+pub(crate) fn read_config(home: &Path) -> Result<ChelaConfig, Failure> {
     let snapshot = snapshot(&home.join("config.json")).map_err(snapshot_failure)?;
     let bytes = snapshot.as_ref().map_or(&[][..], |s| s.bytes.as_slice());
     validate(home, &parse_config(bytes)?)
@@ -773,17 +776,74 @@ fn edit_in(
     let unknown = || (1, "error: unknown server".into());
     let add = matches!(action, Edit::Add(..));
     let unchanged = |op, e: io::Error| before_rename(op, &e, None);
-    if add {
-        fs::create_dir_all(home).map_err(|e| unchanged("create config directory", e))?;
-    } else if !home
-        .try_exists()
-        .map_err(|e| unchanged("stat config directory", e))?
+    if !add
+        && !home
+            .try_exists()
+            .map_err(|e| unchanged("stat config directory", e))?
     {
         return Err(if matches!(action, Edit::Toggle(_)) {
             unknown()
         } else {
             usage("server does not exist")
         });
+    }
+    edit_config_hooked(home, add, before_compare, |object| {
+        let servers = object
+            .entry("mcp_servers")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| usage("mcp_servers must be an object"))?;
+        match action {
+            Edit::Add(entry, replace) => {
+                if !replace && servers.contains_key(name) {
+                    return Err(usage("server already exists; pass --replace"));
+                }
+                servers.insert(name.into(), entry);
+            }
+            Edit::Remove => {
+                if servers.remove(name).is_none() {
+                    return Err(usage("server does not exist"));
+                }
+            }
+            Edit::Toggle(enabled) => {
+                let entry = servers.get_mut(name).ok_or_else(unknown)?;
+                let entry = entry
+                    .as_object_mut()
+                    .ok_or_else(|| (1, "error: invalid server config".into()))?;
+                let current = match entry.get("autoload") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::Bool(state)) => *state,
+                    Some(_) => return Err((1, "error: invalid server config".into())),
+                };
+                if current == enabled {
+                    return Ok(false);
+                }
+                entry.insert("autoload".into(), json!(enabled));
+            }
+        }
+        Ok(true)
+    })
+}
+
+/// chela#45: the shared config.json editor (lock, snapshot, re-check, backup, atomic write,
+/// directory sync). `mutate` edits the top-level object and returns whether it changed
+/// anything; an unchanged result is validated and written nowhere. Creates `home` if missing.
+pub(crate) fn edit_config(
+    home: &Path,
+    mutate: impl FnOnce(&mut serde_json::Map<String, Value>) -> Result<bool, Failure>,
+) -> Result<bool, Failure> {
+    edit_config_hooked(home, true, || {}, mutate)
+}
+
+pub(crate) fn edit_config_hooked(
+    home: &Path,
+    create_home: bool,
+    before_compare: impl FnOnce(),
+    mutate: impl FnOnce(&mut serde_json::Map<String, Value>) -> Result<bool, Failure>,
+) -> Result<bool, Failure> {
+    let unchanged = |op, e: io::Error| before_rename(op, &e, None);
+    if create_home {
+        fs::create_dir_all(home).map_err(|e| unchanged("create config directory", e))?;
     }
     let _lock = lock(home)?;
     let path = home.join("config.json");
@@ -792,39 +852,9 @@ fn edit_in(
     let object = value
         .as_object_mut()
         .ok_or_else(|| usage("config.json must be an object"))?;
-    let servers = object
-        .entry("mcp_servers")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or_else(|| usage("mcp_servers must be an object"))?;
-    match action {
-        Edit::Add(entry, replace) => {
-            if !replace && servers.contains_key(name) {
-                return Err(usage("server already exists; pass --replace"));
-            }
-            servers.insert(name.into(), entry);
-        }
-        Edit::Remove => {
-            if servers.remove(name).is_none() {
-                return Err(usage("server does not exist"));
-            }
-        }
-        Edit::Toggle(enabled) => {
-            let entry = servers.get_mut(name).ok_or_else(unknown)?;
-            let entry = entry
-                .as_object_mut()
-                .ok_or_else(|| (1, "error: invalid server config".into()))?;
-            let current = match entry.get("autoload") {
-                None | Some(Value::Null) => true,
-                Some(Value::Bool(state)) => *state,
-                Some(_) => return Err((1, "error: invalid server config".into())),
-            };
-            if current == enabled {
-                validate(home, &value)?;
-                return Ok(false);
-            }
-            entry.insert("autoload".into(), json!(enabled));
-        }
+    if !mutate(object)? {
+        validate(home, &value)?;
+        return Ok(false);
     }
     validate(home, &value)?;
     let backup = old
@@ -850,7 +880,7 @@ fn edit_in(
     before_compare();
     let now = snapshot(&path).map_err(|(_, e)| failed("re-verify before commit", e))?;
     if now.map(|s| s.stamp) != old.map(|s| s.stamp) {
-        return Err((3, "config.json changed during edit, nothing written".into()));
+        return Err((3, CHANGED.into()));
     }
     temp.persist(path)
         .map_err(|e| failed("rename temporary file", e.error))?;
@@ -895,7 +925,7 @@ fn lock(home: &Path) -> Result<File, Failure> {
             Err(std::fs::TryLockError::WouldBlock) => {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
-                    return Err((3, "config.json is locked".into()));
+                    return Err((3, LOCKED.into()));
                 }
                 std::thread::sleep(left.min(Duration::from_millis(25)));
             }
@@ -1025,7 +1055,7 @@ mod tests {
             || {},
         )
         .unwrap_err();
-        assert_eq!(error, (3, "config.json is locked".into()));
+        assert_eq!(error, (3, LOCKED.into()));
         assert!(start.elapsed() >= Duration::from_secs(5));
         assert_eq!(fs::read_dir(home).unwrap().count(), 1);
     }

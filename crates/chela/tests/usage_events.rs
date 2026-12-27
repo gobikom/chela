@@ -2328,6 +2328,51 @@ fn process_start_bash_is_off_for_a_child_of_an_attended_parent_with_an_override(
     }
 }
 
+/// chela#45: a name on `disabled_skills` in config.json is gone from the `process_start` skill
+/// list, and the count no longer includes it.
+#[test]
+fn process_start_omits_a_disabled_skill() {
+    let sandbox = tempfile::tempdir().expect("create sandbox");
+    let root = sandbox.path().canonicalize().expect("resolve sandbox");
+    for dir in ["home", "chela-home", "tmp", "cwd/.claude/commands"] {
+        std::fs::create_dir_all(root.join(dir)).expect("create fixture directory");
+    }
+    for name in ["keep", "gone"] {
+        std::fs::write(
+            root.join(format!("cwd/.claude/commands/{name}.md")),
+            "---\ndescription: d\n---\nbody\n",
+        )
+        .expect("write skill fixture");
+    }
+    std::fs::write(
+        root.join("chela-home/config.json"),
+        r#"{"disabled_skills":["gone"]}"#,
+    )
+    .expect("write config");
+    let (stdout, stderr, code) = run_prepared(
+        &root,
+        MODEL,
+        "t45-disabled",
+        vec![text(CACHED)],
+        &["-p", "hi"],
+        "",
+    );
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    let wire = stdout
+        .lines()
+        .find(|line| line.contains("\"type\":\"process_start\""))
+        .unwrap_or_else(|| panic!("missing process_start: {stdout}\n{stderr}"));
+    let start: Value = serde_json::from_str(wire).expect("process_start");
+    let names: Vec<&str> = start["skills"]
+        .as_array()
+        .expect("skills")
+        .iter()
+        .map(|row| row["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["keep"], "{wire}");
+    assert_eq!(start["skill_count"], 1, "{wire}");
+}
+
 /// chela#466: text from definition files, on the wire of a one-shot run. A name with a key shape
 /// (the same patterns as for a description) is not listed; a description is one clean line, redacted
 /// and at most 200 characters; no definition file path or body.

@@ -2491,6 +2491,14 @@ impl ChelaToolExecutor {
         skill_name: &str,
         value: &Value,
     ) -> Result<SkillExecution, ToolError> {
+        // chela#45: a disabled name must not fall back to a built-in of the same name.
+        if self
+            .skill_registry
+            .as_ref()
+            .is_some_and(|r| r.is_disabled(skill_name))
+        {
+            return Err(ToolError::new(format!("skill disabled: {skill_name}")));
+        }
         let content =
             chela_kernel::builtin_skills::resolve_builtin(skill_name).ok_or_else(|| {
                 let mut available = self
@@ -12573,6 +12581,32 @@ mod tests {
             .prepare_skill(r#"{"skill":"plan"}"#)
             .expect("plan resolves");
         assert_eq!(prepared.raw_content, "CUSTOM PLAN SKILL BODY");
+        drop(guard);
+    }
+
+    #[test]
+    fn disabled_skill_does_not_fall_back_to_a_builtin() {
+        // chela#45: `prp-core:prp-plan` is an alias of the built-in plan; once disabled it
+        // is refused by name, never answered with the built-in text.
+        let guard = tempfile::Builder::new()
+            .prefix("chela-disabled-skill-")
+            .tempdir()
+            .expect("tempdir");
+        let dir = guard.path().to_path_buf();
+        let commands = dir.join(".claude").join("commands").join("prp-core");
+        std::fs::create_dir_all(&commands).expect("mkdir");
+        std::fs::write(dir.join(".git"), "gitdir: x\n").expect("write .git");
+        std::fs::write(commands.join("prp-plan.md"), "FS PLAN BODY").expect("write");
+        let off = std::collections::BTreeSet::from(["prp-core:prp-plan".to_string()]);
+        let reg = chela_kernel::SkillRegistry::discover(&dir).without(&off);
+        let exec = ChelaToolExecutor::new().with_skill_registry(reg);
+        let Err(err) = exec.prepare_skill(r#"{"skill":"prp-core:prp-plan"}"#) else {
+            panic!("a disabled skill is refused");
+        };
+        assert!(err
+            .to_string()
+            .contains("skill disabled: prp-core:prp-plan"));
+        assert!(exec.prepare_skill(r#"{"skill":"plan"}"#).is_ok());
         drop(guard);
     }
 
