@@ -119,6 +119,8 @@ impl MessageRequest {
                                         &["content", "text", "output", "result"],
                                     );
                                 }
+                                // chela#10 decision B: image bytes are never redacted.
+                                ToolResultContentBlock::Image { .. } => {}
                             }
                         }
                     }
@@ -193,8 +195,179 @@ pub enum InputContentBlock {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolResultContentBlock {
-    Text { text: String },
-    Json { value: Value },
+    Text {
+        text: String,
+    },
+    Json {
+        value: Value,
+    },
+    /// chela#10: Anthropic's tool-result image, sent only to a vision model.
+    Image {
+        source: ImageSource,
+    },
+}
+
+/// chela#10: Anthropic `{"type":"base64","media_type":…,"data":…}`. `Debug` omits the bytes.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageSource {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub media_type: String,
+    pub data: String,
+}
+
+impl std::fmt::Debug for ImageSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ImageSource({}, {} base64 chars)",
+            self.media_type,
+            self.data.len()
+        )
+    }
+}
+
+/// chela#10: whether `wire_model` of `kind` takes image input. An allowlist of exact model
+/// ids (a dated snapshot `-YYYY-MM-DD` of one counts as it): no prefix match, so a text-only
+/// sibling such as `o3-mini` or `gpt-4o-audio-preview` is never let through (review r616 I1).
+/// Claude is the one family rule, with the text-only generations excluded. A model not named
+/// here gets a text note in place of each image, never the bytes.
+#[must_use]
+pub fn supports_vision(kind: crate::ProviderKind, wire_model: &str) -> bool {
+    use crate::ProviderKind as K;
+    const OPENAI: [&str; 9] = [
+        "gpt-4o",
+        "gpt-4o-mini",
+        "gpt-4.1",
+        "gpt-4.1-mini",
+        "gpt-4.1-nano",
+        "gpt-5",
+        "gpt-5-mini",
+        "gpt-5-nano",
+        "o3",
+    ];
+    const OPENAI_MORE: [&str; 2] = ["o3-pro", "o4-mini"];
+    let model = wire_model.strip_suffix("[1m]").unwrap_or(wire_model);
+    let listed = |ids: &[&str]| ids.iter().any(|id| is_snapshot_of(model, id));
+    match kind {
+        K::Anthropic => {
+            model.starts_with("claude-")
+                && !["claude-1", "claude-2", "claude-instant"]
+                    .iter()
+                    .any(|old| model.starts_with(old))
+        }
+        K::OpenAI => listed(&OPENAI) || listed(&OPENAI_MORE) || is_gpt5_point(model),
+        K::ChatGptCodex => listed(&["gpt-5", "gpt-5-codex"]) || is_gpt5_point(model),
+        K::GLM | K::Grok | K::DeepSeek | K::OpenCode => false,
+    }
+}
+
+/// `model` is `id` itself or its dated snapshot `id-YYYY-MM-DD`.
+fn is_snapshot_of(model: &str, id: &str) -> bool {
+    model.strip_prefix(id).is_some_and(|rest| {
+        rest.is_empty()
+            || (rest.len() == 11
+                && rest.bytes().enumerate().all(|(i, b)| {
+                    if matches!(i, 0 | 5 | 8) {
+                        b == b'-'
+                    } else {
+                        b.is_ascii_digit()
+                    }
+                }))
+    })
+}
+
+/// A GPT-5 point release, `gpt-5.N` (digits only), as the Codex route serves them.
+fn is_gpt5_point(model: &str) -> bool {
+    model
+        .strip_prefix("gpt-5.")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// chela#10: a request carries at most this many images, newest first...
+pub const MAX_REQUEST_IMAGES: usize = 20;
+/// ...and at most this many decoded image bytes, so history images cannot push a request
+/// past the providers' body limits (Anthropic: 32 MB).
+pub const MAX_REQUEST_IMAGE_BYTES: usize = 15 * 1024 * 1024;
+/// Stands for an image a model without image input would have been sent.
+pub const IMAGE_NOT_SUPPORTED: &str = "[image not shown: this model does not take images]";
+/// Stands for an older image left out to keep the request within its image budget.
+pub const IMAGE_NOT_RESENT: &str = "[image not resent: over this request's image budget]";
+
+/// chela#10: which images of `messages` go on the wire. Serializers walk the image blocks
+/// in order and call [`Self::next`] once per block.
+pub struct ImagePlan {
+    send: Vec<bool>,
+    cursor: usize,
+    vision: bool,
+}
+
+impl ImagePlan {
+    #[must_use]
+    pub fn new(messages: &[chela_context::ConversationMessage], vision: bool) -> Self {
+        let images: Vec<usize> = messages
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .filter_map(|b| match b {
+                chela_context::ContentBlock::Image(image) => Some(image.decoded_len()),
+                _ => None,
+            })
+            .collect();
+        let mut send = vec![false; images.len()];
+        let (mut count, mut bytes) = (0, 0usize);
+        for (slot, len) in send.iter_mut().zip(&images).rev() {
+            if !vision || count == MAX_REQUEST_IMAGES {
+                break;
+            }
+            if bytes.saturating_add(*len) <= MAX_REQUEST_IMAGE_BYTES {
+                *slot = true;
+                count += 1;
+                bytes += len;
+            }
+        }
+        Self {
+            send,
+            cursor: 0,
+            vision,
+        }
+    }
+
+    /// The next image block: `Ok` to send it, `Err(note)` for the text that replaces it.
+    pub fn next<'a>(
+        &mut self,
+        image: &'a chela_context::session::ToolImage,
+    ) -> Result<&'a chela_context::session::ToolImage, &'static str> {
+        let send = self.send.get(self.cursor).copied().unwrap_or(false);
+        self.cursor += 1;
+        match (send, self.vision) {
+            (true, _) => Ok(image),
+            (false, false) => Err(IMAGE_NOT_SUPPORTED),
+            (false, true) => Err(IMAGE_NOT_RESENT),
+        }
+    }
+
+    /// Anthropic: the image (or its note) joins the last tool result of `content`.
+    pub fn push_anthropic(
+        &mut self,
+        content: &mut [InputContentBlock],
+        image: &chela_context::session::ToolImage,
+    ) {
+        let block = match self.next(image) {
+            Ok(image) => ToolResultContentBlock::Image {
+                source: ImageSource {
+                    kind: "base64".to_string(),
+                    media_type: image.media_type().mime().to_string(),
+                    data: image.base64().to_string(),
+                },
+            },
+            Err(note) => ToolResultContentBlock::Text {
+                text: note.to_string(),
+            },
+        };
+        if let Some(InputContentBlock::ToolResult { content, .. }) = content.last_mut() {
+            content.push(block);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -633,5 +806,228 @@ mod tests {
         let msg = InputMessage::user_text("plain");
         let json = serde_json::to_value(&msg.content[0]).unwrap();
         assert!(!json.as_object().unwrap().contains_key("cache_control"));
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use crate::ProviderKind as K;
+    use chela_context::session::{ImageMediaType, ToolImage};
+    use chela_context::{ContentBlock, ConversationMessage};
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUg==";
+
+    fn png() -> ToolImage {
+        ToolImage::new(ImageMediaType::Png, PNG.to_string(), 16).unwrap()
+    }
+
+    /// A user prompt, a call, and its result with `images` attached.
+    fn history(images: Vec<ToolImage>) -> Vec<ConversationMessage> {
+        let mut result = ConversationMessage::tool_result("t1", "mcp__s__shot", "shot", false);
+        result.attach_tool_images(images);
+        vec![
+            ConversationMessage::user_text("look"),
+            ConversationMessage::assistant(vec![ContentBlock::ToolUse {
+                id: "t1".into(),
+                name: "mcp__s__shot".into(),
+                input: "{}".into(),
+            }]),
+            result,
+        ]
+    }
+
+    #[test]
+    fn vision_is_an_allowlist_by_provider_and_model() {
+        for model in [
+            "claude-opus-5-5",
+            "claude-sonnet-4-5[1m]",
+            "claude-3-5-sonnet-20241022",
+        ] {
+            assert!(supports_vision(K::Anthropic, model), "{model}");
+        }
+        for model in [
+            "my-proxy-model",
+            "claude-2.1",
+            "claude-instant-1.2",
+            "claude-1",
+        ] {
+            assert!(!supports_vision(K::Anthropic, model), "{model}");
+        }
+        for model in [
+            "gpt-4o",
+            "gpt-4o-2024-08-06",
+            "gpt-4o-mini",
+            "gpt-4.1",
+            "gpt-4.1-mini",
+            "gpt-4.1-nano-2025-04-14",
+            "gpt-5",
+            "gpt-5-mini",
+            "gpt-5-nano",
+            "gpt-5.2",
+            "o3",
+            "o3-2025-04-16",
+            "o3-pro",
+            "o4-mini",
+        ] {
+            assert!(supports_vision(K::OpenAI, model), "{model}");
+        }
+        // Review r616 I1: the text-only siblings of every listed id, and look-alikes.
+        for model in [
+            "o3-mini",
+            "o3-mini-high",
+            "o3-mini-2025-01-31",
+            "o1",
+            "o1-mini",
+            "o1-preview",
+            "o4",
+            "o4-mini-high",
+            "gpt-4o-audio-preview",
+            "gpt-4o-search-preview",
+            "gpt-4o-realtime-preview",
+            "gpt-4o-mini-tts",
+            "gpt-4o-transcribe",
+            "gpt-4",
+            "gpt-4-turbo",
+            "gpt-3.5-turbo",
+            "gpt-4.1x",
+            "gpt-5-chat-latest",
+            "gpt-5.",
+            "gpt-5.x",
+            "gpt-5-2025-08-0",
+            "gpt-5x2025-08-07",
+            "o3-2025-04-1a",
+        ] {
+            assert!(!supports_vision(K::OpenAI, model), "{model}");
+        }
+        assert!(supports_vision(K::ChatGptCodex, "gpt-5.5"));
+        assert!(supports_vision(K::ChatGptCodex, "gpt-5-codex"));
+        assert!(!supports_vision(K::ChatGptCodex, "gpt-5-codex-mini"));
+        assert!(!supports_vision(K::ChatGptCodex, "o3-mini"));
+        for kind in [K::GLM, K::Grok, K::DeepSeek, K::OpenCode] {
+            assert!(!supports_vision(kind, "gpt-5"), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_plan_sends_the_newest_images_within_the_request_budget() {
+        let big = |n: usize| {
+            ToolImage::new(ImageMediaType::Png, "A".repeat(n.div_ceil(3) * 4), n).unwrap()
+        };
+        let five = ToolImage::MAX_BYTES;
+        let messages = history(vec![big(five), big(five), big(five), big(five), png()]);
+        let mut plan = ImagePlan::new(&messages, true);
+        let sent: Vec<bool> = (0..5).map(|_| plan.next(&png()).is_ok()).collect();
+        assert_eq!(sent, [false, false, true, true, true]);
+        assert_eq!(plan.next(&png()), Err(IMAGE_NOT_RESENT), "past the end");
+        let mut blind = ImagePlan::new(&messages, false);
+        assert_eq!(blind.next(&png()), Err(IMAGE_NOT_SUPPORTED));
+
+        // Review r616a L1: exactly the byte budget is still sent (`<=`, not `<`).
+        let exact = history(vec![big(five), big(five), big(five)]);
+        assert_eq!(3 * five, MAX_REQUEST_IMAGE_BYTES);
+        let mut plan = ImagePlan::new(&exact, true);
+        assert!((0..3).all(|_| plan.next(&png()).is_ok()));
+
+        let many = history((0..MAX_REQUEST_IMAGES + 2).map(|_| png()).collect());
+        let mut plan = ImagePlan::new(&many, true);
+        assert_eq!(plan.next(&png()), Err(IMAGE_NOT_RESENT));
+        assert_eq!(plan.next(&png()), Err(IMAGE_NOT_RESENT));
+        assert!(plan.next(&png()).is_ok());
+    }
+
+    #[test]
+    fn anthropic_gets_the_image_inside_its_tool_result_unredacted() {
+        let mut content = vec![InputContentBlock::ToolResult {
+            tool_use_id: "t1".into(),
+            content: vec![ToolResultContentBlock::Text {
+                text: format!("shot {PNG}"),
+            }],
+            is_error: false,
+            cache_control: None,
+        }];
+        let messages = history(vec![png()]);
+        ImagePlan::new(&messages, true).push_anthropic(&mut content, &png());
+        let mut request = MessageRequest {
+            model: "claude-opus-5-5".into(),
+            max_tokens: 1,
+            messages: vec![InputMessage {
+                role: "user".into(),
+                content,
+            }],
+            system: None,
+            tools: None,
+            tool_choice: None,
+            stream: false,
+        };
+        let secrets = std::collections::HashMap::from([("k".to_string(), PNG.to_string())]);
+        request.redact_secrets(&SecretRedactor::new(&secrets));
+        let body = serde_json::to_value(&request).unwrap();
+        let text = body["messages"][0]["content"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(!text.contains(PNG), "the redactor is live for text: {text}");
+        assert_eq!(
+            body["messages"][0]["content"][0]["content"][1],
+            serde_json::json!({"type": "image", "source": {
+                "type": "base64", "media_type": "image/png", "data": PNG}})
+        );
+        assert!(!format!("{request:?}").contains(PNG));
+
+        let mut content = vec![InputContentBlock::ToolResult {
+            tool_use_id: "t1".into(),
+            content: Vec::new(),
+            is_error: false,
+            cache_control: None,
+        }];
+        ImagePlan::new(&messages, false).push_anthropic(&mut content, &png());
+        let body = serde_json::to_string(&content).unwrap();
+        assert!(
+            body.contains(IMAGE_NOT_SUPPORTED) && !body.contains(PNG),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn openai_follows_the_tool_messages_with_one_user_message_of_images() {
+        let mut messages = history(vec![png()]);
+        messages.push(ConversationMessage::user_text("next"));
+        let wire =
+            crate::openai::messages_to_openai_with_images(None, &messages, None, false, true);
+        let roles: Vec<&str> = wire.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "user", "user"]);
+        let parts = wire[3].content.as_ref().unwrap();
+        assert_eq!(
+            parts[1]["image_url"]["url"],
+            format!("data:image/png;base64,{PNG}")
+        );
+
+        let plain = crate::openai::messages_to_openai(None, &messages, None, false);
+        let body = serde_json::to_string(&plain).unwrap();
+        assert!(!body.contains(PNG), "{body}");
+        assert_eq!(
+            plain[2].content,
+            Some(Value::String(format!("shot\n{IMAGE_NOT_SUPPORTED}")))
+        );
+    }
+
+    #[test]
+    fn responses_follows_the_outputs_with_one_user_message_of_images() {
+        let messages = history(vec![png()]);
+        let input = crate::responses_api::messages_to_responses_input_with_images(
+            None, &messages, None, true,
+        );
+        assert_eq!(input.len(), 4);
+        assert_eq!(input[2]["type"], "function_call_output");
+        assert_eq!(input[3]["role"], "user");
+        assert_eq!(input[3]["content"][1]["type"], "input_image");
+        assert_eq!(
+            input[3]["content"][1]["image_url"],
+            format!("data:image/png;base64,{PNG}")
+        );
+
+        let plain = crate::responses_api::messages_to_responses_input(None, &messages, None);
+        assert_eq!(plain.len(), 3);
+        assert_eq!(plain[2]["output"], format!("shot\n{IMAGE_NOT_SUPPORTED}"));
     }
 }

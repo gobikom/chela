@@ -148,7 +148,8 @@ OPTIONS:
                           `/steer <text>` mid-turn injects <text> into the
                           running turn at its next step boundary; while idle
                           it runs as an ordinary prompt.
-        --continue [<id>]     Resume the latest session interactively; with <id> and --result,
+        --continue [<id>]     Resume the latest session interactively; with <id>, resume that
+                          session interactively (same cwd, not in use); with <id> and --result,
                           continue that session one-shot (optionally with -p/--prompt-file
                           as the next instruction)
         --output-format <f>   Output format: stream-json | text (default: text if TTY, stream-json if piped)
@@ -1033,6 +1034,8 @@ struct CommonOptions {
     fallback_models: Vec<String>,
     resume: bool,
     continue_session: bool,
+    /// chela#46: `--continue <id>` without `--result` resumes this session interactively.
+    continue_id: Option<String>,
     sessions: bool,
     persist: bool,
     /// chela#412 Phase 2b: policy profile preset (plan/review/implement).
@@ -2157,15 +2160,15 @@ impl Cli {
             }));
         }
 
-        // chela#1074 G4: a named session is continued only one-shot (above); never silently
-        // resume a different (the latest) session instead. --continue without an id stays
-        // interactive (set above).
-        if continue_session_id.is_some() && result_path.is_none() {
-            return Err(
-                "--continue <id> requires --result <path> (one-shot continuation); use \
-                 --continue without an id to resume the latest session interactively"
-                    .to_string(),
-            );
+        // chela#46: `--continue <id>` without --result resumes that named session interactively
+        // (never the latest one, and never a fresh one: the boot path refuses an unknown id).
+        let continue_id = continue_session_id.filter(|_| result_path.is_none());
+        if let Some(id) = &continue_id {
+            if resume {
+                return Err("--resume and --continue <id> are mutually exclusive".to_string());
+            }
+            chela_context::store::validate_session_id(id)?;
+            interactive = true;
         }
 
         if interactive && (tools.is_some() || system_prompt_file.is_some()) {
@@ -2274,6 +2277,7 @@ impl Cli {
                 fallback_models,
                 resume,
                 continue_session,
+                continue_id,
                 sessions,
                 persist: true,
                 profile: profile.clone(),
@@ -3585,6 +3589,7 @@ impl TurnObserver for StreamObserver {
             id: wire_id(&self.redactor, id),
             name: wire_tool_name(name),
             input: redact_tool_input(&self.redactor, input),
+            step_id: None,
         });
     }
 
@@ -7696,6 +7701,7 @@ fn build_runtime_with_emitter(
         options.persist,
         options.resume,
         options.continue_session,
+        options.continue_id.as_deref(),
         &store_path,
         &model_for_pricing,
         &cwd_str,
@@ -7744,6 +7750,15 @@ fn build_runtime_with_emitter(
                     (state.session, state.turn_number)
                 }
                 Err(error) => {
+                    // chela#46: a named session is never replaced by a fresh one.
+                    if let Some(id) = options.continue_id.as_deref().filter(|_| !options.resume) {
+                        return Err(fail(
+                            &emitter,
+                            ExitCode::PolicyBlock,
+                            "session-select-failed",
+                            &format!("--continue {id}: session load failed: {error}; repair the session database"),
+                        ));
+                    }
                     match store.fresh_guard(options.proactive) {
                         Ok(None) => {}
                         Ok(Some(reason)) => {
@@ -8500,7 +8515,7 @@ fn instruction_scope(hermetic: bool, no_user: bool) -> chela_kernel::Instruction
 /// `chela -p` with no flags (no parsing, no registry lookup).
 #[rustfmt::skip] // one line: chela crate LOC budget
 fn supervisor_default_options() -> CommonOptions {
-    CommonOptions { model: None, model_registry_path: None, registry: None, cwd: None, policy: None, auth: None, output_format: OutputFormat::Text, verbose: false, trusted_paths: Vec::new(), sandbox_preset: None, sandbox_gh: SandboxGh::default(), sandbox_tmux: SandboxTmux::default(), fallback_models: Vec::new(), resume: false, continue_session: false, sessions: false, persist: false, profile: None, mcp_allowlist: None, recall_server: None, tools: None, system_prompt_file: None, hermetic: None, no_user_instructions: false, input_format: None, session_dir: None, detach: false, approval_channel: false, intent_nudge: false, approval_parent_tools: None, proactive: false, proactive_limits: chela_tools::budget::Limits::default(), proactive_raise_limits: false, unattended_idle_min: None, include_partial_messages: false, include_tool_progress: false, sandbox_default: Default::default() }
+    CommonOptions { model: None, model_registry_path: None, registry: None, cwd: None, policy: None, auth: None, output_format: OutputFormat::Text, verbose: false, trusted_paths: Vec::new(), sandbox_preset: None, sandbox_gh: SandboxGh::default(), sandbox_tmux: SandboxTmux::default(), fallback_models: Vec::new(), resume: false, continue_session: false, continue_id: None, sessions: false, persist: false, profile: None, mcp_allowlist: None, recall_server: None, tools: None, system_prompt_file: None, hermetic: None, no_user_instructions: false, input_format: None, session_dir: None, detach: false, approval_channel: false, intent_nudge: false, approval_parent_tools: None, proactive: false, proactive_limits: chela_tools::budget::Limits::default(), proactive_raise_limits: false, unattended_idle_min: None, include_partial_messages: false, include_tool_progress: false, sandbox_default: Default::default() }
 }
 
 /// chela#1202: the one-shot → common options conversion, its own function so a test can pin that
@@ -8527,6 +8542,7 @@ fn one_shot_common(
         fallback_models: options.fallback_models,
         resume: false,
         continue_session: false,
+        continue_id: None,
         sessions: false,
         persist: has_result_path || has_lifetime,
         profile: options.profile,
@@ -13095,12 +13111,27 @@ fn select_session_store(
     persist: bool,
     resume: bool,
     continue_latest: bool,
+    continue_id: Option<&str>,
     path: &Path,
     model: &str,
     cwd: &str,
     proactive: bool,
     emitter: &StreamEmitter,
 ) -> Result<(Option<SessionStore>, bool), String> {
+    // chela#46: a named session is claimed or refused; no path below starts a different one.
+    if let (Some(id), false) = (continue_id, resume) {
+        if !persist {
+            return Err(format!("--continue {id}: needs session persistence"));
+        }
+        return match SessionStore::select_named(path, cwd, id) {
+            Ok(Selected::Resumed(store)) => Ok((Some(store), true)),
+            Ok(Selected::Refused(reason)) => Err(format!("--continue: {reason}")),
+            Ok(Selected::Fresh(_)) => Err(format!("--continue: session {id} was not resumed")),
+            Err(error) => Err(format!(
+                "--continue {id}: session selection failed: {error}"
+            )),
+        };
+    }
     if !persist || !(resume || continue_latest) {
         return Ok((
             persist
@@ -21386,6 +21417,7 @@ truncated-stream gap"
                 fallback_models: Vec::new(),
                 resume: false,
                 continue_session: false,
+                continue_id: None,
                 sessions: false,
                 persist: true,
                 profile: None,
@@ -21435,6 +21467,7 @@ truncated-stream gap"
                 fallback_models: Vec::new(),
                 resume: false,
                 continue_session: false,
+                continue_id: None,
                 sessions: false,
                 persist: true,
                 profile: None,
@@ -21497,6 +21530,7 @@ truncated-stream gap"
                 fallback_models: Vec::new(),
                 resume: false,
                 continue_session: false,
+                continue_id: None,
                 sessions: false,
                 persist: true,
                 profile: None,
@@ -21913,25 +21947,52 @@ truncated-stream gap"
         }
     }
 
-    /// chela#1074 G4 (T7): `--continue <id>` names a session, so without `--result` (the only
-    /// way to continue a named session) it is refused instead of resuming the latest one.
+    /// chela#46 (was chela#1074 G4 T7): `--continue <id>` without `--result` resumes that
+    /// named session interactively; `--result` keeps the one-shot continuation.
     #[test]
-    fn continue_with_an_id_requires_result() {
-        let want = "--continue <id> requires --result <path> (one-shot continuation); use \
-                    --continue without an id to resume the latest session interactively";
+    fn continue_with_an_id_is_interactive_unless_result() {
         for argv in [
             &["--continue", "abc"][..],
             &["--interactive", "--continue", "abc"][..],
             &["--continue", "abc", "--model", "m"][..],
         ] {
-            assert_eq!(Cli::parse(&args(argv)), Err(want.to_string()), "{argv:?}");
+            let parsed = Cli::parse(&args(argv));
+            assert!(
+                matches!(&parsed, Ok(Cli::Interactive(o))
+                    if o.continue_session && o.continue_id.as_deref() == Some("abc")),
+                "{argv:?}: {parsed:?}"
+            );
         }
-        // The one-shot continuation is unchanged.
+        // The one-shot continuation is unchanged, and carries no interactive id.
         let parsed = Cli::parse(&args(&["--continue", "abc", "--result", "/tmp/r"]));
         assert!(
             matches!(&parsed, Ok(Cli::OneShot(o)) if o.continue_session_id.as_deref() == Some("abc")),
             "{parsed:?}"
         );
+        // Plain --continue keeps no id.
+        assert!(
+            matches!(Cli::parse(&args(&["--continue"])), Ok(Cli::Interactive(o)) if o.continue_id.is_none())
+        );
+    }
+
+    /// chela#46: a CLI session id is untrusted; the interactive path refuses bad ids at parse
+    /// time, and `--resume` cannot be combined with a named continue.
+    #[test]
+    fn continue_id_is_validated_and_exclusive_with_resume() {
+        for bad in ["../x", "a/b", "a..b", "a\\b", &"x".repeat(129)] {
+            let parsed = Cli::parse(&args(&["--continue", bad]));
+            assert!(
+                matches!(&parsed, Err(m) if m.contains("invalid session id")),
+                "{bad}: {parsed:?}"
+            );
+        }
+        let parsed = Cli::parse(&args(&["--resume", "--continue", "abc"]));
+        assert!(
+            matches!(&parsed, Err(m) if m.contains("mutually exclusive")),
+            "{parsed:?}"
+        );
+        // A prompt cannot go with an interactive resume.
+        assert!(Cli::parse(&args(&["--continue", "abc", "-p", "x"])).is_err());
     }
 
     fn temp_prompt(text: &str, tag: &str) -> std::path::PathBuf {
@@ -22507,7 +22568,7 @@ truncated-stream gap"
         let emitter =
             chela_transport::StreamEmitter::new(Box::new(WriteInto(recorder.clone())), "test");
         let p = db("m5", true);
-        let got = select_session_store(true, false, false, &p, "m", SC, false, &emitter)
+        let got = select_session_store(true, false, false, None, &p, "m", SC, false, &emitter)
             .map(|(s, r)| (s.is_some(), r));
         assert_eq!(got, Ok((false, false)));
         let notes: Vec<serde_json::Value> = recorder
@@ -22520,11 +22581,11 @@ truncated-stream gap"
         assert_eq!(notes[0]["errno"], libc::EEXIST);
     }
     fn sel(p: &std::path::Path, resume: bool) -> Result<(bool, bool), String> {
-        select_session_store(true, resume, !resume, p, "m", SC, false, &quiet())
+        select_session_store(true, resume, !resume, None, p, "m", SC, false, &quiet())
             .map(|(s, r)| (s.is_some(), r))
     }
     fn sel_p(p: &std::path::Path) -> Result<(bool, bool), String> {
-        select_session_store(true, true, false, p, "m", SC, true, &quiet())
+        select_session_store(true, true, false, None, p, "m", SC, true, &quiet())
             .map(|(s, r)| (s.is_some(), r))
     }
     fn proactive_row(p: &std::path::Path, id: &str, closed: Option<&str>) {
@@ -22566,13 +22627,13 @@ truncated-stream gap"
     fn select_plain_start_is_fresh() {
         let p = db("plain", false);
         assert!(
-            select_session_store(true, false, false, &p, "m", SC, false, &quiet())
+            select_session_store(true, false, false, None, &p, "m", SC, false, &quiet())
                 .unwrap()
                 .0
                 .is_some()
         );
         assert!(
-            select_session_store(false, true, false, &p, "m", SC, false, &quiet())
+            select_session_store(false, true, false, None, &p, "m", SC, false, &quiet())
                 .unwrap()
                 .0
                 .is_none()
@@ -22584,7 +22645,8 @@ truncated-stream gap"
         let p = db("np", false);
         let _ = std::fs::remove_file(&p);
         for resume in [false, true] {
-            let got = select_session_store(false, resume, false, &p, "m", SC, false, &quiet());
+            let got =
+                select_session_store(false, resume, false, None, &p, "m", SC, false, &quiet());
             assert!(matches!(got, Ok((None, false))));
         }
         assert!(!p.exists(), "--no-persist created a session database");
@@ -22598,7 +22660,7 @@ truncated-stream gap"
         let id = first.session_id().to_owned();
         drop(first);
         let (store, resumed) =
-            select_session_store(true, true, false, &p, "m", SC, false, &quiet()).unwrap();
+            select_session_store(true, true, false, None, &p, "m", SC, false, &quiet()).unwrap();
         assert!(resumed, "expected the prior session to be resumed");
         assert_eq!(store.unwrap().session_id(), id);
     }
@@ -24335,6 +24397,7 @@ truncated-stream gap"
                 fallback_models: Vec::new(),
                 resume: false,
                 continue_session: false,
+                continue_id: None,
                 sessions: false,
                 persist: true,
                 profile: None,

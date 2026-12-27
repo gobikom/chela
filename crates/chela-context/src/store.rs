@@ -298,7 +298,7 @@ impl SessionStore {
     /// The session `--resume`/`--continue` would take for `cwd`, if it is free. A wrapper over
     /// the single-transaction select that never inserts a fresh row.
     pub fn resume_latest(path: &Path, cwd: &str) -> Result<Option<Self>> {
-        match Self::select_inner(path, cwd, "", false, false)? {
+        match Self::select_inner(path, cwd, "", false, false, None)? {
             Selected::Resumed(store) => Ok(Some(store)),
             Selected::Refused(_) => Ok(None),
             Selected::Fresh(_) => unreachable!("resume_latest passes allow_fresh=false"),
@@ -315,7 +315,15 @@ impl SessionStore {
         model: &str,
         need_no_proactive: bool,
     ) -> Result<Selected> {
-        Self::select_inner(path, cwd, model, need_no_proactive, true)
+        Self::select_inner(path, cwd, model, need_no_proactive, true, None)
+    }
+
+    /// chela#46: claim the named session `id` for `cwd` (`--continue <id>`, interactive).
+    /// Same claim as the latest-session path, but a missing id, another cwd's session or a
+    /// live owner is `Refused` with a reason; a fresh row is never inserted in its place.
+    pub fn select_named(path: &Path, cwd: &str, id: &str) -> Result<Selected> {
+        validate_session_id(id).map_err(|e| StoreError::Io(std::io::Error::other(e)))?;
+        Self::select_inner(path, cwd, "", false, false, Some(id))
     }
 
     fn select_inner(
@@ -324,6 +332,7 @@ impl SessionStore {
         model: &str,
         need_no_proactive: bool,
         allow_fresh: bool,
+        named: Option<&str>,
     ) -> Result<Selected> {
         #[cfg(unix)]
         let _umask_guard = UmaskGuard::restrictive();
@@ -331,15 +340,25 @@ impl SessionStore {
         let mut db = Connection::open(path)?;
         init_db(&db)?;
         let owner_token = make_token();
+        // An empty reason means "no resumable session"; a named refusal always says why.
+        let refused = |why: &str| {
+            Selected::Refused(named.map_or_else(String::new, |n| format!("session {n} {why}")))
+        };
         let (id, resumed) = {
             let tx = write_transaction(&mut db)?;
-            let row: Option<String> = tx
-                .query_row(
+            let row: Option<String> = match named {
+                Some(n) => tx.query_row(
+                    "SELECT id FROM sessions WHERE id = ?1 AND cwd = ?2",
+                    [n, cwd],
+                    |r| r.get(0),
+                ),
+                None => tx.query_row(
                     "SELECT id FROM sessions WHERE cwd = ?1 ORDER BY updated_at DESC, id DESC LIMIT 1",
                     [cwd],
                     |r| r.get(0),
-                )
-                .optional()?;
+                ),
+            }
+            .optional()?;
             if let Some(id) = &row {
                 tx.execute(
                     "UPDATE sessions SET status='active', owner_token=?1, heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?2 AND (owner_token IS NULL OR heartbeat_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-120 seconds'))",
@@ -350,7 +369,7 @@ impl SessionStore {
                     (id.clone(), true)
                 } else {
                     if !allow_fresh {
-                        return Ok(Selected::Refused(String::new()));
+                        return Ok(refused("is in use by another live chela process"));
                     }
                     if let Some(reason) = fresh_refusal(&tx, id, need_no_proactive)? {
                         return Ok(Selected::Refused(reason));
@@ -361,7 +380,7 @@ impl SessionStore {
                 }
             } else {
                 if !allow_fresh {
-                    return Ok(Selected::Refused(String::new()));
+                    return Ok(refused("does not exist for this working directory"));
                 }
                 let fresh = insert_fresh_row(&tx, model, cwd, &owner_token)?;
                 tx.commit()?;
@@ -3285,6 +3304,22 @@ fn insert_fresh_row(db: &Connection, model: &str, cwd: &str, owner_token: &str) 
     Ok(id)
 }
 
+/// chela#46: a session id from the command line is untrusted. It is only ever bound as an SQL
+/// parameter, but it is also echoed in messages, so accept just the characters ids are made of.
+pub fn validate_session_id(id: &str) -> std::result::Result<(), String> {
+    let ok = !id.is_empty()
+        && id.len() <= 128
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if ok {
+        Ok(())
+    } else {
+        Err("invalid session id: use only letters, digits, '-', '_' and '.' (at most 128, no '..' or path separators)".to_string())
+    }
+}
+
 fn make_token() -> String {
     // A per-process counter keeps two threads in the same nanosecond from minting one id.
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3863,6 +3898,73 @@ mod tests {
             "resume_latest never inserts a row"
         );
         drop(store);
+    }
+
+    /// chela#46: a named id claims exactly that session (not the latest); anything else is
+    /// refused with a reason and never inserts a row.
+    #[test]
+    fn select_named_claims_only_the_named_free_session_of_this_cwd() {
+        let path = temp_db("select-named");
+        let cwd = "/tmp/chela-store-select-named";
+        let older = SessionStore::open_or_create(&path, "m", cwd)
+            .unwrap()
+            .session_id()
+            .to_string();
+        let db = Connection::open(&path).unwrap();
+        db.execute(
+            "UPDATE sessions SET updated_at='2000-01-01T00:00:00Z' WHERE id=?1",
+            [&older],
+        )
+        .unwrap();
+        let newer = SessionStore::open_or_create(&path, "m", cwd)
+            .unwrap()
+            .session_id()
+            .to_string();
+        let other = SessionStore::open_or_create(&path, "m", "/tmp/elsewhere")
+            .unwrap()
+            .session_id()
+            .to_string();
+        let refused = |id: &str| match SessionStore::select_named(&path, cwd, id).unwrap() {
+            Selected::Refused(why) => why,
+            _ => panic!("{id} must be refused"),
+        };
+        assert!(refused("nope").contains("does not exist"));
+        assert!(
+            refused(&other).contains("does not exist"),
+            "another cwd's session"
+        );
+        let Selected::Resumed(store) = SessionStore::select_named(&path, cwd, &older).unwrap()
+        else {
+            panic!("the named free session resumes");
+        };
+        assert_eq!(store.session_id(), older);
+        assert_ne!(older, newer);
+        assert!(refused(&older).contains("in use by another live chela process"));
+        assert_eq!(count_sessions(&path), 3, "no fresh row was inserted");
+        drop(store);
+    }
+
+    #[test]
+    fn validate_session_id_refuses_paths_and_oddities() {
+        for ok in ["abc", "1234-5678-9", "a_b.c-d", &"x".repeat(128)] {
+            assert_eq!(validate_session_id(ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            "",
+            "..",
+            "a..b",
+            "../x",
+            "a/b",
+            "a\\b",
+            "a b",
+            "a\0b",
+            "é",
+            &"x".repeat(129),
+        ] {
+            assert!(validate_session_id(bad).is_err(), "{bad:?}");
+        }
+        let path = temp_db("select-named-bad");
+        assert!(SessionStore::select_named(&path, "/tmp/x", "../x").is_err());
     }
 
     #[test]

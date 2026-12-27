@@ -108,6 +108,15 @@ impl McpRegistry {
 
     /// Call a tool by its prefixed name.
     pub async fn call(&mut self, exposed_name: &str, arguments: &str) -> Result<String, McpError> {
+        Ok(self.call_content(exposed_name, arguments).await?.text)
+    }
+
+    /// chela#10: [`Self::call`] that also returns the result's validated images.
+    pub async fn call_content(
+        &mut self,
+        exposed_name: &str,
+        arguments: &str,
+    ) -> Result<crate::mcp::McpToolOutput, McpError> {
         let (server, original_tool) = self
             .name_map
             .resolve(exposed_name)
@@ -121,7 +130,7 @@ impl McpRegistry {
             .get_mut(&server)
             .ok_or_else(|| McpError::ToolCall(format!("server '{server}' not connected")))?;
 
-        client.call_tool(&original_tool, arguments).await
+        client.call_tool_content(&original_tool, arguments).await
     }
 
     /// Kernel-internal call by server name + tool name, bypassing exposed-name
