@@ -799,3 +799,95 @@ fn a_broken_config_is_invalid_config_for_import() {
     );
     assert!(!f.project.join(".claude").exists());
 }
+
+/// A package holding only SKILL.md, to which a test adds what it needs.
+fn package(f: &Fixture, name: &str) -> std::path::PathBuf {
+    let dir = source(f, name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("SKILL.md"), SKILL_MD).unwrap();
+    dir
+}
+
+#[test]
+fn import_skips_ds_store_files_at_any_depth_and_no_other_dotfile() {
+    let f = fixture();
+    let dir = package(&f, "pack");
+    // `a/b/c/d/.DS_Store` is one component past the depth limit.
+    fs::create_dir_all(dir.join("a/b/c/d")).unwrap();
+    fs::create_dir_all(dir.join("other")).unwrap();
+    for skipped in [".DS_Store", "a/.DS_Store", "a/b/c/d/.DS_Store"] {
+        fs::write(dir.join(skipped), "finder").unwrap();
+    }
+    // `.ds_store` sits apart: macOS volumes usually fold case.
+    let kept = [".env", ".gitignore", ".DS_Store.bak", "other/.ds_store"];
+    for rel in kept {
+        fs::write(dir.join(rel), rel).unwrap();
+    }
+    let out = json_out(
+        &f,
+        &f.project,
+        &["import", dir.to_str().unwrap(), "--json"],
+        0,
+    );
+    assert_eq!(out["files"], 1 + kept.len());
+    let target = f.project.join(".claude/skills/pack");
+    for skipped in [".DS_Store", "a/.DS_Store", "a/b/c/d/.DS_Store"] {
+        assert!(!target.join(skipped).exists(), "{skipped} was copied");
+    }
+    for rel in kept {
+        assert_eq!(fs::read_to_string(target.join(rel)).unwrap(), rel);
+    }
+}
+
+#[test]
+fn import_does_not_count_ds_store_toward_the_limits() {
+    let f = fixture();
+    // Exactly 64 entries (SKILL.md and 63 files), then one `.DS_Store` more.
+    let many = package(&f, "many");
+    for n in 0..63 {
+        fs::write(many.join(format!("f{n}")), "x").unwrap();
+    }
+    fs::write(many.join(".DS_Store"), "x").unwrap();
+    // Exactly 1 MiB, then a `.DS_Store` with bytes of its own.
+    let sized = package(&f, "sized");
+    fs::write(sized.join("blob"), vec![b'x'; (1 << 20) - SKILL_MD.len()]).unwrap();
+    fs::write(sized.join(".DS_Store"), "finder").unwrap();
+    for (dir, files) in [(many, 64), (sized, 2)] {
+        let out = json_out(
+            &f,
+            &f.project,
+            &["import", dir.to_str().unwrap(), "--json"],
+            0,
+        );
+        assert_eq!(out["files"], files);
+    }
+    assert_untouched(&f);
+}
+
+#[test]
+fn a_ds_store_that_is_not_a_lone_regular_file_is_treated_as_before() {
+    let f = fixture();
+    let linked = package(&f, "linked");
+    std::os::unix::fs::symlink(linked.join("SKILL.md"), linked.join(".DS_Store")).unwrap();
+    let hard = package(&f, "hard");
+    let outside = source(&f, "outside.txt");
+    fs::write(&outside, "secret").unwrap();
+    fs::hard_link(&outside, hard.join(".DS_Store")).unwrap();
+    for (dir, error) in [(linked, "symlink"), (hard, "hardlink")] {
+        refused(&f, &["import", dir.to_str().unwrap(), "--json"], 1, error);
+    }
+    assert!(!f.project.join(".claude/skills").exists());
+    // A directory of that name is copied, and what it holds is counted.
+    let named = package(&f, "named");
+    fs::create_dir(named.join(".DS_Store")).unwrap();
+    fs::write(named.join(".DS_Store/inner.txt"), "inner").unwrap();
+    let out = json_out(
+        &f,
+        &f.project,
+        &["import", named.to_str().unwrap(), "--json"],
+        0,
+    );
+    assert_eq!(out["files"], 2);
+    let copied = f.project.join(".claude/skills/named/.DS_Store/inner.txt");
+    assert_eq!(fs::read_to_string(copied).unwrap(), "inner");
+}
