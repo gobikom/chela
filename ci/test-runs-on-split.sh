@@ -83,7 +83,9 @@
 # plain `on:` is the key "on" (so `on:` plus `"on":` is a duplicate), and `074`, `off`, `1e3`, `On`,
 # an explicit tag, a timestamp or a non-string key is refused with a named error (M250-M260).
 # G18 (#164 r503.1) pins that every gate runs before the first step that compiles or runs PR code.
-# Mutations M1-M354 below prove each rule rejects what it should.
+# G16 lexes and parses each ci.yml run: with a closed shell grammar (SH_COMMANDS), failing closed;
+# G17 finds python wherever the shell would run it (#164).
+# Mutations M1-M430 below prove each rule rejects what it should.
 # Plain `python3` (not -I: that drops the PYTHONPATH shim of ci/test-gate-dependencies.sh and a
 # user-site PyYAML), with PYTHONSAFEPATH and a first-line sys.path guard so no module is read from
 # the cwd (M274); missing PyYAML fails closed.
@@ -556,12 +558,15 @@ TAG_USES_ALLOW = frozenset()
 # the entry unlabelled). Every path-like token of every run: is classified, closed: a guarded repo
 # file, a RUN_DATA file (with why it is not guarded) or a RUN_NOT_PATHS word. Anything else fails,
 # including a script named without a directory and a non-canonical path (`./ci/x`, `a/../b`).
+# The words come from the raw text AND from the parsed text (quotes removed), and the shell grammar
+# below closes the commands themselves.
 # LIMIT: one level. What a guarded script itself calls is not followed here (the scripts it calls
 # are mostly guarded too), nor the crates a step builds and tests.
 GUARD_SCRIPT = "scripts/ci-integrity-guard.sh"
 RUN_DATA = {  # repo files a run: READS as data, and why they are not GUARDED_FILES
-    "ci/rust-toolchain.version": "the toolchain pin; its readers are guarded, the pin itself is open (164-c3.2)",
-    "ci/gate-requirements.txt": "the gate Python deps, pinned by version and hash; a label for it is open like 164-c3.2",
+    # ci/rust-toolchain.version is not here: it is in GUARDED_FILES since 164-c3.2, and an entry in
+    # both would let RUN_DATA answer first. G16 refuses any overlap (RUN_DATA must stay unguarded data).
+    "ci/gate-requirements.txt": "the gate Python deps, pinned by version and hash (not label-guarded)",
     "vendor/claw-code-f77886a/BLOBS.sha": "bound by vars.EXPECTED_BLOBS_SHA256, outside any PR checkout",
 }
 RUN_NOT_PATHS = {  # path-like words of the run: texts that are not repository files
@@ -570,20 +575,444 @@ RUN_NOT_PATHS = {  # path-like words of the run: texts that are not repository f
     "setuptools/wheel/Cython/packaging",  # a shell comment in the gate-dependency install step
     "vendor",  # a word of an error message in the vendor verify step
 }
-# #164 round 2 (B-M1): the token regex alone is open (`cd ci && bash helper`, `python3 -m ci.x`,
-# `find ... -exec`, base64). Two closures on top: (1) every shell word that is an existing path
-# from the repo root is classified like a path token, and (2) a run: line holding an indirection
-# word (a command that reaches a file without naming it, or runs text as code) is refused unless
-# it is one of the exact lines below. Every exempt line is read here, in review.
-INDIRECTION = re.compile(r"(?:^|[\s;&|(])(?:cd|make|eval|source|find|xargs|base64|exec|\.)(?=\s|$)"
-                         r"|\s-(?:m|c|exec)\b|\$\((?!\()|`|(?<!<)<<(?!<)")
-INDIRECTION_OK = {
-    "pin=$(tr -d '\\r' < ci/rust-toolchain.version)", "got=$(rustc --version)",
-    "BLOBS_CONTENT_B64=$(base64 -w0 vendor/claw-code-f77886a/BLOBS.sha) || {",
-    'invs=$(bash scripts/ci-test-parts.sh invocations "$TEST_PART")', 'for i in $(seq 1 "$REPEAT_COUNT"); do',
-    "if python3 -I -c 'import yaml' 2>/dev/null; then exit 0; fi", "python3 -I -c 'import yaml'",
-}
 RUN_TOKEN = re.compile(r"[^\s'\"`;|&()<>=]*/[^\s'\"`;|&()<>=]*|[^\s'\"`;|&()<>=/]+\.(?:sh|bash|py|pl|rb)\b")
+
+
+# #164 (chela#516 A2-M2, B2-M1): G16 used to read each run: line as raw text (an indirection regex
+# plus exact exempt lines), so quoting (`"c"d`, `ev''al`), line continuation, attached flags
+# (`bash -ec`), variable-built paths, a pipe into a shell, `pushd` / `env -C` / `git -C` and task
+# runners (`just`, `npm run`, `cargo xtask`) all read as something else. It now LEXES and PARSES
+# every ci.yml run: text with a closed grammar and fails closed on anything outside it:
+#   - lexer (sh_lex): words are built from bare, '...' and "..." segments, so the quoting is gone
+#     before any word is judged; backslash-newline is joined; `$NAME`, `${NAME}`, `${NAME[@]}`,
+#     `${NAME[N]}`, `$?` and `$((...))` over names, digits and + - * / are expansions; `$(...)` is
+#     lexed as a nested command list (depth-capped). A backtick, heredoc, process substitution,
+#     brace or tilde expansion, any other `$` form, or an unquoted byte outside SH_BARE: refused.
+#   - parser (sh_seq): `if/then/elif/else/fi`, `while/until/do/done`, `!`, `{ }`, `for NAME in`
+#     and `case ... in PATTERN) ... ;; esac` are structure; every other simple command's first word
+#     (after NAME=value prefixes) must be a literal guarded repo script or a key of SH_COMMANDS,
+#     whose rule closes its arguments (`bash` only as `bash <guarded script> args`, `cargo` only
+#     fmt/clippy/test/--version, `python3` only `-I -c 'import yaml'`, ...). A subshell, `&`, a
+#     glob outside a case pattern, a non-literal command word or redirect target, an output redirect
+#     other than /dev/null, and setting an upper-case variable (PATH, BASH_ENV, ...): refused.
+#   - every word of the parsed text (quotes removed, expansions kept as text) is also classified
+#     like a path token below, so `"scr"ipts/x.sh` and `"$D/x.sh"` reach run_path_problem.
+SH_MAX_TEXT = 65536  # a run: text longer than this is refused before it is lexed
+SH_MAX_DEPTH = 8  # nested $( ) levels, one shared budget for the lexer and the parser
+SH_BARE = re.compile(r"[A-Za-z0-9_./:%+,=@^!#-]")
+SH_REDIR = re.compile(r"[0-9]*(?:<<<|<<-?|<&|>&|>>|&>>?|<>|>\||<\(|>\(|<|>)")
+SH_VAR = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:@|[0-9]+)\])?\}|\$[A-Za-z_][A-Za-z0-9_]*|\$\?")
+SH_ARITH = re.compile(r"[A-Za-z0-9_ +*/-]*")
+SH_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+SH_SEPS = {";", "nl", "&&", "||", "|"}
+# Variables a run: may set (an assignment, export, read, mapfile or for): lower-case names, plus the
+# two upper-case ones ci.yml uses. An upper-case name may be one the shell, a tool or the runner reads
+# (PATH, BASH_ENV, LD_PRELOAD, CARGO_*, RUSTC_WRAPPER, PYTHONPATH, ...), so it is refused.
+SH_NAME_OK = re.compile(r"[a-z_][a-z0-9_]*")
+SH_UPPER_OK = {"BLOBS_CONTENT_B64", "VENDOR_BLOBS_CONTENT_B64"}
+SH_SKIP = {"if", "then", "elif", "else", "fi", "while", "until", "do", "done", "!", "{", "}"}
+
+
+class ShellRefused(Exception):
+    """A run: text the G16 grammar cannot classify: refused, never read loosely."""
+
+
+class Word:
+    """One shell word: parts are ("lit", text), ("var", source), ("arith", source) or ("sub", tokens).
+    `bare` is the unquoted literal text before the first quote or expansion (what makes NAME=)."""
+    __slots__ = ("parts", "quoted", "glob", "bare", "closed")
+
+    def __init__(self):
+        self.parts, self.quoted, self.glob, self.bare, self.closed = [], False, False, "", False
+
+    def literal(self):
+        """The word's text when it is fixed (no expansion, no glob), else None."""
+        if self.glob or any(kind != "lit" for kind, _ in self.parts):
+            return None
+        return "".join(v for _, v in self.parts)
+
+    def flat(self):
+        """Quotes removed, expansions kept as their source (a substitution as `$(...)`)."""
+        return "".join("$(...)" if kind == "sub" else v for kind, v in self.parts)
+
+    def lit(self, text, quoted=False):
+        self.parts.append(("lit", text))
+        if quoted:
+            self.quoted = self.closed = True
+        elif not self.closed:
+            self.bare += text
+
+    def expansion(self, kind, val):
+        self.parts.append((kind, val))
+        self.closed = True
+
+
+def sh_dollar(text, i, word, depth):
+    if text.startswith("$((", i):
+        j = text.find("))", i + 3)
+        if j < 0 or not SH_ARITH.fullmatch(text, i + 3, j):
+            raise ShellRefused("an arithmetic expansion outside names, digits and + - * /")
+        word.expansion("arith", text[i:j + 2])
+        return j + 2
+    if text.startswith("$(", i):
+        toks, j = sh_lex(text, i + 2, depth + 1, True)
+        word.expansion("sub", toks)
+        return j
+    m = SH_VAR.match(text, i)
+    if not m:
+        raise ShellRefused(f"a $ form the grammar does not know ({text[i:i + 12]!r})")
+    word.expansion("var", m.group(0))
+    return m.end()
+
+
+def sh_dquote(text, i, word, depth):
+    while i < len(text):
+        c = text[i]
+        if c == '"':
+            return i + 1
+        if c == "`":
+            raise ShellRefused("a backtick command substitution")
+        if c == "$":
+            i = sh_dollar(text, i, word, depth)
+            continue
+        if c == "\\" and i + 1 < len(text) and text[i + 1] in '$`"\\\n':
+            if text[i + 1] != "\n":
+                word.lit(text[i + 1], True)
+            i += 2
+            continue
+        word.lit(c, True)
+        i += 1
+    raise ShellRefused("an unterminated double quote")
+
+
+def sh_word(text, i, depth):
+    word, start, n = Word(), i, len(text)
+    while i < n:
+        c = text[i]
+        if c in " \t\n;&|()<>":
+            break
+        if c == "\\":
+            if text.startswith("\\\n", i):
+                i += 2
+                continue
+            if i + 1 >= n:
+                raise ShellRefused("a trailing backslash")
+            word.lit(text[i + 1], True)
+            i += 2
+        elif c == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                raise ShellRefused("an unterminated single quote")
+            word.lit(text[i + 1:j], True)
+            i = j + 1
+        elif c == '"':
+            word.quoted = word.closed = True
+            i = sh_dquote(text, i + 1, word, depth)
+        elif c == "$":
+            i = sh_dollar(text, i, word, depth)
+        elif c == "`":
+            raise ShellRefused("a backtick command substitution")
+        elif c in "*?[]":
+            word.glob = True
+            word.lit(c)
+            i += 1
+        elif c in "{}":
+            if i != start or (i + 1 < n and text[i + 1] not in " \t\n;&|"):
+                raise ShellRefused("a brace inside a word (brace expansion)")
+            word.lit(c)
+            i += 1
+        elif SH_BARE.match(c):
+            word.lit(c)
+            i += 1
+        else:
+            raise ShellRefused(f"an unquoted {c!r} (tilde, non-ASCII or a byte outside the grammar)")
+    if word.parts in ([("lit", "[")], [("lit", "]")]):
+        word.glob = False  # a lone [ or ] is the test command or its end, not a pattern
+    return word, i
+
+
+def sh_lex(text, i=0, depth=0, in_sub=False):
+    """Tokens ("w", Word) / ("op", str) / ("r", redirect) of text from i; in a $( ), up to its `)`."""
+    if depth > SH_MAX_DEPTH:
+        raise ShellRefused(f"command substitutions nested deeper than {SH_MAX_DEPTH}")
+    toks, n = [], len(text)
+    while i < n:
+        c = text[i]
+        if c in " \t":
+            i += 1
+        elif text.startswith("\\\n", i):
+            i += 2
+        elif c == "\n":
+            toks.append(("op", "nl"))
+            i += 1
+        elif c == "#":
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+        elif c == ")" and in_sub:
+            return toks, i + 1
+        elif c in "()":
+            toks.append(("op", c))
+            i += 1
+        elif (c in "<>&" or c.isdigit()) and SH_REDIR.match(text, i):
+            op = SH_REDIR.match(text, i).group(0).lstrip("0123456789")
+            if op.startswith("<<") and op != "<<<":
+                raise ShellRefused("a heredoc")
+            if op in ("<(", ">(", "<>", ">|"):
+                raise ShellRefused(f"the redirect {op!r}")
+            toks.append(("r", op))
+            i += len(SH_REDIR.match(text, i).group(0))
+        elif c in ";&|":
+            op = next(o for o in (";;", ";", "&&", "||", "|&", "|", "&") if text.startswith(o, i))
+            toks.append(("op", op))
+            i += len(op)
+        else:
+            word, j = sh_word(text, i, depth)
+            if j == i:
+                raise ShellRefused(f"no word at {text[i:i + 12]!r}")  # every pass must consume input
+            toks.append(("w", word))
+            i = j
+    if in_sub:
+        raise ShellRefused("an unterminated $(")
+    return toks, i
+
+
+def sh_set_name(name):
+    """Refuse setting a variable that is not a plain lower-case name or one of SH_UPPER_OK."""
+    if not (SH_NAME_OK.fullmatch(name) or name in SH_UPPER_OK):
+        raise ShellRefused(f"sets the variable {name!r} (only lower-case names and {sorted(SH_UPPER_OK)})")
+
+
+def sh_keyword(tok):
+    return tok[1].literal() if tok[0] == "w" and not tok[1].quoted else None
+
+
+def sh_need_word(toks, i, what):
+    if i >= len(toks) or toks[i][0] != "w":
+        raise ShellRefused(f"{what} is missing")
+    return toks[i][1]
+
+
+def sh_subs(word, depth):
+    for kind, val in word.parts:
+        if kind == "sub":
+            if depth + 1 > SH_MAX_DEPTH:
+                raise ShellRefused(f"command substitutions nested deeper than {SH_MAX_DEPTH}")
+            sh_seq(val, 0, depth + 1, False)
+
+
+def sh_seq(toks, i, depth, in_case):
+    """Parse commands from toks[i]; inside a case arm stop at `;;` or `esac` and return its index."""
+    while i < len(toks):
+        kind, val = toks[i]
+        if kind == "op":
+            if val in SH_SEPS:
+                i += 1
+                continue
+            if val == ";;" and in_case:
+                return i
+            raise ShellRefused(f"{'a subshell' if val == '(' else repr(val)} where a command starts")
+        kw = sh_keyword(toks[i])
+        if kw == "esac" and in_case:
+            return i
+        if kw in SH_SKIP:
+            i += 1
+        elif kw == "for":
+            i = sh_for(toks, i + 1, depth)
+        elif kw == "case":
+            i = sh_case(toks, i + 1, depth)
+        else:
+            i = sh_simple(toks, i, depth)
+    if in_case:
+        raise ShellRefused("a case arm without ;; or esac")
+    return i
+
+
+def sh_for(toks, i, depth):
+    name = sh_need_word(toks, i, "the for loop's variable")
+    if name.quoted or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name.literal() or ""):
+        raise ShellRefused(f"for loop variable {name.flat()!r} is not a name")
+    sh_set_name(name.literal())
+    i += 1
+    if i < len(toks) and sh_keyword(toks[i]) == "in":
+        i += 1
+        while i < len(toks) and toks[i][0] == "w":
+            sh_subs(toks[i][1], depth)
+            if toks[i][1].glob:
+                raise ShellRefused("a glob in a for list")
+            i += 1
+    if i < len(toks) and not (toks[i][0] == "op" and toks[i][1] in (";", "nl")):
+        raise ShellRefused("a for loop header that does not end at ; or a newline")
+    return i
+
+
+def sh_case(toks, i, depth):
+    sh_subs(sh_need_word(toks, i, "the case subject"), depth)
+    i += 1
+    while i < len(toks) and toks[i] == ("op", "nl"):
+        i += 1
+    if i >= len(toks) or sh_keyword(toks[i]) != "in":
+        raise ShellRefused("a case without `in`")
+    i += 1
+    while True:
+        while i < len(toks) and toks[i] == ("op", "nl"):
+            i += 1
+        if i >= len(toks):
+            raise ShellRefused("a case without esac")
+        if sh_keyword(toks[i]) == "esac":
+            return i + 1
+        if toks[i] == ("op", "("):
+            i += 1
+        sh_subs(sh_need_word(toks, i, "a case pattern"), depth)
+        i += 1
+        while i < len(toks) and toks[i] == ("op", "|"):
+            sh_subs(sh_need_word(toks, i + 1, "a case pattern"), depth)
+            i += 2
+        if i >= len(toks) or toks[i] != ("op", ")"):
+            raise ShellRefused("a case pattern that does not end at `)`")
+        i = sh_seq(toks, i + 1, depth, True)
+        if toks[i] == ("op", ";;"):
+            i += 1
+
+
+def sh_simple(toks, i, depth):
+    words = []
+    while i < len(toks):
+        kind, val = toks[i]
+        if kind == "op":
+            if val in SH_SEPS or val == ";;":
+                break
+            raise ShellRefused(f"{'a subshell' if val == '(' else repr(val)} inside a command")
+        if kind == "r":
+            target = sh_need_word(toks, i + 1, f"the target of {val!r}")
+            sh_subs(target, depth)
+            lit = target.literal()
+            if val in (">&", "<&"):
+                if lit is None or not re.fullmatch(r"[0-9]+|-", lit):
+                    raise ShellRefused(f"{val} to {target.flat()!r}, not a file descriptor")
+            elif val != "<<<" and lit is None:
+                raise ShellRefused(f"a redirect target that is not a literal path ({target.flat()!r})")
+            elif val in (">", ">>", "&>", "&>>") and lit != "/dev/null":
+                raise ShellRefused(f"writes to {lit!r} (an output redirect may only go to /dev/null)")
+            i += 2
+            continue
+        words.append(val)
+        i += 1
+    for word in words:
+        sh_subs(word, depth)
+    j = 0
+    while j < len(words) and SH_ASSIGN.match(words[j].bare):
+        sh_set_name(words[j].bare.split("=", 1)[0])
+        j += 1
+    if j == len(words):
+        return i
+    name, args = words[j].literal(), words[j + 1:]
+    if name is None:
+        raise ShellRefused(f"a command word that is not a fixed literal ({words[j].flat()!r})")
+    if "/" in name:
+        if name not in GUARDED:
+            raise ShellRefused(f"command {name!r} is not a guarded repo script")
+        return i
+    rule = SH_COMMANDS.get(name)
+    if rule is None:
+        raise ShellRefused(f"command {name!r} is not in the closed command table (SH_COMMANDS)")
+    why = rule(args)
+    if why:
+        raise ShellRefused(f"{name}: {why}")
+    return i
+
+
+def sh_rule_shell(args):
+    if not args:
+        return "a shell with no script reads its commands from stdin"
+    script = args[0].literal()
+    if script is None:
+        return f"the script {args[0].flat()!r} is not a fixed literal path"
+    if script.startswith("-"):
+        return f"option {script!r}: only `bash <guarded script> args` is allowed"
+    if script not in GUARDED:
+        return f"the script {script!r} is not in GUARDED_FILES"
+    return None
+
+
+def sh_rule_cargo(args):
+    sub = args[0].literal() if args else None
+    if sub not in ("fmt", "clippy", "test", "--version"):
+        return f"subcommand {args[0].flat() if args else ''!r} is not fmt, clippy, test or --version"
+    for arg in args:
+        if (arg.literal() or "").startswith(("--config", "-Z", "+")):
+            return f"option {arg.literal()!r} changes what cargo runs"
+    return None
+
+
+def sh_rule_exact(*shapes):
+    def rule(args):
+        if [a.literal() for a in args] in [list(s) for s in shapes]:
+            return None
+        return f"arguments {' '.join(a.flat() for a in args)!r} are not one of {shapes!r}"
+    return rule
+
+
+def sh_rule_first(allowed):
+    def rule(args):
+        if args and args[0].literal() in allowed:
+            return None
+        return f"only {' | '.join(sorted(allowed))} (got {args[0].flat() if args else ''!r})"
+    return rule
+
+
+def sh_rule_plain(args):
+    return None
+
+
+def sh_rule_setter(args):
+    """export / read / mapfile: options, then the names they set (each through sh_set_name)."""
+    for arg in args:
+        lit = arg.bare.split("=", 1)[0] if SH_ASSIGN.match(arg.bare) else arg.literal()
+        if lit is None:
+            return f"argument {arg.flat()!r} is not a fixed literal"
+        if lit.startswith("-"):
+            if lit not in ("-r", "-a", "-t"):
+                return f"option {lit!r} (only -r, -a and -t)"
+            continue
+        sh_set_name(lit)
+    return None
+
+
+SH_COMMANDS = {  # the closed command table of ci.yml run: texts; each rule closes its arguments
+    "bash": sh_rule_shell, "sh": sh_rule_shell,
+    "cargo": sh_rule_cargo,
+    "rustc": sh_rule_exact(["--version"]),
+    "python3": sh_rule_exact(["-I", "-c", "import yaml"]),
+    "pip": sh_rule_exact(["install", "--quiet", "--require-hashes", "--only-binary", ":all:", "--no-deps",
+                          "-r", "ci/gate-requirements.txt"]),
+    "apt-get": sh_rule_first({"update", "install"}),
+    "sudo": lambda a: sh_rule_first({"apt-get"})(a) or SH_COMMANDS["apt-get"](a[1:]),
+    "command": lambda a: None if len(a) == 2 and a[0].literal() == "-v" and a[1].literal() else "only `command -v <name>`",
+    "mapfile": sh_rule_setter, "read": sh_rule_setter, "export": sh_rule_setter,
+    "echo": sh_rule_plain, "exit": sh_rule_plain, "continue": sh_rule_plain,
+    "true": sh_rule_plain, "false": sh_rule_plain, "tr": sh_rule_plain, "base64": sh_rule_plain,
+    "seq": sh_rule_plain, "[": sh_rule_plain, "test": sh_rule_plain,
+}
+
+
+def sh_check(text):
+    """Lex and parse one run: text; returns its tokens, or raises ShellRefused."""
+    if len(text) > SH_MAX_TEXT:
+        raise ShellRefused(f"a run: text longer than {SH_MAX_TEXT} characters")
+    toks, _ = sh_lex(text)
+    sh_seq(toks, 0, 0, False)
+    return toks
+
+
+def sh_words(toks):
+    """Every word of a token list, those inside $( ) included (iterative, no recursion)."""
+    stack, out = [toks], []
+    while stack:
+        for kind, val in stack.pop():
+            if kind == "w":
+                out.append(val)
+                stack.extend(v for k, v in val.parts if k == "sub")
+    return out
 
 
 class GuardListError(Exception):
@@ -654,43 +1083,65 @@ def is_tracked(word):
 
 # G17 (#164 chela#519 B-I1): a python in a workflow run: puts the cwd (the checkout root) first on
 # sys.path unless it is isolated, so a PR-added root yaml.py / json.py / pytest.py would run before
-# any gate. Every python / python3 / pythonX.Y command word in a run: line of every workflow (and
-# every tracked composite action) must carry -I or -P among its options before the script
-# (-c, -m, `-` or a file), or be prefixed with PYTHONSAFEPATH=1 on the same command.
-PYTHON_WORD = re.compile(r"^(?:\S*/)?python(?:3(?:\.[0-9]+)?)?$")
-ISOLATING = re.compile(r"^-[A-Za-z]*[IP][A-Za-z]*$")
+# any gate. Every python / python3 / pythonX.Y word of every workflow run: (and every tracked composite
+# action) must be isolated: -I or -P among its options before the script, or a PYTHONSAFEPATH=1 prefix
+# on the same command. #164 (chela#519 round 2): the word is found ANYWHERE in the text after
+# backslash-newline is joined, so a python inside `bash -c "..."`, `$(...)`, backticks or after `;` /
+# `&&` is judged too; combined short flags are read letter by letter, left to right, and c, m, W and
+# X end the options (`-mPwn` runs module Pwn, it is not -P); and when any PYTHON* variable other than
+# PYTHONSAFEPATH is set (a prefix, an export, or a workflow / job / step env:), only -I counts, since
+# -P and PYTHONSAFEPATH leave PYTHONPATH on sys.path. A comment line (after joining) is not a command.
+PYTHON_CMD = re.compile(r"(?<![A-Za-z0-9_.+-])python(?:[0-9](?:\.[0-9]+)?)?(?![A-Za-z0-9_+-])")
+PY_ENV_SET = re.compile(r"(?<![A-Za-z0-9_])PYTHON(?!SAFEPATH=)[A-Z0-9_]*=")
+PY_SAFE_PREFIX = re.compile(r"(?:^|[\s;&|(`\"'])PYTHONSAFEPATH=1[ \t]+(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&|]*[ \t]+)*"
+                            r"(?:[^\s;&|()`\"']*/)?$")
 
 
-def python_problems(run):
-    """The unisolated python command words of a run: text, as (line, why) pairs."""
+def py_isolated(rest, only_i):
+    """True when the options after a python word isolate it (-I, or -P unless only_i)."""
+    for tok in rest.split():
+        if not re.fullmatch(r"-[A-Za-z]+", tok):
+            return False  # the script, `-`, a long option or a quoted word: the options end here
+        for ch in tok[1:]:
+            if ch == "I" or (ch == "P" and not only_i):
+                return True
+            if ch in "cmWX":
+                return False  # its argument follows (attached or next): nothing after is python's
+    return False
+
+
+def env_sets_python(*envs):
+    """True when a workflow / job / step env: mapping sets a PYTHON* variable other than PYTHONSAFEPATH."""
+    return any(isinstance(e, dict) and any(str(k).startswith("PYTHON") and str(k) != "PYTHONSAFEPATH" for k in e)
+               for e in envs)
+
+
+def python_problems(run, env_extra=False):
+    """The lines holding an unisolated python word of a run: text."""
+    text = "\n".join(l for l in run.replace("\\\n", "").split("\n") if not l.lstrip().startswith("#"))
+    only_i = env_extra or bool(PY_ENV_SET.search(text))
     bad = []
-    for line in run.splitlines():
-        if line.lstrip().startswith("#"):
+    for m in PYTHON_CMD.finditer(text):
+        start = text.rfind("\n", 0, m.start()) + 1
+        end = text.find("\n", m.end())
+        end = len(text) if end < 0 else end
+        if not only_i and PY_SAFE_PREFIX.search(text, start, m.start()):
             continue
-        toks = line.split()
-        for i, tok in enumerate(toks):
-            if not PYTHON_WORD.match(tok):
-                continue
-            if i and toks[i - 1] == "PYTHONSAFEPATH=1":
-                continue
-            isolated = False
-            for opt in toks[i + 1:]:
-                if ISOLATING.match(opt):
-                    isolated = True
-                    break
-                if not opt.startswith("-") or opt == "-":
-                    break  # the -c / -m argument or the script starts here: later flags are not python's
-            if not isolated:
-                bad.append(line.strip())
+        if not py_isolated(text[m.end():end], only_i):
+            bad.append(text[start:end].strip())
     return bad
+
+
+ACTION_ROOT = "."  # where composite_actions() reads tracked action files from (a test points it elsewhere)
 
 
 def composite_actions():
     """Every tracked composite action (action.yml / action.yaml at any depth), read like a workflow."""
     found = {}
     for path in sorted(TRACKED):
-        if os.path.basename(path) in ("action.yml", "action.yaml") and os.path.isfile(path):
-            found[path] = yaml.safe_load(open(path))
+        full = os.path.join(ACTION_ROOT, path)
+        if os.path.basename(path) in ("action.yml", "action.yaml") and os.path.isfile(full):
+            found[path] = yaml.safe_load(open(full))
     return found
 
 
@@ -1204,25 +1655,33 @@ def check(docs):
         for st in (job.get("steps") if isinstance(job, dict) else None) or []:
             run = st.get("run") if isinstance(st, dict) else None
             run = run if isinstance(run, str) else ""
-            for line in run.splitlines():
-                if INDIRECTION.search(line) and line.strip() not in INDIRECTION_OK:
-                    found.append(f"G16 ci.yml: indirection {line.strip()!r} in job {jid}: not an exempt line (INDIRECTION_OK)")
-            words = {w for w in re.split(r"[\s'\"`;|&()<>={}$,]+", run) if w and is_tracked(w)}
-            for tok in sorted(set(RUN_TOKEN.findall(run)) | words):
+            step_name = str(st.get('name') or st.get('uses'))
+            try:
+                toks = sh_check(run)
+            except ShellRefused as err:
+                found.append(f"G16 ci.yml: shell grammar: {err} in job {jid} step {step_name!r}")
+                toks = []
+            texts = [run] + [w.flat() for w in sh_words(toks)]
+            words = {w for t in texts for w in re.split(r"[\s'\"`;|&()<>={}$,]+", t) if w and is_tracked(w)}
+            for tok in sorted({t for text in texts for t in RUN_TOKEN.findall(text)} | words):
                 problem = run_path_problem(tok)
                 if problem and problem.startswith("cannot"):
-                    found.append(f"G16 ci.yml: {problem} in job {jid} step {str(st.get('name') or st.get('uses'))!r}")
+                    found.append(f"G16 ci.yml: {problem} in job {jid} step {step_name!r}")
                 elif problem:
                     found.append(f"G16 ci.yml: {problem} (job {jid}): an unlabelled PR could change what CI runs")
+    for overlap in sorted(set(RUN_DATA) & GUARDED):
+        found.append(f"G16 ci.yml: {overlap} is in RUN_DATA but also in GUARDED_FILES: drop the RUN_DATA entry")
     # G17: every python in every workflow run: (and composite action) is isolated.
-    scopes = [(path, (doc.get("jobs") or {}).values()) for path, doc in sorted(docs.items()) if isinstance(doc, dict)]
+    scopes = [(path, doc.get("env"), (doc.get("jobs") or {}).values())
+              for path, doc in sorted(docs.items()) if isinstance(doc, dict)]
     for path, action in sorted(composite_actions().items()):
-        scopes.append((path, [action.get("runs") or {}] if isinstance(action, dict) else []))
-    for path, jobs_of in scopes:
+        scopes.append((path, None, [action.get("runs") or {}] if isinstance(action, dict) else []))
+    for path, wf_env, jobs_of in scopes:
         for job in jobs_of:
             for st in (job.get("steps") if isinstance(job, dict) else None) or []:
                 run = st.get("run") if isinstance(st, dict) else None
-                for line in python_problems(run if isinstance(run, str) else ""):
+                extra = env_sets_python(wf_env, job.get("env"), st.get("env") if isinstance(st, dict) else None)
+                for line in python_problems(run if isinstance(run, str) else "", extra):
                     found.append(f"G17 {path}: python not isolated (needs -I, -P or PYTHONSAFEPATH=1): {line!r} "
                                  f"in step {str(st.get('name') or st.get('uses'))!r}")
     # G9: ci.yml has no self-hosted runner at all, on any event, and is read-only with no secrets.
@@ -2308,14 +2767,15 @@ for ev in ("issue_comment", "check_run", "pull_request_review", "pull_request_re
     mutate(f"M289 a self-hosted job on {ev}", TUI, tui_events({ev: None}, ["self-hosted"]), "not GitHub-hosted")
 mutate("M290 an unknown trigger", TUI, tui_events({"frobnicate": None}, ["ubuntu-latest"]), "unknown trigger")
 
-# #164 round 2 (B-M1): indirection words in a run: line are refused unless the exact line is exempt.
+# #164 round 2 (B-M1): indirection words in a run: line are refused. Since #164 (chela#516 A2-M2) the
+# refusal comes from the closed shell grammar, not a raw-text regex with exempt lines.
 for iname, itext in (("M292 cd", "cd ci && bash helper"), ("M293 python3 -m", "python3 -m ci.gate_helper"),
                      ("M294 find -exec", "find ci -name 'x*' -exec bash {} \\;"), ("M295 base64", "echo Y2k= | base64 -d | bash"),
                      ("M296 make", "make -C ci gate"), ("M297 xargs", "ls | xargs -n1 bash"),
                      ("M298 eval", "eval \"$X\""), ("M299 source", "source ci/lib"), ("M300 a dot command", ". ci/lib"),
                      ("M301 $( )", "bash \"$(echo ci/x)\""), ("M302 a backtick", "bash `echo ci/x`"),
                      ("M303 bash -c", "bash -c 'true'"), ("M304 a heredoc", "bash <<EOF")):
-    mutate_guard(f"{iname} in a run: line", lambda g: g, add_run(itext + "\n"), "G16 ci.yml: indirection")
+    mutate_guard(f"{iname} in a run: line", lambda g: g, add_run(itext + "\n"), "G16 ci.yml: shell grammar")
 mutate_guard("M305 a repo-root file named without a slash", lambda g: g, add_run("cat Cargo.toml\n"),
              "G16 ci.yml: cannot classify 'Cargo.toml'")
 
@@ -2397,14 +2857,18 @@ finally:
 
 
 # #164 chela#519 (B-I1): G17, every python in a workflow run: is isolated.
-def g17(name, run, expect_bad, path=CI, job=None):
+def g17(name, run, expect_bad, path=CI, job=None, env=None, job_env=None, wf_env=None):
     global fails
     d = copy.deepcopy(docs)
-    if path == CI:
-        d[CI]["jobs"][GATES_ID]["steps"].append({"name": "extra", "run": run})
-    else:
-        jid = job or next(iter(d[path]["jobs"]))
-        d[path]["jobs"][jid]["steps"].append({"name": "extra", "run": run})
+    jid = GATES_ID if path == CI else (job or next(iter(d[path]["jobs"])))
+    step = {"name": "extra", "run": run}
+    if env is not None:
+        step["env"] = env
+    d[path]["jobs"][jid]["steps"].append(step)
+    if job_env is not None:
+        d[path]["jobs"][jid]["env"] = job_env
+    if wf_env is not None:
+        d[path]["env"] = wf_env
     got = [l for l in check(d) if l.startswith("G17")]
     if bool(got) == expect_bad:
         print(f"RUNS-ON-SPLIT ok:   {name} {'rejected' if expect_bad else 'accepted'}")
@@ -2561,6 +3025,183 @@ mutate("M352 cargo fmt back above the boundary (aliasable, r550 I1)", CI,
 
 mutate("M291 a strategy that is not a mapping (named, no traceback)", TUI,
        lambda d: d["jobs"]["tui-matrix"].__setitem__("strategy", "${{ fromJSON(vars.S) }}"), "is not a mapping")
+
+# #164 (chela#516 A2-M2, B2-M1): G16 is a closed shell grammar. Every shape below slipped past the
+# raw-text reader (red on base, see the P61 red run); each is now refused, and each refusal names G16.
+G16_BYPASS = (
+    ("M376 quote-split cd (\"c\"d)", '"c"d "$HOME"'),
+    ("M377 quote-split eval (ev\'\'al)", "ev''al \"$X\""),
+    ("M378 cd split by a backslash-newline", 'c\\\nd "$HOME"'),
+    ("M379 attached shell flags (bash -ec)", "bash -ec 'true'"),
+    ("M380 attached python module flag (-mci.x)", "python3 -mci.x"),
+    ("M381 a variable as the shell's script", 'bash "$RUNNER_TEMP"'),
+    ("M382 a repo file piped into a shell", "cat scripts/ci-test.sh | bash"),
+    ("M383 pushd to a variable directory", 'pushd "$HOME"'),
+    ("M384 env -C into a variable directory", 'env -C "$HOME" true'),
+    ("M385 git -C a variable directory", 'git -C "$GITHUB_WORKSPACE" status'),
+    ("M386 a task runner (just)", "just gate"),
+    ("M387 a task runner (npm run)", "npm run gate"),
+    ("M388 a task runner (cargo xtask)", "cargo xtask gate"),
+    ("M389 cargo --config (a rustc-wrapper from the command line)", "cargo test --config 'build.rustc-wrapper=\"x\"'"),
+    ("M390 a shell fed from a pipe (sh)", "echo true | sh"),
+    ("M391 sudo running a non-apt command", "sudo bash scripts/ci-test.sh"),
+    ("M417 a variable as the command word", '"$TOOL" gate'),
+)
+for gname, gtext in G16_BYPASS:
+    mutate_guard(gname, lambda g: g, add_run(gtext + "\n"), "G16 ci.yml: shell grammar")
+# The grammar accepts what ci.yml really writes (regression rows: the real file passing is the main
+# proof; these pin a few constructs on their own so a tightening that breaks them shows by name).
+for aname, atext in (("A1 a guarded script with a variable argument", 'scripts/vendor-blobs-digest.sh "$EXPECTED_BLOBS_SHA256"'),
+                     ("A2 a case with alternatives", 'case "$x" in a|b) echo y ;; *) exit 1 ;; esac'),
+                     ("A3 if, test and redirects", "if [ -x /bin/tmux ] 2>/dev/null; then exit 0; fi"),
+                     ("A4 a for loop over a substitution", 'for i in $(seq 1 "$N"); do echo "$i"; done'),
+                     ("A5 a here-string and arithmetic", 'read -r -a sel <<< "$inv"; n=$((n + 1))'),
+                     ("A6 a backslash-newline inside a word", "car\\\ngo --version")):
+    d = copy.deepcopy(docs)
+    add_run(atext + "\n")(d[CI])
+    got = [l for l in check(d) if l.startswith("G16") and "step 'extra'" in l]
+    if got:
+        fails += 1
+        print(f"RUNS-ON-SPLIT FAIL: G16 {aname} was refused: {got}")
+    else:
+        print(f"RUNS-ON-SPLIT ok:   G16 {aname} is accepted")
+# A word with quotes removed is classified like a path token: an unguarded script hidden by quoting.
+mutate_guard("M392 an unguarded repo file named through quotes (\"scr\"ipts/...)", lambda g: g,
+             add_run('tr -d x < "scr"ipts/gate-rules-guard.sh\n'),
+             "G16 ci.yml: scripts/gate-rules-guard.sh is a repository file a run: names, but not in")
+mutate_guard("M418 a heredoc into a guarded script", lambda g: g, add_run("scripts/ci-test.sh <<EOF\n"),
+             "G16 ci.yml: shell grammar: a heredoc")
+mutate_guard("M419 cargo --config split from its value", lambda g: g, add_run("cargo test --config x\n"),
+             "G16 ci.yml: shell grammar: cargo: option '--config'")
+# Each grammar rule on its own (the path-token scan also catches some of these, so the rows pin the
+# grammar's own message).
+for gname, gtext, gwhy in (
+        ("M420 bash running an unguarded repo script", "bash scripts/gate-rules-guard.sh",
+         "bash: the script 'scripts/gate-rules-guard.sh' is not in GUARDED_FILES"),
+        ("M421 an unguarded repo script as the command", "scripts/gate-rules-guard.sh",
+         "command 'scripts/gate-rules-guard.sh' is not a guarded repo script"),
+        ("M422 a glob in a for list", 'for f in scripts/*.sh; do echo "$f"; done', "a glob in a for list"),
+        ("M423 mapfile -C (a callback)", 'mapfile -C cb -c 1 x <<< "$y"', "mapfile: option '-C'"),
+        ("M424 a variable redirect target", 'echo x > "$OUT"', "a redirect target that is not a literal path"),
+        ("M425 a PATH prefix before cargo", 'PATH=ci:$PATH cargo fmt --all --check', "sets the variable 'PATH'"),
+        ("M426 an exported PATH", 'export PATH="ci:$PATH"', "sets the variable 'PATH'"),
+        ("M427 read into BASH_ENV", 'read -r BASH_ENV <<< "$x"', "sets the variable 'BASH_ENV'"),
+        ("M428 a for loop over PATH", "for PATH in a; do true; done", "sets the variable 'PATH'"),
+        ("M429 a guarded script overwritten by a redirect", "echo x > scripts/ci-test.sh",
+         "writes to 'scripts/ci-test.sh'"),
+        ("M430 pip installing the checkout (runs its build backend)", "pip install .", "pip: arguments")):
+    mutate_guard(gname, lambda g: g, add_run(gtext + "\n"), f"G16 ci.yml: shell grammar: {gwhy}")
+
+
+# Robustness: the lexer and parser never raise anything but ShellRefused, on random text and on the
+# deepest nesting (refused by the shared depth budget, on a 256 KiB thread stack), and a text over the
+# cap is refused before it is lexed.
+def sh_outcome(text):
+    try:
+        sh_check(text)
+        return "ok"
+    except ShellRefused:
+        return "refused"
+    except Exception as err:  # noqa: BLE001
+        return f"{type(err).__name__}: {err}"
+
+
+import random, threading
+rng = random.Random(164)
+alphabet = list(" \t\n;&|()<>$`'\"\\#{}[]*?~=!-_/.:0123456789abcdefghijklmnopqrstuvwxyzIPcm") + ["\u00e9", "\u2014", "\U0001f600", "\x00", "\x85"]
+odd = []
+for _ in range(3000):
+    sample = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 60)))
+    res = sh_outcome(sample)
+    if res not in ("ok", "refused"):
+        odd.append((sample, res))
+if odd:
+    fails += 1
+    print(f"RUNS-ON-SPLIT FAIL: M393 the shell grammar raised on random text: {odd[:3]}")
+else:
+    print("RUNS-ON-SPLIT ok:   M393 3000 random texts are accepted or refused, never a crash")
+deep = {}
+def deep_run():
+    deep["a"] = sh_outcome("echo " + "$(" * 5000 + ")" * 5000)
+    deep["b"] = sh_outcome("echo " + "\"$(echo " * 9 + "x" + ")\"" * 9)
+    deep["c"] = sh_outcome("echo " + "$(echo " * 8 + "x" + ")" * 8)
+threading.stack_size(256 * 1024)
+worker = threading.Thread(target=deep_run)
+worker.start()
+worker.join()
+threading.stack_size(0)
+if deep == {"a": "refused", "b": "refused", "c": "ok"}:
+    print("RUNS-ON-SPLIT ok:   M394 nesting past the depth budget is refused on a 256 KiB stack; 8 levels pass")
+else:
+    fails += 1
+    print(f"RUNS-ON-SPLIT FAIL: M394 deep nesting gave {deep}")
+cap_ok = sh_outcome("echo " + "x" * (SH_MAX_TEXT - 5)) == "ok" and \
+    sh_outcome("echo " + "x" * (SH_MAX_TEXT - 4)) == "refused"
+if cap_ok:
+    print(f"RUNS-ON-SPLIT ok:   M395 a run: text of {SH_MAX_TEXT} characters is read, one more is refused")
+else:
+    fails += 1
+    print("RUNS-ON-SPLIT FAIL: M395 the SH_MAX_TEXT boundary is not where it is pinned")
+
+# #164 c3.2 (RUN_DATA): an entry that is also guarded is refused (RUN_DATA answers first, so the
+# overlap would hide that the file is guarded).
+RUN_DATA["ci/rust-toolchain.version"] = "re-added for M396"
+try:
+    got = check(copy.deepcopy(docs))
+finally:
+    RUN_DATA.pop("ci/rust-toolchain.version", None)
+if any("ci/rust-toolchain.version is in RUN_DATA but also in GUARDED_FILES" in l for l in got):
+    print("RUNS-ON-SPLIT ok:   M396 a guarded file listed in RUN_DATA rejected")
+else:
+    fails += 1
+    print("RUNS-ON-SPLIT FAIL: M396 a guarded file listed in RUN_DATA was not rejected")
+
+# #164 (chela#519 round 2): G17 finds python wherever the shell would run it.
+g17("M397 python inside bash -c \"...\"", "bash -c \"python3 -c 'import yaml'\"\n", True, BENCH)
+g17("M398 python inside $(...)", "x=$(python3 -c 'print(1)')\n", True, BENCH)
+g17("M399 python inside backticks", "x=`python3 -c 1`\n", True, BENCH)
+g17("M400 python after ; with no space", "true;python3 -c 'x'\n", True, BENCH)
+g17("M401 python after && with no space", "true&&python3 -c 'x'\n", True, BENCH)
+g17("M402 python split by a backslash-newline", "py\\\nthon3 -c 'x'\n", True, BENCH)
+g17("M403 -mPwn is module Pwn, not -P", "python3 -mPwn\n", True, BENCH)
+g17("M404 -mIPython is module IPython, not -I", "python3 -mIPython\n", True, BENCH)
+g17("M405 -WI is a warning filter, not -I", "python3 -WI -c 'x'\n", True, BENCH)
+g17("M406 PYTHONPATH beside a PYTHONSAFEPATH=1 prefix", "PYTHONPATH=ci PYTHONSAFEPATH=1 python3 -m pytest\n", True, BENCH)
+g17("M407 PYTHONPATH prefix with -P", "PYTHONPATH=ci python3 -P -c 'x'\n", True, BENCH)
+g17("M408 an exported PYTHONPATH with -P", "export PYTHONPATH=ci\npython3 -P -c 'x'\n", True, BENCH)
+g17("M409 PYTHONPATH in the step env: with -P", "python3 -P -c 'x'\n", True, BENCH, env={"PYTHONPATH": "ci"})
+g17("M410 PYTHONPATH in the job env: with PYTHONSAFEPATH=1", "PYTHONSAFEPATH=1 python3 -m pytest\n", True, BENCH,
+    job_env={"PYTHONPATH": "ci"})
+g17("M411 PYTHONPATH in the workflow env: with -P", "python3 -P -c 'x'\n", True, BENCH, wf_env={"PYTHONPATH": "ci"})
+g17("M412 PYTHONPATH with -I", "PYTHONPATH=ci python3 -I -c 'x'\n", False, BENCH)
+g17("M413 python -I inside bash -c", "bash -c \"python3 -I -c 'x'\"\n", False, BENCH)
+g17("M414 python3-yaml (a package name) is not a python word", "sudo apt-get install -y python3-yaml\n", False, BENCH)
+
+
+# #164 (chela#519): the composite-action scan, with a planted tracked action.yml.
+def g17_action(name, run, expect_bad):
+    global fails, TRACKED, ACTION_ROOT
+    import tempfile
+    saved_tracked, saved_root = TRACKED, ACTION_ROOT
+    with tempfile.TemporaryDirectory() as root:
+        os.makedirs(os.path.join(root, "acts", "probe"))
+        with open(os.path.join(root, "acts", "probe", "action.yml"), "w") as handle:
+            json.dump({"name": "probe", "runs": {"using": "composite",
+                                                 "steps": [{"name": "probe step", "shell": "bash", "run": run}]}}, handle)
+        TRACKED, ACTION_ROOT = saved_tracked | {"acts", "acts/probe", "acts/probe/action.yml"}, root
+        try:
+            got = [l for l in check(copy.deepcopy(docs)) if l.startswith("G17 acts/probe/action.yml")]
+        finally:
+            TRACKED, ACTION_ROOT = saved_tracked, saved_root
+    if bool(got) == expect_bad:
+        print(f"RUNS-ON-SPLIT ok:   {name} {'rejected' if expect_bad else 'accepted'}")
+    else:
+        fails += 1
+        print(f"RUNS-ON-SPLIT FAIL: {name} was {'accepted' if expect_bad else 'rejected'}: {got}")
+
+
+g17_action("M415 a composite action running python3 -c", "python3 -c 'import yaml'\n", True)
+g17_action("M416 a composite action running python3 -I -c", "python3 -I -c 'import yaml'\n", False)
 
 if fails:
     print(f"RUNS-ON-SPLIT FAILED: {fails} problem(s)")

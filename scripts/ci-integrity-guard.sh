@@ -6,10 +6,11 @@
 # ref-write gate (`scripts/workflow-ref-write-gate.sh` + its self-test, chela#713) are the meta-tests
 # that verify the pipeline's own wiring and integrity. `scripts/ci-selftest-scope.sh` and its
 # self-test decide which gate self-tests a PR runs (batch BCI), so they are guarded too, as is
-# `ci/test-vendored-skills.sh`, which keeps agent skill trees out of the repo (B2-P0). The local
-# readers of `ci/rust-toolchain.version` (`.githooks/pre-commit`, `tools/local-gates.sh`,
+# `ci/test-vendored-skills.sh`, which keeps agent skill trees out of the repo (B2-P0). The toolchain
+# pin `ci/rust-toolchain.version` itself is guarded, so a toolchain bump needs the label (#164 c3.2),
+# and so are its local readers (`.githooks/pre-commit`, `tools/local-gates.sh`,
 # `tools/prepush-fast.sh`) and their self-tests (`ci/test-prepush-fast.sh`,
-# `ci/test-local-gates.sh`, `ci/test-ci-provision.sh`) are guarded too (#164), as are the LOC
+# `ci/test-local-gates.sh`, `ci/test-ci-provision.sh`) (#164), as are the LOC
 # and vendor-audit gates CI runs from the PR checkout, their self-tests and baseline updaters,
 # and the patch log the audit reads (`PATCHES.md`, `patches.d/`) (#164 c3.3, c4.1), and every
 # other script a ci.yml `run:` names (#164 chela#391: G16 in ci/test-runs-on-split.sh keeps the
@@ -17,6 +18,14 @@
 # gate, silently weakening CI without visible acknowledgement. This guard
 # fails any PR that touches those paths — or the guard itself (see GUARDED_FILES) — unless the
 # PR carries the `ci-change` label.
+#
+# APPEND_ONLY_FILES (chela#8): `loc-budget.toml` is append-only for an unlabelled PR. Adding lines
+# anywhere is open (a new crate's row, a history comment), but a PR that deletes or edits an
+# existing line, deletes the file, or changes its type or mode counts as a guarded change and
+# needs `ci-change`; so does any other path whose case fold is that name. That keeps raises in
+# `loc-budget.d/` fragments (still open), and makes cap lowering, fragment consolidation and the
+# test-baseline sync visible on the PR. Judged from the merge-base: its lines must be a subsequence
+# of the head's lines, byte for byte (raw blobs, no diff driver or attribute involved).
 #
 # Same security model as gate-rules-guard.sh:
 #   - `pull_request_target` so the PR cannot neuter the guard in its own diff.
@@ -164,6 +173,7 @@ is_alias_name() {
   case "$1/" in *[.\ ]/*) return 0 ;; esac
   return 1
 }
+APPEND_ONLY_FILES=(loc-budget.toml)
 FOLDED_FILES=()
 fold_guarded_files() {
   local g
@@ -191,18 +201,58 @@ is_guarded() {
 }
 git_ro() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
 
+# append_only_problem <path>: for a path in APPEND_ONLY_FILES, prints why the PR's change is not a
+# pure append (and returns 0), or prints nothing and returns 1 when every merge-base line is still
+# there, unedited and in order. Any doubt (a git call failing, a blob it cannot compare) is a
+# problem. A path whose case fold names an append-only file but is not that exact path is always
+# a problem: a case-insensitive checkout writes it onto the real file.
+append_only_problem() {
+  local p=$1 f g mb modes side dels
+  fold_path "$p"; f=$FOLDED
+  for g in "${APPEND_ONLY_FILES[@]}"; do
+    fold_path "$g"
+    [ "$f" = "$FOLDED" ] || continue
+    [ "$p" = "$g" ] || { echo "a case variant of the append-only $g"; return 0; }
+    mb=$(git_ro merge-base "$BASE" "$HEAD" 2>/dev/null) || { echo "no merge-base to compare $g with"; return 0; }
+    modes=$(git_ro --literal-pathspecs ls-tree "$mb" -- "$g" 2>/dev/null | cut -c1-12)/$(git_ro --literal-pathspecs ls-tree "$HEAD" -- "$g" 2>/dev/null | cut -c1-12)
+    [ "$modes" = "100644 blob /100644 blob " ] || { echo "$g is not a regular file on both sides (${modes// /})"; return 0; }
+    # Both blobs are read raw (no diff driver, attribute or algorithm can change the answer). The
+    # merge-base lines must be a subsequence of the head lines, byte for byte (a greedy match is
+    # exact for that); the first one that is not is named. A NUL byte, where awk implementations
+    # differ, fails closed.
+    git_ro cat-file blob "$mb:$g" > "$LIST.base" 2>/dev/null && git_ro cat-file blob "$HEAD:$g" > "$LIST.head" 2>/dev/null \
+      || { echo "cannot read $g on both sides"; return 0; }
+    for side in base head; do
+      tr -d '\000' < "$LIST.$side" | cmp -s - "$LIST.$side" || { echo "$g holds a NUL byte ($side)"; return 0; }
+    done
+    dels=$(awk 'FILENAME == ARGV[1] { b[++nb] = $0; next }
+                p < nb && ("" $0) == ("" b[p + 1]) { p++ }
+                END { print (p < nb ? p + 1 : 0) }' "$LIST.base" "$LIST.head" 2>/dev/null) || dels=""
+    case $dels in '' | *[!0-9]*) echo "cannot compare the two sides of $g"; return 0 ;; esac
+    [ "$dels" -eq 0 ] || { echo "$g: line $dels of the merge-base is deleted or edited (it is append-only)"; return 0; }
+    return 1
+  done
+  return 1
+}
+
 LIST=$(mktemp) || { echo "CI-INTEGRITY-GUARD FAIL: could not create scratch file for diff output"; exit 1; }
-trap 'rm -f "$LIST"' EXIT
+trap 'rm -f "$LIST" "$LIST.base" "$LIST.head"' EXIT
 if ! git_ro -c core.quotepath=false diff --no-renames --name-only -z "$BASE...$HEAD" > "$LIST"; then
   echo "CI-INTEGRITY-GUARD FAIL: git diff $BASE...$HEAD failed — cannot tell whether CI changed, so refusing"
   exit 1
 fi
 
 MATCHED=()
+APPEND_ONLY_WHY=()
 TOTAL=0
 while IFS= read -r -d '' path; do
   TOTAL=$((TOTAL + 1))
-  if is_guarded "$path"; then MATCHED+=("$path"); fi
+  if is_guarded "$path"; then
+    MATCHED+=("$path")
+  elif why=$(append_only_problem "$path"); then
+    MATCHED+=("$path")
+    APPEND_ONLY_WHY+=("$why")
+  fi
 done < "$LIST"
 
 if [ "${#MATCHED[@]}" -eq 0 ]; then
@@ -218,6 +268,11 @@ fi
 
 echo "CI-INTEGRITY-GUARD FAIL: this PR changes CI infrastructure (${GUARDED_DIRS[*]} or guarded gate files) without the '$LABEL' label:"
 printf '    %q\n' "${MATCHED[@]}"
+if [ "${#APPEND_ONLY_WHY[@]}" -gt 0 ]; then
+  echo "  Append-only (chela#8): a PR may add lines to ${APPEND_ONLY_FILES[*]}, not delete or edit them:"
+  printf '    %s\n' "${APPEND_ONLY_WHY[@]}"
+  echo "  Raise a cap with a loc-budget.d/ fragment instead; lowering a cap or consolidating needs the label."
+fi
 echo "  (A non-ASCII name, or a path component ending in '.' or a space, always counts: a checkout"
 echo "  can map it onto a guarded file.)"
 echo "  CI workflows and the meta-tests that verify their wiring are executable gate logic."

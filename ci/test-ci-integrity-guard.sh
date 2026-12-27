@@ -303,6 +303,71 @@ for g in "$GATE" "$REPO/scripts/gate-rules-guard.sh"; do
   grep -qx 'export LC_ALL=C' "$g" || fail "$g does not pin LC_ALL=C"
 done
 
+# 8d. chela#8: loc-budget.toml is append-only for an unlabelled PR. New lines anywhere pass;
+# deleting or editing a line, deleting the file, a type or mode change and a case variant are
+# rejected and named; the label lets an edit through; loc-budget.d/ fragments stay open.
+LB=loc-budget.toml
+LB_ROW=$(grep -n -m1 -E '^[a-z-]+ = [0-9]+$' "$LB" | cut -d: -f1)  # the first crate row
+[ -n "$LB_ROW" ] || fail "fixture: no crate row in $LB"
+lb_commit() { # $1 = branch, $2 = awk program run over loc-budget.toml (the rewrite of the file)
+  git checkout --quiet -B "$1" "$BASE"
+  awk -v ROW="$LB_ROW" "$2" "$LB" > "$SCRATCH/lb.new"; cat "$SCRATCH/lb.new" > "$LB"
+  git add -f -- "$LB"; git commit --quiet --no-verify -m "self-test"
+}
+commit_on feat/lb-append "$LB"
+expect_ok "a line appended to $LB"
+lb_commit feat/lb-insert 'NR == 47 { print "# inserted by the self-test" } { print }'
+expect_ok "a line inserted in the middle of $LB"
+lb_commit feat/lb-dup-insert 'NR == 47 { print } { print }'
+expect_ok "a copy of an existing line inserted next to it (a minimal diff has no deletion)"
+lb_commit feat/lb-edit 'NR == ROW { sub(/= [0-9]+/, "= 999999") } { print }'
+expect_reject "an edited row of $LB" "$LB"
+grep -qF 'append-only' <<<"$REJECT_OUT" || fail "an edited $LB was rejected without the append-only reason: $REJECT_OUT"
+lb_commit feat/lb-edit-comment 'NR == 3 { $0 = $0 " (edited)" } { print }'
+expect_reject "an edited comment line of $LB" "line 3 of the merge-base is deleted or edited"
+lb_commit feat/lb-delete-line 'NR != ROW { print }'
+expect_reject "a deleted row of $LB" "line $LB_ROW of the merge-base is deleted or edited"
+lb_commit feat/lb-edit-and-append 'NR == ROW { sub(/= [0-9]+/, "= 999999") } { print } END { print "# appended" }'
+expect_reject "an edit hidden beside an append" "line $LB_ROW of the merge-base is deleted or edited"
+lb_commit feat/lb-crlf 'NR == ROW { $0 = $0 "\r" } { print }'
+expect_reject "a CR added to one line" "line $LB_ROW of the merge-base is deleted or edited"
+out=$(HAS_LABEL=true "$GATE" "$BASE" HEAD 2>&1) || fail "guard rejected a labelled edit of $LB: $out"
+grep -qF "$LB" <<<"$out" || fail "guard passed a labelled edit of $LB without naming it: $out"
+# --text: a PR-side attribute that marks the file binary does not turn the count into '-'.
+git checkout --quiet -B feat/lb-binary-attr feat/lb-edit
+printf '%s -diff\n' "$LB" > .gitattributes; git add -f .gitattributes; git commit --quiet --no-verify -m "self-test"
+expect_reject "an edit with a -diff attribute beside it" "line $LB_ROW of the merge-base is deleted or edited"
+git checkout --quiet -f -B feat/lb-raw "$BASE"  # raw_commit -d needs a work tree that matches BASE
+expect_reject "a deleted $LB" "is not a regular file on both sides" "$(raw_commit -d "$LB")"
+expect_reject "$LB swapped for a symlink" "is not a regular file on both sides" "$(raw_commit -l "$LB")"
+git checkout --quiet -B feat/lb-exec "$BASE"
+git update-index --chmod=+x -- "$LB"; git commit --quiet --no-verify -m "self-test"
+expect_reject "$LB made executable" "is not a regular file on both sides"
+git checkout --quiet -f -B feat/lb-raw "$BASE"  # the index-only mode change leaves the work tree dirty
+for v in Loc-Budget.toml LOC-BUDGET.TOML; do
+  expect_reject "a case variant $v" "a case variant of the append-only $LB" "$(raw_commit "$v")"
+done
+# Judged from the merge-base: a row the BASE branch edited after the PR forked is not the PR's edit.
+lb_commit lb-base-moved 'NR == ROW { sub(/= [0-9]+/, "= 1") } { print }'
+git checkout --quiet feat/lb-append
+expect_ok "a base-branch edit of $LB must not be attributed to the PR" lb-base-moved
+# Lines compare as bytes, never as numbers (awk would read 10 and 1e1 as equal).
+lb_commit feat/lb-num-base '{ print } END { print "10" }'
+lbnum=$(git rev-parse HEAD)
+git checkout --quiet -B feat/lb-num "$lbnum"
+sed '$ s/^10$/1e1/' "$LB" > "$SCRATCH/lb.new"; cat "$SCRATCH/lb.new" > "$LB"
+git add -f -- "$LB"; git commit --quiet --no-verify -m "self-test"
+expect_reject_from "$lbnum" "10 edited to 1e1" "is deleted or edited"
+# A NUL byte, where awk implementations disagree, fails closed.
+git checkout --quiet -B feat/lb-nul "$BASE"
+printf 'x\000y\n' >> "$LB"; git add -f -- "$LB"; git commit --quiet --no-verify -m "self-test"
+expect_reject "a NUL byte appended to $LB" "holds a NUL byte (head)"
+git checkout --quiet -f -B feat/lb-raw "$BASE"
+commit_on feat/lb-fragment loc-budget.d/999-cig-fragment.toml loc-budget.d/157-agent-model-route.toml
+expect_ok "a new and an edited loc-budget.d fragment"
+commit_on feat/lb-lookalike docs/loc-budget.toml loc-budget.toml.bak crates/x/loc-budget.toml
+expect_ok "look-alikes of $LB"
+
 # 9. A workflow file renamed out of .github/workflows/ is still a CI change (proves --no-renames).
 git checkout --quiet -b feat/rename-out "$BASE"
 git mv "$CI_DIR/ci.yml" ci-relocated.yml
@@ -347,4 +412,4 @@ ec=0; out=$("$GATE" "\$(touch $SCRATCH/pwned)" HEAD 2>&1) || ec=$?
 grep -q 'CI-INTEGRITY-GUARD FAIL: git diff' <<<"$out" || fail "an unresolvable ref was not reported as a diff failure: $out"
 [ -e "$SCRATCH/pwned" ] && fail "a ref argument was evaluated as code"
 
-echo "SELF-TEST ok: ci-integrity guard passes clean PRs and labelled CI changes; rejects silent changes to .github/workflows/, meta-tests, the LOC and vendor-audit gates and the patch log (PATCHES.md, patches.d/), renames out of the guard tree, deletions, C-quotable filenames and edits to its own files (matched whole, case-folded; any non-ASCII or trailing-dot/space name counts); matches only the exact label flag and the exact path prefix; diffs from the merge-base; fails closed on usage (2) and diff (1) errors; treats refs as data"
+echo "SELF-TEST ok: ci-integrity guard passes clean PRs and labelled CI changes; rejects silent changes to .github/workflows/, meta-tests, the LOC and vendor-audit gates and the patch log (PATCHES.md, patches.d/), any deleted or edited line of loc-budget.toml (append-only), renames out of the guard tree, deletions, C-quotable filenames and edits to its own files (matched whole, case-folded; any non-ASCII or trailing-dot/space name counts); matches only the exact label flag and the exact path prefix; diffs from the merge-base; fails closed on usage (2) and diff (1) errors; treats refs as data"
