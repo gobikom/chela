@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::events::{cut, row_of, str_of};
+use crate::events::{ascii, cut, row_of, str_of};
 use crate::thai_words::field_display;
 
 /// The whole command line of each read: no text of the person or of chela is ever in it.
@@ -106,7 +106,8 @@ pub fn request(id: &str, json: &str) -> Request {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        rows.push(format!("  {action}: {}", text("command")?));
+        // #547: row 1 of a request is its command, as it runs: no run of blanks goes unnamed.
+        rows.push(format!("  {action}: {}", blanks(&text("command")?)));
         if !g["approvable"].as_bool().ok_or_else(bad)? {
             return Err(format!(
                 "not approvable: {}",
@@ -118,6 +119,32 @@ pub fn request(id: &str, json: &str) -> Request {
     }
     let repeats = "repeat request: approve it from a shell with --repeat";
     [Ok((rows, (of.to_string(), sha))), Err(repeats.into())][usize::from(repeat)].clone()
+}
+
+/// #547: a command as drawn, each run of blanks that is two or more, or is first or last, named as
+/// an escaped char is (`⟨U+0020×9⟩`): padding cannot push a text of the command out of sight or
+/// onto a row alone, and no blank of it is dropped or merged. Only a lone inner blank is drawn.
+fn blanks(command: &str) -> String {
+    let [open, times, close] = [["⟨", "×", "⟩"], ["<", " x", ">"]][usize::from(ascii())];
+    let (mut out, mut n) = (String::with_capacity(command.len()), 0);
+    for (at, c) in command.chars().map(Some).chain([None]).enumerate() {
+        if c == Some(' ') {
+            n += 1;
+            continue;
+        }
+        let edge = at == n || c.is_none(); // the run began the command, or ends it
+        match n {
+            0 => {}
+            1 if !edge => out.push(' '),
+            _ => out.push_str(&format!(
+                "{open}U+0020{}{close}",
+                [String::new(), format!("{times}{n}")][usize::from(n > 1)]
+            )),
+        }
+        n = 0;
+        out.extend(c);
+    }
+    out
 }
 
 /// #547: the reason a request is not approvable, as one row: its blanks as one, and not at all if it
@@ -213,9 +240,15 @@ pub fn parse(at: usize, json: &str) -> Answer {
         Some(vec![id, state, tries, batch, key, why, all, pass])
     };
     let rows = list.iter().take(MAX_ROWS);
-    let mut rows = rows.map(|e| item(e).ok_or_else(bad)).collect::<Answer>()?;
-    // The tasks of a batch are together, each batch in the order chela gave: newest first.
-    rows.sort_by_key(|cells| (at == 0).then(|| cells[3].clone()));
+    let rows = rows.map(|e| item(e).ok_or_else(bad)).collect::<Answer>()?;
+    // The tasks of a batch are together, the batches in the order chela gave them: newest first.
+    // #521: a batch is its whole id, not the 64 characters that are drawn: two that share them stay two.
+    let batch = |e: &Value| (!e["batch_id"].is_null()).then(|| e["batch_id"].to_string());
+    let keys: Vec<_> = list.iter().take(MAX_ROWS).map(batch).collect();
+    let first = |i: usize| keys.iter().position(|key| *key == keys[i]).unwrap_or(i);
+    let mut rows: Vec<_> = rows.into_iter().enumerate().collect();
+    rows.sort_by_key(|(i, _)| first(*i) * usize::from(at == 0));
+    let rows = rows.into_iter().map(|(_, row)| row).collect();
     Ok(rows)
 }
 
@@ -334,6 +367,8 @@ pub fn child_env(
 pub struct Tab {
     pub reading: Option<JoinHandle<Answer>>,
     pub got: Option<(Instant, Answer)>,
+    /// #521: the rows of the last read that came, while the latest read failed: shown, never acted on.
+    pub kept: Option<Vec<Vec<String>>>,
     /// How many answers came: what is drawn from `got` is made again when it moves.
     pub reads: u64,
 }
@@ -392,8 +427,14 @@ impl Reads {
 
     /// Starts the read of the panel's `tab` if it is Tasks or MCP with none in flight.
     pub fn start(&mut self, tab: usize) {
+        self.start_on(tab, cfg!(unix));
+    }
+
+    /// `start` on a system that is `unix` or not. #521: off unix `chela mcp` is refused, so the MCP
+    /// tab starts no read: it says that it is not available (`panel::heading`), not an error.
+    fn start_on(&mut self, tab: usize, unix: bool) {
         let at = tab.wrapping_sub(crate::panel::TASKS);
-        if self.tabs.get(at).is_none_or(|tab| tab.reading.is_some()) {
+        if self.tabs.get(at).is_none_or(|tab| tab.reading.is_some()) || !(unix || at == 0) {
             return;
         }
         let job = self.job(ARGV[at].split(' '), LIMITS);
@@ -473,6 +514,11 @@ impl Reads {
             if tab.reading.as_ref().is_some_and(JoinHandle::is_finished) {
                 let got = tab.reading.take().and_then(|thread| thread.join().ok());
                 let got = got.unwrap_or(Err("the read broke off".into()));
+                tab.kept = match (got.is_err(), tab.got.take()) {
+                    (true, Some((_, Ok(rows)))) => Some(rows),
+                    (true, _) => tab.kept.take(),
+                    _ => None,
+                };
                 tab.got = Some((Instant::now(), got));
                 tab.reads += 1;
             }
@@ -580,6 +626,67 @@ pub(crate) mod tests {
         // An id printed as a string is kept as it is.
         let text = r#"[{"id":"a.b-7","status":"done","attempt":1,"max_attempts":1,"new":[1]}]"#;
         assert_eq!(rows(0, text), ["#a.b-7|done|try 1/1|no batch|||null|a.b-7"]);
+    }
+
+    /// #521: the batches stay in the order chela gave them (newest first), not in the order of their
+    /// names, and two batches that share the 64 characters that are drawn are two batches.
+    #[test]
+    fn batches_keep_chela_s_order_and_are_told_apart_by_the_whole_id() {
+        let task = |id: u32, batch: &str| {
+            format!(
+                r#"{{"id":{id},"status":"queued","attempt":0,"max_attempts":1,"batch_id":"{batch}"}}"#
+            )
+        };
+        let ids = |list: Vec<String>| {
+            let rows = parse(0, &format!("[{}]", list.join(","))).unwrap();
+            rows.iter().map(|row| row[0].clone()).collect::<Vec<_>>()
+        };
+        let got = ids(vec![task(9, "zz"), task(8, "aa"), task(7, "zz")]);
+        assert_eq!(got, ["#9", "#7", "#8"]);
+        let same = "p".repeat(64);
+        let (a, b) = (format!("{same}A"), format!("{same}B"));
+        let got = ids(vec![task(3, &a), task(2, &b), task(1, &a)]);
+        assert_eq!(got, ["#3", "#1", "#2"]);
+    }
+
+    /// #521: a read that failed leaves the rows of the one before it (to be drawn, not to be acted
+    /// on), through any number of failed reads, until one succeeds.
+    #[test]
+    fn a_failed_read_keeps_the_rows_that_were_shown() {
+        let mut reads = Reads::default();
+        reads.tabs[0].got = Some((Instant::now(), parse(0, TASKS)));
+        let mut come = |answer: Answer| {
+            reads.tabs[0].reading = Builder::new().spawn(move || answer).ok();
+            wait(&mut reads);
+            (
+                reads.tabs[0].kept.as_ref().map(Vec::len),
+                reads.tabs[0].got.clone().unwrap().1,
+            )
+        };
+        assert_eq!(
+            come(Err("timed out".into())),
+            (Some(3), Err("timed out".into()))
+        );
+        assert_eq!(come(Err("too much output".into())).0, Some(3));
+        assert_eq!(come(Ok(Vec::new())), (None, Ok(Vec::new())));
+        assert_eq!(
+            come(Err("timed out".into())).0,
+            Some(0),
+            "the rows that were shown: none"
+        );
+    }
+
+    /// #521: off unix `chela mcp` is refused, so the MCP tab starts no read there; Tasks does.
+    #[test]
+    fn the_mcp_tab_starts_no_read_off_unix() {
+        let mut reads = Reads::default();
+        reads.start_on(crate::panel::TASKS + 1, false);
+        assert!(reads.tabs[1].reading.is_none() && reads.tabs[1].got.is_none());
+        reads.start_on(crate::panel::TASKS, false);
+        assert!(reads.tabs[0].reading.is_some());
+        reads.start_on(crate::panel::TASKS + 1, true);
+        assert!(reads.tabs[1].reading.is_some());
+        wait(&mut reads);
     }
 
     /// V19: anything but the list is one error, never a panic and never half a list.
@@ -2056,9 +2163,15 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
         ];
         assert_eq!(got.0, rows);
         assert_eq!(got.1, (D.to_string(), Some(SHA.to_string())));
-        // The command is shown blank for blank: the digest that `y` names covers every one.
-        let got = request("4", &show("4", &irreversible(" a  b   c "))).unwrap();
-        assert_eq!(got.0[1], "  git_push:  a  b   c ");
+        // #547: the command is shown blank for blank, each run of blanks but a lone inner one named:
+        // the digest that `y` names covers every one, and no padding is left to read as text.
+        let got = request("4", &show("4", &irreversible(" a  b   c d "))).unwrap();
+        assert_eq!(
+            got.0[1],
+            "  git_push: ⟨U+0020⟩a⟨U+0020×2⟩b⟨U+0020×3⟩c d⟨U+0020⟩"
+        );
+        let got = request("4", &show("4", &irreversible("   "))).unwrap();
+        assert_eq!(got.0[1], "  git_push: ⟨U+0020×3⟩");
         // No gate named: said so, the request is still whole.
         let none = gate("accept").replace(r#""gate-1""#, "null");
         let got = request("4", &show("4", &none)).unwrap();
