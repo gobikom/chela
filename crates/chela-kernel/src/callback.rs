@@ -305,12 +305,32 @@ pub fn shown_caller(caller: &str) -> String {
     shown_untrusted(&escape_forged_openers(&capped))
 }
 
+/// chela#166: a line of task state that holds a peer's text (the goal, an acceptance
+/// criterion): one line ([`one_line`]) with the mailbox fence over the FINISHED string, so
+/// fixed text after a peer field cannot complete a forged opener. Unlike [`shown_caller`] it
+/// keeps non-ASCII text, because a goal carries titles in any language. The caller caps first.
+pub(crate) fn fenced_line(text: &str) -> String {
+    chela_context::mailbox::escape_forged_openers(&one_line(text))
+}
+
+/// chela#166: a refused tmux target as shown: escaped, and cut before it is escaped.
+fn shown_target(target: &str) -> String {
+    match target.char_indices().nth(TMUX_SHOWN_MAX) {
+        Some((cut, _)) => format!("{}...", shown_untrusted(&target[..cut])),
+        None => shown_untrusted(target),
+    }
+}
+
+/// chela#166: the most characters of a refused tmux target that a refusal shows.
+const TMUX_SHOWN_MAX: usize = 80;
+
 /// chela#166: the most characters of a callback tmux session name.
 const TMUX_NAME_MAX: usize = 64;
 
 /// chela#166: a callback tmux target is a plain session name (1-64 of `[A-Za-z0-9_-]`, not
 /// starting with `-`), optionally `:` and a 1-4 digit window index. A strict allowlist: no
-/// `=`, `$`, `@`, `%`, `.`, path, option or whitespace ever reaches `tmux -t`.
+/// `=`, `$`, `@`, `%`, `.`, path, option or whitespace of the peer's reaches `tmux -t` (the
+/// `=` there is ours, [`exact_tmux_target`]).
 fn check_callback_tmux_target(target: &str) -> Result<(), String> {
     let (name, window) = match target.split_once(':') {
         Some((name, window)) => (name, Some(window)),
@@ -328,9 +348,55 @@ fn check_callback_tmux_target(target: &str) -> Result<(), String> {
     } else {
         Err(format!(
             "tmux inject refused: target '{}' is not a plain session or window id",
-            shown_untrusted(target)
+            shown_target(target)
         ))
     }
+}
+
+/// chela#166: the exact form of a target [`check_callback_tmux_target`] accepted: `=name:`
+/// or `=name:=index`. A bare `name` also matches a longer session by prefix, and an index
+/// without its own `=` also matches a window NAME by prefix. The colon is needed: tmux does
+/// not take `=name` as a pane target.
+fn exact_tmux_target(target: &str) -> String {
+    match target.split_once(':') {
+        Some((name, window)) => format!("={name}:={window}"),
+        None => format!("={target}:"),
+    }
+}
+
+/// chela#166: this process's own pane (`$TMUX_PANE`), when it is known. `None` in a subagent
+/// child: the pane it inherits is its parent's, which it may reach (as `ping_reply` rules).
+fn own_tmux_pane() -> Option<String> {
+    let non_empty = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
+    match non_empty("CHELA_PARENT_CALL_ID") {
+        Some(_) => None,
+        None => non_empty("TMUX_PANE"),
+    }
+}
+
+/// chela#166: where the paste and the Enter go. With a known own pane the target is resolved
+/// once to its pane id, which is refused if it is the own pane and addressed from then on, so
+/// the pane checked is the pane typed into. Otherwise the exact target itself. Call it only
+/// after `has-session`: tmux answers `display-message` with another pane for a target it does
+/// not find.
+fn callback_pane(exact: String) -> Result<String, String> {
+    let Some(own) = own_tmux_pane() else {
+        return Ok(exact);
+    };
+    let out = tmux_command()
+        .args(["display-message", "-t", &exact, "-p", "#{pane_id}"])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("tmux unavailable for display-message ({:?})", e.kind()))?;
+    let pane = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let is_id = |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+    if !out.status.success() || !pane.strip_prefix('%').is_some_and(is_id) {
+        return Err("tmux inject refused: cannot resolve the target's pane".to_string());
+    }
+    if pane == own {
+        return Err("tmux inject refused: the target is this process's own pane".to_string());
+    }
+    Ok(pane)
 }
 
 /// chela#166 (155.SL1, R1 A-M1): a text injected into a pane as one line, for the callback
@@ -1134,7 +1200,8 @@ fn inject_tmux_message_if(supported: bool, target: &str, text: &str) -> Result<(
             .stderr(std::process::Stdio::null())
             .status()
     };
-    match quiet(&["has-session", "-t", target]) {
+    let exact = exact_tmux_target(target);
+    match quiet(&["has-session", "-t", &exact]) {
         Ok(status) if !status.success() => {
             let target = shown_untrusted(target);
             return Err(format!(
@@ -1143,6 +1210,7 @@ fn inject_tmux_message_if(supported: bool, target: &str, text: &str) -> Result<(
         }
         other => tmux_step("has-session", other)?,
     }
+    let pane = callback_pane(exact)?;
     let load = tmux_command()
         .args(["load-buffer", "-"])
         .stdin(std::process::Stdio::piped())
@@ -1157,13 +1225,13 @@ fn inject_tmux_message_if(supported: bool, target: &str, text: &str) -> Result<(
             child.wait()
         });
     tmux_step("load-buffer", load)?;
-    tmux_step("paste-buffer", quiet(&["paste-buffer", "-t", target]))?;
+    tmux_step("paste-buffer", quiet(&["paste-buffer", "-t", &pane]))?;
     // Separate Enter after a delay (chela#302 race findings). An unsubmitted paste was not
     // delivered (chela#1223 M2), e.g. the pane went away during the delay.
     std::thread::sleep(std::time::Duration::from_millis(500));
     tmux_step(
         "send-keys Enter",
-        quiet(&["send-keys", "-t", target, "Enter"]),
+        quiet(&["send-keys", "-t", &pane, "Enter"]),
     )
 }
 
@@ -2085,16 +2153,28 @@ mod tests {
     }
 
     /// Points this thread's tmux at a fake script for the guard's life (chela#1223 M2).
-    struct FakeTmux;
+    /// The ambient own-pane variables are unset meanwhile (chela#166), so a run inside tmux
+    /// behaves as one outside; `test_env_lock` is held at every call site.
+    struct FakeTmux([(&'static str, Option<std::ffi::OsString>); 2]);
     impl FakeTmux {
         fn new(script: &std::path::Path) -> Self {
             FAKE_TMUX.with(|f| *f.borrow_mut() = Some(script.to_path_buf()));
-            Self
+            let saved = ["TMUX_PANE", "CHELA_PARENT_CALL_ID"].map(|k| (k, std::env::var_os(k)));
+            for (key, _) in &saved {
+                std::env::remove_var(key);
+            }
+            Self(saved)
         }
     }
     impl Drop for FakeTmux {
         fn drop(&mut self) {
             FAKE_TMUX.with(|f| *f.borrow_mut() = None);
+            for (key, value) in &self.0 {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
         }
     }
 
@@ -2776,10 +2856,94 @@ mod tests {
                     let shown = shown_caller(input);
                     assert!(shown.chars().count() <= cap * 10, "unbounded");
                     assert!(shown.chars().all(|c| c == ' ' || c.is_ascii_graphic()));
-                    let _ = check_callback_tmux_target(input);
+                    let _ = fenced_line(input);
+                    if let Err(refused) = check_callback_tmux_target(input) {
+                        assert!(refused.len() <= TMUX_SHOWN_MAX * 10 + 100, "unbounded");
+                    }
                 }
             })
             .expect("spawn");
         worker.join().expect("no panic");
+    }
+
+    /// A fake tmux that logs each call's argv, one line each, and answers `display-message`
+    /// with `pane`.
+    #[cfg(unix)]
+    fn argv_tmux(home: &TempHome, log: &Path, pane: &str) -> std::path::PathBuf {
+        let script = home.path().join("fake-tmux");
+        let body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1\" in\n  load-buffer) cat >/dev/null ;;\n  \
+             display-message) printf '%s\\n' '{pane}' ;;\nesac\nexit 0\n",
+            log.display()
+        );
+        crate::exec_support::write_executable(&script, body);
+        script
+    }
+
+    /// chela#166: every step names the session (and the window) exactly, for both accepted
+    /// target forms; tmux would match a bare name, or a bare index, by prefix.
+    #[cfg(unix)]
+    #[test]
+    fn s166_callback_addresses_its_tmux_target_exactly() {
+        let _env = crate::test_env_lock();
+        let home = TempHome::new("tmux-exact");
+        for (target, exact) in [("dev", "=dev:"), ("dev:3", "=dev:=3")] {
+            let log = home.path().join("argv");
+            let _ = std::fs::remove_file(&log);
+            let _fake = FakeTmux::new(&argv_tmux(&home, &log, "%7"));
+            assert_eq!(inject_tmux_message_if(true, target, "x"), Ok(()));
+            assert_eq!(
+                std::fs::read_to_string(&log).expect("argv"),
+                format!(
+                    "has-session -t {exact}\nload-buffer -\npaste-buffer -t {exact}\n\
+                     send-keys -t {exact} Enter\n"
+                )
+            );
+        }
+    }
+
+    /// chela#166: the own pane is refused before anything is loaded or pasted; another pane is
+    /// typed into by the id that was checked; an unresolved pane is refused. A subagent child
+    /// may reach the pane it inherited (its parent's).
+    #[cfg(unix)]
+    #[test]
+    fn s166_callback_never_types_into_its_own_pane() {
+        let _env = crate::test_env_lock();
+        let home = TempHome::new("tmux-own");
+        let run = |answer: &str, child: bool| {
+            let log = home.path().join("argv");
+            let _ = std::fs::remove_file(&log);
+            let _fake = FakeTmux::new(&argv_tmux(&home, &log, answer));
+            std::env::set_var("TMUX_PANE", "%7");
+            if child {
+                std::env::set_var("CHELA_PARENT_CALL_ID", "c1");
+            }
+            let sent = inject_tmux_message_if(true, "dev:3", "x");
+            (sent, std::fs::read_to_string(&log).expect("argv"))
+        };
+        let asked = "has-session -t =dev:=3\ndisplay-message -t =dev:=3 -p #{pane_id}\n";
+        let own = "tmux inject refused: the target is this process's own pane";
+        assert_eq!(run("%7", false), (Err(own.to_string()), asked.to_string()));
+        let sent = "load-buffer -\npaste-buffer -t %70\nsend-keys -t %70 Enter\n";
+        assert_eq!(run("%70", false), (Ok(()), format!("{asked}{sent}")));
+        let unresolved = "tmux inject refused: cannot resolve the target's pane";
+        for answer in ["", "%", "7", "%7x"] {
+            let want = (Err(unresolved.to_string()), asked.to_string());
+            assert_eq!(run(answer, false), want, "{answer:?}");
+        }
+        let (sent, argv) = run("%7", true);
+        assert_eq!(sent, Ok(()));
+        assert!(argv.contains("paste-buffer -t =dev:=3\n"), "{argv}");
+    }
+
+    /// chela#166: a refusal shows at most `TMUX_SHOWN_MAX` characters of the target.
+    #[test]
+    fn s166_a_refused_tmux_target_is_capped() {
+        let shown = |target: String| check_callback_tmux_target(&target).expect_err("refused");
+        let at_cap = shown("x".repeat(TMUX_SHOWN_MAX));
+        assert!(at_cap.contains(&format!("'{}'", "x".repeat(TMUX_SHOWN_MAX))));
+        let over = shown("\u{e01}".repeat(100_000));
+        let want = format!("'{}...'", "\\u{e01}".repeat(TMUX_SHOWN_MAX));
+        assert!(over.contains(&want), "{over}");
     }
 }
