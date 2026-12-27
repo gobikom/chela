@@ -12796,9 +12796,10 @@ fn error_texts(raw: &str, code: &str, credit: bool, redactor: Option<&Redactor>)
     // the new text, main's with registered values masked (credit), main's, `unaligned`.
     let new = credit.then(|| masked.clone()).or(t.cloned());
     let new = [new, t.map(line_of), Some(stderr_error_line(code, &masked))];
-    let held = credit
-        .then(|| redact(&full))
-        .unwrap_or_else(|| old[0].clone());
+    let held = match credit {
+        true => redact(&full),
+        false => old[0].clone(),
+    };
     let held = [held, old[1].clone(), old[2].clone()].map(|t| place(&t));
     let gone = [mark.clone(), line_of(&mark), stderr_error_line(code, &mark)].map(Some);
     let steps = [new, held, old.clone().map(|t| place(&t)), gone];
