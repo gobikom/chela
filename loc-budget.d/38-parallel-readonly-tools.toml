@@ -1,0 +1,13 @@
+# chela#38 (decision Q4 B): parallel read-only tools within one turn. chela-kernel: the read batch
+# kind in batch_runs, start_read_batch (decide in model order, split at every prompted or
+# denied call), run_read_segment (the chela#675 interrupt window), decide_noting_ask, the two
+# defaulted ToolExecutor methods, and a ran batch keeping its results under an interrupt.
+# chela-context: ToolResultCache::epoch, remember_from (per-batch invalidation) and same_call.
+# chela-tools: is_parallel_read_tool, MAX_PARALLEL_READS, run_capped (capped scoped threads,
+# one catch_unwind per read), read_batch, and finish_call (the execute tail, now shared).
+# Measured with scripts/loc-gate.sh on base db4aa3c6 plus this change: chela-kernel 22494 to
+# 22640, chela-context 13591 to 13612, chela-tools 28012 to 28181.
+[budgets]
+chela-kernel = 146
+chela-context = 21
+chela-tools = 169

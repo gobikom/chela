@@ -890,6 +890,17 @@ mod box_dyn_api_client_forwarding_tests {
 
 /// One `(tool_use_id, tool_name, input)` the model asked for.
 type ToolUse = (String, String, String);
+/// chela#38: one read-batch call's result and the display it produced.
+type ReadOutcome = (
+    Result<String, ToolError>,
+    Option<chela_context::ToolDisplay>,
+);
+/// chela#38: which concurrent path a run of consecutive calls takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchKind {
+    Agent,
+    Read,
+}
 /// A policy decision made ahead of its turn in the loop: the decision, the input it was
 /// made on, and the override it applied, if any.
 type PreDecision = (PolicyDecision, String, Option<chela_policy::OverrideInfo>);
@@ -923,6 +934,28 @@ pub trait ToolExecutor {
         calls
             .iter()
             .map(|(id, name, input)| self.execute_call(id, name, input))
+            .collect()
+    }
+
+    /// chela#38: whether this call is a read-only, cache-classified read (read/grep/glob
+    /// class) that may run concurrently with neighbouring reads the policy allowed without
+    /// an approval prompt. Everything else stays sequential.
+    fn parallel_read(&self, _tool_name: &str) -> bool {
+        false
+    }
+
+    /// chela#38: run allowed read-class calls together; results, each with the call's
+    /// display, are in the order of `calls`. The default is sequential.
+    fn execute_read_batch(
+        &mut self,
+        calls: &[(String, String, String)],
+    ) -> Vec<(
+        Result<String, ToolError>,
+        Option<chela_context::ToolDisplay>,
+    )> {
+        calls
+            .iter()
+            .map(|(id, name, input)| (self.execute_call(id, name, input), self.take_display()))
             .collect()
     }
 
@@ -4156,6 +4189,18 @@ where
         input: String,
         ctx: Option<&PolicyContext>,
     ) -> (PolicyDecision, String) {
+        let (decision, input, _) = self.decide_noting_ask(tool_name, input, ctx);
+        (decision, input)
+    }
+
+    /// [`Self::decide_with_approval`], also saying whether the human was asked (chela#38:
+    /// a call that needed an approval prompt never joins a parallel read batch).
+    fn decide_noting_ask(
+        &mut self,
+        tool_name: &str,
+        input: String,
+        ctx: Option<&PolicyContext>,
+    ) -> (PolicyDecision, String, bool) {
         // Model calls converge here; replay of an approved proposal is a separate
         // human-entry path, not an approval route exposed to a supervised child.
         if self.ledger_supervised && matches!(tool_name, "agent" | "agent_send" | "msg_send") {
@@ -4165,15 +4210,20 @@ where
                     reason: "nested_agent_supervised".into(),
                 },
                 input,
+                false,
             );
         }
         let observer = &mut self.observer;
+        let mut asked = false;
         let (decision, input) = self.approvals.decide(
             self.policy_engine.as_ref(),
             tool_name,
             input,
             ctx,
-            &mut |request| observer.on_approval_request(request),
+            &mut |request| {
+                asked = true;
+                observer.on_approval_request(request);
+            },
         );
         // Classify the effective input after any edit and all approval answers.
         if self.ledger_supervised
@@ -4215,7 +4265,7 @@ where
                             })
                         {
                             self.irreversible_grant.take();
-                            return (decision, input);
+                            return (decision, input, asked);
                         }
                         request.record(&mut self.irreversible_requests);
                     }
@@ -4225,33 +4275,108 @@ where
                             reason: format!("irreversible_requires_human:{action}"),
                         },
                         input,
+                        asked,
                     );
                 }
             }
         }
-        (decision, input)
+        (decision, input, asked)
     }
 
     /// chela#750: runs of two or more consecutive batchable calls, keyed by the id of the
-    /// first call of each run.
-    fn batch_runs(&self, calls: &[(String, String, String)]) -> BTreeMap<String, Vec<ToolUse>> {
-        let mut runs: BTreeMap<String, Vec<ToolUse>> = BTreeMap::new();
+    /// first call of each run. chela#38: a run holds one kind only (agent or read class);
+    /// any other call, or a call of the other kind, closes it.
+    fn batch_runs(
+        &self,
+        calls: &[(String, String, String)],
+    ) -> BTreeMap<String, (BatchKind, Vec<ToolUse>)> {
+        let mut runs = BTreeMap::new();
         let mut current: Vec<ToolUse> = Vec::new();
-        let mut flush = |current: &mut Vec<ToolUse>| {
-            if current.len() >= 2 {
-                runs.insert(current[0].0.clone(), std::mem::take(current));
+        let mut kind = None;
+        let mut flush = |current: &mut Vec<ToolUse>, kind: Option<BatchKind>| {
+            if let (true, Some(kind)) = (current.len() >= 2, kind) {
+                runs.insert(current[0].0.clone(), (kind, std::mem::take(current)));
             }
             current.clear();
         };
         for call in calls {
-            if self.tool_executor.batches(&call.1) {
-                current.push(call.clone());
+            let this = if self.tool_executor.batches(&call.1) {
+                Some(BatchKind::Agent)
+            } else if self.tool_executor.parallel_read(&call.1) {
+                Some(BatchKind::Read)
             } else {
-                flush(&mut current);
+                None
+            };
+            if this != kind {
+                flush(&mut current, kind);
+                kind = this;
+            }
+            if this.is_some() {
+                current.push(call.clone());
             }
         }
-        flush(&mut current);
+        flush(&mut current, kind);
         runs
+    }
+
+    /// chela#38: decide every call of a read run in model order through the unchanged
+    /// per-call path (one evaluation each, so each prompt is asked alone and in order),
+    /// then split it at every call that was not allowed without a prompt. Each stretch of
+    /// two or more quietly allowed reads is keyed by its first call and run when the loop
+    /// reaches it; a call that was asked, denied, or stands alone runs on the normal path.
+    fn start_read_batch(
+        &mut self,
+        run: Vec<ToolUse>,
+        predecided: &mut BTreeMap<String, PreDecision>,
+        segments: &mut BTreeMap<String, Vec<ToolUse>>,
+    ) {
+        let mut segment: Vec<ToolUse> = Vec::new();
+        let mut close = |segment: &mut Vec<ToolUse>| {
+            if segment.len() >= 2 {
+                segments.insert(segment[0].0.clone(), std::mem::take(segment));
+            }
+            segment.clear();
+        };
+        for (id, name, input) in run {
+            let ctx = self.task_policy_context();
+            let (decision, input, asked) = self.decide_noting_ask(&name, input, ctx.as_ref());
+            let overridden = chela_policy::take_last_override();
+            let terminal = matches!(decision, PolicyDecision::DenyTerminal { .. });
+            if matches!(decision, PolicyDecision::Allow) && !asked {
+                segment.push((id.clone(), name, input.clone()));
+            } else {
+                close(&mut segment);
+            }
+            predecided.insert(id, (decision, input, overridden));
+            if terminal {
+                break;
+            }
+        }
+        close(&mut segment);
+    }
+
+    /// chela#38: run one stretch of quietly allowed reads together. Same interrupt window
+    /// as [`Self::start_batch`]: an interrupt before it starts runs none of them, and the
+    /// loop then refuses each call on its own; once started, it runs to completion like a
+    /// single non-pre-emptible read.
+    fn run_read_segment(
+        &mut self,
+        segment: &[ToolUse],
+        prefetched: &mut BTreeMap<String, Result<String, ToolError>>,
+        displays: &mut BTreeMap<String, Option<chela_context::ToolDisplay>>,
+    ) {
+        let _op = self
+            .interrupt_token
+            .as_ref()
+            .map(|token| token.enter_tool(&segment[0].1));
+        if self.interrupt_ends_turn(false) {
+            return;
+        }
+        let outcomes: Vec<ReadOutcome> = self.tool_executor.execute_read_batch(segment);
+        for ((id, _, _), (result, display)) in segment.iter().zip(outcomes) {
+            prefetched.insert(id.clone(), result);
+            displays.insert(id.clone(), display);
+        }
     }
 
     /// chela#750: decide every call of a run through the unchanged per-call policy path,
@@ -7592,6 +7717,10 @@ where
             let mut batch_runs = self.batch_runs(&pending_tool_uses);
             let mut predecided: BTreeMap<String, PreDecision> = BTreeMap::new();
             let mut prefetched: BTreeMap<String, Result<String, ToolError>> = BTreeMap::new();
+            let mut read_segments: BTreeMap<String, Vec<ToolUse>> = BTreeMap::new();
+            // chela#38: an entry for every call a read batch ran (its display, if any).
+            let mut read_displays: BTreeMap<String, Option<chela_context::ToolDisplay>> =
+                BTreeMap::new();
             let mut pending = pending_tool_uses.into_iter();
             while let Some((tool_use_id, tool_name, input)) = pending.next() {
                 // chela#651 P1a: between tool calls — a batch interrupted after
@@ -7601,11 +7730,19 @@ where
                 if self.interrupt_ends_turn(false) {
                     let skipped = std::iter::once((tool_use_id, tool_name, input)).chain(pending);
                     for (id, name, _) in skipped {
+                        // chela#38: a read batch that already ran keeps its results, as a
+                        // single read that ran does; nothing after it starts.
+                        let ran = read_displays
+                            .remove(&id)
+                            .and_then(|_| prefetched.remove(&id));
+                        let (text, is_error) = match ran {
+                            Some(Ok(output)) => (output, false),
+                            Some(Err(error)) => (error.to_string(), true),
+                            None => (INTERRUPT_NOT_STARTED.to_string(), true),
+                        };
                         // The wire saw this tool_call; close it on the wire too.
-                        self.observer
-                            .on_tool_result(&id, INTERRUPT_NOT_STARTED, true);
-                        let result =
-                            ConversationMessage::tool_result(id, name, INTERRUPT_NOT_STARTED, true);
+                        self.observer.on_tool_result(&id, &text, is_error);
+                        let result = ConversationMessage::tool_result(id, name, text, is_error);
                         self.session.push(result.clone());
                         tool_results.push(result);
                     }
@@ -7623,8 +7760,17 @@ where
                     self.close_credit_stopped_calls(skipped, &mut prefetched);
                     return Err(stop);
                 }
-                if let Some(run) = batch_runs.remove(&tool_use_id) {
-                    self.start_batch(run, &mut predecided, &mut prefetched);
+                match batch_runs.remove(&tool_use_id) {
+                    Some((BatchKind::Agent, run)) => {
+                        self.start_batch(run, &mut predecided, &mut prefetched);
+                    }
+                    Some((BatchKind::Read, run)) => {
+                        self.start_read_batch(run, &mut predecided, &mut read_segments);
+                    }
+                    None => {}
+                }
+                if let Some(segment) = read_segments.remove(&tool_use_id) {
+                    self.run_read_segment(&segment, &mut prefetched, &mut read_displays);
                 }
                 let is_done_tool = tool_name == DONE_TOOL;
                 let is_task_tool = is_task_state_tool(&tool_name);
@@ -7766,6 +7912,11 @@ where
                             let (output, is_error) = match handled_as_skill {
                                 Some(outcome) => (outcome.output, outcome.is_error),
                                 None => {
+                                    // chela#38: a read batch's display precedes its result.
+                                    if let Some(Some(display)) = read_displays.remove(&tool_use_id)
+                                    {
+                                        self.observer.on_tool_display(&tool_use_id, &display);
+                                    }
                                     match prefetched.remove(&tool_use_id).unwrap_or_else(|| {
                                         self.execute_tracked(&tool_use_id, &tool_name, &input)
                                     }) {
