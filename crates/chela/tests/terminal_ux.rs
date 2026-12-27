@@ -1438,6 +1438,26 @@ mod doctor {
         assert!(text.ends_with("next: chela login codex\n"), "{text}");
     }
 
+    /// chela#609: `doctor --json` says whether this binary can offer the approval channel,
+    /// with the same exit code as `doctor`. A client reads `available` before it starts a
+    /// session.
+    #[test]
+    fn doctor_json_reports_the_approval_channel() {
+        let s = Sandbox::new();
+        let out = run(s.command(&["doctor", "--json"]), 1);
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["ready"], false, "{report}");
+        assert!(report["version"].is_string(), "{report}");
+        let channel = &report["approval_channel"];
+        // Available without a reason, or unavailable with one. A test build is unsigned, so
+        // macOS refuses it; Linux depends on the host's ptrace_scope.
+        let available = channel["available"].as_bool().unwrap();
+        assert_eq!(available, channel["reason"].is_null(), "{report}");
+        if cfg!(target_os = "macos") {
+            assert!(!available, "{report}");
+        }
+    }
+
     /// V10: a bad form is a one-line usage error, exit 2, and `--help` still wins.
     #[test]
     fn doctor_rejects_extra_arguments_and_help_wins() {
@@ -1445,7 +1465,7 @@ mod doctor {
         let out = run(s.command(&["doctor", "extra"]), 2);
         assert!(out.stdout.is_empty());
         let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-        assert_eq!(stderr, "chela: supported: `doctor`\n");
+        assert_eq!(stderr, "chela: supported: `doctor [--json]`\n");
         // `doctor --help` is the doctor's own short help; `--help` elsewhere is unchanged.
         let help = stdout(&run(s.command(&["doctor", "--help"]), 0));
         assert!(

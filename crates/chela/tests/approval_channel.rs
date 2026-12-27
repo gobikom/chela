@@ -99,12 +99,12 @@ fn the_approval_channel_without_framed_input_is_a_usage_error() {
     );
 }
 
-/// chela#1008: off Linux there is no Yama and no `PR_SET_DUMPABLE`, so a framed
-/// session asking for the human channel is refused before `process_start` — the
-/// channel is never offered unhardened.
+/// chela#1008: off Linux a framed session asking for the human channel is refused before
+/// `process_start` unless the build is protected (macOS hardened runtime, chela#609) —
+/// the channel is never offered unhardened.
 #[cfg(not(target_os = "linux"))]
 #[test]
-fn the_approval_channel_is_refused_off_linux() {
+fn the_approval_channel_is_refused_unprotected_off_linux() {
     let root = std::env::temp_dir().join(format!("chela-1008-approval-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("home")).expect("create sandbox");
@@ -144,8 +144,14 @@ fn the_approval_channel_is_refused_off_linux() {
         !stdout.contains(r#""type":"process_start""#),
         "an unhardened channel must never start: {stdout}"
     );
+    // chela#609: macOS offers it, but not to the unsigned build a test runs.
+    let why = if cfg!(target_os = "macos") {
+        "--approval-channel refused: this chela is not signed with hardened runtime"
+    } else {
+        "--approval-channel refused: it requires Linux"
+    };
     assert!(
-        format!("{stdout}{stderr}").contains("--approval-channel refused: it requires Linux"),
+        format!("{stdout}{stderr}").contains(why),
         "stdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
