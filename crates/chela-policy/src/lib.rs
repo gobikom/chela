@@ -2185,6 +2185,8 @@ impl PolicyEngine for PolicyChain {
 ///   word, an alias (`git -c alias.p=push p`), or a redirect before the subcommand
 /// - The chela#639 shapes wherever only the whitespace split would reach them
 ///   (inside quotes, or after quoting that throws off the quote reading)
+/// - The chela#639 shapes with an unquoted `$(...)` among the words that matter
+///   (`git -C $(pwd) push origin main`): the substitution splits the command
 ///
 /// Here-document prose and a redirect to a file named `main` can be refused;
 /// that is accepted.
@@ -9581,6 +9583,8 @@ mod tests {
                 "git -C git push origin main",
                 "x;git -C d push origin main;echo y",
                 "git -C d \\\npush origin main",
+                // Only the reading as written sees this one: `plain_words` drops `git`.
+                "x;gh -R git push origin main;echo y",
             ],
         );
         assert_git_rows(
