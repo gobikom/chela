@@ -426,27 +426,118 @@ fn e12_resume_with_an_invalid_stored_goal_refuses() {
     );
 }
 
-/// E13 (chela#1074 G4, T7): `--continue <id>` without `--result` is refused at parse time
-/// instead of silently resuming the latest session interactively.
+/// E13 (chela#46): `--continue <id>` without `--result` resumes THAT session interactively.
+/// An id that is not a free session of this cwd is refused (exit 2, `session-select-failed`),
+/// never answered by a fresh or the latest session; the shell-controlled id is checked first.
 #[test]
-fn e13_continue_id_without_result_is_a_usage_error() {
-    let s = Sandbox::new("e13");
-    let run = s.run_input(&["--continue", "abc"], Some("hello\n"));
-    assert_eq!(
-        (run.code, run.error_codes()),
-        (Some(10), vec!["usage".to_string()]),
-        "stdout:\n{}\nstderr:\n{}",
-        run.stdout,
-        run.stderr
-    );
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "interactive --continue wiring: run on Linux CI (orchestrator Q2 = A)"
+)]
+fn e13_continue_unknown_id_interactive_refuses_and_starts_nothing() {
+    let s = Sandbox::new("e13a");
+    let latest = s.seed(|_| {});
+    let run = s.run_input(&["--continue", "no-such-session"], Some("hello\n"));
+    run.assert_refused("session-select-failed");
     assert!(
-        run.stderr.contains(
-            "--continue <id> requires --result <path> (one-shot continuation); use --continue \
-             without an id to resume the latest session interactively"
-        ),
+        run.stdout
+            .contains("session no-such-session does not exist"),
         "{}",
-        run.stderr
+        run.stdout
     );
+    let n: i64 = rusqlite::Connection::open(s.db())
+        .expect("open db")
+        .query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))
+        .expect("count");
+    assert_eq!(
+        (n, latest.is_empty()),
+        (1, false),
+        "no fresh row was started"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "interactive --continue wiring: run on Linux CI (orchestrator Q2 = A)"
+)]
+fn e13_continue_id_of_another_cwd_or_a_live_owner_refuses() {
+    let s = Sandbox::new("e13b");
+    let other = SessionStore::open_or_create(&s.db(), "m", "/somewhere/else").expect("other");
+    let other_id = other.session_id().to_string();
+    drop(other);
+    s.run_input(&["--continue", &other_id], Some("hello\n"))
+        .assert_refused("session-select-failed");
+    let live = SessionStore::open_or_create(&s.db(), "m", &s.cwd()).expect("live");
+    let run = s.run_input(&["--continue", live.session_id()], Some("hello\n"));
+    run.assert_refused("session-select-failed");
+    assert!(
+        run.stdout
+            .contains("is in use by another live chela process"),
+        "{}",
+        run.stdout
+    );
+    drop(live);
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "interactive --continue wiring: run on Linux CI (orchestrator Q2 = A)"
+)]
+fn e13_continue_named_id_resumes_that_session_not_the_latest() {
+    let s = Sandbox::new("e13c");
+    let older = s.seed(|_| {});
+    s.sql(
+        "UPDATE sessions SET updated_at='2000-01-01T00:00:00Z' WHERE id=?1",
+        &older,
+    );
+    let newer = s.seed(|_| {});
+    // Both rows start unclaimed: a claim is what sets the heartbeat.
+    s.sql(
+        "UPDATE sessions SET heartbeat_at=NULL, owner_token=NULL WHERE id=?1",
+        &older,
+    );
+    s.sql(
+        "UPDATE sessions SET heartbeat_at=NULL, owner_token=NULL WHERE id=?1",
+        &newer,
+    );
+    let run = s.run_input(&["--continue", &older], Some("hello\n"));
+    // Past the select guard: it fails at the provider (no listener), not at the store.
+    assert!(
+        !run.error_codes()
+            .contains(&"session-select-failed".to_string()),
+        "{}",
+        run.stdout
+    );
+    let claimed = |id: &str| -> bool {
+        rusqlite::Connection::open(s.db())
+            .expect("open db")
+            .query_row(
+                "SELECT heartbeat_at IS NOT NULL FROM sessions WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .expect("row")
+    };
+    let owned = (claimed(&older), claimed(&newer));
+    assert_eq!(owned, (true, false), "only the named session was claimed");
+}
+
+#[test]
+fn e13_continue_id_with_a_path_is_a_usage_error() {
+    let s = Sandbox::new("e13d");
+    for bad in ["../x", "a/b", "a..b", "a\\b"] {
+        let run = s.run_input(&["--continue", bad], Some("hello\n"));
+        assert_eq!(
+            (run.code, run.error_codes()),
+            (Some(10), vec!["usage".to_string()]),
+            "{bad}: stdout:\n{}\nstderr:\n{}",
+            run.stdout,
+            run.stderr
+        );
+        assert!(run.stderr.contains("invalid session id"), "{}", run.stderr);
+    }
 }
 
 /// E14 (chela#1074 L-hint, T9): the chain-depth refusal names its own remedy; continuing the
