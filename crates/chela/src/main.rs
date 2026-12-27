@@ -30726,13 +30726,17 @@ mod k8_superset_tests {
             ),
             (split.as_str(), "q4_CeNwpcJYss9"),
         ] {
-            let (event, _) = capture(&redactor, |emitter, renderer| {
+            let (event, line) = capture(&redactor, |emitter, renderer| {
                 super::report_interactive_billing_error(emitter, Some(renderer), message, None);
             });
             assert!(
                 event.contains("[REDACTED:") && !event.contains(part),
                 "{event}"
             );
+            if part == "Zq7vK9" {
+                let want = "✗ [credits_exhausted] x returned 402 password: [REDACTED:auth-param]";
+                assert!(line.contains(want), "{line}");
+            }
         }
         let message = "x returned 402 password: — Zq7vK9mP2xTabcdQQhJ8wRtY5nB";
         let stderr = super::fail_aware_stderr_line("turn_failed", message, &redactor);

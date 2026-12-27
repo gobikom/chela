@@ -1373,7 +1373,8 @@ escaped zero-width space, a registered value written as `\u…` escapes), and th
 shows the same text as the `error` event. Both are checked against the text the release before
 this one showed: when either would show any run of characters the old one did not, both show the
 old text, with the JSON-escaped spellings masked on it (the whole text masked as
-`[REDACTED:unaligned]` when a piece would still show). The early stderr line (before the terminal
+`[REDACTED:unaligned]` when a piece would still show); there the two can differ in invisible
+characters, such as the joiners inside an emoji. The early stderr line (before the terminal
 is set up) and a credit refusal are not part of this: they show what they showed before, so a
 credential spelled with JSON escapes can still be read there. The text that retry and compaction
 decisions read is the whole body in every case. A line longer than 4,000 characters (a very
