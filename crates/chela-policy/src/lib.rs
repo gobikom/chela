@@ -2173,8 +2173,10 @@ impl PolicyEngine for PolicyChain {
 /// `(` `)` and newline, with redirects ending a word (chela#637). The `safe-merge`
 /// exemption is read from the whitespace split alone. Each simple command is also
 /// read with the options before a git or gh subcommand dropped, and with `f` in a
-/// `git push` short-flag group taken as `-f` (chela#639). The following bypass
-/// classes are not seen:
+/// `git push` short-flag group taken as `-f` (chela#639). The simple commands are
+/// also read with each unquoted `$(...)` kept as one word of the command around it,
+/// and a delete flag excuses a protected ref only in the whitespace split
+/// (chela#645). The following bypass classes are not seen:
 /// - Variable indirection: `REF=main; git push origin $REF`
 /// - Shell quoting: `git push origin "main"`
 /// - Backticks, a command inside double quotes (`"$(...)"`), and here-document
@@ -2185,8 +2187,10 @@ impl PolicyEngine for PolicyChain {
 ///   word, an alias (`git -c alias.p=push p`), or a redirect before the subcommand
 /// - The chela#639 shapes wherever only the whitespace split would reach them
 ///   (inside quotes, or after quoting that throws off the quote reading)
-/// - The chela#639 shapes with an unquoted `$(...)` among the words that matter
-///   (`git -C $(pwd) push origin main`): the substitution splits the command
+/// - A substitution that yields a word that matters (`git $(echo push) origin
+///   main`), or that stands where an option or its value is not expected
+///   (`git $(x) push origin main`)
+/// - An unquoted `)` inside a `$(...)` that does not close a `(`, as in `case`
 ///
 /// Here-document prose and a redirect to a file named `main` can be refused;
 /// that is accepted.
@@ -4215,11 +4219,14 @@ fn gh_api_read(args: &[&str]) -> bool {
 /// chela#637: whether `refused` holds for the whitespace split of `command`, or
 /// for any one simple command of it, as written or as `plain_words` (chela#639).
 /// The first reading is the oldest one, so the others can only add refusals.
-fn either_reading(command: &str, refused: fn(&[&str]) -> bool) -> bool {
-    refused(&command.split_whitespace().collect::<Vec<_>>())
-        || separated_words(command, true).iter().any(|words| {
-            let words: Vec<_> = words.iter().map(String::as_str).collect();
-            refused(&words) || refused(&plain_words(&words))
+/// `whole` reads the whitespace split, `each` one simple command (chela#645).
+fn either_reading(command: &str, whole: fn(&[&str]) -> bool, each: fn(&[&str]) -> bool) -> bool {
+    whole(&command.split_whitespace().collect::<Vec<_>>())
+        || [false, true].into_iter().any(|opaque| {
+            separated_words(command, true, opaque).iter().any(|words| {
+                let words: Vec<_> = words.iter().map(String::as_str).collect();
+                each(&words) || each(&plain_words(&words))
+            })
         })
 }
 
@@ -4263,9 +4270,12 @@ fn plain_words<'a>(words: &[&'a str]) -> Vec<&'a str> {
 
 /// The words of each simple command. Quotes and backslashes stay in the word, so a
 /// quoted separator ends nothing. With an unterminated quote the command is read
-/// again with `quotes` off, where every separator counts.
-fn separated_words(command: &str, quotes: bool) -> Vec<Vec<String>> {
+/// again with `quotes` off, where every separator counts. With `opaque`, the command
+/// around an unquoted `(...)` goes on past it, so `$(...)` leaves only its `$` there.
+fn separated_words(command: &str, quotes: bool, opaque: bool) -> Vec<Vec<String>> {
     let mut commands = vec![Vec::new()];
+    // For each open `(`, the command and word it interrupted.
+    let mut open = Vec::new();
     let mut word = String::new();
     let mut quote = None;
     let mut previous = ' ';
@@ -4296,6 +4306,13 @@ fn separated_words(command: &str, quotes: bool) -> Vec<Vec<String>> {
             let redirect = matches!(c, '&' | '|') && matches!(before, '<' | '>')
                 || c == '&' && chars.peek() == Some(&'>');
             let ends_command = matches!(c, '\n' | ';' | '&' | '|' | '(' | ')') && !redirect;
+            let mut outer = None;
+            if opaque && c == '(' {
+                let words = commands.pop().unwrap_or_default();
+                open.push((words, std::mem::take(&mut word)));
+            } else if opaque && c == ')' {
+                outer = open.pop();
+            }
             if let Some(words) = commands.last_mut() {
                 if !word.is_empty() {
                     words.push(std::mem::take(&mut word));
@@ -4304,12 +4321,16 @@ fn separated_words(command: &str, quotes: bool) -> Vec<Vec<String>> {
             if ends_command {
                 commands.push(Vec::new());
             }
+            if let Some((words, start)) = outer {
+                commands.push(words);
+                word = start;
+            }
         } else {
             word.push(c);
         }
     }
     if quote.is_some() {
-        return separated_words(command, false);
+        return separated_words(command, false, opaque);
     }
     if let Some(words) = commands.last_mut() {
         if !word.is_empty() {
@@ -4320,17 +4341,28 @@ fn separated_words(command: &str, quotes: bool) -> Vec<Vec<String>> {
 }
 
 fn is_push_to_protected(command: &str) -> bool {
-    either_reading(command, words_push_to_protected)
+    either_reading(command, words_push_to_protected, words_name_protected)
 }
 
+/// The whitespace split runs commands together, so a delete flag there excuses the
+/// refs after it: `git push -d origin x && git checkout main` stays allowed.
 fn words_push_to_protected(tokens: &[&str]) -> bool {
+    words_push_ref(tokens, true)
+}
+
+/// One simple command: pushing to a protected ref and deleting it are both refused.
+fn words_name_protected(tokens: &[&str]) -> bool {
+    words_push_ref(tokens, false)
+}
+
+fn words_push_ref(tokens: &[&str], delete_excuses: bool) -> bool {
     let mut i = 0;
     while i < tokens.len() {
         if tokens[i] == "git" && i + 1 < tokens.len() && tokens[i + 1] == "push" {
             let mut saw_delete = false;
             for &token in &tokens[i + 2..] {
                 if token == "--delete" || token == "-d" {
-                    saw_delete = true;
+                    saw_delete = delete_excuses;
                 }
                 if token.starts_with('-') {
                     continue;
@@ -4363,7 +4395,7 @@ fn is_protected_ref(token: &str) -> bool {
 }
 
 fn is_force_push(command: &str) -> bool {
-    either_reading(command, words_force_push)
+    either_reading(command, words_force_push, words_force_push)
 }
 
 fn words_force_push(tokens: &[&str]) -> bool {
@@ -4391,7 +4423,7 @@ fn is_direct_pr_merge(command: &str) -> bool {
     !command
         .split_whitespace()
         .any(|t| t == "safe-merge" || t.ends_with("/safe-merge"))
-        && either_reading(command, words_pr_merge)
+        && either_reading(command, words_pr_merge, words_pr_merge)
 }
 
 fn words_pr_merge(tokens: &[&str]) -> bool {
@@ -9672,7 +9704,93 @@ mod tests {
                 "git commit -m \"push origin main\"",
                 "git -C d commit -m 'x;git -C d push origin main'",
                 "git -C d push origin feature && git checkout main",
+            ],
+        );
+    }
+
+    #[test]
+    fn git_safety_blocks_deleting_a_protected_branch() {
+        assert_git_rows(
+            Some("git-safety.push-main"),
+            &[
+                "git push -d origin main",
+                "git push --delete origin main",
+                "git push origin --delete master",
+                "git push origin -d refs/heads/main",
+                "git push -qd origin main",
+                "git push -d origin stale main",
+                "git push origin :main",
+                "git push origin :refs/heads/main",
+                "git push origin :master",
                 "git -C d push -d origin main",
+                "x;git push -d origin main;echo y",
+                "git push -d origin $(echo stale) main",
+                // Never closed: only the split reading still holds this command.
+                "git push -d origin main $(",
+            ],
+        );
+        assert_git_rows(
+            None,
+            &[
+                "git push --delete origin stale-branch",
+                "git push -qd origin stale",
+                "git push origin :stale",
+                "git push -d origin mainline",
+                "git push -d origin x && git checkout main",
+                "git push --delete origin x\ngit checkout main",
+                "git push -d origin x # not main",
+                "git branch -d main",
+            ],
+        );
+    }
+
+    #[test]
+    fn git_safety_reads_past_a_substitution() {
+        assert_git_rows(
+            Some("git-safety.push-main"),
+            &[
+                "git -C $(pwd) push origin main",
+                "git -C $(pwd)/sub push origin main",
+                "git -c user.name=$(whoami) push origin main",
+                "git -C d push $(echo origin) main",
+                "git -C $(dirname $(pwd)) push origin main",
+                "git -C $( (cd d; pwd) ) push origin main",
+                "git -C $(echo \")\") push origin main",
+                "git push origin $(echo x):main",
+                "echo $(git -C $(pwd) push origin main)",
+                "x=$(git push origin main)",
+                "echo $(git push origin main)",
+                "echo it's $(x); git -C $(pwd) push origin main",
+            ],
+        );
+        assert_git_rows(
+            Some("git-safety.force-push"),
+            &[
+                "git -C $(git rev-parse --show-toplevel) push --force origin f",
+                "git push $(echo origin) -uf",
+                "git push origin +$(git branch --show-current)",
+                "x=$(git push -f)",
+            ],
+        );
+        assert_git_rows(
+            Some("git-safety.direct-merge"),
+            &[
+                "gh -R $(cat repo) pr merge 1",
+                "gh pr -R $(cat repo) merge 1",
+            ],
+        );
+        assert_git_rows(
+            None,
+            &[
+                "git push origin feature $(date)",
+                "git -C $(pwd) push origin feature",
+                "echo $(git status) main",
+                "git log $(git merge-base main HEAD)",
+                "git push origin $(git rev-parse main):feature",
+                "git push origin feature $(cut -f1 x)",
+                "echo '$(x)' git status",
+                "gh -R $(cat repo) pr view 1",
+                "safe-merge $(gh pr view --json number -q .number)",
             ],
         );
     }
@@ -9683,6 +9801,14 @@ mod tests {
         assert_eq!(git_refusal(&long), None);
         let long = "git ".to_string() + &"-P ".repeat(100_000) + "push origin main";
         assert_eq!(git_refusal(&long).as_deref(), Some("git-safety.push-main"));
+        for odd in ["$(((", "$(é ", "a$()", ")$(", "$( \"", "${x} $"] {
+            assert_eq!(git_refusal(&odd.repeat(100_000)), None, "{odd:?}");
+        }
+        let long = "git -C ".to_string() + &"$(".repeat(100_000) + &")".repeat(100_000);
+        assert_eq!(
+            git_refusal(&(long + " push origin main")).as_deref(),
+            Some("git-safety.push-main")
+        );
     }
 
     #[test]
