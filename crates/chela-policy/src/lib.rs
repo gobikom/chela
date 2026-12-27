@@ -2180,10 +2180,10 @@ impl PolicyEngine for PolicyChain {
 ///   (`x="$(foo "n #1")"; git push origin main; echo done` is allowed)
 /// - Not covered yet, tracked separately: `git -C <dir> push`, combined short
 ///   flags (`git push -uf`) and `gh -R o/r pr merge`
+/// - Path-qualified binary: `/usr/bin/git push origin main`
 ///
 /// Here-document prose and a redirect to a file named `main` can be refused;
 /// that is accepted.
-/// - Path-qualified binary: `/usr/bin/git push origin main`
 ///
 /// Text-level command scanning is a best-effort guardrail, not a security
 /// boundary. For stronger enforcement, use git server-side hooks or branch
