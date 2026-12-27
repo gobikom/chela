@@ -1554,7 +1554,7 @@ mod tests {
             cwd: None,
         };
         bridge.check(&db, &fx.cwd).unwrap();
-        let task = |status: &str, json: Option<String>, dispatch: Option<&str>| -> i64 {
+        let task = |status: &str, json: Option<String>, dispatch: &[&str]| -> i64 {
             let q = "INSERT INTO ledger_tasks (cwd, queue, spec_json, status, created_ms, \
                      updated_ms) VALUES (?1, 'q', '{}', 'queued', 1, 1)";
             db.execute(q, [&fx.cwd]).unwrap();
@@ -1562,7 +1562,7 @@ mod tests {
             let q = "INSERT INTO ledger_events (task_id, from_status, to_status, attempt, actor, \
                      at_ms, kind, dispatch_id, idempotency_key) VALUES (?1, 'queued', 'queued', 0, \
                      's', 1, 'dispatch_started', ?2, ?2)";
-            if let Some(d) = dispatch {
+            for d in dispatch {
                 db.execute(q, rusqlite::params![id, d]).unwrap();
             }
             let q = "UPDATE ledger_tasks SET status=?2, attempt=1, result_json=?3 WHERE id=?1";
@@ -1582,34 +1582,44 @@ mod tests {
         let ok = task(
             "done",
             Some(r#"{"summary":"all good"}"#.into()),
-            Some("d-1"),
+            &["d-0", "d-1"],
         );
         assert_eq!(bridge.on_completed(&db, &path, ok), Ok(true));
-        let failed = task("failed", Some(r#"{"summary":"nope"}"#.into()), Some("d-2"));
+        let failed = task("failed", Some(r#"{"summary":"nope"}"#.into()), &["d-2"]);
         assert_eq!(bridge.on_completed(&db, &path, failed), Ok(false));
         let big = format!(
             r#"{{"summary":"x","pad":"{}"}}"#,
             "p".repeat(mailbox::WORKER_RESULT_READ_MAX)
         );
-        let over = task("done", Some(big), Some("d-3"));
+        let over = task("done", Some(big), &["d-3"]);
         assert_eq!(bridge.on_completed(&db, &path, over), Err("too-large"));
-        let lost = task("done", Some(r#"{"summary":"x"}"#.into()), None);
-        assert_eq!(bridge.on_completed(&db, &path, lost), Err("no-dispatch"));
-        let junk = task("done", Some("{[".into()), Some("d-4"));
-        assert_eq!(bridge.on_completed(&db, &path, junk), Ok(true));
+        let head = r#"{"summary":"edge","pad":""#;
+        let pad = "p".repeat(mailbox::WORKER_RESULT_READ_MAX - head.len() - 2);
+        let edge = task("done", Some(format!("{head}{pad}\"}}")), &["d-5"]);
         assert_eq!(
-            bridge.on_completed(&db, &path, junk),
+            bridge.on_completed(&db, &path, edge),
             Ok(true),
-            "a retry reuses the row"
+            "exactly at the cap"
         );
+        let lost = task("done", Some(r#"{"summary":"x"}"#.into()), &[]);
+        assert_eq!(bridge.on_completed(&db, &path, lost), Err("no-dispatch"));
+        let junk = task("done", Some("{[".into()), &["d-4"]);
+        assert_eq!(bridge.on_completed(&db, &path, junk), Ok(true));
+        let again = bridge.on_completed(&db, &path, junk);
+        assert_eq!(again, Ok(true), "a retry reuses the row");
         let got = bodies();
-        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got.len(), 3, "{got:?}");
         assert!(
-            got[0].ends_with(":\nall good") && got[1].ends_with(":\n(no summary)"),
+            got[0].contains(&format!("task {ok}, dispatch d-1.")),
+            "newest dispatch: {got:?}"
+        );
+        assert!(
+            got[0].ends_with(":\nall good") && got[1].ends_with(":\nedge"),
             "{got:?}"
         );
+        assert!(got[2].ends_with(":\n(no summary)"), "{got:?}");
         assert!(
-            got[1].contains(&format!("task {junk}, dispatch d-4")),
+            got[2].contains(&format!("task {junk}, dispatch d-4")),
             "{got:?}"
         );
     }
