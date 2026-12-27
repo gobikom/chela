@@ -12746,12 +12746,8 @@ fn error_texts(raw: &str, code: &str, credit: bool, redactor: Option<&Redactor>)
     let redact = |t: &str| redactor.map_or_else(|| t.to_string(), |r| r.redact_for_display(t));
     let spans_of = |t: &str| redactor.map_or_else(Vec::new, |r| r.display_json_sink_spans(t));
     let mask = |t: &str| {
-        let line = union(t, spans_of(t));
-        let joined = line.replace(['\u{200C}', '\u{200D}'], "");
-        match joined == line {
-            true => line,
-            false => union(&joined, spans_of(&joined)),
-        }
+        let joined = union(t, spans_of(t)).replace(['\u{200C}', '\u{200D}'], "");
+        union(&joined, spans_of(&joined))
     };
     let full = error_wording(raw);
     let spans = spans_of(&full);
@@ -12763,7 +12759,7 @@ fn error_texts(raw: &str, code: &str, credit: bool, redactor: Option<&Redactor>)
         .map(|t| t.map(|t| mask(&cap_error_text(t, &|t| t.into()))));
     // Main's own text per sink, with the fixed words of `error_wording` on every one.
     let event = match credit {
-        true => redact(&full),
+        true => full.clone(),
         false => error_message_shown(redact(raw), redactor),
     };
     let line = chela_transport::text::error_line(code, &event, &redact);
@@ -12773,26 +12769,28 @@ fn error_texts(raw: &str, code: &str, credit: bool, redactor: Option<&Redactor>)
     let fits = |i: usize, t: &String| shows_no_more_runs(&last(i, t), &last(i, &old[i]), &marked);
     let line_of = |t: &String| format!("✗ [{}] {t}", s(code));
     let t = (texts.iter().flatten()).find(|t| (credit || fits(0, t)) && fits(1, &line_of(t)));
-    #[cfg(test)]
-    k8_superset_tests::GUARD.with(|n| n.set((n.get().0 + 1, n.get().1 + usize::from(t.is_none()))));
-    let whole = Some(&masked).filter(|m| fits(0, m));
-    let event = if credit { whole } else { t };
-    let stderr = Some(stderr_error_line(code, &masked)).filter(|l| fits(2, l));
-    let new = [event.cloned(), t.map(line_of), stderr];
     let main_spans = redactor.map_or_else(Vec::new, |r| r.display_spans(&full));
     let extra = spans
         .iter()
         .filter(|s| !main_spans.iter().any(|m| m.range == s.range));
-    let mark = "[REDACTED:unaligned]";
     let values = extra.map(|s| (full.get(s.range.clone()).unwrap_or(&full), s.label.as_str()));
-    let place =
-        |i: usize| match chela_transport::scrub::mask_verbatim(&old[i], values.clone().collect()) {
-            Some(text) => text,
-            None if i == 2 => stderr_error_line(code, mark),
-            None if i == 1 => line_of(&mark.to_string()),
-            None => mark.to_string(),
-        };
-    [0, 1, 2].map(|i| new[i].clone().unwrap_or_else(|| place(i)))
+    let place = |t: &String| chela_transport::scrub::mask_verbatim(t, values.clone().collect());
+    let mark = "[REDACTED:unaligned]".to_string();
+    // PR #618 round 2: the first step whose every sink fits main's final text (one decision):
+    // the new text, main's with registered values masked (credit), main's, `unaligned`.
+    let new = credit.then(|| masked.clone()).or(t.cloned());
+    let new = [new, t.map(line_of), Some(stderr_error_line(code, &masked))];
+    let held = credit
+        .then(|| redact(&full))
+        .unwrap_or_else(|| old[0].clone());
+    let held = [held, old[1].clone(), old[2].clone()].map(|t| place(&t));
+    let gone = [mark.clone(), line_of(&mark), stderr_error_line(code, &mark)].map(Some);
+    let steps = [new, held, old.clone().map(|t| place(&t)), gone];
+    let fit = |s: &[Option<String>; 3]| (0..3).all(|i| s[i].as_ref().is_some_and(|t| fits(i, t)));
+    let step = steps.iter().position(fit).unwrap_or(3);
+    #[cfg(test)]
+    k8_superset_tests::GUARD.with(|n| n.set((n.get().0 + 1, n.get().1 + usize::from(step > 0))));
+    steps[step].clone().map(Option::unwrap_or_default)
 }
 
 /// chela#541: `masked` with its JSON body replaced by the message (`error_message_line`'s
@@ -30147,7 +30145,7 @@ mod k8_superset_tests {
     /// The cases of the error-text generator: K8's families plus the ones the plan adds.
     /// The flag marks a case with a shape only a cut hides on main (chela#605).
     fn p11_case(rng: &mut Rng) -> (Case, bool) {
-        let family = rng.below(18);
+        let family = rng.below(20);
         if family < 5 {
             return (case(rng), false);
         }
@@ -30285,6 +30283,25 @@ mod k8_superset_tests {
                 shapes.push(counted);
                 let body = format!("{text}{lead} {shape} {}", rng.pad_upto(1500, 800));
                 ("cap shift", body)
+            }
+            16 | 17 => {
+                // PR #618 round 2: a key split by a joiner (main's scrub masks it whole), often a
+                // second joiner elsewhere so the new text falls back.
+                let key = match rng.below(2) {
+                    0 => format!("github_pat_{}", rng.word(82)),
+                    _ => shape(rng),
+                };
+                shapes.push(key.clone());
+                let at = 6 + rng.below(key.len() - 10);
+                let joiner = rng.pick(&["\u{200d}", "\u{200c}"]);
+                let context = rng.pick(&["bad key ", "Bearer ", "token=", "", "client_secret%3D"]);
+                let other = rng.pick(&[" note ab\u{200d}cdefghij", " note ab\u{200c}cd", ""]);
+                let split = format!("{context}{}{joiner}{}{other}", &key[..at], &key[at..]);
+                let body = match rng.below(2) {
+                    0 => split,
+                    _ => message(&format!("{}{split}", rng.pad_upto(0, 320))),
+                };
+                ("joiner split", body)
             }
             _ => {
                 // Plainly in the message, beside a second registered value.
@@ -30825,6 +30842,54 @@ mod k8_superset_tests {
         }
     }
 
+    /// PR #618 delta review A C1: a key a joiner splits, on the credit event that falls
+    /// back (a second joiner): main's scrub masked the whole key, so the event must too.
+    #[test]
+    fn p11_a_joiner_split_key_stays_masked_on_the_credit_event() {
+        let redactor = keyed("unrelated-value-zz");
+        let tail = "q4_CeNwpcJYss9nP6r1LwdF6iDAYBdPfMGbJHB6anJUGH7PV1eGDU8EEHLEW2Z";
+        let message = format!(
+            "credits_exhausted: p/m has no credit left (codex returned 402: bad key \
+             github_pat_LdzwZKhu6ffqo05NOpOH\u{200d}{tail} note ab\u{200d}cdefghij)."
+        );
+        let (event, line) = capture(&redactor, |emitter, renderer| {
+            super::report_interactive_billing_error(
+                emitter,
+                Some(renderer),
+                &message,
+                None,
+                &redactor,
+            );
+        });
+        assert!(!event.contains("q4_CeNwpcJYss9"), "{event}");
+        // The line is main's own (its redaction masks the part before the joiner only).
+        assert_eq!(line, main_line(&redactor, "credits_exhausted", &message));
+    }
+
+    /// PR #618 delta review A L1 and L2: interleaved repeats count once, and past 64
+    /// distinct values (no cut, every one shown whole) a fallback masks the whole text.
+    #[test]
+    fn p11_a_fallback_counts_distinct_values_and_caps_them() {
+        let key = |i: usize| format!("sk\\u002dant-api03-{i:02}Zq7vK9mP2xTabcdQQhJ8wRtY5nB");
+        // A joiner the new text drops: the credit event falls back to main's text.
+        let raw = |keys: Vec<String>| {
+            format!(
+                "credits_exhausted: {HEAD_400}ab\u{200d}cdefghij {}",
+                keys.join(" ")
+            )
+        };
+        let redactor = keyed("unrelated-value-zz");
+        let texts = |raw: &str| super::error_texts(raw, "credits_exhausted", true, Some(&redactor));
+        let many = raw((0..65).map(key).collect());
+        assert!(many.chars().count() < 4000);
+        let [event, line, _] = texts(&many);
+        assert_eq!(event, "[REDACTED:unaligned]");
+        assert_eq!(line, "✗ [credits_exhausted] [REDACTED:unaligned]");
+        let [event, ..] = texts(&raw((0..60).map(|i| key(i % 2)).collect()));
+        assert!(event.contains(" returned 400 Bad Request: ab"), "{event}");
+        assert!(!event.contains("Zq7vK9"), "{event}");
+    }
+
     /// PR #618 review B L1 and L3: a 64 KiB fallback body of distinct escaped keys is
     /// placed in bounded time, and a sink masked whole keeps its `[code]` prefix.
     #[test]
@@ -30841,12 +30906,7 @@ mod k8_superset_tests {
         );
         assert_eq!(event, "[REDACTED:unaligned]");
         assert_eq!(line, "✗ [turn_failed] [REDACTED:unaligned]");
-        // Main never cut the early stderr line: the new text fits it whole.
-        assert!(
-            stderr.starts_with("❌ [turn_failed] codex returned 400"),
-            "{stderr}"
-        );
-        assert!(!stderr.contains("Zq7vK9"), "{stderr}");
+        assert_eq!(stderr, "❌ [turn_failed] [REDACTED:unaligned]");
     }
 }
 

@@ -3316,8 +3316,9 @@ pub fn scrub_one_line_union(text: &str, spans: Vec<Span>) -> String {
 #[must_use]
 pub fn mask_verbatim(text: &str, mut values: Vec<(&str, &str)>) -> Option<String> {
     values.retain(|(v, _)| !v.is_empty());
-    values.sort_by_key(|(v, _)| std::cmp::Reverse(v.len()));
+    values.sort_unstable();
     values.dedup_by_key(|(v, _)| *v);
+    values.sort_by_key(|(v, _)| std::cmp::Reverse(v.len()));
     let mut out = text.to_string();
     for (v, label) in values.iter().take(64) {
         out = out.replace(v, &format!("[REDACTED:{label}]"));
