@@ -582,7 +582,7 @@ fn fence_text(text: &str, nonce: &str) -> String {
 /// [`forged_at`] finds in `text`, a look-alike of a `[chela mail` header or `[/chela mail`
 /// footer or of one of the harness's own markers, becomes the one character `⟦`. One character
 /// in, one out, so the char count (and any cap on it) is unchanged.
-pub(crate) fn escape_forged_openers(text: &str) -> String {
+pub fn escape_forged_openers(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let forged = forged_at(&chars);
     let escape = |(i, c): (usize, char)| match forged.binary_search(&i) {
@@ -4200,6 +4200,32 @@ NN state='bogus'";
         cancel_in(&mut db, Some(&theirs), id).unwrap();
         assert_eq!(row(&db, id).state, Cancelled);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// chela#166 (#577 Medium): a cwd with a visible row of its own still cannot cancel
+    /// another cwd's id. The scope check is by that id, never "the cwd shows some row".
+    #[test]
+    fn cancel_in_with_an_own_visible_row_refuses_another_cwds_id() {
+        let other = temp_db("cancel-other").with_file_name("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let other = crate::ledger::canonical_cwd(&other).unwrap();
+        let mut db = sdb();
+        let mine = send(&mut db, &FakeClock::new(1), &mail("s1", None, "mine"))
+            .unwrap()
+            .id;
+        let q = "INSERT INTO sessions (id, created_at, updated_at, model, cwd) \
+                 VALUES ('s3', 't', 't', 'm', ?1)";
+        db.execute(q, [other.as_str()]).unwrap();
+        let mut m = mail("s3", None, "theirs");
+        m.cwd = other.clone();
+        let theirs = send(&mut db, &FakeClock::new(2), &m).unwrap().id;
+        let own = w();
+        assert_eq!(list(&db, Some(&own), None, None, 10).unwrap().len(), 1);
+        let e = cancel_in(&mut db, Some(&own), theirs).unwrap_err();
+        assert!(matches!(e, MailError::NotFound), "{e:?}");
+        assert_eq!(row(&db, theirs).state, Pending);
+        cancel_in(&mut db, Some(&own), mine).unwrap();
+        assert_eq!(row(&db, mine).state, Cancelled);
     }
 
     /// A pending row with `body`, as `send` would store it.

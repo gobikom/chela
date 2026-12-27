@@ -221,6 +221,34 @@ fn mock_provider(script: Vec<String>) -> String {
     url
 }
 
+/// chela#166 (P29 Low): the exit-11 note exactly as a plain `-p` run prints it. The negative
+/// checks below use this one text, and the plain `-p` test proves it is the real note, so a
+/// reworded note fails that test instead of making the negative checks pass vacuously.
+/// Every run's exit code is checked exactly, so a crash (no code, or another one) never passes.
+const EXIT_11_NOTE: &str = "; this run exits 11 (reply-undelivered)";
+
+/// chela#166: the anchor for [`EXIT_11_NOTE`]. A plain `-p` run whose delegated task
+/// completes with its reply file refused prints the note and exits 11.
+#[test]
+fn one_shot_completed_task_with_an_undelivered_reply_prints_the_note_and_exits_11() {
+    let sandbox = Sandbox::new("oneshot-done");
+    let (prompt, outside) = sandbox.refused_reply_prompt();
+    let url = mock_done_provider();
+    let out = sandbox.run(&url, "", &["-p", &prompt, "--output-format", "stream-json"]);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        err.contains(&format!(
+            "reply-undelivered: the reply for psak [DONE] was not written{EXIT_11_NOTE}"
+        )),
+        "{err}"
+    );
+    assert!(
+        !outside.join("reply.md").exists(),
+        "nothing written outside"
+    );
+    assert_eq!(out.status.code(), Some(11), "stderr:\n{err}");
+}
+
 /// An interactive session whose delegated task completes (`done`) while its reply file is
 /// refused: stderr says the DONE reply was not delivered, but never that the session exits
 /// 11, and it does not. Kills the P28 mutant "the interactive task-end path passes `true`".
@@ -241,14 +269,14 @@ fn interactive_completed_task_with_an_undelivered_reply_never_exits_11() {
         "the completed task's reply must be reported undelivered:\n{err}"
     );
     assert!(
-        !err.contains("exits 11"),
+        !err.contains(EXIT_11_NOTE),
         "an interactive session must not promise exit 11:\n{err}"
     );
     assert!(
         !outside.join("reply.md").exists(),
         "nothing written outside the mailbox"
     );
-    assert_ne!(out.status.code(), Some(11), "stderr:\n{err}");
+    assert_eq!(out.status.code(), Some(0), "stderr:\n{err}");
 }
 
 /// chela#166 (P29 follow-up): the lifetime `-p` path (`--proactive`, a run with a wall clock)
@@ -278,14 +306,14 @@ fn lifetime_one_shot_completed_task_with_an_undelivered_reply_never_promises_exi
         "the completed task's reply must be reported undelivered:\n{err}"
     );
     assert!(
-        !err.contains("exits 11"),
+        !err.contains(EXIT_11_NOTE),
         "the lifetime path must not promise exit 11:\n{err}"
     );
     assert!(
         !outside.join("reply.md").exists(),
         "nothing written outside the mailbox"
     );
-    assert_ne!(out.status.code(), Some(11), "stderr:\n{err}");
+    assert_eq!(out.status.code(), Some(0), "stderr:\n{err}");
 }
 
 /// chela#166 (P28 follow-up): a `-p` run that did not complete (the model just stopped) and
@@ -307,7 +335,7 @@ fn one_shot_unfinished_with_no_channel_never_exits_11() {
         "no channel must have reached the caller:\n{err}"
     );
     assert!(
-        !err.contains("exits 11"),
+        !err.contains(EXIT_11_NOTE),
         "must not promise exit 11:\n{err}"
     );
     assert!(

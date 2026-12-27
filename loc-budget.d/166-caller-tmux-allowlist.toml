@@ -1,0 +1,4 @@
+# chela#166 (p73): the delegation caller shown fenced in the callback AC, the goal and the archived task JSON (shown_caller), and a strict allowlist for the callback tmux target before any spawn (check_callback_tmux_target).
+# Measured with scripts/loc-gate.sh on main 633ad66c plus this change: chela-kernel 22677 to 22713.
+[budgets]
+chela-kernel = 36

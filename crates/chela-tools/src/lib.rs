@@ -6445,9 +6445,6 @@ mod unfinished_warning_tests {
 #[cfg(test)]
 pub(crate) static SEAM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Serialises tests that mutate process-wide environment variables — the `bash`
-/// hardening tests set credential vars to sentinels. Copied from claw-code
-/// `runtime/lib.rs`.
 /// chela#166 (P29 M1): a test's mailbox root as the checked type `agent_send` and
 /// `await_reply` take.
 #[cfg(test)]
@@ -6455,6 +6452,9 @@ pub(crate) fn test_mailbox_root(path: &std::path::Path) -> chela_kernel::Mailbox
     chela_kernel::MailboxRoot::new(path).expect("a test mailbox root passes the shape check")
 }
 
+/// Serialises tests that mutate process-wide environment variables — the `bash`
+/// hardening tests set credential vars to sentinels. Copied from claw-code
+/// `runtime/lib.rs`.
 #[cfg(test)]
 pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();

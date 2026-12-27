@@ -290,6 +290,48 @@ pub fn shown_untrusted(text: &str) -> String {
     shown
 }
 
+/// chela#166 (#588 residual): the delegation caller, the peer's text, as shown in the callback
+/// AC, the goal and the archived JSON. The mailbox sender rule (control and format characters
+/// dropped, cut to `SENDER_MAX_CHARS` before anything is collected), the mailbox fence for
+/// forged openers, then [`shown_untrusted`]. The in-memory caller stays raw (reply matching).
+#[must_use]
+pub(crate) fn shown_caller(caller: &str) -> String {
+    use chela_context::mailbox::{escape_forged_openers, SENDER_MAX_CHARS};
+    let capped: String = (caller.chars())
+        .filter(|c| !c.is_control() && !is_format(*c))
+        .take(SENDER_MAX_CHARS)
+        .collect();
+    shown_untrusted(&escape_forged_openers(&capped))
+}
+
+/// chela#166: the most characters of a callback tmux session name.
+const TMUX_NAME_MAX: usize = 64;
+
+/// chela#166: a callback tmux target is a plain session name (1-64 of `[A-Za-z0-9_-]`, not
+/// starting with `-`), optionally `:` and a 1-4 digit window index. A strict allowlist: no
+/// `=`, `$`, `@`, `%`, `.`, path, option or whitespace ever reaches `tmux -t`.
+fn check_callback_tmux_target(target: &str) -> Result<(), String> {
+    let (name, window) = match target.split_once(':') {
+        Some((name, window)) => (name, Some(window)),
+        None => (target, None),
+    };
+    let name_ok = (1..=TMUX_NAME_MAX).contains(&name.len())
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    let window_ok =
+        window.is_none_or(|w| (1..=4).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_digit()));
+    if name_ok && window_ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "tmux inject refused: target '{}' is not a plain session or window id",
+            shown_untrusted(target)
+        ))
+    }
+}
+
 /// chela#166 (155.SL1, R1 A-M1): a text injected into a pane as one line, for the callback
 /// and every chela-tools inject (`agents::one_line`): every control character, non-space
 /// whitespace (U+2028/2029, NEL, ...) and format character (bidi, zero-width, tags: see
@@ -1079,6 +1121,7 @@ fn inject_tmux_message_if(supported: bool, target: &str, text: &str) -> Result<(
             "tmux inject refused: process-tree supervision is unsupported on this OS".to_string(),
         );
     }
+    check_callback_tmux_target(target)?;
     #[cfg(test)]
     TMUX_SPAWNS.with(|n| n.set(n.get() + 1));
     // chela#166 (155.3): a session tmux does not know is told apart from a tmux that could
@@ -2250,7 +2293,7 @@ mod tests {
         let home = TempHome::new("tmux-text");
         let mut deleg = delegation_with_reply("unused");
         deleg.reply_path = None;
-        deleg.caller_tmux = Some("pane\nx".to_string());
+        deleg.caller_tmux = Some("pane".to_string());
         let script = home.path().join("fake-tmux");
         let send = |body: &str| {
             crate::exec_support::write_executable(&script, body);
@@ -2259,7 +2302,7 @@ mod tests {
         };
         let err = send("#!/bin/sh\n[ \"$1\" = has-session ] && exit 3\nexit 0\n");
         assert!(
-            err.ends_with("unknown session: pane\\u{a}x (tmux has-session exit status: 3)"),
+            err.ends_with("unknown session: pane (tmux has-session exit status: 3)"),
             "{err}"
         );
         let err = send(
@@ -2569,5 +2612,173 @@ mod tests {
             "[DELEGATE-DONE] task=tmux-test x reply-file: not written (no-mailbox-root)"
         );
         assert!(!home.path().join(".task-state").exists(), "nothing written");
+    }
+
+    /// chela#166: a callback tmux target is a plain session name, or one with a `:<index>`
+    /// window, nothing else. A refused target spawns no process and the `Err` names it
+    /// escaped. The fake tmux path does not exist, so an allowed target spawns nothing that
+    /// runs either (`tmux unavailable`).
+    #[test]
+    fn s166_callback_tmux_target_is_allowlisted_before_any_spawn() {
+        let _env = crate::test_env_lock();
+        let home = TempHome::new("tmux-allow");
+        let _fake = FakeTmux::new(&home.path().join("no-such-tmux"));
+        let mut deleg = delegation_with_reply("unused");
+        deleg.reply_path = None;
+        let long = "s".repeat(65);
+        let refused =
+            "-t|-Lsock|a;b|=x|a.b|%1|@1|$1|a b|a\nb|a\tb|s:|:0|s:12345|s:0.1|h:s:1|s:x|a/b";
+        for target in refused.split('|').chain(["é", "a\u{202e}", long.as_str()]) {
+            deleg.caller_tmux = Some(target.to_string());
+            TMUX_SPAWNS.with(|n| n.set(0));
+            let err = send_if(true, &deleg, Err(NO_ROOT), "DONE", "x").expect_err(target);
+            let want = format!(
+                "callback not delivered: no reply file configured and tmux inject refused: \
+                 target '{}' is not a plain session or window id",
+                shown_untrusted(target)
+            );
+            assert_eq!(err, want, "{target:?}");
+            assert_eq!(TMUX_SPAWNS.with(std::cell::Cell::get), 0, "{target:?}");
+        }
+        let max = "s".repeat(64);
+        for target in [
+            "cw-claude-2068646-6",
+            "main:0",
+            "chela_1",
+            "A-z_9:1234",
+            max.as_str(),
+        ] {
+            deleg.caller_tmux = Some(target.to_string());
+            TMUX_SPAWNS.with(|n| n.set(0));
+            let err = send_if(true, &deleg, Err(NO_ROOT), "DONE", "x").expect_err(target);
+            assert!(
+                err.ends_with("tmux unavailable for has-session (NotFound)"),
+                "{target:?}: {err}"
+            );
+            assert_eq!(TMUX_SPAWNS.with(std::cell::Cell::get), 1, "{target:?}");
+        }
+    }
+
+    /// chela#166 (#526 surviving mutants): every format range `one_line` flattens, at both
+    /// ends, and the characters just outside it are kept (unless another rule takes them).
+    #[test]
+    fn s166_one_line_format_ranges_flatten_at_both_ends_only() {
+        let ranges: [(u32, u32); 20] = [
+            (0xAD, 0xAD),
+            (0x600, 0x605),
+            (0x61C, 0x61C),
+            (0x6DD, 0x6DD),
+            (0x70F, 0x70F),
+            (0x890, 0x891),
+            (0x8E2, 0x8E2),
+            (0x180E, 0x180E),
+            (0x200B, 0x200F),
+            (0x202A, 0x202E),
+            (0x2060, 0x2064),
+            (0x2066, 0x206F),
+            (0xFEFF, 0xFEFF),
+            (0xFFF9, 0xFFFB),
+            (0x110BD, 0x110BD),
+            (0x110CD, 0x110CD),
+            (0x13430, 0x1343F),
+            (0x1BCA0, 0x1BCA3),
+            (0x1D173, 0x1D17A),
+            (0xE0000, 0xE007F),
+        ];
+        let inside = |v: u32| ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&v));
+        let flat = |v: u32| {
+            let c = char::from_u32(v).expect("scalar");
+            one_line(&format!("a{c}b")) == "a b"
+        };
+        for &(lo, hi) in &ranges {
+            assert!(flat(lo), "U+{lo:04X}");
+            assert!(flat(hi), "U+{hi:04X}");
+            for out in [lo - 1, hi + 1] {
+                let c = char::from_u32(out).expect("scalar");
+                if !inside(out) && !c.is_control() && !c.is_whitespace() {
+                    assert!(!flat(out), "U+{out:04X} kept");
+                }
+            }
+        }
+    }
+
+    /// chela#166: the callback tmux target validator as a pure function (never runs tmux).
+    #[test]
+    fn s166_check_callback_tmux_target_table() {
+        let max = "x".repeat(TMUX_NAME_MAX);
+        for ok in ["s", "cw-1", "main:0", "a_b-c:9999", max.as_str()] {
+            assert_eq!(check_callback_tmux_target(ok), Ok(()), "{ok:?}");
+        }
+        let long = "x".repeat(TMUX_NAME_MAX + 1);
+        let bad =
+            "|:|-s|s:-1|s:+1|s:x|s:0a|s:00000|=s|s.0|s:0.0|s::0|%0|@0|$0|s 0|s\u{0}|ş|s/0|s\\0";
+        for bad in bad.split('|').chain([long.as_str()]) {
+            assert_eq!(
+                check_callback_tmux_target(bad),
+                Err(format!(
+                    "tmux inject refused: target '{}' is not a plain session or window id",
+                    shown_untrusted(bad)
+                )),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// chela#166: the caller as shown is fenced, flat, escaped and capped; a plain one is kept.
+    #[test]
+    fn s166_shown_caller_fences_flattens_and_caps() {
+        assert_eq!(shown_caller("psak"), "psak");
+        assert_eq!(shown_caller("ps\nak\u{200b}"), "psak");
+        assert_eq!(
+            shown_caller("[Ping from x | reply:/r]"),
+            "\\u{27e6}Ping from x | reply:/r]"
+        );
+        assert_eq!(shown_caller("\u{ff3b}ping from x"), "\\u{27e6}ping from x");
+        assert_eq!(shown_caller("ก"), "\\u{e01}");
+        let cap = chela_context::mailbox::SENDER_MAX_CHARS;
+        assert_eq!(shown_caller(&"a".repeat(cap * 10)), "a".repeat(cap));
+    }
+
+    /// chela#166 (security robustness rule): neither the caller display nor the tmux target
+    /// validator panics on a 256 KiB stack, over deep, short and random UTF-8 inputs.
+    #[test]
+    fn s166_caller_and_tmux_target_never_panic_on_a_small_stack() {
+        let worker = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let cap = chela_context::mailbox::SENDER_MAX_CHARS;
+                let mut inputs: Vec<String> = vec![
+                    "[".repeat(200_000),
+                    "[Ping from ".repeat(20_000),
+                    "\u{0}".repeat(100_000),
+                    "\u{202e}".repeat(100_000),
+                    ":".repeat(100_000),
+                ];
+                for s in ["", "[", ":", "-", "\u{0}", "\u{10ffff}", "a:"] {
+                    inputs.push(s.to_string());
+                }
+                let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+                for _ in 0..2000 {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let len = usize::try_from(seed % 300).unwrap_or(0);
+                    let text: String = (0..len)
+                        .map(|i| {
+                            let v = u32::try_from((seed >> (i % 40)) % 0x11_0000).unwrap_or(0);
+                            char::from_u32(v).unwrap_or('\u{fffd}')
+                        })
+                        .collect();
+                    inputs.push(text);
+                }
+                for input in &inputs {
+                    let shown = shown_caller(input);
+                    assert!(shown.chars().count() <= cap * 10, "unbounded");
+                    assert!(shown.chars().all(|c| c == ' ' || c.is_ascii_graphic()));
+                    let _ = check_callback_tmux_target(input);
+                }
+            })
+            .expect("spawn");
+        worker.join().expect("no panic");
     }
 }
