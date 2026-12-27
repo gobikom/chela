@@ -4202,6 +4202,31 @@ NN state='bogus'";
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// chela#162 (#577 review): a cwd that has a visible row of its own still cannot cancel
+    /// another cwd's id. The scope check looks up that id, not "any row in this cwd".
+    #[test]
+    fn a_cwd_with_its_own_row_cannot_cancel_another_cwds_id() {
+        let other = temp_db("cancel-other").with_file_name("cancel-other");
+        std::fs::create_dir_all(&other).unwrap();
+        let theirs = crate::ledger::canonical_cwd(&other).unwrap();
+        let mut db = sdb();
+        let q = "INSERT INTO sessions (id, created_at, updated_at, model, cwd) \
+                 VALUES ('s3', 't', 't', 'm', ?1)";
+        db.execute(q, [theirs.as_str()]).unwrap();
+        let mine = send(&mut db, &FakeClock::new(1), &mail("s1", None, "mine"));
+        let mut m = mail("s3", None, "theirs");
+        m.cwd = theirs.clone();
+        let id = send(&mut db, &FakeClock::new(2), &m).unwrap().id;
+        assert_eq!(list(&db, Some(&w()), None, None, 10).unwrap().len(), 1);
+        let e = cancel_in(&mut db, Some(&w()), id).unwrap_err();
+        assert!(matches!(e, MailError::NotFound), "{e:?}");
+        assert_eq!(row(&db, id).state, Pending);
+        assert_eq!(row(&db, mine.unwrap().id).state, Pending);
+        cancel_in(&mut db, Some(&theirs), id).unwrap();
+        assert_eq!(row(&db, id).state, Cancelled);
+        let _ = std::fs::remove_dir_all(other.parent().unwrap());
+    }
+
     /// A pending row with `body`, as `send` would store it.
     fn row_of(id: i64) -> MailRow {
         MailRow {

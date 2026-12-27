@@ -1,0 +1,6 @@
+# chela#157 and #162 (p72): one CHELA_HOME reader in chela-transport home.rs, used by kernel default_home, the session store path, the content store and prompt overrides; a relative value is refused and an empty one means unset. chela-kernel shrinks by 11 and gets no row.
+# Measured with scripts/loc-gate.sh on main 633ad66c plus this change: chela-context 13862 to 13870, chela-store 599 to 614, chela-transport 12336 to 12373.
+[budgets]
+chela-context = 8
+chela-store = 15
+chela-transport = 37
