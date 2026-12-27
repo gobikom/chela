@@ -11418,6 +11418,11 @@ mod wire_tests {
     };
     use serde_json::{json, Value};
 
+    #[allow(dead_code)]
+    mod exec_support {
+        include!("../../../test-support/write_executable.rs");
+    }
+
     fn text(app: &App) -> String {
         let row = |l: &events::Logical| l.iter().map(|s| &*s.content).collect::<String>();
         app.pending.iter().map(row).collect::<Vec<_>>().join("\n")
@@ -11818,15 +11823,14 @@ mod wire_tests {
     /// It runs in a child of its own, for its own `CHELA_HOME`.
     #[test]
     fn a_started_child_reads_the_key_first_and_its_refusal_is_told() {
-        use std::os::unix::fs::PermissionsExt;
         const NAME: &str =
             "wire_tests::a_started_child_reads_the_key_first_and_its_refusal_is_told";
-        let Some(dir) = std::env::var_os("CHELA_TUI_TEST_471").map(PathBuf::from) else {
+        let Some(dir) = std::env::var_os("TUI_TEST_471_DIR").map(PathBuf::from) else {
             let dir = std::env::temp_dir().join(format!("chela-471-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let run = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", NAME, "--nocapture"])
-                .env("CHELA_TUI_TEST_471", &dir)
+                .env("TUI_TEST_471_DIR", &dir)
                 .env("CHELA_HOME", &dir)
                 .output()
                 .unwrap();
@@ -11840,8 +11844,7 @@ mod wire_tests {
         };
         let bin = dir.join("chela");
         let script = "#!/bin/sh\nread -r first\nprintf '%s\\n' \"$first\"\necho \"$@\"\nenv\necho 'channel refused' >&2\nexit 10\n";
-        std::fs::write(&bin, script).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        exec_support::write_executable(&bin, script);
         let wire = wire::Wire::new(Box::new(SessionKey::generate().unwrap()));
         for round in 0..2 {
             let (tx, rx) = mpsc::channel();
