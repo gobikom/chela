@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::approval::PendingApproval;
 use crate::queue::InputFact;
@@ -755,6 +755,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             )]];
         }
     };
+    let v = plan_request(v);
     live.events += 1;
     live.last_event = Some(Instant::now());
     let kind = str_of(&v, "type");
@@ -1122,30 +1123,30 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             pending.display_reason = display_reason;
             pending.hidden_parts = hidden;
             pending.malformed = malformed;
-            // chela#1091: the edit starts from the masked copy when there is one, and the
-            // hidden parts go back on submit (`hidden_spans`); no map, no edit.
-            pending.hidden_spans = pending
-                .display_action
-                .as_deref()
-                .and_then(|d| crate::approval::build_hidden_spans(&pending.action, d));
-            let shown = pending.shown_action().to_string();
-            pending.edit_seed = sanitize(shown.clone());
-            pending.seed_changed = pending.edit_seed != shown;
+            pending.plan = v["plan"].as_array().map(|ids| {
+                let ids = ids.iter().filter_map(Value::as_str);
+                ids.map(String::from).collect()
+            });
             live.pending_approval = Some(pending);
             lines
         }
         // chela#1192: chela no longer waits for this answer, so its card goes.
-        "approval_cancelled" => {
-            let id = raw_of(&v, "id");
+        "approval_cancelled" | "plan_resolved" => {
+            let plan = kind == "plan_resolved";
+            let id = raw_of(&v, if plan { "plan_id" } else { "id" });
+            live.answered.take_if(|(_, card)| card.request_id == id);
             if let Some(gone) = live.pending_approval.take_if(|card| card.request_id == id) {
                 if gone.editing {
                     live.pending_edit_interrupted = true;
                     live.interrupted_draft = gone.saved_draft;
                 }
             }
-            let why = str_of(&v, "reason");
-            let dot = glyph("·", "-");
-            vec![vec![s(format!("{dot} approval cancelled ({why})"), dim())]]
+            let what = if plan {
+                format!("plan {}", str_of(&v, "outcome"))
+            } else {
+                format!("approval cancelled ({})", str_of(&v, "reason"))
+            };
+            vec![vec![s(format!("{} {what}", glyph("·", "-")), dim())]]
         }
         "compact" => {
             let before = v.get("before_tokens").and_then(Value::as_u64).unwrap_or(0);
@@ -1198,7 +1199,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             ]]
         }
         "turn_end" => {
-            (live.busy, live.turn_open) = (false, false);
+            (live.busy, live.turn_open, live.answered) = (false, false, None);
             live.tool = None;
             match v.get("cost_usd").and_then(Value::as_f64) {
                 Some(c) => {
@@ -1431,12 +1432,30 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
     }
 }
 
+/// chela#471: a proposed plan waits for the person as an approval does, so it is read as one: its
+/// action is the steps, one a line. A step that is not text makes it malformed (deny only).
+fn plan_request(v: Value) -> Value {
+    if v["type"] != "plan_proposed" {
+        return v;
+    }
+    let steps = v["steps"].as_array().map_or(&[][..], Vec::as_slice);
+    let row = |s: &Value| Some(format!("{}: {}", s["id"].as_str()?, s["title"].as_str()?));
+    let rows: Option<Vec<_>> = steps.iter().map(row).collect();
+    let action = rows.filter(|rows| !rows.is_empty()).map(|r| r.join("\n"));
+    let ids: Vec<_> = steps.iter().map(|step| &step["id"]).collect();
+    json!({"type": "approval_request", "id": v["plan_id"], "action_hash": v["plan_hash"],
+        "tool": "plan", "tier": "plan", "rule": "propose_plan", "action": action, "plan": ids,
+        "reason": "chela waits: y accepts every step, n or d rejects the plan"})
+}
+
 /// chela#471: chela did not take the answer. Its card comes back to be answered again, unless
 /// the request is closed (`unknown_request`) or another one is on screen.
 fn answer_refused(live: &mut Live, card: PendingApproval, reason: &str) -> Logical {
     let tool = crate::thai_words::field_display(&card.tool);
-    let what = if reason == "unknown_request" || live.pending_approval.is_some() {
+    let what = if reason == "unknown_request" {
         "that request is closed".to_string()
+    } else if live.pending_approval.is_some() {
+        format!("{reason}; another request is on screen")
     } else {
         live.pending_approval = Some(card);
         format!("{reason}; it still waits for an answer")
@@ -1561,7 +1580,7 @@ mod tests {
     fn approval_request_sets_pending_and_writes_the_action_to_the_transcript() {
         let mut live = Live::default();
         let out = line(
-            r#"{"type":"approval_request","id":"r1","tool":"bash","action":"rm -rf /tmp/x","action_hash":"h","tier":"require_approval","rule":"destructive","reason":"wide delete"}"#,
+            r#"{"type":"approval_request","id":"r1","tool":"bash","action":"bash: {\"command\":\"rm -rf /tmp/x\"}","action_hash":"h","tier":"require_approval","rule":"destructive","reason":"wide delete"}"#,
             &mut live,
         );
         assert_eq!(out.len(), 2, "header + one action line");
@@ -1586,39 +1605,53 @@ mod tests {
         assert_eq!(tool_summary("bash", Some(&trailing)), "ls");
     }
 
-    /// #981, #984: the pending action is the raw wire action (what y/a approve); the
-    /// edit seed is its sanitized copy, and `seed_changed` says they differ.
+    /// #981, #984, chela#471: the pending action is the raw wire action (what y/a approve). An
+    /// edit starts from its `command` alone, and only when the box can hold that text as it is.
     #[test]
-    fn approval_request_keeps_the_raw_action_and_a_sanitized_edit_seed() {
-        for (action, changed) in [
-            ("ls -l", false),
-            ("a\\u000bb", true),
-            ("a\\tb", true),
-            ("a\\u000cb", true),
-            ("a\\u0085b", true),
-            ("a\\u2028b", true),
-        ] {
-            let _guard = display_test_lock();
+    fn an_edit_starts_from_the_command_in_the_action_chela_builds() {
+        let _guard = display_test_lock();
+        let card = |tool: &str, input: Value| {
             let mut live = Live::default();
-            line(
-                &format!(
-                    r#"{{"type":"approval_request","id":"r1","tool":"bash","action":"{action}","action_hash":"h","tier":"t","rule":"r","reason":"x"}}"#
-                ),
-                &mut live,
-            );
-            let appr = live.pending_approval.expect("pending");
-            assert_eq!(appr.seed_changed, changed, "{action}");
-            let raw: String = serde_json::from_str(&format!("\"{action}\"")).unwrap();
-            assert_eq!(appr.action, raw, "raw action kept: {action}");
-            // In the edit seed a line break is kept as a break, not dropped (#975).
-            if action.contains("\\u") {
-                assert_eq!(appr.edit_seed, "a\nb", "{action}");
-            } else if action.contains("\\t") {
-                assert_eq!(appr.edit_seed, "a b", "{action}");
-            } else {
-                assert_eq!(appr.edit_seed, action, "{action}");
+            let action = chela_policy::normalised_action(tool, &input);
+            let event = json!({"type": "approval_request", "id": "r1", "tool": tool,
+                "action": action, "action_hash": "h", "tier": "t", "rule": "r", "reason": "x"});
+            line(&event.to_string(), &mut live);
+            let card = live.pending_approval.expect("pending");
+            assert_eq!(card.action, action, "raw action kept");
+            card
+        };
+        for command in [
+            "ls -l",
+            "echo \"a\\n\" > 'b c'",
+            "one\ntwo\n",
+            "echo สวัสดี",
+            "x: {}",
+        ] {
+            for tool in ["bash", "monitor_start"] {
+                // chela keeps the other fields of the input, so they do not stop an edit.
+                let card = card(tool, json!({"command": command, "timeout": 5}));
+                assert!(card.editable, "{command:?}");
+                assert_eq!(card.edit_seed, command);
             }
         }
+        for input in [
+            json!({"command": "a\tb"}),
+            json!({"command": "a\rb"}),
+            json!({"command": "a\u{1b}[2Jb"}),
+            json!({"command": "a\u{2028}b"}),
+            json!({"command": "curl -H [REDACTED:github-token] u"}),
+            json!({"command": "curl [REDACTED] u"}),
+            json!({"command": 7}),
+            json!({"path": "x"}),
+        ] {
+            let card = card("bash", input);
+            assert!(
+                !card.editable && card.edit_seed.is_empty(),
+                "{}",
+                card.action
+            );
+        }
+        assert!(!card("write_file", json!({"command": "ls"})).editable);
     }
 
     /// #1006 R1: `tool`, `tier`, `rule` and `reason` are kept as sent. A tool that
@@ -1666,12 +1699,6 @@ mod tests {
         );
         let appr = live.pending_approval.as_ref().expect("pending");
         assert_eq!(appr.action, raw, "raw action kept");
-        assert_eq!(
-            appr.edit_seed, "curl -H Authorization: [REDACTED:auth-header] x",
-            "edit starts from the masked copy"
-        );
-        assert!(!appr.edit_seed.contains(&fake));
-        assert!(appr.hidden_spans.is_some());
         assert_eq!(appr.shown_reason(), "saw [REDACTED:github-token]");
         assert_eq!(appr.hidden_parts, 2);
         let text = plain(&out);
@@ -1779,43 +1806,6 @@ mod tests {
         let appr = live.pending_approval.as_ref().expect("pending");
         assert_eq!(appr.hidden_parts, 2);
         assert!(plain(&out).contains("[2 parts hidden]"), "{}", plain(&out));
-        assert_eq!(appr.hidden_spans.as_ref().map(Vec::len), Some(2));
-    }
-
-    /// chela#1091 E1/E8: nothing masked keeps the raw seed; a copy the TUI scrub made (no
-    /// producer field) maps like a producer one; an ambiguous copy has no map.
-    #[test]
-    fn edit_seed_and_map_follow_the_shown_copy() {
-        let _guard = display_test_lock();
-        let fake = format!("ghp_{}", "F".repeat(36));
-        let mut live = Live::default();
-        line(
-            r#"{"type":"approval_request","id":"r1","tool":"bash","action":"ls\ta","action_hash":"h","tier":"t","rule":"r","reason":"x"}"#,
-            &mut live,
-        );
-        let appr = live.pending_approval.as_ref().unwrap();
-        assert!(appr.display_action.is_none() && appr.hidden_spans.is_none());
-        assert_eq!(appr.edit_seed, "ls a");
-        assert!(appr.seed_changed);
-        let mut live = Live::default();
-        line(
-            &format!(
-                r#"{{"type":"approval_request","id":"r1","tool":"bash","action":"echo {fake} z","action_hash":"h","tier":"t","rule":"r","reason":"x"}}"#
-            ),
-            &mut live,
-        );
-        let appr = live.pending_approval.as_ref().unwrap();
-        assert!(!appr.edit_seed.contains(&fake), "{}", appr.edit_seed);
-        let spans = appr.hidden_spans.as_ref().expect("map");
-        assert_eq!(spans[0].1, fake);
-        // Ambiguous: " b " twice in the raw middle -> no map.
-        let mut live = Live::default();
-        line(
-            r#"{"type":"approval_request","id":"r1","tool":"bash","action":"a X b b b Y c","action_hash":"h","tier":"t","rule":"r","reason":"x","action_display":"a [REDACTED:t] b [REDACTED:t] c"}"#,
-            &mut live,
-        );
-        let appr = live.pending_approval.as_ref().unwrap();
-        assert!(appr.display_action.is_some() && appr.hidden_spans.is_none());
     }
 
     /// B21 3b: other producer text (a message) passes through the light scrub.

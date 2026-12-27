@@ -16,6 +16,9 @@ const LINE_MAX: usize = 64 * 1024;
 const NOT_HERE: &str =
     "is not available while approvals are answered here; restart without --answer-approvals";
 
+/// The commands of chela's plain chat that the slash list does not name, and a bare `/`.
+const MORE: [&str; 4] = ["", "queue", "proactive", "proposals"];
+
 /// The session key as the wire uses it: chela-transport's `SessionKey`, which wipes itself.
 pub trait Key {
     fn hello(&self, out: &mut dyn Write) -> Result<()>;
@@ -105,7 +108,13 @@ pub fn frame_for(text: &str, skills: &[Listed]) -> Result<Value> {
     if name == "model" {
         return Err(Error::other("/model needs a model name here"));
     }
-    if slash::COMMANDS.iter().any(|(command, _)| *command == name) {
+    let lower = name.to_ascii_lowercase();
+    if !rest.is_empty() && matches!(name, "stop" | "help" | "exit" | "quit") {
+        return Err(Error::other(format!("/{name} takes no argument")));
+    }
+    if word.is_some() && MORE.contains(&&*lower)
+        || slash::COMMANDS.iter().any(|(command, _)| *command == lower)
+    {
         return Err(Error::other(format!("/{name} {NOT_HERE}")));
     }
     if skills.iter().any(|(skill, ..)| skill == name) {
@@ -116,10 +125,10 @@ pub fn frame_for(text: &str, skills: &[Listed]) -> Result<Value> {
 
 /// chela's arguments with the channel on. Framed input has no default sandbox, and without one
 /// chela refuses commands instead of asking, so `workspace-write` is added unless the user chose
-/// a sandbox: in `extra`, or (`configured`) in chela's config, which a flag would override.
+/// a sandbox or a policy: in `extra`, or (`configured`) in chela's config.
 pub fn args(extra: &[String], configured: bool) -> Vec<String> {
     let mut out = vec!["--input-format", "stream-json", "--approval-channel"];
-    let chosen = |a: &String| a == "--sandbox" || a.starts_with("--sandbox=");
+    let chosen = |a: &String| matches!(a.split('=').next(), Some("--sandbox" | "--policy"));
     if !configured && !extra.iter().any(chosen) {
         out.extend(["--sandbox", "workspace-write"]);
     }
@@ -127,11 +136,11 @@ pub fn args(extra: &[String], configured: bool) -> Vec<String> {
     out.chain(extra.iter().cloned()).collect()
 }
 
-/// The folder of chela's config file: `CHELA_HOME`, else `~/.chela`.
-pub fn config_home() -> Option<PathBuf> {
-    let dir = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
-    let home = || dir("HOME").map(|home| PathBuf::from(home).join(".chela"));
-    dir("CHELA_HOME").map(PathBuf::from).or_else(home)
+/// The folder of chela's config file: its own `chela` folder, else `~/.chela`. A relative one is
+/// refused, as chela does: a file of the work folder would decide about the sandbox.
+pub fn config_home(chela: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+    let dir = chela.or_else(|| home.map(|home| home.join(".chela")));
+    dir.filter(|dir| dir.is_absolute())
 }
 
 /// Whether the config file in `home` names a sandbox preset.
@@ -168,6 +177,7 @@ mod tests {
                 json!({"type": "prompt", "skill": "deploy", "text": "to prod"}),
             ),
             ("/nope x", json!({"type": "prompt", "text": "/nope x"})),
+            ("stop it", json!({"type": "prompt", "text": "stop it"})),
             (
                 "/status\nof the build",
                 json!({"type": "prompt", "text": "/status\nof the build"}),
@@ -176,10 +186,20 @@ mod tests {
             assert_eq!(frame(line), Ok(want), "{line:?}");
         }
         for (command, _) in slash::COMMANDS {
-            if !matches!(*command, "model" | "stop") {
-                let why = frame(&format!("/{command} x")).unwrap_err();
-                assert_eq!(why, format!("/{command} {NOT_HERE}"));
+            let alone = matches!(*command, "stop" | "help" | "exit" | "quit");
+            for name in [command.to_string(), command.to_uppercase()] {
+                let why = frame(&format!("/{name} x"));
+                match (*command, name == *command) {
+                    ("model", true) => assert!(why.is_ok()),
+                    (_, true) if alone => {
+                        assert_eq!(why, Err(format!("/{name} takes no argument")))
+                    }
+                    _ => assert_eq!(why, Err(format!("/{name} {NOT_HERE}"))),
+                }
             }
+        }
+        for line in ["/", "/ x", "/queue", "/Proactive on", "/proposals"] {
+            assert!(frame(line).unwrap_err().ends_with(NOT_HERE), "{line}");
         }
         let long = format!("/model {}", "m".repeat(129));
         for bad in [
@@ -206,7 +226,12 @@ mod tests {
             v(&[&on[..], &boxed, &model].concat())
         );
         assert_eq!(args(&v(&model), true), v(&[&on[..], &model].concat()));
-        for own in [&["--sandbox", "read-only"][..], &["--sandbox=read-only"]] {
+        for own in [
+            &["--sandbox", "read-only"][..],
+            &["--sandbox=read-only"],
+            &["--policy", "allow-all"],
+            &["--policy=p.json"],
+        ] {
             assert_eq!(args(&v(own), false), v(&[&on[..], own].concat()));
         }
     }
@@ -225,6 +250,18 @@ mod tests {
             assert_eq!(configured(Some(dir.clone())), want, "{text}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A relative folder is refused, as chela does: it would be one of the work folder.
+    #[test]
+    fn a_relative_config_folder_is_not_read() {
+        let dir = |p: &str| Some(std::env::temp_dir().join(p));
+        let rel = || Some(PathBuf::from("rel"));
+        assert_eq!(config_home(rel(), dir("h")), None);
+        assert_eq!(config_home(None, rel()), None);
+        assert_eq!(config_home(dir("c"), dir("h")), dir("c"));
+        assert_eq!(config_home(None, dir("h")), dir("h/.chela"));
+        assert_eq!(config_home(None, None), None);
     }
 
     /// D4: off Linux the channel says why it is off, and no key is made.
