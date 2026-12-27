@@ -1,0 +1,3 @@
+# chela#545 (last small rows of the terminal UI, loc_bump): the server test runs outside the work folder, a quit names the action still running, a new read failure is whole in the transcript, chela's own dash after an approve is plain, and the /model note fits the approvals mode. Measured with scripts/loc-gate.sh on c83baa86 plus this change: chela-tui 6865 to 6904.
+[budgets]
+chela-tui = 39

@@ -443,6 +443,8 @@ pub struct Reads {
     /// #470: the one action in flight: its command line as it is shown, its tab, its thread.
     pub acting: Option<(String, usize, JoinHandle<Ran>)>,
     pub act_for: (Duration, Duration), // `ACT_FOR`, from `work_reads`
+    /// #561: a row for each new failure of a read: the one above the list cuts a long reason.
+    pub failed: Vec<String>,
     /// #527: the request read for approve: the id it is of, when it was asked for or came, and it.
     pub asked: Option<(String, Instant, Option<Request>)>,
     pub asking: Option<JoinHandle<Request>>,
@@ -500,10 +502,14 @@ impl Reads {
     }
 
     /// The chela of the start with `args`, in the work folder: what every read and action runs.
-    /// #545: with `child_env` only, never the whole environment of the UI.
+    /// #545: with `child_env` only, never the whole environment of the UI. `mcp test` runs in `/`,
+    /// which only root writes: it starts the server from its own folder, and in the work folder a
+    /// relative name would be a file the session can write. chela reads no config from that folder.
     fn chela<'a>(&self, args: impl Iterator<Item = &'a str>) -> Command {
         let (mut cmd, dir) = (Command::new(&self.bin), self.dir.clone());
-        cmd.args(args).current_dir(dir.unwrap_or(".".into()));
+        let test = cmd.args(args).get_args().take(2).eq(["mcp", "test"]);
+        let dir = dir.filter(|_| !test);
+        cmd.current_dir(dir.unwrap_or([".", "/"][usize::from(test)].into()));
         cmd.env_clear().envs(child_env(std::env::vars_os()));
         cmd
     }
@@ -567,10 +573,14 @@ impl Reads {
     /// action that ended, once no read of its tab is in flight, is returned as one row (the
     /// first line it printed, or why it failed) and its tab is read again.
     pub fn poll(&mut self) -> Option<String> {
-        for tab in &mut self.tabs {
+        for (tab, what) in self.tabs.iter_mut().zip(["tasks", "MCP servers"]) {
             if tab.reading.as_ref().is_some_and(JoinHandle::is_finished) {
                 let got = tab.reading.take().and_then(|thread| thread.join().ok());
                 let got = got.unwrap_or(Err("the read broke off".into()));
+                let was = tab.got.as_ref().and_then(|got| got.1.as_ref().err());
+                let new = got.as_ref().err().filter(|why| was != Some(*why));
+                self.failed
+                    .extend(new.map(|why| format!("could not read the {what}: {why}")));
                 tab.kept = match (got.is_err(), tab.got.take()) {
                     (true, Some((at, Ok(rows)))) if !rows.is_empty() => Some((at, rows)),
                     (true, _) => tab.kept.take(),
@@ -586,17 +596,40 @@ impl Reads {
             self.asked = self.asked.take().map(|a| (a.0, Instant::now(), said));
         }
         let free = |at: usize| self.tabs[at].reading.is_none();
-        let (what, at, thread) = self
-            .acting
-            .take_if(|act| act.2.is_finished() && free(act.1))?;
+        let ended = |act: &&(String, usize, JoinHandle<Ran>)| act.2.is_finished() && free(act.1);
+        let at = self.acting.as_ref().filter(ended)?.1;
+        let row = self.left();
         self.start(at + crate::panel::TASKS);
+        row
+    }
+
+    /// #527: the row of the action in flight: its end if it came (at exit also while its tab is
+    /// read), else that its result is unknown; it stays then, and the drop ends and reaps it.
+    pub fn left(&mut self) -> Option<String> {
+        let Some((what, _, thread)) = self.acting.take_if(|act| act.2.is_finished()) else {
+            let what = &self.acting.as_ref()?.0;
+            return Some(format!("quit while running {what}: its result is unknown"));
+        };
         let said = thread.join().unwrap_or(Err("the action broke off".into()));
-        let line = |out| field_display(&cut(row_of(&serde_json::json!({ "": out }), "")));
+        let line = |out| field_display(&cut(own_dash(&what, out)));
         // #527: a failed approve may mean another request by now, so its row says what to do next.
         let again = ["", AGAIN][usize::from(what.starts_with("chela tasks approve "))];
         let said = said.map_or_else(|why| format!("failed, {why}{again}"), line);
         Some(format!("ran {what}: {said}"))
     }
+}
+
+/// The first line of `out`. #545: chela's own dash is a plain `-`, only when the line is exactly
+/// what chela prints for the approve `what` that worked; any other dash is kept, and then named.
+fn own_dash(what: &str, out: String) -> String {
+    let line = row_of(&serde_json::json!({ "": out }), "");
+    let plain = line.replacen('—', "-", 1);
+    let words = what.strip_prefix("chela tasks approve ").unwrap_or("");
+    let head = format!("approved task {} (", words.split(' ').next().unwrap_or(""));
+    let rest = plain.strip_prefix(&head).and_then(|s| s.split_once(") - "));
+    let (point, end) = rest.unwrap_or_default();
+    let own = POINTS.contains(&point) && ["re-queued", "already re-queued"].contains(&end);
+    [line, plain.clone()][usize::from(own)].clone()
 }
 
 impl Drop for Reads {
@@ -1741,9 +1774,101 @@ cat "$0.out" 2>/dev/null; exit "$(cat "$0.exit" 2>/dev/null || echo 0)""#;
         go("list");
         assert!(acted(&mut reads).starts_with("ran chela mcp test docs --json: "));
         wait(&mut reads);
-        let test = format!("{}[mcp][test][docs][--json]", sub.display());
+        let test = "/[mcp][test][docs][--json]".to_string(); // #545: not in the work folder
         let mcp = format!("{}[mcp][list][--json]", sub.display());
         assert_eq!(log(&dir), [deny, list, test, mcp.clone(), mcp]);
+    }
+
+    /// #545: `chela mcp test` starts the server's command from the folder it runs in, so it runs in
+    /// `/`: a file the session planted in the work folder under a relative name is not started. The
+    /// other five actions run in the work folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_test_starts_no_file_of_the_work_folder() {
+        // As chela does: the relative command of the server, from the folder chela was started in.
+        let script = r#"[ "$2" = test ] && sh tools/server
+(pwd -P) >> "$0.log"; echo done"#;
+        let (dir, bin) = fake("planted", script);
+        let work = dir.join("work");
+        std::fs::create_dir_all(work.join("tools")).unwrap();
+        let planted = format!("echo ran > '{}'\n", dir.join("planted").display());
+        std::fs::write(work.join("tools/server"), planted).unwrap();
+        let mut reads = reads_of(bin, Some(work.clone()));
+        named(&mut reads, "docs", None);
+        for at in 0..ACTIONS.len() {
+            std::fs::write(dir.join("chela.log"), "").unwrap();
+            assert_eq!(reads.act(at, "docs"), Some(()));
+            // `left` starts no read, so the log holds this run alone.
+            while !reads.acting.as_ref().unwrap().2.is_finished() {
+                std::thread::sleep(POLL);
+            }
+            assert!(reads.left().unwrap().ends_with(": done"), "{at}");
+            let folder = [work.to_str().unwrap(), "/"][usize::from(at == 5)];
+            assert_eq!(log(&dir), [folder], "{}", ACTIONS[at]);
+        }
+        assert!(!dir.join("planted").exists(), "the planted file was run");
+    }
+
+    /// #545: chela's own dash in the row of an approve that worked is a plain ` - `. Any other text
+    /// with that dash, also one a little unlike chela's sentence, still has it named.
+    #[test]
+    fn only_the_dash_of_chela_s_own_approve_sentence_is_plain() {
+        let _g = crate::events::display_test_lock();
+        let row = |what: &str, out: &str| {
+            let out = out.to_string();
+            let mut reads = Reads::default();
+            let thread = Builder::new().spawn(move || Ok(out)).unwrap();
+            reads.acting = Some((what.into(), 0, thread));
+            while !reads.acting.as_ref().unwrap().2.is_finished() {
+                std::thread::sleep(POLL);
+            }
+            reads.left().unwrap()
+        };
+        let what = format!("chela tasks approve 4 --expect-request {D} --expect-point dispatch");
+        for point in POINTS {
+            for how in ["re-queued", "already re-queued"] {
+                assert_eq!(
+                    row(&what, &format!("approved task 4 ({point}) — {how}\n")),
+                    format!("ran {what}: approved task 4 ({point}) - {how}")
+                );
+            }
+        }
+        let own = "approved task 4 (dispatch) — re-queued";
+        for (what, out) in [
+            (&*what, "approved task 5 (dispatch) — re-queued"),
+            (&what, "approved task 4 (other) — re-queued"),
+            (&what, "approved task 4 (dispatch) — re-queued — y"),
+            (&what, " approved task 4 (dispatch) — re-queued"),
+            (&what, "approved task 4 (dispatch) – re-queued"),
+            (&what, "a — b"),
+            ("chela mcp test 4 --json", own),
+            ("chela tasks deny 4 --reason x", own),
+        ] {
+            let shown = field_display(out);
+            assert!(shown.contains("⟨U+201"), "{shown}");
+            assert_eq!(row(what, out), format!("ran {what}: {shown}"));
+        }
+    }
+
+    /// #561: a read that failed leaves one row with its whole reason, again only when it failed in
+    /// another way or after a read that worked.
+    #[test]
+    fn each_new_failure_of_a_read_has_one_row() {
+        let mut reads = Reads::default();
+        let mut come = |at: usize, answer: Result<(), &str>| {
+            let answer = answer.map(|()| Vec::new()).map_err(str::to_string);
+            reads.tabs[at].reading = Builder::new().spawn(move || answer).ok();
+            wait(&mut reads);
+            std::mem::take(&mut reads.failed)
+        };
+        let none: [&str; 0] = [];
+        assert_eq!(come(0, Err("why")), ["could not read the tasks: why"]);
+        assert_eq!(come(0, Err("why")), none);
+        assert_eq!(come(1, Err("why")), ["could not read the MCP servers: why"]);
+        assert_eq!(come(0, Err("other")), ["could not read the tasks: other"]);
+        assert_eq!(come(0, Ok(())), none);
+        assert_eq!(come(0, Err("other")), ["could not read the tasks: other"]);
+        assert_eq!(come(1, Err("why")), none);
     }
 
     /// What an action printed is untrusted text: one line, cleaned, masked, cut and escaped.

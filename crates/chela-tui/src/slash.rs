@@ -119,6 +119,10 @@ impl Slash {
             None => Vec::new(),
         };
         found.retain(|item| !wired || wire::offered(&item.name));
+        // #545: a bare `/model` lists the models in the plain chat only (`wire::frame_for`).
+        if let Some(model) = found.iter_mut().find(|i| wired && i.name == "model") {
+            model.note = "switch to the model you name".into();
+        }
         if found.is_empty() {
             self.pick(0, false);
         }
