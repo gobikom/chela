@@ -525,6 +525,36 @@ fn e13_continue_named_id_resumes_that_session_not_the_latest() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "interactive --continue wiring: run on Linux CI (orchestrator Q2 = A)"
+)]
+fn e13_continue_named_session_that_fails_to_load_refuses_without_a_fresh_row() {
+    let s = Sandbox::new("e13e");
+    let id = s.seed(|_| {});
+    let count = || -> i64 {
+        rusqlite::Connection::open(s.db())
+            .expect("open db")
+            .query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))
+            .expect("count")
+    };
+    s.sql(
+        "INSERT INTO messages (session_id, message_id, message_json, plain_text, created_at) VALUES (?1, 0, '{not json', 'x', '2000-01-01T00:00:00Z')",
+        &id,
+    );
+    let before = count();
+    let run = s.run_input(&["--continue", &id], Some("hello\n"));
+    run.assert_refused("session-select-failed");
+    assert!(
+        run.stdout
+            .contains(&format!("--continue {id}: session load failed")),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(count(), before, "no fresh session row was created");
+}
+
+#[test]
 fn e13_continue_id_with_a_path_is_a_usage_error() {
     let s = Sandbox::new("e13d");
     for bad in ["../x", "a/b", "a..b", "a\\b"] {

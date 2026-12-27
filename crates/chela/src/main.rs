@@ -7749,6 +7749,15 @@ fn build_runtime_with_emitter(
                     (state.session, state.turn_number)
                 }
                 Err(error) => {
+                    // chela#46: a named session is never replaced by a fresh one.
+                    if let Some(id) = options.continue_id.as_deref().filter(|_| !options.resume) {
+                        return Err(fail(
+                            &emitter,
+                            ExitCode::PolicyBlock,
+                            "session-select-failed",
+                            &format!("--continue {id}: session load failed: {error}; repair the session database"),
+                        ));
+                    }
                     match store.fresh_guard(options.proactive) {
                         Ok(None) => {}
                         Ok(Some(reason)) => {
