@@ -3231,7 +3231,10 @@ mod tests {
         ),
         ("--session-dir", "moves the session store"),
         ("--detach", "outlives the parent"),
-        ("--approval-channel", "changes the approval gate"),
+        (
+            "--approval-channel --approval-commands",
+            "changes the approval gate",
+        ),
         (
             "--proactive --proactive-raise-limits --unattended --idle-min --proactive-max-wall \
              --proactive-max-wakes --proactive-max-spawns --proactive-max-forks \

@@ -357,46 +357,172 @@ fn approval_timeout(raw: Option<&str>) -> Duration {
 }
 
 /// chela#651 P1b K-hardening for `--approval-channel`: called before any thread or
-/// child exists. Refuses to start unless `kernel.yama.ptrace_scope` is at least 1 (so
-/// no descendant — MCP server, provider, tool — can ptrace the kernel and read K),
-/// then makes the process non-dumpable (`/proc/<pid>/mem` and core dumps closed to
-/// same-uid readers). Each refusal names its reason; the caller turns it into a usage
-/// error.
+/// child exists and before K is read. Each refusal names its reason; the caller turns
+/// it into a usage error.
+///
+/// Linux: makes the process non-dumpable (`/proc/<pid>/mem` and core dumps closed to
+/// same-uid readers), after [`approval_channel_available`].
 ///
 /// # Errors
 /// The reason the approval channel cannot be offered on this host.
 #[cfg(target_os = "linux")]
 pub(crate) fn harden_for_approval_channel() -> Result<(), String> {
-    approval_channel_ptrace_scope(
-        std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
-            .ok()
-            .as_deref(),
-    )?;
+    approval_channel_available()?;
     // SAFETY: prctl(PR_SET_DUMPABLE) takes plain integer arguments and touches no memory.
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
-        return Err(format!(
-            "--approval-channel refused: prctl(PR_SET_DUMPABLE, 0) failed: {}",
-            std::io::Error::last_os_error()
-        ));
+        return Err(refused_call("prctl(PR_SET_DUMPABLE, 0)"));
     }
     Ok(())
 }
 
-/// chela#1008: neither Yama's `ptrace_scope` nor `PR_SET_DUMPABLE` exists off
-/// Linux, so the hardening cannot be done and the channel is refused (fail
-/// closed), never offered unhardened.
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn harden_for_approval_channel() -> Result<(), String> {
-    Err(APPROVAL_CHANNEL_NEEDS_LINUX.to_string())
+/// Whether this process may offer `--approval-channel`: read-only checks, so
+/// `chela doctor --json` can report it. Linux: `kernel.yama.ptrace_scope` is at least 1,
+/// so no descendant (MCP server, provider, tool) can ptrace the kernel and read K.
+#[cfg(target_os = "linux")]
+pub(crate) fn approval_channel_available() -> Result<(), String> {
+    approval_channel_ptrace_scope(
+        std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+            .ok()
+            .as_deref(),
+    )
 }
 
-#[cfg(not(target_os = "linux"))]
-const APPROVAL_CHANNEL_NEEDS_LINUX: &str = "--approval-channel refused: it requires Linux \
-     (kernel.yama.ptrace_scope >= 1 and prctl(PR_SET_DUMPABLE, 0)); this OS has neither";
+/// chela#609: macOS. The barrier against a same-user process is hardened runtime,
+/// checked by [`approval_channel_available`]. `PT_DENY_ATTACH` (refuses `ptrace`, not a
+/// task-port read) and a zero core limit are extra layers. Children inherit the core
+/// limit and cannot raise it: they write no core dumps, which is the macOS default.
+#[cfg(target_os = "macos")]
+pub(crate) fn harden_for_approval_channel() -> Result<(), String> {
+    approval_channel_available()?;
+    // SAFETY: PT_DENY_ATTACH reads neither the address nor the data argument.
+    if unsafe { libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0) } != 0 {
+        return Err(refused_call("ptrace(PT_DENY_ATTACH)"));
+    }
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `none` is a valid rlimit that outlives the call.
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) } != 0 {
+        return Err(refused_call("setrlimit(RLIMIT_CORE, 0)"));
+    }
+    Ok(())
+}
 
-/// The ptrace-scope half of [`harden_for_approval_channel`], over the file's raw text
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn refused_call(call: &str) -> String {
+    let error = std::io::Error::last_os_error();
+    format!("--approval-channel refused: {call} failed: {error}")
+}
+
+/// Asks the kernel about this process's own code signature.
+#[cfg(target_os = "macos")]
+pub(crate) fn approval_channel_available() -> Result<(), String> {
+    // Operation numbers from xnu `bsd/sys/codesign.h` (not in the public SDK):
+    // https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/codesign.h
+    const CS_OPS_STATUS: libc::c_uint = 0;
+    const CS_OPS_ENTITLEMENTS_BLOB: libc::c_uint = 7;
+    extern "C" {
+        fn csops(
+            pid: libc::pid_t,
+            ops: libc::c_uint,
+            useraddr: *mut libc::c_void,
+            usersize: libc::size_t,
+        ) -> libc::c_int;
+    }
+    let read = |ops, buffer: &mut [u8]| {
+        // SAFETY: the kernel writes at most `buffer.len()` bytes into `buffer`.
+        unsafe {
+            csops(
+                libc::getpid(),
+                ops,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+            ) == 0
+        }
+    };
+    let mut flags = [0u8; 4];
+    let flags = read(CS_OPS_STATUS, &mut flags).then(|| u32::from_ne_bytes(flags));
+    // No entitlements reads back as an empty 8-byte blob header; any blob is longer, so
+    // the call fails with ERANGE.
+    let mut blob = [0u8; 8];
+    let no_entitlements = read(CS_OPS_ENTITLEMENTS_BLOB, &mut blob) && blob == [0u8; 8];
+    // xnu `bsd/sys/csr.h`: the System Integrity Protection relaxations in effect.
+    // https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/csr.h
+    extern "C" {
+        fn csr_get_active_config(config: *mut u32) -> libc::c_int;
+    }
+    let mut sip = 0;
+    // SAFETY: the call writes one u32 to `sip`.
+    let sip = (unsafe { csr_get_active_config(&mut sip) } == 0).then_some(sip);
+    approval_channel_code_signing(sip, flags, no_entitlements)
+}
+
+/// The decision half of the macOS check, over what `csr_get_active_config` and `csops`
+/// returned (`None` = could not be read), so every case is testable on any host.
+///
+/// Only a SIP configuration of zero is accepted. `CSR_ALLOW_TASK_FOR_PID` (1 << 2) lets
+/// a same-user process take the task port; the kernel-debugger, unrestricted-DTrace,
+/// untrusted-kext, NVRAM (AMFI boot arguments), Apple-internal, executable-policy and
+/// unauthenticated-root bits each open another way around the signature. No bit is
+/// needed for normal use, so every one, known or not, refuses. Any entitlement refuses:
+/// `tools/sign-macos.sh` adds none, and several (`get-task-allow`,
+/// `allow-dyld-environment-variables`, `disable-library-validation`, `cs.debugger`)
+/// weaken hardened runtime.
+// Off macOS only its tests call it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn approval_channel_code_signing(
+    sip: Option<u32>,
+    flags: Option<u32>,
+    no_entitlements: bool,
+) -> Result<(), String> {
+    // Flag values from Apple's `kern/cs_blobs.h` (Kernel.framework headers).
+    const CS_VALID: u32 = 0x0000_0001;
+    const CS_GET_TASK_ALLOW: u32 = 0x0000_0004;
+    const CS_RUNTIME: u32 = 0x0001_0000;
+    const CS_DEBUGGED: u32 = 0x1000_0000;
+    const SIGN: &str = "sign it with `codesign -f -s - -o runtime <path to chela>` \
+         (tools/sign-macos.sh in the source tree) and start again";
+    if sip != Some(0) {
+        let state = sip.map_or("could not be read".to_string(), |bits| {
+            format!("is relaxed (configuration {bits:#x})")
+        });
+        return Err(format!(
+            "--approval-channel refused: System Integrity Protection {state}; enable it fully \
+             (`csrutil enable` in macOS Recovery) and start again."
+        ));
+    }
+    let why = match flags {
+        None => "the code-signing status of this process could not be read",
+        Some(f) if f & CS_DEBUGGED != 0 => "this process has been debugged",
+        Some(f) if f & CS_VALID == 0 => "the code signature of this chela is not valid",
+        Some(f) if f & CS_RUNTIME == 0 => "this chela is not signed with hardened runtime",
+        Some(f) if f & CS_GET_TASK_ALLOW != 0 => "this chela is signed with get-task-allow",
+        Some(_) if !no_entitlements => "this chela is signed with entitlements",
+        Some(_) => return Ok(()),
+    };
+    Err(format!("--approval-channel refused: {why}; {SIGN}."))
+}
+
+/// chela#1008: no other OS has a hardening for K, so the channel is refused (fail
+/// closed), never offered unhardened.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn approval_channel_available() -> Result<(), String> {
+    Err(
+        "--approval-channel refused: it requires Linux (kernel.yama.ptrace_scope >= 1) or \
+         macOS (a chela signed with hardened runtime); this OS is neither"
+            .to_string(),
+    )
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub(crate) fn harden_for_approval_channel() -> Result<(), String> {
+    approval_channel_available()
+}
+
+/// The ptrace-scope half of the Linux check, over the file's raw text
 /// (`None` = unreadable) so the boundary cases are testable on any host.
-// Off Linux only its tests call it (the channel is refused before it runs).
+// Off Linux only its tests call it.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn approval_channel_ptrace_scope(raw: Option<&str>) -> Result<(), String> {
     match raw.map(str::trim).map(str::parse::<u8>) {
@@ -1977,14 +2103,68 @@ mod tests {
         assert!(reached.contains("no readable pid file"), "{reached}");
     }
 
-    /// chela#1008: off Linux the approval channel cannot be hardened, so it is
-    /// refused with a reason that names Linux — never offered unhardened.
-    #[cfg(not(target_os = "linux"))]
+    /// chela#1008: on an OS with no hardening the channel is refused with a reason.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     #[test]
-    fn approval_channel_refused_off_linux() {
-        let error = super::harden_for_approval_channel().expect_err("must refuse");
+    fn approval_channel_refused_on_other_systems() {
+        let error = super::approval_channel_available().expect_err("must refuse");
         assert!(error.starts_with("--approval-channel refused:"), "{error}");
-        assert!(error.contains("requires Linux"), "{error}");
+        assert!(error.contains("this OS is neither"), "{error}");
+    }
+
+    /// chela#609: only a valid hardened-runtime signature with no entitlements, on a
+    /// process never debugged, is accepted. Every other state refuses and says why.
+    #[test]
+    fn approval_channel_code_signing_boundaries() {
+        const GOOD: u32 = 0x0001_0001; // CS_RUNTIME | CS_VALID
+        let check = super::approval_channel_code_signing;
+        assert_eq!(check(Some(0), Some(GOOD), true), Ok(()));
+        assert_eq!(
+            check(Some(0), Some(GOOD | 0x2000_0002), true),
+            Ok(()),
+            "signed, ad hoc"
+        );
+        for (flags, no_entitlements, why) in [
+            (None, true, "could not be read"),
+            (Some(0), true, "not valid"),
+            (Some(0x0001_0000), true, "not valid"),
+            (Some(0x0002_0003), true, "not signed with hardened runtime"),
+            (Some(GOOD | 0x4), true, "get-task-allow"),
+            (Some(GOOD | 0x1000_0000), true, "has been debugged"),
+            (Some(GOOD), false, "signed with entitlements"),
+        ] {
+            let error = check(Some(0), flags, no_entitlements).expect_err(why);
+            assert!(error.starts_with("--approval-channel refused:"), "{error}");
+            assert!(error.contains(why), "{flags:?}: {error}");
+            assert!(error.contains("codesign -f -s - -o runtime"), "{error}");
+        }
+    }
+
+    /// chela#609: System Integrity Protection must be read and fully on, whatever the
+    /// signature says.
+    #[test]
+    fn approval_channel_needs_full_system_integrity_protection() {
+        let check = |sip| super::approval_channel_code_signing(sip, Some(0x0001_0001), true);
+        assert_eq!(check(Some(0)), Ok(()));
+        let error = check(None).expect_err("unreadable");
+        assert!(error.contains("could not be read"), "{error}");
+        // Each defined bit (task_for_pid is 1 << 2), a future one, and all of them.
+        for bits in (0..=12).map(|n| 1 << n).chain([1 << 31, u32::MAX]) {
+            let error = check(Some(bits)).expect_err("relaxed");
+            assert!(
+                error.starts_with("--approval-channel refused: System Integrity Protection"),
+                "{bits:#x}: {error}"
+            );
+        }
+    }
+
+    /// chela#609: a plain `cargo` build (linker-signed, no hardened runtime) is refused.
+    /// Runs the real `csops` call on the test binary itself.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_plain_build_is_refused_on_macos() {
+        let error = super::approval_channel_available().expect_err("must refuse");
+        assert!(error.contains("hardened runtime"), "{error}");
     }
 
     /// chela#1008: the macOS fd list names an fd while it is open and drops it once
