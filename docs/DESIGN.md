@@ -359,7 +359,10 @@ Each `--json` status command prints one JSON object followed by a newline.
 - `chela mcp test NAME [--json]` connects and discovers tools without invoking any.
   Disabled connectors can be tested. JSON reports `name`, `status`, `tool_count`, and
   `elapsed_ms`. Status is one of `ok`, `not_found`, `invalid_config`, `spawn_failed`,
-  `timeout`, `protocol_error`, or `io_error`; `tool_count` is null on failure.
+  `timeout`, `protocol_error`, `io_error`, or `signal_setup_failed` (the signal watch for
+  the connector sweep could not start, so no server was started); `tool_count` is null on
+  failure. A SIGTERM, SIGINT or SIGHUP sweeps the connector's process group and exits
+  128 + signal.
   The connect budget defaults to 10 seconds and is capped at 30 seconds. Exit codes
   are 0 for OK, 1 for a failed probe, and 2 for usage errors.
 

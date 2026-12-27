@@ -643,9 +643,82 @@ fn list(home: &Path, as_json: bool, show_paths: bool) -> Result<(), Failure> {
     Ok(())
 }
 
+/// chela#372: a SIGTERM, SIGINT or SIGHUP during `mcp test` must not leave the connector's
+/// process group running. The three are blocked here, before the probe starts any thread
+/// (every later thread inherits the mask, and a child's mask is cleared at spawn), and one
+/// thread takes them with `sigwait`: it sweeps every tracked group (TERM, a grace, KILL) and
+/// leaves with the shell's `128 + signal` status. The sweep (`chela_rpc::sweep_for_exit`)
+/// first takes the lock the server spawn holds until its group is registered, so a signal
+/// between spawn and registration still reaches the connector. The exit status is decided by
+/// `EXIT_GATE`: the signal thread holds it from before the sweep to `_exit`, and `test_server`
+/// takes it before it reports, so a probe that failed because the sweep killed its connector
+/// waits for the `128 + signal` exit instead of racing it with its own status. A signal that
+/// comes after `test_server` took the gate stays blocked and the probe's own result is the
+/// status. If the mask cannot be set or the thread cannot start, the mask is restored and the
+/// probe does not run.
+fn sweep_on_signal() -> Result<(), String> {
+    watch_signals(|waiter| {
+        std::thread::Builder::new()
+            .name("mcp-test-signals".into())
+            .spawn(waiter)
+            .map(drop)
+    })
+}
+
+fn watch_signals(
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+) -> Result<(), String> {
+    // SAFETY: plain libc signal-set calls on local sets; the mask is changed before the
+    // thread below exists, so it is inherited by it and by every thread started later.
+    let (set, old, rc) = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        let mut old: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut set, sig);
+        }
+        let rc = libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old);
+        (set, old, rc)
+    };
+    if rc != 0 {
+        return Err(format!(
+            "cannot block signals: {}",
+            io::Error::from_raw_os_error(rc)
+        ));
+    }
+    let waiter = Box::new(move || {
+        let mut sig = 0;
+        // SAFETY: `set` is the blocked set above; `sigwait` only reads it.
+        if unsafe { libc::sigwait(&set, &mut sig) } == 0 {
+            let _gate = EXIT_GATE.lock();
+            let (failures, _spawn_gate) = chela_rpc::sweep_for_exit(SIGNAL_GRACE);
+            chela_policy::process_registry::report_sweep_failures(&failures);
+            // SAFETY: leaves at once, after the sweep, without running destructors.
+            unsafe { libc::_exit(128 + sig) }
+        }
+    });
+    spawn(waiter).map_err(|error| {
+        // SAFETY: restores the mask saved above on this thread.
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut()) };
+        format!("cannot start the signal thread: {error}")
+    })
+}
+
+const SIGNAL_GRACE: Duration = Duration::from_secs(2);
+static EXIT_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn test_server(name: &str, as_json: bool) -> u8 {
     let start = Instant::now();
-    let result = probe(name);
+    let result = match sweep_on_signal() {
+        // Without a working shutdown path the connector is not started.
+        Err(why) => {
+            eprintln!("mcp test: {why}; the server was not started");
+            Err("signal_setup_failed")
+        }
+        Ok(()) => probe(name),
+    };
+    // Held until the process exits; blocks for good if the signal thread got it first.
+    std::mem::forget(EXIT_GATE.lock());
     let status = result.as_ref().map_or_else(|status| *status, |_| "ok");
     let tool_count = result.ok();
     let elapsed_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
@@ -983,6 +1056,29 @@ fn backup(home: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// chela#372: when the signal thread cannot start, the mask goes back to what it was and
+    /// the caller gets an error (it then does not start the server). Runs on its own thread,
+    /// so the harness thread's mask is never touched.
+    #[test]
+    fn signal_watch_that_cannot_start_restores_the_mask() {
+        fn term_blocked() -> bool {
+            // SAFETY: reads this thread's signal mask into a local set.
+            unsafe {
+                let mut now: libc::sigset_t = std::mem::zeroed();
+                libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut now);
+                libc::sigismember(&now, libc::SIGTERM) == 1
+            }
+        }
+        std::thread::spawn(|| {
+            assert!(!term_blocked());
+            let error = watch_signals(|_| Err(io::Error::other("no thread"))).unwrap_err();
+            assert!(error.contains("cannot start the signal thread"), "{error}");
+            assert!(!term_blocked(), "the signal mask was left changed");
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn reverify_diagnostics_preserve_external_changes() {

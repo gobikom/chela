@@ -969,3 +969,210 @@ fn file_identity_refusals_name_the_cause_and_never_leak_the_secret() {
 mod exec_support {
     include!("../../../test-support/write_executable.rs");
 }
+
+// chela#372: what `chela mcp test` leaves behind. A server leaves a descendant that ignores
+// SIGTERM; the assertions look at that descendant before anything kills it, and the cleanup
+// guard runs only after them, so a command that leaves it alive fails the test.
+const LEAKY_SERVER: &str = r#"#!/bin/sh
+echo $$ > "$1.leader"
+sh -c 'trap "" TERM; echo $$ > "$0"; while :; do sleep 1; done' "$1" &
+i=0
+while [ ! -s "$1" ] && [ "$i" -lt 400 ]; do sleep 0.025; i=$((i + 1)); done
+case "$2" in
+  hang) while IFS= read -r line; do :; done ;;
+  exit) exit 0 ;;
+esac
+"#;
+
+// A descendant that records its SIGTERM cleanup (builtins only, so it needs no fork inside the
+// grace on a loaded machine). The leader exits first, but only once the descendant has set its
+// trap and written its pid (a readiness marker, polled with a 10 s deadline, not a fixed sleep).
+// The descendant's stdio is /dev/null, so the leader's exit closes the connector's stdout and
+// the probe fails at once, without the timeout.
+const GRACEFUL_SERVER: &str = r#"#!/bin/sh
+sh -c 'trap "echo cleaned > \"$0.done\"; exit 0" TERM; echo $$ > "$0"; while :; do sleep 1; done' "$1" </dev/null >/dev/null 2>&1 &
+i=0
+while [ ! -s "$1" ] && [ "$i" -lt 400 ]; do sleep 0.025; i=$((i + 1)); done
+exit 0
+"#;
+
+struct Descendant(Option<i32>);
+
+/// The connector leader's group, killed when a signal test ends, so a failing test does not
+/// leave the leader orphaned (r585c6 L4). The leader is the group leader (pgid == pid).
+struct LeaderGroup(Option<i32>);
+
+impl LeaderGroup {
+    fn of(pid_file: &Path) -> Self {
+        let mut leader = pid_file.as_os_str().to_owned();
+        leader.push(".leader");
+        Self(Descendant::read(Path::new(&leader)).filter(|pid| *pid > 1))
+    }
+}
+
+impl Drop for LeaderGroup {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.0 {
+            // SAFETY: cleanup of the connector group this test started.
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        }
+    }
+}
+
+impl Descendant {
+    fn read(pid_file: &Path) -> Option<i32> {
+        fs::read_to_string(pid_file).ok()?.trim().parse().ok()
+    }
+    fn wait_started(pid_file: &Path) -> i32 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Some(pid) = Self::read(pid_file) {
+                return pid;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the server never started its descendant");
+    }
+    fn alive(pid: i32) -> bool {
+        // SAFETY: signal 0 only probes the pid.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+    fn gone_within(pid: i32, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if !Self::alive(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        !Self::alive(pid)
+    }
+}
+
+impl Drop for Descendant {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            // SAFETY: cleanup of a test fixture process.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+}
+
+fn leaky(home: &Path, script: &str, mode: &str, timeout: u64) -> std::path::PathBuf {
+    let path = home.join("leaky.sh");
+    fs::write(&path, script).unwrap();
+    let pid_file = home.join("descendant.pid");
+    config(
+        home,
+        json!({"x": {"command":"/bin/sh", "args":[json!(path), json!(pid_file), mode],
+        "timeout_secs":timeout, "autoload":false}}),
+    );
+    pid_file
+}
+
+fn start_probe(home: &Path) -> std::process::Child {
+    Command::new(env!("CARGO_BIN_EXE_chela"))
+        .env("CHELA_HOME", home)
+        .args(["mcp", "test", "x", "--json"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn probe_timeout_leaves_no_descendant() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let pid_file = leaky(home, LEAKY_SERVER, "hang", 3);
+    probe(home, "x", "timeout", None);
+    let guard = Descendant(Descendant::read(&pid_file));
+    let pid = guard.0.expect("the descendant started");
+    assert!(
+        Descendant::gone_within(pid, Duration::from_secs(3)),
+        "descendant {pid} outlived `mcp test`"
+    );
+}
+
+// The group answers EPERM on macOS while a member is exiting. That used to end the wait with the
+// SIGTERM cleanup unfinished, on most runs, so the check repeats.
+#[test]
+fn probe_leader_exit_still_gives_a_live_descendant_its_term_grace() {
+    for round in 0..6 {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let pid_file = leaky(home, GRACEFUL_SERVER, "exit", 15);
+        let _ = cli_json(home, &["test", "x", "--json"], 1);
+        let guard = Descendant(Descendant::read(&pid_file));
+        let pid = guard.0.expect("the descendant started");
+        assert!(
+            Descendant::gone_within(pid, Duration::from_secs(3)),
+            "round {round}: descendant {pid} outlived `mcp test`"
+        );
+        let mut done = pid_file.into_os_string();
+        done.push(".done");
+        assert_eq!(
+            fs::read_to_string(done).ok().as_deref().map(str::trim),
+            Some("cleaned"),
+            "round {round}: the wait ended before the descendant finished its SIGTERM cleanup"
+        );
+    }
+}
+
+fn signal_sweeps_the_group(sig: i32) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let pid_file = leaky(home, LEAKY_SERVER, "hang", 20);
+    let mut chela = start_probe(home);
+    let pid = Descendant::wait_started(&pid_file);
+    let guard = Descendant(Some(pid));
+    let _leader = LeaderGroup::of(&pid_file);
+    // SAFETY: signals the chela child this test started.
+    unsafe { libc::kill(chela.id() as i32, sig) };
+    let status = chela.wait().unwrap();
+    assert_eq!(status.code(), Some(128 + sig), "{status:?}");
+    assert!(
+        Descendant::gone_within(pid, Duration::from_secs(3)),
+        "descendant {pid} outlived signal {sig}"
+    );
+    drop(guard);
+}
+
+#[test]
+fn sigterm_during_probe_sweeps_the_connector_group() {
+    signal_sweeps_the_group(libc::SIGTERM);
+}
+
+#[test]
+fn sigint_during_probe_sweeps_the_connector_group() {
+    signal_sweeps_the_group(libc::SIGINT);
+}
+
+#[test]
+fn sighup_during_probe_sweeps_the_connector_group() {
+    signal_sweeps_the_group(libc::SIGHUP);
+}
+
+// A connector that dies on the sweep's SIGTERM at once: the probe sees it fail before the sweep
+// returns, and the status must still be the signal's, every time (r585a M1).
+const PLAIN_SERVER: &str = r#"#!/bin/sh
+echo $$ > "$1"
+while IFS= read -r line; do :; done
+"#;
+
+#[test]
+fn signal_status_holds_when_the_connector_dies_at_once() {
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        for round in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path();
+            let pid_file = leaky(home, PLAIN_SERVER, "hang", 20);
+            let mut chela = start_probe(home);
+            let _leader = LeaderGroup(Some(Descendant::wait_started(&pid_file)));
+            // SAFETY: signals the chela child this test started.
+            unsafe { libc::kill(chela.id() as i32, sig) };
+            let status = chela.wait().unwrap();
+            assert_eq!(status.code(), Some(128 + sig), "signal {sig} round {round}");
+        }
+    }
+}

@@ -190,3 +190,83 @@ async fn mcp_inflight_call_ends_when_swept() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// chela#372: an exit sweep that starts while a server is between its spawn and its group
+/// registration still reaches the new group: the spawn holds a gate the sweep takes. What the
+/// sweep signalled is read the moment it returns, the point where `mcp test` calls `_exit`; a
+/// later refused registration would come too late there. The seam waits for the server's pid
+/// (a readiness barrier) before it starts the sweep, and then for the sweep to return (bounded,
+/// 2 s: with the gate in place the sweep cannot return before the seam does, so the verdict
+/// does not depend on that bound).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exit_sweep_between_spawn_and_registration_reaches_the_group() {
+    let _serial = SERIAL.lock().await;
+    let _reset = ShutdownReset;
+    let dir = test_dir("spawn-gate");
+    let pid_file = dir.join("leader.pid");
+    let seen = pid_file.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<(i32, Vec<i32>)>();
+    let done_tx = std::sync::Mutex::new(Some(done_tx));
+    chela_policy::process_registry::set_seam_for_tests(Some(Box::new(move |point| {
+        if point != "mcp-spawned" {
+            return;
+        }
+        let Some(done_tx) = done_tx.lock().ok().and_then(|mut tx| tx.take()) else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&seen)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "the server never started");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let (returned_tx, returned_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (_failures, gate) = chela_rpc::sweep_for_exit(Duration::from_millis(500));
+            let at_exit = chela_policy::process_registry::recorded_signals_for_tests(pid);
+            drop(gate);
+            let _ = done_tx.send((pid, at_exit));
+            let _ = returned_tx.send(());
+        });
+        let _ = returned_rx.recv_timeout(Duration::from_secs(2));
+    })));
+    let config = McpServerConfig {
+        command: Some("/bin/sh".to_string()),
+        url: None,
+        auth_token: None,
+        args: vec![
+            "-c".to_string(),
+            "echo $$ > \"$0\"; exec sleep 30".to_string(),
+            pid_file.display().to_string(),
+        ],
+        env: HashMap::new(),
+        cwd: None,
+        timeout_secs: Some(5),
+        verbose: false,
+    };
+    let connected = McpClient::connect("gate", &config).await;
+    chela_policy::process_registry::set_seam_for_tests(None);
+    let (pid, at_exit) = tokio::task::spawn_blocking(move || {
+        done_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the sweep finished")
+    })
+    .await
+    .expect("join");
+    drop(connected);
+    let gone = gone_errno(-pid, Duration::from_secs(5)).await;
+    if gone.is_none() {
+        // SAFETY: cleanup of this test's own server group only.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    assert!(
+        at_exit.contains(&libc::SIGTERM),
+        "the exit sweep returned before it signalled the new group {pid}: {at_exit:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
