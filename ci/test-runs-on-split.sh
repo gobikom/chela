@@ -83,7 +83,7 @@
 # plain `on:` is the key "on" (so `on:` plus `"on":` is a duplicate), and `074`, `off`, `1e3`, `On`,
 # an explicit tag, a timestamp or a non-string key is refused with a named error (M250-M260).
 # G18 (#164 r503.1) pins that every gate runs before the first step that compiles or runs PR code.
-# Mutations M1-M354 below prove each rule rejects what it should.
+# Mutations M1-M376 below prove each rule rejects what it should.
 # Plain `python3` (not -I: that drops the PYTHONPATH shim of ci/test-gate-dependencies.sh and a
 # user-site PyYAML), with PYTHONSAFEPATH and a first-line sys.path guard so no module is read from
 # the cwd (M274); missing PyYAML fails closed.
@@ -560,8 +560,9 @@ TAG_USES_ALLOW = frozenset()
 # are mostly guarded too), nor the crates a step builds and tests.
 GUARD_SCRIPT = "scripts/ci-integrity-guard.sh"
 RUN_DATA = {  # repo files a run: READS as data, and why they are not GUARDED_FILES
-    "ci/rust-toolchain.version": "the toolchain pin; its readers are guarded, the pin itself is open (164-c3.2)",
-    "ci/gate-requirements.txt": "the gate Python deps, pinned by version and hash; a label for it is open like 164-c3.2",
+    # ci/rust-toolchain.version is not here: it is in GUARDED_FILES since 164-c3.2, and an entry in
+    # both would let RUN_DATA answer first. G16 refuses any overlap (RUN_DATA must stay unguarded data).
+    "ci/gate-requirements.txt": "the gate Python deps, pinned by version and hash (not label-guarded)",
     "vendor/claw-code-f77886a/BLOBS.sha": "bound by vars.EXPECTED_BLOBS_SHA256, outside any PR checkout",
 }
 RUN_NOT_PATHS = {  # path-like words of the run: texts that are not repository files
@@ -1214,6 +1215,8 @@ def check(docs):
                     found.append(f"G16 ci.yml: {problem} in job {jid} step {str(st.get('name') or st.get('uses'))!r}")
                 elif problem:
                     found.append(f"G16 ci.yml: {problem} (job {jid}): an unlabelled PR could change what CI runs")
+    for overlap in sorted(set(RUN_DATA) & GUARDED):
+        found.append(f"G16 ci.yml: {overlap} is in RUN_DATA but also in GUARDED_FILES: drop the RUN_DATA entry")
     # G17: every python in every workflow run: (and composite action) is isolated.
     scopes = [(path, (doc.get("jobs") or {}).values()) for path, doc in sorted(docs.items()) if isinstance(doc, dict)]
     for path, action in sorted(composite_actions().items()):
@@ -2561,6 +2564,19 @@ mutate("M352 cargo fmt back above the boundary (aliasable, r550 I1)", CI,
 
 mutate("M291 a strategy that is not a mapping (named, no traceback)", TUI,
        lambda d: d["jobs"]["tui-matrix"].__setitem__("strategy", "${{ fromJSON(vars.S) }}"), "is not a mapping")
+
+# #164 c3.2 (RUN_DATA): an entry that is also guarded is refused (RUN_DATA answers first, so the
+# overlap would hide that the file is guarded).
+RUN_DATA["ci/rust-toolchain.version"] = "re-added for M376"
+try:
+    got = check(copy.deepcopy(docs))
+finally:
+    RUN_DATA.pop("ci/rust-toolchain.version", None)
+if any("ci/rust-toolchain.version is in RUN_DATA but also in GUARDED_FILES" in l for l in got):
+    print("RUNS-ON-SPLIT ok:   M376 a guarded file listed in RUN_DATA rejected")
+else:
+    fails += 1
+    print("RUNS-ON-SPLIT FAIL: M376 a guarded file listed in RUN_DATA was not rejected")
 
 if fails:
     print(f"RUNS-ON-SPLIT FAILED: {fails} problem(s)")

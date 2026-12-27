@@ -621,8 +621,30 @@ pub fn messages_to_responses_input(
     messages: &[chela_context::ConversationMessage],
     task_state: Option<&str>,
 ) -> Vec<Value> {
+    messages_to_responses_input_with_images(system, messages, task_state, false)
+}
+
+/// chela#10: [`messages_to_responses_input`] for a model that may take images (`vision`).
+/// A run of tool results is followed by one user message holding their images; a note joins
+/// the output an image that is not sent belongs to.
+#[must_use]
+pub fn messages_to_responses_input_with_images(
+    system: Option<&str>,
+    messages: &[chela_context::ConversationMessage],
+    task_state: Option<&str>,
+    vision: bool,
+) -> Vec<Value> {
     use chela_context::{ContentBlock, MessageRole};
 
+    let mut plan = crate::types::ImagePlan::new(messages, vision);
+    let mut images: Vec<Value> = Vec::new();
+    let flush = |input: &mut Vec<Value>, images: &mut Vec<Value>| {
+        if !images.is_empty() {
+            let label = json!({ "type": "input_text", "text": crate::openai::TOOL_IMAGES_LABEL });
+            let content: Vec<Value> = std::iter::once(label).chain(images.drain(..)).collect();
+            input.push(json!({ "role": "user", "content": content }));
+        }
+    };
     let mut input = Vec::new();
     if let Some(system) = system {
         if !system.is_empty() {
@@ -631,6 +653,9 @@ pub fn messages_to_responses_input(
     }
 
     for message in messages {
+        if message.role != MessageRole::Tool {
+            flush(&mut input, &mut images);
+        }
         let role = match message.role {
             MessageRole::User => "user",
             MessageRole::Assistant => "assistant",
@@ -667,9 +692,24 @@ pub fn messages_to_responses_input(
                         "output": output,
                     }));
                 }
+                ContentBlock::Image(image) => match plan.next(image) {
+                    Ok(image) => images.push(json!({
+                        "type": "input_image",
+                        "image_url": image.data_url(),
+                    })),
+                    Err(note) => {
+                        if let Some(Value::String(output)) =
+                            input.last_mut().and_then(|item| item.get_mut("output"))
+                        {
+                            output.push('\n');
+                            output.push_str(note);
+                        }
+                    }
+                },
             }
         }
     }
+    flush(&mut input, &mut images);
     // chela#862: the control plane follows all cached session items, including tool output.
     if let Some(state) = task_state {
         input.push(json!({ "role": "user", "content": chela_kernel::wrap_task_state(state) }));

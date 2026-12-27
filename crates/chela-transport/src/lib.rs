@@ -297,6 +297,10 @@ pub enum Event {
         id: String,
         name: String,
         input: String,
+        /// chela#34: the `plan` step in progress when the call was emitted (`s1`, ...),
+        /// set by the emitter; absent when no step was.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        step_id: Option<String>,
     },
     ToolResult {
         id: String,
@@ -608,6 +612,18 @@ pub enum Event {
         truncated: bool,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         replay: bool,
+    },
+    /// chela#34 Design B: the model reported one step of the plan (through `plan_step`), so
+    /// its status is explicit, not inferred. Follows the `plan` snapshot of the same
+    /// `revision`.
+    PlanStepStatus {
+        schema: u32,
+        revision: u64,
+        task: Option<u32>,
+        turn: u32,
+        id: String,
+        status: plan_snapshot::StepStatus,
+        source: &'static str,
     },
     /// chela#651 P1a-int: an interrupt arrived while a tool that cannot be
     /// pre-empted runs; the turn ends `interrupted` when that tool returns.
@@ -1035,6 +1051,7 @@ impl Event {
             Self::PlanProposed { .. } => "plan_proposed",
             Self::PlanResolved { .. } => "plan_resolved",
             Self::PlanProgress { .. } => "plan_progress",
+            Self::PlanStepStatus { .. } => "plan_step_status",
             Self::TurnRetry { .. } => "turn_retry",
             Self::ModelSwitch { .. } => "model_switch",
             Self::ModelSwitchResult { .. } => "model_switch_result",
@@ -1570,6 +1587,8 @@ impl StreamEmitter {
         let safe = wire_safe(event);
         let event: &Event = &safe;
         self.plan_observe(event);
+        let stamped = self.plan_stamp(event);
+        let event: &Event = &stamped;
         let recorder = {
             let strict = self.lock_strict();
             if strict.sealed {
@@ -2395,6 +2414,7 @@ mod tests {
                 id: "call_1".to_string(),
                 name: "bash".to_string(),
                 input: "ls".to_string(),
+                step_id: None,
             })
             .expect("emit");
         emitter
@@ -3038,6 +3058,7 @@ mod tests {
                 id: "t1".to_string(),
                 name: "read_file".to_string(),
                 input: "{}".to_string(),
+                step_id: None,
             },
             Event::ToolResult {
                 id: "t1".to_string(),
@@ -4272,6 +4293,7 @@ mod tests {
             id: "t1".to_string(),
             name: "bash".to_string(),
             input: "{}".to_string(),
+            step_id: None,
         });
         emitter.emit_lossy(&Event::ToolResult {
             id: "t1".to_string(),

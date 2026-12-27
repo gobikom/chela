@@ -816,13 +816,40 @@ Keep secrets in `env`, not arguments, and keep config and backups private. Edits
 | 2 | Invalid flags or configuration; the edit was refused, including a file-identity refusal. Token-file errors identify the path and cause (E11); values starting with `-` are invalid for `--command`, `--url`, and `--auth-token-file` (E13). |
 | 3 | Config path, lock, concurrent edit, or I/O failure. If directory sync fails after rename, the edit is committed but not confirmed durable: stderr says `config.json updated, but directory sync failed`. |
 
+### Images from MCP tools (chela#10)
+
+An MCP tool result may hold `image` content (a screenshot from a browser server, for example).
+chela keeps an image only when its `mimeType` is `image/png`, `image/jpeg`, `image/gif` or
+`image/webp`, its `data` is standard padded base64, it is at most 5 MB decoded, and its first
+bytes carry the declared type's header (PNG signature and IHDR chunk, JPEG start-of-image and
+a marker, GIF header and screen descriptor, WebP RIFF header whose size matches). One result
+keeps at most 20 images; later ones become a note unread. The result text the model, the event log, the transcript and the
+display see holds `[image: png, 48213 bytes]` where the image stood; an image that fails a check
+is `[image omitted: <reason>]` and is dropped. A stdio or SSE MCP response is also bounded by the
+4 MiB line limit of the transport, so in practice an image over about 3 MB does not arrive.
+
+The image itself goes only to a model that takes image input, named exactly (a dated
+snapshot such as `gpt-4o-2024-08-06` counts as its model): Claude models (`claude-*` except
+`claude-1`, `claude-2` and `claude-instant`), OpenAI `gpt-4o`, `gpt-4o-mini`, `gpt-4.1`,
+`gpt-4.1-mini`, `gpt-4.1-nano`, `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `gpt-5.N`, `o3`, `o3-pro`
+and `o4-mini`, and `chatgpt-codex/` `gpt-5`, `gpt-5-codex` and `gpt-5.N`. Every other model
+(text-only ones such as `o3-mini`, and GLM, DeepSeek, OpenCode, Grok) reads `[image not shown: this model does not take images]`
+in its place, never the bytes. Anthropic gets the image inside its tool result; the OpenAI and
+Responses formats get it in one user message after the tool results. One request carries at
+most 20 images and 15 MB of them, newest first; an older image is replaced by a note.
+
+**Image bytes are not redacted.** The secret redactor runs over the result text, not over the
+image: text drawn inside a screenshot (a token on a page, for example) reaches a vision model as
+it is. Images are kept in memory for the session only: the session file and the session store
+keep the placeholder, so a resumed session has no images. Errored results keep no images.
+
 ## Skills on/off (`chela skills`, chela#45)
 
 `chela skills list [--json]` lists the skills found from the current directory (`.claude/commands` and
 `.claude/skills`, up to the repository root) with `enabled`, `source` (`project_commands` or
 `project_skills`) and `location` (`cwd` or `parent`), the built-in skills, and `disabled_unknown`
 (names on the list that no skill here carries). `chela skills disable NAME` and `enable NAME` switch
-one skill off or on; `--json` prints exactly one JSON line, and a failure prints
+one skill off or on (`chela skills import` adds one, see below); `--json` prints exactly one JSON line, and a failure prints
 `{"ok":false,"error":"<code>"}` plus one fixed stderr line, never a path or skill text.
 
 The switch is the top-level `disabled_skills` array in `config.json` (at most 256 names). It is **global
@@ -833,11 +860,34 @@ keeps every skill on. Built-in skills cannot be disabled; `enable` removes a sta
 hand-edited list. A skill whose name `list` hides (not a plain shape, or key-shaped) cannot be toggled.
 Running sessions are unaffected.
 
+### `chela skills import`
+
+`chela skills import <dir|file.md> [--name NAME] [--replace] [--json]` copies one skill into the
+current folder's project as `.claude/skills/NAME/SKILL.md` (skills are per project; there is no global
+skills directory). A `file.md` becomes `SKILL.md`; a directory must hold a `SKILL.md`, and every regular
+file under it is copied with its relative path. The name is `--name`, else the directory name or file
+stem; it must be a plain skill name (`invalid_name` otherwise) and not one of the built-in skills
+(`reserved`). Nothing is executed. A symlink anywhere in the source, or in `.claude` or
+`.claude/skills` of the target, is refused (`symlink`), never followed; a directory or file swapped for a link while the copy runs is refused too (every file is opened without following links or blocking, and must still be the same file and directory it was when listed). A source file with more than one hard link is refused (`hardlink`). Limits: at most 4 path
+components below the source directory, 64 entries (files and directories) and 1 MiB of file bytes
+(`too_large`). A source that holds a file that is not a regular file or a directory, a name that is not
+printable UTF-8, a `file.md` that does not end in `.md`, or a `SKILL.md` that is not UTF-8 is
+`invalid_skill`; nothing is skipped silently. Copied files are mode 0644 and directories 0755.
+
+If the name is taken (a package of that name, or a `.claude/commands` skill of that name at this
+level, which would hide the package) the import is refused with `exists`. `--replace` swaps a package
+in: the copy is built next to it, the old one is moved aside, the new one renamed in, and only then the
+old one removed; where the system can swap two directories in one step it does, so an interrupted run leaves the old skill or the new one. Otherwise a failure puts the old one back, and if it cannot (another import took the name at the same moment) the old copy is kept in `.claude/.chela-import-old-*` and never deleted; a Ctrl-C at the wrong moment on that fallback also leaves it there. Leftover `.chela-import-*` directories are never listed as skills. An import does not change `disabled_skills`: if the
+name is currently disabled the result says `"enabled":false` (the text output says so too). `--json`
+prints exactly one line, `{"name","location":"cwd","files":N,"replaced":bool,"enabled":bool}`.
+
 | Exit | Codes |
 | --- | --- |
-| 1 | `not_found` (disable of a name not found here; enable of a name neither found nor listed), `not_toggleable`, `too_many` (the list already holds 256 names). |
+| 1 | `not_found` (disable of a name not found here; enable of a name neither found nor listed; an import source that does not exist), `not_toggleable`, `too_many` (the list already holds 256 names), and for `import`: `exists`, `reserved`, `invalid_skill`, `too_large`, `symlink`, `hardlink`. |
 | 2 | `usage`, `invalid_name`. |
 | 3 | `invalid_config`, `config_locked`, `config_changed`, `io_error`, `home_unresolved`, `cwd_unresolved`. |
+
+A refused `enable` takes no lock and creates nothing (no `CHELA_HOME`, no lock file).
 
 ## Model registry (agent-devops#1348)
 

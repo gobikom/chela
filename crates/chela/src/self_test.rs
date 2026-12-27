@@ -283,6 +283,7 @@ fn real_checks(
         fallback_models: Vec::new(),
         resume: false,
         continue_session: false,
+        continue_id: None,
         sessions: false,
         persist: false,
         profile: None,

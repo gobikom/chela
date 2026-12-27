@@ -96,7 +96,8 @@ pub fn snapshot_lines(messages: &[ConversationMessage]) -> Vec<String> {
                 ContentBlock::Text { .. }
                 | ContentBlock::Reasoning { .. }
                 | ContentBlock::ToolUse { .. }
-                | ContentBlock::ToolResult { .. } => None,
+                | ContentBlock::ToolResult { .. }
+                | ContentBlock::Image(_) => None,
             })
             .collect();
         if content.is_empty() {

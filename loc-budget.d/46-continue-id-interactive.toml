@@ -1,0 +1,4 @@
+# chela#46: `--continue <id>` resumes the named session interactively. chela-context: SessionStore::select_named and validate_session_id, and the named-id branch of select_inner. chela: the CommonOptions continue_id field, the parse-time id check, the named branch of select_session_store, and the usage text, and the named-session load-failure refusal. Measured with scripts/loc-gate.sh on base 2266cfe8 plus this change: chela-context 13676 to 13709, chela 29126 to 29157.
+[budgets]
+chela-context = 33
+chela = 31
