@@ -433,6 +433,36 @@ impl ToolResultCache {
             },
         );
     }
+
+    /// chela#38: the epoch now, taken when a parallel read batch starts.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.current_epoch
+    }
+
+    /// chela#38: [`Self::remember`] for a read that ran inside a batch started at
+    /// `started`. Invalidation is per batch: if anything retired the cache while the
+    /// batch ran, its results are dropped, never stored under an epoch they did not
+    /// read in.
+    pub fn remember_from(
+        &mut self,
+        started: u64,
+        tool: &str,
+        input: &Value,
+        result_chars: usize,
+        witness: ContentWitness,
+    ) {
+        if started == self.current_epoch {
+            self.remember(tool, input, result_chars, witness);
+        }
+    }
+}
+
+/// chela#38: the key a call's cache entry is stored under (tool, canonical input), so a
+/// parallel batch can defer a repeat until the first one is stored.
+#[must_use]
+pub fn cache_key(tool: &str, input: &Value) -> (String, String) {
+    (tool.to_string(), canonical_input(input))
 }
 
 /// Canonical form of a tool input, for keying.
@@ -950,5 +980,32 @@ mod tests {
         assert_eq!(stored.hit_kind(close_lookup), HitKind::Graded);
         let distant_lookup = ContentWitness::Fingerprint(fp.with_read_time(mtime + 2_000_000_000));
         assert_eq!(stored.hit_kind(distant_lookup), HitKind::Verified);
+    }
+
+    /// chela#38: a batch result is stored only under the epoch its batch started in.
+    #[test]
+    fn a_batch_result_is_dropped_when_the_epoch_moved_while_it_ran() {
+        let mut cache = ToolResultCache::new();
+        let started = cache.epoch();
+        cache.remember_from(started, "read_file", &read("a.rs"), 10, FP);
+        assert!(cache.lookup("read_file", &read("a.rs"), FP).is_some());
+        let started = cache.epoch();
+        cache.bump_epoch();
+        cache.remember_from(started, "read_file", &read("b.rs"), 10, FP);
+        assert!(
+            cache.lookup("read_file", &read("b.rs"), FP).is_none(),
+            "a read that overlapped an invalidation must not be stored"
+        );
+    }
+
+    #[test]
+    fn cache_key_is_the_tool_and_the_canonical_input() {
+        let one = json!({ "path": "a.rs", "limit": 1 });
+        let other: serde_json::Value =
+            serde_json::from_str(r#"{ "limit": 1, "path": "a.rs" }"#).expect("parses");
+        let key = |tool, input| super::cache_key(tool, input);
+        assert_eq!(key("read_file", &one), key("read_file", &other));
+        assert_ne!(key("read_file", &one), key("grep_search", &one));
+        assert_ne!(key("read_file", &one), key("read_file", &read("a.rs")));
     }
 }

@@ -26,6 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use chela_context::tool_cache::cache_key;
 use chela_context::{
     cache_policy_for, render_tool_output_with_limit, truncate_output, CachePolicy, CacheStats,
     ContentBlock, ContentWitness, ConversationMessage, MessageRole, RenderedOutput,
@@ -49,6 +50,7 @@ use chela_providers::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
 use crate::bash::{BashCommandInput, BashCommandOutput};
 use crate::file_ops::{
@@ -814,6 +816,170 @@ pub(crate) fn execute_tool(
             .and_then(|i| run_done(i, max_chars))
             .map(not_file_scoped),
         _ => Err(format!("unsupported tool: {name}")),
+    }
+}
+
+/// [`ChelaToolExecutor::build_display`] without the executor, so a read-batch worker can
+/// build a display from the complete output and drop that output at once (chela#38).
+fn display_for(
+    redactor: Option<&chela_context::redactor::SecretRedactor>,
+    tool: &str,
+    source: &str,
+    input: &str,
+) -> Option<chela_context::ToolDisplay> {
+    use chela_context::{Preview, ResultStatus, ToolDisplay};
+    let redactor = redactor.cloned().unwrap_or_else(|| {
+        chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new())
+    });
+    let clean = |text: &str| ToolDisplay {
+        status: ResultStatus::Clean,
+        preview: redactor.preview(text),
+        milestone: None,
+    };
+    match tool {
+        "bash" => {
+            let Ok(out) = serde_json::from_str::<BashCommandOutput>(source) else {
+                return Some(ToolDisplay {
+                    status: ResultStatus::Unknown,
+                    preview: Preview::Unavailable,
+                    milestone: None,
+                });
+            };
+            let code = out.return_code_interpretation.as_deref();
+            // `interrupted` is also set for an incomplete capture or a failed reap;
+            // those keep their own label.
+            let status = match code {
+                Some("output_limit") => ResultStatus::OutputLimit,
+                Some("output_read_error") => ResultStatus::ReadError,
+                Some("reap_failed") => ResultStatus::ReapFailed,
+                // chela#394: a time limit is its own status; a user interrupt is not.
+                Some("timeout") => ResultStatus::Timeout,
+                _ if out.interrupted => ResultStatus::Interrupted,
+                None => ResultStatus::Clean,
+                Some(code) => {
+                    let number = |prefix| code.strip_prefix(prefix)?.parse::<i32>().ok();
+                    match (number("exit_code:"), number("signal:")) {
+                        (Some(n), _) => ResultStatus::Exit(n),
+                        (_, Some(n)) => ResultStatus::Signal(n),
+                        _ => ResultStatus::Unknown,
+                    }
+                }
+            };
+            let preview = match status {
+                ResultStatus::OutputLimit | ResultStatus::ReadError => Preview::Unavailable,
+                // BUX-3 #1114 item 3: a failed command shows its stderr first.
+                _ if status.failed() => {
+                    redactor.preview(&format!("{}\n{}", out.stderr, out.stdout))
+                }
+                _ => redactor.preview(&format!("{}\n{}", out.stdout, out.stderr)),
+            };
+            // chela#567 MILESTONE-PROVENANCE: the typed command, exit and output.
+            let milestone = serde_json::from_str::<BashCommandInput>(input)
+                .ok()
+                .and_then(|i| {
+                    let cwd = std::env::current_dir().ok();
+                    bash::milestone(&i.command, cwd.as_deref(), status, &out)
+                });
+            Some(ToolDisplay {
+                status,
+                preview,
+                milestone,
+            })
+        }
+        "read_file" => serde_json::from_str::<file_ops::ReadFileOutput>(source)
+            .ok()
+            .map(|out| clean(&out.file.content)),
+        _ if tool.starts_with("mcp__") => Some(clean(source)),
+        _ => None,
+    }
+}
+
+/// chela#38: one read-batch call's result and its display.
+type ReadResult = (
+    Result<String, ToolError>,
+    Option<chela_context::ToolDisplay>,
+);
+
+/// chela#38: the most reads one batch runs at once. Reads are local I/O: four covers the
+/// usual fan-out of a few reads and greps in one model message, while bounding the threads
+/// and file descriptors in flight and the cores a grep's directory walk takes from the rest
+/// of the process. Memory: at most this many reads hold their complete output at once (as
+/// one sequential read does); a finished read keeps only its budget-cut text until the batch
+/// returns, so the peak is about `MAX_PARALLEL_READS` complete outputs plus the batch's
+/// budgeted results.
+pub const MAX_PARALLEL_READS: usize = 4;
+
+/// chela#38: the read/grep/glob class, the only tools that may run in parallel: read-only
+/// by name AND cacheable in the cache's own table, so never one that retires the cache.
+/// `read_files`, `http_fetch`, MCP tools and anything that writes or runs a command stay
+/// sequential.
+#[must_use]
+pub fn is_parallel_read_tool(name: &str) -> bool {
+    matches!(name, "read_file" | "grep_search" | "glob_search")
+        && cache_policy_for(name) == CachePolicy::Cacheable
+}
+
+/// chela#38: run `work` on every job with at most `cap` scoped threads, results in job
+/// order. Each job is caught on its own, so a panic is that job's `Err` only.
+fn run_capped<J: Sync, R: Send>(
+    jobs: &[J],
+    cap: usize,
+    work: impl Fn(&J) -> R + Sync,
+) -> Vec<std::thread::Result<R>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if jobs.is_empty() {
+        return Vec::new();
+    }
+    let next = AtomicUsize::new(0);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..cap.clamp(1, jobs.len()) {
+            let (next, work, sender) = (&next, &work, sender.clone());
+            scope.spawn(move || loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(job) = jobs.get(index) else { break };
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(job)));
+                // The receiver outlives the scope, so this send cannot fail.
+                let _ = sender.send((index, outcome));
+            });
+        }
+    });
+    drop(sender);
+    let mut results: Vec<Option<std::thread::Result<R>>> = jobs.iter().map(|_| None).collect();
+    for (index, outcome) in receiver {
+        results[index] = Some(outcome);
+    }
+    results
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|| Err(Box::new("read job did not run"))))
+        .collect()
+}
+
+/// chela#38 tests: called in each batch worker before its read (a rendezvous or a delay).
+#[cfg(test)]
+static READ_BATCH_HOOK: std::sync::Mutex<Option<fn(&Value)>> = std::sync::Mutex::new(None);
+
+/// chela#38 tests: called on each worker with the finished read's stored outcome.
+#[cfg(test)]
+static READ_DONE_HOOK: std::sync::Mutex<Option<fn(&RenderedOutput)>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn read_done_test_hook(rendered: &RenderedOutput) {
+    let hook = *READ_DONE_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(hook) = hook {
+        hook(rendered);
+    }
+}
+
+#[cfg(test)]
+fn read_batch_test_hook(value: &Value) {
+    let hook = *READ_BATCH_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(hook) = hook {
+        hook(value);
     }
 }
 
@@ -2172,71 +2338,7 @@ impl ChelaToolExecutor {
         source: &str,
         input: &str,
     ) -> Option<chela_context::ToolDisplay> {
-        use chela_context::{Preview, ResultStatus, ToolDisplay};
-        let redactor = self.redactor.clone().unwrap_or_else(|| {
-            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new())
-        });
-        let clean = |text: &str| ToolDisplay {
-            status: ResultStatus::Clean,
-            preview: redactor.preview(text),
-            milestone: None,
-        };
-        match tool {
-            "bash" => {
-                let Ok(out) = serde_json::from_str::<BashCommandOutput>(source) else {
-                    return Some(ToolDisplay {
-                        status: ResultStatus::Unknown,
-                        preview: Preview::Unavailable,
-                        milestone: None,
-                    });
-                };
-                let code = out.return_code_interpretation.as_deref();
-                // `interrupted` is also set for an incomplete capture or a failed reap;
-                // those keep their own label.
-                let status = match code {
-                    Some("output_limit") => ResultStatus::OutputLimit,
-                    Some("output_read_error") => ResultStatus::ReadError,
-                    Some("reap_failed") => ResultStatus::ReapFailed,
-                    // chela#394: a time limit is its own status; a user interrupt is not.
-                    Some("timeout") => ResultStatus::Timeout,
-                    _ if out.interrupted => ResultStatus::Interrupted,
-                    None => ResultStatus::Clean,
-                    Some(code) => {
-                        let number = |prefix| code.strip_prefix(prefix)?.parse::<i32>().ok();
-                        match (number("exit_code:"), number("signal:")) {
-                            (Some(n), _) => ResultStatus::Exit(n),
-                            (_, Some(n)) => ResultStatus::Signal(n),
-                            _ => ResultStatus::Unknown,
-                        }
-                    }
-                };
-                let preview = match status {
-                    ResultStatus::OutputLimit | ResultStatus::ReadError => Preview::Unavailable,
-                    // BUX-3 #1114 item 3: a failed command shows its stderr first.
-                    _ if status.failed() => {
-                        redactor.preview(&format!("{}\n{}", out.stderr, out.stdout))
-                    }
-                    _ => redactor.preview(&format!("{}\n{}", out.stdout, out.stderr)),
-                };
-                // chela#567 MILESTONE-PROVENANCE: the typed command, exit and output.
-                let milestone = serde_json::from_str::<BashCommandInput>(input)
-                    .ok()
-                    .and_then(|i| {
-                        let cwd = std::env::current_dir().ok();
-                        bash::milestone(&i.command, cwd.as_deref(), status, &out)
-                    });
-                Some(ToolDisplay {
-                    status,
-                    preview,
-                    milestone,
-                })
-            }
-            "read_file" => serde_json::from_str::<file_ops::ReadFileOutput>(source)
-                .ok()
-                .map(|out| clean(&out.file.content)),
-            _ if tool.starts_with("mcp__") => Some(clean(source)),
-            _ => None,
-        }
+        display_for(self.redactor.as_ref(), tool, source, input)
     }
 
     fn try_content_tool(
@@ -2581,6 +2683,166 @@ impl Drop for ChelaToolExecutor {
     }
 }
 
+impl ChelaToolExecutor {
+    /// The tail of an uncached call: errors redacted and never cached, a truncated result
+    /// noted and never cached, a whole one remembered under `started` (the epoch its call
+    /// began in, chela#38), then the display. Shared by `execute` and the read batch.
+    fn finish_call(
+        &mut self,
+        tool_name: &str,
+        value: &Value,
+        input: &str,
+        outcome: Result<(RenderedOutput, ContentWitness), String>,
+        started: u64,
+        display: Option<Option<chela_context::ToolDisplay>>,
+    ) -> Result<String, ToolError> {
+        self.last_display = None;
+        let (mut rendered, witness) =
+            outcome.map_err(|e| ToolError::new(self.redact_if_needed(e)))?;
+
+        // Errors never reach here, so they are never cached: a failure is often
+        // transient (a file mid-write, a lock, a race) and "this failed before"
+        // is not a claim we can support.
+        //
+        // Nor is a TRUNCATED result cached. Its stub would say N chars are in the
+        // history when only the ceiling's worth were ever written, and the rest is
+        // not retrievable by scrolling back because it was never there.
+        if rendered.was_truncated() {
+            let kept = rendered.text.chars().count();
+            self.note_tool_path(format!(
+                "[tool_result] truncated: tool={tool_name} original_chars={} kept_chars={kept} dropped_chars={}",
+                kept + rendered.truncated_chars,
+                rendered.truncated_chars,
+            ));
+        } else {
+            let chars = rendered.text.chars().count();
+            self.cache
+                .remember_from(started, tool_name, value, chars, witness);
+        }
+        // chela#1142: the display is built from the complete pre-budget output (the
+        // ceiling moved it into `source`), after the notes above so their timing is
+        // unchanged; the model text is unchanged.
+        // chela#38: a read batch built its display on the worker, before dropping `source`.
+        self.last_display = display.unwrap_or_else(|| {
+            self.build_display(
+                tool_name,
+                rendered.source.as_deref().unwrap_or(&rendered.text),
+                input,
+            )
+        });
+        let _ = rendered.source.take();
+        Ok(self.redact_if_needed(rendered.text))
+    }
+
+    /// chela#38: [`ToolExecutor::execute_read_batch`] with at most `cap` reads in flight.
+    /// In order on this thread: the allow gate, the JSON parse and the cache lookup. Then
+    /// the misses run on scoped worker threads; each is caught on its own, so one failure
+    /// or panic is that call's error only. Then, in order again, the same tail as
+    /// `execute`. A call this path does not handle (refused, unparsable, or a repeat of an
+    /// earlier miss here, which must see that entry as it would sequentially) runs last,
+    /// through `execute_call`, in order.
+    fn read_batch(&mut self, calls: &[(String, String, String)], cap: usize) -> Vec<ReadResult> {
+        enum Slot {
+            Done(ReadResult),
+            Run(Value),
+            Sequential,
+        }
+        let started = self.cache.epoch();
+        let mut slots: Vec<Slot> = Vec::with_capacity(calls.len());
+        // Keyed like the cache (`cache_key`), each call's key computed once: O(n).
+        let mut misses: HashSet<(String, String)> = HashSet::new();
+        for (_, name, input) in calls {
+            let refused = self
+                .allowed_tools
+                .as_ref()
+                .is_some_and(|a| !a.contains(name.as_str()));
+            let value = match serde_json::from_str::<Value>(input) {
+                Ok(value) if is_parallel_read_tool(name) && !refused => value,
+                _ => {
+                    slots.push(Slot::Sequential);
+                    continue;
+                }
+            };
+            let key = cache_key(name, &value);
+            if misses.contains(&key) {
+                slots.push(Slot::Sequential);
+                continue;
+            }
+            let now = witness_for_lookup(name, &value, self.confinement.as_ref());
+            slots.push(match self.cache.lookup(name, &value, now) {
+                Some(stub) => Slot::Done((Ok(stub), None)),
+                None => {
+                    misses.insert(key);
+                    Slot::Run(value)
+                }
+            });
+        }
+        let jobs: Vec<(&str, &Value, &str)> = calls
+            .iter()
+            .zip(&slots)
+            .filter_map(|((_, name, input), slot)| match slot {
+                Slot::Run(value) => Some((name.as_str(), value, input.as_str())),
+                _ => None,
+            })
+            .collect();
+        let budgets = self.budgets.tightened(self.context_pct);
+        let background = self.subagents.as_ref().map(|c| c.background.as_ref());
+        let (confinement, git_author) = (self.confinement.as_ref(), self.git_author.as_ref());
+        let (allow_private_fetch, redactor) = (self.allow_private_fetch, self.redactor.as_ref());
+        // Each read is cut to its output budget by `execute_tool`; its display is built from
+        // the complete output on the worker and that output (`source`) is dropped there, so
+        // a finished read holds only its budgeted text until the in-order pass below.
+        let mut outcomes = run_capped(&jobs, cap, |&(name, value, input)| {
+            #[cfg(test)]
+            read_batch_test_hook(value);
+            execute_tool(
+                name,
+                value,
+                &budgets,
+                allow_private_fetch,
+                confinement,
+                background,
+                git_author,
+            )
+            .map(|(mut rendered, witness)| {
+                let complete = rendered.source.take();
+                let source = complete.as_deref().unwrap_or(&rendered.text);
+                let display = display_for(redactor, name, source, input);
+                drop(complete);
+                #[cfg(test)]
+                read_done_test_hook(&rendered);
+                (rendered, witness, display)
+            })
+        })
+        .into_iter();
+        let mut results: Vec<Option<ReadResult>> = Vec::with_capacity(calls.len());
+        for ((_, name, input), slot) in calls.iter().zip(slots) {
+            results.push(match slot {
+                Slot::Done(result) => Some(result),
+                Slot::Sequential => None,
+                Slot::Run(value) => {
+                    let (outcome, display) = match outcomes.next() {
+                        Some(Ok(Ok((rendered, witness, display)))) => {
+                            (Ok((rendered, witness)), Some(display))
+                        }
+                        Some(Ok(Err(error))) => (Err(error), None),
+                        _ => (Err(format!("{name} stopped unexpectedly")), None),
+                    };
+                    let result = self.finish_call(name, &value, input, outcome, started, display);
+                    Some((result, self.last_display.take()))
+                }
+            });
+        }
+        calls
+            .iter()
+            .zip(results)
+            .map(|((id, name, input), result)| {
+                result.unwrap_or_else(|| (self.execute_call(id, name, input), self.take_display()))
+            })
+            .collect()
+    }
+}
+
 impl ToolExecutor for ChelaToolExecutor {
     fn redact_display(&self, text: &str) -> String {
         match &self.redactor {
@@ -2657,6 +2919,14 @@ impl ToolExecutor for ChelaToolExecutor {
             .into_iter()
             .map(|r| r.map(|text| self.redact_if_needed(text)))
             .collect()
+    }
+
+    fn parallel_read(&self, tool_name: &str) -> bool {
+        is_parallel_read_tool(tool_name)
+    }
+
+    fn execute_read_batch(&mut self, calls: &[(String, String, String)]) -> Vec<ReadResult> {
+        self.read_batch(calls, MAX_PARALLEL_READS)
     }
 
     fn take_credit_stop(&mut self) -> Option<RuntimeError> {
@@ -3021,37 +3291,8 @@ impl ToolExecutor for ChelaToolExecutor {
             self.cache.disable_for_run();
         }
 
-        let (mut rendered, witness) =
-            outcome.map_err(|e| ToolError::new(self.redact_if_needed(e)))?;
-
-        // Errors never reach here, so they are never cached: a failure is often
-        // transient (a file mid-write, a lock, a race) and "this failed before"
-        // is not a claim we can support.
-        //
-        // Nor is a TRUNCATED result cached. Its stub would say N chars are in the
-        // history when only the ceiling's worth were ever written, and the rest is
-        // not retrievable by scrolling back because it was never there.
-        if rendered.was_truncated() {
-            let kept = rendered.text.chars().count();
-            self.note_tool_path(format!(
-                "[tool_result] truncated: tool={tool_name} original_chars={} kept_chars={kept} dropped_chars={}",
-                kept + rendered.truncated_chars,
-                rendered.truncated_chars,
-            ));
-        } else {
-            self.cache
-                .remember(tool_name, &value, rendered.text.chars().count(), witness);
-        }
-        // chela#1142: the display is built from the complete pre-budget output (the
-        // ceiling moved it into `source`), after the notes above so their timing is
-        // unchanged; the model text is unchanged.
-        self.last_display = self.build_display(
-            tool_name,
-            rendered.source.as_deref().unwrap_or(&rendered.text),
-            input,
-        );
-        let _ = rendered.source.take();
-        Ok(self.redact_if_needed(rendered.text))
+        let started = self.cache.epoch();
+        self.finish_call(tool_name, &value, input, outcome, started, None)
     }
 
     fn set_context_pct(&mut self, pct: u8) {
@@ -15709,5 +15950,344 @@ mod p51_child_log_tests {
         let got = last_phase_in(&dir, "a", None).expect("phase");
         assert_eq!(got.label.as_deref(), Some("step two"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// chela#38: the parallel read batch, on the real executor.
+#[cfg(test)]
+mod parallel_read_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+    use std::time::{Duration, Instant};
+
+    /// The batch hook is process-wide: one test at a time.
+    fn hook_lock() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_hook(hook: Option<fn(&Value)>) {
+        *READ_BATCH_HOOK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    /// A workspace of `names`, each holding `content of <name>`, and an executor rooted there.
+    fn workspace(label: &str, names: &[&str]) -> (PathBuf, ChelaToolExecutor) {
+        let dir = std::env::temp_dir().join(format!("chela-p63-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("workspace");
+        for name in names {
+            std::fs::write(dir.join(name), format!("content of {name}\n")).expect("seed");
+        }
+        let mut ctx = ConfinementContext::workspace_only().expect("confinement");
+        ctx.root = dir.canonicalize().expect("canonical root");
+        (dir, ChelaToolExecutor::new().with_confinement(ctx))
+    }
+
+    fn read(id: &str, path: &str) -> (String, String, String) {
+        let input = json!({ "path": path }).to_string();
+        (id.to_string(), "read_file".to_string(), input)
+    }
+
+    /// Rendezvous state: reads in flight now, the most seen at once, reads started.
+    static FLIGHT: Mutex<(usize, usize, usize)> = Mutex::new((0, 0, 0));
+    static FLIGHT_CHANGED: Condvar = Condvar::new();
+    const RENDEZVOUS: usize = MAX_PARALLEL_READS;
+
+    /// Each read waits (bounded, 1 s) until all `2 * RENDEZVOUS` reads have started. With the
+    /// cap only `RENDEZVOUS` can be in flight, so they wait out the bound and the peak is
+    /// exactly the cap; without a cap all of them meet; sequentially the peak stays 1.
+    fn rendezvous(_: &Value) {
+        let mut flight = FLIGHT.lock().unwrap_or_else(PoisonError::into_inner);
+        flight.0 += 1;
+        flight.2 += 1;
+        flight.1 = flight.1.max(flight.0);
+        FLIGHT_CHANGED.notify_all();
+        let (mut flight, _) = FLIGHT_CHANGED
+            .wait_timeout_while(flight, Duration::from_secs(1), |f| f.2 < 2 * RENDEZVOUS)
+            .unwrap_or_else(PoisonError::into_inner);
+        flight.0 -= 1;
+    }
+
+    fn reset_flight() {
+        *FLIGHT.lock().unwrap_or_else(PoisonError::into_inner) = (0, 0, 0);
+    }
+
+    #[test]
+    fn the_parallel_class_is_read_grep_glob_only() {
+        let executor = ChelaToolExecutor::new();
+        for name in ["read_file", "grep_search", "glob_search"] {
+            assert!(is_parallel_read_tool(name), "{name}");
+            assert!(executor.parallel_read(name), "{name}");
+        }
+        for name in [
+            "bash",
+            "edit_file",
+            "write_file",
+            "read_files",
+            "http_fetch",
+            "monitor_start",
+            "agent",
+            "skill",
+            "mcp__fs__read_file",
+            "done",
+        ] {
+            assert!(!is_parallel_read_tool(name), "{name}");
+            assert!(!executor.parallel_read(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn reads_in_a_batch_are_in_flight_together_up_to_the_cap() {
+        let _lock = hook_lock();
+        let names: Vec<String> = (0..2 * RENDEZVOUS).map(|i| format!("f{i}.txt")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (dir, mut executor) = workspace("flight", &refs);
+        let calls: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| read(&format!("r{i}"), n))
+            .collect();
+        reset_flight();
+        set_hook(Some(rendezvous));
+        let results = executor.execute_read_batch(&calls);
+        set_hook(None);
+        let peak = FLIGHT.lock().unwrap_or_else(PoisonError::into_inner).1;
+        assert_eq!(
+            peak, MAX_PARALLEL_READS,
+            "the cap is reached and never passed"
+        );
+        for (name, (result, display)) in names.iter().zip(&results) {
+            let text = result.as_ref().expect("read ok");
+            assert!(
+                text.contains(&format!("content of {name}")),
+                "order: {text}"
+            );
+            assert!(display.is_some(), "a read keeps its display");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A fake slow read: counts itself in flight (peak recorded in `FLIGHT`), waits for
+    /// `MEET` reads to have started (bounded), then takes 50 ms.
+    fn slow_read(meet: usize) {
+        let mut flight = FLIGHT.lock().unwrap_or_else(PoisonError::into_inner);
+        flight.0 += 1;
+        flight.2 += 1;
+        flight.1 = flight.1.max(flight.0);
+        FLIGHT_CHANGED.notify_all();
+        let (flight, _) = FLIGHT_CHANGED
+            .wait_timeout_while(flight, Duration::from_secs(1), |f| f.2 < meet)
+            .unwrap_or_else(PoisonError::into_inner);
+        drop(flight);
+        std::thread::sleep(Duration::from_millis(50));
+        FLIGHT.lock().unwrap_or_else(PoisonError::into_inner).0 -= 1;
+    }
+
+    fn slow_alone(_: &Value) {
+        slow_read(1);
+    }
+
+    fn slow_meeting(_: &Value) {
+        slow_read(2);
+    }
+
+    fn peak() -> usize {
+        FLIGHT.lock().unwrap_or_else(PoisonError::into_inner).1
+    }
+
+    /// The measurement #38 asks for: 8 fake slow reads (50 ms each) through the real batch,
+    /// at cap 1 (sequential) and at the shipped cap. Wall times are printed, not asserted;
+    /// the proof is the in-flight counter: 1 at cap 1, at least 2 and never more than the
+    /// cap in the batch.
+    #[test]
+    fn wall_time_of_a_slow_read_batch_against_sequential() {
+        let _lock = hook_lock();
+        let names: Vec<String> = (0..8).map(|i| format!("s{i}.txt")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (dir, mut executor) = workspace("wall", &refs);
+        let calls: Vec<_> = names.iter().map(|n| read(n, n)).collect();
+        reset_flight();
+        set_hook(Some(slow_alone));
+        let start = Instant::now();
+        let sequential = executor.read_batch(&calls, 1);
+        let sequential_wall = start.elapsed();
+        let sequential_peak = peak();
+        executor.invalidate_tool_cache();
+        reset_flight();
+        set_hook(Some(slow_meeting));
+        let start = Instant::now();
+        let parallel = executor.read_batch(&calls, MAX_PARALLEL_READS);
+        let parallel_wall = start.elapsed();
+        let parallel_peak = peak();
+        set_hook(None);
+        eprintln!(
+            "[p63] 8 reads x 50 ms: sequential {} ms (peak {sequential_peak}), parallel \
+             (cap {MAX_PARALLEL_READS}) {} ms (peak {parallel_peak})",
+            sequential_wall.as_millis(),
+            parallel_wall.as_millis()
+        );
+        let texts = |r: &[ReadResult]| -> Vec<String> {
+            r.iter().map(|(t, _)| t.clone().expect("ok")).collect()
+        };
+        assert_eq!(
+            texts(&sequential),
+            texts(&parallel),
+            "same results, same order"
+        );
+        assert_eq!(sequential_peak, 1);
+        assert!(
+            (2..=MAX_PARALLEL_READS).contains(&parallel_peak),
+            "{parallel_peak}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Each finished read as it was stored by its worker: (`source` kept, text chars).
+    static DONE: Mutex<Vec<(bool, usize)>> = Mutex::new(Vec::new());
+
+    fn record_done(rendered: &RenderedOutput) {
+        DONE.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((rendered.source.is_some(), rendered.text.chars().count()));
+    }
+
+    /// A finished read keeps only its budget-cut text while the batch is still running:
+    /// the complete output is dropped on the worker, the display still comes from it.
+    #[test]
+    fn a_large_read_is_cut_to_its_budget_before_the_batch_ends() {
+        let _lock = hook_lock();
+        let (dir, mut executor) = workspace("budget", &["small.txt"]);
+        let big = "x".repeat(79) + "\n";
+        std::fs::write(dir.join("big.txt"), big.repeat(20_000)).expect("big file");
+        let calls = vec![read("1", "big.txt"), read("2", "small.txt")];
+        DONE.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        *READ_DONE_HOOK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(record_done);
+        let results = executor.execute_read_batch(&calls);
+        *READ_DONE_HOOK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        let done = DONE.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!(done.len(), 2);
+        let budget = executor.budgets.for_tool("read_file");
+        for (kept_source, chars) in done {
+            assert!(
+                !kept_source,
+                "the complete output was dropped on the worker"
+            );
+            assert!(
+                chars <= budget + 1_000,
+                "{chars} chars against budget {budget}"
+            );
+        }
+        let (text, display) = &results[0];
+        assert!(text.as_ref().expect("ok").chars().count() < 1_600_000);
+        assert!(display.is_some(), "the display was built before the drop");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn boom(value: &Value) {
+        if value["path"] == "boom.txt" {
+            panic!("p63 test panic");
+        }
+    }
+
+    #[test]
+    fn a_failing_or_panicking_read_keeps_the_others_results() {
+        let _lock = hook_lock();
+        let (dir, mut executor) = workspace("fail", &["a.txt", "boom.txt", "c.txt"]);
+        let calls = vec![
+            read("1", "a.txt"),
+            read("2", "missing.txt"),
+            read("3", "boom.txt"),
+            read("4", "c.txt"),
+        ];
+        set_hook(Some(boom));
+        let results = executor.execute_read_batch(&calls);
+        set_hook(None);
+        assert!(results[0]
+            .0
+            .as_ref()
+            .is_ok_and(|t| t.contains("content of a.txt")));
+        assert!(results[1].0.is_err(), "a missing file is that call's error");
+        assert!(results[2].0.is_err(), "a panic is that call's error");
+        assert!(results[3]
+            .0
+            .as_ref()
+            .is_ok_and(|t| t.contains("content of c.txt")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_repeat_inside_a_batch_gets_the_stub_as_it_would_sequentially() {
+        let _lock = hook_lock();
+        let (dir, mut executor) = workspace("repeat", &["a.txt", "b.txt"]);
+        let calls = vec![read("1", "a.txt"), read("2", "b.txt"), read("3", "a.txt")];
+        let results = executor.execute_read_batch(&calls);
+        assert!(results[0]
+            .0
+            .as_ref()
+            .is_ok_and(|t| t.contains("content of a.txt")));
+        let repeat = results[2].0.as_ref().expect("ok");
+        assert!(
+            repeat.starts_with("[chela: identical to an earlier"),
+            "{repeat}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_batch_result_is_cached_and_a_write_after_it_retires_it() {
+        let _lock = hook_lock();
+        let (dir, mut executor) = workspace("cache", &["a.txt", "b.txt"]);
+        let calls = vec![read("1", "a.txt"), read("2", "b.txt")];
+        executor.execute_read_batch(&calls);
+        let again = executor.execute("read_file", &calls[0].2).expect("ok");
+        assert!(again.starts_with("[chela: identical"), "{again}");
+        let edit = json!({ "path": "b.txt", "old_string": "content", "new_string": "changed" });
+        executor
+            .execute("edit_file", &edit.to_string())
+            .expect("edit");
+        let results = executor.execute_read_batch(&calls);
+        assert!(results[0]
+            .0
+            .as_ref()
+            .is_ok_and(|t| t.contains("content of a.txt")));
+        assert!(results[1]
+            .0
+            .as_ref()
+            .is_ok_and(|t| t.contains("changed of b.txt")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_refused_or_unparsable_call_in_a_batch_says_what_the_single_call_says() {
+        let _lock = hook_lock();
+        let (dir, executor) = workspace("refused", &["a.txt"]);
+        let mut executor = executor.with_allowed_tools(["grep_search".to_string()].into());
+        let calls = vec![
+            read("1", "a.txt"),
+            ("2".into(), "grep_search".into(), "{not json".into()),
+        ];
+        let results = executor.execute_read_batch(&calls);
+        let single = executor
+            .execute("read_file", &calls[0].2)
+            .expect_err("refused");
+        assert_eq!(
+            results[0].0.as_ref().expect_err("refused").to_string(),
+            single.to_string()
+        );
+        let single = executor
+            .execute("grep_search", "{not json")
+            .expect_err("bad");
+        assert_eq!(
+            results[1].0.as_ref().expect_err("bad").to_string(),
+            single.to_string()
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -2473,3 +2473,532 @@ fn m137_backgrounded_bash_is_rejected() {
         assert!(error.to_string().contains("not supported"), "{error}");
     });
 }
+
+// ---------------------------------------------------------------- chela#38 read batches
+
+/// chela#38: read-class calls the policy allowed without a prompt reach the executor as
+/// one batch; everything else keeps the sequential path, in model order.
+mod parallel_reads {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use chela_context::{Preview, ResultStatus, ToolDisplay};
+    use chela_kernel::approval::{
+        ApprovalAnswer, ApprovalGate, ApprovalRequest, DenyCause, PlanAnswer, PlanNote, PlanStep,
+        StepStatus,
+    };
+    use chela_kernel::interrupt::CancellationToken;
+    use chela_kernel::{
+        ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, PermissionPolicy, RuntimeError,
+        Session, SkillExecution, SkillPreparer, StreamOutcome, ToolError, ToolExecutor, TurnEnd,
+        TurnObserver,
+    };
+    use chela_policy::{Approval, PolicyContext, PolicyDecision, PolicyEngine};
+    use serde_json::{json, Value};
+
+    type Log = Arc<Mutex<Vec<String>>>;
+
+    fn push(log: &Log, line: String) {
+        log.lock().expect("log").push(line);
+    }
+
+    fn path_of(input: &str) -> String {
+        let value: Value = serde_json::from_str(input).expect("json input");
+        value["path"].as_str().unwrap_or("?").to_string()
+    }
+
+    /// One message of `calls`, then a closing text turn.
+    struct Script(VecDeque<Vec<AssistantEvent>>);
+
+    impl Script {
+        fn new(calls: &[(&str, &str, &str)]) -> Self {
+            let uses = calls
+                .iter()
+                .map(|(id, name, path)| AssistantEvent::ToolUse {
+                    id: (*id).into(),
+                    name: (*name).into(),
+                    input: json!({ "path": path }).to_string(),
+                })
+                .chain([AssistantEvent::MessageStop])
+                .collect();
+            let close = vec![
+                AssistantEvent::TextDelta("done".into()),
+                AssistantEvent::MessageStop,
+            ];
+            Self(VecDeque::from([uses, close]))
+        }
+    }
+
+    impl ApiClient for Script {
+        fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            Ok(StreamOutcome {
+                events: self.0.pop_front().expect("scripted turn"),
+                provider_finished: true,
+            })
+        }
+    }
+
+    /// Reads and greps are the parallel class. A path equal to `fail` errors; a batch
+    /// cancels `cancel_in_batch` if set (an interrupt that lands while the batch runs).
+    struct Fake {
+        log: Log,
+        fail: &'static str,
+        cancel_in_batch: Option<CancellationToken>,
+    }
+
+    impl Fake {
+        fn new(log: &Log) -> Self {
+            Self {
+                log: Arc::clone(log),
+                fail: "",
+                cancel_in_batch: None,
+            }
+        }
+
+        fn output(&self, input: &str) -> Result<String, ToolError> {
+            let path = path_of(input);
+            if path == self.fail {
+                return Err(ToolError::new(format!("no such file {path}")));
+            }
+            Ok(format!("out {path}"))
+        }
+    }
+
+    fn display(input: &str) -> ToolDisplay {
+        ToolDisplay {
+            status: ResultStatus::Clean,
+            preview: Preview::Lines {
+                lines: vec![path_of(input)],
+                more: 0,
+            },
+            milestone: None,
+        }
+    }
+
+    impl ToolExecutor for Fake {
+        fn execute(&mut self, name: &str, input: &str) -> Result<String, ToolError> {
+            push(&self.log, format!("exec:{name}:{}", path_of(input)));
+            self.output(input)
+        }
+
+        fn parallel_read(&self, name: &str) -> bool {
+            matches!(name, "read_file" | "grep_search")
+        }
+
+        fn execute_read_batch(
+            &mut self,
+            calls: &[(String, String, String)],
+        ) -> Vec<(Result<String, ToolError>, Option<ToolDisplay>)> {
+            let paths: Vec<String> = calls.iter().map(|(_, _, i)| path_of(i)).collect();
+            push(&self.log, format!("batch:{}", paths.join(",")));
+            if let Some(token) = &self.cancel_in_batch {
+                token.cancel();
+            }
+            calls
+                .iter()
+                .map(|(_, _, input)| (self.output(input), Some(display(input))))
+                .collect()
+        }
+    }
+
+    impl SkillPreparer for Fake {
+        fn prepare_skill(&self, _: &str) -> Result<SkillExecution, ToolError> {
+            unreachable!("no skill call")
+        }
+    }
+
+    /// Records displays and results, in the order the observer sees them.
+    struct Seen(Log);
+
+    impl TurnObserver for Seen {
+        fn on_tool_display(&mut self, id: &str, _: &ToolDisplay) {
+            push(&self.0, format!("display:{id}"));
+        }
+        fn on_tool_result(&mut self, id: &str, output: &str, is_error: bool) {
+            push(&self.0, format!("result:{id}:{is_error}:{output}"));
+        }
+    }
+
+    /// Asks for any read whose path starts with `ask`; cancels `cancel_on` when it
+    /// evaluates a read of that path.
+    /// Also denies a path starting `deny`, terminally denies one starting `kill`, and logs
+    /// every evaluation (each one stands for a PreToolUse hook run) in `evals`.
+    struct Policy {
+        cancel_on: Option<(&'static str, CancellationToken)>,
+        evals: Log,
+    }
+
+    impl PolicyEngine for Policy {
+        fn check(&self, _: &str, _: &Value, _: Option<&PolicyContext>) -> PolicyDecision {
+            PolicyDecision::Allow
+        }
+        fn policy_id(&self) -> &'static str {
+            "p63-test"
+        }
+        fn check_with_approval(
+            &self,
+            _: &str,
+            input: &Value,
+            _: Option<&PolicyContext>,
+        ) -> Approval {
+            let path = input["path"].as_str().unwrap_or("");
+            push(&self.evals, path.to_string());
+            if path.starts_with("deny") {
+                return Approval::Decided(PolicyDecision::Deny {
+                    policy_id: "p63.deny".into(),
+                    reason: "denied by test".into(),
+                });
+            }
+            if path.starts_with("kill") {
+                return Approval::Decided(PolicyDecision::DenyTerminal {
+                    policy_id: "p63.kill".into(),
+                    reason: "capability denied by test".into(),
+                });
+            }
+            if let Some((target, token)) = &self.cancel_on {
+                if path == *target {
+                    token.cancel();
+                }
+            }
+            if path.starts_with("ask") {
+                return Approval::Ask {
+                    rule_id: "p63.ask".into(),
+                    reason: "test".into(),
+                };
+            }
+            Approval::Decided(PolicyDecision::Allow)
+        }
+    }
+
+    /// Allows every request, logging it. A request for a path starting `ask-stop` is
+    /// answered the way the session gate answers an interrupt: cancel, then `Interrupted`.
+    struct Gate(Log, Option<CancellationToken>);
+
+    impl ApprovalGate for Gate {
+        fn ask(&mut self, request: &ApprovalRequest) -> ApprovalAnswer {
+            let path = path_of(&request.input);
+            push(&self.0, format!("ask:{path}"));
+            if let (true, Some(token)) = (path.starts_with("ask-stop"), &self.1) {
+                token.cancel();
+                return ApprovalAnswer::Deny(DenyCause::Interrupted);
+            }
+            ApprovalAnswer::Allow
+        }
+        fn propose_plan(&mut self, _: &[PlanStep]) -> PlanAnswer {
+            PlanAnswer::Deny(DenyCause::NoHuman)
+        }
+        fn plan_step(&mut self, _: &str, _: StepStatus) -> Result<(), String> {
+            Err("no plan".into())
+        }
+        fn take_plan_notes(&mut self) -> Vec<PlanNote> {
+            Vec::new()
+        }
+    }
+
+    struct Run {
+        exec: Vec<String>,
+        seen: Vec<String>,
+        ended: TurnEnd,
+    }
+
+    fn run(
+        calls: &[(&str, &str, &str)],
+        configure: impl FnOnce(&mut Fake),
+        policy: Policy,
+        token: Option<CancellationToken>,
+    ) -> Run {
+        let (ended, exec, seen) = run_full(calls, configure, policy, token);
+        Run {
+            exec,
+            seen,
+            ended: ended.expect("turn"),
+        }
+    }
+
+    /// The turn's end (or error), the executor + gate log, and the observer log.
+    fn run_full(
+        calls: &[(&str, &str, &str)],
+        configure: impl FnOnce(&mut Fake),
+        policy: Policy,
+        token: Option<CancellationToken>,
+    ) -> (Result<TurnEnd, RuntimeError>, Vec<String>, Vec<String>) {
+        let exec: Log = Arc::default();
+        let seen: Log = Arc::default();
+        let mut fake = Fake::new(&exec);
+        configure(&mut fake);
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            Script::new(calls),
+            fake,
+            PermissionPolicy::allow_all(),
+            vec![],
+        )
+        .with_policy_engine(Box::new(policy))
+        .with_approval_gate(Box::new(Gate(Arc::clone(&exec), token.clone())))
+        .with_observer(Box::new(Seen(Arc::clone(&seen))));
+        if let Some(token) = token {
+            runtime.with_interrupt_token(token);
+        }
+        let ended = runtime.run_turn("go").map(|summary| summary.ended);
+        let take = |log: &Log| log.lock().expect("log").clone();
+        (ended, take(&exec), take(&seen))
+    }
+
+    fn quiet() -> Policy {
+        Policy {
+            cancel_on: None,
+            evals: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn quiet_reads_run_as_one_batch_and_answer_in_model_order() {
+        let run = run(
+            &[
+                ("r1", "read_file", "a"),
+                ("r2", "grep_search", "b"),
+                ("r3", "read_file", "c"),
+            ],
+            |_| {},
+            quiet(),
+            None,
+        );
+        assert_eq!(run.exec, ["batch:a,b,c"]);
+        assert_eq!(
+            run.seen,
+            [
+                "display:r1",
+                "result:r1:false:out a",
+                "display:r2",
+                "result:r2:false:out b",
+                "display:r3",
+                "result:r3:false:out c",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_write_between_reads_keeps_its_place_and_no_batch_spans_it() {
+        let run = run(
+            &[
+                ("r1", "read_file", "a"),
+                ("w1", "edit_file", "x"),
+                ("r2", "read_file", "b"),
+                ("r3", "read_file", "c"),
+            ],
+            |_| {},
+            quiet(),
+            None,
+        );
+        assert_eq!(
+            run.exec,
+            ["exec:read_file:a", "exec:edit_file:x", "batch:b,c"]
+        );
+    }
+
+    #[test]
+    fn a_read_that_needed_a_prompt_runs_alone_on_the_sequential_path() {
+        let run = run(
+            &[
+                ("r1", "read_file", "a"),
+                ("r2", "read_file", "ask-1"),
+                ("r3", "read_file", "c"),
+                ("r4", "read_file", "d"),
+                ("r5", "read_file", "ask-2"),
+            ],
+            |_| {},
+            quiet(),
+            None,
+        );
+        // Prompts one at a time, in model order; the asked calls and the lone `a` run
+        // sequentially; only the quiet stretch `c,d` is batched.
+        assert_eq!(
+            run.exec,
+            [
+                "ask:ask-1",
+                "ask:ask-2",
+                "exec:read_file:a",
+                "exec:read_file:ask-1",
+                "batch:c,d",
+                "exec:read_file:ask-2",
+            ]
+        );
+        let results: Vec<&String> = run
+            .seen
+            .iter()
+            .filter(|e| e.starts_with("result"))
+            .collect();
+        assert_eq!(results.len(), 5);
+        for (result, id) in results.iter().zip(["r1", "r2", "r3", "r4", "r5"]) {
+            assert!(
+                result.starts_with(&format!("result:{id}:false")),
+                "{result}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_failing_read_in_a_batch_keeps_the_others_results() {
+        let run = run(
+            &[
+                ("r1", "read_file", "a"),
+                ("r2", "read_file", "b"),
+                ("r3", "read_file", "c"),
+            ],
+            |fake| fake.fail = "b",
+            quiet(),
+            None,
+        );
+        assert_eq!(run.exec, ["batch:a,b,c"]);
+        let results: Vec<&String> = run
+            .seen
+            .iter()
+            .filter(|e| e.starts_with("result"))
+            .collect();
+        assert_eq!(results[0], "result:r1:false:out a");
+        assert!(
+            results[1].starts_with("result:r2:true:no such file b"),
+            "{}",
+            results[1]
+        );
+        assert_eq!(results[2], "result:r3:false:out c");
+    }
+
+    #[test]
+    fn an_interrupt_before_the_batch_starts_runs_none_of_it() {
+        let token = CancellationToken::new();
+        let policy = Policy {
+            cancel_on: Some(("c", token.clone())),
+            evals: Arc::default(),
+        };
+        let run = run(
+            &[
+                ("r1", "read_file", "a"),
+                ("r2", "read_file", "b"),
+                ("r3", "read_file", "c"),
+            ],
+            |_| {},
+            policy,
+            Some(token),
+        );
+        assert!(run.exec.is_empty(), "nothing ran: {:?}", run.exec);
+        assert!(matches!(run.ended, TurnEnd::Interrupted));
+        let results: Vec<&String> = run
+            .seen
+            .iter()
+            .filter(|e| e.starts_with("result"))
+            .collect();
+        assert_eq!(results.len(), 3, "every call is answered");
+        for result in results {
+            assert!(
+                result.contains(":true:interrupted before this tool ran"),
+                "{result}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_interrupt_while_the_batch_runs_ends_the_turn_after_it_like_one_read() {
+        let token = CancellationToken::new();
+        let in_batch = token.clone();
+        let run = run(
+            &[
+                ("r1", "read_file", "a"),
+                ("r2", "read_file", "b"),
+                ("r3", "edit_file", "x"),
+            ],
+            move |fake| fake.cancel_in_batch = Some(in_batch),
+            quiet(),
+            Some(token),
+        );
+        assert_eq!(run.exec, ["batch:a,b"], "the write after it never starts");
+        assert!(matches!(run.ended, TurnEnd::Interrupted));
+        let results: Vec<&String> = run
+            .seen
+            .iter()
+            .filter(|e| e.starts_with("result"))
+            .collect();
+        assert_eq!(results[0], "result:r1:false:out a");
+        assert_eq!(
+            results[1], "result:r2:false:out b",
+            "the batch ran; its result stays"
+        );
+        assert!(results[2].contains("r3:true:interrupted before this tool ran"));
+    }
+
+    #[test]
+    fn a_denied_read_never_joins_a_batch_or_runs() {
+        let run = run(
+            &[
+                ("r1", "read_file", "a"),
+                ("r2", "read_file", "b"),
+                ("r3", "read_file", "deny-x"),
+                ("r4", "read_file", "c"),
+                ("r5", "grep_search", "d"),
+            ],
+            |_| {},
+            quiet(),
+            None,
+        );
+        assert_eq!(run.exec, ["batch:a,b", "batch:c,d"], "deny-x never ran");
+        let results: Vec<&String> = run
+            .seen
+            .iter()
+            .filter(|e| e.starts_with("result"))
+            .collect();
+        assert_eq!(results[2], "result:r3:true:denied by test");
+        assert_eq!(results.len(), 5);
+    }
+
+    #[test]
+    fn nothing_after_a_terminal_denial_in_a_read_run_is_decided() {
+        let policy = quiet();
+        let evals = Arc::clone(&policy.evals);
+        let (ended, exec, _) = run_full(
+            &[
+                ("r1", "read_file", "a"),
+                ("r2", "read_file", "b"),
+                ("r3", "read_file", "kill-x"),
+                ("r4", "read_file", "ask-1"),
+                ("r5", "read_file", "e"),
+            ],
+            |_| {},
+            policy,
+            None,
+        );
+        assert!(ended.is_err(), "a terminal denial ends the turn");
+        assert_eq!(exec, ["batch:a,b"], "no prompt and no run after kill-x");
+        assert_eq!(*evals.lock().expect("evals"), ["a", "b", "kill-x"]);
+    }
+
+    #[test]
+    fn an_interrupt_answering_a_prompt_stops_deciding_the_run() {
+        let token = CancellationToken::new();
+        let policy = quiet();
+        let evals = Arc::clone(&policy.evals);
+        let run = run(
+            &[
+                ("r1", "read_file", "a"),
+                ("r2", "read_file", "ask-stop"),
+                ("r3", "read_file", "ask-2"),
+                ("r4", "read_file", "d"),
+            ],
+            |_| {},
+            policy,
+            Some(token),
+        );
+        assert_eq!(run.exec, ["ask:ask-stop"], "no later prompt, nothing ran");
+        assert_eq!(
+            *evals.lock().expect("evals"),
+            ["a", "ask-stop"],
+            "no later hook"
+        );
+        assert!(matches!(run.ended, TurnEnd::Interrupted));
+        let results: Vec<&String> = run
+            .seen
+            .iter()
+            .filter(|e| e.starts_with("result"))
+            .collect();
+        assert_eq!(results.len(), 4, "every call is answered");
+    }
+}
