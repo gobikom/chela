@@ -12763,7 +12763,7 @@ fn error_texts(raw: &str, code: &str, credit: bool, redactor: Option<&Redactor>)
         .map(|t| t.map(|t| mask(&cap_error_text(t, &|t| t.into()))));
     // Main's own text per sink, with the fixed words of `error_wording` on every one.
     let event = match credit {
-        true => full.clone(),
+        true => redact(&full),
         false => error_message_shown(redact(raw), redactor),
     };
     let line = chela_transport::text::error_line(code, &event, &redact);
@@ -12783,19 +12783,16 @@ fn error_texts(raw: &str, code: &str, credit: bool, redactor: Option<&Redactor>)
     let extra = spans
         .iter()
         .filter(|s| !main_spans.iter().any(|m| m.range == s.range));
-    let place = |old: &str| {
-        let mut out = old.to_string();
-        for s in extra.clone().filter(|s| !s.range.is_empty()) {
-            let v = full.get(s.range.clone()).unwrap_or(&full);
-            let piece = |w: &[u8]| v.as_bytes().windows(8).any(|p| p == w);
-            if !old.contains(v) && old.as_bytes().windows(8).any(piece) {
-                return "[REDACTED:unaligned]".to_string();
-            }
-            out = out.replace(v, &format!("[REDACTED:{}]", s.label));
-        }
-        out
-    };
-    [0, 1, 2].map(|i| new[i].clone().unwrap_or_else(|| place(&old[i])))
+    let mark = "[REDACTED:unaligned]";
+    let values = extra.map(|s| (full.get(s.range.clone()).unwrap_or(&full), s.label.as_str()));
+    let place =
+        |i: usize| match chela_transport::scrub::mask_verbatim(&old[i], values.clone().collect()) {
+            Some(text) => text,
+            None if i == 2 => stderr_error_line(code, mark),
+            None if i == 1 => line_of(&mark.to_string()),
+            None => mark.to_string(),
+        };
+    [0, 1, 2].map(|i| new[i].clone().unwrap_or_else(|| place(i)))
 }
 
 /// chela#541: `masked` with its JSON body replaced by the message (`error_message_line`'s
@@ -30150,7 +30147,7 @@ mod k8_superset_tests {
     /// The cases of the error-text generator: K8's families plus the ones the plan adds.
     /// The flag marks a case with a shape only a cut hides on main (chela#605).
     fn p11_case(rng: &mut Rng) -> (Case, bool) {
-        let family = rng.below(16);
+        let family = rng.below(18);
         if family < 5 {
             return (case(rng), false);
         }
@@ -30269,6 +30266,25 @@ mod k8_superset_tests {
                 let mid = rng.pad(4200 - head.chars().count());
                 let body = format!("{head} token=\"{mid} {secret} {}", rng.pad(300));
                 ("unterminated cap", body)
+            }
+            14 | 15 => {
+                // PR #618 reviews: escaped registered values main's view does not mask, so the
+                // new text is shorter and its cap shows a chela#605 shape main's cap hid.
+                unknown = true;
+                let value = registered_value(rng);
+                registered.push(("ESCAPED".to_string(), value.clone()));
+                let escaped: String = (value.encode_utf16())
+                    .map(|unit| format!("\\u{unit:04x}"))
+                    .collect();
+                let mut text = String::new();
+                for _ in 0..4 + rng.below(4) {
+                    text.push_str(&format!("{} \"v\":\"{escaped}\" ", rng.pad_upto(20, 200)));
+                }
+                let lead = rng.pad_upto(3520 - text.chars().count().min(3500), 80);
+                let (shape, counted) = unknown_shape(rng);
+                shapes.push(counted);
+                let body = format!("{text}{lead} {shape} {}", rng.pad_upto(1500, 800));
+                ("cap shift", body)
             }
             _ => {
                 // Plainly in the message, beside a second registered value.
@@ -30747,6 +30763,90 @@ mod k8_superset_tests {
                 "{shown}"
             );
         }
+    }
+
+    /// PR #618 review A I1: the credit event masks a registered value on every path, also
+    /// when a joiner in the body makes it fall back and inside a mark the provider wrote.
+    #[test]
+    fn p11_the_credit_event_masks_registered_values_on_a_fallback() {
+        let redactor = keyed("QaSyntheticBlueCedar7174");
+        for message in [
+            "credits_exhausted: p/m has no credit left (codex returned 402: {\"message\":\"key QaSyntheticBlueCedar7174 is out of credit\u{200d}\"}).",
+            "credits_exhausted: p/m has no credit left (codex returned 402: bad QaSyntheticBlueCedar7174 and [REDACTED:QaSyntheticBlueCedar7174] here).",
+        ] {
+            let (event, line) = capture(&redactor, |emitter, renderer| {
+                super::report_interactive_billing_error(
+                    emitter,
+                    Some(renderer),
+                    message,
+                    None,
+                    &redactor,
+                );
+            });
+            for shown in [&event, &line] {
+                assert!(!shown.contains("QaSynthetic"), "{shown}");
+            }
+        }
+    }
+
+    /// Escaped copies of a registered value after a body that makes every sink fall back.
+    fn escaped_copies(copies: usize, distinct: bool) -> String {
+        let mut body = format!(r#"{HEAD_400}{{"message":"a"}} returned 1: {{"message":"b"}}"#);
+        for n in 0..copies {
+            let value = match distinct {
+                true => format!("sk-ant-api03-{n:06}Zq7vK9mP2xTabcdQQhJ8wRtY5nBcXy"),
+                false => "QaSyntheticBlueCedar7174".to_string(),
+            };
+            let escaped: String = value
+                .encode_utf16()
+                .map(|u| format!("\\u{u:04x}"))
+                .collect();
+            body.push_str(&format!(" \"v\":\"{escaped}\""));
+        }
+        body
+    }
+
+    /// PR #618 review A M1: on a fallback, pieces of an escaped value main's cap cut stay
+    /// hidden even when whole copies show too (the piece check runs after the masking).
+    #[test]
+    fn p11_a_fallback_leaves_no_piece_of_an_escaped_value() {
+        let redactor = keyed("QaSyntheticBlueCedar7174");
+        let raw = escaped_copies(440, false);
+        let before = GUARD.with(std::cell::Cell::get);
+        let texts = super::error_texts(&raw, "turn_failed", false, Some(&redactor));
+        assert_eq!(GUARD.with(std::cell::Cell::get).1, before.1 + 1);
+        let escaped: String = "QaSyntheticBlueCedar7174"
+            .encode_utf16()
+            .map(|u| format!("\\u{u:04x}"))
+            .collect();
+        for shown in &texts {
+            let piece = |w: &[u8]| shown.as_bytes().windows(8).any(|p| p == w);
+            assert!(!escaped.as_bytes().windows(8).any(piece), "{shown}");
+        }
+    }
+
+    /// PR #618 review B L1 and L3: a 64 KiB fallback body of distinct escaped keys is
+    /// placed in bounded time, and a sink masked whole keeps its `[code]` prefix.
+    #[test]
+    fn p11_a_large_fallback_is_fast_and_keeps_the_prefix() {
+        let redactor = keyed("unrelated-value-zz");
+        let raw = escaped_copies(240, true);
+        assert!(raw.len() > 64 * 1024, "{}", raw.len());
+        let started = std::time::Instant::now();
+        let [event, line, stderr] = super::error_texts(&raw, "turn_failed", false, Some(&redactor));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(event, "[REDACTED:unaligned]");
+        assert_eq!(line, "✗ [turn_failed] [REDACTED:unaligned]");
+        // Main never cut the early stderr line: the new text fits it whole.
+        assert!(
+            stderr.starts_with("❌ [turn_failed] codex returned 400"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("Zq7vK9"), "{stderr}");
     }
 }
 

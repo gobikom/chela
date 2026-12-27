@@ -3311,6 +3311,22 @@ pub fn scrub_one_line_union(text: &str, spans: Vec<Span>) -> String {
     replace_spans(&line, spans_by_alignment(text, &line, spans).0)
 }
 
+/// chela#601: `text` with each `(value, label)` masked where it shows verbatim, longest first;
+/// `None` (fail closed) past 64 values or when an 8-byte piece of one still shows after.
+#[must_use]
+pub fn mask_verbatim(text: &str, mut values: Vec<(&str, &str)>) -> Option<String> {
+    values.retain(|(v, _)| !v.is_empty());
+    values.sort_by_key(|(v, _)| std::cmp::Reverse(v.len()));
+    values.dedup_by_key(|(v, _)| *v);
+    let mut out = text.to_string();
+    for (v, label) in values.iter().take(64) {
+        out = out.replace(v, &format!("[REDACTED:{label}]"));
+    }
+    let shown: std::collections::HashSet<&[u8]> = out.as_bytes().windows(8).collect();
+    let piece = |(v, _): &(&str, &str)| v.as_bytes().windows(8).any(|w| shown.contains(w));
+    (values.len() <= 64 && !values.iter().any(piece)).then_some(out)
+}
+
 /// [`spans_by_alignment`] of one span set.
 fn place_by_alignment(original: &str, out: &str, extra: Vec<Span>) -> Vec<Span> {
     if extra.iter().any(|s| s.range.end > original.len()) {
