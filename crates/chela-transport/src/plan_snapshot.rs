@@ -209,6 +209,10 @@ impl StreamEmitter {
         let Some(latest) = state.latest.as_mut() else {
             return;
         };
+        // A title the snapshot repeats names no one step: the status stays inferred.
+        if latest.steps.iter().filter(|s| s.title == title).count() != 1 {
+            return;
+        }
         let Some(step) = latest.steps.iter_mut().find(|s| s.title == title) else {
             return;
         };
@@ -299,6 +303,9 @@ impl StreamEmitter {
                 let mut state = self.plan_state();
                 state.task = Some(*task_number);
                 state.started = true;
+                // A reported status belongs to its task's plan.
+                state.explicit.clear();
+                state.proposed = None;
             }
             Event::TurnStart { turn } => {
                 let pending = self.plan_state().pending_task_start.take();
@@ -319,7 +326,10 @@ impl StreamEmitter {
                     .iter()
                     .map(|s| (s.id.clone(), clean_title(&s.title, 0)))
                     .collect();
-                self.plan_state().proposed = Some((plan_id.clone(), steps));
+                let mut state = self.plan_state();
+                // A new plan starts without the statuses reported for the last one.
+                state.explicit.clear();
+                state.proposed = Some((plan_id.clone(), steps));
             }
             Event::PlanProgress {
                 plan_id,
@@ -330,7 +340,9 @@ impl StreamEmitter {
                     Some((id, steps)) if id == plan_id => steps
                         .iter()
                         .find(|(s, _)| s == step_id)
-                        .map(|(_, title)| title.clone()),
+                        .map(|(_, title)| title.clone())
+                        // A title the proposal repeats names no one step.
+                        .filter(|t| steps.iter().filter(|(_, other)| other == t).count() == 1),
                     _ => None,
                 };
                 if let (Some(title), Some(status)) = (title, reported_status(status)) {
@@ -349,6 +361,8 @@ impl StreamEmitter {
             StepStatus::Failed
         };
         state.closed = true;
+        // The close settles every open step, so an open report must not come back.
+        state.explicit.retain(|(_, _, s)| !s.is_open());
         let turn = state.turn;
         let mut changed = false;
         if let Some(latest) = state.latest.as_mut() {
@@ -1110,23 +1124,120 @@ mod tests {
         assert!(sink.plans().is_empty() && statuses(&sink).is_empty());
     }
 
-    /// A step title is matched as it is on the wire (scrubbed, one line), and the first of
-    /// two equal titles is the one reported.
+    /// A step title is matched as it is on the wire (scrubbed, one line).
     #[test]
-    fn titles_match_as_sent_and_the_first_duplicate_wins() {
+    fn titles_match_as_sent() {
         let (emitter, sink) = live();
-        emitter.plan_snapshot(items(&[
-            ("Read\nit", Pending),
-            ("Same", Pending),
-            ("Same", Pending),
-        ]));
-        proposed(&emitter, "p1", &[("x", "Read\nit"), ("y", "Same")]);
+        emitter.plan_snapshot(items(&[("Read\nit", Pending), ("b", Pending)]));
+        proposed(&emitter, "p1", &[("x", "Read\nit"), ("y", "b")]);
         progress(&emitter, "p1", Some("x"), "started");
-        progress(&emitter, "p1", Some("y"), "failed");
         let last = sink.plans().pop().unwrap();
         assert_eq!(last["steps"][0]["status"], "in_progress");
-        assert_eq!(last["steps"][1]["status"], "failed");
-        assert_eq!(last["steps"][2]["status"], "pending");
+        assert_eq!(last["steps"][1]["status"], "pending");
+    }
+
+    /// A title that repeats in the snapshot, or in the proposal, names no one step: the
+    /// report is refused and every status stays inferred (no wrong step is marked).
+    #[test]
+    fn a_repeated_title_is_never_reported() {
+        let (emitter, sink) = live();
+        emitter.plan_snapshot(items(&[
+            ("Run tests", Pending),
+            ("Edit", InProgress),
+            ("Run tests", Pending),
+        ]));
+        proposed(
+            &emitter,
+            "p1",
+            &[("a", "Run tests"), ("b", "Edit"), ("c", "Run tests")],
+        );
+        progress(&emitter, "p1", Some("c"), "done");
+        progress(&emitter, "p1", Some("a"), "done");
+        assert_eq!(sink.plans().len(), 1);
+        assert!(statuses(&sink).is_empty());
+        // The unique title still maps.
+        progress(&emitter, "p1", Some("b"), "failed");
+        assert_eq!(sink.plans().pop().unwrap()["steps"][1]["status"], "failed");
+        // Repeated in the snapshot only: the proposal names it once.
+        let (emitter, sink) = live();
+        emitter.plan_snapshot(items(&[("Same", Pending), ("Same", Pending)]));
+        proposed(&emitter, "p1", &[("a", "Same")]);
+        progress(&emitter, "p1", Some("a"), "done");
+        assert_eq!(sink.plans().len(), 1);
+        assert!(statuses(&sink).is_empty());
+        // Repeated in the proposal only: the snapshot has it once.
+        let (emitter, sink) = live();
+        emitter.plan_snapshot(items(&[("Same", Pending), ("Other", Pending)]));
+        proposed(&emitter, "p1", &[("a", "Same"), ("b", "Same")]);
+        progress(&emitter, "p1", Some("a"), "done");
+        assert_eq!(sink.plans().len(), 1);
+        assert!(statuses(&sink).is_empty());
+    }
+
+    /// I1: a reported status does not outlive its plan: a later task, or a new proposal,
+    /// that reuses a title at the same position starts from the inferred status.
+    #[test]
+    fn reported_statuses_do_not_cross_tasks_or_plans() {
+        let (emitter, sink) = live();
+        emitter.plan_snapshot(items(&[("A", InProgress), ("B", Pending)]));
+        proposed(&emitter, "p1", &[("x", "A"), ("y", "B")]);
+        progress(&emitter, "p1", Some("y"), "done");
+        emitter.emit_lossy(&turn_end("done"));
+        task_start(&emitter, 2);
+        emitter.emit_lossy(&Event::TurnStart { turn: 1 });
+        emitter.plan_snapshot(items(&[("A", InProgress), ("B", Pending)]));
+        let last = sink.plans().pop().unwrap();
+        assert_eq!(last["task"], 2);
+        assert_eq!(last["steps"][1]["status"], "pending");
+        // A new proposal in the same task also drops the old reports.
+        let (emitter, sink) = live();
+        emitter.plan_snapshot(items(&[("A", InProgress), ("B", Pending)]));
+        proposed(&emitter, "p1", &[("x", "A"), ("y", "B")]);
+        progress(&emitter, "p1", Some("y"), "done");
+        proposed(&emitter, "p2", &[("x", "A"), ("y", "B")]);
+        emitter.plan_snapshot(items(&[("A", InProgress), ("B", InProgress)]));
+        assert_eq!(
+            sink.plans().pop().unwrap()["steps"][1]["status"],
+            "in_progress"
+        );
+        // And a report naming the old plan is ignored.
+        progress(&emitter, "p1", Some("y"), "failed");
+        assert_eq!(
+            sink.plans().pop().unwrap()["steps"][1]["status"],
+            "in_progress"
+        );
+    }
+
+    /// M1: an open report ends with the turn's close and does not return next turn; a
+    /// terminal one stays.
+    #[test]
+    fn an_open_report_does_not_survive_the_turn_end() {
+        let (emitter, sink) = live();
+        emitter.plan_snapshot(items(&[("A", Pending), ("B", Pending), ("C", Pending)]));
+        proposed(&emitter, "p1", &[("a", "A"), ("b", "B"), ("c", "C")]);
+        progress(&emitter, "p1", Some("b"), "started");
+        progress(&emitter, "p1", Some("c"), "failed");
+        emitter.emit_lossy(&turn_end("done"));
+        emitter.emit_lossy(&Event::TurnStart { turn: 2 });
+        emitter.plan_snapshot(items(&[("A", InProgress), ("B", Pending), ("C", Pending)]));
+        let last = sink.plans().pop().unwrap();
+        assert_eq!(last["steps"][0]["status"], "in_progress");
+        assert_eq!(last["steps"][1]["status"], "pending");
+        assert_eq!(last["steps"][2]["status"], "failed");
+    }
+
+    /// M2: a later report of a step replaces the earlier one (one entry per step), so
+    /// the latest report is the one that yields to an inferred `done`.
+    #[test]
+    fn a_later_report_replaces_the_earlier_one() {
+        let (emitter, sink) = live();
+        emitter.plan_snapshot(items(&[("A", InProgress)]));
+        proposed(&emitter, "p1", &[("x", "A")]);
+        progress(&emitter, "p1", Some("x"), "failed");
+        progress(&emitter, "p1", Some("x"), "retry_requested");
+        assert_eq!(emitter.plan_state().explicit.len(), 1);
+        emitter.plan_snapshot(items(&[("A", Done)]));
+        assert_eq!(sink.plans().pop().unwrap()["steps"][0]["status"], "done");
     }
 
     /// An explicit terminal status survives a later inferred offer; an explicit open

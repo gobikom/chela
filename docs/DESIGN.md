@@ -584,7 +584,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     that snapshot's `revision`; `id` and `status` are the step as in `steps`; `source` is
     `reported` (the only value so far). The report is matched to a step of the snapshot by
     title: the title the model gave the step in `plan_proposed`, equal to the title on the
-    wire (the first step with that title when several have it). A `plan_progress` that
+    wire, and the title must be unique in the proposal and in the snapshot: a repeated title
+    names no one step, so the report is refused and the status stays inferred. A `plan_progress` that
     names a step with no such title, another plan than the latest proposal, a plan-level
     end, or a status other than `started` (`in_progress`), `done`, `failed` or
     `retry_requested` (`pending`) changes nothing here. Nothing is emitted when the step
@@ -592,7 +593,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     then the `plan_progress` that caused them are written in that order. An explicit
     `done`, `failed` or `skipped` holds against later inferred snapshots; an explicit
     `pending` or `in_progress` yields to an inferred `done`; a report is dropped when the
-    step's id or title changes. Statuses the model never reports stay inferred. A client
+    step's id or title changes, when a `task_start` or a new `plan_proposed` begins, and
+    (when it is `pending` or `in_progress`) at the turn-end close. Statuses the model never reports stay inferred. A client
     that ignores `plan_step_status` still gets every status from the `plan` snapshot.
     **`task` in `--session-dir` mode:** `task` is `null` when no `task_start` has been seen
     for the plan. `--session-dir` mode emitted none before chela#417; it now emits one per

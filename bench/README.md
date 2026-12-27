@@ -375,11 +375,6 @@ records FIFOs and sockets (`special:`) and a directory's permission bits (`rel/`
 directory exists before and after) in the tree hash.
 
 `bench/validate_stream.py <file>` checks a chela stream-json log against the event schema.
-It knows the `plan` and `plan_step_status` events and the optional `tool_call.step_id` (chela#34):
-closed status set, a revision that only rises, no open step at `turn_end`, and a `step_id` that names
-a step of the latest `plan`. A stream without them is still valid. `bench/test_validate_plan.py` runs
-it over the golden streams in `crates/chela-transport/tests/golden/` (`plan_events.jsonl`,
-`plan_step_events.jsonl`).
 
 ## History
 
