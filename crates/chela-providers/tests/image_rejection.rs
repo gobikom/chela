@@ -142,3 +142,19 @@ fn a_failed_retry_keeps_the_images() {
     send(&client, &["AAAA"]).expect("later");
     assert!(bodies.lock().unwrap()[2].contains("base64,AAAA"));
 }
+
+#[test]
+fn a_refusal_is_remembered_for_its_model_only() {
+    let (url, bodies) = serve(vec![BAD_IMAGE, OK, OK]);
+    let client = client(url);
+    send(&client, &["AAAA"]).expect("the retry answers");
+    let mut other = request(&["AAAA"]);
+    other.model = "another-model".into();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(client.stream_chat(&other))
+        .expect("the other model");
+    assert!(bodies.lock().unwrap()[2].contains("base64,AAAA"));
+}

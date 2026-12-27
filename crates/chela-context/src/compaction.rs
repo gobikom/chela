@@ -229,6 +229,11 @@ pub fn compact(
             truncate_oversized_message(message, budget_tokens);
         }
     }
+    // Held images must never be what reports exhaustion: an image is not scaled down
+    // like the target is for dense text. A budget of 0 (unknown window) exhausts nothing.
+    if budget_tokens > 0 && estimate_messages_tokens(&result, echo_reasoning) > budget_tokens {
+        drop_oldest_images(&mut result, usize::MAX);
+    }
     result
 }
 

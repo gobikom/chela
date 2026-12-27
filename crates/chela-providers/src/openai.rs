@@ -37,7 +37,7 @@ pub struct OpenAIClient {
     provider_label: &'static str,
     /// Stable for this client's conversation; sent as `x-opencode-session` to OpenCode only.
     session_id: String,
-    /// chela#10: hashes of the images of a request this provider refused, left out from then on.
+    /// chela#10: hashes of (model, image) from refused requests, left out for that model.
     refused_images: std::sync::Mutex<HashSet<u64>>,
 }
 
@@ -155,7 +155,9 @@ impl OpenAIClient {
         sink: &mut dyn chela_kernel::LiveSink,
     ) -> Result<(Vec<AssistantEvent>, bool), ApiError> {
         let known = self.refused_images.lock().expect("refused images").clone();
-        let filtered = without_images(request, |url| known.contains(&image_key(url)));
+        let filtered = without_images(request, |url| {
+            known.contains(&image_key(&request.model, url))
+        });
         let request = filtered.as_ref().map_or(request, |(request, _)| request);
         let error = match self.send_chat(request, sink).await {
             Err(error) if is_image_rejection(&error) => error,
@@ -405,9 +407,9 @@ fn is_image_rejection(error: &ApiError) -> bool {
         if matches!(status.as_u16(), 400 | 413 | 422) && body.to_ascii_lowercase().contains("image"))
 }
 
-fn image_key(url: &str) -> u64 {
+fn image_key(model: &str, url: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    url.hash(&mut hasher);
+    (model, url).hash(&mut hasher);
     hasher.finish()
 }
 
@@ -439,7 +441,7 @@ fn without_images(
         content.retain(|part| {
             let drop = is_refused(part);
             if drop {
-                keys.extend(url_of(part).map(|url| image_key(&url)));
+                keys.extend(url_of(part).map(|url| image_key(&request.model, &url)));
             }
             !drop
         });

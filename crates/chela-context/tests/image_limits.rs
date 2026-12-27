@@ -115,14 +115,43 @@ fn compaction_drops_old_images_before_messages() {
 }
 
 #[test]
-fn compaction_keeps_the_newest_image_even_when_it_cannot_fit() {
+fn compaction_drops_the_newest_image_only_when_the_result_cannot_fit() {
     let messages = [call("a"), shot("a", &[3, 3, 3])];
     let kept = compact(&messages, 10, 2, false);
-    assert_eq!(image_lens(&kept).len(), 1);
+    assert!(image_lens(&kept).is_empty());
+    assert!(output(&kept[1]).contains("was dropped"));
+
+    let fits = estimate_messages_tokens(&[call("a"), shot("a", &[3])], false) + 50;
+    assert_eq!(image_lens(&compact(&messages, fits, 2, false)).len(), 1);
+}
+
+#[test]
+fn an_image_that_exactly_fits_is_kept() {
+    let messages = [call("a"), shot("a", &[3])];
+    let exact = estimate_messages_tokens(&messages, false);
+    assert_eq!(compact(&messages, exact, 2, false), messages);
+}
+
+#[test]
+fn an_unknown_window_keeps_the_newest_image() {
+    let messages = [call("a"), shot("a", &[3, 3])];
+    assert_eq!(image_lens(&compact(&messages, 0, 2, false)).len(), 1);
 }
 
 #[test]
 fn an_under_budget_session_keeps_every_image() {
     let messages = [call("a"), shot("a", &[3, 3])];
     assert_eq!(compact(&messages, 100_000, 2, false), messages);
+}
+
+#[test]
+fn compaction_drops_history_before_the_newest_image() {
+    let messages = [
+        ConversationMessage::user_text("h".repeat(4 * IMAGE_TOKENS)),
+        call("a"),
+        shot("a", &[3, 3]),
+    ];
+    let fits = estimate_messages_tokens(&[call("a"), shot("a", &[3])], false) + 50;
+    let kept = compact(&messages, fits, 2, false);
+    assert_eq!((kept.len(), image_lens(&kept).len()), (2, 1));
 }
