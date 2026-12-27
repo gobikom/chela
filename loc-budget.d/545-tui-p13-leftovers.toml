@@ -1,0 +1,3 @@
+# chela#545 #511 (chela-tui leftovers, loc_bump): a row cut inside sara am keeps the pair whole and the card readability check measures the painted row; opened output (ctrl+o) is wrapped with a bar on every row; repaint writes the frame once with no blank write first; the panel border cuts a huge draft before escaping it; the exit path and the overlay change are small functions so their calls can be tested. It is the terminal client drawing its own rows, so it cannot move to an MCP server. Owner approved at most 150 counted lines for this change. Measured with scripts/loc-gate.sh on origin/main 2266cfe plus this change: chela-tui 6159 to 6206.
+[budgets]
+chela-tui = 47

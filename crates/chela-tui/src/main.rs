@@ -29,6 +29,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use ratatui::backend::{Backend, ClearType};
+use ratatui::buffer::Cell;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
@@ -524,25 +525,10 @@ fn work_reads(mode: &Mode, name: &str, path: Option<std::ffi::OsString>) -> ledg
     work
 }
 
-fn run(mode: Mode) -> std::io::Result<()> {
-    let (tx, rx) = mpsc::channel();
-    let work = work_reads(&mode, &plain::chela_bin(), std::env::var_os("PATH"));
-    let mut child = spawn_source(&mode, tx)?;
-    let mut terminal = ratatui::init_with_options(TerminalOptions {
-        viewport: Viewport::Inline(VIEWPORT_ROWS),
-    });
-    let mut guard = TermGuard { kbd: false };
-    let kbd_enhanced = terminal::supports_keyboard_enhancement().unwrap_or(false);
-    let mut out = std::io::stdout();
-    execute!(out, EnableBracketedPaste)?;
-    if kbd_enhanced {
-        execute!(
-            out,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        )?;
-        guard.kbd = true;
-    }
-    let (allow_all, sandboxed) = start_flags(&mode);
+/// The state a session starts with: the work panel's reads are the ones resolved before the
+/// child started (`work_reads`), kept for the life of the session.
+fn start_app(mode: &Mode, work: ledger::Reads) -> App {
+    let (allow_all, sandboxed) = start_flags(mode);
     let mut app = App {
         live: events::Live::default(),
         input: input::Input::default(),
@@ -572,6 +558,28 @@ fn run(mode: Mode) -> std::io::Result<()> {
         width: 80,
     };
     app.live.work = work;
+    app
+}
+
+fn run(mode: Mode) -> std::io::Result<()> {
+    let (tx, rx) = mpsc::channel();
+    let work = work_reads(&mode, &plain::chela_bin(), std::env::var_os("PATH"));
+    let mut child = spawn_source(&mode, tx)?;
+    let mut terminal = ratatui::init_with_options(TerminalOptions {
+        viewport: Viewport::Inline(VIEWPORT_ROWS),
+    });
+    let mut guard = TermGuard { kbd: false };
+    let kbd_enhanced = terminal::supports_keyboard_enhancement().unwrap_or(false);
+    let mut out = std::io::stdout();
+    execute!(out, EnableBracketedPaste)?;
+    if kbd_enhanced {
+        execute!(
+            out,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+        guard.kbd = true;
+    }
+    let mut app = start_app(&mode, work);
     let stdin = child.as_mut().map(|(_, stdin, _)| stdin);
     let result = guarded(|| event_loop(&mut terminal, &mut app, &rx, stdin));
     if result.is_err() {
@@ -667,9 +675,7 @@ fn event_loop(
             check_start_wait(app, Instant::now());
         }
         terminal.draw(|f| draw(f, app))?;
-        if overlay_changed(app) {
-            repaint(terminal, app)?;
-        }
+        after_frame(terminal, app)?;
         if event::poll(Duration::from_millis(15))? {
             match event::read()? {
                 Event::Key(k) if k.kind == KeyEventKind::Press => {
@@ -680,6 +686,23 @@ fn event_loop(
             }
         }
     }
+    finish(terminal, app, rx)
+}
+
+/// After a frame: a changed overlay is drawn again in full (`repaint`), no other frame is.
+fn after_frame<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B::Error> {
+    if overlay_changed(app) {
+        repaint(terminal, app)?;
+    }
+    Ok(())
+}
+
+/// The way out of the loop: chela's unread lines, the rows owed, then the last frame.
+fn finish<B: Backend>(
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+    rx: &Receiver<Msg>,
+) -> Result<(), B::Error> {
     let width = terminal.size()?.width;
     exit_drain(app, rx, width);
     flush(terminal, app)?;
@@ -718,10 +741,16 @@ fn clear_viewport<B: Backend>(terminal: &mut Terminal<B>) -> Result<(), B::Error
     screen.clear_region(ClearType::AfterCursor)
 }
 
-/// #468 r2: clears the viewport and draws every cell again, as a resize does, and asks the
-/// terminal nothing: `Terminal::clear` waits for the cursor position, and fails without it.
+/// #468 r2: draws every cell of the viewport again, as a resize does, in one write (no blank
+/// frame first). It sends no cursor query of its own: `Terminal::clear` waits for the cursor
+/// position, and fails without it. `draw` still resizes after a size change, as every frame does.
 fn repaint<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B::Error> {
-    clear_viewport(terminal)?;
+    // The frame is compared with a buffer no cell equals (a private-use char the UI never
+    // draws), so every cell is written, blanks too.
+    terminal
+        .current_buffer_mut()
+        .content
+        .fill(Cell::new("\u{E000}"));
     terminal.swap_buffers();
     terminal.draw(|f| draw(f, app)).map(|_| ())
 }
@@ -918,7 +947,7 @@ fn transcript_rows(
         .collect()
 }
 
-fn flush(terminal: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
+fn flush<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B::Error> {
     if app.pending.is_empty() {
         return Ok(());
     }
@@ -934,17 +963,28 @@ fn flush(terminal: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
 
 /// Rows leave `pending` only after every chunk drew; on an error they stay for E8, so a
 /// row may be shown twice but never lost (at-least-once).
-fn flush_with(
+fn flush_with<E>(
     app: &mut App,
     width: u16,
-    mut draw: impl FnMut(&[Line<'static>]) -> std::io::Result<()>,
-) -> std::io::Result<()> {
+    mut draw: impl FnMut(&[Line<'static>]) -> Result<(), E>,
+) -> Result<(), E> {
     let rows = transcript_rows(app.pending.iter().cloned(), width);
     for chunk in rows.chunks(200) {
         draw(chunk)?;
     }
     app.pending.clear();
     Ok(())
+}
+
+/// T2: opened output (ctrl+o) is wrapped here and every row starts with a dim bar, so a
+/// continuation row cannot pass as one of the screen's own rows. The space before the bar keeps
+/// the row clear of `fence_row`'s mark fence.
+fn opened_rows(full: Vec<events::Logical>, width: u16) -> Vec<events::Logical> {
+    let bar = Span::styled(format!(" {} ", events::glyph("│", "|")), events::dim());
+    let rows = transcript_rows(full, width.saturating_sub(cells(&bar.content) as u16));
+    rows.into_iter()
+        .map(|row| std::iter::once(bar.clone()).chain(row.spans).collect())
+        .collect()
 }
 
 fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
@@ -975,7 +1015,7 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io:
         // #456: the two are never both set (`events::apply`): the most recent one opens.
         let diff = app.live.last_collapsed_diff.take();
         if let Some(full) = diff.or_else(|| app.live.last_output.take()) {
-            app.pending.extend(full);
+            app.pending.extend(opened_rows(full, app.width));
         }
         return Ok(());
     }
@@ -1894,6 +1934,11 @@ fn take_graphemes(s: &str, budget: usize) -> String {
             Some(end) => &rest[..open.len() + end + close.len_utf8()],
             None => g,
         };
+        // Sara am painted as U+0E4D U+0E32 is one unit: cut between them, the vowel is lost.
+        let unit = match rest[g.len()..].starts_with('\u{E32}') && g.ends_with('\u{E4D}') {
+            true => &rest[..g.len() + '\u{E32}'.len_utf8()],
+            false => unit,
+        };
         let w = cells(unit);
         if used + w > budget {
             break;
@@ -2098,7 +2143,9 @@ fn action_readable(action: &str, width: usize) -> bool {
         return false;
     };
     let rows_ok = lines.iter().take(shown).all(|line| {
-        let line = thai_words::action_display(line);
+        // The form `action_rows` paints: escaped, then sara am split (as `fit_spans` does).
+        let line = thai::display(&thai_words::card_display(&thai_words::action_display(line)))
+            .into_owned();
         let whole = cells(&line);
         if whole <= room {
             return true;
@@ -2199,11 +2246,9 @@ fn draw_approval(
             .map(|l| {
                 // Escaped like the card (#980): a glyph typed into the buffer is not
                 // shown as if the TUI drew it.
-                let shown = thai_words::action_display(l);
-                Line::from(fit_spans(
-                    vec![(thai::display(&shown).into_owned(), Style::new())],
-                    w,
-                ))
+                // `fit_spans` splits sara am; doing it here as well would run it twice.
+                let shown = thai_words::action_display(l).into_owned();
+                Line::from(fit_spans(vec![(shown, Style::new())], w))
             })
             .collect();
         f.render_widget(Paragraph::new(shown), inner);
@@ -2932,6 +2977,40 @@ mod approval_card_tests {
                     );
                 }
             }
+        });
+    }
+
+    /// 507-4, 507-5: `action_readable` counts what the row paints. A row cut inside sara am
+    /// (painted as U+0E4D U+0E32) lost the vowel and kept one cell more than the count said.
+    #[test]
+    fn action_readable_counts_the_painted_row_and_a_cut_keeps_sara_am_whole() {
+        with_ascii(false, || {
+            let action = format!("a{}", "ทำ".repeat(12));
+            for width in 8u16..60 {
+                let rows = action_rows(&action, usize::from(width));
+                let text: String = rows[0].spans.iter().map(|s| &*s.content).collect();
+                let shown = text.strip_prefix("action ").unwrap();
+                assert!(!shown.contains("ทํ…"), "{width}: {shown}");
+                let kept = shown.strip_suffix('…').map_or(usize::MAX, cells);
+                assert_eq!(
+                    action_readable(&action, usize::from(width)),
+                    kept >= MIN_ACTION_CELLS,
+                    "{width}: {shown}"
+                );
+            }
+        });
+    }
+
+    /// 507-6: the edit buffer is split once, by the row painter: sara am shows as the pair
+    /// and nothing is escaped.
+    #[test]
+    fn the_edit_row_shows_sara_am_split_once() {
+        with_ascii(false, || {
+            let mut app = app_with_pending("echo hi");
+            app.live.pending_approval.as_mut().unwrap().editing = true;
+            app.input.set("echo ทำ น้ำ");
+            let text = rendered_text(&mut app);
+            assert!(text.contains("echo ทํา น้ํา") && !text.contains('⟨'), "{text}");
         });
     }
 
@@ -4409,7 +4488,7 @@ mod queue_tests {
             80,
         );
         app.pending.clear();
-        for expected in [vec!["    a", "    b", "    c"], vec![]] {
+        for expected in [vec![" │     a", " │     b", " │     c"], vec![]] {
             press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL, None);
             assert_eq!(pending_text(&app), expected);
             app.pending.clear();
@@ -4422,7 +4501,28 @@ mod queue_tests {
         );
         app.pending.clear();
         press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL, None);
-        assert_eq!(pending_text(&app), ["+x", "-y"]);
+        assert_eq!(pending_text(&app), [" │ +x", " │ -y"]);
+    }
+
+    /// T2: opened output that wraps carries a bar on every row it takes, so a continuation
+    /// row is not taken for one of the screen's own rows; the rows still fit the width.
+    #[test]
+    fn opened_output_marks_every_wrapped_row() {
+        let _g = events::display_test_lock();
+        let mut app = new_app(true);
+        let long = "word ".repeat(30);
+        let out = serde_json::json!({"type": "tool_result", "id": "1", "output": format!("{long}\nshort")});
+        on_line(&mut app, &out.to_string(), 40);
+        app.pending.clear();
+        app.width = 40;
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL, None);
+        let rows = transcript_rows(app.pending.iter().cloned(), 40);
+        let text: Vec<String> = rows.iter().map(|r| r.to_string()).collect();
+        assert!(text.len() > 4, "{text:?}");
+        assert!(
+            text.iter().all(|r| r.starts_with(" │ ") && cells(r) <= 40),
+            "{text:?}"
+        );
     }
 
     /// T13: both closing rows start with the mark that model text cannot carry.
@@ -4952,7 +5052,7 @@ mod queue_tests {
         let mut drawn = Vec::new();
         flush_with(&mut app, 80, |rows| {
             drawn.extend(rows.iter().map(|r| r.to_string()));
-            Ok(())
+            Ok::<(), std::io::Error>(())
         })
         .unwrap();
         assert_eq!(drawn.iter().filter(|r| r.starts_with("row ")).count(), 600);
@@ -5753,7 +5853,7 @@ mod queue_tests {
         app.pending = rows();
         let ok = flush_with(&mut app, 80, |c| {
             drawn += c.len();
-            Ok(())
+            Ok::<(), std::io::Error>(())
         });
         assert!(ok.is_ok() && app.pending.is_empty() && drawn == 450);
     }
@@ -6797,8 +6897,21 @@ mod slash_tests {
             );
             assert!(cells(&shown) <= width, "{width}: {shown}");
         }
-        assert_eq!(one("abทำcd", 4), "abทํ…", "cut on the painted form");
+        assert_eq!(
+            one("abทำcd", 4),
+            "ab…",
+            "cut on the painted form, sara am whole"
+        );
+        assert_eq!(
+            one("abทำcd", 5),
+            "abทําcd".replace("cd", "…"),
+            "the pair is kept whole"
+        );
         assert_eq!(one("abทำcd", 6), "abทําcd");
+        // 507-3: escape first, then split sara am. A sara am with no base is escaped as itself;
+        // split first, it would pass as a nikhahit and an `า` and show as sara aa.
+        assert_eq!(one("ก ำ", 80), "ก ⟨U+0E33⟩");
+        assert_eq!(one("ำ ทำ", 80), "⟨U+0E33⟩ ทํา");
     }
 
     /// Round 2, tester finding 1: a description with sara am after a consonant is drawn
@@ -7224,7 +7337,7 @@ mod panel_tests {
         ctrl(&mut app, 't', &mut w);
         app.live.last_output = Some(vec![vec![Span::raw("kept output")]]);
         ctrl(&mut app, 'o', &mut w);
-        assert_eq!(notices(&app), ["kept output"]);
+        assert_eq!(notices(&app), [" │ kept output"]);
         assert!(app.panel.is_some());
         ctrl(&mut app, 'c', &mut w);
         assert_eq!(
@@ -7291,6 +7404,220 @@ mod panel_tests {
         assert!(app.panel.is_some());
         drawn(&mut short, &mut app);
         assert_eq!(notices(&app).len(), 2);
+    }
+
+    /// A backend that counts the blanking writes and answers no cursor query: what `repaint`
+    /// must do without (514-1, 514-2, 514-5).
+    struct Probe {
+        inner: TestBackend,
+        fail_query: bool,
+        clears: usize,
+    }
+
+    impl Backend for Probe {
+        type Error = std::io::Error;
+        fn draw<'a, I>(&mut self, content: I) -> std::io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a Cell)>,
+        {
+            self.inner.draw(content).map_err(|e| match e {})
+        }
+        fn hide_cursor(&mut self) -> std::io::Result<()> {
+            self.inner.hide_cursor().map_err(|e| match e {})
+        }
+        fn show_cursor(&mut self) -> std::io::Result<()> {
+            self.inner.show_cursor().map_err(|e| match e {})
+        }
+        fn get_cursor_position(&mut self) -> std::io::Result<Position> {
+            match self.fail_query {
+                true => Err(std::io::Error::other("the terminal gave no answer")),
+                false => Ok(self.inner.get_cursor_position().unwrap_or_default()),
+            }
+        }
+        fn set_cursor_position<P: Into<Position>>(&mut self, p: P) -> std::io::Result<()> {
+            self.inner.set_cursor_position(p).map_err(|e| match e {})
+        }
+        fn clear(&mut self) -> std::io::Result<()> {
+            self.inner.clear().map_err(|e| match e {})
+        }
+        fn clear_region(&mut self, kind: ClearType) -> std::io::Result<()> {
+            self.clears += 1;
+            self.inner.clear_region(kind).map_err(|e| match e {})
+        }
+        fn size(&self) -> std::io::Result<ratatui::layout::Size> {
+            self.inner.size().map_err(|e| match e {})
+        }
+        fn window_size(&mut self) -> std::io::Result<ratatui::backend::WindowSize> {
+            self.inner.window_size().map_err(|e| match e {})
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn scroll_region_up(&mut self, r: std::ops::Range<u16>, n: u16) -> std::io::Result<()> {
+            self.inner.scroll_region_up(r, n).map_err(|e| match e {})
+        }
+        fn scroll_region_down(&mut self, r: std::ops::Range<u16>, n: u16) -> std::io::Result<()> {
+            self.inner.scroll_region_down(r, n).map_err(|e| match e {})
+        }
+    }
+
+    /// An inline terminal of `rows` rows whose viewport starts at row `top`.
+    fn inline<B: Backend>(backend: B) -> Terminal<B> {
+        let viewport = Viewport::Inline(VIEWPORT_ROWS);
+        Terminal::with_options(backend, TerminalOptions { viewport }).unwrap()
+    }
+
+    fn grid(t: &Terminal<TestBackend>) -> Vec<String> {
+        let row = |r: &[Cell]| r.iter().map(|c| c.symbol()).collect::<String>();
+        t.backend().buffer().content.chunks(80).map(row).collect()
+    }
+
+    /// 514-1, 514-2, 514-5: on an inline viewport with a cell above it, `repaint` leaves that
+    /// cell alone, overwrites what the terminal holds inside the viewport, blanks nothing first
+    /// (one write per cell, no empty frame on a slow link), and works on a backend that cannot
+    /// answer a cursor query.
+    #[test]
+    fn repaint_in_an_inline_viewport_writes_once_and_asks_nothing() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        app.input.set("draft");
+        let mut inner = TestBackend::new(80, 24);
+        inner.set_cursor_position((0, 10)).unwrap();
+        let mut terminal = inline(Probe {
+            inner,
+            fail_query: false,
+            clears: 0,
+        });
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let want: Vec<String> = screen_of(&terminal);
+        let held = [
+            (5, 3, Cell::new("M")),
+            (6, 11, Cell::new("#")),
+            (70, 19, Cell::new("#")),
+        ];
+        terminal
+            .backend_mut()
+            .inner
+            .draw(held.iter().map(|(x, y, c)| (*x, *y, c)))
+            .unwrap();
+        terminal.backend_mut().fail_query = true;
+        terminal.backend_mut().clears = 0;
+        repaint(&mut terminal, &mut app).unwrap();
+        let got = screen_of(&terminal);
+        assert!(
+            got[3].chars().nth(5) == Some('M'),
+            "the row above is left alone"
+        );
+        assert_eq!(
+            got[10..],
+            want[10..],
+            "the viewport is the frame, whatever it held"
+        );
+        assert_eq!(
+            terminal.backend().clears,
+            0,
+            "no blank write before the frame"
+        );
+        key(&mut app, KeyCode::Char('x'), &mut w);
+    }
+
+    fn screen_of(t: &Terminal<Probe>) -> Vec<String> {
+        let row = |r: &[Cell]| r.iter().map(|c| c.symbol()).collect::<String>();
+        t.backend()
+            .inner
+            .buffer()
+            .content
+            .chunks(80)
+            .map(row)
+            .collect()
+    }
+
+    /// 514-3: the two call sites of `repaint`. After a frame, a changed overlay is drawn again
+    /// in full and an unchanged one is not; the way out leaves the last frame, and the rows
+    /// owed, whatever the terminal held.
+    #[test]
+    fn the_overlay_change_and_the_exit_repaint() {
+        let _g = events::display_test_lock();
+        let stale = |t: &mut Terminal<TestBackend>| {
+            let cell = Cell::new("#");
+            t.backend_mut()
+                .draw([(70u16, 14u16, &cell)].into_iter())
+                .unwrap();
+        };
+        let mut app = app_with(START);
+        let mut inner = TestBackend::new(80, 24);
+        inner.set_cursor_position((0, 10)).unwrap();
+        let mut terminal = inline(inner);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        after_frame(&mut terminal, &mut app).unwrap();
+        stale(&mut terminal);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        after_frame(&mut terminal, &mut app).unwrap();
+        assert!(
+            grid(&terminal)[14].contains('#'),
+            "no overlay change: no repaint"
+        );
+        app.input.set("/h");
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        after_frame(&mut terminal, &mut app).unwrap();
+        assert!(
+            !grid(&terminal)[14].contains('#'),
+            "a new overlay: repainted"
+        );
+        // The way out: chela's last line, the rows owed, then a last frame with the draft.
+        let (tx, rx) = mpsc::channel();
+        tx.send(Msg::Note("owed row".into())).unwrap();
+        app.input.set("kept draft");
+        stale(&mut terminal);
+        finish(&mut terminal, &mut app, &rx).unwrap();
+        let rows = grid(&terminal);
+        assert!(rows.iter().any(|r| r.contains("owed row")), "{rows:?}");
+        assert!(rows.iter().any(|r| r.contains("kept draft")), "{rows:?}");
+        assert!(
+            !rows.iter().any(|r| r.contains('#')),
+            "the last frame is a full one"
+        );
+        assert!(app.pending.is_empty());
+    }
+
+    /// 514-16: a card arriving over an overlay at 11 rows or fewer leaves nothing behind: the
+    /// screen is the one a fresh terminal shows.
+    #[test]
+    fn a_card_over_an_overlay_leaves_no_cell_behind_in_short_terminals() {
+        let _g = events::display_test_lock();
+        for rows in 5..=14u16 {
+            let mut app = app_with(START);
+            app.input.set("/h");
+            let mut terminal = inline(TestBackend::new(80, rows));
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            after_frame(&mut terminal, &mut app).unwrap();
+            on_line(&mut app, APPROVAL, 200);
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            after_frame(&mut terminal, &mut app).unwrap();
+            let mut fresh = inline(TestBackend::new(80, rows));
+            fresh.draw(|f| draw(f, &mut app)).unwrap();
+            assert_eq!(grid(&terminal), grid(&fresh), "{rows} rows");
+        }
+    }
+
+    /// 514-8: the draft named on the panel's border is cut before it is escaped, so a huge
+    /// draft costs no more than a short one; the cut shows as an ellipsis.
+    #[test]
+    fn a_huge_draft_on_the_panel_border_is_cut_before_it_is_escaped() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        app.input.set(&"abc ".repeat(2_000_000));
+        ctrl(&mut app, 't', &mut w);
+        let mut terminal = Terminal::new(TestBackend::new(80, VIEWPORT_ROWS)).unwrap();
+        let before = std::time::Instant::now();
+        let rows = drawn(&mut terminal, &mut app);
+        let took = before.elapsed();
+        assert!(
+            rows[VIEWPORT_ROWS as usize - 2].contains("draft kept: abc abc"),
+            "{rows:?}"
+        );
+        assert!(rows[VIEWPORT_ROWS as usize - 2].contains('…'), "{rows:?}");
+        assert!(took < Duration::from_millis(50), "one frame took {took:?}");
     }
 
     /// Review r1, tester: the frame after the overlay changed (none, slash list, panel,
@@ -7985,7 +8312,6 @@ mod panel_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// The work folder of the reads is the last `--cwd` of the start arguments, as chela
     /// The start-up wiring: the reads get the work folder of the last `--cwd` and the chela
     /// resolved for it, canonical and absolute; a bare name is never what is stored, and a
     /// chela under that work folder leaves the tabs with no chela at all.
@@ -8033,6 +8359,18 @@ mod panel_tests {
         }
     }
 
+    /// 521-17: the session starts with the reads resolved before the child was started.
+    #[test]
+    fn the_session_starts_with_the_reads_it_was_given() {
+        let mut reads = ledger::Reads::default();
+        reads.bin = PathBuf::from("/resolved/chela");
+        reads.why = "kept";
+        let app = start_app(&Mode::Replay("file".into(), 0), reads);
+        assert_eq!(app.live.work.bin, PathBuf::from("/resolved/chela"));
+        assert_eq!(app.live.work.why, "kept");
+    }
+
+    /// The work folder of the reads is the last `--cwd` of the start arguments, as chela
     /// reads them; a flag with no value after it is none.
     #[test]
     fn last_value_is_the_last_pair_of_the_flag() {
