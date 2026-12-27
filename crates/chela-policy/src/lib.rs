@@ -830,13 +830,22 @@ pub mod process_registry {
             &mut |pgid, sig| match owner_of(pgid) {
                 Some(owner) if sig == libc::SIGTERM => owner.sweep_term(),
                 Some(owner) => owner.sweep_kill(),
-                None => signal_group(pgid, sig),
+                // ESRCH ends the sweep of this group without a `gone` poll.
+                None => signal_group(pgid, sig).inspect_err(|errno| {
+                    if *errno == libc::ESRCH {
+                        reap_leader_nohang(pgid);
+                    }
+                }),
             },
             &mut |pgid| match owner_of(pgid) {
                 Some(owner) => owner.sweep_gone(),
                 None => {
+                    // Probe, then reap: "gone" says the leader has exited, so this reap (or
+                    // an earlier one) collected it. The other order can leave it a zombie.
+                    let state = group_state(pgid);
+                    seam("sweep-probed");
                     reap_leader_nohang(pgid);
-                    group_state(pgid) == GroupState::Gone
+                    state == GroupState::Gone
                 }
             },
             &mut Instant::now,
@@ -1454,6 +1463,96 @@ pub mod process_registry {
             );
         }
 
+        /// Waits for our child `pid` to exit WITHOUT reaping it: it stays a zombie.
+        fn wait_zombie(pid: i32) {
+            // SAFETY: waitid on our own child; WNOWAIT leaves it unreaped.
+            let rc = unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                let id = pid as libc::id_t;
+                libc::waitid(libc::P_PID, id, &mut info, libc::WEXITED | libc::WNOWAIT)
+            };
+            assert_eq!(rc, 0);
+        }
+
+        /// Whether our child `pid` was already reaped (nothing is left to wait for).
+        fn already_reaped(pid: i32) -> bool {
+            // SAFETY: a non-blocking waitpid on a pid this test spawned.
+            let rc = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+            rc == -1 && last_errno() == libc::ECHILD
+        }
+
+        /// A TERM-ignoring leader of its own group that exits when its stdin gets a line; the
+        /// trap is installed when this returns.
+        #[allow(clippy::zombie_processes)] // the caller's sweep reaps it
+        fn spawn_term_ignoring_reader() -> std::process::Child {
+            use std::io::Read as _;
+            use std::os::unix::process::CommandExt as _;
+            let mut child = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(r#"trap "" TERM; echo r; read line"#)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .expect("spawn");
+            let mut ready = [0u8; 2];
+            let stdout = child.stdout.as_mut().unwrap();
+            stdout.read_exact(&mut ready).unwrap();
+            child
+        }
+
+        /// chela#372: a sweep that calls a group gone has reaped its leader, also when the
+        /// leader exits between the two steps of one `gone` poll (wait and liveness probe).
+        #[test]
+        fn sweep_reaps_a_leader_that_exits_between_wait_and_probe() {
+            use std::io::Write as _;
+            struct SeamReset;
+            impl Drop for SeamReset {
+                fn drop(&mut self) {
+                    set_seam_for_tests(None);
+                }
+            }
+            let _serial = serial();
+            let mut child = spawn_term_ignoring_reader();
+            let pgid = child.id() as i32;
+            let group = TrackedGroup::new(child.id()).expect("track");
+            let stdin = Mutex::new(child.stdin.take());
+            let _seam = SeamReset;
+            set_seam_for_tests(Some(Box::new(move |point| {
+                if point == "sweep-probed" {
+                    if let Some(mut stdin) = stdin.lock().unwrap().take() {
+                        stdin.write_all(b"go\n").unwrap();
+                        wait_zombie(pgid);
+                    }
+                }
+            })));
+            let failures = terminate_group_for_tests(pgid, Duration::from_secs(30));
+            drop(group);
+            let reaped = already_reaped(pgid);
+            let _ = child.wait();
+            assert!(failures.is_empty(), "{failures:?}");
+            assert!(reaped, "the sweep left its own zombie leader {pgid}");
+        }
+
+        /// chela#372: a leader that is a zombie before the sweep's first signal is reaped too
+        /// (macOS answers EPERM to that SIGTERM).
+        #[test]
+        fn sweep_reaps_a_leader_that_is_already_a_zombie() {
+            use std::io::Write as _;
+            let _serial = serial();
+            let mut child = spawn_term_ignoring_reader();
+            let pgid = child.id() as i32;
+            let group = TrackedGroup::new(child.id()).expect("track");
+            child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+            wait_zombie(pgid);
+            let failures = terminate_group_for_tests(pgid, Duration::from_secs(30));
+            drop(group);
+            let reaped = already_reaped(pgid);
+            let _ = child.wait();
+            assert!(failures.is_empty(), "{failures:?}");
+            assert!(reaped, "the sweep left its own zombie leader {pgid}");
+        }
+
         /// chela#372: a tracked group whose only member is its unreaped (zombie) leader is
         /// swept without a failure line: macOS answers EPERM for it, which is not a survivor.
         #[test]
@@ -1472,17 +1571,7 @@ pub mod process_registry {
                 let pgid = child.id() as i32;
                 let group = TrackedGroup::new(child.id()).expect("track");
                 child.stdin.take().unwrap().write_all(b"go\n").unwrap();
-                // SAFETY: waitid on our own child; WNOWAIT leaves the zombie unreaped.
-                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                let rc = unsafe {
-                    libc::waitid(
-                        libc::P_PID,
-                        pgid as libc::id_t,
-                        &mut info,
-                        libc::WEXITED | libc::WNOWAIT,
-                    )
-                };
-                assert_eq!(rc, 0);
+                wait_zombie(pgid);
                 let failures = if sweep == "term" {
                     terminate_group_for_tests(pgid, Duration::ZERO)
                 } else {

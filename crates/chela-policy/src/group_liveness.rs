@@ -4,11 +4,24 @@
 //! so a group whose only members are unreaped zombies (a container PID 1 that does not reap
 //! keeps them there) looks alive. macOS answers EPERM for a zombie-only group, the same errno
 //! as for a member this process may not signal, so "EPERM = gone" can hide a survivor. Both
-//! ambiguous answers are settled here by the member list: a group is gone only when every
-//! listed member has exited. A list that cannot be read keeps the group live.
+//! ambiguous answers are settled here by the member list: a group is gone only when the list
+//! shows at least one member and every one it shows has exited. A list that cannot be read,
+//! or that shows no member of a group `kill` just found, keeps the group live; a group that
+//! emptied in between answers ESRCH on the next poll.
 //!
-//! Stated limit: where the member list is unreadable (no `/proc`, a scan past its bound, or a
-//! unix other than Linux and macOS), a zombie-only group stays live. A sweep then waits its
+//! The list is a snapshot: its last running member can fork and exit before its own check,
+//! and the new child is not in the list. So macOS never asks the list when `kill` succeeds (a
+//! running member answered), and elsewhere two passes in a row must agree: what the first
+//! pass proved exited cannot fork before the second.
+//!
+//! Known limit: a chain that forks and exits inside both passes still reads as gone; on Linux,
+//! where the walk is in pid order, each miss also needs a child pid below the walk (pid wrap).
+//!
+//! Known limit: a list that hides only some members (Linux `hidepid=2`: a visible zombie of
+//! this user plus a running member of another uid) reads as all exited.
+//!
+//! Stated limit: where the member list is unreadable (no `/proc`, a denied list, a scan past its
+//! bound, or a unix other than Linux and macOS), a zombie-only group stays live. A sweep then waits its
 //! grace and its SIGKILL lands on the zombies (delivered, so no failure line): the cost is the
 //! wait, never a hidden survivor.
 
@@ -36,19 +49,26 @@ pub fn group_state(pgid: i32) -> GroupState {
     } else {
         io::Error::last_os_error().raw_os_error().unwrap_or(0)
     };
-    classify(errno, || members_all_exited(pgid))
+    classify(errno, KILL_FINDS_ZOMBIES, || members_all_exited(pgid))
 }
 
-/// The decision: ESRCH is gone; success or EPERM is gone only when `all_exited` proves it;
-/// every other errno is live.
-fn classify(errno: i32, all_exited: impl FnOnce() -> Option<bool>) -> GroupState {
-    match errno {
-        libc::ESRCH => GroupState::Gone,
-        0 | libc::EPERM => match all_exited() {
-            Some(true) => GroupState::Gone,
-            _ => GroupState::Live,
-        },
-        _ => GroupState::Live,
+/// Whether `kill(-pgid, 0)` succeeds for a zombie-only group. macOS answers EPERM there, so a
+/// success means a running member.
+const KILL_FINDS_ZOMBIES: bool = !cfg!(target_os = "macos");
+
+/// The decision: ESRCH is gone; EPERM, or a success that `finds_zombies`, is gone only when
+/// `all_exited` proves it twice in a row; every other answer is live.
+fn classify(
+    errno: i32,
+    finds_zombies: bool,
+    mut all_exited: impl FnMut() -> Option<bool>,
+) -> GroupState {
+    let ambiguous = errno == libc::EPERM || (errno == 0 && finds_zombies);
+    let mut proven = || all_exited() == Some(true);
+    if errno == libc::ESRCH || (ambiguous && proven() && proven()) {
+        GroupState::Gone
+    } else {
+        GroupState::Live
     }
 }
 
@@ -77,6 +97,8 @@ fn members_all_exited(pgid: i32) -> Option<bool> {
     if count >= CAP {
         return None; // possibly truncated
     }
+    // A failed call returns 0 too, so an empty list proves nothing.
+    let mut shown = false;
     let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdshortinfo>()).ok()?;
     for &pid in &pids[..count] {
         // SAFETY: a plain C struct; all-zero is a valid value.
@@ -92,14 +114,18 @@ fn members_all_exited(pgid: i32) -> Option<bool> {
             )
         };
         if got == size {
-            if info.pbsi_pgid == pgid as u32 && info.pbsi_status != libc::SZOMB {
+            if info.pbsi_pgid != pgid as u32 {
+                continue; // it left the group
+            }
+            if info.pbsi_status != libc::SZOMB {
                 return Some(false);
             }
         } else if got > 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
             return None;
         }
+        shown = true;
     }
-    Some(true)
+    shown.then_some(true)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
@@ -108,11 +134,12 @@ fn members_all_exited(_pgid: i32) -> Option<bool> {
 }
 
 /// Linux: whether every process under `root` (a `/proc`) in group `pgid` has exited. `None`
-/// when the list cannot be read whole: an unreadable root or entry, an unparsable `stat`, or
-/// a scan past [`PROC_SCAN_MAX_ENTRIES`].
+/// when the list cannot be read whole (an unreadable root or entry, an unparsable `stat`, a
+/// scan past [`PROC_SCAN_MAX_ENTRIES`]) or shows no member of the group.
 #[cfg(any(target_os = "linux", target_os = "android", test))]
 fn proc_members_all_exited(root: &std::path::Path, pgid: i32) -> Option<bool> {
     use std::io::Read as _;
+    let mut shown = false;
     for (seen, entry) in std::fs::read_dir(root).ok()?.enumerate() {
         if seen >= PROC_SCAN_MAX_ENTRIES {
             return None;
@@ -146,8 +173,9 @@ fn proc_members_all_exited(root: &std::path::Path, pgid: i32) -> Option<bool> {
         if !matches!(state, b'Z' | b'X' | b'x') || !single_task(&dir)? {
             return Some(false);
         }
+        shown = true;
     }
-    Some(true)
+    shown.then_some(true)
 }
 
 /// Whether `dir/task` lists one thread at most (read at most two entries).
@@ -199,15 +227,40 @@ mod tests {
 
     #[test]
     fn decision_table() {
-        let never = || -> Option<bool> { panic!("ESRCH needs no member list") };
-        assert_eq!(classify(libc::ESRCH, never), GroupState::Gone);
-        for errno in [0, libc::EPERM] {
-            assert_eq!(classify(errno, || Some(true)), GroupState::Gone, "{errno}");
-            assert_eq!(classify(errno, || Some(false)), GroupState::Live, "{errno}");
-            // Stated limit: an unreadable member list keeps the group live.
-            assert_eq!(classify(errno, || None), GroupState::Live, "{errno}");
+        let never = || -> Option<bool> { panic!("this answer needs no member list") };
+        for finds_zombies in [true, false] {
+            assert_eq!(
+                classify(libc::ESRCH, finds_zombies, never),
+                GroupState::Gone
+            );
+            assert_eq!(
+                classify(libc::EINVAL, finds_zombies, never),
+                GroupState::Live
+            );
         }
-        assert_eq!(classify(libc::EINVAL, || Some(true)), GroupState::Live);
+        // macOS: a zombie-only group answers EPERM, so a success is a running member.
+        assert_eq!(classify(0, false, never), GroupState::Live);
+        for (errno, finds_zombies) in [(0, true), (libc::EPERM, true), (libc::EPERM, false)] {
+            let state = |passes: [Option<bool>; 2]| {
+                let mut passes = passes.into_iter();
+                classify(errno, finds_zombies, || passes.next().expect("two passes"))
+            };
+            assert_eq!(state([Some(true), Some(true)]), GroupState::Gone, "{errno}");
+            // A child forked during the first pass shows up in the second.
+            assert_eq!(
+                state([Some(true), Some(false)]),
+                GroupState::Live,
+                "{errno}"
+            );
+            // Stated limit: an unknown member list keeps the group live.
+            assert_eq!(state([Some(true), None]), GroupState::Live, "{errno}");
+            assert_eq!(
+                state([Some(false), Some(true)]),
+                GroupState::Live,
+                "{errno}"
+            );
+            assert_eq!(state([None, Some(true)]), GroupState::Live, "{errno}");
+        }
         assert_eq!(group_state(1), GroupState::Live);
         assert_eq!(group_state(0), GroupState::Live);
     }
@@ -222,16 +275,55 @@ mod tests {
         add(&root, 101, "101 (a b) c)) Z 1 100 100 0", 1);
         std::fs::create_dir_all(root.join("self")).unwrap();
         assert_eq!(proc_members_all_exited(&root, 100), Some(true));
-        assert_eq!(proc_members_all_exited(&root, 4242), Some(true));
         assert_eq!(proc_members_all_exited(&root, 1), Some(false));
         add(&root, 200, "200 (threads) Z 1 200 200 0", 2);
         assert_eq!(proc_members_all_exited(&root, 200), Some(false));
         add(&root, 102, "102 (sleep) S 101 100 100 0", 1);
         assert_eq!(proc_members_all_exited(&root, 100), Some(false));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An unparsable entry makes the list unknown. Every other member is a zombie, so the
+    /// answer does not depend on the order `read_dir` yields them.
+    #[test]
+    fn proc_scan_with_an_unparsable_entry_is_unknown() {
+        let root = fake_proc("garbage");
+        add(&root, 100, "100 (sh) Z 1 100 100 0", 1);
         add(&root, 300, "garbage", 1);
         assert_eq!(proc_members_all_exited(&root, 100), None);
         assert_eq!(proc_members_all_exited(&root.join("missing"), 100), None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A `/proc` that shows no member of the group (another pid namespace, hidden or denied
+    /// entries, an empty root) proves nothing: `kill` had just found the group.
+    #[test]
+    fn proc_scan_that_shows_no_member_is_unknown() {
+        let root = fake_proc("absent");
+        assert_eq!(proc_members_all_exited(&root, 100), None);
+        add(&root, 1, "1 (init) S 0 1 1 0", 1);
+        assert_eq!(proc_members_all_exited(&root, 100), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The same rule on this OS's real member list: no process is in group `i32::MAX`. On
+    /// macOS that is the 0 a denied `proc_listpgrppids` returns as well.
+    #[test]
+    fn real_member_list_that_shows_no_member_is_unknown() {
+        assert_eq!(members_all_exited(i32::MAX), None);
+    }
+
+    /// The real member list shows an unreaped zombie, so a zombie-only group is still proven
+    /// exited now that an empty list is not.
+    #[test]
+    fn real_member_list_shows_an_unreaped_zombie() {
+        let mut child = spawn_reader(0);
+        let pgid = child.id() as i32;
+        let running = members_all_exited(pgid);
+        exit_unreaped(&mut child);
+        let zombie = members_all_exited(pgid);
+        child.wait().unwrap();
+        assert_eq!((running, zombie), (Some(false), Some(true)));
     }
 
     #[test]
@@ -311,6 +403,9 @@ mod tests {
         let pgid = child.id() as i32;
         assert_eq!(group_state(pgid), GroupState::Live);
         exit_unreaped(&mut child);
+        // SAFETY: signal 0 on this test's own group.
+        let found = unsafe { libc::kill(-pgid, 0) } == 0;
+        assert_eq!(found, KILL_FINDS_ZOMBIES);
         assert_eq!(group_state(pgid), GroupState::Gone);
         child.wait().unwrap();
         assert_eq!(group_state(pgid), GroupState::Gone);

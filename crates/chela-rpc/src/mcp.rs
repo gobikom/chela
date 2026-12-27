@@ -1484,15 +1484,17 @@ impl Drop for McpClient {
                         &[pid],
                         DROP_GRACE,
                         &mut signal_group,
-                        // Reap the leader first; chela#372: a group of zombies only is gone.
+                        // chela#372: a group of zombies only is gone. Probe, then reap, so a
+                        // group called gone has had its leader reaped.
                         // A failed reap is said once, not on every 20 ms poll.
                         &mut |p| {
+                            let state = group_state(p);
                             if let Err(error) = child.try_wait() {
                                 if !std::mem::replace(&mut wait_failed, true) {
                                     note(format!("try_wait during the drop sweep: {error}"));
                                 }
                             }
-                            group_state(p) == GroupState::Gone
+                            state == GroupState::Gone
                         },
                         &mut std::time::Instant::now,
                         &mut || std::thread::sleep(Duration::from_millis(20)),
