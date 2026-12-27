@@ -375,7 +375,13 @@ pub fn draw(f: &mut Frame, panel: &mut Panel, live: &Live, draft: &str, area: Re
     title.push((" ".repeat(panel.tab / (TABS.len() - 1)), dim));
     let mut block = Block::bordered().border_style(events::fg(Color::Cyan));
     if !draft.is_empty() {
-        let kept = format!(" draft kept: {} ", shown(draft));
+        // Only the head can show on the border: a huge draft is not escaped whole every frame.
+        let cut = draft
+            .char_indices()
+            .nth(4 * width)
+            .map_or(draft.len(), |(at, _)| at);
+        let more = events::glyph("…", "...").repeat(usize::from(cut < draft.len()));
+        let kept = format!(" draft kept: {}{more} ", shown(&draft[..cut]));
         block = block.title_bottom(Line::from(fit_spans(vec![(kept, dim)], width)));
     }
     let mut out: Vec<Line> = Vec::new();
