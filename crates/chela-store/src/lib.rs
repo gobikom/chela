@@ -24,7 +24,19 @@ pub struct ContentStore {
 
 impl ContentStore {
     pub fn open(data_dir: &Path) -> Self {
-        let store_dir = resolve_store_dir(data_dir);
+        let store_dir = match resolve_store_dir(data_dir) {
+            Ok(dir) => dir,
+            Err(e) => {
+                chela_transport::feprintln!("content-store: {e}");
+                return Self {
+                    db: None,
+                    store_dir: PathBuf::new(),
+                    blob_dir: PathBuf::new(),
+                    degraded: true,
+                    last_gc_unix: 0,
+                };
+            }
+        };
         let blob_dir = store_dir.join("blobs");
         let db_path = store_dir.join("content.db");
 
@@ -208,14 +220,17 @@ impl ContentStore {
     }
 }
 
-fn resolve_store_dir(data_dir: &Path) -> PathBuf {
+/// `$CHELA_STORE_DIR`, else `<chela home>/store`, else `<data_dir>/store`. The chela home
+/// comes from the one `CHELA_HOME` reader (chela#157): a relative one is refused, so the
+/// store never resolves against the cwd through it.
+fn resolve_store_dir(
+    data_dir: &Path,
+) -> std::result::Result<PathBuf, chela_transport::home::RelativeChelaHome> {
     if let Some(dir) = std::env::var_os("CHELA_STORE_DIR") {
-        return PathBuf::from(dir);
+        return Ok(PathBuf::from(dir));
     }
-    if let Some(home) = std::env::var_os("CHELA_HOME") {
-        return PathBuf::from(home).join("store");
-    }
-    data_dir.join("store")
+    let home = chela_transport::home::explicit_chela_home()?;
+    Ok(home.unwrap_or_else(|| data_dir.to_path_buf()).join("store"))
 }
 
 #[cfg(test)]
@@ -480,5 +495,52 @@ mod tests {
             store_dir.starts_with(&temp),
             "store escaped the test temp dir: {store_dir:?} is not under {temp:?}"
         );
+    }
+
+    /// chela#157: the store takes `CHELA_HOME` from the one reader. A relative value leaves the
+    /// store degraded and writes nothing in the cwd; an empty one means unset (`data_dir`).
+    #[test]
+    fn chela_home_comes_from_the_authority() {
+        for (case, home) in [("relative", "rel-home"), ("empty", "")] {
+            let cwd = tempfile::tempdir().unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::chela_home_authority_child",
+                    "--nocapture",
+                ])
+                .current_dir(cwd.path())
+                .env("CHELA_HOME", home)
+                .env_remove("CHELA_STORE_DIR")
+                .env("P157_STORE_CASE", case)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains(&format!("p157-case={case}")),
+                "{case}: {stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let left = std::fs::read_dir(cwd.path()).unwrap().count();
+            assert_eq!(left, 0, "{case}: the cwd must not be written");
+        }
+    }
+
+    /// Body of the test above; a no-op unless the parent set its case.
+    #[test]
+    fn chela_home_authority_child() {
+        let Some(case) = std::env::var_os("P157_STORE_CASE") else {
+            return;
+        };
+        println!("p157-case={}", case.to_string_lossy());
+        let data = tempfile::tempdir().unwrap();
+        let store = ContentStore::open(data.path());
+        if case == "relative" {
+            assert!(store.is_degraded());
+            assert_eq!(store.store_dir(), Path::new(""));
+        } else {
+            assert!(!store.is_degraded());
+            assert_eq!(store.store_dir(), data.path().join("store"));
+        }
     }
 }

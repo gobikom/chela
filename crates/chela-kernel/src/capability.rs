@@ -4773,6 +4773,19 @@ mod tests {
     /// build scripts and fixtures included, by path under `crates/`. capability.rs is read up
     /// to its test module only (chela#106): its code is scanned, its test fixtures are not.
     fn chela_env_reads() -> Vec<(String, String)> {
+        let mut keys = Vec::new();
+        for (rel, file) in rs_files() {
+            let mut src = std::fs::read_to_string(file).unwrap();
+            if rel == "chela-kernel/src/capability.rs" {
+                src = code_before_tests(&src);
+            }
+            keys.extend(chela_literals(&src).into_iter().map(|k| (rel.clone(), k)));
+        }
+        keys
+    }
+
+    /// Every `.rs` file under `crates/`, as (path under `crates/` with `/`, path).
+    fn rs_files() -> Vec<(String, PathBuf)> {
         fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
                 let path = entry.path();
@@ -4787,17 +4800,46 @@ mod tests {
         let mut files = Vec::new();
         walk(&crates, &mut files);
         assert!(files.len() > 50, "{}", crates.display());
-        let mut keys = Vec::new();
-        for file in &files {
-            let mut src = std::fs::read_to_string(file).unwrap();
-            if file.ends_with("chela-kernel/src/capability.rs") {
-                src = code_before_tests(&src);
-            }
-            let rel = file.strip_prefix(&crates).unwrap().to_string_lossy();
-            let rel = rel.replace('\\', "/");
-            keys.extend(chela_literals(&src).into_iter().map(|k| (rel.clone(), k)));
-        }
-        keys
+        let rel = |f: &Path| {
+            f.strip_prefix(&crates)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
+        files.into_iter().map(|f| (rel(&f), f)).collect()
+    }
+
+    /// chela#157: code outside a test module names `CHELA_HOME` only in the one reader
+    /// (chela-transport home.rs) and these reviewed sites (the env lists, a message, a presence
+    /// check and the TUI, owned by other open work). A new direct reader fails the drift test.
+    const HOME_SITES: [&str; 6] = [
+        "chela-kernel/src/capability.rs",
+        "chela-tools/src/file_ops.rs",
+        "chela-transport/src/home.rs",
+        "chela-tui/src/ledger.rs",
+        "chela-tui/src/main.rs",
+        "chela/src/main.rs",
+    ];
+
+    /// The files whose non-test code names `CHELA_HOME` ([`HOME_SITES`]).
+    fn home_sites() -> BTreeSet<String> {
+        let test_file = |rel: &str| rel.contains("/tests/") || rel.ends_with("tests.rs");
+        let named = |code: &str| {
+            code.contains("CHELA_HOME_ENV)")
+                || chela_literals(code).iter().any(|k| k == "CHELA_HOME")
+        };
+        (rs_files().into_iter())
+            .filter(|(rel, _)| !test_file(rel))
+            .filter(|(_, file)| {
+                let src = std::fs::read_to_string(file).unwrap().replace("\r\n", "\n");
+                named(
+                    src.split("\n#[cfg(test)]\nmod tests {")
+                        .next()
+                        .unwrap_or_default(),
+                )
+            })
+            .map(|(rel, _)| rel)
+            .collect()
     }
 
     /// capability.rs up to its test module (its code, not its fixtures).
@@ -4822,6 +4864,12 @@ mod tests {
     #[test]
     fn chela_env_read_drift_test() {
         check_drift(&chela_env_reads());
+        let want: BTreeSet<String> = HOME_SITES.map(String::from).into();
+        assert_eq!(
+            home_sites(),
+            want,
+            "read CHELA_HOME through chela_transport::home"
+        );
     }
 
     /// The drift rules over `(file, name)` pairs (panics naming the first broken rule).
