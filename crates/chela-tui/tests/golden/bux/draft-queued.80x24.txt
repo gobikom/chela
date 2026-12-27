@@ -18,7 +18,7 @@ Working on the first line.
 │                                                                              │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
-chela-tui · live · — · enter queue · esc cancel · ctrl+c×2 quit
+chela-tui · enter queue · esc cancel · alt+enter steer · /help · ctrl+c×2 quit
 
 
 
