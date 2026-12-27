@@ -2,7 +2,7 @@
 # image bytes (oldest dropped with a note the model reads), and a request refused for its images is retried once
 # without them so the session is not stuck. The estimate and the bound belong to the session and compaction code,
 # and the retry to the provider that builds the request, so none of it can move to an MCP server.
-# Measured with scripts/loc-gate.sh on main a9e8a66c plus this change: chela-context 13870 to 13961, chela-providers 13528 to 13617, total 143256 to 143436.
+# Measured with scripts/loc-gate.sh on main a9e8a66c plus this change: chela-context 13870 to 13961, chela-providers 13528 to 13619, total 143256 to 143438.
 [budgets]
 chela-context = 91
-chela-providers = 89
+chela-providers = 91

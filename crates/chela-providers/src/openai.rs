@@ -411,6 +411,10 @@ fn image_key(url: &str) -> u64 {
     hasher.finish()
 }
 
+fn parts(message: &OpenAIMessage) -> Option<&Vec<Value>> {
+    message.content.as_ref()?.as_array()
+}
+
 /// `request` without the images `refused` names, plus their keys; `None` when it names none.
 fn without_images(
     request: &OpenAIChatRequest,
@@ -418,7 +422,6 @@ fn without_images(
 ) -> Option<(OpenAIChatRequest, Vec<u64>)> {
     let url_of = |part: &Value| part["image_url"]["url"].as_str().map(str::to_string);
     let is_refused = |part: &Value| url_of(part).is_some_and(|url| refused(&url));
-    let parts = |message: &OpenAIMessage| message.content.as_ref()?.as_array();
     if !request
         .messages
         .iter()
