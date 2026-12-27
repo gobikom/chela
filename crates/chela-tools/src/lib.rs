@@ -15882,8 +15882,9 @@ mod parallel_read_tests {
     static FLIGHT_CHANGED: Condvar = Condvar::new();
     const RENDEZVOUS: usize = MAX_PARALLEL_READS;
 
-    /// Each read waits (bounded) until `RENDEZVOUS` reads have started. Sequentially no
-    /// second read ever starts, so the first one times out and the peak stays 1.
+    /// Each read waits (bounded, 1 s) until all `2 * RENDEZVOUS` reads have started. With the
+    /// cap only `RENDEZVOUS` can be in flight, so they wait out the bound and the peak is
+    /// exactly the cap; without a cap all of them meet; sequentially the peak stays 1.
     fn rendezvous(_: &Value) {
         let mut flight = FLIGHT.lock().unwrap_or_else(PoisonError::into_inner);
         flight.0 += 1;
@@ -15891,7 +15892,7 @@ mod parallel_read_tests {
         flight.1 = flight.1.max(flight.0);
         FLIGHT_CHANGED.notify_all();
         let (mut flight, _) = FLIGHT_CHANGED
-            .wait_timeout_while(flight, Duration::from_secs(10), |f| f.2 < RENDEZVOUS)
+            .wait_timeout_while(flight, Duration::from_secs(1), |f| f.2 < 2 * RENDEZVOUS)
             .unwrap_or_else(PoisonError::into_inner);
         flight.0 -= 1;
     }
