@@ -8,7 +8,7 @@
 //! Written fresh for chela#187. No upstream equivalent — Claude Code loads
 //! skills through a separate path that chela does not share.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 fn dirs_next_home() -> Option<PathBuf> {
@@ -44,12 +44,27 @@ pub struct SkillDef {
     pub file_path: PathBuf,
     /// Usage hint from frontmatter, e.g. `"<agent> \"<question>\""`.
     pub argument_hint: Option<String>,
+    /// How many directories above the working directory this skill was found in (0 = cwd).
+    pub dir_depth: usize,
+}
+
+/// chela#45: the syntax a skill name must have to be listed, toggled or stored in
+/// `disabled_skills`: a lowercase letter or digit first, then `[a-z0-9:_-]`, at most 64 bytes.
+#[must_use]
+pub fn valid_skill_name(name: &str) -> bool {
+    let alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let mut bytes = name.bytes();
+    name.len() <= 64
+        && bytes.next().is_some_and(alnum)
+        && bytes.all(|b| alnum(b) || matches!(b, b':' | b'_' | b'-'))
 }
 
 /// Registry of discovered skills, keyed by name.
 #[derive(Debug, Clone, Default)]
 pub struct SkillRegistry {
     skills: HashMap<String, SkillDef>,
+    /// chela#45: names removed by [`Self::without`], kept so a lookup can tell "disabled" from "unknown".
+    disabled: BTreeSet<String>,
 }
 
 impl SkillRegistry {
@@ -61,17 +76,43 @@ impl SkillRegistry {
     /// parent directories outside the workspace.
     #[must_use]
     pub fn discover(cwd: &Path) -> Self {
+        Self::discover_with(cwd, &mut |line| chela_transport::feprintln!("{line}"))
+    }
+
+    /// [`Self::discover`] with each unreadable-path warning handed to `warn` instead of stderr
+    /// (chela#45: `chela skills` prints no path).
+    #[must_use]
+    pub fn discover_with(cwd: &Path, warn: &mut dyn FnMut(String)) -> Self {
         let mut skills = HashMap::new();
         let root = find_project_root(cwd);
         let mut dir = Some(cwd as &Path);
+        let mut depth = 0;
         while let Some(current) = dir {
-            discover_in_dir(current, &mut skills, &root);
+            discover_in_dir(current, &mut skills, &root, depth, warn);
+            depth += 1;
             if current == root {
                 break;
             }
             dir = current.parent();
         }
-        Self { skills }
+        Self {
+            skills,
+            disabled: BTreeSet::new(),
+        }
+    }
+
+    /// chela#45: drop the named skills (a file stays untouched) and remember them.
+    #[must_use]
+    pub fn without(mut self, disabled: &BTreeSet<String>) -> Self {
+        self.skills.retain(|name, _| !disabled.contains(name));
+        self.disabled.clone_from(disabled);
+        self
+    }
+
+    /// chela#45: whether `name` was switched off by [`Self::without`].
+    #[must_use]
+    pub fn is_disabled(&self, name: &str) -> bool {
+        self.disabled.contains(name)
     }
 
     /// Look up a skill by name.
@@ -106,13 +147,7 @@ impl SkillRegistry {
         let entries = self
             .skill_names()
             .into_iter()
-            .filter(|name| {
-                let alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-                let mut bytes = name.bytes();
-                name.len() <= 64
-                    && bytes.next().is_some_and(alnum)
-                    && bytes.all(|b| alnum(b) || matches!(b, b':' | b'_' | b'-'))
-            })
+            .filter(|name| valid_skill_name(name))
             .map(|name| (name.to_owned(), self.skills[name].source))
             .collect();
         (self.len(), entries)
@@ -182,7 +217,13 @@ fn is_confined(path: &Path, root: &Path) -> bool {
 /// Uses `entry` API so that closer-to-cwd skills (discovered first) shadow
 /// identically-named skills found in parent directories. Skill files that
 /// resolve outside `root` (e.g. symlinks) are rejected.
-fn discover_in_dir(dir: &Path, skills: &mut HashMap<String, SkillDef>, root: &Path) {
+fn discover_in_dir(
+    dir: &Path,
+    skills: &mut HashMap<String, SkillDef>,
+    root: &Path,
+    dir_depth: usize,
+    warn: &mut dyn FnMut(String),
+) {
     // 1. .claude/commands/*.md — flat skills
     let commands_dir = dir.join(".claude").join("commands");
     if commands_dir.is_dir() {
@@ -194,13 +235,14 @@ fn discover_in_dir(dir: &Path, skills: &mut HashMap<String, SkillDef>, root: &Pa
                         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                             let name = stem.to_string();
                             skills.entry(name.clone()).or_insert_with(|| {
-                                let fm = read_frontmatter(&path);
+                                let fm = read_frontmatter(&path, warn);
                                 SkillDef {
                                     name,
                                     description: fm.description,
                                     file_path: path,
                                     source: SkillSource::ProjectCommands,
                                     argument_hint: fm.argument_hint,
+                                    dir_depth,
                                 }
                             });
                         }
@@ -223,13 +265,14 @@ fn discover_in_dir(dir: &Path, skills: &mut HashMap<String, SkillDef>, root: &Pa
                                         {
                                             let name = format!("{ns}:{stem}");
                                             skills.entry(name.clone()).or_insert_with(|| {
-                                                let fm = read_frontmatter(&sub_path);
+                                                let fm = read_frontmatter(&sub_path, warn);
                                                 SkillDef {
                                                     name,
                                                     description: fm.description,
                                                     file_path: sub_path,
                                                     source: SkillSource::ProjectCommands,
                                                     argument_hint: fm.argument_hint,
+                                                    dir_depth,
                                                 }
                                             });
                                         }
@@ -237,17 +280,14 @@ fn discover_in_dir(dir: &Path, skills: &mut HashMap<String, SkillDef>, root: &Pa
                                 }
                             }
                             Err(e) => {
-                                chela_transport::feprintln!(
-                                    "{}",
-                                    unreadable(&path, &format!(": {e}"))
-                                );
+                                warn(unreadable(&path, &format!(": {e}")));
                             }
                         }
                     }
                 }
             }
             Err(e) => {
-                chela_transport::feprintln!("{}", unreadable(&commands_dir, &format!(": {e}")));
+                warn(unreadable(&commands_dir, &format!(": {e}")));
             }
         }
     }
@@ -265,13 +305,14 @@ fn discover_in_dir(dir: &Path, skills: &mut HashMap<String, SkillDef>, root: &Pa
                             if let Some(dir_name) = path.file_name().and_then(|s| s.to_str()) {
                                 let name = dir_name.to_string();
                                 skills.entry(name.clone()).or_insert_with(|| {
-                                    let fm = read_frontmatter(&skill_file);
+                                    let fm = read_frontmatter(&skill_file, warn);
                                     SkillDef {
                                         name,
                                         description: fm.description,
                                         file_path: skill_file,
                                         source: SkillSource::ProjectSkills,
                                         argument_hint: fm.argument_hint,
+                                        dir_depth,
                                     }
                                 });
                             }
@@ -280,7 +321,7 @@ fn discover_in_dir(dir: &Path, skills: &mut HashMap<String, SkillDef>, root: &Pa
                 }
             }
             Err(e) => {
-                chela_transport::feprintln!("{}", unreadable(&skills_dir, &format!(": {e}")));
+                warn(unreadable(&skills_dir, &format!(": {e}")));
             }
         }
     }
@@ -309,14 +350,14 @@ struct SkillFrontmatter {
     argument_hint: Option<String>,
 }
 
-fn read_frontmatter(path: &Path) -> SkillFrontmatter {
+fn read_frontmatter(path: &Path, warn: &mut dyn FnMut(String)) -> SkillFrontmatter {
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
         Err(e) => {
-            chela_transport::feprintln!(
-                "{}",
-                unreadable(path, &format!(" for description ({e}); using default"))
-            );
+            warn(unreadable(
+                path,
+                &format!(" for description ({e}); using default"),
+            ));
             return SkillFrontmatter {
                 description: "A skill command.".to_string(),
                 argument_hint: None,
@@ -428,6 +469,74 @@ mod tests {
         fs::create_dir_all(sub.join(".git")).unwrap();
         assert_eq!(find_project_root(&sub), *dir);
         assert!(SkillRegistry::discover(&sub).skills.contains_key("plan"));
+    }
+
+    #[test]
+    fn without_removes_remembers_and_records_depth() {
+        let dir = test_dir("without");
+        let parent = dir.join(".claude/commands");
+        let sub = dir.join("sub");
+        let child = sub.join(".claude/commands");
+        fs::create_dir_all(&parent).unwrap();
+        fs::create_dir_all(&child).unwrap();
+        for (home, name) in [(&parent, "gone"), (&parent, "keep"), (&child, "near")] {
+            fs::write(
+                home.join(format!("{name}.md")),
+                "---\ndescription: d\n---\n",
+            )
+            .unwrap();
+        }
+        let registry = SkillRegistry::discover(&sub);
+        assert_eq!(registry.get("near").unwrap().dir_depth, 0);
+        assert_eq!(registry.get("keep").unwrap().dir_depth, 1);
+        assert!(!registry.is_disabled("gone"));
+        let off: BTreeSet<String> = ["gone".to_owned(), "never-there".to_owned()].into();
+        let registry = registry.without(&off);
+        assert!(registry.get("gone").is_none() && registry.is_disabled("gone"));
+        assert!(registry.is_disabled("never-there") && !registry.is_disabled("keep"));
+        assert_eq!(registry.skill_names(), ["keep", "near"]);
+        assert_eq!(registry.listing().0, 2);
+        assert!(registry.summaries().iter().all(|(name, _)| name != "gone"));
+    }
+
+    /// chela#45: `discover_with` hands each unreadable-path warning to the caller, and only there.
+    #[cfg(unix)]
+    #[test]
+    fn discover_with_reports_unreadable_dirs_to_the_callback() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("warn");
+        let commands = dir.join(".claude/commands");
+        fs::create_dir_all(&commands).unwrap();
+        fs::set_permissions(&commands, fs::Permissions::from_mode(0o000)).unwrap();
+        // Running as root reads the directory anyway: nothing to warn about.
+        let readable = fs::read_dir(&commands).is_ok();
+        let mut warnings = Vec::new();
+        let _ = SkillRegistry::discover_with(&dir, &mut |w| warnings.push(w));
+        fs::set_permissions(&commands, fs::Permissions::from_mode(0o755)).unwrap();
+        if !readable {
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].starts_with("[skills] warning: could not read "));
+        }
+    }
+
+    #[test]
+    fn valid_skill_name_shape() {
+        for ok in ["a", "0x", "prp-core:prp-plan", "a_b-c", &"a".repeat(64)] {
+            assert!(valid_skill_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "-a",
+            "_a",
+            ":a",
+            "A",
+            "a b",
+            "a.b",
+            "a/b",
+            &"a".repeat(65),
+        ] {
+            assert!(!valid_skill_name(bad), "{bad}");
+        }
     }
 
     #[test]

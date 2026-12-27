@@ -501,6 +501,14 @@ chela เชื่อถือ CA ตาม trust store ของระบบป
 ตั้ง `CHELA_CA_BUNDLE=/path/ca.pem` เพื่อ **เพิ่ม** root จากไฟล์ PEM (อ่านครั้งเดียวตอนเริ่ม; ค่าว่าง = ไม่ตั้ง) ไฟล์ที่ใช้ไม่ได้จะถูกข้ามพร้อมข้อความ `CHELA_CA_BUNDLE not used: <เหตุผล>` โดยไม่ขยายความเชื่อถือ
 เมื่อใบรับรองไม่น่าเชื่อถือ ข้อความจะขึ้นต้น `http error: error sending request` แล้วตามด้วย `untrusted TLS certificate (...)`
 
+### Network proxy (environment variables only)
+
+chela reaches a proxy only through environment variables, read by the HTTP client (reqwest) when a client is built: `HTTPS_PROXY` for `https://` URLs, `HTTP_PROXY` for `http://` URLs, `ALL_PROXY` for both when the specific one is unset, and `NO_PROXY` for hosts that skip the proxy (comma-separated names, domain suffixes and CIDR ranges, or `*`). The lowercase forms work too, and the uppercase one wins when both are set. While `REQUEST_METHOD` is set (a CGI environment) the HTTP client ignores all of these variables and connects directly. A proxy URL must be `http://` or `https://`; `socks5://` is not supported (the build has no SOCKS support). This holds for provider, `http_fetch` and MCP HTTP requests alike, and a child chela inherits the variables.
+
+There is **no system proxy and no PAC**: chela does not read the macOS Network settings, the Windows internet options, `networksetup`, or a PAC/WPAD script. On a network that needs one, export the variables in the shell that starts chela, for example `HTTPS_PROXY=http://proxy.example:3128 NO_PROXY=localhost,127.0.0.1,.corp.example chela ...`. A proxy that intercepts TLS also needs its root CA trusted (see above). Two requests ignore the variables on purpose and connect directly: the Grok usage lookup and `x_search`.
+
+chela อ่านค่า proxy จาก environment variable เท่านั้น: `HTTPS_PROXY` / `HTTP_PROXY` (และ `ALL_PROXY`) กับ `NO_PROXY` สำหรับโฮสต์ที่ไม่ผ่าน proxy (ตัวพิมพ์เล็กก็ใช้ได้) ไม่อ่าน system proxy ของ macOS/Windows และไม่รองรับ PAC; ถ้าเครือข่ายต้องใช้ proxy ให้ตั้งตัวแปรเองก่อนรัน chela
+
 ## Rate-limit retries and concurrency (chela#882, chela#907)
 
 A rate-limited response (HTTP 429, or z.ai's internal error 1302) is retried on
@@ -807,6 +815,29 @@ Keep secrets in `env`, not arguments, and keep config and backups private. Edits
 | 1 | `check` found an invalid server definition (E0); an `add --env-file` read failure (without `--env-file-id`) or parse failure. |
 | 2 | Invalid flags or configuration; the edit was refused, including a file-identity refusal. Token-file errors identify the path and cause (E11); values starting with `-` are invalid for `--command`, `--url`, and `--auth-token-file` (E13). |
 | 3 | Config path, lock, concurrent edit, or I/O failure. If directory sync fails after rename, the edit is committed but not confirmed durable: stderr says `config.json updated, but directory sync failed`. |
+
+## Skills on/off (`chela skills`, chela#45)
+
+`chela skills list [--json]` lists the skills found from the current directory (`.claude/commands` and
+`.claude/skills`, up to the repository root) with `enabled`, `source` (`project_commands` or
+`project_skills`) and `location` (`cwd` or `parent`), the built-in skills, and `disabled_unknown`
+(names on the list that no skill here carries). `chela skills disable NAME` and `enable NAME` switch
+one skill off or on; `--json` prints exactly one JSON line, and a failure prints
+`{"ok":false,"error":"<code>"}` plus one fixed stderr line, never a path or skill text.
+
+The switch is the top-level `disabled_skills` array in `config.json` (at most 256 names). It is **global
+by name**, not per project (JSON says `"scope":"global"`), and skill files are never edited. A disabled
+name is refused by the `skill` tool (`skill disabled: NAME`) and does not fall back to a built-in skill
+of the same name or alias (for example `prp-core:prp-plan`). A chela older than this key ignores it and
+keeps every skill on. Built-in skills cannot be disabled; `enable` removes a stale built-in entry from a
+hand-edited list. A skill whose name `list` hides (not a plain shape, or key-shaped) cannot be toggled.
+Running sessions are unaffected.
+
+| Exit | Codes |
+| --- | --- |
+| 1 | `not_found` (disable of a name not found here; enable of a name neither found nor listed), `not_toggleable`, `too_many` (the list already holds 256 names). |
+| 2 | `usage`, `invalid_name`. |
+| 3 | `invalid_config`, `config_locked`, `config_changed`, `io_error`, `home_unresolved`, `cwd_unresolved`. |
 
 ## Model registry (agent-devops#1348)
 

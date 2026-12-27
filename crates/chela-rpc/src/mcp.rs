@@ -255,6 +255,22 @@ impl McpClient {
     }
 }
 
+/// Held across each stdio server's spawn and its group registration (chela#372).
+static SPAWN_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The exit sweep for a process that is about to leave at once (`mcp test` on a signal):
+/// waits for a server spawn in progress to register its group, then runs
+/// `process_registry::terminate_all` (TERM, `grace`, KILL every tracked group; later
+/// registrations are refused and killed). Returns the sweep failures and the spawn gate:
+/// hold it until the process exits, so no stdio server starts after the sweep. Call only as
+/// the last act before exit.
+pub fn sweep_for_exit(grace: Duration) -> (Vec<String>, std::sync::MutexGuard<'static, ()>) {
+    let gate = SPAWN_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    (chela_policy::process_registry::terminate_all(grace), gate)
+}
+
 #[cfg(test)]
 thread_local! {
     /// Server spawns attempted on this thread (pre-spawn gate test).
@@ -328,19 +344,27 @@ impl StdioIo {
 
         #[cfg(test)]
         MCP_SPAWNS.with(|n| n.set(n.get() + 1));
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| McpError::Spawn(format!("failed to start '{command}': {e}")))?;
-
-        // Refused once shutdown has begun: the registration SIGKILLs the group, and the
-        // dropped `child` (kill_on_drop) reaps the leader.
-        let group = child
-            .id()
-            .ok_or_else(|| McpError::Spawn("server exited before it could be tracked".into()))
-            .and_then(|pid| {
-                chela_policy::process_registry::TrackedGroup::new(pid)
-                    .map_err(|e| McpError::Spawn(format!("failed to start '{command}': {e}")))
-            })?;
+        // chela#372: spawn and registration happen under `SPAWN_GATE`, which
+        // [`sweep_for_exit`] also takes, so an exit sweep never runs between them.
+        let (mut child, group) = {
+            let _gate = SPAWN_GATE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let child = cmd
+                .spawn()
+                .map_err(|e| McpError::Spawn(format!("failed to start '{command}': {e}")))?;
+            chela_policy::process_registry::seam("mcp-spawned");
+            // Refused once shutdown has begun: the registration SIGKILLs the group, and the
+            // dropped `child` (kill_on_drop) reaps the leader.
+            let group = child
+                .id()
+                .ok_or_else(|| McpError::Spawn("server exited before it could be tracked".into()))
+                .and_then(|pid| {
+                    chela_policy::process_registry::TrackedGroup::new(pid)
+                        .map_err(|e| McpError::Spawn(format!("failed to start '{command}': {e}")))
+                });
+            (child, group?)
+        };
 
         let child_stdin = child
             .stdin

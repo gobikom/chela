@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 
 const USAGE: &str = "Usage: chela mcp list [--json [--show-paths]] | add NAME [options] | remove NAME | check | enable NAME [--json] | disable NAME [--json] | test NAME [--json]\nadd file identity: --auth-token-file-id DEV:INO (with --auth-token-file) and --env-file-id DEV:INO (with --env-file), decimal st_dev:st_ino; every path component is opened without following symlinks and a non-regular file or an identity mismatch is refused (exit 2)";
 type Failure = (u8, String);
+/// The two messages `chela skills` maps to `config_locked` and `config_changed` (chela#45).
+pub(crate) const LOCKED: &str = "config.json is locked";
+pub(crate) const CHANGED: &str = "config.json changed during edit, nothing written";
 
 fn usage(message: &str) -> Failure {
     (2, message.into())
@@ -427,7 +430,7 @@ fn validate(home: &Path, value: &Value) -> Result<ChelaConfig, Failure> {
     Ok(config)
 }
 
-fn read_config(home: &Path) -> Result<ChelaConfig, Failure> {
+pub(crate) fn read_config(home: &Path) -> Result<ChelaConfig, Failure> {
     let snapshot = snapshot(&home.join("config.json")).map_err(snapshot_failure)?;
     let bytes = snapshot.as_ref().map_or(&[][..], |s| s.bytes.as_slice());
     validate(home, &parse_config(bytes)?)
@@ -640,9 +643,82 @@ fn list(home: &Path, as_json: bool, show_paths: bool) -> Result<(), Failure> {
     Ok(())
 }
 
+/// chela#372: a SIGTERM, SIGINT or SIGHUP during `mcp test` must not leave the connector's
+/// process group running. The three are blocked here, before the probe starts any thread
+/// (every later thread inherits the mask, and a child's mask is cleared at spawn), and one
+/// thread takes them with `sigwait`: it sweeps every tracked group (TERM, a grace, KILL) and
+/// leaves with the shell's `128 + signal` status. The sweep (`chela_rpc::sweep_for_exit`)
+/// first takes the lock the server spawn holds until its group is registered, so a signal
+/// between spawn and registration still reaches the connector. The exit status is decided by
+/// `EXIT_GATE`: the signal thread holds it from before the sweep to `_exit`, and `test_server`
+/// takes it before it reports, so a probe that failed because the sweep killed its connector
+/// waits for the `128 + signal` exit instead of racing it with its own status. A signal that
+/// comes after `test_server` took the gate stays blocked and the probe's own result is the
+/// status. If the mask cannot be set or the thread cannot start, the mask is restored and the
+/// probe does not run.
+fn sweep_on_signal() -> Result<(), String> {
+    watch_signals(|waiter| {
+        std::thread::Builder::new()
+            .name("mcp-test-signals".into())
+            .spawn(waiter)
+            .map(drop)
+    })
+}
+
+fn watch_signals(
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+) -> Result<(), String> {
+    // SAFETY: plain libc signal-set calls on local sets; the mask is changed before the
+    // thread below exists, so it is inherited by it and by every thread started later.
+    let (set, old, rc) = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        let mut old: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut set, sig);
+        }
+        let rc = libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old);
+        (set, old, rc)
+    };
+    if rc != 0 {
+        return Err(format!(
+            "cannot block signals: {}",
+            io::Error::from_raw_os_error(rc)
+        ));
+    }
+    let waiter = Box::new(move || {
+        let mut sig = 0;
+        // SAFETY: `set` is the blocked set above; `sigwait` only reads it.
+        if unsafe { libc::sigwait(&set, &mut sig) } == 0 {
+            let _gate = EXIT_GATE.lock();
+            let (failures, _spawn_gate) = chela_rpc::sweep_for_exit(SIGNAL_GRACE);
+            chela_policy::process_registry::report_sweep_failures(&failures);
+            // SAFETY: leaves at once, after the sweep, without running destructors.
+            unsafe { libc::_exit(128 + sig) }
+        }
+    });
+    spawn(waiter).map_err(|error| {
+        // SAFETY: restores the mask saved above on this thread.
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut()) };
+        format!("cannot start the signal thread: {error}")
+    })
+}
+
+const SIGNAL_GRACE: Duration = Duration::from_secs(2);
+static EXIT_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn test_server(name: &str, as_json: bool) -> u8 {
     let start = Instant::now();
-    let result = probe(name);
+    let result = match sweep_on_signal() {
+        // Without a working shutdown path the connector is not started.
+        Err(why) => {
+            eprintln!("mcp test: {why}; the server was not started");
+            Err("signal_setup_failed")
+        }
+        Ok(()) => probe(name),
+    };
+    // Held until the process exits; blocks for good if the signal thread got it first.
+    std::mem::forget(EXIT_GATE.lock());
     let status = result.as_ref().map_or_else(|status| *status, |_| "ok");
     let tool_count = result.ok();
     let elapsed_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
@@ -773,17 +849,74 @@ fn edit_in(
     let unknown = || (1, "error: unknown server".into());
     let add = matches!(action, Edit::Add(..));
     let unchanged = |op, e: io::Error| before_rename(op, &e, None);
-    if add {
-        fs::create_dir_all(home).map_err(|e| unchanged("create config directory", e))?;
-    } else if !home
-        .try_exists()
-        .map_err(|e| unchanged("stat config directory", e))?
+    if !add
+        && !home
+            .try_exists()
+            .map_err(|e| unchanged("stat config directory", e))?
     {
         return Err(if matches!(action, Edit::Toggle(_)) {
             unknown()
         } else {
             usage("server does not exist")
         });
+    }
+    edit_config_hooked(home, add, before_compare, |object| {
+        let servers = object
+            .entry("mcp_servers")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| usage("mcp_servers must be an object"))?;
+        match action {
+            Edit::Add(entry, replace) => {
+                if !replace && servers.contains_key(name) {
+                    return Err(usage("server already exists; pass --replace"));
+                }
+                servers.insert(name.into(), entry);
+            }
+            Edit::Remove => {
+                if servers.remove(name).is_none() {
+                    return Err(usage("server does not exist"));
+                }
+            }
+            Edit::Toggle(enabled) => {
+                let entry = servers.get_mut(name).ok_or_else(unknown)?;
+                let entry = entry
+                    .as_object_mut()
+                    .ok_or_else(|| (1, "error: invalid server config".into()))?;
+                let current = match entry.get("autoload") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::Bool(state)) => *state,
+                    Some(_) => return Err((1, "error: invalid server config".into())),
+                };
+                if current == enabled {
+                    return Ok(false);
+                }
+                entry.insert("autoload".into(), json!(enabled));
+            }
+        }
+        Ok(true)
+    })
+}
+
+/// chela#45: the shared config.json editor (lock, snapshot, re-check, backup, atomic write,
+/// directory sync). `mutate` edits the top-level object and returns whether it changed
+/// anything; an unchanged result is validated and written nowhere. Creates `home` if missing.
+pub(crate) fn edit_config(
+    home: &Path,
+    mutate: impl FnOnce(&mut serde_json::Map<String, Value>) -> Result<bool, Failure>,
+) -> Result<bool, Failure> {
+    edit_config_hooked(home, true, || {}, mutate)
+}
+
+pub(crate) fn edit_config_hooked(
+    home: &Path,
+    create_home: bool,
+    before_compare: impl FnOnce(),
+    mutate: impl FnOnce(&mut serde_json::Map<String, Value>) -> Result<bool, Failure>,
+) -> Result<bool, Failure> {
+    let unchanged = |op, e: io::Error| before_rename(op, &e, None);
+    if create_home {
+        fs::create_dir_all(home).map_err(|e| unchanged("create config directory", e))?;
     }
     let _lock = lock(home)?;
     let path = home.join("config.json");
@@ -792,39 +925,9 @@ fn edit_in(
     let object = value
         .as_object_mut()
         .ok_or_else(|| usage("config.json must be an object"))?;
-    let servers = object
-        .entry("mcp_servers")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or_else(|| usage("mcp_servers must be an object"))?;
-    match action {
-        Edit::Add(entry, replace) => {
-            if !replace && servers.contains_key(name) {
-                return Err(usage("server already exists; pass --replace"));
-            }
-            servers.insert(name.into(), entry);
-        }
-        Edit::Remove => {
-            if servers.remove(name).is_none() {
-                return Err(usage("server does not exist"));
-            }
-        }
-        Edit::Toggle(enabled) => {
-            let entry = servers.get_mut(name).ok_or_else(unknown)?;
-            let entry = entry
-                .as_object_mut()
-                .ok_or_else(|| (1, "error: invalid server config".into()))?;
-            let current = match entry.get("autoload") {
-                None | Some(Value::Null) => true,
-                Some(Value::Bool(state)) => *state,
-                Some(_) => return Err((1, "error: invalid server config".into())),
-            };
-            if current == enabled {
-                validate(home, &value)?;
-                return Ok(false);
-            }
-            entry.insert("autoload".into(), json!(enabled));
-        }
+    if !mutate(object)? {
+        validate(home, &value)?;
+        return Ok(false);
     }
     validate(home, &value)?;
     let backup = old
@@ -850,7 +953,7 @@ fn edit_in(
     before_compare();
     let now = snapshot(&path).map_err(|(_, e)| failed("re-verify before commit", e))?;
     if now.map(|s| s.stamp) != old.map(|s| s.stamp) {
-        return Err((3, "config.json changed during edit, nothing written".into()));
+        return Err((3, CHANGED.into()));
     }
     temp.persist(path)
         .map_err(|e| failed("rename temporary file", e.error))?;
@@ -895,7 +998,7 @@ fn lock(home: &Path) -> Result<File, Failure> {
             Err(std::fs::TryLockError::WouldBlock) => {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
-                    return Err((3, "config.json is locked".into()));
+                    return Err((3, LOCKED.into()));
                 }
                 std::thread::sleep(left.min(Duration::from_millis(25)));
             }
@@ -953,6 +1056,29 @@ fn backup(home: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// chela#372: when the signal thread cannot start, the mask goes back to what it was and
+    /// the caller gets an error (it then does not start the server). Runs on its own thread,
+    /// so the harness thread's mask is never touched.
+    #[test]
+    fn signal_watch_that_cannot_start_restores_the_mask() {
+        fn term_blocked() -> bool {
+            // SAFETY: reads this thread's signal mask into a local set.
+            unsafe {
+                let mut now: libc::sigset_t = std::mem::zeroed();
+                libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut now);
+                libc::sigismember(&now, libc::SIGTERM) == 1
+            }
+        }
+        std::thread::spawn(|| {
+            assert!(!term_blocked());
+            let error = watch_signals(|_| Err(io::Error::other("no thread"))).unwrap_err();
+            assert!(error.contains("cannot start the signal thread"), "{error}");
+            assert!(!term_blocked(), "the signal mask was left changed");
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn reverify_diagnostics_preserve_external_changes() {
@@ -1025,7 +1151,7 @@ mod tests {
             || {},
         )
         .unwrap_err();
-        assert_eq!(error, (3, "config.json is locked".into()));
+        assert_eq!(error, (3, LOCKED.into()));
         assert!(start.elapsed() >= Duration::from_secs(5));
         assert_eq!(fs::read_dir(home).unwrap().count(), 1);
     }

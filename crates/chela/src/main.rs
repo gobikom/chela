@@ -71,6 +71,7 @@ mod orchestrate_issues;
 mod orchestrate_repl;
 mod outcome;
 mod sessions;
+mod skills_cli;
 mod supervisor_cli;
 mod supervisor_pool;
 mod tasks_cli;
@@ -129,7 +130,7 @@ USAGE:
     chela msg list [--pending|--state S] [--limit N] [--all-cwd] [--json]
     chela msg show <id> [--all-cwd] [--json] | chela msg cancel <id> [--all-cwd]
     chela --self-test [--model ID] [--json]  # post-deploy smoke test — exit 0 = pass, 1 = fail (details on stderr; --json adds one JSON line on stdout)
-    chela mcp list|add|remove|check|enable|disable|test\n    chela help [topic]        # a short page, or one section: commands options auth tools exit-codes login-json all
+    chela mcp list|add|remove|check|enable|disable|test\n    chela skills list|enable|disable NAME [--json]  # per-name switch kept in config.json `disabled_skills` (global; older chela ignores it); skill files are never edited; a skill whose name `list` hides cannot be toggled\n    chela help [topic]        # a short page, or one section: commands options auth tools exit-codes login-json all
     chela doctor              # check sign-in, model and config (read-only; exit 0 = ready, 1 = not ready)
     chela --help | --version
 
@@ -606,6 +607,11 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
         // flock; it refuses off unix rather than editing a config without them.
         #[cfg(not(unix))]
         Ok(Cli::Mcp(_)) => refuse_unsupported_mode("mcp"),
+        #[cfg(unix)]
+        Ok(Cli::Skills(args)) => ProcessExitCode::from(skills_cli::run(&args)),
+        // chela#45: `chela skills` edits config.json with the same unix-only editor as `mcp`.
+        #[cfg(not(unix))]
+        Ok(Cli::Skills(_)) => refuse_unsupported_mode("skills"),
         Ok(Cli::OneShot(options)) => {
             let code = run_one_shot_bounded(options, recovery);
             // chela#1008: Linux takes a still-running background subagent down with
@@ -1200,6 +1206,7 @@ enum Cli {
     Msg(msg::MsgOptions),
     Store(StoreSubcommand),
     Mcp(Vec<String>),
+    Skills(Vec<String>),
     OneShot(OneShotOptions),
     Interactive(CommonOptions),
     Supervise(SuperviseCliOptions),
@@ -1258,6 +1265,9 @@ impl Cli {
         }
         if args[0] == "mcp" {
             return Ok(Self::Mcp(args[1..].to_vec()));
+        }
+        if args[0] == "skills" {
+            return Ok(Self::Skills(args[1..].to_vec()));
         }
         if args.iter().any(|a| a == "-h" || a == "--help") {
             if args[0] == "doctor" && args.len() == 2 {
@@ -4995,15 +5005,25 @@ struct ResolvedTools {
     allowed: BTreeSet<String>,
 }
 
+/// chela#45: the registry always reaches the tool, even with nothing left in it: its disabled
+/// set is what stops a built-in answering for a disabled name.
+fn attach_skill_registry(
+    executor: chela_tools::ChelaToolExecutor,
+    registry: SkillRegistry,
+) -> chela_tools::ChelaToolExecutor {
+    executor.with_skill_registry(registry)
+}
+
 #[rustfmt::skip] // compact: chela crate LOC budget
 fn resolve_tools(
     options: &CommonOptions,
     cwd: &std::path::Path,
     is_agent_model: bool,
     redactor: &chela_context::redactor::SecretRedactor,
+    disabled_skills: &BTreeSet<String>,
 ) -> ResolvedTools {
     let hermetic = options.hermetic.is_some();
-    let skill_registry = if hermetic { Default::default() } else { SkillRegistry::discover(cwd) };
+    let skill_registry = if hermetic { Default::default() } else { SkillRegistry::discover(cwd).without(disabled_skills) };
     let skill_spec = if is_agent_model || hermetic { None } else { chela_tools::skill_tool_spec(Some(&skill_registry), chela_kernel::builtin_skills::has_builtins()) };
     let grok_loaded = if is_agent_model || hermetic { Ok(None) } else { chela_providers::codex_auth_store::load_in(chela_providers::codex_auth_store::AuthStore::Grok, "default") };
     let (x_search_spec, x_search_note) = chela_tools::x_search::x_search_enabled(is_agent_model, hermetic, grok_loaded);
@@ -5043,7 +5063,7 @@ fn supervisor_subagent_context(
     let legacy = LegacyRoots::Exclude;
     let ResolvedConfinement { confinement, .. } = resolve_startup_confinement(&options, &config, legacy, secret_redactor)?;
     let (model, is_agent_model) = resolve_model_and_mode(&options, &config);
-    let ResolvedTools { agent_registry, allowed, .. } = resolve_tools(&options, cwd, is_agent_model, secret_redactor);
+    let ResolvedTools { agent_registry, allowed, .. } = resolve_tools(&options, cwd, is_agent_model, secret_redactor, &BTreeSet::new());
     let approval_tiers = approval_tiers_for(options.approval_parent_tools.as_ref(), options.approval_channel, config.tool_tiers());
     let chain = base_policy_chain(&options, &config, approval_tiers, selected_policy(policy_choice));
     let approval_tools = spawn_approval_tools(&allowed, &chain);
@@ -5425,7 +5445,7 @@ fn policy_flag(p: PolicyChoice) -> &'static str {
 /// the cut split (a `[REDACTED:label]` of the whole line whose `]` falls past the cut) is
 /// dropped, at any length; an author-typed `[REDACTED:` that never closes is the author's text
 /// and stays (chela#512).
-fn start_line(redactor: &chela_context::redactor::SecretRedactor, text: &str) -> String {
+pub(crate) fn start_line(redactor: &chela_context::redactor::SecretRedactor, text: &str) -> String {
     let safe = redactor.one_line_safe(text.lines().next().unwrap_or(""));
     let mut line: String = safe.chars().take(200).collect();
     let markers = safe.match_indices("[REDACTED:");
@@ -5478,11 +5498,11 @@ fn drop_zero_width(text: &str) -> String {
 /// (chela#512). Redaction is linear and runs on the WHOLE line (never a cut text), so the cost is
 /// bounded by skipping a description that no longer fits, not by cutting it first: measured in a
 /// release build, 40 lines of 50,000 characters (2 MB) take 0.67 s, against 6.9 s for 350.
-const START_TEXT_BUDGET: usize = 2_000_000;
+pub(crate) const START_TEXT_BUDGET: usize = 2_000_000;
 
 /// [`start_line`] against what is left of [`START_TEXT_BUDGET`]: a description whose first line
 /// no longer fits is left out (the name is still listed).
-fn start_line_within(
+pub(crate) fn start_line_within(
     redactor: &chela_context::redactor::SecretRedactor,
     text: &str,
     left: &mut usize,
@@ -5497,7 +5517,7 @@ fn start_line_within(
 
 /// The most skills `process_start` lists, and the most names the `[skills]` stderr line shows;
 /// `skill_count` is the whole count (chela#512).
-const START_SKILLS_MAX: usize = 200;
+pub(crate) const START_SKILLS_MAX: usize = 200;
 const SKILLS_STDERR_MAX: usize = 30;
 
 /// chela#466: a name `process_start` may carry. A HEURISTIC, fail-closed: a plain shape, no run
@@ -5506,7 +5526,7 @@ const SKILLS_STDERR_MAX: usize = 30;
 /// hold a digit or a mixed-case run: `sq0atp-`, `dckr_pat_` and key-shaped names with `-` or `_`
 /// break up their runs), and redaction leaves it as it is. Any other name is not listed at all;
 /// the skill or agent itself still works (chela#512).
-fn start_name(redactor: &chela_context::redactor::SecretRedactor, name: &str) -> bool {
+pub(crate) fn start_name(redactor: &chela_context::redactor::SecretRedactor, name: &str) -> bool {
     let mut bytes = name.bytes();
     let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.');
     let runs = || name.split(|c: char| !c.is_ascii_alphanumeric());
@@ -6930,7 +6950,13 @@ fn build_runtime_with_emitter(
         agent_registry,
         agent_spec,
         mut allowed,
-    } = resolve_tools(&options, &cwd, is_agent_model, &secret_redactor);
+    } = resolve_tools(
+        &options,
+        &cwd,
+        is_agent_model,
+        &secret_redactor,
+        config.disabled_skills(),
+    );
     // chela#347 (AC11) / chela#625: see resolve_tools.
     if !is_agent_model && !skill_registry.is_empty() {
         let names = skill_registry.skill_names().join(", ");
@@ -7321,12 +7347,9 @@ fn build_runtime_with_emitter(
                 .map(|def| (name.to_string(), def.file_path.clone()))
         })
         .collect();
-    // Attach skill registry to the executor (chela#187).
-    let executor = if !skill_registry.is_empty() {
-        executor.with_skill_registry(skill_registry)
-    } else {
-        executor
-    };
+    // Attach skill registry to the executor (chela#187), always: its disabled set must reach the
+    // tool even when every skill is disabled (chela#45), or a built-in would answer for the name.
+    let executor = attach_skill_registry(executor, skill_registry);
     // chela#309/#310: agent YAML directory for agent_list enrichment and
     // agent_send id→session resolution. CHELA_AGENTS_DIR overrides the
     // soul-orchestra default. A MISSING dir is the safe degradation, not an
@@ -13917,6 +13940,34 @@ mod tests {
             timeout_secs: 5,
             fail_mode: None,
         }
+    }
+
+    /// chela#45: the project's only skill is disabled, so the registry is empty; the skill tool
+    /// must still refuse its name (and its built-in alias) instead of serving the built-in.
+    #[test]
+    fn disabled_only_skill_is_refused_not_served_by_the_builtin() {
+        use chela_kernel::ToolExecutor as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let commands = dir.path().join(".claude/commands/prp-core");
+        std::fs::create_dir_all(&commands).expect("mkdir");
+        std::fs::write(dir.path().join(".git"), "gitdir: x\n").expect("git marker");
+        std::fs::write(commands.join("prp-plan.md"), "FS PLAN").expect("skill");
+        let off = std::collections::BTreeSet::from(["prp-core:prp-plan".to_string()]);
+        let registry = chela_kernel::SkillRegistry::discover(dir.path()).without(&off);
+        assert!(registry.is_empty());
+        let mut executor =
+            super::attach_skill_registry(chela_tools::ChelaToolExecutor::new(), registry);
+        let error = executor
+            .execute_call("c1", "skill", r#"{"skill":"prp-core:prp-plan"}"#)
+            .expect_err("a disabled skill is refused");
+        assert!(
+            error
+                .to_string()
+                .contains("skill disabled: prp-core:prp-plan"),
+            "{error}"
+        );
+        let plan = executor.execute_call("c2", "skill", r#"{"skill":"plan"}"#);
+        assert!(plan.is_ok(), "an enabled built-in still resolves");
     }
 
     #[test]
