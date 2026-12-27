@@ -79,6 +79,8 @@ use serde::{Deserialize, Serialize};
 
 #[path = "sandbox_macos.rs"]
 mod macos;
+#[cfg(unix)]
+pub(crate) use macos::probe_developer_dir;
 #[path = "sandbox_worktree.rs"]
 mod worktree;
 
