@@ -101,11 +101,15 @@ pub fn request(id: &str, json: &str) -> Request {
     let first = first.split_whitespace().collect::<Vec<_>>().join(" "); // no padding of theirs
     let (mut rows, mut sha) = (vec![first], None);
     if point == "irreversible" {
-        // The action is a name: no blank of it is drawn (a leading one would read as a continuation).
+        // The action is a name: no blank of it is drawn (a leading one would read as a continuation),
+        // and no `:` (it would end the name early) nor a leading `+` (ASCII mark of a next row).
         let action = text("action")?
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
+        let plus = action.starts_with('+') && ascii();
+        let action = action.replacen(':', &named(':', 1), usize::MAX);
+        let action = [action.clone(), named('+', 1) + &action[1..]][usize::from(plus)].clone();
         // #547: row 1 of a request is its command, as it runs: no run of blanks goes unnamed.
         rows.push(format!("  {action}: {}", blanks(&text("command")?)));
         if !g["approvable"].as_bool().ok_or_else(bad)? {
@@ -121,11 +125,18 @@ pub fn request(id: &str, json: &str) -> Request {
     [Ok((rows, (of.to_string(), sha))), Err(repeats.into())][usize::from(repeat)].clone()
 }
 
-/// #547: a command as drawn, each run of blanks that is two or more, or is first or last, named as
-/// an escaped char is (`⟨U+0020×9⟩`): padding cannot push a text of the command out of sight or
-/// onto a row alone, and no blank of it is dropped or merged. Only a lone inner blank is drawn.
-fn blanks(command: &str) -> String {
+/// #547: `n` of char `c` named as an escaped char is (`⟨U+0020×9⟩`; ASCII `<U+0020 x9>`).
+fn named(c: char, n: usize) -> String {
     let [open, times, close] = [["⟨", "×", "⟩"], ["<", " x", ">"]][usize::from(ascii())];
+    let times = [String::new(), format!("{times}{n}")][usize::from(n > 1)].clone();
+    format!("{open}U+{:04X}{times}{close}", c as u32)
+}
+
+/// #547: a command as drawn, each run of blanks that is two or more, or is first or last, named as
+/// an escaped char is (`named`): padding cannot push a text of the command out of sight or
+/// onto a row alone, and no blank of it is dropped or merged. Only a lone inner blank is drawn
+/// (`panel::hang` names it where a row breaks on it).
+fn blanks(command: &str) -> String {
     let (mut out, mut n) = (String::with_capacity(command.len()), 0);
     for (at, c) in command.chars().map(Some).chain([None]).enumerate() {
         if c == Some(' ') {
@@ -136,10 +147,7 @@ fn blanks(command: &str) -> String {
         match n {
             0 => {}
             1 if !edge => out.push(' '),
-            _ => out.push_str(&format!(
-                "{open}U+0020{}{close}",
-                [String::new(), format!("{times}{n}")][usize::from(n > 1)]
-            )),
+            _ => out.push_str(&named(' ', n)),
         }
         n = 0;
         out.extend(c);
@@ -367,8 +375,9 @@ pub fn child_env(
 pub struct Tab {
     pub reading: Option<JoinHandle<Answer>>,
     pub got: Option<(Instant, Answer)>,
-    /// #521: the rows of the last read that came, while the latest read failed: shown, never acted on.
-    pub kept: Option<Vec<Vec<String>>>,
+    /// #521: when and what the last good read gave, while the latest read failed (and it gave rows):
+    /// shown, with its age, never acted on.
+    pub kept: Option<(Instant, Vec<Vec<String>>)>,
     /// How many answers came: what is drawn from `got` is made again when it moves.
     pub reads: u64,
 }
@@ -515,7 +524,7 @@ impl Reads {
                 let got = tab.reading.take().and_then(|thread| thread.join().ok());
                 let got = got.unwrap_or(Err("the read broke off".into()));
                 tab.kept = match (got.is_err(), tab.got.take()) {
-                    (true, Some((_, Ok(rows)))) => Some(rows),
+                    (true, Some((at, Ok(rows)))) if !rows.is_empty() => Some((at, rows)),
                     (true, _) => tab.kept.take(),
                     _ => None,
                 };
@@ -659,7 +668,7 @@ pub(crate) mod tests {
             reads.tabs[0].reading = Builder::new().spawn(move || answer).ok();
             wait(&mut reads);
             (
-                reads.tabs[0].kept.as_ref().map(Vec::len),
+                reads.tabs[0].kept.as_ref().map(|kept| kept.1.len()),
                 reads.tabs[0].got.clone().unwrap().1,
             )
         };
@@ -671,8 +680,8 @@ pub(crate) mod tests {
         assert_eq!(come(Ok(Vec::new())), (None, Ok(Vec::new())));
         assert_eq!(
             come(Err("timed out".into())).0,
-            Some(0),
-            "the rows that were shown: none"
+            None,
+            "an empty list that was shown is not a list to keep"
         );
     }
 
@@ -2172,6 +2181,15 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
         );
         let got = request("4", &show("4", &irreversible("   "))).unwrap();
         assert_eq!(got.0[1], "  git_push: ⟨U+0020×3⟩");
+        // #547: an action cannot end its name early (`:`) nor, in ASCII, look like a next row (`+`).
+        let odd = irreversible("true").replace("git_push", "git_push: rm -rf /");
+        let got = request("4", &show("4", &odd)).unwrap();
+        assert_eq!(got.0[1], "  git_push⟨U+003A⟩ rm -rf /: true");
+        crate::events::set_ascii(true);
+        let odd = irreversible("true").replace("git_push", "+ x");
+        let got = request("4", &show("4", &odd)).unwrap();
+        crate::events::set_ascii(false);
+        assert_eq!(got.0[1], "  <U+002B> x: true");
         // No gate named: said so, the request is still whole.
         let none = gate("accept").replace(r#""gate-1""#, "null");
         let got = request("4", &show("4", &none)).unwrap();

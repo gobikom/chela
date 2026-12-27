@@ -9409,7 +9409,10 @@ else echo "did $2 $3"; fi"#;
                     let rows: Vec<String> = rows.iter().map(|r| r.trim_end().to_string()).collect();
                     let top = 3; // #547: the red row may be on the border, the question from here
                     let whole = asked(&app).unwrap().2;
-                    let all = inner(&rows, top..8).replace('⎿', ""); // #547: the mark of a wrapped row
+                    // #547: the mark of a wrapped row, and a blank a row break hides, are not text of the command.
+                    let all = inner(&rows, top..8)
+                        .replace('⎿', "")
+                        .replace("⟨U+0020⟩", "");
                     if whole {
                         assert!(all.ends_with(&text.replace(' ', "")), "{width}: {rows:?}");
                         assert!(!all.contains('…') && width >= need, "{width}: {rows:?}");
@@ -9569,6 +9572,11 @@ else echo "did $2 $3"; fi"#;
             format!("+ {fake}  + x"),
             format!("⟨U+0020×9⟩{fake}<U+0020 x9>"),
             "\u{e0041}\u{200b}\u{202e}\u{ad}\u{0}x".to_string(),
+            "rm -rf /tmp/k ".repeat(7) + "/home/ข้อมูล สำรอง",
+            "rm -rf /tmp/k ".repeat(7) + "/home/ข้อมูลสำรอง",
+            "word ".repeat(40).trim_end().to_string(),
+            "ก้ำ ".repeat(40).trim_end().to_string(),
+            format!("{} {fake} 日本 語", "y".repeat(60)),
         ];
         let (mut cases, mut marked) = (0, 0);
         for ascii in [false, true] {
@@ -9609,15 +9617,28 @@ else echo "did $2 $3"; fi"#;
                             (0, _) => row.strip_prefix("  git_push: "),
                             (_, text) => text,
                         };
-                        held.push_str(text.unwrap_or_else(|| panic!("{what}")));
+                        // #547: a row is as drawn: it never starts with a blank and, once its
+                        // padding is cut, never ends with one that is not named.
+                        let text = text.unwrap_or_else(|| panic!("{what}"));
+                        assert!(at == 0 || !text.starts_with(' '), "{what}");
+                        held.push_str(text.trim_end());
                         marked += usize::from(at > 0);
                     }
                     // The painter draws sara am as nikhahit and sara aa (`fit_spans`): the same text.
-                    let spaceless =
-                        |text: &str| text.replace(' ', "").replace("\u{e4d}\u{e32}", "\u{e33}");
+                    // Blanks are kept: a blank that a row break hides is named, and it is a blank here.
+                    // Independent of `blanks`: no two blanks, none first or last, are in what is drawn.
+                    assert!(
+                        !held.contains("  ") && !held.starts_with(' ') && !held.ends_with(' '),
+                        "{what}"
+                    );
+                    let blank = events::glyph("⟨U+0020⟩", "<U+0020>");
+                    let norm = |text: &str| {
+                        let text = text.replace("\u{e4d}\u{e32}", "\u{e33}");
+                        text.replace(blank, " ")
+                    };
                     assert_eq!(
-                        spaceless(&held),
-                        spaceless(want.strip_prefix("  git_push: ").unwrap()),
+                        norm(&held),
+                        norm(want.strip_prefix("  git_push: ").unwrap()),
                         "{what}"
                     );
                 }
@@ -9627,6 +9648,45 @@ else echo "did $2 $3"; fi"#;
         assert!(
             cases > 150 && marked > 20,
             "{cases} cases, {marked} marked rows"
+        );
+    }
+
+    /// #547: two commands that differ by one blank are never drawn the same, also where the blank
+    /// is at a row break (there it is named, or the break would hide it).
+    #[test]
+    fn a_blank_at_a_row_break_is_not_hidden() {
+        let _g = events::display_test_lock();
+        let (mut whole, mut named) = (0, 0);
+        for ascii in [false, true] {
+            events::set_ascii(ascii);
+            for width in 60..=130 {
+                let draw = |command: &str| {
+                    let mut app = app_with(START);
+                    approve_asked(&mut app, &ledger::tests::irreversible(command));
+                    let mut terminal =
+                        Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
+                    let rows = drawn(&mut terminal, &mut app);
+                    (asked(&app).unwrap().2, rows)
+                };
+                let k = "rm -rf /tmp/k ".repeat(7);
+                let (a, b) = (
+                    draw(&format!("{k}/home/ข้อมูล สำรอง")),
+                    draw(&format!("{k}/home/ข้อมูลสำรอง")),
+                );
+                let both = a.0 && b.0;
+                whole += usize::from(both);
+                named += usize::from(both && a.1.iter().any(|row| row.contains("U+0020>")));
+                assert!(
+                    !both || a.1 != b.1,
+                    "ascii {ascii}, width {width}: {:#?}",
+                    a.1
+                );
+            }
+        }
+        events::set_ascii(false);
+        assert!(
+            whole > 100 && named > 0,
+            "{whole} drawn whole, {named} with a named blank"
         );
     }
 

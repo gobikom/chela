@@ -130,7 +130,7 @@ fn work_rows(read: &ledger::Tab, hidden: usize, cut: bool) -> Vec<Row> {
     let row = |cells: &[String]| cells.iter().enumerate().map(cell).collect();
     // #521: a failed read keeps the rows of the one before it on screen.
     let items = read.got.iter().flat_map(|got| got.1.iter().flatten());
-    let items = items.chain(read.kept.iter().flatten());
+    let items = items.chain(read.kept.iter().flat_map(|kept| &kept.1));
     let items = items.map(|cells| &cells[..cells.len().saturating_sub(hidden)]); // not `ids`
     table(items.map(row).collect(), cut)
 }
@@ -162,6 +162,8 @@ fn heading_on(tab: usize, read: &ledger::Tab, width: usize, unix: bool) -> Strin
         Ok(ledger::MAX_ROWS) => format!("{}, the most shown", ledger::MAX_ROWS),
         Ok(n) => n.to_string(),
     };
+    // #521: of a failed read, the age of the rows that are shown, not of the failure.
+    let at = read.kept.as_ref().map_or(at, |kept| &kept.0);
     let (dot, age) = (events::glyph("·", "-"), at.elapsed().as_secs());
     let why = got
         .as_ref()
@@ -242,13 +244,33 @@ fn fold(text: &str, first: usize, rest: usize) -> Vec<String> {
 /// #547: `text` in rows of `width`, the first as it is, each next one led by `lead` (four cells).
 /// The command's `lead` is `  ⎿ ` (ASCII `  + `): a wrapped row of it is seen as one, and is no new
 /// row nor a row of the request's own text (`    `). Typed in a text, `⎿` is escaped: only the UI draws it.
-fn hang(text: &str, width: usize, lead: &str) -> Vec<String> {
-    let mut rows = fold(text, width, width.saturating_sub(4)).into_iter();
-    let first = rows.next();
-    first
-        .into_iter()
-        .chain(rows.map(|row| format!("{lead}{row}")))
-        .collect()
+/// A `command`'s blank at the end or start of a row is named (`⟨U+0020⟩`), or it would not be seen.
+fn hang(text: &str, width: usize, lead: &str, command: bool) -> Vec<String> {
+    let blank = events::glyph("⟨U+0020⟩", "<U+0020>");
+    for slack in [0, 2 * cells(blank)] {
+        let room = |at: usize| width.saturating_sub(slack + 4 * usize::from(at > 0));
+        let mut rows = fold(text, room(0), room(1));
+        for at in 1..rows.len().min(usize::from(command) * rows.len()) {
+            if let Some(head) = rows[at - 1].strip_suffix(' ') {
+                rows[at - 1] = format!("{head}{blank}");
+            }
+            if let Some(tail) = rows[at].strip_prefix(' ') {
+                rows[at] = format!("{blank}{tail}");
+            }
+        }
+        let fits = rows
+            .iter()
+            .enumerate()
+            .all(|(at, row)| cells(row) <= room(at) + slack);
+        if fits || slack > 0 {
+            let next = rows.split_off(1);
+            return rows
+                .into_iter()
+                .chain(next.into_iter().map(|row| format!("{lead}{row}")))
+                .collect();
+        }
+    }
+    unreachable!()
 }
 
 impl Panel {
@@ -398,8 +420,13 @@ pub fn draw(f: &mut Frame, panel: &mut Panel, live: &Live, draft: &str, area: Re
                 let mark = format!("  {} ", events::glyph("⎿", "+"));
                 let run = fold(&ask.remove(0).0, width, width).into_iter();
                 for (at, row) in rows.iter().enumerate() {
-                    let mut rows =
-                        hang(row, width, ["    ", &mark[..]][usize::from(at == 1)]).into_iter();
+                    let mut rows = hang(
+                        row,
+                        width,
+                        ["    ", &mark[..]][usize::from(at == 1)],
+                        at == 1,
+                    )
+                    .into_iter();
                     ask.push((rows.next().unwrap_or_default(), Style::new()));
                     ask.extend(rows.map(|r| (r, Style::new())));
                 }
@@ -823,7 +850,10 @@ mod tests {
     fn a_failed_read_keeps_its_rows_and_off_unix_the_mcp_tab_says_it_is_not_available() {
         let _g = events::display_test_lock();
         let mut live = work_live();
-        live.work.tabs[0].kept = ledger::parse(0, ledger::tests::TASKS).ok();
+        let long_ago = std::time::Instant::now() - std::time::Duration::from_secs(120);
+        live.work.tabs[0].kept = ledger::parse(0, ledger::tests::TASKS)
+            .ok()
+            .map(|rows| (long_ago, rows));
         answer(&mut live, 0, Err("timed out".into()));
         let mut panel = Panel {
             tab: TASKS,
@@ -834,6 +864,13 @@ mod tests {
         let head = heading(TASKS, &live.work.tabs[0], 200);
         assert!(head.contains("not read, the last list is shown"), "{head}");
         assert!(head.ends_with("timed out"), "{head}");
+        assert!(
+            head.contains("as of 12"),
+            "the age of the rows shown, not of the failure: {head}"
+        );
+        live.work.tabs[0].kept = None;
+        let head = heading(TASKS, &live.work.tabs[0], 200);
+        assert!(!head.contains("last list"), "no rows are shown: {head}");
         assert_eq!(read(TASKS, &live).count(), 0, "no row of it is acted on");
         let mcp = &live.work.tabs[1];
         let off = "configured MCP servers: not available on this system";
