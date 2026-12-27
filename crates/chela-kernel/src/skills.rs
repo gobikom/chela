@@ -299,7 +299,12 @@ fn discover_in_dir(
             Ok(entries) => {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if path.is_dir() {
+                    // chela#45: `skills import` stages in `.chela-import-*`; a leftover is no skill.
+                    let staged = entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".chela-import-");
+                    if path.is_dir() && !staged {
                         let skill_file = path.join("SKILL.md");
                         if skill_file.is_file() && is_confined(&skill_file, root) {
                             if let Some(dir_name) = path.file_name().and_then(|s| s.to_str()) {
@@ -649,6 +654,19 @@ mod tests {
         assert_eq!(registry.len(), 1);
         let skill = registry.get("dataviz").unwrap();
         assert_eq!(skill.description, "Data visualization guide");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_leftover_import_staging_dir_is_not_a_skill() {
+        let dir = test_dir("staged");
+        for name in [".chela-import-abc123", "real"] {
+            let package = dir.join(".claude/skills").join(name);
+            fs::create_dir_all(&package).unwrap();
+            fs::write(package.join("SKILL.md"), "# S").unwrap();
+        }
+        let registry = SkillRegistry::discover(&dir);
+        assert_eq!(registry.skill_names(), ["real"]);
         let _ = fs::remove_dir_all(&dir);
     }
 
