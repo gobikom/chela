@@ -618,6 +618,17 @@ pub fn is_pattern_label(label: &str) -> bool {
     PATTERNS.iter().any(|(_, l)| *l == label)
 }
 
+/// chela#541: the length of the `[REDACTED:<label>]` mark `text` starts with, when the label is
+/// one this code writes: a pattern label, `unaligned`, or a name `known` holds (a registered
+/// value's). Any other bracketed text is plain text.
+#[must_use]
+pub fn genuine_marker_len(text: &str, known: &dyn Fn(&str) -> bool) -> Option<usize> {
+    let label = text.strip_prefix("[REDACTED:")?;
+    let len = label.find(']')?;
+    let label = &label[..len];
+    (is_pattern_label(label) || label == "unaligned" || known(label)).then_some(len + 11)
+}
+
 /// chela#1371: whether `label` is a shape the redactor can write between `[REDACTED:` and
 /// `]`, so a display cut keeps it whole. A label is a pattern label or a secret key; keys
 /// are not charset-validated (`parse_dotenv_line` trims only), so `.`, `/`, spaces, `[`, a
@@ -3290,6 +3301,14 @@ pub fn spans_by_alignment(original: &str, out: &str, extra: Vec<Span>) -> (Vec<S
     spans.retain(|s| s.range.end <= out.len());
     added.retain(|s| s.range.end <= out.len());
     (spans, added)
+}
+
+/// chela#541: [`scrub_one_line`] of `text`, also masking `spans` (ranges of `text`) placed on
+/// the line by origin: the union of both views. A span that cannot be placed masks the line.
+#[must_use]
+pub fn scrub_one_line_union(text: &str, spans: Vec<Span>) -> String {
+    let line = scrub_one_line(text);
+    replace_spans(&line, spans_by_alignment(text, &line, spans).0)
 }
 
 /// [`spans_by_alignment`] of one span set.

@@ -1314,9 +1314,18 @@ When a provider error line reads `<provider> returned <status>: <body>` and the 
 object with a message (`error.message`, `detail` or `message`), the terminal and the `error`
 event show that message in place of the body (`codex returned 400 Bad Request: <message>`): the
 first 300 characters, then `…` if it is longer. The message is taken from the line after it was
-redacted, so it shows nothing the whole line did not show. The line is shown whole, as before,
-when the body is not such JSON (plain text, HTML, a body cut short at 64 KiB) or when the
-message is spelled with JSON escapes (`\"`, `\n`, `\u…`). The text that retry and compaction
+masked, so it shows nothing the whole line did not show; a cut that falls in a `[REDACTED:…]`
+mark keeps the mark whole, then ` …`. The line is shown whole, as before, when the body is not
+such JSON (plain text, HTML, a body cut short at 64 KiB) or when the message's own string is
+spelled with JSON escapes (`\"`, `\n`, `\u…`). The line is masked once for the credential scrub,
+the registered-secret redaction and the JSON-escaped spelling (`sk\u002dant…`, a key split by an
+escaped zero-width space, a registered value written as `\u…` escapes), and the terminal line
+shows the same text as the `error` event. The early stderr line (before the terminal is set
+up) and a credit refusal's `error` event are not shortened, as before; the credit event now
+masks registered secrets too. Each of these texts is checked against the text the release
+before this one showed on the same output: when the new one would show any run of characters
+the old one did not, that output shows the old text, with the JSON-escaped spellings masked on
+it. The text that retry and compaction
 decisions read is the whole body in every case. A line longer than 4,000 characters (a very
 large body) is cut after redaction to its first 3,500 characters, a count of what was left out
 and its last 500 characters, and a provider status with no name (`529`) or an empty body reads
