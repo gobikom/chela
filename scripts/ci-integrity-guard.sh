@@ -26,6 +26,8 @@
 # `loc-budget.d/` fragments (still open), and makes cap lowering, fragment consolidation and the
 # test-baseline sync visible on the PR. Judged from the merge-base: its lines must be a subsequence
 # of the head's lines, byte for byte (raw blobs, no diff driver or attribute involved).
+# An added line may not be a TOML table header (first non-blank character `[`): a second
+# `[budgets]` or `[test_loc_baseline]` inserted above the real one would shadow its rows.
 #
 # Same security model as gate-rules-guard.sh:
 #   - `pull_request_target` so the PR cannot neuter the guard in its own diff.
@@ -207,7 +209,7 @@ git_ro() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
 # problem. A path whose case fold names an append-only file but is not that exact path is always
 # a problem: a case-insensitive checkout writes it onto the real file.
 append_only_problem() {
-  local p=$1 f g mb modes side dels
+  local p=$1 f g mb modes side dels hdr res
   fold_path "$p"; f=$FOLDED
   for g in "${APPEND_ONLY_FILES[@]}"; do
     fold_path "$g"
@@ -225,11 +227,18 @@ append_only_problem() {
     for side in base head; do
       tr -d '\000' < "$LIST.$side" | cmp -s - "$LIST.$side" || { echo "$g holds a NUL byte ($side)"; return 0; }
     done
-    dels=$(awk 'FILENAME == ARGV[1] { b[++nb] = $0; next }
-                p < nb && ("" $0) == ("" b[p + 1]) { p++ }
-                END { print (p < nb ? p + 1 : 0) }' "$LIST.base" "$LIST.head" 2>/dev/null) || dels=""
-    case $dels in '' | *[!0-9]*) echo "cannot compare the two sides of $g"; return 0 ;; esac
+    # An added line (a head line the greedy match did not take) must not be a TOML table header:
+    # a line whose first non-blank character is `[` (#8 r613f M1). An inserted second `[budgets]` or
+    # `[test_loc_baseline]` above the real one would shadow every row below it with no deleted line.
+    res=$(awk 'FILENAME == ARGV[1] { b[++nb] = $0; next }
+               p < nb && ("" $0) == ("" b[p + 1]) { p++; next }
+               !hdr && $0 ~ /^[ \t\r\f\v]*\[/ { hdr = FNR }
+               END { print (p < nb ? p + 1 : 0) " " (hdr ? hdr : 0) }' "$LIST.base" "$LIST.head" 2>/dev/null) || res=""
+    case $res in [0-9]*' '[0-9]*) ;; *) echo "cannot compare the two sides of $g"; return 0 ;; esac
+    dels=${res%% *} hdr=${res#* }
+    case $dels$hdr in *[!0-9]*) echo "cannot compare the two sides of $g"; return 0 ;; esac
     [ "$dels" -eq 0 ] || { echo "$g: line $dels of the merge-base is deleted or edited (it is append-only)"; return 0; }
+    [ "$hdr" -eq 0 ] || { echo "$g: added line $hdr is a table header (only rows and comments may be added unlabelled)"; return 0; }
     return 1
   done
   return 1
@@ -269,7 +278,7 @@ fi
 echo "CI-INTEGRITY-GUARD FAIL: this PR changes CI infrastructure (${GUARDED_DIRS[*]} or guarded gate files) without the '$LABEL' label:"
 printf '    %q\n' "${MATCHED[@]}"
 if [ "${#APPEND_ONLY_WHY[@]}" -gt 0 ]; then
-  echo "  Append-only (chela#8): a PR may add lines to ${APPEND_ONLY_FILES[*]}, not delete or edit them:"
+  echo "  Append-only (chela#8): a PR may add rows and comments to ${APPEND_ONLY_FILES[*]}, not delete or edit lines or add a table header:"
   printf '    %s\n' "${APPEND_ONLY_WHY[@]}"
   echo "  Raise a cap with a loc-budget.d/ fragment instead; lowering a cap or consolidating needs the label."
 fi

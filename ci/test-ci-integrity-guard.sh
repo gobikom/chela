@@ -303,7 +303,7 @@ for g in "$GATE" "$REPO/scripts/gate-rules-guard.sh"; do
   grep -qx 'export LC_ALL=C' "$g" || fail "$g does not pin LC_ALL=C"
 done
 
-# 8d. chela#8: loc-budget.toml is append-only for an unlabelled PR. New lines anywhere pass;
+# 8d. chela#8: loc-budget.toml is append-only for an unlabelled PR. New lines (no table header) pass;
 # deleting or editing a line, deleting the file, a type or mode change and a case variant are
 # rejected and named; the label lets an edit through; loc-budget.d/ fragments stay open.
 LB=loc-budget.toml
@@ -320,6 +320,17 @@ lb_commit feat/lb-insert 'NR == 47 { print "# inserted by the self-test" } { pri
 expect_ok "a line inserted in the middle of $LB"
 lb_commit feat/lb-dup-insert 'NR == 47 { print } { print }'
 expect_ok "a copy of an existing line inserted next to it (a minimal diff has no deletion)"
+# An added table header shadows the rows below it with no deleted line (r613f M1): refused
+# unlabelled, whatever the name or indent; a labelled one passes; a plain row append still passes.
+lb_commit feat/lb-hdr-budgets 'NR == 46 { print "[budgets]"; print "cig-shadow = 999999" } { print }'
+expect_reject "a second [budgets] inserted above the real one" "is a table header"
+lb_commit feat/lb-hdr-baseline 'NR == 46 { print "[test_loc_baseline]" } { print }'
+expect_reject "a second [test_loc_baseline] inserted above [budgets]" "is a table header"
+lb_commit feat/lb-hdr-new '{ print } END { print "  [cig-new-table] # self-test" }'
+expect_reject "a new table header appended" "is a table header"
+out=$(HAS_LABEL=true "$GATE" "$BASE" HEAD 2>&1) || fail "guard rejected a labelled table header in $LB: $out"
+lb_commit feat/lb-row-append '{ print } END { print "cig-new-crate = 10" }'
+expect_ok "a row appended to $LB"
 lb_commit feat/lb-edit 'NR == ROW { sub(/= [0-9]+/, "= 999999") } { print }'
 expect_reject "an edited row of $LB" "$LB"
 grep -qF 'append-only' <<<"$REJECT_OUT" || fail "an edited $LB was rejected without the append-only reason: $REJECT_OUT"
