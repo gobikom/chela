@@ -2508,7 +2508,13 @@ mod tests {
         SecretRedactor::new(&HashMap::from([
             value("K", CUT_VALUE),
             value("S", "short-one"),
+            value("L", &long_value()),
         ]))
+    }
+
+    /// A fake secret longer than a line.
+    fn long_value() -> String {
+        format!("Q{}", "k7-".repeat(300))
     }
 
     fn shows_a_secret(shown: &str) -> bool {
@@ -2542,6 +2548,7 @@ mod tests {
             across("\u{200d}", value),
             across("\u{301}", token),
             across("\\u200b", value),
+            across("\u{200d}", long_value().split_at(600)),
             blob.clone(),
             format!("start here {}", "word ".repeat(40_000)),
         ];
@@ -2559,7 +2566,7 @@ mod tests {
             assert_eq!(out.matches("do [REDACTED:K] now").count(), 2, "{out}");
             assert_eq!(
                 out.matches("(prompt too long to preview)").count(),
-                7,
+                8,
                 "{out}"
             );
             assert!(out.contains("start here word"), "{out}");
@@ -2617,7 +2624,10 @@ mod tests {
         ] {
             for at in 1..CUT_VALUE.len() {
                 let run = unit.repeat(CAP / unit.len());
-                check(&format!("{}{run}{}", &CUT_VALUE[..at], &CUT_VALUE[at..]));
+                let split = format!("{}{run}{}", &CUT_VALUE[..at], &CUT_VALUE[at..]);
+                check(&split);
+                // Words before it, still inside the shown line.
+                check(&format!("{}{split}", "word ".repeat(40)));
                 check(&format!(
                     "  {}{run}{} word",
                     &CUT_VALUE[..at],
