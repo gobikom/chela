@@ -1639,6 +1639,10 @@ mod tests {
             json!({"command": "a\rb"}),
             json!({"command": "a\u{1b}[2Jb"}),
             json!({"command": "a\u{2028}b"}),
+            // Enter would be refused for these, also with nothing changed.
+            json!({"command": "echo caf\u{e9}"}),
+            json!({"command": "echo \u{1F600}"}),
+            json!({"command": "echo ok\nls \u{202E}txt"}),
             json!({"command": "curl -H [REDACTED:github-token] u"}),
             json!({"command": "curl [REDACTED] u"}),
             json!({"command": 7}),

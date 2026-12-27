@@ -89,6 +89,14 @@ impl Wire {
     }
 }
 
+/// Whether a line may start with `/name`, and so whether the `/` list offers it: a skill, or a
+/// command that has a frame or is answered on screen.
+pub fn offered(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(name, "model" | "stop" | "help" | "exit" | "quit")
+        || !MORE.contains(&&*lower) && !slash::COMMANDS.iter().any(|(command, _)| *command == lower)
+}
+
 /// The frame for one line the user sent, or why there is none. `STOP` and `/stop` cancel, as in
 /// the plain chat; any other chela command has no frame. A draft of several lines is a prompt.
 pub fn frame_for(text: &str, skills: &[Listed]) -> Result<Value> {
@@ -108,13 +116,10 @@ pub fn frame_for(text: &str, skills: &[Listed]) -> Result<Value> {
     if name == "model" {
         return Err(Error::other("/model needs a model name here"));
     }
-    let lower = name.to_ascii_lowercase();
     if !rest.is_empty() && matches!(name, "stop" | "help" | "exit" | "quit") {
         return Err(Error::other(format!("/{name} takes no argument")));
     }
-    if word.is_some() && MORE.contains(&&*lower)
-        || slash::COMMANDS.iter().any(|(command, _)| *command == lower)
-    {
+    if word.is_some() && !offered(name) {
         return Err(Error::other(format!("/{name} {NOT_HERE}")));
     }
     if skills.iter().any(|(skill, ..)| skill == name) {

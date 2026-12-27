@@ -2,6 +2,7 @@
 //! (chela#651 P1b, AC-649-K). With `--answer-approvals` the body is signed and sent through
 //! `wire`; in the default mode nothing is sent.
 
+use crate::thai_words::action_display;
 use serde_json::{json, Value};
 
 /// Tool names whose `command` a person may edit. The wire `approval_request` event carries no
@@ -71,12 +72,12 @@ pub fn count_markers(s: &str) -> usize {
 /// The command in an action, which chela writes as `<tool>: <input as JSON>`. chela puts an
 /// edited command into that same input, so its other fields stay. `None`, so no edit, when the
 /// action does not read that way or holds a `[REDACTED` mark, or when the box cannot hold the
-/// command as it is (a tab, a hidden character).
+/// command as it is (a tab, a hidden character, an `é`): enter would be refused.
 fn command_of(tool: &str, action: &str) -> Option<String> {
     let input = action.strip_prefix(tool)?.strip_prefix(": ")?;
     let input: Value = serde_json::from_str(input).ok()?;
     let command = input["command"].as_str()?;
-    let whole = crate::events::sanitize(command.to_string()) == command;
+    let whole = command.split('\n').all(|l| action_display(l) == l);
     (whole && !action.contains("[REDACTED")).then(|| command.to_string())
 }
 

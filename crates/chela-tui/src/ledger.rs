@@ -856,8 +856,8 @@ pub(crate) mod tests {
         assert_eq!(LIMITS, (1024 * 1024, Duration::from_secs(5)));
     }
 
-    /// A missing chela is one error; on every system.
-    #[cfg(unix)] // off unix the panel starts no chela to read from
+    /// A missing chela is one error.
+    #[cfg(unix)] // off unix the MCP tab, which it also reads, starts no read
     #[test]
     fn missing_chela_is_an_error_not_a_panic() {
         let up = "../".repeat(std::env::current_dir().unwrap().components().count());

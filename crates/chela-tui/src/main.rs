@@ -114,6 +114,10 @@ fn help_rows(boxed: bool, wired: bool, width: u16) -> Vec<String> {
             } else {
                 row.to_string()
             };
+            // The channel has no queue strip and no steer.
+            let bare = wired && (row.contains("queue") || row.contains("steers"));
+            let row = row.split(" (").next().filter(|_| bare).unwrap_or(&row);
+            let row = row.replace("shift/alt", if wired { "shift" } else { "shift/alt" });
             // A row with a key column hangs under its text; one without hangs under its own indent.
             let lead = row.len() - row.trim_start().len();
             let gap = row.trim_start().find("  ").map(|i| lead + i);
@@ -142,6 +146,8 @@ const ARM_DELAY: Duration = Duration::from_millis(300);
 /// and after the last key or paste: longer than the gap between two keys of a slow typist
 /// (about 0.5 s), so a line being typed when the card appears does not answer it.
 const QUIET: Duration = Duration::from_millis(750);
+/// How long input behind a card key may take to arrive for the key to count as part of it.
+const MORE_WAIT: Duration = Duration::from_millis(50);
 const QUIET_FIRST: &str =
     "this card takes a key only after a short pause in typing: read it, then press the key again";
 
@@ -480,6 +486,8 @@ struct App {
     notice_card: Option<ApprovalKey>,
     /// When the last key or paste came (`QUIET`).
     last_key: Option<Instant>,
+    /// Input waits behind the key that is handled now (`on_event`).
+    more_input: bool,
     /// chela#1013: lines sent and waiting, as chela reports them (`input_events` only).
     queue: queue::InputQueue,
     /// The ctrl+c that cancelled the running turn; a second one within
@@ -599,6 +607,7 @@ fn start_app(mode: &Mode, work: ledger::Reads) -> App {
         last_notice: None,
         notice_card: None,
         last_key: None,
+        more_input: false,
         queue: queue::InputQueue::default(),
         last_ctrl_c: None,
         paste_unconfirmed: false,
@@ -676,6 +685,10 @@ fn setup(mode: &Mode, wire: Option<std::io::Result<wire::Wire>>) -> Setup {
 }
 
 impl Setup {
+    fn spawn(&self, bin: &str, tx: Sender<Msg>) -> std::io::Result<Option<Spawned>> {
+        spawn_source(&self.mode, bin, tx, self.wire.as_ref())
+    }
+
     fn app(self, work: ledger::Reads) -> App {
         let mut app = start_app(&self.mode, work);
         app.wire = self.wire;
@@ -724,7 +737,7 @@ fn run(mode: Mode, answers: bool) -> std::io::Result<()> {
     let work = work_reads(&mode, &bin, std::env::var_os("PATH"));
     signals::install(); // before there is a child to leave behind
     let first = setup(&mode, answers.then(wire::Wire::open));
-    let mut child = spawn_source(&first.mode, &bin, tx, first.wire.as_ref())?;
+    let mut child = first.spawn(&bin, tx)?;
     let mut terminal = ratatui::init_with_options(TerminalOptions {
         viewport: Viewport::Inline(VIEWPORT_ROWS),
     });
@@ -857,16 +870,34 @@ fn event_loop(
         if signals::pending().is_some() {
             quit(app); // #619: TERM or HUP leaves as a quit does; the signal cut `ready` short
         } else if ready? {
-            match event::read()? {
-                Event::Key(k) if k.kind == KeyEventKind::Press => {
-                    on_key(k, app, stdin.as_deref_mut().map(|w| w as &mut dyn Write))?
-                }
-                Event::Paste(p) => on_paste(app, &p),
-                _ => {}
-            }
+            let more = || event::poll(MORE_WAIT).unwrap_or(true);
+            let out = stdin.as_deref_mut().map(|w| w as &mut dyn Write);
+            on_event(event::read()?, app, more, out)?;
         }
     }
     finish(terminal, app, rx)
+}
+
+/// One event of the terminal. Over a card, and for enter in an edit, `more` says whether input
+/// waits behind the key: keys held up by a stalled link or screen were typed without a pause.
+fn on_event(
+    event: Event,
+    app: &mut App,
+    more: impl FnOnce() -> bool,
+    stdin: Option<&mut dyn Write>,
+) -> std::io::Result<()> {
+    match event {
+        Event::Key(k) if k.kind == KeyEventKind::Press => {
+            let card = app.live.pending_approval.as_ref();
+            let card = card.filter(|_| app.wire.is_some());
+            let answers = card.is_some_and(|card| card.editing == (k.code == KeyCode::Enter));
+            app.more_input = answers && more();
+            on_key(k, app, stdin)?;
+        }
+        Event::Paste(p) => on_paste(app, &p),
+        _ => {}
+    }
+    Ok(())
 }
 
 /// After a frame: a changed overlay is drawn again in full (`repaint`), no other frame is.
@@ -1103,8 +1134,8 @@ fn on_start(app: &mut App) {
 /// texts stay listed as early lines until chela starts).
 fn settle_legacy(app: &mut App) {
     let n = app.queue.forget_sent();
-    if n > 0 {
-        app.live.busy = true;
+    if n > 0 && app.wire.is_none() {
+        app.live.busy = true; // chela#471: a framed line set it when sent, and `/stop` does not
     }
     app.pending.append(&mut app.deferred);
 }
@@ -1337,7 +1368,9 @@ fn key_text(k: &KeyEvent) -> Option<String> {
 /// selected row; a plain Enter does only after Up or Down chose one, else it sends the
 /// draft as typed. Nothing is written to chela here.
 fn on_slash_key(k: KeyEvent, app: &mut App) -> bool {
-    let found = app.slash.open(app.input.text(), &app.live.skills);
+    let found = app
+        .slash
+        .open(app.input.text(), &app.live.skills, app.wire.is_some());
     let at = app.slash.selected;
     let Some(item) = found.get(at) else {
         return false;
@@ -1463,6 +1496,23 @@ fn on_card_key(
         .pending_approval
         .as_ref()
         .is_some_and(|a| a.editing);
+    let answers = match k.code {
+        KeyCode::Enter => editing,
+        code => !editing && matches!(code, KeyCode::Char(_)),
+    };
+    if app.wire.is_some() && answers {
+        if !k.modifiers.difference(KeyModifiers::SHIFT).is_empty() {
+            return Ok(()); // a chord answers nothing
+        }
+        // A card that does not fit is never armed; it can only be denied.
+        let drawn = app.card_shown.as_ref().map(|(_, at)| *at);
+        let quiet = |at: Instant| at.elapsed() >= QUIET;
+        let read = editing || drawn.map_or(!app.card_fits, quiet);
+        if app.more_input || !last.is_none_or(quiet) || !read {
+            notice(app, QUIET_FIRST);
+            return Ok(());
+        }
+    }
     if editing {
         if matches!(k.code, KeyCode::Esc | KeyCode::Char(_) | KeyCode::Backspace) {
             // A changed edit, or leaving it, is a new act: its refusal shows again.
@@ -1525,20 +1575,6 @@ fn on_card_key(
         (Some((key, at)), Some(appr)) => *key == approval_key(appr) && at.elapsed() >= ARM_DELAY,
         _ => false,
     };
-    if app.wire.is_some() && matches!(k.code, KeyCode::Char(_)) {
-        if k.modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
-            return Ok(()); // a chord answers nothing
-        }
-        // A card that does not fit is never armed; it can only be denied.
-        let drawn = app.card_shown.as_ref().map(|(_, at)| *at);
-        let quiet = |at: Instant| at.elapsed() >= QUIET;
-        if !last.is_none_or(quiet) || !drawn.map_or(!fits, quiet) {
-            notice(app, QUIET_FIRST);
-            return Ok(());
-        }
-    }
     let malformed = app
         .live
         .pending_approval
@@ -1567,7 +1603,7 @@ fn on_card_key(
         // `e` on an action the card cannot edit says so, instead of a hint to press it
         // again or nothing at all (#983 R3 Low).
         KeyCode::Char('e') if !editable => {
-            let what = "this action cannot be edited here: allow (y/a) or deny (n/d)";
+            let what = "only a shell command the box can show as it is can be edited: allow (y) or deny (n/d)";
             // y/a wait for the card to fit, so the size comes first (#983 R4).
             let why = match (fits, app.refusal.as_deref()) {
                 (false, Some(size)) => format!("{size}; once it fits: {what}"),
@@ -1606,7 +1642,10 @@ fn on_card_key(
             }
         }
         KeyCode::Char('n') | KeyCode::Char('d') => send_approval_answer(app, "deny", None, stdin),
-        KeyCode::Esc if app.wire.is_some() && !app.closed => notice(app, CARD_WAITS),
+        KeyCode::Esc if app.wire.is_some() && !app.closed => {
+            let deny = deny_only.is_some() || !malformed.is_empty();
+            notice(app, [CARD_WAITS, DENY_WAITS][usize::from(deny)]);
+        }
         KeyCode::Esc => {
             if let Some(appr) = app.live.pending_approval.take() {
                 app.pending.push(vec![Span::styled(
@@ -1625,6 +1664,7 @@ fn on_card_key(
 
 /// chela#471: Esc on a card chela waits on neither allows nor denies, and the card stays.
 const CARD_WAITS: &str = "chela waits for your answer: y to allow, n or d to deny";
+const DENY_WAITS: &str = "chela waits for your answer: n or d to deny";
 
 /// The card's keys in the default mode, where no answer is written.
 #[cfg(test)]
@@ -1924,7 +1964,9 @@ fn draw(f: &mut Frame, app: &mut App) {
     app.short_told &= short;
     let work = app.panel.is_some();
     app.slash.hidden = card || short || work;
-    let found = app.slash.open(app.input.text(), &app.live.skills);
+    let found = app
+        .slash
+        .open(app.input.text(), &app.live.skills, app.wire.is_some());
     app.slash.shown = !found.is_empty();
     let (list_height, input_height) = match (card, work, app.slash.shown) {
         (true, ..) => (0, APPROVAL_CARD_HEIGHT),
@@ -2774,6 +2816,7 @@ mod approval_card_tests {
             last_notice: None,
             notice_card: None,
             last_key: None,
+            more_input: false,
             queue: queue::InputQueue::default(),
             last_ctrl_c: None,
             paste_unconfirmed: false,
@@ -2804,6 +2847,15 @@ mod approval_card_tests {
     /// A card for `command` with the action chela builds for it.
     pub(super) fn app_with_command(command: &str) -> App {
         app_with_pending(&bash_action(command))
+    }
+
+    /// An open edit that holds `text`, as when it was typed there.
+    fn app_editing(text: &str) -> App {
+        let mut app = app_with_command("echo ok");
+        on_approval_key(KeyEvent::from(KeyCode::Char('e')), &mut app).unwrap();
+        assert!(app.live.pending_approval.as_ref().unwrap().editing);
+        app.input.set(text);
+        app
     }
 
     pub(super) fn bash_action(command: &str) -> String {
@@ -3731,11 +3783,14 @@ mod approval_card_tests {
                     .collect();
                 assert!(rows.iter().any(|r| r.contains(escape)), "{rows:?}");
 
+                // `e` does not open it; typed or pasted into an edit, Enter refuses it.
                 on_approval_key(
                     KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
                     &mut app,
                 )
                 .unwrap();
+                assert!(!app.live.pending_approval.as_ref().unwrap().editing);
+                let mut app = app_editing(&action);
                 let text = rendered_text_at(&mut app, 200, VIEWPORT_ROWS);
                 assert!(!app.card_fits, "{text}");
                 assert!(text.contains("cannot show"), "{text}");
@@ -3763,12 +3818,7 @@ mod approval_card_tests {
                 ("echo ก\u{E4D}\u{E32}", true),
                 ("echo ก\u{E4D}\u{E49}\u{E32}", true),
             ] {
-                let mut app = app_with_command(action);
-                on_approval_key(
-                    KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
-                    &mut app,
-                )
-                .unwrap();
+                let mut app = app_editing(action);
                 let text = rendered_text_at(&mut app, 60, VIEWPORT_ROWS);
                 assert_eq!(!app.card_fits, refused, "{action:?}: {text}");
                 if refused {
@@ -3792,11 +3842,7 @@ mod approval_card_tests {
             let mut app = app_with_command(&action);
             let text = rendered_text_at(&mut app, 60, VIEWPORT_ROWS);
             assert!(text.contains("ก⟨U+0E34⟩⟨U+0E33⟩"), "{text}");
-            on_approval_key(
-                KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
-                &mut app,
-            )
-            .unwrap();
+            let mut app = app_editing(&action);
             let text = rendered_text_at(&mut app, 60, VIEWPORT_ROWS);
             assert!(!app.card_fits && text.contains("cannot show"), "{text}");
             on_approval_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut app).unwrap();
@@ -3809,21 +3855,11 @@ mod approval_card_tests {
             );
             // A lone sara am has no consonant to sit on: it is escaped (#969), so the
             // edit is refused before any width is measured.
-            let mut app = app_with_command(&format!("\u{E33}{}; rm -rf ~", "a".repeat(39)));
-            on_approval_key(
-                KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
-                &mut app,
-            )
-            .unwrap();
+            let mut app = app_editing(&format!("\u{E33}{}; rm -rf ~", "a".repeat(39)));
             let text = rendered_text_at(&mut app, 60, VIEWPORT_ROWS);
             assert!(!app.card_fits && text.contains("cannot show"), "{text}");
             // The ordinary word still edits: `น้ำ` is painted as measured.
-            let mut app = app_with_command("echo น้ำ");
-            on_approval_key(
-                KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
-                &mut app,
-            )
-            .unwrap();
+            let mut app = app_editing("echo น้ำ");
             let text = rendered_text_at(&mut app, 60, VIEWPORT_ROWS);
             assert!(app.card_fits, "{text}");
         });
@@ -3856,8 +3892,7 @@ mod approval_card_tests {
             let key = |app: &mut App, code| {
                 on_approval_key(KeyEvent::new(code, KeyModifiers::NONE), app).unwrap()
             };
-            let mut app = app_with_command("echo café 日本");
-            key(&mut app, KeyCode::Char('e'));
+            let mut app = app_editing("echo café 日本");
             rendered_text_at(&mut app, 60, VIEWPORT_ROWS);
             let why = app.refusal.clone().unwrap_or_default();
             assert!(why.contains("(⟨U+00E9⟩, ⟨U+65E5⟩, ⟨U+672C⟩)"), "{why}");
@@ -4123,7 +4158,7 @@ mod approval_card_tests {
             .unwrap();
             assert_eq!(
                 app.last_notice.as_deref(),
-                Some("this action cannot be edited here: allow (y/a) or deny (n/d)")
+                Some("only a shell command the box can show as it is can be edited: allow (y) or deny (n/d)")
             );
             on_approval_key(
                 KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
@@ -7476,7 +7511,7 @@ mod panel_tests {
     /// V11: ctrl+t opens the panel in place of the input box, 1-4 choose a tab, Up and
     /// Down a row, Esc or ctrl+t closes it. The draft is kept, no other key edits it, and
     /// nothing is written to chela.
-    #[cfg(unix)] // off unix the panel starts no chela to read from
+    #[cfg(unix)] // it needs the MCP tab, which off unix is not read and says so
     #[test]
     fn ctrl_t_opens_tabs_switch_and_esc_closes() {
         let _g = events::display_test_lock();
@@ -8737,7 +8772,7 @@ mod panel_tests {
     }
 
     /// V12 for #469: the Tasks and MCP tabs as a whole screen, at both sizes.
-    #[cfg(unix)] // off unix the panel starts no chela to read from
+    #[cfg(unix)] // it needs the MCP tab, which off unix is not read and says so
     #[test]
     fn g_panel_tasks_and_mcp() {
         let _g = events::display_test_lock();
@@ -8767,7 +8802,7 @@ mod panel_tests {
 
     /// An answer that is an error is one red row and no list; a missing chela, as in
     /// every unit test here, is such an answer and never ends the UI.
-    #[cfg(unix)] // off unix the panel starts no chela to read from
+    #[cfg(unix)] // it needs the MCP tab, which off unix is not read and says so
     #[test]
     fn a_read_that_failed_is_one_red_row() {
         let _g = events::display_test_lock();
@@ -11732,10 +11767,25 @@ mod wire_tests {
             shown.1 = Instant::now() - ARM_DELAY;
             press(&mut app, c, &mut out);
             settle(&mut app);
+            app.last_key = None;
             on_paste(&mut app, "x");
             on_key(KeyEvent::from(KeyCode::Char(c)), &mut app, Some(&mut out)).unwrap();
             let card = app.live.pending_approval.as_ref();
             assert!(card.is_some_and(|card| !card.editing) && frames(&out).is_empty());
+        }
+        // Every key is typing, also one that writes nothing.
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Up,
+            KeyCode::Backspace,
+            KeyCode::Esc,
+            KeyCode::Tab,
+            KeyCode::F(5),
+        ] {
+            let (mut app, mut out) = asked();
+            key(&mut app, code, KeyModifiers::NONE, &mut out);
+            on_key(KeyEvent::from(KeyCode::Char('y')), &mut app, Some(&mut out)).unwrap();
+            assert!(frames(&out).is_empty(), "{code:?}");
         }
         // A card that does not fit is never armed, and can still be denied after the pause.
         let (mut app, mut out) = asked();
@@ -11746,10 +11796,78 @@ mod wire_tests {
         assert_eq!(frames(&out)[0].1["decision"], "deny");
     }
 
+    /// Reads `text` as the loop does when all of it was there at once: the last key of it is the
+    /// only one with nothing behind it.
+    fn burst(app: &mut App, text: &str, out: &mut dyn Write) {
+        let mut left = text.chars().count();
+        for c in text.chars() {
+            left -= 1;
+            let code = match c {
+                '\n' => KeyCode::Enter,
+                c => KeyCode::Char(c),
+            };
+            let event = Event::Key(KeyEvent::from(code));
+            on_event(event, app, || left > 0, Some(&mut *out)).unwrap();
+        }
+    }
+
+    /// Keys held up while the link or the screen stood still are read long after the last one,
+    /// but were typed without a pause: they answer nothing, and nothing of an edit is sent.
+    #[test]
+    fn keys_that_waited_together_answer_nothing() {
+        let _g = events::display_test_lock();
+        for line in ["at about", "yes", "e fix it\n", "no\ny", "ay"] {
+            let (mut app, mut out) = asked();
+            app.last_key = None;
+            burst(&mut app, line, &mut out);
+            let card = app.live.pending_approval.as_ref();
+            assert!(card.is_some_and(|card| !card.editing), "{line:?}");
+            assert!(frames(&out).is_empty(), "{line:?}");
+            // One key alone, after the pause, is an answer.
+            app.last_key = None;
+            burst(&mut app, "y", &mut out);
+            assert_eq!(frames(&out).len(), 1, "{line:?}");
+        }
+        // `e` was meant; the line typed through it is not sent before a pause.
+        for more in [" fix it\n", " fix it\nx", "\n", "\n\n"] {
+            let (mut app, mut out) = asked();
+            app.last_key = None;
+            burst(&mut app, "e", &mut out);
+            assert!(app.live.pending_approval.as_ref().unwrap().editing);
+            burst(&mut app, more, &mut out);
+            assert!(frames(&out).is_empty(), "{more:?}");
+            app.last_key = None;
+            burst(&mut app, "\nx", &mut out);
+            assert!(frames(&out).is_empty(), "{more:?}: input behind enter");
+            let shown = app.input.text().to_string();
+            app.last_key = None;
+            burst(&mut app, "\n", &mut out);
+            assert_eq!(frames(&out)[0].1["edited_command"], shown, "{more:?}");
+        }
+        // Nothing is polled where no key could answer: enter on a card, or without the option.
+        let (mut app, mut out) = asked();
+        let never = || -> bool { panic!("asked") };
+        let enter = Event::Key(KeyCode::Enter.into());
+        on_event(enter, &mut app, never, Some(&mut out)).unwrap();
+        app.wire = None;
+        let y = Event::Key(KeyCode::Char('y').into());
+        on_event(y, &mut app, never, Some(&mut out)).unwrap();
+    }
+
     #[test]
     fn a_chord_answers_nothing() {
         let _g = events::display_test_lock();
-        for mods in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+        for mods in [
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+            KeyModifiers::SUPER,
+            KeyModifiers::HYPER,
+            KeyModifiers::META,
+        ] {
+            let (mut app, mut out) = asked();
+            press(&mut app, 'e', &mut out);
+            key(&mut app, KeyCode::Enter, mods, &mut out);
+            assert!(frames(&out).is_empty(), "{mods:?} enter");
             for c in ['y', 'a', 'e', 'n', 'd'] {
                 let (mut app, mut out) = asked();
                 key(&mut app, KeyCode::Char(c), mods, &mut out);
@@ -11870,6 +11988,11 @@ mod wire_tests {
             for other in ['a', 'e'] {
                 press(&mut app, other, &mut out);
             }
+            let said = text(&app);
+            assert!(
+                said.contains("can be edited: allow (y) or deny (n/d)"),
+                "{said}"
+            );
             assert!(frames(&out).is_empty() && app.live.pending_approval.is_some());
             press(&mut app, c, &mut out);
             let sent = frames(&out);
@@ -11924,6 +12047,28 @@ mod wire_tests {
             type_line(&mut app, "/help", &mut out);
             let rows = text(&app);
             assert_eq!(rows.contains("/orchestrate"), !on, "{rows}");
+            for word in ["queue", "steer", "shift/alt"] {
+                assert_eq!(rows.contains(word), !on, "{word}: {rows}");
+            }
+            for key in [
+                "  enter                send",
+                "shift",
+                "ctrl+j  newline",
+                "cancel the running turn",
+            ] {
+                assert!(rows.contains(key), "{key}: {rows}");
+            }
+            app.input.take();
+            app.input.insert("/");
+            let skills = &app.live.skills;
+            let listed = app.slash.open("/", skills, app.wire.is_some());
+            let listed: Vec<_> = listed.iter().map(|item| &*item.name).collect();
+            if on {
+                assert_eq!(listed, ["model", "stop", "exit", "quit", "help", "deploy"]);
+            } else {
+                assert_eq!(listed.len(), slash::COMMANDS.len() + 1);
+            }
+            app.input.take();
             assert_eq!(rows.contains("answer on the card"), on, "{rows}");
             assert!(rows.contains("ctrl+c") && rows.contains("/model"), "{rows}");
         }
@@ -12066,6 +12211,42 @@ mod wire_tests {
             (1, &json!(2)),
             "a number is used once"
         );
+    }
+
+    /// Esc names only the keys that work on the card: a masked or malformed one can be denied.
+    #[test]
+    fn esc_on_a_card_that_can_only_be_denied_does_not_offer_y() {
+        let _g = events::display_test_lock();
+        let mut masked = request("req2", "ls");
+        masked["action_display"] = json!("bash: [REDACTED:token]");
+        let mut malformed = request("req2", "ls");
+        malformed["action_hash"] = json!(7);
+        for bad in [masked, malformed] {
+            let (mut app, mut out) = wired();
+            feed(&mut app, bad);
+            settle(&mut app);
+            key(&mut app, KeyCode::Esc, KeyModifiers::NONE, &mut out);
+            let rows = text(&app);
+            assert!(rows.ends_with(DENY_WAITS), "{rows}");
+            assert!(app.live.pending_approval.is_some() && frames(&out).is_empty());
+        }
+    }
+
+    /// `/stop` sent before chela's start row starts no turn; a prompt sent then does.
+    #[test]
+    fn a_stop_before_the_start_leaves_the_session_idle() {
+        let _g = events::display_test_lock();
+        for (line, busy) in [("/stop", false), ("hi", true)] {
+            let (mut app, mut out) = wired();
+            (app.live.started, app.awaiting_start) = (false, Some(Instant::now()));
+            type_line(&mut app, line, &mut out);
+            assert_eq!(frames(&out).len(), 1);
+            feed(
+                &mut app,
+                json!({"type": "process_start", "input_events": false}),
+            );
+            assert_eq!(app.live.busy, busy, "{line}");
+        }
     }
 
     /// M25: an edit that could not be written comes back as a card.
@@ -12258,14 +12439,14 @@ mod wire_tests {
     /// and the wire into the app; the chela that refuses it is replaced once, by one without.
     fn one_start_without_the_channel(dir: &std::path::Path) {
         let bin = dir.join("refuses");
-        let script = "#!/bin/sh\necho \"$@\" >> \"$TUI_TEST_471_DIR/starts\"\ncase \"$*\" in *--approval-channel*) echo 'no channel' >&2; exit 10;; esac\necho '{\"type\":\"process_start\"}'\nread -r line\n";
+        let script = "#!/bin/sh\necho \"$@\" >> \"$TUI_TEST_471_DIR/starts\"\ncase \"$*\" in *--approval-channel*) read -r key; echo \"$key\" > \"$TUI_TEST_471_DIR/key\"; echo 'no channel' >&2; exit 10;; esac\necho '{\"type\":\"process_start\"}'\nread -r line\n";
         exec_support::write_executable(&bin, script);
         let bin = bin.to_str().unwrap();
         let mode = Mode::Live(vec!["--model".into(), "m".into()]);
         let wire = wire::Wire::new(Box::new(SessionKey::generate().unwrap()));
         let first = setup(&mode, Some(Ok(wire)));
         let (tx, mut rx) = mpsc::channel();
-        let mut child = spawn_source(&first.mode, bin, tx, first.wire.as_ref()).unwrap();
+        let mut child = first.spawn(bin, tx).unwrap();
         let mut app = first.app(Default::default());
         assert!(app.wire.is_some() && app.pending.is_empty());
         let mut wired = Vec::new();
@@ -12293,10 +12474,55 @@ mod wire_tests {
         let starts: Vec<_> = starts.lines().collect();
         assert_eq!(starts.len(), 2);
         assert!(starts[0].contains("--approval-channel --sandbox workspace-write --model m"));
+        let key = std::fs::read_to_string(dir.join("key")).unwrap();
+        assert!(parse_auth_init_line(key.trim_end()).is_ok());
         assert!(starts[1].ends_with("--model m") && !starts[1].contains("--approval-channel"));
         let (mut child, stdin, _) = child.unwrap();
         drop(stdin);
         child.wait().unwrap();
+        #[cfg(unix)]
+        no_restart_that_leaves_a_chela_behind(dir);
+    }
+
+    /// The refused chela is claimed, so the watchdog of a signal never waits for a pid that is
+    /// gone; and a signal that is pending when it is refused starts no other one.
+    #[cfg(unix)]
+    fn no_restart_that_leaves_a_chela_behind(dir: &std::path::Path) {
+        for signal in [0, libc::SIGTERM] {
+            // The log of the chela before, which `run` leaves for the user.
+            let log = format!("tui-stderr-{}.log", std::process::id());
+            let _ = std::fs::remove_file(dir.join(log));
+            let bin = dir.join("goes");
+            // It removes itself, so that a second start fails.
+            exec_support::write_executable(&bin, "#!/bin/sh\nrm \"$0\"\nexit 10\n");
+            let bin = bin.to_str().unwrap();
+            let mode = Mode::Live(Vec::new());
+            let wire = wire::Wire::new(Box::new(SessionKey::generate().unwrap()));
+            let first = setup(&mode, Some(Ok(wire)));
+            let (tx, mut rx) = mpsc::channel();
+            let mut child = first.spawn(bin, tx).unwrap();
+            let pid = child.as_ref().unwrap().0.id() as i32;
+            let mut app = first.app(Default::default());
+            let step = |app: &mut App, rx: &Receiver<Msg>, _: Option<&mut ChildStdin>| {
+                while !app.unwire {
+                    let msg = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                    apply_msg(app, msg, 80);
+                }
+                signals::set_pending(signal);
+                Ok(())
+            };
+            let end = sessions(&mut app, (&mode, bin), &mut child, &mut rx, step);
+            let left = signals::claim_session();
+            if signal == 0 {
+                assert!(end.unwrap_err().to_string().contains("cannot start"));
+                assert_eq!((left, child.is_none()), (None, true));
+            } else {
+                assert!(end.is_ok() && app.unwire && app.wire.is_some());
+                assert_eq!(left, Some(pid), "`run` has it to claim and to reap");
+                child.unwrap().0.wait().unwrap();
+            }
+        }
+        signals::set_pending(0);
     }
 
     /// The system refused the key: chela starts as without the option, and one row says why.
