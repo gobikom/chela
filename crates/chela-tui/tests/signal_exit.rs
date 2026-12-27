@@ -66,6 +66,7 @@ impl Tui {
                 "#!/bin/sh\ntrap '' HUP\nrole=session\n[ \"$1\" = tasks ] && role=panel\n\
                  case \"$*\" in *--approval-channel*refuse) exit 10;; *--approval-channel*) role=wired;; esac\n\
                  echo $$ > '{at}'/$role.new\nmv '{at}'/$role.new '{at}'/$role.pid\n\
+                 [ \"$2\" = list ] && [ -e '{at}'/tasks ] && exec cat '{at}'/tasks\n\
                  exec sleep 60\n"
             ),
         );
@@ -316,6 +317,42 @@ fn term_during_a_panel_read_ends_both_children_and_restores_the_terminal() {
         .filter(|name| name.starts_with("tui-stderr-"))
         .collect();
     assert!(left.is_empty(), "the watchdog ended it: {left:?}");
+}
+
+/// #527: chela-tui stopped the chela of the read, or of the action, itself: no limit was reached
+/// and what the action did is not known, so the row says that and a read has none. Either side may
+/// come first (the chela is reaped, or the loop is left), hence more than one run.
+#[test]
+fn term_during_an_action_says_its_result_is_unknown_and_a_read_has_no_row() {
+    let unknown = "quit while running chela tasks deny 4";
+    let false_rows = ["could not read", "timed out", "ran chela"];
+    for n in 0..4 {
+        let act = n > 0;
+        let mut tui = Tui::start("unknown", false);
+        tui.pid("session");
+        if act {
+            let task = r#"[{"id":4,"cwd":"/work","queue":"default","status":"blocked","attempt":1,"max_attempts":3,"batch_id":null,"dedupe_key":"readme","lease_owner":null,"lease_expires_ms":null,"reason":"gate","created_ms":1,"updated_ms":2,"terminal_ms":null}]"#;
+            std::fs::write(tui.dir.join("tasks"), task).unwrap();
+        }
+        let mut pid = tui.read_tasks();
+        if act {
+            until("the list", || tui.wrote("readme"));
+            std::fs::remove_file(tui.dir.join("panel.pid")).unwrap();
+            tui.send(b"d");
+            until("the question", || tui.wrote("denied from the terminal UI?"));
+            std::thread::sleep(Duration::from_millis(800)); // `y` counts 300 ms after it was drawn
+            tui.send(b"y");
+            pid = tui.pid("panel");
+        }
+        tui.signal(libc::SIGTERM);
+        assert_eq!(tui.exit().signal(), Some(libc::SIGTERM));
+        assert_gone(&[pid]);
+        tui.assert_restored();
+        assert_eq!(tui.wrote(unknown), act, "run {n}");
+        for text in false_rows {
+            assert!(!tui.wrote(text), "run {n}: {text}");
+        }
+    }
 }
 
 #[test]

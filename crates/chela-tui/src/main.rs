@@ -824,7 +824,11 @@ fn apply_msg(app: &mut App, msg: Msg, width: u16) {
 /// for the exit paths). A live reader gone without its `Closed` (it panicked) closes the
 /// session once; a replay ends by disconnecting, which is normal.
 fn drain(app: &mut App, rx: &Receiver<Msg>, width: u16, cap: Option<usize>) {
-    app.live.work.poll().iter().for_each(|ran| notice(app, ran)); // #470: what an action did
+    // #470: what an action did; #527: at exit one still running has a row too; #561: failed reads.
+    let work = &mut app.live.work;
+    let ran = work.poll().or_else(|| cap.is_none().then(|| work.left())?);
+    let rows: Vec<_> = work.failed.drain(..).chain(ran).collect();
+    rows.iter().for_each(|row| notice(app, row));
     let mut applied = 0;
     while !app.unwire && cap.is_none_or(|cap| applied < cap) {
         match rx.try_recv() {
@@ -9285,6 +9289,107 @@ else echo "did $2 $3"; fi"#;
         assert!(!rows.iter().any(|row| row.contains("running")), "{rows:?}");
     }
 
+    /// The rows and the screen a quit leaves (`finish`), on a terminal of `w` columns.
+    #[cfg(unix)]
+    fn left_by_quit(app: &mut App, w: u16) -> String {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let options = TerminalOptions {
+            viewport: Viewport::Inline(VIEWPORT_ROWS),
+        };
+        let mut terminal = Terminal::with_options(TestBackend::new(w, 40), options).unwrap();
+        quit(app);
+        finish(&mut terminal, app, &rx).unwrap();
+        let cells = &terminal.backend().buffer().content;
+        let row = |r: &[ratatui::buffer::Cell]| r.iter().map(|c| c.symbol()).collect::<String>();
+        let rows = cells.chunks(usize::from(w)).map(row);
+        rows.map(|row| row.trim_end().to_string() + "\n").collect()
+    }
+
+    /// #527: a quit while an action runs says so in one row, on the way out of the loop and after an
+    /// error of the UI. When its result is there already that is the row, also while its tab is read;
+    /// it is cleaned as ever. With no action in flight there is no row.
+    #[cfg(unix)]
+    #[test]
+    fn a_quit_while_an_action_runs_says_its_result_is_unknown() {
+        let _g = events::display_test_lock();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let run = |app: &mut App, tag: &str| {
+            let dir = acting_chela(tag, app);
+            on_tasks(app);
+            key(app, KeyCode::Char('d'), &mut Vec::new());
+            drawn_for(app, Some(1));
+            std::fs::write(dir.join("chela.hold"), "").unwrap();
+            key(app, KeyCode::Char('y'), &mut Vec::new());
+            assert!(app.live.work.acting.is_some() && notices(app).is_empty());
+            dir
+        };
+        let deny = "chela tasks deny 4 --reason denied from the terminal UI";
+        let unknown = format!("  ↳ quit while running {deny}: its result is unknown");
+        let mut app = app_with(START);
+        let _dir = run(&mut app, "quit-a");
+        // Not at exit: no row, and the action goes on.
+        drain(&mut app, &rx, 200, Some(0));
+        assert!(app.live.work.acting.is_some() && notices(&app).is_empty());
+        let screen = left_by_quit(&mut app, 200);
+        assert_eq!(screen.matches(&unknown).count(), 1, "{screen}");
+        assert!(app.live.work.acting.is_some(), "the drop ends and reaps it");
+        let mut app = app_with(START);
+        let _dir = run(&mut app, "quit-b");
+        assert_eq!(error_exit_rows(&mut app, &rx), [unknown]);
+        // The terminal may fail after a quit wrote the row: the rows of that error have it no more.
+        app.last_notice = None; // as the last frame leaves it
+        assert!(error_exit_rows(&mut app, &rx).is_empty(), "given twice");
+        assert!(app.live.work.acting.is_some(), "the drop ends and reaps it");
+        // It ended while a read of its tab is in flight, where `poll` leaves it.
+        let mut app = app_with(START);
+        let dir = run(&mut app, "quit-c");
+        let bad = "ok \u{1b}[31m\u{202e}Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345";
+        let ended = std::thread::spawn(move || Some(Ok(bad.to_string())));
+        while !ended.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        app.live.work.start(panel::TASKS); // held, as the action was
+        let old = app.live.work.acting.replace((deny.into(), 0, ended));
+        let screen = left_by_quit(&mut app, 200);
+        let want = format!("  ↳ ran {deny}: ok [31m⟨U+202E⟩Authorization: [REDACTED:auth-header]");
+        assert_eq!(screen.matches(&want).count(), 1, "{screen}");
+        assert!(!screen.contains("unknown"), "{screen}");
+        std::fs::remove_file(dir.join("chela.hold")).unwrap();
+        drop(old.map(|act| act.2.join()));
+        let mut app = app_with(START);
+        let screen = left_by_quit(&mut app, 200);
+        assert!(!screen.contains('↳'), "{screen}");
+    }
+
+    /// #561: the row above the list cuts a long reason at 80 and 100 columns; the transcript has it
+    /// whole, once, however often the tab is read again.
+    #[cfg(unix)]
+    #[test]
+    fn the_whole_reason_of_a_failed_read_is_in_the_transcript_once() {
+        let _g = events::display_test_lock();
+        for w in [80, 100] {
+            let mut app = app_with(START);
+            let why = "chela tasks: could not open the task ledger: the file is not a database, so nothing was read; the end";
+            let script = format!("echo '{why}' >&2; exit 1");
+            let (_dir, bin) = ledger::tests::fake(&format!("whole{w}"), &script);
+            app.live.work.bin = bin.into();
+            ctrl(&mut app, 't', &mut Vec::new());
+            key(&mut app, KeyCode::Char('3'), &mut Vec::new());
+            settle(&mut app);
+            for _ in 0..3 {
+                let rows = viewport(&mut app, w);
+                assert!(rows[2].contains("not read") && !rows[2].contains("the end"));
+                key(&mut app, KeyCode::Char('r'), &mut Vec::new());
+                settle(&mut app);
+            }
+            let want = format!("  ↳ could not read the tasks: chela exit status: 1: {why}");
+            assert_eq!(notices(&app), [want.as_str()]);
+            let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let screen = words(&left_by_quit(&mut app, w));
+            assert_eq!(screen.matches(&words(&want)).count(), 1, "{screen}");
+        }
+    }
+
     /// V20, V27 from the keys: each action key runs its own fixed argv on the id of the
     /// selected row, each word one argument, and nothing else.
     #[cfg(unix)]
@@ -12062,6 +12167,9 @@ mod wire_tests {
             app.input.insert("/");
             let skills = &app.live.skills;
             let listed = app.slash.open("/", skills, app.wire.is_some());
+            // #545: a bare `/model` is refused with the channel on, so the list does not offer it.
+            let note = ["switch or list models", "switch to the model you name"][usize::from(on)];
+            assert_eq!(listed[0].note, note);
             let listed: Vec<_> = listed.iter().map(|item| &*item.name).collect();
             if on {
                 assert_eq!(listed, ["model", "stop", "exit", "quit", "help", "deploy"]);

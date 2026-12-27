@@ -895,7 +895,11 @@ mod tests {
         let head = |live: &Live, tab: usize| heading(tab, &live.work.tabs[tab - TASKS], 200);
         assert_eq!(head(&live, TASKS), "r reads the tasks in the work folder");
         assert_eq!(head(&live, 3), "r reads the configured MCP servers");
-        let reading = || std::thread::Builder::new().spawn(|| Ok(Vec::new())).ok();
+        let reading = || {
+            std::thread::Builder::new()
+                .spawn(|| Some(Ok(Vec::new())))
+                .ok()
+        };
         live.work.tabs[0].reading = reading();
         assert_eq!(head(&live, TASKS), "reading the tasks in the work folder");
         live.work.tabs[0].reading = None;
