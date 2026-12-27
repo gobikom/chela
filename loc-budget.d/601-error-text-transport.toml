@@ -1,3 +1,3 @@
-# chela#601 and chela#541 rows 1 to 4, crates/chela-transport scrub.rs and text.rs: scrub_one_line_union, mask_verbatim (the bounded fallback masking), genuine_marker_len (the one strict mark test), and render_error's line builder split out as error_line with render_error_line (no behaviour change). Measured with scripts/loc-gate.sh: chela-transport 12336 -> 12374 on origin/main 633ad66.
+# chela#601 and chela#541 rows 1 to 3, crates/chela-transport scrub.rs and text.rs: scrub_one_line_union, mask_verbatim (the bounded fallback masking), genuine_marker_len (the one strict mark test), and render_error's line builder split out as error_line with render_error_line (no behaviour change). Measured with scripts/loc-gate.sh: chela-transport 12373 -> 12411 on origin/main 80e2a62.
 [budgets]
 chela-transport = 38
