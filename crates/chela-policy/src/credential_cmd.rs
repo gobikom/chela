@@ -113,6 +113,12 @@ fn spend(bytes: usize) -> Result<(), LexError> {
     Ok(())
 }
 
+/// The work of copying and scanning `list` once. An entry costs a fixed step however short it is,
+/// for it is copied several times over.
+fn list_size(list: &[String]) -> usize {
+    list.iter().map(|t| t.len() + 16).sum()
+}
+
 /// The work of the oldest frozen reader over a launcher's `args`, which it does after this one
 /// allowed the command: it reads the rest of the words again at each option, value and launcher,
 /// up to the first other word (the second, after an `ssh` host or a `flock` file).
@@ -146,7 +152,7 @@ fn assignment(word: &str) -> Option<(&str, &str)> {
     .then_some((name, value))
 }
 
-#[derive(Default, Clone)]
+#[derive(Default)]
 struct Cmd {
     words: Vec<String>,
     redirs: Vec<String>,
@@ -187,6 +193,49 @@ impl Cmd {
             reader_downstream: self.reader_downstream,
             ..Cmd::default()
         }
+    }
+
+    /// The work of copying and scanning this command once: its words, and the texts and targets
+    /// it hands to whatever runs in it. Every field is named: a new one is counted, or said to
+    /// be of a fixed size, before this compiles.
+    fn size(&self) -> (usize, usize) {
+        let Cmd {
+            words,
+            redirs,
+            stdin,
+            herestrings,
+            // Shared, not copied: who reads its texts pays ([`literal_budget`], [`lex_stdin`]).
+            pipe_in: _,
+            // Of a fixed size.
+            piped: _,
+            pipe_from: _,
+            inp: _,
+            out: _,
+            in_body: _,
+            reader_downstream: _,
+            body: _,
+            touched: _,
+        } = self;
+        let streams = list_size(redirs) + list_size(stdin) + list_size(herestrings);
+        (list_size(words), streams)
+    }
+
+    /// A command made of `words` that reads the same stdin as this one: the one place where a
+    /// command's lists are copied to another, paid for before the copy.
+    fn with_words(&self, words: &[String]) -> Result<Cmd, LexError> {
+        let (_, streams) = self.size();
+        if streams > 0 {
+            spend(streams)?;
+        }
+        Ok(Cmd {
+            words: words.to_vec(),
+            stdin: self.stdin.clone(),
+            herestrings: self.herestrings.clone(),
+            // chela#435: `sudo bash < <(..)`: the redirect is the operand's stdin too.
+            redirs: self.redirs.clone(),
+            pipe_in: self.pipe_in.clone(),
+            ..self.clone_streams()
+        })
     }
 }
 
@@ -339,6 +388,8 @@ fn lex_stdin(c: &[char], depth: u8) -> Result<(Vec<Cmd>, bool), LexError> {
             stdin: all[k].stdin.clone(),
             ..Cmd::default()
         };
+        // Compounds nest: each looks at every command in it.
+        spend(k - start)?;
         for j in start..k {
             if all[j].inp == inp {
                 all[k].reader_downstream |= read[j];
@@ -828,6 +879,14 @@ fn feed(c: &mut Cmd, from: &Cmd) -> Result<(), LexError> {
     Ok(())
 }
 
+/// The literal output `texts`, paid for: a `printf` prints more than its words hold.
+fn literal(texts: Vec<String>, known: bool) -> Pipe {
+    match spend(list_size(&texts)) {
+        Ok(()) => Pipe::Literal(texts.into(), known),
+        Err(LexError) => Pipe::Unknown,
+    }
+}
+
 /// The stdin a pipeline stage hands on, when it is literal text.
 fn literal_output(c: &Cmd) -> Pipe {
     let skip = c
@@ -875,11 +934,9 @@ fn literal_output(c: &Cmd) -> Pipe {
                 readings.extend(out);
                 known
             };
-            Pipe::Literal(readings.into(), known && !piped)
+            literal(readings, known && !piped)
         }
-        "cat" if args.is_empty() && !c.stdin.is_empty() => {
-            Pipe::Literal(vec![c.stdin.join("\n")].into(), true)
-        }
+        "cat" if args.is_empty() && !c.stdin.is_empty() => literal(vec![c.stdin.join("\n")], true),
         _ => Pipe::Unknown,
     }
 }
@@ -997,6 +1054,8 @@ fn unwrap(mut w: Vec<String>) -> Result<Unwrapped, LexError> {
 
 /// `env [opts] [NAME=v].. [cmd ..]`; `None` when no command is left (env prints its environment).
 fn unwrap_env(args: &[String]) -> Result<Option<Vec<String>>, LexError> {
+    // Each `env` of a chain copies the rest of the words.
+    spend(list_size(args))?;
     let mut i = 0;
     let mut split: Vec<String> = Vec::new();
     let split_string = |text: &str| -> Result<Vec<String>, LexError> {
@@ -1254,6 +1313,8 @@ fn runs_list(words: &[String], depth: u8) -> Option<bool> {
         let script = match base {
             "xargs" | "parallel" => return Some(!names_only(run)),
             "eval" => Some(run[1..].join(" ")),
+            // Each shell's options may reach the last word. Past the budget: fail closed.
+            _ if is_shell(base) && spend(run.len()).is_err() => return Some(true),
             _ if is_shell(base) => match shell_script(&run[1..]) {
                 Some(Some(text)) => Some(text.to_string()),
                 _ => None,
@@ -2133,18 +2194,7 @@ fn classify_words(
     if depth > MAX_DEPTH {
         return Err(LexError);
     }
-    let cmd = Cmd {
-        words: words.to_vec(),
-        stdin: outer.stdin.clone(),
-        herestrings: outer.herestrings.clone(),
-        // chela#435: `sudo bash < <(..)`: the redirect is the operand's stdin too.
-        redirs: outer.redirs.clone(),
-        pipe_in: outer.pipe_in.clone(),
-        reader_downstream: outer.reader_downstream,
-        in_body: outer.in_body,
-        ..Cmd::default()
-    };
-    classify(&cmd, depth, in_launcher)
+    classify(&outer.with_words(words)?, depth, in_launcher)
 }
 
 fn value_like(a: &str) -> bool {
@@ -2971,7 +3021,12 @@ const GIT_QUIET: &str = "add stage rm mv status check-ignore commit reset restor
 /// next word, so the subcommand is not known). A repository named by `-C`, `--git-dir` or
 /// `--work-tree` counts as naming, and a pathspec is read past its magic (`:(literal)F`).
 fn note_git(args: &[String]) {
-    for at in git_subs(args) {
+    for (k, at) in git_subs(args).into_iter().enumerate() {
+        // The first reading is the command's own; each other one tests the same paths again.
+        // (Past the budget the check refuses, whatever is noted.)
+        if k > 0 && spend(list_size(&args[at..])).is_err() {
+            return;
+        }
         note_git_at(args, at);
     }
 }
@@ -3053,20 +3108,14 @@ fn classify(
     in_launcher: Option<bool>,
 ) -> Result<Option<&'static str>, LexError> {
     let _frame = Frame::enter()?;
-    // A word is copied several times over, however short it is.
-    let words = cmd.words.iter().map(|w| w.len() + 16).sum::<usize>();
-    let texts = cmd.stdin.iter().chain(&cmd.herestrings);
-    spend(words + texts.map(String::len).sum::<usize>())?;
+    let (words, streams) = cmd.size();
+    spend(words + streams)?;
     if let Some(words) = ifs_split(&cmd.words) {
         // The split never holds `$IFS` again; were it to, refused rather than split again.
         if ifs_split(&words).is_some() {
             return Err(LexError);
         }
-        let split = Cmd {
-            words,
-            ..cmd.clone()
-        };
-        if let Some(class) = classify(&split, depth, in_launcher)? {
+        if let Some(class) = classify(&cmd.with_words(&words)?, depth, in_launcher)? {
             return Ok(Some(class));
         }
     }
@@ -3275,8 +3324,10 @@ fn classify(
     let own = !launcher && in_launcher != Some(false);
     let reads = own && (tainted || !names_verb(&words));
     let reads_list = |texts: &[String]| {
-        let mut words = texts.iter().flat_map(|s| s.split_whitespace());
-        words.any(|w| credential_class(w).is_some())
+        let words: Vec<&str> = texts.iter().flat_map(|s| s.split_whitespace()).collect();
+        // A path test costs more than the bytes of a short word. (Past the budget the check
+        // refuses, whatever this finds.)
+        spend(8 * words.len()).is_ok() && words.iter().any(|w| credential_class(w).is_some())
     };
     let hit = (reads
         && words
@@ -3298,9 +3349,10 @@ fn classify(
         // `xargs cat <<< ~/.git-credentials`: the here-string is the reader's list of files, and
         // so is a heredoc (chela#435), but for a command that only passes names on or takes it as
         // a message (`xargs echo <<E`, `xargs git commit -F - <<E`).
-        || (reads_list(&cmd.herestrings)
-            && xargs_runs(&cmd.words).iter().any(|run| !names_only(run)))
-        || (reads_list(&cmd.stdin)
+        || (!cmd.herestrings.is_empty()
+            && xargs_runs(&cmd.words).iter().any(|run| !names_only(run))
+            && reads_list(&cmd.herestrings))
+        || (!cmd.stdin.is_empty()
             && match xargs_runs(&cmd.words)[..] {
                 // chela#435: `cat <<E | xargs cat`, `(xargs cat) <<E`, `sh -c 'xargs cat' <<E`.
                 [] => tainted || runs_list(&cmd.words, depth) == Some(true),
@@ -3310,7 +3362,8 @@ fn classify(
                         .map_or("", |k| shell_basename(&run[1 + k]));
                     !names_only(run) && !matches!(runs, "git" | "echo" | "printf")
                 }),
-            })
+            }
+            && reads_list(&cmd.stdin))
         // `xargs -a ~/.git-credentials echo`: xargs reads the file itself.
         // `xargs -a FILE`, `parallel :::: FILE`: the launcher reads FILE itself. A launcher's
         // xargs is classified as its own command, from the walk above.
@@ -8615,7 +8668,15 @@ mod tests {
 
     #[test]
     fn r435_everyday_commands_stay_far_below_the_budget() {
-        let largest = GIT_EVERYDAY.iter().map(|c| (work(c).1, c)).max().unwrap();
+        let redirected = [
+            "sort -u <a.txt >b.txt 2>>err.log",
+            "sudo tee -a /etc/hosts <<< '127.0.0.1 dev' >/dev/null 2>&1",
+            "git rebase -x 'make test <in.txt >out.txt 2>&1' main <a.txt >b.txt 2>&1",
+            "{ cat <a.txt; cat <<E; } >all.txt 2>&1\none\ntwo\nE\n",
+        ];
+        allowed(&redirected);
+        let everyday = GIT_EVERYDAY.iter().chain(&redirected);
+        let largest = everyday.map(|c| (work(c).1, c)).max().unwrap();
         println!("largest everyday work: {largest:?} of {MAX_WORK}");
         assert!(largest.0 < MAX_WORK / 100, "{largest:?}");
     }
@@ -8645,5 +8706,92 @@ mod tests {
             &format!("sudo rm {}", "src/a/file.rs ".repeat(4_000)),
             &format!("xargs {}a", "A=1 ".repeat(1_000)),
         ]);
+    }
+
+    /// A git call of `size` bytes with `places` possible subcommands: options that run a command
+    /// for a quarter of it, then `field` and `unit` repeated up to the rest.
+    fn redirected(size: usize, places: usize, field: &str, unit: &str) -> String {
+        let head = format!("git {}rebase ", "--x rebase ".repeat(places - 1));
+        let options = "-x a ".repeat(size / 20);
+        let room = size - head.len() - options.len() - field.len();
+        format!("{head}{options}{field}{}", unit.repeat(room / unit.len()))
+    }
+
+    /// chela#435: a command run by an option gets the redirections of the command around it, so
+    /// many options times many (or long) redirections are paid for each time: refused.
+    #[test]
+    fn r435_redirections_are_paid_for_by_every_reading() {
+        for places in [1, 7] {
+            for size in [32_000, 65_000] {
+                for (field, unit) in [("", "<a "), ("<", "a/"), ("<", "/")] {
+                    let what = format!("{places} places, {size} bytes, {field}{unit}");
+                    let command = redirected(size, places, field, unit);
+                    assert_bounded(&what, &command);
+                    let class = class(&command);
+                    assert_eq!(class.as_deref(), Some(UNPARSABLE), "{what}");
+                }
+            }
+        }
+        allowed(&[
+            &redirected(1_000, 1, "", "<a "),
+            &redirected(1_000, 7, "", "<a "),
+        ]);
+    }
+
+    /// chela#435: whatever a command hands to what runs in it is paid for before each copy and
+    /// by each reading: a here-string is held twice.
+    #[test]
+    fn r435_every_list_of_a_command_is_paid_for() {
+        for (field, after, held) in [
+            ("<a ", "", 17),
+            ("<<e ", "\ne", 16),
+            ("<<e ", "\nabcd\ne", 21),
+            ("<<< abcd ", "", 40),
+        ] {
+            let command = |options: usize, n: usize| {
+                let head = format!("git rebase {}", "-x a ".repeat(options));
+                format!("{head}{}{}", field.repeat(n), after.repeat(n))
+            };
+            let extra = |options| work(&command(options, 50)).1 - work(&command(options, 0)).1;
+            assert_eq!(
+                extra(12) - extra(2),
+                10 * (2 * 50 * held + WORK_STEP),
+                "{field}{after}"
+            );
+        }
+        // Its own words too: once by the lexer, once by the reading.
+        let words = |n: usize| work(&format!("ls {}", "a ".repeat(n))).1;
+        assert_eq!(words(200) - words(100), 100 * (2 + 17));
+    }
+
+    /// chela#435: the other loops over what the caller sizes pay for each round.
+    #[test]
+    fn r435_every_repeated_walk_is_paid_for() {
+        let cost = |command: String| work(&command).1;
+        // Each compound looks at the commands in it.
+        let nested = |n: usize| format!("{}ls; {}", "{ a; ".repeat(n), "} <<< a; ".repeat(n));
+        let (one, two) = (cost(nested(200)), cost(nested(400)));
+        assert!(two > 2 * one + 200 * 200, "compounds {one} {two}");
+        // Each shell among a launcher's operands may take options up to the last word.
+        let shells = format!("chronic {}", "-o sh ".repeat(40));
+        let shells: Vec<String> = shells.split_whitespace().map(String::from).collect();
+        WORK.set(0);
+        assert_eq!(runs_list(&shells, 0), None);
+        assert!(WORK.get() > 40 * 40, "shells {}", WORK.get());
+        // Each `env` copies the words after it.
+        let words = "a ".repeat(1_000);
+        let chain = |n: usize| cost(format!("{}ls {words}", "env -i ".repeat(n)));
+        assert!(chain(20) - chain(10) > 2 * 10 * 17 * 1_000);
+        // A `printf` prints its format for each argument.
+        let format = "x".repeat(100);
+        let printf = |f: &str| cost(format!("printf '%s{f}' {} | cat", "a ".repeat(100)));
+        assert!(printf(&format) - printf("") > 100 * 100);
+        // Each possible subcommand of a git call reads its paths again.
+        let git = |n: usize| cost(format!("git {}add {words}", "--x add ".repeat(n)));
+        assert!(git(6) - git(3) > 3 * 17 * 1_000);
+        // Each word of a list on stdin is a path test.
+        let list = |word: &str| cost(format!("xargs rm <<E\n{}\nE", word.repeat(1_000)));
+        let read = |word: &str| cost(format!("xargs cat <<E\n{}\nE", word.repeat(1_000)));
+        assert!(read("a ") + list("aa") >= read("aa") + list("a ") + 8 * 999);
     }
 }
