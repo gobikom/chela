@@ -1,18 +1,16 @@
-//! Pending `approval_request` state and the `approval_answer` JSON shape it would
-//! send (chela#651 P1b, AC-649-K). The authenticated channel that actually delivers
-//! an answer live is T3's — same deferral as `main.rs`'s plain-line `submit`, whose
-//! own comment already says "Multi-line prompts need the framed input (P1a); T3
-//! wires it." T2 renders the card and builds the exact JSON; nothing is sent yet.
+//! Pending `approval_request` state and the `approval_answer` frame body that answers it
+//! (chela#651 P1b, AC-649-K). With `--answer-approvals` the body is signed and sent through
+//! `wire`; in the default mode nothing is sent.
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 /// Tool names the kernel is known to treat as editable (their original input has a
 /// string `command` field — `crates/chela/src/session_mode.rs`'s `SessionGate::ask`).
 /// The wire `approval_request` event carries no `editable` flag of its own — only the
 /// kernel, which built the original input, can tell — so this is a local guess from
 /// the tool name. A wrong guess only changes which key the card offers; sending `edit`
-/// for a tool the kernel does not consider editable would come back `malformed` once
-/// T3 wires live delivery, same as any other protocol mismatch at that boundary.
+/// for a tool the kernel does not consider editable comes back `malformed`, and the card
+/// returns (`events`, `input_ack`).
 const EDITABLE_TOOLS: &[&str] = &["bash", "monitor_start"];
 
 pub struct PendingApproval {
@@ -236,7 +234,7 @@ impl PendingApproval {
 
     /// The `approval_answer` frame body this decision would send, per DESIGN §7:
     /// `{request_id, action_hash, decision: allow|allow_session|edit|deny, edited_command?}`.
-    pub fn answer_json(&self, decision: &str, edited_command: Option<&str>) -> String {
+    pub fn answer_json(&self, decision: &str, edited_command: Option<&str>) -> Value {
         let mut obj = json!({
             "type": "approval_answer",
             "request_id": self.request_id,
@@ -246,7 +244,7 @@ impl PendingApproval {
         if let Some(cmd) = edited_command {
             obj["edited_command"] = json!(cmd);
         }
-        obj.to_string()
+        obj
     }
 }
 
@@ -278,7 +276,7 @@ mod tests {
         assert_eq!(a.shown_action(), "rm [REDACTED:x]");
         assert_eq!(a.shown_reason(), "masked");
         assert_eq!(a.action, "rm -rf /tmp/x");
-        let v: serde_json::Value = serde_json::from_str(&a.answer_json("allow", None)).unwrap();
+        let v: serde_json::Value = a.answer_json("allow", None);
         assert_eq!(v["action_hash"], "deadbeef");
     }
 
@@ -303,8 +301,7 @@ mod tests {
 
     #[test]
     fn answer_json_carries_request_id_hash_and_decision() {
-        let v: serde_json::Value =
-            serde_json::from_str(&pending("bash").answer_json("allow", None)).unwrap();
+        let v: serde_json::Value = pending("bash").answer_json("allow", None);
         assert_eq!(v["type"], "approval_answer");
         assert_eq!(v["request_id"], "req1");
         assert_eq!(v["action_hash"], "deadbeef");
@@ -314,8 +311,7 @@ mod tests {
 
     #[test]
     fn edit_decision_carries_edited_command() {
-        let v: serde_json::Value =
-            serde_json::from_str(&pending("bash").answer_json("edit", Some("rm /tmp/x"))).unwrap();
+        let v: serde_json::Value = pending("bash").answer_json("edit", Some("rm /tmp/x"));
         assert_eq!(v["decision"], "edit");
         assert_eq!(v["edited_command"], "rm /tmp/x");
     }
@@ -323,8 +319,7 @@ mod tests {
     #[test]
     fn deny_and_allow_session_round_trip() {
         for decision in ["deny", "allow_session"] {
-            let v: serde_json::Value =
-                serde_json::from_str(&pending("bash").answer_json(decision, None)).unwrap();
+            let v: serde_json::Value = pending("bash").answer_json(decision, None);
             assert_eq!(v["decision"], decision);
         }
     }

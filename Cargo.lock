@@ -441,6 +441,7 @@ name = "chela-tui"
 version = "1.64.0"
 dependencies = [
  "chela-transport",
+ "libc",
  "ratatui",
  "serde_json",
  "unicode-segmentation",

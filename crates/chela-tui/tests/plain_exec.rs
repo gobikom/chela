@@ -39,6 +39,21 @@ fn separator_is_consumed_and_chelas_exit_code_propagates() {
     assert_eq!(out.status.code(), Some(3));
 }
 
+/// chela#471: the option needs the terminal UI, so a plain start says it is off and goes on.
+#[test]
+fn answer_approvals_without_the_terminal_ui_is_told_and_not_passed_on() {
+    let args = ["--plain", "--answer-approvals", "--model", "m"];
+    let out = run_with_fake_chela("answers", &args, 0);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "ARGV:--interactive --model m\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "chela-tui: --answer-approvals is off: it needs the terminal UI\n"
+    );
+}
+
 #[test]
 fn missing_binary_names_it_and_exits_127() {
     let out = Command::new(env!("CARGO_BIN_EXE_chela-tui"))

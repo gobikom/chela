@@ -218,6 +218,10 @@ pub struct Live {
     /// that immediately follows a `session_note` in the same turn (AC-649-N).
     last_kind: String,
     pub pending_approval: Option<PendingApproval>,
+    /// chela#471: the answered card and the id of its frame, until chela acknowledges it.
+    pub answered: Option<(String, PendingApproval)>,
+    /// A turn is running, by chela's own `turn_start` and `turn_end`.
+    turn_open: bool,
     /// A diff `tool_result` collapsed below 100 cols (AC-649-J): the full styled
     /// lines, ready to append via ctrl+o. Inline-viewport rows are write-once —
     /// `insert_before` cannot edit an already-flushed row — so "expand" means
@@ -813,7 +817,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             rows
         }
         "turn_start" => {
-            live.busy = true;
+            (live.busy, live.turn_open) = (true, true);
             live.turn = v
                 .get("turn")
                 .and_then(Value::as_u64)
@@ -1015,7 +1019,14 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             )]],
         },
         "input_ack" => {
+            let answered = live
+                .answered
+                .take_if(|(id, _)| v["input_id"] == id.as_str());
             if str_of(&v, "status") == "rejected" {
+                live.busy = live.turn_open; // a refused prompt starts no turn
+                if let Some((_, card)) = answered {
+                    return vec![answer_refused(live, card, &str_of(&v, "reason"))];
+                }
                 vec![vec![s(
                     format!(
                         "{} input rejected: {}",
@@ -1123,6 +1134,19 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             live.pending_approval = Some(pending);
             lines
         }
+        // chela#1192: chela no longer waits for this answer, so its card goes.
+        "approval_cancelled" => {
+            let id = raw_of(&v, "id");
+            if let Some(gone) = live.pending_approval.take_if(|card| card.request_id == id) {
+                if gone.editing {
+                    live.pending_edit_interrupted = true;
+                    live.interrupted_draft = gone.saved_draft;
+                }
+            }
+            let why = str_of(&v, "reason");
+            let dot = glyph("·", "-");
+            vec![vec![s(format!("{dot} approval cancelled ({why})"), dim())]]
+        }
         "compact" => {
             let before = v.get("before_tokens").and_then(Value::as_u64).unwrap_or(0);
             let after = v.get("after_tokens").and_then(Value::as_u64).unwrap_or(0);
@@ -1174,7 +1198,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             ]]
         }
         "turn_end" => {
-            live.busy = false;
+            (live.busy, live.turn_open) = (false, false);
             live.tool = None;
             match v.get("cost_usd").and_then(Value::as_f64) {
                 Some(c) => {
@@ -1293,6 +1317,14 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             let from = named(row_of(&v, "from"));
             vec![vec![s(format!("  model {from} → {}", named(to)), dim())]]
         }
+        // The answer to `/model X` on the signed channel (chela#471): a switch has its row above.
+        "model_switch_result" => {
+            live.busy = live.turn_open;
+            match str_of(&v, "code") {
+                code if code == "switched" => vec![],
+                code => vec![vec![s(format!("  model not switched: {code}"), dim())]],
+            }
+        }
         // The row of the `skill` call that loaded it already names it: not drawn twice.
         "skill_loaded" => match row_of(&v, "name") {
             name if live.called_skill.as_ref() == Some(&name) => {
@@ -1350,6 +1382,9 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             };
             live.last_error_code = str_of(&v, "code");
             let (code, text) = (&live.last_error_code, str_of(&v, "message"));
+            if matches!(code.as_str(), "unknown_skill" | "skill_unreadable") {
+                live.busy = live.turn_open; // that prompt starts no turn
+            }
             live.sandbox_failed |=
                 code == "bash_unavailable" && text.contains("Could not start the sandbox");
             vec![vec![s(
@@ -1394,6 +1429,20 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
         }
         other => vec![vec![s(format!("[{}]", first_line(other)), dim())]],
     }
+}
+
+/// chela#471: chela did not take the answer. Its card comes back to be answered again, unless
+/// the request is closed (`unknown_request`) or another one is on screen.
+fn answer_refused(live: &mut Live, card: PendingApproval, reason: &str) -> Logical {
+    let tool = crate::thai_words::field_display(&card.tool);
+    let what = if reason == "unknown_request" || live.pending_approval.is_some() {
+        "that request is closed".to_string()
+    } else {
+        live.pending_approval = Some(card);
+        format!("{reason}; it still waits for an answer")
+    };
+    let dot = glyph("·", "-");
+    vec![s(format!("{dot} {tool} answer not taken: {what}"), dim())]
 }
 
 #[cfg(test)]
@@ -1629,7 +1678,7 @@ mod tests {
         assert!(!text.contains(&fake), "{text}");
         assert!(text.contains("[REDACTED:auth-header]"), "{text}");
         assert!(text.contains("[2 parts hidden]"), "{text}");
-        let answer: Value = serde_json::from_str(&appr.answer_json("allow", None)).unwrap();
+        let answer: Value = appr.answer_json("allow", None);
         assert_eq!(answer["action_hash"], "h1");
 
         // Old producer: no display fields, the raw text carries the secret.
@@ -1798,7 +1847,7 @@ mod tests {
         let appr = live.pending_approval.as_ref().expect("pending");
         assert_eq!(appr.request_id, "r\u{b}1\u{85}");
         assert_eq!(appr.action_hash, "h\u{c}h\r\t");
-        let v: Value = serde_json::from_str(&appr.answer_json("allow", None)).unwrap();
+        let v: Value = appr.answer_json("allow", None);
         assert_eq!(v["request_id"], "r\u{b}1\u{85}");
         assert_eq!(v["action_hash"], "h\u{c}h\r\t");
     }
