@@ -1325,7 +1325,8 @@ up) and a credit refusal's `error` event are not shortened, as before; the credi
 masks registered secrets too. Each of these texts is checked against the text the release
 before this one showed on the same output: when the new one would show any run of characters
 the old one did not, that output shows the old text, with the JSON-escaped spellings masked on
-it. The text that retry and compaction
+it (its whole text masked as `[REDACTED:unaligned]` after its prefix when a piece would still
+show). The text that retry and compaction
 decisions read is the whole body in every case. A line longer than 4,000 characters (a very
 large body) is cut after redaction to its first 3,500 characters, a count of what was left out
 and its last 500 characters, and a provider status with no name (`529`) or an empty body reads

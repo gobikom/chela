@@ -1,3 +1,3 @@
-# chela#601 and chela#541 rows 1 to 4, crates/chela/src/main.rs: one error text for every error sink (event, text line, early stderr, credit) masked once for the scrub, the registered-secret redaction and the JSON-escaped view, shortened on the masked text with the own-token check and a cut that keeps a mark whole, and a runtime guard that keeps main's own text on any sink where the new text would show a run main's did not. Measured with scripts/loc-gate.sh: chela 29126 -> 29252 on origin/main c87370f.
+# chela#601 and chela#541 rows 1 to 4, crates/chela/src/main.rs: one error text for every error sink (event, text line, early stderr, credit) masked once for the scrub, the registered-secret redaction and the JSON-escaped view, shortened on the masked text with the own-token check and a cut that keeps a mark whole, and a runtime guard that keeps main's own text on any sink where the new text would show a run main's did not. Measured with scripts/loc-gate.sh: chela 29126 -> 29249 on origin/main 2266cfe.
 [budgets]
-chela = 126
+chela = 123
