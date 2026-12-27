@@ -34,12 +34,27 @@ fn is_thai(g: &str) -> bool {
         .is_some_and(|c| ('\u{0E00}'..='\u{0E7F}').contains(&c))
 }
 
+/// The grapheme clusters of `s`, except that sara am painted as U+0E4D U+0E32 is one unit: a row
+/// is never cut between the two.
+pub fn units(s: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    for (at, g) in s.grapheme_indices(true) {
+        match out.last_mut() {
+            Some(p) if g == "\u{E32}" && p.ends_with('\u{E4D}') => {
+                *p = &s[at - p.len()..at + g.len()]
+            }
+            _ => out.push(g),
+        }
+    }
+    out
+}
+
 /// Split `s` into word-sized grapheme-cluster groups. A contiguous Thai run is
 /// segmented by longest dictionary match, falling back to one grapheme cluster per
 /// unmatched position; every other character is its own group (unchanged from the
 /// plain per-grapheme wrap this replaces for non-Thai text).
 pub fn segment(s: &str) -> Vec<String> {
-    let graphemes: Vec<&str> = s.graphemes(true).collect();
+    let graphemes = units(s);
     let mut out = Vec::new();
     let mut i = 0;
     while i < graphemes.len() {

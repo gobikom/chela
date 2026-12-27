@@ -29,7 +29,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use ratatui::backend::{Backend, ClearType};
-use ratatui::buffer::Cell;
+use ratatui::buffer::{Buffer, Cell};
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
@@ -461,6 +461,8 @@ struct App {
     panel_closed: Option<Instant>, // when a card closed the panel: Esc waits `ARM_DELAY`
     short_told: bool,   // the too-short notice is written, and nothing changed since
     width: u16,         // the terminal's columns at the last loop turn, for /help
+    emoji_len: Option<usize>, // draft length while it holds U+FE0F, as of the last frame
+    cancelled_quit: bool, // quit by a second ctrl+c while a turn ran
 }
 
 fn main() {
@@ -556,6 +558,8 @@ fn start_app(mode: &Mode, work: ledger::Reads) -> App {
         panel_closed: None,
         short_told: false,
         width: 80,
+        emoji_len: None,
+        cancelled_quit: false,
     };
     app.live.work = work;
     app
@@ -583,6 +587,8 @@ fn run(mode: Mode) -> std::io::Result<()> {
     let stdin = child.as_mut().map(|(_, stdin, _)| stdin);
     let result = guarded(|| event_loop(&mut terminal, &mut app, &rx, stdin));
     if result.is_err() {
+        // After an error there is no last frame, on purpose: the loop may have failed on the
+        // terminal itself, so only the viewport is blanked, and the rows owed go to stderr below.
         let _ = clear_viewport(&mut terminal); // no last frame was left: the prompt must not land in the box
     }
     drop(guard); // terminal restored before anything is printed below
@@ -691,7 +697,15 @@ fn event_loop(
 
 /// After a frame: a changed overlay is drawn again in full (`repaint`), no other frame is.
 fn after_frame<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B::Error> {
+    // A terminal may draw U+FE0F text wider than it first took it, so after a diff update the
+    // cells to the right of an edit can go blank: a draft that holds one is cleared and drawn whole.
+    let text = app.input.text();
+    let emoji_len = text.contains('\u{FE0F}').then_some(text.len());
+    let edited = std::mem::replace(&mut app.emoji_len, emoji_len) != emoji_len;
     if overlay_changed(app) {
+        repaint(terminal, app)?;
+    } else if edited {
+        clear_viewport(terminal)?;
         repaint(terminal, app)?;
     }
     Ok(())
@@ -774,6 +788,12 @@ fn exit_drain(app: &mut App, rx: &Receiver<Msg>, width: u16) {
     drain(app, rx, width, None);
     let rows = app.queue.closed("quit", false);
     app.pending.extend(rows);
+    // A turn cancelled by ctrl+c twice ends the same way whether or not chela's answer came
+    // first: no spinner, the idle footer, and a cancelled row in the transcript.
+    if std::mem::take(&mut app.cancelled_quit) && app.live.busy {
+        let end = r#"{"type":"turn_end","stop_reason":"cancelled","cost_usd":0.0}"#;
+        on_line(app, end, width);
+    }
 }
 
 /// A panic in the event loop becomes `Err`, so E8 still runs. `AssertUnwindSafe` is sound:
@@ -952,13 +972,46 @@ fn flush<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B:
         return Ok(());
     }
     let width = terminal.size()?.width;
+    let mut redraw = false;
     flush_with(app, width, |chunk| {
-        terminal.insert_before(chunk.len() as u16, |buf| {
-            for (i, row) in chunk.iter().enumerate() {
-                buf.set_line(0, i as u16, row, buf.area.width);
+        // A terminal takes a scroll region of one row for the whole screen, so with one row above
+        // a viewport that sits at the bottom `insert_before` shifts the viewport and leaves
+        // part of its old row under the new one. That row is written by hand: the screen scrolls
+        // once (the old row goes to the scrollback), the row is blanked and drawn, and the
+        // viewport is drawn again (`redraw`). Near the top the rows go one at a time.
+        let one_at_a_time = terminal.get_frame().area().y <= 1;
+        for rows in chunk.chunks(if one_at_a_time { 1 } else { chunk.len() }) {
+            let (area, height) = (terminal.get_frame().area(), terminal.size()?.height);
+            if area.y != 1 || area.bottom() < height {
+                terminal.insert_before(rows.len() as u16, |buf| {
+                    for (i, row) in rows.iter().enumerate() {
+                        buf.set_line(0, i as u16, row, buf.area.width);
+                    }
+                })?;
+                continue;
             }
-        })
-    })
+            let mut line = Buffer::empty(Rect::new(0, 0, width, 1));
+            line.set_line(0, 0, &rows[0], width);
+            let screen = terminal.backend_mut();
+            screen.set_cursor_position((0, height - 1))?;
+            screen.append_lines(1)?;
+            screen.set_cursor_position((0, 0))?;
+            screen.clear_region(ClearType::CurrentLine)?;
+            screen.draw(
+                line.content
+                    .iter()
+                    .enumerate()
+                    .map(|(x, c)| (x as u16, 0, c)),
+            )?;
+            screen.flush()?;
+            redraw = true;
+        }
+        Ok(())
+    })?;
+    if redraw {
+        repaint(terminal, app)?;
+    }
+    Ok(())
 }
 
 /// Rows leave `pending` only after every chunk drew; on an error they stay for E8, so a
@@ -1004,6 +1057,8 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io:
             app.pending
                 .push(queue::note("ctrl+c again within 2 s quits".into()));
         } else {
+            // The second ctrl+c of a running turn: the exit shows a settled turn (`exit_drain`).
+            app.cancelled_quit = app.live.busy && !app.closed && stdin.is_some() && again && !card;
             quit(app);
         }
         return Ok(());
@@ -2143,7 +2198,9 @@ fn action_readable(action: &str, width: usize) -> bool {
         return false;
     };
     let rows_ok = lines.iter().take(shown).all(|line| {
-        // The form `action_rows` paints: escaped, then sara am split (as `fit_spans` does).
+        // The form `action_rows` paints: escaped, then sara am split (as `fit_spans` does). With
+        // the pair kept whole by `take_graphemes` both forms cut alike today, so no test fails on
+        // this line alone; it keeps the count and the paint from drifting apart.
         let line = thai::display(&thai_words::card_display(&thai_words::action_display(line)))
             .into_owned();
         let whole = cells(&line);
@@ -2480,6 +2537,8 @@ mod approval_card_tests {
             panel_closed: None,
             short_told: false,
             width: 80,
+            emoji_len: None,
+            cancelled_quit: false,
             card_shown: Some((
                 key,
                 Instant::now()
@@ -3001,10 +3060,11 @@ mod approval_card_tests {
         });
     }
 
-    /// 507-6: the edit buffer is split once, by the row painter: sara am shows as the pair
-    /// and nothing is escaped.
+    /// 507-6: the edit buffer is split by the row painter (`fit_spans`): sara am shows as the
+    /// pair and nothing is escaped. The split is idempotent, so a second call could not be told
+    /// from one by any input; this pins what is shown, not the number of calls.
     #[test]
-    fn the_edit_row_shows_sara_am_split_once() {
+    fn the_edit_row_shows_sara_am_split() {
         with_ascii(false, || {
             let mut app = app_with_pending("echo hi");
             app.live.pending_approval.as_mut().unwrap().editing = true;
@@ -4525,6 +4585,82 @@ mod queue_tests {
         );
     }
 
+    /// 514-17: after ctrl+c twice in a turn the last frame is the same whether chela's cancel
+    /// reached the screen before the quit or not: no spinner, the idle footer, and a cancelled row.
+    #[test]
+    fn ctrl_c_twice_leaves_one_last_frame_whichever_came_first() {
+        let _g = events::display_test_lock();
+        let cancel = r#"{"type":"turn_end","stop_reason":"cancelled","cost_usd":0.0}"#;
+        let mut frames = Vec::new();
+        for answered in [false, true] {
+            let (mut app, mut w) = (new_app(true), Vec::new());
+            app.input.set("kept draft");
+            on_line(&mut app, r#"{"type":"turn_start","turn":1}"#, 80);
+            assert!(app.live.busy);
+            ctrl_c(&mut app, Some(&mut w));
+            ctrl_c(&mut app, Some(&mut w));
+            assert!(app.quit);
+            let lines: &[&str] = if answered { &[cancel] } else { &[] };
+            close_at_quit(&mut app, lines);
+            let rows = pending_text(&app);
+            assert!(
+                rows.last().is_some_and(|r| r.contains("cancelled")),
+                "{answered}: {rows:?}"
+            );
+            assert!(!app.live.busy && app.live.tool.is_none());
+            let backend = ratatui::backend::TestBackend::new(80, VIEWPORT_ROWS);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            let row = |r: &[Cell]| r.iter().map(|c| c.symbol()).collect::<String>();
+            let frame: Vec<String> = terminal
+                .backend()
+                .buffer()
+                .content
+                .chunks(80)
+                .map(row)
+                .collect();
+            assert!(
+                frame[0].contains("idle") && !frame.join("").contains("working"),
+                "{frame:?}"
+            );
+            assert!(
+                frame
+                    .iter()
+                    .any(|r| r.contains("kept draft") && r.contains('│')),
+                "{frame:?}"
+            );
+            assert!(frame.iter().any(|r| r.contains("ctrl+c quit")), "{frame:?}");
+            frames.push(frame);
+        }
+        assert_eq!(frames[0], frames[1]);
+    }
+
+    /// 514-17: one ctrl+c, and a quit that was not a second ctrl+c in a turn, settle nothing.
+    #[test]
+    fn only_the_second_ctrl_c_of_a_turn_settles_it() {
+        let (mut app, mut w) = (new_app(true), Vec::new());
+        on_line(&mut app, r#"{"type":"turn_start","turn":1}"#, 80);
+        ctrl_c(&mut app, Some(&mut w));
+        assert!(!app.cancelled_quit && !app.quit);
+        let mut idle = new_app(true);
+        ctrl_c(&mut idle, Some(&mut w));
+        assert!(idle.quit && !idle.cancelled_quit);
+    }
+
+    /// L4 of the review: a transcript row is never cut between the two halves of a painted
+    /// sara am, at any width.
+    #[test]
+    fn a_wrapped_row_never_splits_the_sara_am_pair() {
+        let _g = events::display_test_lock();
+        let line = vec![vec![Span::raw("ทำงานน้ำคำสั่งทำความสะอาด ".repeat(6))]];
+        for width in 2..60u16 {
+            for row in transcript_rows(line.clone(), width) {
+                let text = row.to_string();
+                assert!(!text.ends_with('\u{E4D}'), "{width}: {text}");
+            }
+        }
+    }
+
     /// T13: both closing rows start with the mark that model text cannot carry.
     #[test]
     fn closing_rows_carry_the_mark_the_model_cannot_print() {
@@ -5744,7 +5880,10 @@ mod queue_tests {
                 _ => send(&mut app, key, &mut w),
             }
             close_at_quit(&mut app, &[]);
-            assert!(app.quit && drain(&mut app).join("|") == rows, "{key}");
+            // Two ctrl+c in a turn: the turn ends with a cancelled row, after the queue's.
+            let ended = ["", "|✗ cancelled  · turn 0 · session $0.00"][usize::from(key == "cc")];
+            let got = drain(&mut app).join("|");
+            assert!(app.quit && got == format!("{rows}{ended}"), "{key}: {got}");
         }
         let (mut replay, mut gone) = (new_app(true), queued_two().0);
         fact(&mut replay, 1, "queue", "", 1);
@@ -7453,11 +7592,25 @@ mod panel_tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+        // Like tmux: a region of one row is no region, and the whole screen scrolls.
         fn scroll_region_up(&mut self, r: std::ops::Range<u16>, n: u16) -> std::io::Result<()> {
+            let r = if r.len() < 2 {
+                0..self.inner.size().unwrap().height
+            } else {
+                r
+            };
             self.inner.scroll_region_up(r, n).map_err(|e| match e {})
         }
         fn scroll_region_down(&mut self, r: std::ops::Range<u16>, n: u16) -> std::io::Result<()> {
+            let r = if r.len() < 2 {
+                0..self.inner.size().unwrap().height
+            } else {
+                r
+            };
             self.inner.scroll_region_down(r, n).map_err(|e| match e {})
+        }
+        fn append_lines(&mut self, n: u16) -> std::io::Result<()> {
+            self.inner.append_lines(n).map_err(|e| match e {})
         }
     }
 
@@ -7469,7 +7622,13 @@ mod panel_tests {
 
     fn grid(t: &Terminal<TestBackend>) -> Vec<String> {
         let row = |r: &[Cell]| r.iter().map(|c| c.symbol()).collect::<String>();
-        t.backend().buffer().content.chunks(80).map(row).collect()
+        let width = usize::from(t.backend().buffer().area.width);
+        t.backend()
+            .buffer()
+            .content
+            .chunks(width)
+            .map(row)
+            .collect()
     }
 
     /// 514-1, 514-2, 514-5: on an inline viewport with a cell above it, `repaint` leaves that
@@ -7523,11 +7682,12 @@ mod panel_tests {
 
     fn screen_of(t: &Terminal<Probe>) -> Vec<String> {
         let row = |r: &[Cell]| r.iter().map(|c| c.symbol()).collect::<String>();
+        let width = usize::from(t.backend().inner.buffer().area.width);
         t.backend()
             .inner
             .buffer()
             .content
-            .chunks(80)
+            .chunks(width)
             .map(row)
             .collect()
     }
@@ -7580,24 +7740,82 @@ mod panel_tests {
         assert!(app.pending.is_empty());
     }
 
-    /// 514-16: a card arriving over an overlay at 11 rows or fewer leaves nothing behind: the
-    /// screen is the one a fresh terminal shows.
+    /// 514-16: at 11 rows the viewport has one row above it. A terminal takes the scroll region
+    /// of one row for the whole screen, so an inserted row was drawn over the old first row of
+    /// the viewport and left its tail (`  1│ ls -laeys and commands`). The row is now written by
+    /// hand and the viewport drawn again: the screen is the new row over the frame, and nothing else.
     #[test]
-    fn a_card_over_an_overlay_leaves_no_cell_behind_in_short_terminals() {
+    fn a_row_inserted_with_one_row_above_the_viewport_leaves_no_tail() {
         let _g = events::display_test_lock();
-        for rows in 5..=14u16 {
+        for list in [true, false] {
             let mut app = app_with(START);
-            app.input.set("/h");
-            let mut terminal = inline(TestBackend::new(80, rows));
+            let mut inner = TestBackend::new(60, 11);
+            inner.set_cursor_position((0, 0)).unwrap();
+            let mut terminal = inline(Probe {
+                inner,
+                fail_query: false,
+                clears: 0,
+            });
+            let mut w = Vec::new();
+            match list {
+                true => app.input.set("/h"),
+                false => ctrl(&mut app, 't', &mut w),
+            }
             terminal.draw(|f| draw(f, &mut app)).unwrap();
             after_frame(&mut terminal, &mut app).unwrap();
-            on_line(&mut app, APPROVAL, 200);
+            on_line(&mut app, APPROVAL, 60);
+            flush(&mut terminal, &mut app).unwrap();
             terminal.draw(|f| draw(f, &mut app)).unwrap();
             after_frame(&mut terminal, &mut app).unwrap();
-            let mut fresh = inline(TestBackend::new(80, rows));
+            let mut inner = TestBackend::new(60, 11);
+            inner.set_cursor_position((0, 1)).unwrap();
+            let mut fresh = inline(inner);
             fresh.draw(|f| draw(f, &mut app)).unwrap();
-            assert_eq!(grid(&terminal), grid(&fresh), "{rows} rows");
+            let (got, want) = (screen_of(&terminal), grid(&fresh));
+            assert_eq!(got[0].trim_end(), "  1│ ls", "list={list}: {got:?}");
+            assert_eq!(got[1..], want[1..], "list={list}");
         }
+    }
+
+    /// 514-15: a terminal may draw an emoji with U+FE0F wider than it took it, and after a
+    /// delete before it the cells to its right went blank. A draft that holds one is cleared and
+    /// drawn whole when it is edited; other drafts, and a frame with no edit, are not.
+    #[test]
+    fn a_draft_with_u_fe0f_is_cleared_and_drawn_whole_when_edited() {
+        let _g = events::display_test_lock();
+        let frame = |terminal: &mut Terminal<Probe>, app: &mut App| {
+            terminal.backend_mut().clears = 0;
+            terminal.draw(|f| draw(f, app)).unwrap();
+            after_frame(terminal, app).unwrap();
+            terminal.backend().clears
+        };
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        let mut terminal = inline(Probe {
+            inner: TestBackend::new(60, 20),
+            fail_query: false,
+            clears: 0,
+        });
+        app.input.set("x ❤️ y");
+        assert_eq!(frame(&mut terminal, &mut app), 1, "the draft now holds one");
+        assert_eq!(frame(&mut terminal, &mut app), 0, "no edit");
+        key(&mut app, KeyCode::Home, &mut w);
+        assert_eq!(
+            frame(&mut terminal, &mut app),
+            0,
+            "the cursor moved, the text did not"
+        );
+        key(&mut app, KeyCode::Char('Q'), &mut w);
+        assert_eq!(frame(&mut terminal, &mut app), 1, "an insert");
+        key(&mut app, KeyCode::Backspace, &mut w);
+        assert_eq!(frame(&mut terminal, &mut app), 1, "a delete");
+        app.input.set("x y");
+        assert_eq!(frame(&mut terminal, &mut app), 1, "the emoji is gone");
+        key(&mut app, KeyCode::Char('Q'), &mut w);
+        assert_eq!(
+            frame(&mut terminal, &mut app),
+            0,
+            "a draft with none is drawn as before"
+        );
     }
 
     /// 514-8: the draft named on the panel's border is cut before it is escaped, so a huge
