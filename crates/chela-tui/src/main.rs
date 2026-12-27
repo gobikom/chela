@@ -29,6 +29,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use ratatui::backend::{Backend, ClearType};
+use ratatui::buffer::{Buffer, Cell};
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
@@ -460,6 +461,8 @@ struct App {
     panel_closed: Option<Instant>, // when a card closed the panel: Esc waits `ARM_DELAY`
     short_told: bool,   // the too-short notice is written, and nothing changed since
     width: u16,         // the terminal's columns at the last loop turn, for /help
+    emoji_len: Option<usize>, // draft length while it holds U+FE0F, as of the last frame
+    cancelled_quit: bool, // quit by a second ctrl+c while a turn ran
 }
 
 fn main() {
@@ -524,25 +527,10 @@ fn work_reads(mode: &Mode, name: &str, path: Option<std::ffi::OsString>) -> ledg
     work
 }
 
-fn run(mode: Mode) -> std::io::Result<()> {
-    let (tx, rx) = mpsc::channel();
-    let work = work_reads(&mode, &plain::chela_bin(), std::env::var_os("PATH"));
-    let mut child = spawn_source(&mode, tx)?;
-    let mut terminal = ratatui::init_with_options(TerminalOptions {
-        viewport: Viewport::Inline(VIEWPORT_ROWS),
-    });
-    let mut guard = TermGuard { kbd: false };
-    let kbd_enhanced = terminal::supports_keyboard_enhancement().unwrap_or(false);
-    let mut out = std::io::stdout();
-    execute!(out, EnableBracketedPaste)?;
-    if kbd_enhanced {
-        execute!(
-            out,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        )?;
-        guard.kbd = true;
-    }
-    let (allow_all, sandboxed) = start_flags(&mode);
+/// The state a session starts with: the work panel's reads are the ones resolved before the
+/// child started (`work_reads`), kept for the life of the session.
+fn start_app(mode: &Mode, work: ledger::Reads) -> App {
+    let (allow_all, sandboxed) = start_flags(mode);
     let mut app = App {
         live: events::Live::default(),
         input: input::Input::default(),
@@ -570,11 +558,37 @@ fn run(mode: Mode) -> std::io::Result<()> {
         panel_closed: None,
         short_told: false,
         width: 80,
+        emoji_len: None,
+        cancelled_quit: false,
     };
     app.live.work = work;
+    app
+}
+
+fn run(mode: Mode) -> std::io::Result<()> {
+    let (tx, rx) = mpsc::channel();
+    let work = work_reads(&mode, &plain::chela_bin(), std::env::var_os("PATH"));
+    let mut child = spawn_source(&mode, tx)?;
+    let mut terminal = ratatui::init_with_options(TerminalOptions {
+        viewport: Viewport::Inline(VIEWPORT_ROWS),
+    });
+    let mut guard = TermGuard { kbd: false };
+    let kbd_enhanced = terminal::supports_keyboard_enhancement().unwrap_or(false);
+    let mut out = std::io::stdout();
+    execute!(out, EnableBracketedPaste)?;
+    if kbd_enhanced {
+        execute!(
+            out,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+        guard.kbd = true;
+    }
+    let mut app = start_app(&mode, work);
     let stdin = child.as_mut().map(|(_, stdin, _)| stdin);
     let result = guarded(|| event_loop(&mut terminal, &mut app, &rx, stdin));
     if result.is_err() {
+        // After an error there is no last frame, on purpose: the loop may have failed on the
+        // terminal itself, so only the viewport is blanked, and the rows owed go to stderr below.
         let _ = clear_viewport(&mut terminal); // no last frame was left: the prompt must not land in the box
     }
     drop(guard); // terminal restored before anything is printed below
@@ -667,9 +681,7 @@ fn event_loop(
             check_start_wait(app, Instant::now());
         }
         terminal.draw(|f| draw(f, app))?;
-        if overlay_changed(app) {
-            repaint(terminal, app)?;
-        }
+        after_frame(terminal, app)?;
         if event::poll(Duration::from_millis(15))? {
             match event::read()? {
                 Event::Key(k) if k.kind == KeyEventKind::Press => {
@@ -680,6 +692,31 @@ fn event_loop(
             }
         }
     }
+    finish(terminal, app, rx)
+}
+
+/// After a frame: a changed overlay is drawn again in full (`repaint`), no other frame is.
+fn after_frame<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B::Error> {
+    // A terminal may draw U+FE0F text wider than it first took it, so after a diff update the
+    // cells to the right of an edit can go blank: a draft that holds one is cleared and drawn whole.
+    let text = app.input.text();
+    let emoji_len = text.contains('\u{FE0F}').then_some(text.len());
+    let edited = std::mem::replace(&mut app.emoji_len, emoji_len) != emoji_len;
+    if overlay_changed(app) {
+        repaint(terminal, app)?;
+    } else if edited {
+        clear_viewport(terminal)?;
+        repaint(terminal, app)?;
+    }
+    Ok(())
+}
+
+/// The way out of the loop: chela's unread lines, the rows owed, then the last frame.
+fn finish<B: Backend>(
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+    rx: &Receiver<Msg>,
+) -> Result<(), B::Error> {
     let width = terminal.size()?.width;
     exit_drain(app, rx, width);
     flush(terminal, app)?;
@@ -718,10 +755,16 @@ fn clear_viewport<B: Backend>(terminal: &mut Terminal<B>) -> Result<(), B::Error
     screen.clear_region(ClearType::AfterCursor)
 }
 
-/// #468 r2: clears the viewport and draws every cell again, as a resize does, and asks the
-/// terminal nothing: `Terminal::clear` waits for the cursor position, and fails without it.
+/// #468 r2: draws every cell of the viewport again, as a resize does, in one write (no blank
+/// frame first). It sends no cursor query of its own: `Terminal::clear` waits for the cursor
+/// position, and fails without it. `draw` still resizes after a size change, as every frame does.
 fn repaint<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B::Error> {
-    clear_viewport(terminal)?;
+    // The frame is compared with a buffer of blanks that no drawn cell equals (a colour the UI
+    // never uses), so every cell is written, blanks too. The symbol stays a blank so that the
+    // cell after a wide one is left alone, as in an ordinary draw.
+    let mut seen = Cell::new(" ");
+    seen.set_fg(Color::Rgb(1, 2, 3));
+    terminal.current_buffer_mut().content.fill(seen);
     terminal.swap_buffers();
     terminal.draw(|f| draw(f, app)).map(|_| ())
 }
@@ -745,6 +788,12 @@ fn exit_drain(app: &mut App, rx: &Receiver<Msg>, width: u16) {
     drain(app, rx, width, None);
     let rows = app.queue.closed("quit", false);
     app.pending.extend(rows);
+    // A turn cancelled by ctrl+c twice ends the same way whether or not chela's answer came
+    // first: no spinner, the idle footer, and a cancelled row in the transcript.
+    if std::mem::take(&mut app.cancelled_quit) && app.live.busy {
+        let end = r#"{"type":"turn_end","stop_reason":"cancelled","cost_usd":0.0}"#;
+        on_line(app, end, width);
+    }
 }
 
 /// A panic in the event loop becomes `Err`, so E8 still runs. `AssertUnwindSafe` is sound:
@@ -903,48 +952,113 @@ fn transcript_rows(
     lines: impl IntoIterator<Item = events::Logical>,
     width: u16,
 ) -> Vec<Line<'static>> {
+    let mark = opened_mark();
     lines
         .into_iter()
-        .map(|l| {
-            l.into_iter()
+        .flat_map(|l| {
+            let opened = l.first() == Some(&mark);
+            let bar = opened.then(|| opened_bar(width)).flatten();
+            let room = width.saturating_sub(bar.as_ref().map_or(0, |b| cells(&b.content) as u16));
+            let l: Vec<Span<'static>> = l
+                .into_iter()
+                .skip(usize::from(opened))
                 .map(|s| {
                     let text = thai_words::paint_safe(&s.content);
                     Span::styled(thai::display(&text).into_owned(), s.style)
                 })
+                .collect();
+            wrap::wrap(&l, room)
+                .into_iter()
+                .flat_map(|row| events::fence_row(row, room))
+                .map(|row| match &bar {
+                    Some(bar) => Line::from(
+                        std::iter::once(bar.clone())
+                            .chain(row.spans)
+                            .collect::<Vec<_>>(),
+                    ),
+                    None => row,
+                })
                 .collect::<Vec<_>>()
         })
-        .flat_map(|l| wrap::wrap(&l, width))
-        .flat_map(|row| events::fence_row(row, width))
         .collect()
 }
 
-fn flush(terminal: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
+fn flush<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B::Error> {
     if app.pending.is_empty() {
         return Ok(());
     }
     let width = terminal.size()?.width;
+    let mut redraw = false;
     flush_with(app, width, |chunk| {
-        terminal.insert_before(chunk.len() as u16, |buf| {
-            for (i, row) in chunk.iter().enumerate() {
-                buf.set_line(0, i as u16, row, buf.area.width);
+        // A terminal takes a scroll region of one row for the whole screen, so with one row above
+        // a viewport that sits at the bottom `insert_before` shifts the viewport and leaves
+        // part of its old row under the new one. That row is written by hand: the screen scrolls
+        // once (the old row goes to the scrollback), the row is blanked and drawn, and the
+        // viewport is drawn again (`redraw`). Near the top the rows go one at a time.
+        let one_at_a_time = terminal.get_frame().area().y <= 1;
+        for rows in chunk.chunks(if one_at_a_time { 1 } else { chunk.len() }) {
+            let (area, height) = (terminal.get_frame().area(), terminal.size()?.height);
+            if area.y != 1 || area.bottom() < height {
+                terminal.insert_before(rows.len() as u16, |buf| {
+                    for (i, row) in rows.iter().enumerate() {
+                        buf.set_line(0, i as u16, row, buf.area.width);
+                    }
+                })?;
+                continue;
             }
-        })
-    })
+            let blank = Buffer::empty(Rect::new(0, 0, width, 1));
+            let mut line = blank.clone();
+            line.set_line(0, 0, &rows[0], width);
+            let screen = terminal.backend_mut();
+            screen.set_cursor_position((0, height - 1))?;
+            screen.append_lines(1)?;
+            screen.set_cursor_position((0, 0))?;
+            screen.clear_region(ClearType::CurrentLine)?;
+            screen.draw(blank.diff_iter(&line))?;
+            screen.flush()?;
+            redraw = true;
+        }
+        Ok(())
+    })?;
+    if redraw {
+        repaint(terminal, app)?;
+    }
+    Ok(())
 }
 
 /// Rows leave `pending` only after every chunk drew; on an error they stay for E8, so a
 /// row may be shown twice but never lost (at-least-once).
-fn flush_with(
+fn flush_with<E>(
     app: &mut App,
     width: u16,
-    mut draw: impl FnMut(&[Line<'static>]) -> std::io::Result<()>,
-) -> std::io::Result<()> {
+    mut draw: impl FnMut(&[Line<'static>]) -> Result<(), E>,
+) -> Result<(), E> {
     let rows = transcript_rows(app.pending.iter().cloned(), width);
     for chunk in rows.chunks(200) {
         draw(chunk)?;
     }
     app.pending.clear();
     Ok(())
+}
+
+/// T2: a row of opened output (ctrl+o) starts with this empty span. `transcript_rows` wraps such a
+/// row once, at the width of the flush, and puts a dim bar on every row it takes, so a continuation
+/// row cannot pass as one of the screen's own rows. Nothing the model writes has this style.
+fn opened_mark() -> Span<'static> {
+    Span::styled("", Style::new().add_modifier(Modifier::RAPID_BLINK))
+}
+
+/// The bar of an opened row at `width`: a space either side of it (the space before keeps the
+/// row clear of `fence_row`'s mark fence), the bar alone below 6 columns, none below 4, where
+/// the payload could not keep the 2 cells its widest cluster needs.
+fn opened_bar(width: u16) -> Option<Span<'static>> {
+    let bar = events::glyph("│", "|");
+    let text = match width {
+        6.. => format!(" {bar} "),
+        4..=5 => bar.to_string(),
+        _ => return None,
+    };
+    Some(Span::styled(text, events::dim()))
 }
 
 fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
@@ -964,6 +1078,8 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io:
             app.pending
                 .push(queue::note("ctrl+c again within 2 s quits".into()));
         } else {
+            // The second ctrl+c of a running turn: the exit shows a settled turn (`exit_drain`).
+            app.cancelled_quit = app.live.busy && !app.closed && stdin.is_some() && again && !card;
             quit(app);
         }
         return Ok(());
@@ -975,7 +1091,8 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io:
         // #456: the two are never both set (`events::apply`): the most recent one opens.
         let diff = app.live.last_collapsed_diff.take();
         if let Some(full) = diff.or_else(|| app.live.last_output.take()) {
-            app.pending.extend(full);
+            let mark = |row: events::Logical| std::iter::once(opened_mark()).chain(row).collect();
+            app.pending.extend(full.into_iter().map(mark));
         }
         return Ok(());
     }
@@ -1894,6 +2011,11 @@ fn take_graphemes(s: &str, budget: usize) -> String {
             Some(end) => &rest[..open.len() + end + close.len_utf8()],
             None => g,
         };
+        // Sara am painted as U+0E4D U+0E32 is one unit: cut between them, the vowel is lost.
+        let unit = match rest[g.len()..].starts_with('\u{E32}') && g.ends_with('\u{E4D}') {
+            true => &rest[..g.len() + '\u{E32}'.len_utf8()],
+            false => unit,
+        };
         let w = cells(unit);
         if used + w > budget {
             break;
@@ -2098,7 +2220,11 @@ fn action_readable(action: &str, width: usize) -> bool {
         return false;
     };
     let rows_ok = lines.iter().take(shown).all(|line| {
-        let line = thai_words::action_display(line);
+        // The form `action_rows` paints: escaped, then sara am split (as `fit_spans` does). With
+        // the pair kept whole by `take_graphemes` both forms cut alike today, so no test fails on
+        // this line alone; it keeps the count and the paint from drifting apart.
+        let line = thai::display(&thai_words::card_display(&thai_words::action_display(line)))
+            .into_owned();
         let whole = cells(&line);
         if whole <= room {
             return true;
@@ -2199,11 +2325,9 @@ fn draw_approval(
             .map(|l| {
                 // Escaped like the card (#980): a glyph typed into the buffer is not
                 // shown as if the TUI drew it.
-                let shown = thai_words::action_display(l);
-                Line::from(fit_spans(
-                    vec![(thai::display(&shown).into_owned(), Style::new())],
-                    w,
-                ))
+                // `fit_spans` splits sara am; doing it here as well would run it twice.
+                let shown = thai_words::action_display(l).into_owned();
+                Line::from(fit_spans(vec![(shown, Style::new())], w))
             })
             .collect();
         f.render_widget(Paragraph::new(shown), inner);
@@ -2435,6 +2559,8 @@ mod approval_card_tests {
             panel_closed: None,
             short_told: false,
             width: 80,
+            emoji_len: None,
+            cancelled_quit: false,
             card_shown: Some((
                 key,
                 Instant::now()
@@ -2932,6 +3058,41 @@ mod approval_card_tests {
                     );
                 }
             }
+        });
+    }
+
+    /// 507-4, 507-5: `action_readable` counts what the row paints. A row cut inside sara am
+    /// (painted as U+0E4D U+0E32) lost the vowel and kept one cell more than the count said.
+    #[test]
+    fn action_readable_counts_the_painted_row_and_a_cut_keeps_sara_am_whole() {
+        with_ascii(false, || {
+            let action = format!("a{}", "ทำ".repeat(12));
+            for width in 8u16..60 {
+                let rows = action_rows(&action, usize::from(width));
+                let text: String = rows[0].spans.iter().map(|s| &*s.content).collect();
+                let shown = text.strip_prefix("action ").unwrap();
+                assert!(!shown.contains("ทํ…"), "{width}: {shown}");
+                let kept = shown.strip_suffix('…').map_or(usize::MAX, cells);
+                assert_eq!(
+                    action_readable(&action, usize::from(width)),
+                    kept >= MIN_ACTION_CELLS,
+                    "{width}: {shown}"
+                );
+            }
+        });
+    }
+
+    /// 507-6: the edit buffer is split by the row painter (`fit_spans`): sara am shows as the
+    /// pair and nothing is escaped. The split is idempotent, so a second call could not be told
+    /// from one by any input; this pins what is shown, not the number of calls.
+    #[test]
+    fn the_edit_row_shows_sara_am_split() {
+        with_ascii(false, || {
+            let mut app = app_with_pending("echo hi");
+            app.live.pending_approval.as_mut().unwrap().editing = true;
+            app.input.set("echo ทำ น้ำ");
+            let text = rendered_text(&mut app);
+            assert!(text.contains("echo ทํา น้ํา") && !text.contains('⟨'), "{text}");
         });
     }
 
@@ -4425,6 +4586,137 @@ mod queue_tests {
         assert_eq!(pending_text(&app), ["+x", "-y"]);
     }
 
+    /// T2: opened output that wraps carries a bar on every row it takes, so a continuation
+    /// row is not taken for one of the screen's own rows; the rows still fit the width.
+    #[test]
+    fn opened_output_marks_every_wrapped_row() {
+        let _g = events::display_test_lock();
+        let mut app = new_app(true);
+        let long = "word ".repeat(30);
+        let out = serde_json::json!({"type": "tool_result", "id": "1", "output": format!("{long}\nshort")});
+        on_line(&mut app, &out.to_string(), 40);
+        app.pending.clear();
+        app.width = 40;
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL, None);
+        let rows = transcript_rows(app.pending.iter().cloned(), 40);
+        let text: Vec<String> = rows.iter().map(|r| r.to_string()).collect();
+        assert!(text.len() > 4, "{text:?}");
+        assert!(
+            text.iter().all(|r| r.starts_with(" │ ") && cells(r) <= 40),
+            "{text:?}"
+        );
+    }
+
+    /// 514-17: after ctrl+c twice in a turn the last frame is the same whether chela's cancel
+    /// reached the screen before the quit or not: no spinner, the idle footer, and a cancelled row.
+    #[test]
+    fn ctrl_c_twice_leaves_one_last_frame_whichever_came_first() {
+        let _g = events::display_test_lock();
+        let cancel = r#"{"type":"turn_end","stop_reason":"cancelled","cost_usd":0.0}"#;
+        let mut frames = Vec::new();
+        for answered in [false, true] {
+            let (mut app, mut w) = (new_app(true), Vec::new());
+            app.input.set("kept draft");
+            on_line(&mut app, r#"{"type":"turn_start","turn":1}"#, 80);
+            assert!(app.live.busy);
+            ctrl_c(&mut app, Some(&mut w));
+            ctrl_c(&mut app, Some(&mut w));
+            assert!(app.quit);
+            let lines: &[&str] = if answered { &[cancel] } else { &[] };
+            close_at_quit(&mut app, lines);
+            let rows = pending_text(&app);
+            assert!(
+                rows.last().is_some_and(|r| r.contains("cancelled")),
+                "{answered}: {rows:?}"
+            );
+            assert!(!app.live.busy && app.live.tool.is_none());
+            let backend = ratatui::backend::TestBackend::new(80, VIEWPORT_ROWS);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            let row = |r: &[Cell]| r.iter().map(|c| c.symbol()).collect::<String>();
+            let frame: Vec<String> = terminal
+                .backend()
+                .buffer()
+                .content
+                .chunks(80)
+                .map(row)
+                .collect();
+            assert!(
+                frame[0].contains("idle") && !frame.join("").contains("working"),
+                "{frame:?}"
+            );
+            assert!(
+                frame
+                    .iter()
+                    .any(|r| r.contains("kept draft") && r.contains('│')),
+                "{frame:?}"
+            );
+            assert!(frame.iter().any(|r| r.contains("ctrl+c quit")), "{frame:?}");
+            frames.push(frame);
+        }
+        assert_eq!(frames[0], frames[1]);
+    }
+
+    /// 514-17: one ctrl+c, and a quit that was not a second ctrl+c in a turn, settle nothing.
+    #[test]
+    fn only_the_second_ctrl_c_of_a_turn_settles_it() {
+        let (mut app, mut w) = (new_app(true), Vec::new());
+        on_line(&mut app, r#"{"type":"turn_start","turn":1}"#, 80);
+        ctrl_c(&mut app, Some(&mut w));
+        assert!(!app.cancelled_quit && !app.quit);
+        let mut idle = new_app(true);
+        ctrl_c(&mut idle, Some(&mut w));
+        assert!(idle.quit && !idle.cancelled_quit);
+    }
+
+    /// L4 of the review: a transcript row is never cut between the two halves of a painted
+    /// sara am, at any width.
+    #[test]
+    fn a_wrapped_row_never_splits_the_sara_am_pair() {
+        let _g = events::display_test_lock();
+        let line = vec![vec![Span::raw("ทำงานน้ำคำสั่งทำความสะอาด ".repeat(6))]];
+        for width in 2..60u16 {
+            for row in transcript_rows(line.clone(), width) {
+                let text = row.to_string();
+                assert!(!text.ends_with('\u{E4D}'), "{width}: {text}");
+            }
+        }
+    }
+
+    /// T2: the rows are wrapped once, at the width of the flush. At 4 to 6 columns (a wide
+    /// character and a long line) and after the terminal shrank between ctrl+o and the flush,
+    /// every row still starts with the bar and fits.
+    #[test]
+    fn opened_output_is_marked_at_narrow_widths_and_after_a_shrink() {
+        let _g = events::display_test_lock();
+        let open = |width: u16| {
+            let mut app = new_app(true);
+            let out = serde_json::json!({"type": "tool_result", "id": "1", "output": "日本語の長い行 abcdefghijkl\nxy"});
+            on_line(&mut app, &out.to_string(), 80);
+            app.pending.clear();
+            app.width = width;
+            press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL, None);
+            app
+        };
+        for (opened_at, flushed_at, bar) in [
+            (4, 4, "│"),
+            (5, 5, "│"),
+            (6, 6, " │ "),
+            (80, 12, " │ "),
+            (80, 5, "│"),
+        ] {
+            let app = open(opened_at);
+            let rows = transcript_rows(app.pending.iter().cloned(), flushed_at);
+            let text: Vec<String> = rows.iter().map(|r| r.to_string()).collect();
+            assert!(text.len() > 2, "{text:?}");
+            assert!(
+                text.iter()
+                    .all(|r| r.starts_with(bar) && cells(r) <= usize::from(flushed_at)),
+                "{opened_at}/{flushed_at}: {text:?}"
+            );
+        }
+    }
+
     /// T13: both closing rows start with the mark that model text cannot carry.
     #[test]
     fn closing_rows_carry_the_mark_the_model_cannot_print() {
@@ -4952,7 +5244,7 @@ mod queue_tests {
         let mut drawn = Vec::new();
         flush_with(&mut app, 80, |rows| {
             drawn.extend(rows.iter().map(|r| r.to_string()));
-            Ok(())
+            Ok::<(), std::io::Error>(())
         })
         .unwrap();
         assert_eq!(drawn.iter().filter(|r| r.starts_with("row ")).count(), 600);
@@ -5644,7 +5936,10 @@ mod queue_tests {
                 _ => send(&mut app, key, &mut w),
             }
             close_at_quit(&mut app, &[]);
-            assert!(app.quit && drain(&mut app).join("|") == rows, "{key}");
+            // Two ctrl+c in a turn: the turn ends with a cancelled row, after the queue's.
+            let ended = ["", "|✗ cancelled  · turn 0 · session $0.00"][usize::from(key == "cc")];
+            let got = drain(&mut app).join("|");
+            assert!(app.quit && got == format!("{rows}{ended}"), "{key}: {got}");
         }
         let (mut replay, mut gone) = (new_app(true), queued_two().0);
         fact(&mut replay, 1, "queue", "", 1);
@@ -5753,7 +6048,7 @@ mod queue_tests {
         app.pending = rows();
         let ok = flush_with(&mut app, 80, |c| {
             drawn += c.len();
-            Ok(())
+            Ok::<(), std::io::Error>(())
         });
         assert!(ok.is_ok() && app.pending.is_empty() && drawn == 450);
     }
@@ -6797,8 +7092,21 @@ mod slash_tests {
             );
             assert!(cells(&shown) <= width, "{width}: {shown}");
         }
-        assert_eq!(one("abทำcd", 4), "abทํ…", "cut on the painted form");
+        assert_eq!(
+            one("abทำcd", 4),
+            "ab…",
+            "cut on the painted form, sara am whole"
+        );
+        assert_eq!(
+            one("abทำcd", 5),
+            "abทําcd".replace("cd", "…"),
+            "the pair is kept whole"
+        );
         assert_eq!(one("abทำcd", 6), "abทําcd");
+        // 507-3: escape first, then split sara am. A sara am with no base is escaped as itself;
+        // split first, it would pass as a nikhahit and an `า` and show as sara aa.
+        assert_eq!(one("ก ำ", 80), "ก ⟨U+0E33⟩");
+        assert_eq!(one("ำ ทำ", 80), "⟨U+0E33⟩ ทํา");
     }
 
     /// Round 2, tester finding 1: a description with sara am after a consonant is drawn
@@ -7291,6 +7599,417 @@ mod panel_tests {
         assert!(app.panel.is_some());
         drawn(&mut short, &mut app);
         assert_eq!(notices(&app).len(), 2);
+    }
+
+    /// A terminal as the program meets it: the cursor moves only on a move, a symbol takes its
+    /// width and the cursor follows, a region of one row is the whole screen (as in tmux), and no
+    /// cursor query is answered once `fail_query` is set. It counts the blanking writes.
+    struct Probe {
+        grid: Vec<Vec<String>>,
+        at: (u16, u16),
+        fail_query: bool,
+        clears: usize,
+    }
+
+    impl Probe {
+        /// `rows` x `cols`, the cursor on `row`, where an inline viewport will start.
+        fn new(cols: u16, rows: u16, row: u16) -> Self {
+            let grid = vec![vec![" ".to_string(); usize::from(cols)]; usize::from(rows)];
+            Probe {
+                grid,
+                at: (0, row),
+                fail_query: false,
+                clears: 0,
+            }
+        }
+
+        /// What is on screen, one string per row (a wide symbol's second cell is empty).
+        fn rows(&self) -> Vec<String> {
+            self.grid.iter().map(|r| r.concat()).collect()
+        }
+
+        fn blank(&mut self, rows: std::ops::Range<usize>, cols: std::ops::Range<usize>) {
+            for r in rows {
+                for c in cols.clone() {
+                    self.grid[r][c] = " ".to_string();
+                }
+            }
+        }
+
+        fn scroll(&mut self, rows: std::ops::Range<u16>, n: u16, up: bool) {
+            let rows = if rows.len() < 2 {
+                0..self.grid.len() as u16
+            } else {
+                rows
+            };
+            let (from, to) = (usize::from(rows.start), usize::from(rows.end));
+            for _ in 0..n {
+                let blank = vec![" ".to_string(); self.grid[0].len()];
+                match up {
+                    true => {
+                        self.grid.remove(from);
+                        self.grid.insert(to - 1, blank);
+                    }
+                    false => {
+                        self.grid.remove(to - 1);
+                        self.grid.insert(from, blank);
+                    }
+                }
+            }
+        }
+    }
+
+    impl Backend for Probe {
+        type Error = std::io::Error;
+        fn draw<'a, I>(&mut self, content: I) -> std::io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a Cell)>,
+        {
+            let mut last: Option<(u16, u16)> = None;
+            for (x, y, cell) in content {
+                if last.is_none_or(|(lx, ly)| x != lx + 1 || y != ly) {
+                    self.at = (x, y);
+                }
+                last = Some((x, y));
+                let (col, row) = (usize::from(self.at.0), usize::from(self.at.1));
+                let width = cells(cell.symbol()).max(1);
+                if col < self.grid[row].len() {
+                    self.grid[row][col] = cell.symbol().to_string();
+                    for c in col + 1..(col + width).min(self.grid[row].len()) {
+                        self.grid[row][c] = String::new();
+                    }
+                }
+                self.at.0 += width as u16;
+            }
+            Ok(())
+        }
+        fn hide_cursor(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn show_cursor(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn get_cursor_position(&mut self) -> std::io::Result<Position> {
+            match self.fail_query {
+                true => Err(std::io::Error::other("the terminal gave no answer")),
+                false => Ok(Position::new(self.at.0, self.at.1)),
+            }
+        }
+        fn set_cursor_position<P: Into<Position>>(&mut self, p: P) -> std::io::Result<()> {
+            let p = p.into();
+            self.at = (p.x, p.y);
+            Ok(())
+        }
+        fn clear(&mut self) -> std::io::Result<()> {
+            self.clear_region(ClearType::All)
+        }
+        fn clear_region(&mut self, kind: ClearType) -> std::io::Result<()> {
+            self.clears += 1;
+            let (rows, cols) = (self.grid.len(), self.grid[0].len());
+            let (x, y) = (usize::from(self.at.0), usize::from(self.at.1));
+            match kind {
+                ClearType::All => self.blank(0..rows, 0..cols),
+                ClearType::AfterCursor => {
+                    self.blank(y..y + 1, x..cols);
+                    self.blank(y + 1..rows, 0..cols);
+                }
+                ClearType::CurrentLine => self.blank(y..y + 1, 0..cols),
+                ClearType::UntilNewLine => self.blank(y..y + 1, x..cols),
+                ClearType::BeforeCursor => {
+                    self.blank(0..y, 0..cols);
+                    self.blank(y..y + 1, 0..x + 1);
+                }
+            }
+            Ok(())
+        }
+        fn size(&self) -> std::io::Result<ratatui::layout::Size> {
+            Ok(ratatui::layout::Size::new(
+                self.grid[0].len() as u16,
+                self.grid.len() as u16,
+            ))
+        }
+        fn window_size(&mut self) -> std::io::Result<ratatui::backend::WindowSize> {
+            let columns_rows = self.size()?;
+            Ok(ratatui::backend::WindowSize {
+                columns_rows,
+                pixels: columns_rows,
+            })
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn scroll_region_up(&mut self, r: std::ops::Range<u16>, n: u16) -> std::io::Result<()> {
+            self.scroll(r, n, true);
+            Ok(())
+        }
+        fn scroll_region_down(&mut self, r: std::ops::Range<u16>, n: u16) -> std::io::Result<()> {
+            self.scroll(r, n, false);
+            Ok(())
+        }
+        fn append_lines(&mut self, n: u16) -> std::io::Result<()> {
+            for _ in 0..n {
+                match usize::from(self.at.1) + 1 < self.grid.len() {
+                    true => self.at.1 += 1,
+                    false => self.scroll(0..self.grid.len() as u16, 1, true),
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// An inline terminal of `rows` rows whose viewport starts at row `top`.
+    fn inline<B: Backend>(backend: B) -> Terminal<B> {
+        let viewport = Viewport::Inline(VIEWPORT_ROWS);
+        Terminal::with_options(backend, TerminalOptions { viewport }).unwrap()
+    }
+
+    fn grid(t: &Terminal<TestBackend>) -> Vec<String> {
+        let row = |r: &[Cell]| r.iter().map(|c| c.symbol()).collect::<String>();
+        let width = usize::from(t.backend().buffer().area.width);
+        t.backend()
+            .buffer()
+            .content
+            .chunks(width)
+            .map(row)
+            .collect()
+    }
+
+    /// 514-1, 514-2, 514-5: on an inline viewport with a cell above it, `repaint` leaves that
+    /// cell alone, overwrites what the terminal holds inside the viewport, blanks nothing first
+    /// (one write per cell, no empty frame on a slow link), and works on a backend that cannot
+    /// answer a cursor query.
+    #[test]
+    fn repaint_in_an_inline_viewport_writes_once_and_asks_nothing() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        app.input.set("draft");
+        let mut terminal = inline(Probe::new(80, 24, 10));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let want: Vec<String> = screen_of(&terminal);
+        let held = [
+            (5, 3, Cell::new("M")),
+            (6, 11, Cell::new("#")),
+            (70, 19, Cell::new("#")),
+        ];
+        terminal
+            .backend_mut()
+            .draw(held.iter().map(|(x, y, c)| (*x, *y, c)))
+            .unwrap();
+        terminal.backend_mut().fail_query = true;
+        terminal.backend_mut().clears = 0;
+        repaint(&mut terminal, &mut app).unwrap();
+        let got = screen_of(&terminal);
+        assert!(got[3].starts_with("     M"), "the row above is left alone");
+        assert_eq!(
+            got[10..],
+            want[10..],
+            "the viewport is the frame, whatever it held"
+        );
+        assert_eq!(
+            terminal.backend().clears,
+            0,
+            "no blank write before the frame"
+        );
+        key(&mut app, KeyCode::Char('x'), &mut w);
+    }
+
+    fn screen_of(t: &Terminal<Probe>) -> Vec<String> {
+        t.backend().rows()
+    }
+
+    /// 514-3: the two call sites of `repaint`. After a frame, a changed overlay is drawn again
+    /// in full and an unchanged one is not; the way out leaves the last frame, and the rows
+    /// owed, whatever the terminal held.
+    #[test]
+    fn the_overlay_change_and_the_exit_repaint() {
+        let _g = events::display_test_lock();
+        let stale = |t: &mut Terminal<TestBackend>| {
+            let cell = Cell::new("#");
+            t.backend_mut()
+                .draw([(70u16, 14u16, &cell)].into_iter())
+                .unwrap();
+        };
+        let mut app = app_with(START);
+        let mut inner = TestBackend::new(80, 24);
+        inner.set_cursor_position((0, 10)).unwrap();
+        let mut terminal = inline(inner);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        after_frame(&mut terminal, &mut app).unwrap();
+        stale(&mut terminal);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        after_frame(&mut terminal, &mut app).unwrap();
+        assert!(
+            grid(&terminal)[14].contains('#'),
+            "no overlay change: no repaint"
+        );
+        app.input.set("/h");
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        after_frame(&mut terminal, &mut app).unwrap();
+        assert!(
+            !grid(&terminal)[14].contains('#'),
+            "a new overlay: repainted"
+        );
+        // The way out: chela's last line, the rows owed, then a last frame with the draft.
+        let (tx, rx) = mpsc::channel();
+        tx.send(Msg::Note("owed row".into())).unwrap();
+        app.input.set("kept draft");
+        stale(&mut terminal);
+        finish(&mut terminal, &mut app, &rx).unwrap();
+        let rows = grid(&terminal);
+        assert!(rows.iter().any(|r| r.contains("owed row")), "{rows:?}");
+        assert!(rows.iter().any(|r| r.contains("kept draft")), "{rows:?}");
+        assert!(
+            !rows.iter().any(|r| r.contains('#')),
+            "the last frame is a full one"
+        );
+        assert!(app.pending.is_empty());
+    }
+
+    /// The screen after `app` is drawn on a fresh terminal of 60 x `rows` whose viewport starts
+    /// on `row`: what any later sequence of writes must leave.
+    fn fresh_rows(app: &mut App, rows: u16, row: u16) -> Vec<String> {
+        let mut fresh = inline(Probe::new(60, rows, row));
+        fresh.draw(|f| draw(f, app)).unwrap();
+        screen_of(&fresh)
+    }
+
+    /// 514-16: at 11 rows the viewport has one row above it. A terminal takes the scroll region
+    /// of one row for the whole screen, so an inserted row was drawn over the old first row of
+    /// the viewport and left its tail (`  1│ ls -laeys and commands`). The row is now written by
+    /// hand and the viewport drawn again: the screen is the new row over the frame, and nothing
+    /// else. Wide symbols keep their place and their tail (CJK, emoji with U+FE0F). With no
+    /// overlay change the redraw is the only thing that puts the viewport back.
+    #[test]
+    fn a_row_inserted_with_one_row_above_the_viewport_leaves_no_tail() {
+        let _g = events::display_test_lock();
+        let wide = "日本語テスト中文日本語テスト中文日本語テスト中文ZZ";
+        let hearts = "hearts ❤️ ok ✔️ end ZZ";
+        for (open, text) in [
+            ("list", "  1│ ls"),
+            ("panel", "  1│ ls"),
+            ("none", wide),
+            ("none", hearts),
+        ] {
+            let mut app = app_with(START);
+            let mut terminal = inline(Probe::new(60, 11, 0));
+            let mut w = Vec::new();
+            match open {
+                "list" => app.input.set("/h"),
+                "panel" => ctrl(&mut app, 't', &mut w),
+                _ => {}
+            }
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            after_frame(&mut terminal, &mut app).unwrap();
+            match open {
+                // The first row of two is drawn by `insert_before` (the viewport has room below it).
+                "none" => app
+                    .pending
+                    .extend([vec![Span::raw("first")], vec![Span::raw(text)]]),
+                _ => on_line(&mut app, APPROVAL, 60),
+            }
+            flush(&mut terminal, &mut app).unwrap();
+            // The loop draws next; `flush` has put the viewport back by itself.
+            let got = screen_of(&terminal);
+            let want = fresh_rows(&mut app, 11, 1);
+            assert_eq!(got[0].trim_end(), text, "{open}: {got:?}");
+            assert_eq!(got[1..], want[1..], "{open}");
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            after_frame(&mut terminal, &mut app).unwrap();
+            assert_eq!(
+                screen_of(&terminal)[1..],
+                want[1..],
+                "{open}, after the next frame"
+            );
+        }
+    }
+
+    /// 514-15: a terminal may draw an emoji with U+FE0F wider than it took it, and after a
+    /// delete before it the cells to its right went blank. A draft that holds one is cleared and
+    /// drawn whole when it is edited; other drafts, and a frame with no edit, are not. The
+    /// whole draw leaves what a fresh one shows: the right border, no gap after an emoji, and
+    /// every character of a long draft.
+    #[test]
+    fn a_draft_with_u_fe0f_is_cleared_and_drawn_whole_when_edited() {
+        let _g = events::display_test_lock();
+        let frame = |terminal: &mut Terminal<Probe>, app: &mut App| {
+            terminal.backend_mut().clears = 0;
+            terminal.draw(|f| draw(f, app)).unwrap();
+            after_frame(terminal, app).unwrap();
+            terminal.backend().clears
+        };
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        let mut terminal = inline(Probe::new(60, 20, 0));
+        app.input.set("x ❤️ y");
+        assert_eq!(frame(&mut terminal, &mut app), 1, "the draft now holds one");
+        assert_eq!(frame(&mut terminal, &mut app), 0, "no edit");
+        key(&mut app, KeyCode::Home, &mut w);
+        assert_eq!(
+            frame(&mut terminal, &mut app),
+            0,
+            "the cursor moved, the text did not"
+        );
+        key(&mut app, KeyCode::Char('Q'), &mut w);
+        assert_eq!(frame(&mut terminal, &mut app), 1, "an insert");
+        key(&mut app, KeyCode::Backspace, &mut w);
+        assert_eq!(frame(&mut terminal, &mut app), 1, "a delete");
+        app.input.set("x y");
+        assert_eq!(frame(&mut terminal, &mut app), 1, "the emoji is gone");
+        key(&mut app, KeyCode::Char('Q'), &mut w);
+        assert_eq!(
+            frame(&mut terminal, &mut app),
+            0,
+            "a draft with none is drawn as before"
+        );
+        for draft in [
+            "x ❤️ y ✔️ z",
+            "❤️❤️❤️❤️ abc",
+            &format!("❤️ {}J", "abcdefghij".repeat(6)),
+        ] {
+            let (mut app, mut w) = (app_with(START), Vec::new());
+            let mut terminal = inline(Probe::new(60, 20, 0));
+            app.input.set(draft);
+            frame(&mut terminal, &mut app);
+            for edit in [
+                KeyCode::Home,
+                KeyCode::Char('Q'),
+                KeyCode::Char('Q'),
+                KeyCode::Backspace,
+            ] {
+                key(&mut app, edit, &mut w);
+                frame(&mut terminal, &mut app);
+                let mut fresh = inline(Probe::new(60, 20, 0));
+                fresh.draw(|f| draw(f, &mut app)).unwrap();
+                assert_eq!(
+                    screen_of(&terminal),
+                    screen_of(&fresh),
+                    "{draft:?} after {edit:?}"
+                );
+            }
+            assert!(
+                screen_of(&terminal)[2].ends_with('│'),
+                "{draft:?}: the right border"
+            );
+        }
+    }
+
+    /// 514-8: the draft named on the panel's border is cut before it is escaped, so a huge
+    /// draft costs no more than a short one; the cut shows as an ellipsis.
+    #[test]
+    fn a_huge_draft_on_the_panel_border_is_cut_before_it_is_escaped() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (app_with(START), Vec::new());
+        app.input.set(&"abc ".repeat(2_000_000));
+        ctrl(&mut app, 't', &mut w);
+        let mut terminal = Terminal::new(TestBackend::new(80, VIEWPORT_ROWS)).unwrap();
+        let before = std::time::Instant::now();
+        let rows = drawn(&mut terminal, &mut app);
+        let took = before.elapsed();
+        assert!(
+            rows[VIEWPORT_ROWS as usize - 2].contains("draft kept: abc abc"),
+            "{rows:?}"
+        );
+        assert!(rows[VIEWPORT_ROWS as usize - 2].contains('…'), "{rows:?}");
+        assert!(took < Duration::from_millis(50), "one frame took {took:?}");
     }
 
     /// Review r1, tester: the frame after the overlay changed (none, slash list, panel,
@@ -7985,7 +8704,6 @@ mod panel_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// The work folder of the reads is the last `--cwd` of the start arguments, as chela
     /// The start-up wiring: the reads get the work folder of the last `--cwd` and the chela
     /// resolved for it, canonical and absolute; a bare name is never what is stored, and a
     /// chela under that work folder leaves the tabs with no chela at all.
@@ -8033,6 +8751,18 @@ mod panel_tests {
         }
     }
 
+    /// 521-17: the session starts with the reads resolved before the child was started.
+    #[test]
+    fn the_session_starts_with_the_reads_it_was_given() {
+        let mut reads = ledger::Reads::default();
+        reads.bin = PathBuf::from("/resolved/chela");
+        reads.why = "kept";
+        let app = start_app(&Mode::Replay("file".into(), 0), reads);
+        assert_eq!(app.live.work.bin, PathBuf::from("/resolved/chela"));
+        assert_eq!(app.live.work.why, "kept");
+    }
+
+    /// The work folder of the reads is the last `--cwd` of the start arguments, as chela
     /// reads them; a flag with no value after it is none.
     #[test]
     fn last_value_is_the_last_pair_of_the_flag() {
