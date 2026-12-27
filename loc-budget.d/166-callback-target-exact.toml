@@ -1,0 +1,4 @@
+# chela#166 (leftovers of PR 624). The delegation callback addresses its tmux target exactly instead of by prefix, resolves it to a pane id and refuses the process's own pane when that is known, and bounds the refusal text. The task-state goal and acceptance criteria made from a peer's instruction are capped and fenced, and ping_reply shows its caller through the same helper as the callback. These are the kernel's own callback and prompt state and the header the ping_reply tool writes, so they cannot move to an MCP server. Measured with scripts/loc-gate.sh on main a9e8a66c plus this change: chela-kernel 22706 to 22773, chela-tools 28239 to 28242.
+[budgets]
+chela-kernel = 67
+chela-tools = 3
