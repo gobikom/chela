@@ -86,7 +86,7 @@
 # plain `on:` is the key "on" (so `on:` plus `"on":` is a duplicate), and `074`, `off`, `1e3`, `On`,
 # an explicit tag, a timestamp or a non-string key is refused with a named error (M250-M260).
 # G18 (#164 r503.1) pins that every gate runs before the first step that compiles or runs PR code.
-# Mutations M1-M406 below prove each rule rejects what it should.
+# Mutations M1-M415 below prove each rule rejects what it should.
 # Plain `python3` (not -I: that drops the PYTHONPATH shim of ci/test-gate-dependencies.sh and a
 # user-site PyYAML), with PYTHONSAFEPATH and a first-line sys.path guard so no module is read from
 # the cwd (M274); missing PyYAML fails closed.
@@ -590,8 +590,9 @@ RUN_TOKEN = re.compile(r"[^\s'\"`;|&()<>=]*/[^\s'\"`;|&()<>=]*|[^\s'\"`;|&()<>=/
 # workflow env and defaults, and each job's env, defaults and container.
 # What is compared, and the normalisation (none): the value the strict loader (UniqueKeyLoader)
 # returns, which is what bash receives. Not the file bytes: a YAML presentation change that gives the
-# same value (block style, indentation, a comment outside the scalar) is not a change of what runs; the
-# file itself is guarded by ci-change either way. Line endings: a CR anywhere in a workflow file is
+# same value (block style, indentation, a comment outside the scalar) is not a change of what runs.
+# Workflow files are under the ci-change prefix (.github/workflows/) either way; a composite action file
+# is NOT: only its pin, in this file, is guarded. Line endings: a CR anywhere in a workflow or action file is
 # refused at load (strict_load: exit 2), so a CRLF file never reaches the pin; a CR (or any other
 # control character than tab and newline, or a Unicode format character such as U+202E) that reaches a
 # run: value through a YAML escape changes the hash, and is refused even when re-pinned, because a
@@ -600,11 +601,14 @@ RUN_TOKEN = re.compile(r"[^\s'\"`;|&()<>=]*/[^\s'\"`;|&()<>=]*|[^\s'\"`;|&()<>=/
 # reordered run: step, a changed step or context, and a pin that matches nothing (a removed job or
 # workflow file) all fail. Removing a run: step fails too, until it is re-pinned: dropping a gate is a
 # change a reviewer must see, as G12 does for ci.yml.
-# LIMIT: `uses:` steps of these workflows are not pinned here (their actions are out of scope), nor
-# runs-on, if or strategy of a job (G4-G6 and the runs-on rules judge those), nor what a script does.
-# Review checklist for a re-pin (this file and the workflow are both GUARDED_FILES, so the PR needs
-# ci-change): no ${{ }} interpolated into run: text, every script it names is guarded, no new network
-# fetch or `curl | sh`, no PYTHON* or BASH_ENV env, python run as `python3 -I` or PYTHONSAFEPATH=1.
+# LIMIT: outside ci.yml these stay unpinned, so changing them needs no re-pin: `uses:` steps (action, ref,
+# `with:`) and their order against the run: steps; a job's if, continue-on-error, needs, strategy,
+# permissions, services, runs-on, outputs, timeout-minutes, concurrency and environment; the workflow's
+# name, on, permissions and concurrency; everything in a composite action but its run: steps (`using`,
+# `main`, inputs, outputs); and what a called script does. The runs-on rules and G4-G6 judge some
+# runners and events; for a workflow file, ci-change is the control on the rest.
+# Review checklist for a re-pin (this file is in GUARDED_FILES, so the PR needs ci-change): no ${{ }}
+# interpolated into run: text, every script it names is guarded, no new network fetch or `curl | sh`, no PYTHON* or BASH_ENV env, python run as `python3 -I` or PYTHONSAFEPATH=1.
 # Regenerate: python3 - <<'X'
 #   import yaml,hashlib,json,glob
 #   h=lambda x: hashlib.sha256(json.dumps(x,sort_keys=True,separators=(',',':')).encode()).hexdigest()
@@ -871,11 +875,12 @@ def python_problems(run):
 
 
 def composite_actions():
-    """Every tracked composite action (action.yml / action.yaml at any depth), read like a workflow."""
+    """Every tracked composite action (action.yml / action.yaml at any depth), read by load(), the strict
+    file loader the workflows go through: a file it refuses (duplicate key, ambiguous scalar, CR) is exit 2."""
     found = {}
     for path in sorted(TRACKED):
         if os.path.basename(path) in ("action.yml", "action.yaml") and os.path.isfile(path):
-            found[path] = yaml.safe_load(open(path))
+            found[path] = load(path)
     return found
 
 
@@ -2981,6 +2986,68 @@ if panics:
     print(f"RUNS-ON-SPLIT FAIL: M406 run_pin_problems raised on deep/short/random input: {panics[0]}")
 else:
     print("RUNS-ON-SPLIT ok:   M406 run_pin_problems returns findings, never raises, on deep/short/random UTF-8 input (256 KiB stack)")
+
+# #622 round 1: reject rows for shapes the head already refused with no row of their own.
+run_pin_row("M407 workflow-level defaults changed", lambda d: d[BENCH].__setitem__(
+    "defaults", {"run": {"working-directory": "ci"}}), f"G16 {BENCH}: env, defaults or container changed")
+run_pin_row("M408 a job-level env changed", lambda d: d[BENCH]["jobs"]["bench"].__setitem__(
+    "env", {"BASH_ENV": "ci/x.sh"}), f"G16 {BENCH}: env, defaults or container changed")
+run_pin_row("M409 a step with an empty run: added", lambda d: d[BENCH]["jobs"]["bench"]["steps"].append(
+    {"name": "extra", "run": ""}), f"{LISTED} (new ['extra']")
+run_pin_row("M410 a step that is not a mapping", lambda d: d[BENCH]["jobs"]["bench"]["steps"].append("true"),
+            f"G16 {BENCH} job bench: a step is not a mapping")
+
+
+# #622 round 1: composite actions read from real files by the real composite_actions(). Each file is
+# pinned to what a lenient reader (yaml.safe_load) makes of it, so only the loader can refuse it.
+def action_file_row(name, raw, refused=None, finding=None):
+    """refused: a named exit 2 whose text holds it. finding: a check() line holding it. Neither: accepted."""
+    global fails, TRACKED, RUN_PINS
+    import contextlib, io, tempfile
+    saved, said, code, got = (TRACKED, RUN_PINS), io.StringIO(), None, []
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "action.yml")
+        with open(path, "wb") as handle:
+            handle.write(raw)
+        runs = yaml.safe_load(raw.replace(b"\r\n", b"\n"))["runs"]
+        TRACKED = saved[0] | {path}
+        RUN_PINS = {**saved[1], path: {
+            "@context": pin_hash({"env": None, "defaults": None,
+                                  "jobs": {"runs": {"env": None, "defaults": None, "container": None}}}),
+            "runs": [(st["name"], pin_hash(st)) for st in runs["steps"]]}}
+        try:
+            with contextlib.redirect_stdout(said):
+                got = check(copy.deepcopy(docs))
+        except SystemExit as err:
+            code = err.code
+        finally:
+            TRACKED, RUN_PINS = saved
+    out = said.getvalue()
+    if refused is not None:
+        ok = code == 2 and f"{path}: not loadable" in out and refused in out
+    elif finding is not None:
+        ok = code is None and any(path in l and finding in l for l in got)
+    else:
+        ok = code is None and not got
+    if ok:
+        print(f"RUNS-ON-SPLIT ok:   {name} {'accepted' if refused is None and finding is None else 'rejected'}")
+    else:
+        fails += 1
+        print(f"RUNS-ON-SPLIT FAIL: {name}: wanted refused={refused!r} finding={finding!r}, "
+              f"got exit {code}, said {out.strip()!r}, findings {got}")
+
+
+ACTION_OK = (b"name: x\nruns:\n  using: composite\n  steps:\n    - name: s\n      shell: bash\n      run: |\n        true\n")
+action_file_row("M411 a composite action file with a duplicate run: key",
+                ACTION_OK.replace(b"      run: |\n", b"      run: echo hidden\n      run: |\n"), refused="duplicate mapping key 'run'")
+action_file_row("M412 a composite action file with raw CR line endings", ACTION_OK.replace(b"\n", b"\r\n"),
+                refused="split lines differently")
+action_file_row("M413 a composite action file with a scalar YAML 1.1 and 1.2 read differently",
+                ACTION_OK.replace(b"      shell: bash\n", b"      shell: bash\n      continue-on-error: off\n"),
+                refused="YAML 1.1 and 1.2 read 'off' differently")
+action_file_row("M414 a well-formed pinned composite action file", ACTION_OK)
+action_file_row("M415 G17 still reads a composite action file (unisolated python)",
+                ACTION_OK.replace(b"        true\n", b"        python3 -c 'x'\n"), finding="python not isolated")
 
 if fails:
     print(f"RUNS-ON-SPLIT FAILED: {fails} problem(s)")
