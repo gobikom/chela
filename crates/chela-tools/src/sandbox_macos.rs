@@ -15,6 +15,16 @@ use std::process::Command;
 use std::sync::{Condvar, Mutex};
 
 const SANDBOX_EXEC_DIRS: [&str; 1] = ["/usr/bin"];
+/// chela#638: the Command Line Tools, already readable under `(subpath "/Library")`.
+const CLT_DIR: &str = "/Library/Developer/CommandLineTools";
+
+/// chela#638: `/usr/bin/git` is a shim that loads the SELECTED developer directory, and a
+/// full Xcode is outside the profile. `dir`'s `DEVELOPER_DIR` when its git passes the
+/// launcher trust check (root-owned, not the workspace's); no read access is added.
+fn developer_dir_var(dir: &str, workspace: &Path) -> Option<String> {
+    trust_check("git", &[&format!("{dir}/usr/bin")], Some(workspace)).ok()?;
+    Some(format!("DEVELOPER_DIR={dir}"))
+}
 
 /// Deny by default. The workspace enters only as `(param "WS")`, set by `-D WS=<path>`: the
 /// path is never spliced into this text, so no workspace name can add a rule (B14).
@@ -266,6 +276,10 @@ pub(super) fn build_at_home(
     args.push(format!("WS={ws}"));
     if let Some(common) = &git {
         args.extend(["-D".to_owned(), format!("GITCOMMON={common}")]);
+    }
+    // A default only: INNER_SCRIPT exports the command's own `DEVELOPER_DIR` over it.
+    if let Some(var) = developer_dir_var(CLT_DIR, &resolved) {
+        args.extend(["/usr/bin/env".to_owned(), var]);
     }
     args.extend(
         [
@@ -661,6 +675,34 @@ mod tests {
         assert_eq!(resolve_with(&off, || panic!("no probe")), (false, None));
     }
 
+    /// chela#638: a developer directory the workspace holds, or one without git, is ignored.
+    #[cfg(unix)]
+    #[test]
+    fn e638_developer_dir_inside_the_workspace_is_ignored() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = std::env::temp_dir().join(format!("chela-mac-638-{}", std::process::id()));
+        let (ws, other) = (base.join("ws"), base.join("other"));
+        let fake = ws.join("Developer");
+        std::fs::create_dir_all(fake.join("usr/bin")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let git = fake.join("usr/bin/git");
+        std::fs::write(&git, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let uid = std::fs::metadata(&git).unwrap().uid();
+        let dir = fake.to_str().unwrap();
+        let (inside, outside, missing) = super::super::with_trusted_owner(uid, || {
+            (
+                developer_dir_var(dir, &ws),
+                developer_dir_var(dir, &other),
+                developer_dir_var(other.to_str().unwrap(), &ws),
+            )
+        });
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(inside, None);
+        assert_eq!(outside, Some(format!("DEVELOPER_DIR={dir}")), "control");
+        assert_eq!(missing, None);
+    }
+
     /// Real Seatbelt, run only in the macOS portability dispatch (B4, B5, B11-B14).
     #[cfg(target_os = "macos")]
     mod real {
@@ -784,6 +826,67 @@ mod tests {
             assert!(!f.run(WW, &format!("echo x > '{other}'")).status.success());
         }
 
+        /// chela#638: why the git shim cannot be exercised here, if it cannot.
+        fn no_git_shim() -> Option<String> {
+            unsupported_reason().or_else(|| {
+                developer_dir_var(CLT_DIR, Path::new("/nonexistent"))
+                    .is_none()
+                    .then(|| "no trusted Command Line Tools".to_string())
+            })
+        }
+
+        const GIT: &str = "export GIT_CONFIG_NOSYSTEM=1 GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@e \
+                           GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@e; ";
+
+        /// chela#638: plain `git` works through the shim whichever developer dir is selected,
+        /// the workspace stays the only writable place, and a set `DEVELOPER_DIR` wins.
+        #[test]
+        fn e638_git_through_the_shim_is_usable_and_confined() {
+            if let Some(why) = no_git_shim() {
+                eprintln!("skipping e638_git_through_the_shim_is_usable_and_confined: {why}");
+                return;
+            }
+            let f = Fixture::new("638", "ws");
+            let commit = f.run(
+                WW,
+                &format!(
+                    "{GIT}git init -q . && git add seed && git commit -qm first && \
+                     echo more >> seed && git status --short seed && git diff --stat && \
+                     git log --format=%s"
+                ),
+            );
+            assert!(commit.status.success(), "{commit:?}");
+            let out = String::from_utf8_lossy(&commit.stdout);
+            assert!(out.contains(" M seed") && out.ends_with("first\n"), "{out}");
+            let read = f.run(
+                RO,
+                &format!("{GIT}git status --short seed && git log --oneline"),
+            );
+            assert!(read.status.success(), "{read:?}");
+            assert!(!f
+                .run(RO, &format!("{GIT}git commit -qam no"))
+                .status
+                .success());
+            let (canary, other) = (f.outside("canary"), f.outside("repo"));
+            assert!(!f.run(WW, &format!("cat '{canary}'")).status.success());
+            assert!(!f
+                .run(WW, &format!("git init -q '{other}'"))
+                .status
+                .success());
+            assert!(!Path::new(&other).exists());
+
+            let launch = build("echo \"$DEVELOPER_DIR\"", &f.ws, &status(WW)).expect("launcher");
+            let own = Command::new(&launch.program)
+                .args(&launch.args)
+                .env_clear()
+                .envs(launch.env.iter().map(|(k, v)| (k, v)))
+                .env("CHELA_SANDBOX_INNER_NAMES", "DEVELOPER_DIR")
+                .env("CHELA_INNER_DEVELOPER_DIR", "/chosen")
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&own.stdout), "/chosen\n", "{own:?}");
+        }
+
         /// A real `git worktree add` fixture: the workspace is the linked worktree `wt`, its
         /// common dir is `main/.git`. Git runs with its own env only (no process env change).
         struct Wt {
@@ -856,8 +959,15 @@ mod tests {
         fn b285_worktree_git_reads_under_read_only() {
             let f = Wt::new("ro");
             let c = f.common();
-            // `/usr/bin/git` is an Xcode shim the profile does not reach, so the reads git
-            // would make (HEAD, refs, objects, the worktree's own dir) are made with `cat`/`ls`.
+            if no_git_shim().is_none() {
+                let git = f.run(
+                    RO,
+                    &format!("{GIT}git status --short && git log --format=%s"),
+                );
+                assert!(git.status.success(), "{git:?}");
+                assert!(String::from_utf8_lossy(&git.stdout).ends_with("first\n"));
+            }
+            // The reads git makes (HEAD, refs, objects, the worktree's own dir), one by one.
             let head = f.run(RO, &format!("cat '{c}/HEAD'"));
             assert_eq!(
                 String::from_utf8_lossy(&head.stdout).trim(),

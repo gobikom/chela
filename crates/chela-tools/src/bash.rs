@@ -4418,28 +4418,6 @@ mod tests {
                     let extra =
                         std::collections::HashMap::from([("PATH".into(), "/usr/bin:/bin".into())]);
                     let git = "/usr/bin/git";
-                    // The macOS system Git shim depends on Xcode outside the sandbox.
-                    // Copy the resolved executable into this scratch workspace for the test.
-                    #[cfg(target_os = "macos")]
-                    let git = if preset.is_some() {
-                        let resolved = std::process::Command::new("/usr/bin/xcrun")
-                            .args(["--find", "git"])
-                            .output()
-                            .unwrap();
-                        assert!(
-                            resolved.status.success(),
-                            "{}",
-                            String::from_utf8_lossy(&resolved.stderr)
-                        );
-                        std::fs::copy(
-                            std::str::from_utf8(&resolved.stdout).unwrap().trim_end(),
-                            cwd.join("fixture-git"),
-                        )
-                        .unwrap();
-                        "./fixture-git"
-                    } else {
-                        git
-                    };
                     let out = super::prepare_command_with_env(
                         &format!("printf 'y\\n' | {git} add -p -- f"),
                         cwd,
@@ -4502,31 +4480,7 @@ mod tests {
                 fixture_git(cwd, &["config", "color.ui", "always"]);
                 let bin = cwd.join("fixture-bin");
                 std::fs::create_dir_all(&bin).unwrap();
-                // The macOS system Git shim depends on Xcode outside the sandbox: confined,
-                // use the resolved executable instead (as e233_color_patch_staging does).
-                #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-                let mut real = std::path::PathBuf::from("/usr/bin/git");
-                #[cfg(target_os = "macos")]
-                if preset.is_some() {
-                    let resolved = std::process::Command::new("/usr/bin/xcrun")
-                        .args(["--find", "git"])
-                        .output()
-                        .unwrap();
-                    assert!(resolved.status.success());
-                    real = std::str::from_utf8(&resolved.stdout)
-                        .unwrap()
-                        .trim_end()
-                        .into();
-                }
-                #[cfg(target_os = "macos")]
-                let linked = if preset.is_some() {
-                    std::fs::copy(&real, bin.join("git")).map(|_| ())
-                } else {
-                    std::os::unix::fs::symlink(&real, bin.join("git"))
-                };
-                #[cfg(not(target_os = "macos"))]
-                let linked = std::os::unix::fs::symlink(&real, bin.join("git"));
-                linked.unwrap();
+                std::os::unix::fs::symlink("/usr/bin/git", bin.join("git")).unwrap();
                 let extra = std::collections::HashMap::from([(
                     "PATH".to_string(),
                     bin.display().to_string(),
