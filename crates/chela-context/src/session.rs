@@ -353,6 +353,8 @@ impl Session {
         message.id = id;
         self.next_id = id.saturating_add(1);
         self.messages.push(message);
+        // chela#10: the one limit on the image bytes a session holds.
+        crate::compaction::cap_session_images(&mut self.messages);
         id
     }
 

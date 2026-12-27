@@ -32,6 +32,26 @@ const RESCUE_MIN_CHARS: usize = 1024;
 /// Chars of a tool result carried into the summarisation prompt.
 const SUMMARY_RESULT_PREVIEW: usize = 500;
 
+/// Estimated tokens of one image (chela#10). The wire sends no pixel size to measure, so this
+/// is the most Anthropic bills for one: 4,784 visual tokens, the high-resolution tier of
+/// Claude 4.7 and later (platform.claude.com/docs/en/build-with-claude/vision, "Resolution
+/// and token cost"). The standard tier stops near 1,600 and OpenAI's `gpt-4o` tiles near
+/// 1,445; some OpenAI models can bill more (`gpt-5.5` at `original` detail up to 12,000).
+pub const IMAGE_ESTIMATE_TOKENS: usize = 4_784;
+
+/// Only the newest images are sent, so only this many are counted. Equals
+/// `chela_providers::types::MAX_REQUEST_IMAGES`.
+pub const MAX_ESTIMATED_IMAGES: usize = 20;
+
+/// Decoded image bytes one session holds (chela#10): what one request can carry, so equal to
+/// `chela_providers::types::MAX_REQUEST_IMAGE_BYTES`. The oldest images go first.
+pub const MAX_SESSION_IMAGE_BYTES: usize = 15 * 1024 * 1024;
+
+/// Put ahead of a tool result whose image was dropped, so the model knows it cannot see it.
+/// Ahead, because the oversized-message rescue cuts the tail.
+pub const IMAGE_DROPPED_NOTE: &str = "[chela: an image of this result was dropped to save space \
+                                      and can no longer be seen; run the tool again if needed]\n";
+
 /// Marks the synthetic message a summarising compaction leaves in place of the
 /// messages it replaced, so a reader of a session file can tell it apart from
 /// something the user actually said.
@@ -60,7 +80,63 @@ pub fn estimate_message_tokens(message: &ConversationMessage, count_reasoning: b
             _ => 0,
         })
         .sum();
-    (message.plain_text().chars().count() + reasoning) / CHARS_PER_TOKEN + 1
+    (message.plain_text().chars().count() + reasoning) / CHARS_PER_TOKEN
+        + 1
+        + image_count(message) * IMAGE_ESTIMATE_TOKENS
+}
+
+fn image_count(message: &ConversationMessage) -> usize {
+    message
+        .blocks
+        .iter()
+        .filter(|block| matches!(block, ContentBlock::Image(_)))
+        .count()
+}
+
+/// Remove the `count` oldest images, leaving [`IMAGE_DROPPED_NOTE`] on each result that lost one.
+fn drop_oldest_images(messages: &mut [ConversationMessage], mut count: usize) {
+    for message in messages {
+        if count == 0 {
+            return;
+        }
+        let before = count;
+        message.blocks.retain(|block| {
+            let drop = count > 0 && matches!(block, ContentBlock::Image(_));
+            count -= usize::from(drop);
+            !drop
+        });
+        if count == before {
+            continue;
+        }
+        if let Some(ContentBlock::ToolResult { output, .. }) = message.blocks.first_mut() {
+            if !output.starts_with(IMAGE_DROPPED_NOTE) {
+                output.insert_str(0, IMAGE_DROPPED_NOTE);
+            }
+        }
+    }
+}
+
+/// Drop the oldest images until the rest fit [`MAX_SESSION_IMAGE_BYTES`].
+pub(crate) fn cap_session_images(messages: &mut [ConversationMessage]) {
+    let mut bytes = 0usize;
+    let over = messages
+        .iter()
+        .rev()
+        .flat_map(|message| message.blocks.iter().rev())
+        .filter_map(|block| match block {
+            ContentBlock::Image(image) => Some(image.decoded_len()),
+            _ => None,
+        })
+        .skip_while(|len| {
+            let total = bytes.saturating_add(*len);
+            let fits = total <= MAX_SESSION_IMAGE_BYTES;
+            if fits {
+                bytes = total;
+            }
+            fits
+        })
+        .count();
+    drop_oldest_images(messages, over);
 }
 
 /// Estimated token cost of a message slice. `echo_reasoning`: the active provider echoes
@@ -72,14 +148,32 @@ pub fn estimate_messages_tokens(messages: &[ConversationMessage], echo_reasoning
     } else {
         messages.len()
     };
-    messages
+    let total: usize = messages
         .iter()
         .enumerate()
         .map(|(i, m)| estimate_message_tokens(m, i >= from))
-        .sum()
+        .sum();
+    let images: usize = messages.iter().map(image_count).sum();
+    total - images.saturating_sub(MAX_ESTIMATED_IMAGES) * IMAGE_ESTIMATE_TOKENS
 }
 
-/// Drop oldest messages until the estimate fits `budget_tokens`, keeping at least
+/// While `messages` is over budget, drop old images, keeping the newest one: each already has
+/// its placeholder in text, so this costs less than dropping a message.
+fn shed_images(messages: &mut [ConversationMessage], budget_tokens: usize, echo_reasoning: bool) {
+    loop {
+        let images: usize = messages.iter().map(image_count).sum();
+        let estimate = estimate_messages_tokens(messages, echo_reasoning);
+        if images <= 1 || estimate <= budget_tokens {
+            return;
+        }
+        let uncounted = images.saturating_sub(MAX_ESTIMATED_IMAGES);
+        let excess = (estimate - budget_tokens).div_ceil(IMAGE_ESTIMATE_TOKENS);
+        drop_oldest_images(messages, (uncounted + excess).min(images - 1));
+    }
+}
+
+/// Drop old images ([`IMAGE_DROPPED_NOTE`]), then oldest messages, until the estimate fits
+/// `budget_tokens`, keeping at least
 /// `keep_recent` of them, then rescue what is left if it is still too big.
 ///
 /// The cut point is chosen by [`first_paired_index`], so for a message list in the shape
@@ -107,6 +201,9 @@ pub fn compact(
     if messages.is_empty() {
         return Vec::new();
     }
+    let mut owned = messages.to_vec();
+    shed_images(&mut owned, budget_tokens, echo_reasoning);
+    let messages = owned.as_slice();
     let floor = keep_recent.max(1).min(messages.len());
     let last_droppable = messages.len() - floor;
 
