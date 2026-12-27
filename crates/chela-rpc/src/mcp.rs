@@ -1294,10 +1294,13 @@ impl HttpIo {
         if content_type.contains("text/event-stream") {
             read_sse_response(server_name, response.bytes_stream(), req.id, diagnostics).await
         } else {
-            let body = response
-                .text()
-                .await
-                .map_err(|e| McpError::Protocol(format!("read body from {}: {e}", self.url)))?;
+            let body = response.text().await.map_err(|e| {
+                McpError::Protocol(format!(
+                    "read body from {}: {}",
+                    self.url,
+                    crate::tls::render_cause(&e)
+                ))
+            })?;
             let resp: jsonrpc::Response = serde_json::from_str(body.trim())
                 .map_err(|e| McpError::Protocol(format!("invalid JSON response: {e}")))?;
             if resp.id == Some(req.id) {
@@ -1349,15 +1352,12 @@ fn http_post_error(url: &str, error: reqwest::Error) -> McpError {
     } else if error.is_connect() {
         McpError::Io(std::io::Error::new(
             std::io::ErrorKind::ConnectionRefused,
-            format!(
-                "POST {url} failed: {}",
-                crate::tls::render_send_error(&error)
-            ),
+            format!("POST {url} failed: {}", crate::tls::render_cause(&error)),
         ))
     } else {
         McpError::Protocol(format!(
             "POST {url} failed: {}",
-            crate::tls::render_send_error(&error)
+            crate::tls::render_cause(&error)
         ))
     }
 }
@@ -1389,11 +1389,9 @@ async fn read_sse_response(
     let mut buf: Vec<u8> = Vec::new();
     let mut data = String::new();
     loop {
-        let chunk = stream
-            .next()
-            .await
-            .transpose()
-            .map_err(|e| McpError::Protocol(format!("SSE read error: {e}")))?;
+        let chunk = stream.next().await.transpose().map_err(|e| {
+            McpError::Protocol(format!("SSE read error: {}", crate::tls::render_cause(&e)))
+        })?;
         match chunk {
             None => {
                 return Err(McpError::Protocol(
@@ -1464,7 +1462,9 @@ impl Drop for McpClient {
     fn drop(&mut self) {
         #[cfg(unix)]
         {
-            use chela_policy::process_registry::{signal, term_then_kill};
+            use chela_policy::process_registry::{
+                group_state, signal_group, term_then_kill, GroupState,
+            };
             let diagnostics = self.diagnostics;
             if let Transport::Stdio(io) = &mut self.transport {
                 if let Some(pid) = io.child.id().map(|p| p as i32).filter(|p| *p > 1) {
@@ -1483,14 +1483,8 @@ impl Drop for McpClient {
                     let sweep = term_then_kill(
                         &[pid],
                         DROP_GRACE,
-                        &mut |p, s| {
-                            if signal(p, s) {
-                                Ok(())
-                            } else {
-                                Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
-                            }
-                        },
-                        // Reap the leader first: a zombie keeps kill(-pgid, 0) succeeding.
+                        &mut signal_group,
+                        // Reap the leader first; chela#372: a group of zombies only is gone.
                         // A failed reap is said once, not on every 20 ms poll.
                         &mut |p| {
                             if let Err(error) = child.try_wait() {
@@ -1498,7 +1492,7 @@ impl Drop for McpClient {
                                     note(format!("try_wait during the drop sweep: {error}"));
                                 }
                             }
-                            !signal(p, 0)
+                            group_state(p) == GroupState::Gone
                         },
                         &mut std::time::Instant::now,
                         &mut || std::thread::sleep(Duration::from_millis(20)),
@@ -2169,6 +2163,61 @@ for line in sys.stdin:
             timeout_secs: Some(5),
             verbose: false,
         }
+    }
+
+    /// chela#452: answers one request with headers promising 64 body bytes and a 5-byte body, then closes, so the client's body read fails mid-stream.
+    async fn serve_cut_body(listener: tokio::net::TcpListener, content_type: &'static str) {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = socket.read(&mut buf).await.unwrap();
+            assert!(n > 0, "client closed before the request head");
+            raw.extend_from_slice(&buf[..n]);
+        }
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: 64\r\nconnection: close\r\n\r\nshort"
+        );
+        socket.write_all(reply.as_bytes()).await.unwrap();
+    }
+
+    /// chela#452: the connect error for a body cut mid-stream, with a bearer token set.
+    async fn cut_body_error(content_type: &'static str, name: &str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_cut_body(listener, content_type));
+        let mut config = http_config(format!("http://{addr}/mcp"));
+        config.auth_token = Some("tok-452-secret".into());
+        let error = match McpClient::connect(name, &config).await {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("a cut body must fail connect"),
+        };
+        server.await.unwrap();
+        assert!(!error.contains("tok-452-secret"), "token echoed: {error}");
+        error
+    }
+
+    /// chela#452: a JSON body cut mid-stream keeps its cause (hyper's reason), not only
+    /// reqwest's "error decoding response body".
+    #[tokio::test]
+    async fn http_json_body_cut_keeps_its_cause() {
+        let error = cut_body_error("application/json", "http-cut-json").await;
+        let (_, after) = error.split_once("read body from ").expect("{error}");
+        assert!(
+            after.matches(": ").count() >= 2,
+            "no cause after the reqwest head: {error}"
+        );
+    }
+
+    /// chela#452: an SSE body cut mid-stream keeps its cause.
+    #[tokio::test]
+    async fn http_sse_body_cut_keeps_its_cause() {
+        let error = cut_body_error("text/event-stream", "http-cut-sse").await;
+        let (_, after) = error.split_once("SSE read error: ").expect("{error}");
+        assert!(
+            after.contains(": "),
+            "no cause after the reqwest head: {error}"
+        );
     }
 
     #[tokio::test]

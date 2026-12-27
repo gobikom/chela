@@ -81,6 +81,8 @@ pub mod repo_root {
 }
 
 // chela#1178 T4 PR-3: the Windows job object behind `process_registry`.
+#[cfg(unix)]
+mod group_liveness;
 #[cfg(windows)]
 pub mod windows_job;
 
@@ -575,6 +577,25 @@ pub mod process_registry {
         unsafe { libc::kill(-pgid, signal) == 0 }
     }
 
+    #[cfg(unix)]
+    pub use crate::group_liveness::{group_state, GroupState};
+
+    /// chela#372: [`signal`] for a sweep: `Err(errno)` when undelivered, where an EPERM from a
+    /// group [`group_state`] finds gone (macOS answers EPERM for a zombie-only group) is ESRCH.
+    ///
+    /// # Errors
+    /// The errno of an undelivered signal.
+    #[cfg(unix)]
+    pub fn signal_group(pgid: i32, sig: libc::c_int) -> Result<(), i32> {
+        if signal(pgid, sig) {
+            return Ok(());
+        }
+        match last_errno() {
+            libc::EPERM if group_state(pgid) == GroupState::Gone => Err(libc::ESRCH),
+            errno => Err(errno),
+        }
+    }
+
     /// Windows: ends the whole job of the tracked leader `pid` (timeout, byte cap, interrupt).
     /// False when `pid` has no job or the termination failed.
     #[cfg(windows)]
@@ -654,7 +675,8 @@ pub mod process_registry {
     #[cfg(unix)]
     fn kill_entry((pgid, owner): &Entry) -> Option<String> {
         let delivered = match owner {
-            None => (signal(*pgid, libc::SIGKILL), last_errno()),
+            None => signal_group(*pgid, libc::SIGKILL)
+                .map_or_else(|errno| (false, errno), |()| (true, 0)),
             Some(weak) => match weak.upgrade()?.sweep_kill() {
                 Ok(()) => (true, 0),
                 Err(errno) => (false, errno),
@@ -808,14 +830,13 @@ pub mod process_registry {
             &mut |pgid, sig| match owner_of(pgid) {
                 Some(owner) if sig == libc::SIGTERM => owner.sweep_term(),
                 Some(owner) => owner.sweep_kill(),
-                None if signal(pgid, sig) => Ok(()),
-                None => Err(last_errno()),
+                None => signal_group(pgid, sig),
             },
             &mut |pgid| match owner_of(pgid) {
                 Some(owner) => owner.sweep_gone(),
                 None => {
                     reap_leader_nohang(pgid);
-                    !signal(pgid, 0)
+                    group_state(pgid) == GroupState::Gone
                 }
             },
             &mut Instant::now,
@@ -1431,6 +1452,46 @@ pub mod process_registry {
                 refused > 0 && registered > 0,
                 "the sweep did not land between spawns ({registered} registered, {refused} refused)"
             );
+        }
+
+        /// chela#372: a tracked group whose only member is its unreaped (zombie) leader is
+        /// swept without a failure line: macOS answers EPERM for it, which is not a survivor.
+        #[test]
+        fn zombie_only_group_sweeps_without_a_failure() {
+            use std::io::Write as _;
+            use std::os::unix::process::CommandExt as _;
+            let _serial = serial();
+            for sweep in ["term", "kill"] {
+                let mut child = std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg("read line")
+                    .stdin(std::process::Stdio::piped())
+                    .process_group(0)
+                    .spawn()
+                    .expect("spawn");
+                let pgid = child.id() as i32;
+                let group = TrackedGroup::new(child.id()).expect("track");
+                child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+                // SAFETY: waitid on our own child; WNOWAIT leaves the zombie unreaped.
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                let rc = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        pgid as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOWAIT,
+                    )
+                };
+                assert_eq!(rc, 0);
+                let failures = if sweep == "term" {
+                    terminate_group_for_tests(pgid, Duration::ZERO)
+                } else {
+                    kill_group_for_tests(pgid)
+                };
+                drop(group);
+                let _ = child.wait();
+                assert!(failures.is_empty(), "{sweep}: {failures:?}");
+            }
         }
     }
 }
