@@ -251,6 +251,9 @@ pub enum Selected {
     Refused(String),
 }
 
+/// Where [`SessionStore::default_path`] points when `CHELA_HOME` is refused (chela#157).
+pub const REFUSED_HOME: &str = "/dev/null/chela-home-refused";
+
 pub struct SessionStore {
     db: Connection,
     db_path: PathBuf,
@@ -262,9 +265,15 @@ pub struct SessionStore {
 }
 
 impl SessionStore {
+    /// `<chela home>/sessions.db` when `CHELA_HOME` is set, else under `$XDG_DATA_HOME` or
+    /// `~/.local/share`. chela#157: the chela home comes from the one `CHELA_HOME` reader. A
+    /// relative value is refused, and this returns [`REFUSED_HOME`]`/sessions.db` instead: no
+    /// open, create or read can use a path under `/dev/null`, so callers fail, never the cwd.
     pub fn default_path() -> PathBuf {
-        if let Some(home) = std::env::var_os("CHELA_HOME") {
-            return PathBuf::from(home).join("sessions.db");
+        match chela_transport::home::explicit_chela_home() {
+            Ok(Some(home)) => return home.join("sessions.db"),
+            Ok(None) => {}
+            Err(_) => return Path::new(REFUSED_HOME).join("sessions.db"),
         }
         std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
@@ -5962,5 +5971,55 @@ mod tests {
         assert!(!super::stored_cwd_is(&s(&dir.join("gone")), &canon).unwrap());
         assert!(!super::stored_cwd_is(&s(&file.join("sub")), &canon).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// chela#157: `default_path` takes `CHELA_HOME` from the one reader. Absolute is kept, empty
+    /// means unset (the XDG path), relative is refused: the path sits under `/dev/null`, the
+    /// store cannot be created, and nothing is written in the cwd. Run in a child process so
+    /// the env and the cwd are its own.
+    #[test]
+    fn default_path_takes_chela_home_from_the_authority() {
+        let base = std::env::temp_dir().join(format!("chela-p157-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (cwd, xdg) = (base.join("cwd"), base.join("xdg"));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let abs = base.join("abs").to_string_lossy().into_owned();
+        for (case, home) in [("relative", "rel-home"), ("empty", ""), ("absolute", &abs)] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "store::tests::default_path_child", "--nocapture"])
+                .current_dir(&cwd)
+                .env("CHELA_HOME", home)
+                .env("XDG_DATA_HOME", &xdg)
+                .env("P157_HOME_CASE", case)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains(&format!("p157-case={case}")),
+                "{case}: {stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(std::fs::read_dir(&cwd).unwrap().count(), 0, "{case}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Body of the test above; a no-op unless the parent set its case.
+    #[test]
+    fn default_path_child() {
+        let Ok(case) = std::env::var("P157_HOME_CASE") else {
+            return;
+        };
+        println!("p157-case={case}");
+        let path = SessionStore::default_path();
+        let var = |k: &str| PathBuf::from(std::env::var_os(k).unwrap());
+        match case.as_str() {
+            "relative" => {
+                assert_eq!(path, Path::new("/dev/null/chela-home-refused/sessions.db"));
+                assert!(SessionStore::open_or_create(&path, "m", "/w").is_err());
+            }
+            "empty" => assert_eq!(path, var("XDG_DATA_HOME").join("chela/sessions.db")),
+            _ => assert_eq!(path, var("CHELA_HOME").join("sessions.db")),
+        }
     }
 }

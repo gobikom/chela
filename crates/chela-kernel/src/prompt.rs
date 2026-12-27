@@ -96,10 +96,8 @@ fn load_prompt_with(
             return content;
         }
     }
-    let home = std::env::var_os(crate::config::CHELA_HOME_ENV)
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".chela")));
-    if let Some(base) = home {
+    // chela#157: the chela home comes from `default_home`; a refused one skips this layer.
+    if let Ok(base) = default_home() {
         let user_path = base.join("prompt").join(format!("{name}.md"));
         let shown = crate::config::shown_config_path(&user_path);
         if let Some(content) = read_override(&user_path, name, &shown, emit) {
@@ -2391,6 +2389,33 @@ mod tests {
         for line in [&big, &bad, &ok] {
             assert!(!line.contains(&root_s), "absolute root leaked: {line}");
         }
+    }
+
+    /// chela#157: a relative `CHELA_HOME` is refused here as in `default_home`, so an override
+    /// it would name (resolved against the cwd) is never loaded.
+    #[test]
+    fn relative_chela_home_loads_no_user_override() {
+        let _lock = env_lock();
+        let orig_chela = suppress_chela_home();
+        let root = temp_dir();
+        fs::create_dir_all(root.join("home/prompt")).unwrap();
+        fs::write(root.join("home/prompt/p157.md"), "cwd layer").unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let up = "../".repeat(cwd.components().count());
+        let relative = format!("{up}{}", root.join("home").display());
+        assert!(!Path::new(&relative).is_absolute());
+        let empty = root.join("project");
+        fs::create_dir_all(&empty).unwrap();
+        let mut load = |home: &str| {
+            std::env::set_var("CHELA_HOME", home);
+            super::load_prompt_with("p157", "default", Some(&empty), &mut |_| {})
+        };
+        let absolute = load(&root.join("home").to_string_lossy());
+        let refused = load(&relative);
+        restore_chela_home(orig_chela);
+        fs::remove_dir_all(&root).expect("cleanup");
+        assert_eq!(absolute, "cwd layer");
+        assert_eq!(refused, "default");
     }
 
     /// chela#307 (Low): the oversized-instruction line shows the file under `$HOME`.

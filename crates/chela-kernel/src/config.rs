@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 /// Env var overriding chela's config/credential home. Defaults to `~/.chela`.
-pub const CHELA_HOME_ENV: &str = "CHELA_HOME";
+pub const CHELA_HOME_ENV: &str = chela_transport::home::CHELA_HOME_ENV;
 const MODEL_ENV: &str = "CHELA_MODEL";
 const MAX_ITERATIONS_ENV: &str = "CHELA_MAX_ITERATIONS";
 const MAX_OUTPUT_TOKENS_ENV: &str = "CHELA_MAX_OUTPUT_TOKENS";
@@ -110,9 +110,7 @@ impl Display for ConfigError {
 /// #295: a config path names its root as `$CHELA_HOME` or `$HOME` (longest whole-component
 /// prefix), never the host spelling; a path under neither shows only its file name.
 pub(crate) fn shown_config_path(path: &Path) -> String {
-    let chela = std::env::var_os(CHELA_HOME_ENV)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
+    let chela = chela_transport::home::explicit_chela_home().ok().flatten();
     let mut roots: Vec<(&str, PathBuf)> = [("$CHELA_HOME", chela), ("$HOME", home_env())]
         .into_iter()
         .filter_map(|(name, root)| Some((name, root?)))
@@ -1808,20 +1806,13 @@ impl ChelaConfig {
 /// resolve against the cwd, so the credential store and every other path under the
 /// chela home would land inside the workspace. The message does not echo the value.
 pub fn default_home() -> Result<PathBuf, ConfigError> {
-    if let Some(explicit) = std::env::var_os(CHELA_HOME_ENV) {
-        if !explicit.is_empty() {
-            let explicit = PathBuf::from(explicit);
-            if !explicit.is_absolute() {
-                return Err(ConfigError::Field {
-                    key: CHELA_HOME_ENV,
-                    message: "CHELA_HOME is not an absolute path; refusing to use it \
-                              as the credential directory (a relative path would sit \
-                              inside the model-visible workspace)"
-                        .to_string(),
-                });
-            }
-            return Ok(explicit);
-        }
+    let explicit =
+        chela_transport::home::explicit_chela_home().map_err(|error| ConfigError::Field {
+            key: CHELA_HOME_ENV,
+            message: error.to_string(),
+        })?;
+    if let Some(explicit) = explicit {
+        return Ok(explicit);
     }
     home_env()
         .map(|home| home.join(".chela"))

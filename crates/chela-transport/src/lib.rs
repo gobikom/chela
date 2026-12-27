@@ -11,6 +11,7 @@
 //! discipline (approved plan, "v0 non-foreclosure requirements" §2). If you find yourself
 //! reaching for a truncation constant in this file, the logic belongs one crate down.
 
+pub mod home;
 pub mod main_compat;
 pub mod plan_snapshot;
 #[cfg(test)]
