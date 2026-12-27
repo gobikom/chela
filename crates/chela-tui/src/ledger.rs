@@ -4,6 +4,7 @@
 //! runs as the person, outside the session's sandbox: only a checked id joins the fixed words.
 //! #527: approve also takes the checked names of the request that `chela tasks show` gave for it.
 
+use std::collections::HashMap;
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -17,6 +18,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::events::{ascii, cut, row_of, str_of};
+use crate::signals;
 use crate::thai_words::field_display;
 
 /// The whole command line of each read: no text of the person or of chela is ever in it.
@@ -56,9 +58,13 @@ pub fn argv(at: usize, id: &str) -> Option<Vec<&str>> {
 /// The rows of a tab, each the cells of one task or server (id or name first), or why none.
 pub type Answer = Result<Vec<Vec<String>>, String>;
 pub type Ran = Result<String, String>;
-/// #527: the gate request a blocked task waits on: the rows that show it, cleaned, and the dispatch
-/// id and digest that name it to `approve`; or the one row that says why approve is not asked.
-pub type Request = Result<(Vec<String>, (String, Option<String>)), String>;
+/// #527: the gate request a blocked task waits on: the rows that show it, cleaned, and what
+/// names it to `approve` (`Pin`); or the one row that says why approve is not asked.
+pub type Request = Result<(Vec<String>, Pin), String>;
+/// The dispatch id, the digest of an irreversible request, and the gate point (#606).
+pub type Pin = (String, Option<String>, String);
+/// #606: the gate points `chela tasks approve --expect-point` takes.
+const POINTS: [&str; 3] = ["dispatch", "accept", "irreversible"];
 const UNREAD: &str = "could not read the request";
 const FREE: &str = "not blocked on a gate request";
 const AGAIN: &str = "; press a to read the request again";
@@ -69,10 +75,17 @@ fn is_hex(s: &str, n: usize) -> bool {
 }
 
 /// #527: the words that name a request to `approve`, each value checked again: none if one fails.
-fn pin<'a>(id: &'a str, sha: Option<&'a str>) -> Option<Vec<&'a str>> {
-    let ok = is_hex(id, 32) && sha.is_none_or(|sha| is_hex(sha, 64));
-    let sha = sha.into_iter().flat_map(|sha| ["--expect-sha", sha]);
-    ok.then(|| ["--expect-request", id].into_iter().chain(sha).collect())
+/// #606: they pin its gate point too. A digest does that for an irreversible request (`chela`
+/// refuses `--expect-sha` at any other point, and the longer line would not fit 80 columns);
+/// the other two points are named with `--expect-point`.
+fn pin((id, sha, point): &Pin) -> Option<Vec<&str>> {
+    let sha = sha.as_deref();
+    let ok = is_hex(id, 32)
+        && sha.is_none_or(|sha| is_hex(sha, 64))
+        && POINTS.contains(&point.as_str())
+        && sha.is_some() == (point == "irreversible");
+    let last = sha.map_or(["--expect-point", point], |sha| ["--expect-sha", sha]);
+    ok.then(|| ["--expect-request", id].into_iter().chain(last).collect())
 }
 
 /// #527: the request of task `id` in what `chela tasks show <id> --json` printed. Untrusted: a
@@ -93,9 +106,15 @@ pub fn request(id: &str, json: &str) -> Request {
             false => text(key),
         },
     };
-    let (point, of, why) = (raw("point")?, raw("dispatch_id")?, said("reason")?);
+    let point = raw("point").ok().filter(|point| POINTS.contains(point));
+    if point.is_none() && here && g.is_object() {
+        let points = "dispatch, accept or irreversible";
+        return Err(format!("{UNREAD}: its gate point is not {points}"));
+    }
+    let point = point.ok_or_else(bad)?;
+    let (of, why) = (raw("dispatch_id")?, said("reason")?);
     let by = [text("by"), Ok("no gate".into())][usize::from(g["by"].is_null())].clone()?;
-    let known = here && ["dispatch", "accept", "irreversible"].contains(&point) && is_hex(of, 32);
+    let known = here && is_hex(of, 32);
     let repeat = g["repeat"].as_bool().filter(|_| known).ok_or_else(bad)?;
     let first = format!("approve #{id}? {point} request, asked by {by}: {why}");
     let first = first.split_whitespace().collect::<Vec<_>>().join(" "); // no padding of theirs
@@ -124,7 +143,8 @@ pub fn request(id: &str, json: &str) -> Request {
         sha.as_ref().ok_or_else(bad)?;
     }
     let repeats = "repeat request: approve it from a shell with --repeat";
-    [Ok((rows, (of.to_string(), sha))), Err(repeats.into())][usize::from(repeat)].clone()
+    let pin = (of.to_string(), sha, point.to_string());
+    [Ok((rows, pin)), Err(repeats.into())][usize::from(repeat)].clone()
 }
 
 /// #547: `n` of char `c` named as an escaped char is (`⟨U+0020×9⟩`; ASCII `<U+0020 x9>`).
@@ -180,6 +200,7 @@ pub fn run(mut cmd: Command, max: (usize, Duration), stop: &AtomicBool) -> Ran {
     let whole = Path::new(cmd.get_program()).is_absolute(); // else nothing is searched for
     let spawned = whole.then(|| cmd.stdout(Stdio::piped()).spawn().ok());
     let mut child = spawned.flatten().ok_or("could not start chela")?;
+    let _counted = signals::PanelChild::new(); // #619: until it is reaped, below
     let pipe = child.stdout.take().expect("piped");
     let mut out = pipe.take(max.0 as u64 + 1);
     let (tx, rx) = mpsc::channel();
@@ -199,7 +220,8 @@ pub fn run(mut cmd: Command, max: (usize, Duration), stop: &AtomicBool) -> Ran {
     });
     let err = || erx.recv_timeout(POLL * 200).unwrap_or_default(); // 1 s: a helper may hold it open
     let end = Instant::now() + max.1;
-    let waiting = || Instant::now() < end && !stop.load(Ordering::Relaxed);
+    let stopped = || stop.load(Ordering::Relaxed) || signals::pending().is_some(); // #619
+    let waiting = || Instant::now() < end && !stopped();
     let bytes = loop {
         match rx.recv_timeout(POLL) {
             Err(mpsc::RecvTimeoutError::Timeout) if waiting() => {}
@@ -257,9 +279,33 @@ pub fn parse(at: usize, json: &str) -> Answer {
     let keys: Vec<_> = list.iter().take(MAX_ROWS).map(batch).collect();
     let first = |i: usize| keys.iter().position(|key| *key == keys[i]).unwrap_or(i);
     let mut rows: Vec<_> = rows.into_iter().enumerate().collect();
+    if at == 0 {
+        mark_alike(&mut rows, &keys);
+    }
     rows.sort_by_key(|(i, _)| first(*i) * usize::from(at == 0));
     let rows = rows.into_iter().map(|(_, row)| row).collect();
     Ok(rows)
+}
+
+/// #619: batches that are not the same (`keys`, by the row's place in chela's list) and draw
+/// the same cell get a mark in front, `[1] `, `[2] ` in chela's order, within the cell's 64.
+fn mark_alike(rows: &mut [(usize, Vec<String>)], keys: &[Option<String>]) {
+    let mut alike: HashMap<String, Vec<&str>> = HashMap::new();
+    for (i, row) in rows.iter() {
+        if let Some(key) = &keys[*i] {
+            let same = alike.entry(row[3].clone()).or_default();
+            if !same.contains(&key.as_str()) {
+                same.push(key);
+            }
+        }
+    }
+    for (i, row) in rows.iter_mut() {
+        let same = alike.get(&row[3]).filter(|same| same.len() > 1);
+        let mark = same.zip(keys[*i].as_deref());
+        if let Some(n) = mark.and_then(|(same, key)| same.iter().position(|k| *k == key)) {
+            row[3] = cut(format!("[{}] {}", n + 1, row[3]));
+        }
+    }
 }
 
 /// Why no chela runs: none was found, it is under the work folder, it has other links, or it is not
@@ -499,8 +545,8 @@ impl Reads {
         let mut argv = argv(at, id)?;
         if at == 0 {
             let asked = self.asked.as_ref().filter(|asked| asked.0 == id)?;
-            let (_, (of, sha)) = asked.2.as_ref()?.as_ref().ok()?;
-            argv.extend(pin(of, sha.as_deref())?);
+            let (_, named) = asked.2.as_ref()?.as_ref().ok()?;
+            argv.extend(pin(named)?);
         }
         Some(argv)
     }
@@ -859,7 +905,8 @@ pub(crate) mod tests {
     /// #527: the request of `id` as read: one row, the dispatch id `D` and the digest given.
     #[cfg(unix)]
     pub(crate) fn named(reads: &mut Reads, id: &str, sha: Option<&str>) {
-        let pin = (D.to_string(), sha.map(str::to_string));
+        let point = ["dispatch", "irreversible"][usize::from(sha.is_some())];
+        let pin = (D.to_string(), sha.map(str::to_string), point.to_string());
         let rows = vec![format!("approve #{id}? dispatch request, asked by g: why")];
         reads.asked = Some((id.into(), Instant::now(), Some(Ok((rows, pin)))));
     }
@@ -1720,14 +1767,15 @@ cat "$0.out" 2>/dev/null; exit "$(cat "$0.exit" 2>/dev/null || echo 0)""#;
         let bad = "a\u{1b}[31mred\u{7} ▸ Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345\nran chela: ok";
         assert_eq!(
             said(bad.as_bytes(), "0", 0),
-            "ran chela tasks approve x --expect-request 0123456789abcdef0123456789abcdef: a[31mred ⟨U+25B8⟩ Authorization: [REDACTED:auth-header]"
+            "ran chela tasks approve x --expect-request 0123456789abcdef0123456789abcdef --expect-point dispatch: a[31mred ⟨U+25B8⟩ Authorization: [REDACTED:auth-header]"
         );
         let long = said("ก".repeat(200).as_bytes(), "0", 3);
         assert_eq!(
             long,
             format!("ran chela mcp enable x --json: {}", "ก".repeat(64))
         );
-        let approve = format!("ran chela tasks approve x --expect-request {D}");
+        let approve =
+            format!("ran chela tasks approve x --expect-request {D} --expect-point dispatch");
         assert_eq!(said(b"", "0", 0), format!("{approve}: "));
         assert_eq!(
             said(b"", "3", 0),
@@ -1757,7 +1805,7 @@ cat "$0.out" 2>/dev/null; exit "$(cat "$0.exit" 2>/dev/null || echo 0)""#;
             assert_eq!(
                 acted(&mut none),
                 format!(
-                    "ran chela tasks approve 4 --expect-request {D}: failed, could not start chela{AGAIN}"
+                    "ran chela tasks approve 4 --expect-request {D} --expect-point dispatch: failed, could not start chela{AGAIN}"
                 )
             );
         }
@@ -2104,7 +2152,7 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
         let changed = "chela tasks: the request changed; read it again with chela tasks show 4";
         assert_eq!(
             row,
-            format!("ran chela tasks approve 4 --expect-request {D}: failed, chela exit status: 1: {changed}{AGAIN}")
+            format!("ran chela tasks approve 4 --expect-request {D} --expect-point dispatch: failed, chela exit status: 1: {changed}{AGAIN}")
         );
         assert_eq!(reads.act(1, "4"), Some(()));
         let row = acted(&mut reads);
@@ -2165,7 +2213,8 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
         for point in ["dispatch", "accept"] {
             let got = request("4", &show("4", &gate(point))).unwrap();
             let row = format!("approve #4? {point} request, asked by gate-1: needs a person");
-            assert_eq!(got, (vec![row], (D.to_string(), None)), "{point}");
+            let pin = (D.to_string(), None, point.to_string());
+            assert_eq!(got, (vec![row], pin), "{point}");
         }
         let got = request("12", &show("12", &irreversible("git push origin topic"))).unwrap();
         let rows = [
@@ -2173,7 +2222,12 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
             "  git_push: git push origin topic",
         ];
         assert_eq!(got.0, rows);
-        assert_eq!(got.1, (D.to_string(), Some(SHA.to_string())));
+        let pin = (
+            D.to_string(),
+            Some(SHA.to_string()),
+            "irreversible".to_string(),
+        );
+        assert_eq!(got.1, pin);
         // #547: the command is shown blank for blank, each run of blanks but a lone inner one named:
         // the digest that `y` names covers every one, and no padding is left to read as text.
         let got = request("4", &show("4", &irreversible(" a  b   c d "))).unwrap();
@@ -2220,7 +2274,7 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
         let more = gate("dispatch").replace('}', &format!(r#","command_sha256":"{SHA}","x":1}}"#));
         assert_eq!(
             request("4", &show("4", &more)).unwrap().1,
-            (D.to_string(), None)
+            (D.to_string(), None, "dispatch".to_string())
         );
     }
 
@@ -2260,11 +2314,6 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
         let (up, short, long) = (D.to_uppercase(), &D[1..], format!("{D}0"));
         let hidden = format!("{}\u{200b}", &D[1..]);
         let mut bad = vec![
-            whole.replace("\"dispatch\"", "\"other\""),
-            whole.replace("\"dispatch\"", "\"Dispatch\""),
-            whole.replace("\"dispatch\"", "\"dispatch \""),
-            whole.replace("\"dispatch\"", "7"),
-            whole.replace("\"point\"", "\"points\""),
             whole.replace("\"needs a person\"", "[\"needs a person\"]"),
             whole.replace("\"reason\"", "\"reasons\""),
             whole.replace("\"gate-1\"", "7"),
@@ -2310,6 +2359,166 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
         for gate in &bad {
             assert_eq!(request("4", &show("4", gate)), unread, "{gate}");
         }
+    }
+
+    /// #606: approve names the gate point of the request that was read, so `chela` can tell that
+    /// the task now waits at another one; the point is checked as the CLI checks it, and a request
+    /// with no point of the three says so and gives nothing to run.
+    #[test]
+    fn approve_passes_the_gate_point_that_was_read() {
+        let _g = crate::events::display_test_lock();
+        let irreversible = irreversible("git push");
+        for (point, gate) in [
+            ("dispatch", gate("dispatch")),
+            ("accept", gate("accept")),
+            ("irreversible", irreversible),
+        ] {
+            let mut reads = Reads::default();
+            let read = request("4", &show("4", &gate));
+            reads.asked = Some(("4".into(), Instant::now(), Some(read)));
+            let argv = reads.words(0, "4").unwrap();
+            // A digest is refused by `chela` at any point but irreversible, so it names that one.
+            let want = match point {
+                "irreversible" => ["--expect-sha", SHA],
+                point => ["--expect-point", point],
+            };
+            assert_eq!(argv[5..], want, "{argv:?}");
+        }
+        let whole = gate("dispatch");
+        for bad in [
+            whole.replace("\"dispatch\"", "\"other\""),
+            whole.replace("\"dispatch\"", "\"Dispatch\""),
+            whole.replace("\"dispatch\"", "\"accept \""),
+            whole.replace("\"dispatch\"", "\"\""),
+            whole.replace("\"dispatch\"", "7"),
+            whole.replace("\"dispatch\"", "null"),
+            whole.replace("\"point\"", "\"points\""),
+        ] {
+            let why = request("4", &show("4", &bad)).unwrap_err();
+            assert_eq!(
+                why, "could not read the request: its gate point is not dispatch, accept or irreversible",
+                "{bad}"
+            );
+        }
+        // The argv itself takes no point but the three, however it was asked for.
+        let other = ("a".repeat(32), None, "other".to_string());
+        assert_eq!(pin(&other), None);
+    }
+
+    /// #619: batches that are not the same and draw the same cell are told apart by a mark in
+    /// front of it, within the 64 characters; a batch that draws alone has none.
+    /// What this change parses, on a small stack: deep, short and random UTF-8 answers.
+    #[test]
+    fn no_answer_panics_the_list_or_the_request_reader() {
+        let run = || {
+            let pieces = [
+                "{",
+                "}",
+                "[",
+                "]",
+                ":",
+                ",",
+                "\"",
+                "\\",
+                "null",
+                "0",
+                "-1e9",
+                "batch_id",
+                "point",
+                "dispatch",
+                "gate",
+                "digest",
+                "id",
+                "ก\u{e33}",
+                "\u{1f9d1}",
+                "\u{202e}",
+                " ",
+            ];
+            let mut seed = 1u64;
+            let mut texts = vec![
+                String::new(),
+                "[".repeat(100_000),
+                "{\"a\":".repeat(100_000),
+            ];
+            for n in 0..2_000 {
+                let mut text = String::new();
+                for _ in 0..n % 61 {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    text += pieces[(seed >> 33) as usize % pieces.len()];
+                }
+                let row = |id: u64| {
+                    let batch = format!("{}{text}{id}", "b".repeat(64));
+                    serde_json::json!({"id": id, "batch_id": batch, "status": text, "attempt": 1,
+                        "max_attempts": 2, "point": text, "gate": {"point": text, "digest": text}})
+                };
+                texts.push(serde_json::json!([row(1), row(2)]).to_string());
+                texts.push(text);
+            }
+            for text in &texts {
+                let _ = (parse(0, text), parse(1, text), request("1", text));
+            }
+        };
+        let thread = std::thread::Builder::new().stack_size(256 * 1024);
+        thread.spawn(run).unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn batches_that_draw_the_same_cell_are_marked_apart() {
+        let _g = crate::events::display_test_lock();
+        let task = |id: u32, batch: &str| {
+            format!(
+                r#"{{"id":{id},"status":"queued","attempt":0,"max_attempts":1,"batch_id":{batch}}}"#
+            )
+        };
+        let same = "p".repeat(64);
+        let (a, b) = (format!("\"{same}A\""), format!("\"{same}B\""));
+        let list = [
+            task(5, &a),
+            task(4, &b),
+            task(3, "\"short\""),
+            task(2, &a),
+            task(1, "null"),
+            task(6, "\"no batch\""),
+        ];
+        let rows = parse(0, &format!("[{}]", list.join(","))).unwrap();
+        let cells: Vec<_> = rows.iter().map(|row| (&*row[0], &*row[3])).collect();
+        let one = format!("[1] {}", "p".repeat(60));
+        let two = format!("[2] {}", "p".repeat(60));
+        let want = [
+            ("#5", &*one),
+            ("#2", &*one),
+            ("#4", &*two),
+            ("#3", "short"),
+            ("#1", "no batch"),
+            ("#6", "no batch"),
+        ];
+        assert_eq!(cells, want);
+    }
+
+    /// #595: every locale name of the child's allow-list, written out here, passes by name.
+    #[test]
+    fn every_locale_name_passes_to_the_child() {
+        let locale = [
+            "LANG",
+            "LANGUAGE",
+            "LC_ALL",
+            "LC_ADDRESS",
+            "LC_COLLATE",
+            "LC_CTYPE",
+            "LC_IDENTIFICATION",
+            "LC_MEASUREMENT",
+            "LC_MESSAGES",
+            "LC_MONETARY",
+            "LC_NAME",
+            "LC_NUMERIC",
+            "LC_PAPER",
+            "LC_TELEPHONE",
+            "LC_TIME",
+        ];
+        let vars = locale.iter().chain(&["LC_GITHUB_TOKEN", "LANG_TOKEN"]);
+        let got = child_env(vars.map(|name| (name.into(), "x".into())));
+        let got: Vec<_> = got.iter().map(|var| var.0.to_str().unwrap()).collect();
+        assert_eq!(got, locale);
     }
 
     /// #527: a request chela itself would not approve, and one that needs `--repeat`, give the
@@ -2374,7 +2583,8 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
             assert!(!clean.contains(&bad) && named, "{clean}");
             let first = format!("approve #4? irreversible request, asked by {clean}: {clean}");
             assert_eq!(rows, [first, format!("  {clean}: {clean}")], "{mark:?}");
-            assert_eq!(pin, (D.to_string(), Some(SHA.to_string())));
+            let sha = Some(SHA.to_string());
+            assert_eq!(pin, (D.to_string(), sha, "irreversible".to_string()));
         }
         // The longest command chela keeps, 512 bytes, is all there.
         let long = "x".repeat(512);
@@ -2384,7 +2594,12 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
 
     fn asked_with(id: &str, pin: (&str, Option<&str>)) -> Reads {
         let mut reads = Reads::default();
-        let pin = (pin.0.to_string(), pin.1.map(str::to_string));
+        let point = ["dispatch", "irreversible"][usize::from(pin.1.is_some())];
+        let pin = (
+            pin.0.to_string(),
+            pin.1.map(str::to_string),
+            point.to_string(),
+        );
         reads.asked = Some((id.into(), Instant::now(), Some(Ok((vec![], pin)))));
         reads
     }
@@ -2396,7 +2611,15 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
     #[test]
     fn the_argv_of_approve_names_the_request_that_was_read_or_there_is_none() {
         let reads = asked_with("4", (D, None));
-        let want = ["tasks", "approve", "4", "--expect-request", D];
+        let want = [
+            "tasks",
+            "approve",
+            "4",
+            "--expect-request",
+            D,
+            "--expect-point",
+            "dispatch",
+        ];
         assert_eq!(reads.words(0, "4").unwrap(), want);
         let reads = asked_with("4", (D, Some(SHA)));
         let want = [
@@ -2501,7 +2724,10 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
             (id.as_str(), got),
             (
                 "4",
-                Some(Ok((vec![row.to_string()], (D.to_string(), None))))
+                Some(Ok((
+                    vec![row.to_string()],
+                    (D.to_string(), None, "dispatch".to_string()),
+                )))
             )
         );
         assert!(at > since, "the time is the time of the answer");

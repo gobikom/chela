@@ -1,0 +1,157 @@
+//! #619: TERM and HUP. The handler only keeps the number. The event loop sees it and leaves the
+//! way a quit does, so the same code kills and reaps the children; `run` then ends the process by
+//! that signal. A watchdog does it for a main thread that cannot get there: one blocked in a write,
+//! or reading a terminal that hung up. No child gets a process group of its own.
+
+#[cfg(unix)]
+pub use unix::*;
+
+#[cfg(unix)]
+mod unix {
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering::SeqCst};
+    use std::time::{Duration, Instant};
+
+    /// How long the way out of a quit has before the watchdog takes it over.
+    const GRACE: Duration = Duration::from_secs(2);
+    const TICK: Duration = Duration::from_millis(20);
+
+    static SIGNAL: AtomicI32 = AtomicI32::new(0);
+    /// The session's child until one side claims it to kill and reap it: its pid, then 0.
+    static SESSION: AtomicI32 = AtomicI32::new(0);
+    /// The children of the work panel that are not reaped yet.
+    static PANEL: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn keep(signal: libc::c_int) {
+        SIGNAL.store(signal, SeqCst); // an atomic store is all a handler may do here
+    }
+
+    /// Catches TERM and HUP; one that was ignored at start (`nohup`) stays ignored.
+    pub fn install() {
+        for signal in [libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: zeroed is a valid `sigaction`; `keep` is async-signal-safe.
+            unsafe {
+                let mut old: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(signal, std::ptr::null(), &mut old) != 0
+                    || old.sa_sigaction == libc::SIG_IGN
+                {
+                    continue;
+                }
+                let mut new: libc::sigaction = std::mem::zeroed();
+                new.sa_sigaction = keep as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                new.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut new.sa_mask);
+                libc::sigaction(signal, &new, std::ptr::null_mut());
+            }
+        }
+        let _ = std::thread::Builder::new().spawn(watch);
+    }
+
+    pub fn pending() -> Option<i32> {
+        Some(SIGNAL.load(SeqCst)).filter(|signal| *signal != 0)
+    }
+
+    pub fn session(pid: u32) {
+        SESSION.store(pid as i32, SeqCst);
+    }
+
+    /// The pid of the session's child, for the one that asks first; it then reaps it.
+    pub fn claim_session() -> Option<i32> {
+        Some(SESSION.swap(0, SeqCst)).filter(|pid| *pid != 0)
+    }
+
+    /// Counts a child of the panel from its start until it is dropped, after it was reaped.
+    pub struct PanelChild;
+
+    impl PanelChild {
+        pub fn new() -> Self {
+            PANEL.fetch_add(1, SeqCst);
+            PanelChild
+        }
+    }
+
+    impl Drop for PanelChild {
+        fn drop(&mut self) {
+            PANEL.fetch_sub(1, SeqCst);
+        }
+    }
+
+    fn watch() {
+        let signal = loop {
+            match pending() {
+                Some(signal) => break signal,
+                None => std::thread::sleep(TICK),
+            }
+        };
+        std::thread::sleep(GRACE); // the process is gone by now if the main thread got there
+        if let Some(pid) = claim_session() {
+            // SAFETY: our child, which nobody else reaps once it is claimed.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                libc::waitpid(pid, std::ptr::null_mut(), 0);
+            }
+        }
+        // The panel's threads see the signal and reap their own.
+        let end = Instant::now() + Duration::from_secs(1);
+        while PANEL.load(SeqCst) > 0 && Instant::now() < end {
+            std::thread::sleep(TICK);
+        }
+        restore();
+        die(signal);
+    }
+
+    /// The terminal as it was found, without the lock of stdout (the main thread may hold it)
+    /// and without waiting for a terminal that takes nothing.
+    fn restore() {
+        let _ = ratatui::crossterm::terminal::disable_raw_mode();
+        let off = b"\x1b[?2004l\x1b[<1u\x1b[?25h";
+        let mut out = libc::pollfd {
+            fd: libc::STDOUT_FILENO,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: one live pollfd, and a live buffer of that length.
+        unsafe {
+            if libc::poll(&mut out, 1, 100) == 1 && out.revents & libc::POLLOUT != 0 {
+                libc::write(out.fd, off.as_ptr().cast(), off.len());
+            }
+        }
+    }
+
+    /// Ends the process by `signal`, so that its parent is told which one.
+    pub fn die(signal: i32) -> ! {
+        // SAFETY: plain calls on a set of our own.
+        unsafe {
+            libc::signal(signal, libc::SIG_DFL);
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, signal);
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+            libc::raise(signal);
+            libc::_exit(128 + signal)
+        }
+    }
+}
+
+/// Off unix there is no TERM or HUP to catch.
+#[cfg(not(unix))]
+mod other {
+    pub fn install() {}
+    pub fn pending() -> Option<i32> {
+        None
+    }
+    pub fn session(_: u32) {}
+    pub fn claim_session() -> Option<i32> {
+        Some(0)
+    }
+    pub struct PanelChild;
+    impl PanelChild {
+        pub fn new() -> Self {
+            PanelChild
+        }
+    }
+    pub fn die(signal: i32) -> ! {
+        std::process::exit(128 + signal)
+    }
+}
+#[cfg(not(unix))]
+pub use other::*;
