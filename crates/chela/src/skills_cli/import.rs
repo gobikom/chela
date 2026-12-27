@@ -100,7 +100,8 @@ fn refuse_linked(meta: &fs::Metadata) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Lists a source without following anything; every refusal is a code, nothing is skipped.
+/// Lists a source without following anything; every refusal is a code. The one thing skipped is
+/// a `.DS_Store` file (macOS Finder metadata): not listed, so not copied, counted or limited.
 fn inspect(source: &Path) -> Result<Source, Failure> {
     let meta = fs::symlink_metadata(source).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => (1, "not_found"),
@@ -149,6 +150,10 @@ fn inspect(source: &Path) -> Result<Source, Failure> {
             let kind = meta.file_type();
             if kind.is_symlink() {
                 return Err((1, "symlink"));
+            }
+            // A hard-linked one falls through to `refuse_linked`, a directory is walked.
+            if kind.is_file() && name == ".DS_Store" && refuse_linked(&meta).is_ok() {
+                continue;
             }
             if !plain(&name) || !(kind.is_dir() || kind.is_file()) {
                 return Err((1, "invalid_skill"));
