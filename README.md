@@ -189,7 +189,9 @@ carries `"sandbox":"workspace-write","sandbox_default":true`. Commands may then 
 the work folder (operator verify commands excepted, see below), and on macOS they have no network and cannot read the home directory outside
 the work folder. To opt out, start with `--sandbox danger-full-access` or `--policy allow-all`:
 `--sandbox danger-full-access` turns the default off, but commands then stay refused as without
-it; only `--policy allow-all` gives unconfined commands. A policy override of
+it; only `--policy allow-all` gives unconfined commands. Under it chela still refuses the pushes to
+`main`/`master` it recognises, but that check reads command text and can be missed: protect
+important branches on the server (branch protection) before you use it. A policy override of
 `headless.bash-capability` (the committed file or `CHELA_POLICY_OVERRIDE`) does not turn the
 default off: under it commands stay confined.
 Where that sandbox cannot start (Windows, no user namespaces or no trusted `sandbox-exec`, a

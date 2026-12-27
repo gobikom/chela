@@ -2185,15 +2185,15 @@ impl PolicyEngine for PolicyChain {
 /// - Path-qualified binary: `/usr/bin/git push origin main`
 /// - A global option not listed in `plain_words` that takes its value as the next
 ///   word, an alias (`git -c alias.p=push p`), or a redirect before the subcommand
-/// - The chela#639 shapes wherever only the whitespace split would reach them
+/// - The chela#639 and chela#645 shapes wherever only the whitespace split would reach them
 ///   (inside quotes, or after quoting that throws off the quote reading)
 /// - A substitution that yields a word that matters (`git $(echo push) origin
 ///   main`), or that stands where an option or its value is not expected
 ///   (`git $(x) push origin main`)
 /// - An unquoted `)` inside a `$(...)` that does not close a `(`, as in `case`
 ///
-/// Here-document prose and a redirect to a file named `main` can be refused;
-/// that is accepted.
+/// Here-document prose, a redirect to a file named `main`, and a delete whose
+/// backticks name `main` before a `|` (use `$(...)`) can be refused; that is accepted.
 ///
 /// Text-level command scanning is a best-effort guardrail, not a security
 /// boundary. For stronger enforcement, use git server-side hooks or branch
