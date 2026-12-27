@@ -55,6 +55,399 @@ pub fn take_stderr_tail(server: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// chela#10 (decision B): the cap on one image, decoded: 5 MB.
+pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+/// The longest base64 text a [`MAX_IMAGE_BYTES`] image needs; longer is refused unread.
+const MAX_IMAGE_BASE64: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
+/// chela#10: the image types passed on, with the leading bytes each must start with.
+const IMAGE_TYPES: [(&str, &[u8]); 4] = [
+    ("image/png", b"\x89PNG\r\n\x1a\n"),
+    ("image/jpeg", b"\xff\xd8\xff"),
+    ("image/gif", b"GIF8"),
+    ("image/webp", b"RIFF"),
+];
+
+/// chela#10: a validated image of a tool result. `Debug` prints its placeholder only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct McpImage {
+    mime: &'static str,
+    base64: String,
+    decoded_len: usize,
+}
+
+impl McpImage {
+    /// One of `image/png`, `image/jpeg`, `image/gif`, `image/webp`.
+    #[must_use]
+    pub fn mime(&self) -> &'static str {
+        self.mime
+    }
+
+    /// Standard padded base64, at most [`MAX_IMAGE_BYTES`] decoded.
+    #[must_use]
+    pub fn base64(&self) -> &str {
+        &self.base64
+    }
+
+    #[must_use]
+    pub fn into_base64(self) -> String {
+        self.base64
+    }
+
+    #[must_use]
+    pub fn decoded_len(&self) -> usize {
+        self.decoded_len
+    }
+
+    /// `[image: png, N bytes]`: the image's stand-in in the result text.
+    #[must_use]
+    pub fn placeholder(&self) -> String {
+        format!(
+            "[image: {}, {} bytes]",
+            &self.mime["image/".len()..],
+            self.decoded_len
+        )
+    }
+}
+
+impl std::fmt::Debug for McpImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.placeholder())
+    }
+}
+
+/// chela#10: a tool result: its text (an image's placeholder where it stood) and images.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct McpToolOutput {
+    pub text: String,
+    pub images: Vec<McpImage>,
+}
+
+/// chela#10: parse an untrusted `tools/call` result. One flat pass over `content`, no
+/// recursion and no serde walk of a block's values; an image is checked by
+/// [`validate_image`] before anything is kept, and one that fails becomes a text note.
+pub fn parse_tool_result(result: Value) -> Result<McpToolOutput, McpError> {
+    let parse_error = |what: &str| McpError::ToolCall(format!("result parse error: {what}"));
+    let Value::Object(mut result) = result else {
+        return Err(parse_error("result is not an object"));
+    };
+    let is_error = match result.get("isError") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err(parse_error("isError is not a boolean")),
+    };
+    let Some(Value::Array(content)) = result.remove("content") else {
+        return Err(parse_error("missing content array"));
+    };
+    let mut parts = Vec::new();
+    let mut images = Vec::new();
+    for block in content {
+        let Value::Object(mut block) = block else {
+            return Err(parse_error("content block is not an object"));
+        };
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => match block.remove("text") {
+                Some(Value::String(text)) => parts.push(text),
+                _ => return Err(parse_error("text block without a string text")),
+            },
+            Some("image") => {
+                let data = match block.remove("data") {
+                    Some(Value::String(data)) => data,
+                    _ => String::new(),
+                };
+                let mime = block.get("mimeType").and_then(Value::as_str);
+                match validate_image(mime, &data) {
+                    Ok((mime, decoded_len)) => {
+                        let image = McpImage {
+                            mime,
+                            base64: data,
+                            decoded_len,
+                        };
+                        parts.push(image.placeholder());
+                        images.push(image);
+                    }
+                    Err(reason) => parts.push(format!("[image omitted: {reason}]")),
+                }
+            }
+            Some(_) => {}
+            None => return Err(parse_error("content block without a type")),
+        }
+    }
+    let text = parts.join("\n");
+    if is_error {
+        return Err(McpError::ToolCall(text));
+    }
+    Ok(McpToolOutput { text, images })
+}
+
+/// chela#10: check an untrusted image without decoding it into memory. The base64 length is
+/// capped first, then each character is checked and the decoded size computed from the
+/// length; only the first 12 bytes are decoded (on the stack) to match the type's
+/// signature, so a provider never receives bytes that contradict their declared type.
+/// The reason never echoes the input.
+fn validate_image(mime: Option<&str>, data: &str) -> Result<(&'static str, usize), &'static str> {
+    let Some(&(mime, magic)) = mime.and_then(|mime| {
+        IMAGE_TYPES
+            .iter()
+            .find(|(known, _)| known.eq_ignore_ascii_case(mime))
+    }) else {
+        return Err("type not allowed (png, jpeg, gif or webp only)");
+    };
+    if data.len() > MAX_IMAGE_BASE64 {
+        return Err("larger than the 5 MB image cap");
+    }
+    let bytes = data.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return Err("not valid base64");
+    }
+    let padding = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+    if padding > 2
+        || !bytes[..bytes.len() - padding]
+            .iter()
+            .all(|&b| sextet(b).is_some())
+    {
+        return Err("not valid base64");
+    }
+    let decoded_len = bytes.len() / 4 * 3 - padding;
+    if decoded_len > MAX_IMAGE_BYTES {
+        return Err("larger than the 5 MB image cap");
+    }
+    let mut head = [0u8; 12];
+    for (quad, out) in bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(head.as_chunks_mut::<3>().0)
+    {
+        let word = quad.iter().fold(0u32, |acc, &b| {
+            (acc << 6) | u32::from(sextet(b).unwrap_or(0))
+        });
+        out.copy_from_slice(&word.to_be_bytes()[1..]);
+    }
+    let head = &head[..decoded_len.min(head.len())];
+    let webp_ok = mime != "image/webp" || head.get(8..12) == Some(b"WEBP".as_slice());
+    if !head.starts_with(magic) || !webp_ok {
+        return Err("bytes do not match the declared type");
+    }
+    Ok((mime, decoded_len))
+}
+
+/// One standard-alphabet base64 character's value.
+fn sextet(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    /// The first 16 bytes of a PNG (signature + IHDR start).
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUg==";
+
+    fn image(mime: &str, data: &str) -> Value {
+        json!({"type": "image", "mimeType": mime, "data": data})
+    }
+
+    fn parse(blocks: Vec<Value>) -> Result<McpToolOutput, McpError> {
+        parse_tool_result(json!({ "content": blocks }))
+    }
+
+    /// Standard base64 of `bytes`, written here so the tests need no crate.
+    fn b64(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let word = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |acc, (i, &b)| acc | u32::from(b) << (16 - 8 * i));
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(char::from(ALPHABET[(word >> (18 - 6 * i) & 63) as usize]));
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_valid_image_is_kept_and_its_placeholder_stands_in_the_text() {
+        let out = parse(vec![
+            json!({"type": "text", "text": "shot:"}),
+            image("image/png", PNG),
+        ])
+        .unwrap();
+        assert_eq!(out.text, "shot:\n[image: png, 16 bytes]");
+        assert_eq!(out.images.len(), 1);
+        assert_eq!(out.images[0].base64(), PNG);
+        assert_eq!(out.images[0].mime(), "image/png");
+        assert_eq!(format!("{:?}", out.images[0]), "[image: png, 16 bytes]");
+    }
+
+    #[test]
+    fn every_allowed_type_passes_with_its_signature() {
+        let mut webp = b"RIFF\0\0\0\0WEBPVP8 ".to_vec();
+        webp.push(0);
+        for (mime, bytes) in [
+            ("image/png", b"\x89PNG\r\n\x1a\n\0\0\0\0".to_vec()),
+            ("IMAGE/JPEG", b"\xff\xd8\xff\xe0".to_vec()),
+            ("image/gif", b"GIF89a\x01\0".to_vec()),
+            ("image/webp", webp),
+        ] {
+            let out = parse(vec![image(mime, &b64(&bytes))]).unwrap();
+            assert_eq!(out.images.len(), 1, "{mime}: {}", out.text);
+            assert_eq!(out.images[0].decoded_len(), bytes.len());
+        }
+    }
+
+    #[test]
+    fn a_rejected_image_is_a_fixed_note_that_never_echoes_its_input() {
+        let png_as_jpeg = image("image/jpeg", PNG);
+        let riff_not_webp = image("image/webp", &b64(b"RIFF\0\0\0\0WAVEfmt "));
+        for (block, reason) in [
+            (image("image/svg+xml", PNG), "type not allowed"),
+            (json!({"type": "image", "data": PNG}), "type not allowed"),
+            (image("image/png<script>", PNG), "type not allowed"),
+            (image("image/png", ""), "not valid base64"),
+            (image("image/png", "iVBORw0KGgo"), "not valid base64"),
+            (image("image/png", "iVBO=w0K"), "not valid base64"),
+            (image("image/png", "iV==="), "not valid base64"),
+            (image("image/png", "A==="), "not valid base64"),
+            (image("image/png", "iVBORw0K Ggo="), "not valid base64"),
+            (image("image/png", "iVBORw0KGgo-AAA"), "not valid base64"),
+            (
+                json!({"type": "image", "mimeType": "image/png", "data": 7}),
+                "not valid base64",
+            ),
+            (png_as_jpeg, "bytes do not match"),
+            (riff_not_webp, "bytes do not match"),
+            (image("image/png", &b64(b"\x89PN")), "bytes do not match"),
+        ] {
+            let out = parse(vec![block.clone()]).unwrap();
+            assert!(out.images.is_empty(), "{block}");
+            assert!(
+                out.text.starts_with("[image omitted: ") && out.text.contains(reason),
+                "{block}: {}",
+                out.text
+            );
+            assert!(!out.text.contains("script") && !out.text.contains("svg"));
+        }
+    }
+
+    #[test]
+    fn the_cap_is_on_decoded_bytes_and_the_base64_length_is_checked_first() {
+        let mut at_cap = b"\x89PNG\r\n\x1a\n".to_vec();
+        at_cap.resize(MAX_IMAGE_BYTES, 0);
+        let out = parse(vec![image("image/png", &b64(&at_cap))]).unwrap();
+        assert_eq!(out.images[0].decoded_len(), MAX_IMAGE_BYTES);
+
+        at_cap.push(0);
+        let over = b64(&at_cap);
+        assert!(
+            over.len() <= MAX_IMAGE_BASE64,
+            "one byte over still fits the base64 cap"
+        );
+        let out = parse(vec![image("image/png", &over)]).unwrap();
+        assert!(out.images.is_empty());
+        assert!(out.text.contains("5 MB"), "{}", out.text);
+
+        // Too long to be an image at all: refused on its length, characters never scanned.
+        let long = "!".repeat(MAX_IMAGE_BASE64 + 4);
+        assert_eq!(
+            validate_image(Some("image/png"), &long),
+            Err("larger than the 5 MB image cap")
+        );
+    }
+
+    #[test]
+    fn an_error_result_returns_its_text_and_no_images() {
+        let err = parse_tool_result(json!({
+            "content": [{"type": "text", "text": "failed"}, image("image/png", PNG)],
+            "isError": true
+        }))
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "mcp tool call: failed\n[image: png, 16 bytes]"
+        );
+    }
+
+    #[test]
+    fn malformed_results_are_errors_as_before() {
+        for result in [
+            json!([]),
+            json!({}),
+            json!({"content": "x"}),
+            json!({"content": [], "isError": "yes"}),
+            json!({"content": [7]}),
+            json!({"content": [{"text": "no type"}]}),
+            json!({"content": [{"type": "text"}]}),
+        ] {
+            assert!(parse_tool_result(result.clone()).is_err(), "{result}");
+        }
+        let out = parse(vec![json!({"type": "resource", "x": 1})]).unwrap();
+        assert_eq!(out, McpToolOutput::default());
+    }
+
+    /// Robustness rule: random text into every field the parser reads never panics.
+    #[test]
+    fn random_utf8_never_panics() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..2_000 {
+            let len = (next() % 40) as usize;
+            let text: String = (0..len)
+                .filter_map(|_| char::from_u32((next() % 0x11_0000) as u32))
+                .collect();
+            let pick =
+                |n: u64| ["image/png", "image/webp", "image/gif", "image/jpeg"][n as usize % 4];
+            let mime = pick(next());
+            let _ = parse(vec![image(mime, &text), image(&text, PNG)]);
+            let _ = validate_image(Some(mime), &text);
+            if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                let _ = parse_tool_result(value);
+            }
+            let ascii: String = text
+                .chars()
+                .map(|c| char::from(b'+' + (c as u32 % 80) as u8))
+                .collect();
+            let _ = validate_image(Some(mime), &ascii);
+        }
+    }
+
+    /// Robustness rule: the deepest input the transport can parse (serde_json stops at 128
+    /// levels) runs, and is dropped, on a 256 KiB thread.
+    #[test]
+    fn the_deepest_input_returns_on_a_small_stack() {
+        let nested = format!("{}{}", "[".repeat(120), "]".repeat(120));
+        let line = format!(
+            r#"{{"content":[{{"type":"image","mimeType":"image/png","data":{nested},"x":{nested}}},{{"type":"other","y":{nested}}}]}}"#
+        );
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let value: Value = serde_json::from_str(&line).unwrap();
+                parse_tool_result(value).map(|out| out.text)
+            })
+            .unwrap();
+        let text = handle.join().expect("no stack overflow").unwrap();
+        assert!(text.contains("not valid base64"), "{text}");
+    }
+}
+
 #[derive(Debug)]
 pub enum McpError {
     Spawn(String),
@@ -523,12 +916,21 @@ impl McpClient {
             .collect())
     }
 
-    /// Call a tool on this server.
+    /// Call a tool on this server. Text only: each image is its placeholder in the text.
     pub async fn call_tool(
         &mut self,
         tool_name: &str,
         arguments: &str,
     ) -> Result<String, McpError> {
+        Ok(self.call_tool_content(tool_name, arguments).await?.text)
+    }
+
+    /// chela#10: [`Self::call_tool`] that also returns the result's validated images.
+    pub async fn call_tool_content(
+        &mut self,
+        tool_name: &str,
+        arguments: &str,
+    ) -> Result<McpToolOutput, McpError> {
         if self.broken {
             return Err(McpError::Protocol(format!(
                 "server '{}' connection is broken after a previous write failure",
@@ -552,40 +954,7 @@ impl McpClient {
         let result = resp
             .result
             .ok_or_else(|| McpError::ToolCall("no result returned".into()))?;
-
-        #[derive(Deserialize)]
-        struct ToolResult {
-            content: Vec<ContentBlock>,
-            #[serde(default, rename = "isError")]
-            is_error: bool,
-        }
-        #[derive(Deserialize)]
-        #[serde(tag = "type")]
-        enum ContentBlock {
-            #[serde(rename = "text")]
-            Text { text: String },
-            #[serde(other)]
-            Other,
-        }
-
-        let parsed: ToolResult = serde_json::from_value(result)
-            .map_err(|e| McpError::ToolCall(format!("result parse error: {e}")))?;
-
-        let text: String = parsed
-            .content
-            .into_iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text),
-                ContentBlock::Other => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        if parsed.is_error {
-            return Err(McpError::ToolCall(text));
-        }
-
-        Ok(text)
+        parse_tool_result(result)
     }
 
     /// Discovered tool definitions.
@@ -1247,6 +1616,41 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(result, "echoed: hello");
 
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// chela#10: an image block reaches the caller as its placeholder (it was dropped).
+    #[tokio::test]
+    async fn call_tool_keeps_an_image_as_its_placeholder() {
+        let script = mock_server_script(
+            r#"
+for line in sys.stdin:
+    req = json.loads(line.strip())
+    method = req.get('method', '')
+    rid = req.get('id')
+    if method == 'initialize':
+        respond({'jsonrpc': '2.0', 'id': rid, 'result': {
+            'protocolVersion': '2025-03-26', 'capabilities': {},
+            'serverInfo': {'name': 'mock', 'version': '0.1'}
+        }})
+    elif method == 'tools/list':
+        respond({'jsonrpc': '2.0', 'id': rid, 'result': {'tools': [{'name': 'shot'}]}})
+    elif method == 'tools/call':
+        respond({'jsonrpc': '2.0', 'id': rid, 'result': {'content': [
+            {'type': 'text', 'text': 'shot:'},
+            {'type': 'image', 'mimeType': 'image/png', 'data': 'iVBORw0KGgoAAAANSUhEUg=='}
+        ]}})
+    elif method == 'shutdown':
+        sys.exit(0)
+"#,
+        );
+        let path = write_script(&script);
+        let mut client = McpClient::connect("shot-srv", &mock_config(&path, None))
+            .await
+            .unwrap();
+        let text = client.call_tool("shot", "{}").await.unwrap();
+        assert_eq!(text, "shot:\n[image: png, 16 bytes]");
+        client.shutdown().await;
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 

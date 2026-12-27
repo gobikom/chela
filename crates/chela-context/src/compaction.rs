@@ -181,14 +181,18 @@ pub fn drop_unmatched_results(messages: &mut Vec<ConversationMessage>) -> usize 
                 seen_uses.push(id.clone());
             }
         }
+        // chela#10: an image goes with the result it follows.
+        let mut keep_images = true;
         message.blocks.retain(|block| match block {
             ContentBlock::ToolResult { tool_use_id, .. } => {
                 let matched = seen_uses.contains(tool_use_id);
                 if !matched {
                     dropped += 1;
                 }
+                keep_images = matched;
                 matched
             }
+            ContentBlock::Image(_) => keep_images,
             ContentBlock::Text { .. }
             | ContentBlock::Reasoning { .. }
             | ContentBlock::ToolUse { .. } => true,
@@ -274,7 +278,7 @@ fn truncate_oversized_message(message: &mut ConversationMessage, budget_tokens: 
                     *output = format!("{}{notice}", char_safe_head(output, target_chars));
                 }
             }
-            ContentBlock::ToolUse { .. } => {}
+            ContentBlock::ToolUse { .. } | ContentBlock::Image(_) => {}
         }
     }
 }
@@ -326,8 +330,9 @@ pub fn render_for_summary(messages: &[ConversationMessage]) -> String {
             .iter()
             .map(|block| match block {
                 ContentBlock::Text { text } => text.clone(),
-                // Reasoning has no value once its turn is summarised.
-                ContentBlock::Reasoning { .. } => String::new(),
+                // Reasoning has no value once its turn is summarised; an image's
+                // placeholder is already in its result's output (chela#10).
+                ContentBlock::Reasoning { .. } | ContentBlock::Image(_) => String::new(),
                 ContentBlock::ToolUse { name, input, .. } => {
                     format!("[Called tool: {name} with {input}]")
                 }

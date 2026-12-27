@@ -941,6 +941,12 @@ pub trait ToolExecutor {
         None
     }
 
+    /// chela#10: the images of the call `execute`/`execute_call` just ran (drained once).
+    /// Only an MCP tool returns any; they never reach the observer, only the session.
+    fn take_images(&mut self) -> Vec<chela_context::session::ToolImage> {
+        Vec::new()
+    }
+
     /// chela#1378: redact a line for a terminal/stderr display with the registered
     /// secret set. The default is the identity — executors with no secrets have none.
     /// The skill-prepare failure line prints a model-supplied name, which can carry a
@@ -7515,7 +7521,9 @@ where
                         self.observer.on_tool_call(id, name, input);
                     }
                     // Reasoning is echoed to the provider only; no observer sees it.
-                    ContentBlock::Reasoning { .. } | ContentBlock::ToolResult { .. } => {}
+                    ContentBlock::Reasoning { .. }
+                    | ContentBlock::ToolResult { .. }
+                    | ContentBlock::Image(_) => {}
                 }
             }
 
@@ -8142,6 +8150,8 @@ where
                     }
                 }
 
+                // chela#10: drained for every result, so an image never outlives its call.
+                result_message.attach_tool_images(self.tool_executor.take_images());
                 self.session.push(result_message.clone());
                 tool_results.push(result_message);
             }
