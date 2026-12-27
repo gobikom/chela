@@ -4338,6 +4338,11 @@ where
             segment.clear();
         };
         for (id, name, input) in run {
+            // An interrupt (one that answered a pending prompt included) stops the deciding:
+            // no later hook or prompt, as the sequential loop-top poll would end the turn.
+            if self.interrupt_ends_turn(false) {
+                break;
+            }
             let ctx = self.task_policy_context();
             let (decision, input, asked) = self.decide_noting_ask(&name, input, ctx.as_ref());
             let overridden = chela_policy::take_last_override();

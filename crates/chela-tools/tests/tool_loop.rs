@@ -2621,8 +2621,11 @@ mod parallel_reads {
 
     /// Asks for any read whose path starts with `ask`; cancels `cancel_on` when it
     /// evaluates a read of that path.
+    /// Also denies a path starting `deny`, terminally denies one starting `kill`, and logs
+    /// every evaluation (each one stands for a PreToolUse hook run) in `evals`.
     struct Policy {
         cancel_on: Option<(&'static str, CancellationToken)>,
+        evals: Log,
     }
 
     impl PolicyEngine for Policy {
@@ -2639,6 +2642,19 @@ mod parallel_reads {
             _: Option<&PolicyContext>,
         ) -> Approval {
             let path = input["path"].as_str().unwrap_or("");
+            push(&self.evals, path.to_string());
+            if path.starts_with("deny") {
+                return Approval::Decided(PolicyDecision::Deny {
+                    policy_id: "p63.deny".into(),
+                    reason: "denied by test".into(),
+                });
+            }
+            if path.starts_with("kill") {
+                return Approval::Decided(PolicyDecision::DenyTerminal {
+                    policy_id: "p63.kill".into(),
+                    reason: "capability denied by test".into(),
+                });
+            }
             if let Some((target, token)) = &self.cancel_on {
                 if path == *target {
                     token.cancel();
@@ -2654,12 +2670,18 @@ mod parallel_reads {
         }
     }
 
-    /// Allows every request, logging it.
-    struct Gate(Log);
+    /// Allows every request, logging it. A request for a path starting `ask-stop` is
+    /// answered the way the session gate answers an interrupt: cancel, then `Interrupted`.
+    struct Gate(Log, Option<CancellationToken>);
 
     impl ApprovalGate for Gate {
         fn ask(&mut self, request: &ApprovalRequest) -> ApprovalAnswer {
-            push(&self.0, format!("ask:{}", path_of(&request.input)));
+            let path = path_of(&request.input);
+            push(&self.0, format!("ask:{path}"));
+            if let (true, Some(token)) = (path.starts_with("ask-stop"), &self.1) {
+                token.cancel();
+                return ApprovalAnswer::Deny(DenyCause::Interrupted);
+            }
             ApprovalAnswer::Allow
         }
         fn propose_plan(&mut self, _: &[PlanStep]) -> PlanAnswer {
@@ -2685,6 +2707,21 @@ mod parallel_reads {
         policy: Policy,
         token: Option<CancellationToken>,
     ) -> Run {
+        let (ended, exec, seen) = run_full(calls, configure, policy, token);
+        Run {
+            exec,
+            seen,
+            ended: ended.expect("turn"),
+        }
+    }
+
+    /// The turn's end (or error), the executor + gate log, and the observer log.
+    fn run_full(
+        calls: &[(&str, &str, &str)],
+        configure: impl FnOnce(&mut Fake),
+        policy: Policy,
+        token: Option<CancellationToken>,
+    ) -> (Result<TurnEnd, RuntimeError>, Vec<String>, Vec<String>) {
         let exec: Log = Arc::default();
         let seen: Log = Arc::default();
         let mut fake = Fake::new(&exec);
@@ -2697,22 +2734,21 @@ mod parallel_reads {
             vec![],
         )
         .with_policy_engine(Box::new(policy))
-        .with_approval_gate(Box::new(Gate(Arc::clone(&exec))))
+        .with_approval_gate(Box::new(Gate(Arc::clone(&exec), token.clone())))
         .with_observer(Box::new(Seen(Arc::clone(&seen))));
         if let Some(token) = token {
             runtime.with_interrupt_token(token);
         }
-        let ended = runtime.run_turn("go").expect("turn").ended;
+        let ended = runtime.run_turn("go").map(|summary| summary.ended);
         let take = |log: &Log| log.lock().expect("log").clone();
-        Run {
-            exec: take(&exec),
-            seen: take(&seen),
-            ended,
-        }
+        (ended, take(&exec), take(&seen))
     }
 
     fn quiet() -> Policy {
-        Policy { cancel_on: None }
+        Policy {
+            cancel_on: None,
+            evals: Arc::default(),
+        }
     }
 
     #[test]
@@ -2833,6 +2869,7 @@ mod parallel_reads {
         let token = CancellationToken::new();
         let policy = Policy {
             cancel_on: Some(("c", token.clone())),
+            evals: Arc::default(),
         };
         let run = run(
             &[
@@ -2887,5 +2924,81 @@ mod parallel_reads {
             "the batch ran; its result stays"
         );
         assert!(results[2].contains("r3:true:interrupted before this tool ran"));
+    }
+
+    #[test]
+    fn a_denied_read_never_joins_a_batch_or_runs() {
+        let run = run(
+            &[
+                ("r1", "read_file", "a"),
+                ("r2", "read_file", "b"),
+                ("r3", "read_file", "deny-x"),
+                ("r4", "read_file", "c"),
+                ("r5", "grep_search", "d"),
+            ],
+            |_| {},
+            quiet(),
+            None,
+        );
+        assert_eq!(run.exec, ["batch:a,b", "batch:c,d"], "deny-x never ran");
+        let results: Vec<&String> = run
+            .seen
+            .iter()
+            .filter(|e| e.starts_with("result"))
+            .collect();
+        assert_eq!(results[2], "result:r3:true:denied by test");
+        assert_eq!(results.len(), 5);
+    }
+
+    #[test]
+    fn nothing_after_a_terminal_denial_in_a_read_run_is_decided() {
+        let policy = quiet();
+        let evals = Arc::clone(&policy.evals);
+        let (ended, exec, _) = run_full(
+            &[
+                ("r1", "read_file", "a"),
+                ("r2", "read_file", "b"),
+                ("r3", "read_file", "kill-x"),
+                ("r4", "read_file", "ask-1"),
+                ("r5", "read_file", "e"),
+            ],
+            |_| {},
+            policy,
+            None,
+        );
+        assert!(ended.is_err(), "a terminal denial ends the turn");
+        assert_eq!(exec, ["batch:a,b"], "no prompt and no run after kill-x");
+        assert_eq!(*evals.lock().expect("evals"), ["a", "b", "kill-x"]);
+    }
+
+    #[test]
+    fn an_interrupt_answering_a_prompt_stops_deciding_the_run() {
+        let token = CancellationToken::new();
+        let policy = quiet();
+        let evals = Arc::clone(&policy.evals);
+        let run = run(
+            &[
+                ("r1", "read_file", "a"),
+                ("r2", "read_file", "ask-stop"),
+                ("r3", "read_file", "ask-2"),
+                ("r4", "read_file", "d"),
+            ],
+            |_| {},
+            policy,
+            Some(token),
+        );
+        assert_eq!(run.exec, ["ask:ask-stop"], "no later prompt, nothing ran");
+        assert_eq!(
+            *evals.lock().expect("evals"),
+            ["a", "ask-stop"],
+            "no later hook"
+        );
+        assert!(matches!(run.ended, TurnEnd::Interrupted));
+        let results: Vec<&String> = run
+            .seen
+            .iter()
+            .filter(|e| e.starts_with("result"))
+            .collect();
+        assert_eq!(results.len(), 4, "every call is answered");
     }
 }

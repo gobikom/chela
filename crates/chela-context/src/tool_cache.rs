@@ -458,11 +458,11 @@ impl ToolResultCache {
     }
 }
 
-/// chela#38: whether two calls are the same cache entry (same tool, same canonical
-/// input), so a parallel batch can defer a repeat until the first one is stored.
+/// chela#38: the key a call's cache entry is stored under (tool, canonical input), so a
+/// parallel batch can defer a repeat until the first one is stored.
 #[must_use]
-pub fn same_call(tool_a: &str, input_a: &Value, tool_b: &str, input_b: &Value) -> bool {
-    tool_a == tool_b && canonical_input(input_a) == canonical_input(input_b)
+pub fn cache_key(tool: &str, input: &Value) -> (String, String) {
+    (tool.to_string(), canonical_input(input))
 }
 
 /// Canonical form of a tool input, for keying.
@@ -999,17 +999,13 @@ mod tests {
     }
 
     #[test]
-    fn same_call_compares_the_canonical_input_and_the_tool() {
+    fn cache_key_is_the_tool_and_the_canonical_input() {
         let one = json!({ "path": "a.rs", "limit": 1 });
         let other: serde_json::Value =
             serde_json::from_str(r#"{ "limit": 1, "path": "a.rs" }"#).expect("parses");
-        assert!(super::same_call("read_file", &one, "read_file", &other));
-        assert!(!super::same_call("read_file", &one, "grep_search", &one));
-        assert!(!super::same_call(
-            "read_file",
-            &one,
-            "read_file",
-            &read("a.rs")
-        ));
+        let key = |tool, input| super::cache_key(tool, input);
+        assert_eq!(key("read_file", &one), key("read_file", &other));
+        assert_ne!(key("read_file", &one), key("grep_search", &one));
+        assert_ne!(key("read_file", &one), key("read_file", &read("a.rs")));
     }
 }
