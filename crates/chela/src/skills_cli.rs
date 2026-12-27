@@ -8,8 +8,10 @@ use chela_kernel::{skills::valid_skill_name, SkillRegistry, BUILTIN_NAMES};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
-const USAGE: &str =
-    "Usage: chela skills list [--json] | enable NAME [--json] | disable NAME [--json]";
+#[cfg(unix)]
+mod import;
+
+const USAGE: &str = "Usage: chela skills list [--json] | enable NAME [--json] | disable NAME [--json] | import <dir|file.md> [--name NAME] [--replace] [--json]";
 type Failure = (u8, &'static str);
 
 pub(super) fn run(args: &[String]) -> u8 {
@@ -36,6 +38,8 @@ fn command(args: &[&str]) -> Result<(), Failure> {
         ["list", "--json"] => list(true)?,
         [verb @ ("enable" | "disable"), name] => toggle(name, *verb == "enable", false)?,
         [verb @ ("enable" | "disable"), name, "--json"] => toggle(name, *verb == "enable", true)?,
+        #[cfg(unix)]
+        ["import", rest @ ..] => import::run(rest)?,
         _ => return Err((2, "usage")),
     }
     Ok(())
@@ -161,6 +165,24 @@ fn toggle(name: &str, enable: bool, as_json: bool) -> Result<(), Failure> {
     let found = !builtin && discover()?.get(name).is_some();
     if !enable && !found {
         return Err((1, "not_found"));
+    }
+    // An enable of a name that is neither listed nor a skill here is refused before the lock is
+    // taken, so a refusal creates no CHELA_HOME and leaves no lock file behind.
+    if enable
+        && (builtin || !found)
+        && !read_config(&home)
+            .map_err(classify)?
+            .disabled_skills()
+            .contains(name)
+    {
+        return Err((
+            1,
+            if builtin {
+                "not_toggleable"
+            } else {
+                "not_found"
+            },
+        ));
     }
     let changed = edit_config(&home, |object| {
         let mut names: BTreeSet<String> = match object.get("disabled_skills") {

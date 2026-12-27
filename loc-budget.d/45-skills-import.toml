@@ -1,0 +1,4 @@
+# chela#45 PR2 (Refs #45): `chela skills import` in the new crates/chela/src/skills_cli/import.rs, plus the #604 follow-up that a refused `enable` is decided before the config lock is taken (skills_cli.rs). Measured with scripts/loc-gate.sh on base c87370f2 vs this change: chela 29126 to 29579 (+453), chela-kernel 22494 to 22499 (+5, discovery ignores leftover import staging dirs). Review r1: hard-link refusal, identity checks against a swap during the copy, an atomic directory swap for replace with a keep-the-old-copy fallback. Tests are not counted.
+[budgets]
+chela = 453
+chela-kernel = 5

@@ -41,7 +41,9 @@ import sys
 # type -> (required fields, optional fields)
 SCHEMA = {
     "turn_start": ({"turn"}, set()),
-    "tool_call": ({"id", "name", "input"}, set()),
+    # chela#34: `step_id` names the plan step in progress when the call was emitted (see
+    # docs/DESIGN.md, `plan` event); absent when none was.
+    "tool_call": ({"id", "name", "input"}, {"step_id"}),
     "tool_result": ({"id", "output", "is_error"}, {"status"}),
     "message": ({"text"}, set()),
     "heartbeat": ({"ts"}, {"context_pct"}),
@@ -67,7 +69,21 @@ SCHEMA = {
          "cache_creation_input_tokens", "cache_read_input_tokens", "usage_missing"},
     ),
     "task_start": ({"task_number"}, {"prompt", "prompt_truncated", "model"}),
+    # chela#34: the agent's plan as a full snapshot, and one event per step status the model
+    # reported explicitly. Both are additive: a stream without them stays valid.
+    "plan": ({"schema", "revision", "task", "turn", "steps"}, {"truncated", "replay"}),
+    "plan_step_status": (
+        {"schema", "revision", "task", "turn", "id", "status", "source"},
+        set(),
+    ),
 }
+
+# chela#34: the closed set of step statuses, the statuses that leave a step open, and the
+# sources a `plan_step_status` may name.
+_STEP_STATUSES = frozenset({"pending", "in_progress", "done", "failed", "skipped"})
+_OPEN_STEP_STATUSES = frozenset({"pending", "in_progress"})
+_STEP_SOURCES = frozenset({"reported"})
+_PLAN_STEP_FIELDS = {"id", "title", "status"}
 
 # Envelope fields every emitted line carries (the events-log writer adds them to each event).
 ENVELOPE = {"seq", "ts", "agent"}
@@ -119,7 +135,7 @@ _ERROR_KINDS = frozenset({
 
 TYPES = {
     "turn_start": {"turn": int},
-    "tool_call": {"id": str, "name": str, "input": str},
+    "tool_call": {"id": str, "name": str, "input": str, "step_id": str},
     "tool_result": {"id": str, "output": str, "is_error": bool, "status": dict},
     "message": {"text": str},
     "heartbeat": {"ts": int, "context_pct": int},
@@ -153,6 +169,25 @@ TYPES = {
         "usage_missing": bool,
     },
     "task_start": {"task_number": int, "prompt": str, "prompt_truncated": bool, "model": str},
+    # `task` is null when no task_start owned the plan; a bool is rejected for every int below.
+    "plan": {
+        "schema": int,
+        "revision": int,
+        "task": (int, type(None)),
+        "turn": int,
+        "steps": list,
+        "truncated": bool,
+        "replay": bool,
+    },
+    "plan_step_status": {
+        "schema": int,
+        "revision": int,
+        "task": (int, type(None)),
+        "turn": int,
+        "id": str,
+        "status": str,
+        "source": str,
+    },
 }
 
 # Close events whose cost chela omits when it is unknown (chela#869): an omitted cost is
@@ -206,6 +241,41 @@ def _expects_number(expected):
     return any(candidate in (int, float) for candidate in candidates)
 
 
+def _member(value, allowed):
+    """`value in allowed` for a set of strings, False for any non-string (never raises:
+    a list or dict from malformed JSON is unhashable)."""
+    return isinstance(value, str) and value in allowed
+
+
+def _plan_problems(event):
+    """chela#34: problems in the `steps` of a `plan` event (shape, closed status set)."""
+    problems = []
+    steps = event.get("steps")
+    if not isinstance(steps, list):
+        return problems
+    seen = set()
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict):
+            problems.append(f"plan.steps[{index}] is {type(step).__name__}, expected object")
+            continue
+        for field in sorted(_PLAN_STEP_FIELDS - set(step)):
+            problems.append(f"plan.steps[{index}] is missing {field!r}")
+        for field in sorted(set(step) - _PLAN_STEP_FIELDS):
+            problems.append(f"plan.steps[{index}] has unexpected field {field!r}")
+        for field in ("id", "title"):
+            if field in step and not isinstance(step[field], str):
+                problems.append(f"plan.steps[{index}].{field} is not a string")
+        if isinstance(step.get("id"), str):
+            if step["id"] in seen:
+                problems.append(f"plan.steps[{index}].id {step['id']!r} is repeated")
+            seen.add(step["id"])
+        if "status" in step and not _member(step["status"], _STEP_STATUSES):
+            problems.append(
+                f"plan.steps[{index}].status {step['status']!r} is not in the closed set"
+            )
+    return problems
+
+
 def _type_name(expected):
     if isinstance(expected, tuple):
         return " or ".join(candidate.__name__ for candidate in expected)
@@ -217,6 +287,7 @@ def validate(stream):
     errors, notes, counts = [], [], {}
     closed_at = None
     saw_fatal_error = False
+    plan = None  # chela#34: the latest `plan` event, for the cross-event rules below
 
     for lineno, raw in enumerate(stream, start=1):
         line = raw.strip()
@@ -248,6 +319,16 @@ def validate(stream):
             continue
         if kind == "turn_end":
             closed_at = lineno
+            open_ids = [
+                step.get("id")
+                for step in (plan or {}).get("steps", [])
+                if isinstance(step, dict) and _member(step.get("status"), _OPEN_STEP_STATUSES)
+            ]
+            if open_ids:
+                errors.append(
+                    f"line {lineno}: turn_end leaves plan step(s) {open_ids} pending or "
+                    "in_progress -- every turn_end closes the plan first"
+                )
         if kind == "error" and event.get("fatal") is True:
             saw_fatal_error = True
 
@@ -282,6 +363,47 @@ def validate(stream):
                 errors.append(
                     f"line {lineno}: {kind}.{field} is {type(value).__name__}, "
                     f"expected {_type_name(expected)}"
+                )
+        if kind == "plan":
+            for problem in _plan_problems(event):
+                errors.append(f"line {lineno}: {problem}")
+            revision = event.get("revision")
+            previous = (plan or {}).get("revision")
+            if isinstance(revision, int) and isinstance(previous, int) and revision < previous:
+                errors.append(
+                    f"line {lineno}: plan.revision {revision} is lower than the previous "
+                    f"{previous} -- a revision only rises"
+                )
+            if isinstance(event.get("steps"), list):
+                plan = event
+        if kind == "plan_step_status":
+            if "status" in event and not _member(event["status"], _STEP_STATUSES):
+                errors.append(
+                    f"line {lineno}: plan_step_status.status {event['status']!r} is not in "
+                    "the closed set"
+                )
+            if "source" in event and not _member(event["source"], _STEP_SOURCES):
+                errors.append(
+                    f"line {lineno}: plan_step_status.source {event['source']!r} is not in "
+                    "the documented set"
+                )
+        if kind == "tool_call" and isinstance(event.get("step_id"), str):
+            # Only string ids of the latest plan can be referenced; a malformed id was
+            # already reported on its own `plan` line.
+            ids = {
+                s["id"]
+                for s in (plan or {}).get("steps", [])
+                if isinstance(s, dict) and isinstance(s.get("id"), str)
+            }
+            if plan is None:
+                errors.append(
+                    f"line {lineno}: tool_call.step_id {event['step_id']!r} but no plan was "
+                    "emitted before it"
+                )
+            elif event["step_id"] not in ids:
+                errors.append(
+                    f"line {lineno}: tool_call.step_id {event['step_id']!r} is not a step of "
+                    "the latest plan"
                 )
         if kind == "tool_result" and isinstance(event.get("status"), dict):
             problem = _status_problem(event["status"])
