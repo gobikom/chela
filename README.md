@@ -936,7 +936,10 @@ directories is still readable. `--sandbox workspace-write` may also write the wo
 shims load the selected developer directory, and a full Xcode is outside this list, so when
 the root-owned Command Line Tools exist (`/Library/Developer/CommandLineTools`) a confined
 command gets `DEVELOPER_DIR` set to them (chela#638; a `DEVELOPER_DIR` you set wins). The
-confined toolchain is then theirs, not Xcode's. With only Xcode installed and selected,
+confined toolchain is then theirs, not Xcode's: `xcodebuild` and the iOS SDKs are not
+available to confined commands. Under `--sandbox read-only` a `git` that succeeds (exit 0)
+also prints `git: warning: confstr() failed…` and `git: error: couldn't create cache file
+'/tmp/xcrun_db-…'` on stderr; both lines are harmless. With only Xcode installed and selected,
 `git` still fails in a confined command: install the Command Line Tools. The workspace is
 resolved first and must not be `/`. The backend is used only after a probe shows on this host that both profiles
 confine (a read and a write outside the workspace are denied, the workspace reads and,

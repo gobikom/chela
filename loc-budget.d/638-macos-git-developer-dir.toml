@@ -1,5 +1,5 @@
 # chela#638 (loc_bump): a confined command on macOS gets DEVELOPER_DIR set to the root-owned Command Line Tools, so
-# the git shim works when full Xcode is selected. It is part of the Seatbelt launcher argv built in chela-tools.
-# Measured with scripts/loc-gate.sh on main 7dcc0f16 plus this change: chela-tools 28239 to 28252, total 143474 to 143487.
+# the git shim works when full Xcode is selected, and the supervised git version probe sees the same git. Both are in chela-tools.
+# Measured with scripts/loc-gate.sh on main 7dcc0f16 plus this change: chela-tools 28239 to 28271, total 143474 to 143506.
 [budgets]
-chela-tools = 13
+chela-tools = 32

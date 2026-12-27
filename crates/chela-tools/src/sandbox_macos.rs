@@ -26,6 +26,15 @@ fn developer_dir_var(dir: &str, workspace: &Path) -> Option<String> {
     Some(format!("DEVELOPER_DIR={dir}"))
 }
 
+/// chela#638: `DEVELOPER_DIR` for a HOST probe of the confined git. The shim runs code from
+/// it, so the command's own value must be absolute and trusted, or the probe gets none.
+#[cfg(unix)]
+pub(crate) fn probe_developer_dir(own: Option<&std::ffi::OsStr>, ws: &Path) -> Option<String> {
+    let dir = own.map_or(Some(CLT_DIR), std::ffi::OsStr::to_str)?;
+    developer_dir_var(dir, ws).filter(|_| Path::new(dir).is_absolute())?;
+    Some(dir.to_owned())
+}
+
 /// Deny by default. The workspace enters only as `(param "WS")`, set by `-D WS=<path>`: the
 /// path is never spliced into this text, so no workspace name can add a rule (B14).
 macro_rules! sbpl_head {
@@ -690,7 +699,20 @@ mod tests {
         std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
         let uid = std::fs::metadata(&git).unwrap().uid();
         let dir = fake.to_str().unwrap();
+        let probe =
+            |own: Option<&str>, ws: &Path| probe_developer_dir(own.map(std::ffi::OsStr::new), ws);
         let (inside, outside, missing) = super::super::with_trusted_owner(uid, || {
+            let default = developer_dir_var(CLT_DIR, &other).map(|_| CLT_DIR.to_owned());
+            assert_eq!(probe(None, &other), default);
+            assert_eq!(
+                probe(Some(dir), &other).as_deref(),
+                Some(dir),
+                "own, trusted"
+            );
+            // An own value that fails the check gets none, never the default instead.
+            assert_eq!(probe(Some(dir), &ws), None);
+            assert_eq!(probe(Some("relative"), &other), None);
+            assert_eq!(probe(Some(other.to_str().unwrap()), &other), None);
             (
                 developer_dir_var(dir, &ws),
                 developer_dir_var(dir, &other),
@@ -847,6 +869,12 @@ mod tests {
                 return;
             }
             let f = Fixture::new("638", "ws");
+            let default = f.run(WW, "echo \"$DEVELOPER_DIR\"");
+            assert_eq!(
+                String::from_utf8_lossy(&default.stdout),
+                format!("{CLT_DIR}\n"),
+                "{default:?}"
+            );
             let commit = f.run(
                 WW,
                 &format!(

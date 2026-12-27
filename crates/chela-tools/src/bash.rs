@@ -2035,6 +2035,7 @@ fn warn_old_supervised_git(
     path: &std::ffi::OsStr,
     cwd: &std::path::Path,
     background: Option<&crate::subagent::Background>,
+    developer_dir: Option<&str>,
 ) {
     use std::sync::{Mutex, PoisonError};
     static WARNED: Mutex<std::collections::BTreeSet<String>> =
@@ -2049,12 +2050,13 @@ fn warn_old_supervised_git(
     if !WARNED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .insert(format!("{git:?}"))
+        .insert(format!("{git:?} {developer_dir:?}"))
     {
         return;
     }
     let version = git.as_ref().ok().and_then(|git| {
         let out = crate::sandbox::host_command(git)
+            .envs(developer_dir.map(|dir| ("DEVELOPER_DIR", dir)))
             .arg("--version")
             .output()
             .ok()?;
@@ -2093,7 +2095,14 @@ pub(crate) fn prepare_command(
     let path = supervised.then(|| supervised_path(extra_env));
     #[cfg(unix)]
     if let Some(path) = &path {
-        warn_old_supervised_git(path, cwd, background);
+        // chela#638: on macOS `git` is a shim, so probe the one the confined command runs.
+        let confined = cfg!(target_os = "macos") && sandbox_status.filesystem_active;
+        let developer = confined.then(|| {
+            let own = extra_env.and_then(|vars| vars.get("DEVELOPER_DIR").map(Into::into));
+            let own = own.or_else(|| env::var_os("DEVELOPER_DIR"));
+            crate::sandbox::probe_developer_dir(own.as_deref(), cwd)
+        });
+        warn_old_supervised_git(path, cwd, background, developer.flatten().as_deref());
     }
     if create_dirs {
         prepare_sandbox_dirs(cwd, background);
@@ -2987,10 +2996,37 @@ mod tests {
             let owner = std::fs::metadata(&real_dir).unwrap().uid();
             let (background, _inbox) = noted_background();
             crate::sandbox::with_trusted_owner(owner, || {
-                super::warn_old_supervised_git(bin.as_os_str(), root, Some(&background));
+                super::warn_old_supervised_git(bin.as_os_str(), root, Some(&background), None);
             });
             let ran = std::fs::read_to_string(real_dir.join("ran")).expect("the probe ran git");
             assert_eq!(ran.trim(), real_dir.join("git").display().to_string());
+        });
+    }
+
+    /// chela#638: the probe's git sees the `DEVELOPER_DIR` it is given, and only then.
+    #[cfg(unix)]
+    #[test]
+    fn e638_git_probe_runs_with_the_developer_dir() {
+        use std::os::unix::fs::MetadataExt;
+        supervised_fixture(|root| {
+            let body = "if [ \"$DEVELOPER_DIR\" = /chosen ]; then echo 'git version 9.9.9'\n\
+                        else echo 'git version 1.0.0'; fi";
+            let bin = git_bin(root, Some(body));
+            let owner = std::fs::metadata(&bin).unwrap().uid();
+            // The probe refuses a git inside the workspace, so the workspace is elsewhere.
+            let work = tempfile::tempdir().unwrap();
+            for (developer, warned) in [(Some("/chosen"), 0), (None, 1)] {
+                let (background, inbox) = noted_background();
+                crate::sandbox::with_trusted_owner(owner, || {
+                    super::warn_old_supervised_git(
+                        bin.as_os_str(),
+                        work.path(),
+                        Some(&background),
+                        developer,
+                    );
+                });
+                assert_eq!(warnings(&inbox).len(), warned, "{developer:?}");
+            }
         });
     }
 
@@ -3016,7 +3052,7 @@ mod tests {
             let owner = std::fs::metadata(&bin).unwrap().uid();
             let (background, inbox) = noted_background();
             crate::sandbox::with_trusted_owner(owner, || {
-                super::warn_old_supervised_git(bin.as_os_str(), root, Some(&background));
+                super::warn_old_supervised_git(bin.as_os_str(), root, Some(&background), None);
             });
             assert!(
                 !bin.join("marker").exists(),
@@ -3070,7 +3106,7 @@ mod tests {
         chmod(&work_root, 0o755);
         let (background, inbox) = noted_background();
         crate::sandbox::with_trusted_owner(owner, || {
-            super::warn_old_supervised_git(bin.as_os_str(), &work_root, Some(&background));
+            super::warn_old_supervised_git(bin.as_os_str(), &work_root, Some(&background), None);
         });
         helper.join().unwrap();
         let lines = warnings(&inbox);
@@ -4061,6 +4097,17 @@ mod tests {
         true
     }
 
+    /// chela#638: confined `/usr/bin/git` on macOS needs the trusted Command Line Tools.
+    #[cfg(unix)]
+    fn skip_without_git_shim(test: &str, cwd: &std::path::Path) -> bool {
+        let skip =
+            cfg!(target_os = "macos") && crate::sandbox::probe_developer_dir(None, cwd).is_none();
+        if skip {
+            eprintln!("skip: {test}: no trusted Command Line Tools (#638)");
+        }
+        skip
+    }
+
     const COMMIT: &str = "git add f && git commit -qm planted";
 
     #[cfg(unix)]
@@ -4410,7 +4457,10 @@ mod tests {
                 supervised_fixture(|cwd| {
                     let status = super::preset_sandbox_status(cwd, preset);
                     let name = format!("e233_color_patch_staging[{mode}]");
-                    if preset.is_some() && skip_without_confinement(&name, &status) {
+                    if preset.is_some()
+                        && (skip_without_confinement(&name, &status)
+                            || skip_without_git_shim(&name, cwd))
+                    {
                         return;
                     }
                     fixture_repo(cwd);
@@ -4473,7 +4523,10 @@ mod tests {
                 let _guard = crate::test_env_lock();
                 let status = super::preset_sandbox_status(cwd, preset);
                 let name = format!("e237_minimal_path_without_cat_pass_through[{preset:?}]");
-                if preset.is_some() && skip_without_confinement(&name, &status) {
+                if preset.is_some()
+                    && (skip_without_confinement(&name, &status)
+                        || skip_without_git_shim(&name, cwd))
+                {
                     return;
                 }
                 fixture_repo(cwd);
