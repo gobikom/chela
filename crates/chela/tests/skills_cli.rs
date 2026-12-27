@@ -873,7 +873,14 @@ fn a_ds_store_that_is_not_a_lone_regular_file_is_treated_as_before() {
     let outside = source(&f, "outside.txt");
     fs::write(&outside, "secret").unwrap();
     fs::hard_link(&outside, hard.join(".DS_Store")).unwrap();
-    for (dir, error) in [(linked, "symlink"), (hard, "hardlink")] {
+    let fifo = package(&f, "fifo");
+    let made = Command::new("mkfifo").arg(fifo.join(".DS_Store")).status();
+    assert!(made.unwrap().success());
+    for (dir, error) in [
+        (linked, "symlink"),
+        (hard, "hardlink"),
+        (fifo, "invalid_skill"),
+    ] {
         refused(&f, &["import", dir.to_str().unwrap(), "--json"], 1, error);
     }
     assert!(!f.project.join(".claude/skills").exists());
