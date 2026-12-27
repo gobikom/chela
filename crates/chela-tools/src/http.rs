@@ -196,31 +196,8 @@ fn reqwest_error_kind(error: &reqwest::Error) -> io::ErrorKind {
     }
 }
 
-/// chela#452: `error` with its cause chain (`: ` joined, bounded), so a refused connection, a
-/// DNS failure or a body cut mid-stream says why instead of only "error sending request".
-/// A send error goes through `render_send_error` (the TLS-aware rendering the provider path
-/// uses); every other reqwest error (body, decode) gets the plain chain. Nothing is added
-/// beyond what `error.to_string()` and its `source()` nodes already say: no headers, no
-/// request body, no environment.
-fn render_cause(error: &reqwest::Error) -> String {
-    if error.is_request() {
-        return chela_rpc::tls::render_send_error(error);
-    }
-    let mut text = error.to_string();
-    let mut node = std::error::Error::source(error);
-    while let Some(cause) = node {
-        let part = cause.to_string();
-        if !text.contains(&part) {
-            text.push_str(": ");
-            text.push_str(&part);
-        }
-        node = cause.source();
-    }
-    text.chars().take(RENDER_CAUSE_MAX_CHARS).collect()
-}
-
-/// Bound on [`render_cause`] for a non-send error (the send path has its own bound).
-const RENDER_CAUSE_MAX_CHARS: usize = 512;
+/// chela#452: the cause-keeping render, shared with the MCP HTTP transport.
+use chela_rpc::tls::render_cause;
 
 /// The v4 rule as one predicate, so the mapped-v6 path applies the SAME rules.
 fn private_v4(v4: std::net::Ipv4Addr) -> bool {
