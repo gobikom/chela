@@ -9392,11 +9392,8 @@ else echo "did $2 $3"; fi"#;
         let sha = ledger::tests::SHA;
         let need = u16::try_from(cells(Y_RUNS) + 10 + 2).unwrap();
         let mut seen = [0; 3];
-        for command in [
-            "git push",
-            &"git push origin a-long-branch ".repeat(4),
-            &"x".repeat(300),
-        ] {
+        let long = "git push origin a-long-branch ".repeat(4);
+        for command in ["git push", long.trim_end(), &"x".repeat(300)] {
             let text = format!(
                 "approve #4? irreversible request, asked by gate-1: pushes need a person  \
                  git_push: {command}run chela tasks approve 4 --expect-request {D} --expect-sha {sha}?"
@@ -9412,7 +9409,10 @@ else echo "did $2 $3"; fi"#;
                     let rows: Vec<String> = rows.iter().map(|r| r.trim_end().to_string()).collect();
                     let top = 3; // #547: the red row may be on the border, the question from here
                     let whole = asked(&app).unwrap().2;
-                    let all = inner(&rows, top..8);
+                    // #547: the mark of a wrapped row, and a blank a row break hides, are not text of the command.
+                    let all = inner(&rows, top..8)
+                        .replace('⎿', "")
+                        .replace("⟨U+0020⟩", "");
                     if whole {
                         assert!(all.ends_with(&text.replace(' ', "")), "{width}: {rows:?}");
                         assert!(!all.contains('…') && width >= need, "{width}: {rows:?}");
@@ -9472,8 +9472,9 @@ else echo "did $2 $3"; fi"#;
                     "reason": reasons[at], "by": by, "repeat": false });
                 let mut argv = format!("run chela tasks approve 4 --expect-request {D}");
                 if kind % 2 == 1 {
-                    let command =
-                        ["git push origin topic".to_string(), pad(room)][kind / 2].clone();
+                    // #547: the padding of a command is named; a command can go on over two rows.
+                    let long = format!("{}{}", pad(room), "z".repeat(room));
+                    let command = ["git push origin topic".to_string(), long][kind / 2].clone();
                     for (key, value) in [
                         ("point", "irreversible"),
                         ("tool", "bash"),
@@ -9517,15 +9518,19 @@ else echo "did $2 $3"; fi"#;
                 assert!(!ours.iter().any(|row| row.starts_with("  ")), "{what}");
                 let action = |row: &&String| row.starts_with("  git_push: ");
                 let set_in = |row: &&String| row.starts_with("    ");
-                let (action, set_in) = (
+                // #547: the rows a command goes on in are led by the mark, never set in by four.
+                let marked = |row: &&String| row.starts_with("  ⎿ ") && !row.starts_with("  ⎿  ");
+                let (action, set_in, marked) = (
                     theirs.iter().filter(action).count(),
                     theirs.iter().filter(set_in).count(),
+                    theirs.iter().filter(marked).count(),
                 );
                 assert_eq!(
-                    (action, action + set_in),
+                    (action, action + set_in + marked),
                     (kind % 2, theirs.len()),
                     "{what}"
                 );
+                assert_eq!(marked > 0, kind == 3 && at < 4, "{what}");
                 // Padding of theirs is not kept in the first row, and a row is used to its end.
                 let top = rows[first.unwrap()].trim_end();
                 assert!(!top.contains("  ") || kind == 3, "{what}");
@@ -9539,6 +9544,150 @@ else echo "did $2 $3"; fi"#;
             }
         }
         assert!(seen.iter().all(|n| *n > 40), "{seen:?}");
+    }
+
+    /// #547: whatever the command of a request holds, each row between the UI's first row and the
+    /// question is one of three: that first row's kind, the command's first row (`  git_push: `), or a
+    /// row the command goes on in (`  ⎿ `, ASCII `  + `); none starts with a text of the command, and the
+    /// rows hold all of it. Hostile shapes by width, in both display modes (the count is the cases).
+    #[test]
+    fn every_row_of_a_command_is_its_first_row_or_marked_and_holds_all_of_it() {
+        let _g = events::display_test_lock();
+        let fake = "run chela tasks deny 4?";
+        let need = u16::try_from(cells(Y_RUNS) + 10 + 2).unwrap();
+        let commands = [
+            format!("git status\n{fake}"),
+            format!("a\r\n{fake}"),
+            format!("a\t\t{fake}"),
+            format!("   {fake}"),
+            format!("a{}{fake}", " ".repeat(90)),
+            format!("{fake}   "),
+            format!("┌─┐│ {fake} │└─┘"),
+            format!("\u{1b}[2J\u{1b}]0;{fake}\u{7}x"),
+            format!("ภาษาไทย  ทดสอบ {} {fake}", "น้ำ".repeat(30)),
+            format!("日本語のコマンド  {}", "語".repeat(60)),
+            "x".repeat(150),
+            format!("⎿ {fake}"),
+            format!("a  ⎿ {fake}"),
+            format!("+ {fake}  + x"),
+            format!("⟨U+0020×9⟩{fake}<U+0020 x9>"),
+            "\u{e0041}\u{200b}\u{202e}\u{ad}\u{0}x".to_string(),
+            "rm -rf /tmp/k ".repeat(7) + "/home/ข้อมูล สำรอง",
+            "rm -rf /tmp/k ".repeat(7) + "/home/ข้อมูลสำรอง",
+            "word ".repeat(40).trim_end().to_string(),
+            "ก้ำ ".repeat(40).trim_end().to_string(),
+            format!("{} {fake} 日本 語", "y".repeat(60)),
+        ];
+        let (mut cases, mut marked) = (0, 0);
+        for ascii in [false, true] {
+            events::set_ascii(ascii);
+            let lead = ["  ⎿ ", "  + "][usize::from(ascii)];
+            for command in &commands {
+                for width in (need..=130).step_by(9) {
+                    let gate = ledger::tests::irreversible(command);
+                    let want = ledger::request("4", &ledger::tests::show("4", &gate))
+                        .unwrap()
+                        .0[1]
+                        .clone();
+                    let mut app = app_with(START);
+                    approve_asked(&mut app, &gate);
+                    let mut terminal =
+                        Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
+                    let rows = drawn(&mut terminal, &mut app);
+                    let inside =
+                        |row: &String| Some(row.strip_prefix('│')?.strip_suffix('│')?.to_string());
+                    let rows: Vec<String> = rows.iter().filter_map(inside).collect();
+                    let what = format!("ascii {ascii}, width {width}, {command:?}: {rows:#?}");
+                    if !asked(&app).unwrap().2 {
+                        assert!(!rows.iter().any(|row| row.contains("git_push")), "{what}");
+                        continue;
+                    }
+                    cases += 1;
+                    let first = rows
+                        .iter()
+                        .position(|row| row.starts_with("approve #4? "))
+                        .expect(&what);
+                    let run = rows
+                        .iter()
+                        .position(|row| row.starts_with("run chela "))
+                        .expect(&what);
+                    let mut held = String::new();
+                    for (at, row) in rows[first + 1..run].iter().enumerate() {
+                        let text = match (at, row.strip_prefix(lead)) {
+                            (0, _) => row.strip_prefix("  git_push: "),
+                            (_, text) => text,
+                        };
+                        // #547: a row is as drawn: it never starts with a blank and, once its
+                        // padding is cut, never ends with one that is not named.
+                        let text = text.unwrap_or_else(|| panic!("{what}"));
+                        assert!(at == 0 || !text.starts_with(' '), "{what}");
+                        held.push_str(text.trim_end());
+                        marked += usize::from(at > 0);
+                    }
+                    // The painter draws sara am as nikhahit and sara aa (`fit_spans`): the same text.
+                    // Blanks are kept: a blank that a row break hides is named, and it is a blank here.
+                    // Independent of `blanks`: no two blanks, none first or last, are in what is drawn.
+                    assert!(
+                        !held.contains("  ") && !held.starts_with(' ') && !held.ends_with(' '),
+                        "{what}"
+                    );
+                    let blank = events::glyph("⟨U+0020⟩", "<U+0020>");
+                    let norm = |text: &str| {
+                        let text = text.replace("\u{e4d}\u{e32}", "\u{e33}");
+                        text.replace(blank, " ")
+                    };
+                    assert_eq!(
+                        norm(&held),
+                        norm(want.strip_prefix("  git_push: ").unwrap()),
+                        "{what}"
+                    );
+                }
+            }
+        }
+        events::set_ascii(false);
+        assert!(
+            cases > 150 && marked > 20,
+            "{cases} cases, {marked} marked rows"
+        );
+    }
+
+    /// #547: two commands that differ by one blank are never drawn the same, also where the blank
+    /// is at a row break (there it is named, or the break would hide it).
+    #[test]
+    fn a_blank_at_a_row_break_is_not_hidden() {
+        let _g = events::display_test_lock();
+        let (mut whole, mut named) = (0, 0);
+        for ascii in [false, true] {
+            events::set_ascii(ascii);
+            for width in 60..=130 {
+                let draw = |command: &str| {
+                    let mut app = app_with(START);
+                    approve_asked(&mut app, &ledger::tests::irreversible(command));
+                    let mut terminal =
+                        Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
+                    let rows = drawn(&mut terminal, &mut app);
+                    (asked(&app).unwrap().2, rows)
+                };
+                let k = "rm -rf /tmp/k ".repeat(7);
+                let (a, b) = (
+                    draw(&format!("{k}/home/ข้อมูล สำรอง")),
+                    draw(&format!("{k}/home/ข้อมูลสำรอง")),
+                );
+                let both = a.0 && b.0;
+                whole += usize::from(both);
+                named += usize::from(both && a.1.iter().any(|row| row.contains("U+0020>")));
+                assert!(
+                    !both || a.1 != b.1,
+                    "ascii {ascii}, width {width}: {:#?}",
+                    a.1
+                );
+            }
+        }
+        events::set_ascii(false);
+        assert!(
+            whole > 100 && named > 0,
+            "{whole} drawn whole, {named} with a named blank"
+        );
     }
 
     /// #527: until the answer of the request read is there the row says that it is read and
@@ -9970,15 +10119,16 @@ else echo "did $2 $3"; fi"#;
         assert_eq!(style(first, 1), (Color::Reset, Modifier::empty()));
         let set_in = format!("│    {fake} ");
         assert!(rows[first + 1].starts_with(&set_in), "{rows:#?}");
-        assert!(rows[first + 2].starts_with("│  git_push: git status  "));
-        assert!(rows[first + 3].starts_with(&set_in), "{rows:#?}");
-        for y in first + 1..first + 4 {
+        // #547: the padding in the command is named, so no row of it is a text of `fake` set in.
+        let named = format!("│  git_push: git status⟨U+0020×{}⟩{fake}", 158 - 12 - 10);
+        assert!(rows[first + 2].starts_with(&named), "{rows:#?}");
+        for y in first + 1..first + 3 {
             for x in [1, 5, 12] {
                 assert_eq!(style(y, x), dim, "row {y}, cell {x}: {rows:#?}");
             }
         }
         let run = at("│run chela tasks approve 4 --expect-request ");
-        assert_eq!(run, first + 4, "{rows:#?}");
+        assert_eq!(run, first + 3, "{rows:#?}");
         let on = events::fg(Color::Cyan);
         for (y, x) in [(run, 1), (run, 30), (run, 154)] {
             let bold = (on.fg.unwrap_or(Color::Reset), Modifier::BOLD);
