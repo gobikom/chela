@@ -2175,9 +2175,14 @@ impl PolicyEngine for PolicyChain {
 /// classes are structurally undetectable:
 /// - Variable indirection: `REF=main; git push origin $REF`
 /// - Shell quoting: `git push origin "main"`
-/// - Line continuation: `git \\\npush origin main`
 /// - Backticks, a command inside double quotes (`"$(...)"`), and here-document
-///   text whose quotes throw off the separator reading
+///   text or nested double quotes that throw off the quote reading
+///   (`x="$(foo "n #1")"; git push origin main; echo done` is allowed)
+/// - Not covered yet, tracked separately: `git -C <dir> push`, combined short
+///   flags (`git push -uf`) and `gh -R o/r pr merge`
+///
+/// Here-document prose and a redirect to a file named `main` can be refused;
+/// that is accepted.
 /// - Path-qualified binary: `/usr/bin/git push origin main`
 ///
 /// Text-level command scanning is a best-effort guardrail, not a security
@@ -9423,6 +9428,12 @@ mod tests {
                 "echo \\\";git push origin main",
                 "# don't\nx;git push origin main",
                 "git push origin main;echo 'x",
+                "echo it's;git push origin main",
+                "cat <<EOF\nit's\nEOF\ngit push origin main; echo ok",
+                "git \\\npush origin main",
+                // The `--delete` of one command does not cover the next one.
+                "git push -d origin x;git push origin main",
+                "git push -d origin x $(git push origin main)",
             ],
         );
     }
@@ -9497,6 +9508,9 @@ mod tests {
             "git push origin mainline;echo x",
             "x # ;git push origin main",
             "safe-merge 1; x&&gh pr merge 1",
+            "x;git push origin feature\ngit checkout main",
+            "x;git push origin feature|grep main",
+            "x;echo $(git push origin feature) main",
         ] {
             assert_eq!(git_refusal(row), None, "{row:?}");
         }
