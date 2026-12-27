@@ -253,14 +253,15 @@ pub enum Selected {
 
 /// Where [`SessionStore::default_path`] points when `CHELA_HOME` is refused (chela#157). The name
 /// says why, for a caller that prints the path itself.
-pub const REFUSED_HOME: &str = "/dev/null/CHELA_HOME-must-be-an-absolute-path";
+pub const REFUSED_HOME: &str = "/dev/null/chela-home-must-be-an-absolute-path";
 
 /// chela#157: why no store can be opened at `path` when it is under [`REFUSED_HOME`]; `None` for
 /// any other path. The user never typed that path, so a message shows this text instead.
 #[must_use]
 pub fn refused_home(path: &Path) -> Option<std::io::Error> {
     path.starts_with(REFUSED_HOME).then(|| {
-        let why = "CHELA_HOME must be an absolute path";
+        let var = chela_transport::home::CHELA_HOME_ENV;
+        let why = format!("{var} must be an absolute path");
         std::io::Error::new(std::io::ErrorKind::InvalidInput, why)
     })
 }

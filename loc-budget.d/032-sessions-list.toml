@@ -3,7 +3,7 @@
 # row; a busy store at open or at the WAL switch is transient mail trouble; the forged marker check knows every
 # marker chela renders; a refused CHELA_HOME is named. The store, the mail fence and the CLI own these paths, so
 # none of it can move to an MCP server.
-# Measured with scripts/loc-gate.sh on main 7dcc0f16 plus this change: chela-context 13873 to 14080, chela 29790 to 29926, total 143474 to 143817.
+# Measured with scripts/loc-gate.sh on main 7dcc0f16 plus this change: chela-context 13873 to 14081, chela 29790 to 29926, total 143474 to 143818.
 [budgets]
-chela-context = 207
+chela-context = 208
 chela = 136
