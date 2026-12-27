@@ -94,7 +94,8 @@ fn parse_error_secrets_warning_names_its_command() {
         ("tasks", "--no-such-flag-p9b"),
         ("msg", "--no-such-flag-p9b"),
         ("supervisor", "--no-such-flag-p9b"),
-        ("msg", "list"), // a parsed `chela msg` run loads the redactor itself
+        ("msg", "list"),   // a parsed `chela msg` run loads the redactor itself
+        ("tasks", "list"), // and so does a parsed `chela tasks` run (chela#166 mutant P4)
     ];
     for (cmd, arg) in cases {
         let out = Command::new(env!("CARGO_BIN_EXE_chela"))

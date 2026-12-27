@@ -224,10 +224,8 @@ async fn run(input: XSearchInput) -> Result<String, String> {
         .send()
         .await
         .map_err(|error| {
-            format!(
-                "x_search failed: {}",
-                redact(&error.without_url().to_string(), &token)
-            )
+            let shown = chela_rpc::tls::render_cause(&error.without_url());
+            format!("x_search failed: {}", redact(&shown, &token))
         })?;
     let status = response.status().as_u16();
     if status == 401 {
@@ -647,6 +645,31 @@ mod tests {
             crate::TestEnvVar::set("CHELA_GROK_CLIENT_VERSION", "1.2.3"),
             crate::TestEnvVar::set("CHELA_X_SEARCH_MODEL", "nope"),
         )
+    }
+
+    /// chela#452: a send error keeps its cause (the refused connection), still without the
+    /// bearer or the URL.
+    #[test]
+    fn send_error_names_its_cause_without_the_bearer() {
+        let _lock = crate::test_env_lock();
+        let _home = Isolated::new("refused");
+        stage_credential();
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let url = format!("http://127.0.0.1:{port}/v1/responses");
+        let (_base, _version, _model) = proxy_env(&url);
+        let error = search(&json!({"query": "rust"})).expect_err("refused");
+        assert!(
+            error.starts_with("x_search failed: error sending request"),
+            "{error}"
+        );
+        assert!(error.to_lowercase().contains("refused"), "{error}");
+        assert!(
+            !error.contains(FAKE_BEARER) && !error.contains(&url),
+            "{error}"
+        );
     }
 
     #[test]

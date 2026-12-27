@@ -1,0 +1,5 @@
+# chela#452 and chela#372: MCP HTTP body and SSE read errors plus the web_search and x_search send errors keep their cause through one shared render_cause in chela-rpc tls.rs (moved from chela-tools http.rs). process_registry group_state is the one zombie-aware liveness authority for raw group sweeps (Linux proc scan, macOS proc_listpgrppids), with signal_group mapping EPERM from a gone group to ESRCH. chela-tools shrinks by 22 and needs no row.
+# Measured with scripts/loc-gate.sh on main 80e2a629 plus this change: chela-policy 10975 to 11193, chela-rpc 1727 to 1747, chela-tools 28261 to 28239.
+[budgets]
+chela-policy = 218
+chela-rpc = 20

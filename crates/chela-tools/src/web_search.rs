@@ -26,6 +26,9 @@ const MAX_SNIPPET_LEN: usize = 1000;
 const MAX_URL_LEN: usize = 2048;
 const MAX_ERROR_LEN: usize = 500;
 
+/// chela#452: send errors keep their cause.
+use chela_rpc::tls::render_cause;
+
 const DDG_USER_AGENT: &str = "curl/8.7.1";
 
 struct Endpoints {
@@ -315,7 +318,7 @@ async fn search_tavily(
         .json(&body)
         .send()
         .await
-        .map_err(|e| SearchError::Transient(format!("tavily: {e}")))?;
+        .map_err(|e| SearchError::Transient(format!("tavily: {}", render_cause(&e))))?;
 
     let status = response.status().as_u16();
     classify_status(status, "tavily")?;
@@ -372,7 +375,7 @@ async fn search_brave(
         .query(&[("q", query), ("count", &num_results.to_string())])
         .send()
         .await
-        .map_err(|e| SearchError::Transient(format!("brave: {e}")))?;
+        .map_err(|e| SearchError::Transient(format!("brave: {}", render_cause(&e))))?;
 
     let status = response.status().as_u16();
     classify_status(status, "brave")?;
@@ -417,7 +420,7 @@ async fn search_ddg(
         .query(&[("q", query)])
         .send()
         .await
-        .map_err(|e| SearchError::Transient(format!("ddg: {e}")))?;
+        .map_err(|e| SearchError::Transient(format!("ddg: {}", render_cause(&e))))?;
 
     let status = response.status().as_u16();
     classify_status(status, "ddg")?;
@@ -1281,5 +1284,26 @@ reference</a>
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].title, "Title");
         assert!(!results[0].snippet.is_empty());
+    }
+
+    /// chela#452: a send error keeps its cause (here the refused connection), not only
+    /// "error sending request".
+    #[test]
+    fn ddg_send_error_names_its_cause() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let endpoint = format!("http://127.0.0.1:{port}/html/");
+        let Err(SearchError::Transient(text)) = runtime.block_on(search_ddg("q", 3, &endpoint))
+        else {
+            panic!("a refused connection must be a transient error");
+        };
+        assert!(text.starts_with("ddg: error sending request"), "{text}");
+        assert!(text.to_lowercase().contains("refused"), "{text}");
     }
 }
