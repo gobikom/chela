@@ -128,7 +128,9 @@ fn work_rows(read: &ledger::Tab, hidden: usize, cut: bool) -> Vec<Row> {
     let cell =
         |(at, text): (usize, &String)| (shown(text), [Style::new(), events::dim()][at.min(1)]);
     let row = |cells: &[String]| cells.iter().enumerate().map(cell).collect();
+    // #521: a failed read keeps the rows of the one before it on screen.
     let items = read.got.iter().flat_map(|got| got.1.iter().flatten());
+    let items = items.chain(read.kept.iter().flat_map(|kept| &kept.1));
     let items = items.map(|cells| &cells[..cells.len().saturating_sub(hidden)]); // not `ids`
     table(items.map(row).collect(), cut)
 }
@@ -138,18 +140,30 @@ fn work_rows(read: &ledger::Tab, hidden: usize, cut: bool) -> Vec<Row> {
 /// `width` with the reason of a failed read after it (a longer form gives way, so the reason shows first);
 /// the reason comes last, so a cut takes it and not the way to read again.
 fn heading(tab: usize, read: &ledger::Tab, width: usize) -> String {
+    heading_on(tab, read, width, cfg!(unix))
+}
+
+/// `heading` on a system that is `unix` or not: #521 off unix `chela mcp` is refused, so the MCP tab
+/// says it is not available there, in place of an error that no `r` can mend.
+fn heading_on(tab: usize, read: &ledger::Tab, width: usize, unix: bool) -> String {
+    if !unix && tab > TASKS {
+        return "configured MCP servers: not available on this system".into();
+    }
     let what = ["tasks in the work folder", "configured MCP servers"][tab - TASKS];
     let again = ["r reads", "reading"][usize::from(read.reading.is_some())];
     let Some((at, got)) = &read.got else {
         return format!("{again} the {what}");
     };
     let n = match got.as_ref().map(Vec::len) {
+        Err(_) if read.kept.is_some() => "not read, the last list is shown".to_string(),
         Err(_) => "not read".to_string(),
         Ok(0) => "none".to_string(),
         // The read asks for no more than this, so exactly this many cannot be told from more.
         Ok(ledger::MAX_ROWS) => format!("{}, the most shown", ledger::MAX_ROWS),
         Ok(n) => n.to_string(),
     };
+    // #521: of a failed read, the age of the rows that are shown, not of the failure.
+    let at = read.kept.as_ref().map_or(at, |kept| &kept.0);
     let (dot, age) = (events::glyph("·", "-"), at.elapsed().as_secs());
     let why = got
         .as_ref()
@@ -225,6 +239,38 @@ fn fold(text: &str, first: usize, rest: usize) -> Vec<String> {
         }
     }
     rows
+}
+
+/// #547: `text` in rows of `width`, the first as it is, each next one led by `lead` (four cells).
+/// The command's `lead` is `  ⎿ ` (ASCII `  + `): a wrapped row of it is seen as one, and is no new
+/// row nor a row of the request's own text (`    `). Typed in a text, `⎿` is escaped: only the UI draws it.
+/// A `command`'s blank at the end or start of a row is named (`⟨U+0020⟩`), or it would not be seen.
+fn hang(text: &str, width: usize, lead: &str, command: bool) -> Vec<String> {
+    let blank = events::glyph("⟨U+0020⟩", "<U+0020>");
+    for slack in [0, 2 * cells(blank)] {
+        let room = |at: usize| width.saturating_sub(slack + 4 * usize::from(at > 0));
+        let mut rows = fold(text, room(0), room(1));
+        for at in 1..rows.len().min(usize::from(command) * rows.len()) {
+            if let Some(head) = rows[at - 1].strip_suffix(' ') {
+                rows[at - 1] = format!("{head}{blank}");
+            }
+            if let Some(tail) = rows[at].strip_prefix(' ') {
+                rows[at] = format!("{blank}{tail}");
+            }
+        }
+        let fits = rows
+            .iter()
+            .enumerate()
+            .all(|(at, row)| cells(row) <= room(at) + slack);
+        if fits || slack > 0 {
+            let next = rows.split_off(1);
+            return rows
+                .into_iter()
+                .chain(next.into_iter().map(|row| format!("{lead}{row}")))
+                .collect();
+        }
+    }
+    unreachable!()
 }
 
 impl Panel {
@@ -368,16 +414,23 @@ pub fn draw(f: &mut Frame, panel: &mut Panel, live: &Live, draft: &str, area: Re
         match asked.and_then(|a| a.2.as_ref()) {
             _ if asks.0 != 0 => {}
             Some(Ok((rows, _))) if cells(crate::Y_RUNS) + 10 <= width => {
-                // No text of the request starts a row: its next rows are set in by four.
-                let run = fold(&ask.remove(0).0, width, width)
-                    .into_iter()
-                    .map(|r| (r, on));
-                for row in rows {
-                    let mut rows = fold(row, width, width - 4).into_iter();
+                // No text of the request starts a row: its next rows are set in by four. #547: the
+                // next rows of the request's command (its second row) are led
+                // by `  ⎿ ` instead, so a wrapped row is seen as one, and is never a new row.
+                let mark = format!("  {} ", events::glyph("⎿", "+"));
+                let run = fold(&ask.remove(0).0, width, width).into_iter();
+                for (at, row) in rows.iter().enumerate() {
+                    let mut rows = hang(
+                        row,
+                        width,
+                        ["    ", &mark[..]][usize::from(at == 1)],
+                        at == 1,
+                    )
+                    .into_iter();
                     ask.push((rows.next().unwrap_or_default(), Style::new()));
-                    ask.extend(rows.map(|r| (format!("    {r}"), Style::new())));
+                    ask.extend(rows.map(|r| (r, Style::new())));
                 }
-                ask.extend(run);
+                ask.extend(run.map(|r| (r, on)));
                 why = format!("too long to show here: read it with chela tasks show {id}");
             }
             Some(Ok(_)) => ask = vec![],
@@ -789,6 +842,41 @@ mod tests {
         panel.tab = TASKS;
         let rows = shown_rows(&mut panel, &live, 400, 6);
         assert!(rows[0].ends_with("⟨U+27E9⟩b ⟨U+202E⟩⟨U+1F600⟩"), "{rows:?}");
+    }
+
+    /// #521: a failed read keeps the rows that were shown and says so; they are not rows to act on.
+    /// Off unix the MCP tab says it is not available, not an error.
+    #[test]
+    fn a_failed_read_keeps_its_rows_and_off_unix_the_mcp_tab_says_it_is_not_available() {
+        let _g = events::display_test_lock();
+        let mut live = work_live();
+        let long_ago = std::time::Instant::now() - std::time::Duration::from_secs(120);
+        live.work.tabs[0].kept = ledger::parse(0, ledger::tests::TASKS)
+            .ok()
+            .map(|rows| (long_ago, rows));
+        answer(&mut live, 0, Err("timed out".into()));
+        let mut panel = Panel {
+            tab: TASKS,
+            ..Default::default()
+        };
+        let rows = shown_rows(&mut panel, &live, 100, 10);
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        let head = heading(TASKS, &live.work.tabs[0], 200);
+        assert!(head.contains("not read, the last list is shown"), "{head}");
+        assert!(head.ends_with("timed out"), "{head}");
+        assert!(
+            head.contains("as of 12"),
+            "the age of the rows shown, not of the failure: {head}"
+        );
+        live.work.tabs[0].kept = None;
+        let head = heading(TASKS, &live.work.tabs[0], 200);
+        assert!(!head.contains("last list"), "no rows are shown: {head}");
+        assert_eq!(read(TASKS, &live).count(), 0, "no row of it is acted on");
+        let mcp = &live.work.tabs[1];
+        let off = "configured MCP servers: not available on this system";
+        assert_eq!(heading_on(TASKS + 1, mcp, 200, false), off);
+        assert_ne!(heading_on(TASKS, mcp, 200, false), off);
+        assert_ne!(heading_on(TASKS + 1, mcp, 200, true), off);
     }
 
     /// The row over the list tells what the list is: of this folder or of the chela config,
