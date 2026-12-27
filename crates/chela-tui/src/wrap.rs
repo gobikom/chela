@@ -34,7 +34,7 @@ pub fn wrap(spans: &[Span<'static>], width: u16) -> Vec<Line<'static>> {
             if w > width {
                 // Wider than one whole line (a single very long word): hard-break by
                 // grapheme, the only case where word-atomicity cannot be honoured.
-                for g in thai_words::units(&word) {
+                for g in word.graphemes(true) {
                     let gw = thai_words::cell_width(g);
                     if used + gw > width && used > 0 {
                         flush_chunk(&mut row, &mut chunk, span);

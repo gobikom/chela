@@ -759,12 +759,12 @@ fn clear_viewport<B: Backend>(terminal: &mut Terminal<B>) -> Result<(), B::Error
 /// frame first). It sends no cursor query of its own: `Terminal::clear` waits for the cursor
 /// position, and fails without it. `draw` still resizes after a size change, as every frame does.
 fn repaint<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B::Error> {
-    // The frame is compared with a buffer no cell equals (a private-use char the UI never
-    // draws), so every cell is written, blanks too.
-    terminal
-        .current_buffer_mut()
-        .content
-        .fill(Cell::new("\u{E000}"));
+    // The frame is compared with a buffer of blanks that no drawn cell equals (a colour the UI
+    // never uses), so every cell is written, blanks too. The symbol stays a blank so that the
+    // cell after a wide one is left alone, as in an ordinary draw.
+    let mut seen = Cell::new(" ");
+    seen.set_fg(Color::Rgb(1, 2, 3));
+    terminal.current_buffer_mut().content.fill(seen);
     terminal.swap_buffers();
     terminal.draw(|f| draw(f, app)).map(|_| ())
 }
@@ -990,19 +990,15 @@ fn flush<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B:
                 })?;
                 continue;
             }
-            let mut line = Buffer::empty(Rect::new(0, 0, width, 1));
+            let blank = Buffer::empty(Rect::new(0, 0, width, 1));
+            let mut line = blank.clone();
             line.set_line(0, 0, &rows[0], width);
             let screen = terminal.backend_mut();
             screen.set_cursor_position((0, height - 1))?;
             screen.append_lines(1)?;
             screen.set_cursor_position((0, 0))?;
             screen.clear_region(ClearType::CurrentLine)?;
-            screen.draw(
-                line.content
-                    .iter()
-                    .enumerate()
-                    .map(|(x, c)| (x as u16, 0, c)),
-            )?;
+            screen.draw(blank.diff_iter(&line))?;
             screen.flush()?;
             redraw = true;
         }
@@ -7545,12 +7541,62 @@ mod panel_tests {
         assert_eq!(notices(&app).len(), 2);
     }
 
-    /// A backend that counts the blanking writes and answers no cursor query: what `repaint`
-    /// must do without (514-1, 514-2, 514-5).
+    /// A terminal as the program meets it: the cursor moves only on a move, a symbol takes its
+    /// width and the cursor follows, a region of one row is the whole screen (as in tmux), and no
+    /// cursor query is answered once `fail_query` is set. It counts the blanking writes.
     struct Probe {
-        inner: TestBackend,
+        grid: Vec<Vec<String>>,
+        at: (u16, u16),
         fail_query: bool,
         clears: usize,
+    }
+
+    impl Probe {
+        /// `rows` x `cols`, the cursor on `row`, where an inline viewport will start.
+        fn new(cols: u16, rows: u16, row: u16) -> Self {
+            let grid = vec![vec![" ".to_string(); usize::from(cols)]; usize::from(rows)];
+            Probe {
+                grid,
+                at: (0, row),
+                fail_query: false,
+                clears: 0,
+            }
+        }
+
+        /// What is on screen, one string per row (a wide symbol's second cell is empty).
+        fn rows(&self) -> Vec<String> {
+            self.grid.iter().map(|r| r.concat()).collect()
+        }
+
+        fn blank(&mut self, rows: std::ops::Range<usize>, cols: std::ops::Range<usize>) {
+            for r in rows {
+                for c in cols.clone() {
+                    self.grid[r][c] = " ".to_string();
+                }
+            }
+        }
+
+        fn scroll(&mut self, rows: std::ops::Range<u16>, n: u16, up: bool) {
+            let rows = if rows.len() < 2 {
+                0..self.grid.len() as u16
+            } else {
+                rows
+            };
+            let (from, to) = (usize::from(rows.start), usize::from(rows.end));
+            for _ in 0..n {
+                let blank = vec![" ".to_string(); self.grid[0].len()];
+                match up {
+                    true => {
+                        self.grid.remove(from);
+                        self.grid.insert(to - 1, blank);
+                    }
+                    false => {
+                        self.grid.remove(to - 1);
+                        self.grid.insert(from, blank);
+                    }
+                }
+            }
+        }
     }
 
     impl Backend for Probe {
@@ -7559,58 +7605,95 @@ mod panel_tests {
         where
             I: Iterator<Item = (u16, u16, &'a Cell)>,
         {
-            self.inner.draw(content).map_err(|e| match e {})
+            let mut last: Option<(u16, u16)> = None;
+            for (x, y, cell) in content {
+                if last.is_none_or(|(lx, ly)| x != lx + 1 || y != ly) {
+                    self.at = (x, y);
+                }
+                last = Some((x, y));
+                let (col, row) = (usize::from(self.at.0), usize::from(self.at.1));
+                let width = cells(cell.symbol()).max(1);
+                if col < self.grid[row].len() {
+                    self.grid[row][col] = cell.symbol().to_string();
+                    for c in col + 1..(col + width).min(self.grid[row].len()) {
+                        self.grid[row][c] = String::new();
+                    }
+                }
+                self.at.0 += width as u16;
+            }
+            Ok(())
         }
         fn hide_cursor(&mut self) -> std::io::Result<()> {
-            self.inner.hide_cursor().map_err(|e| match e {})
+            Ok(())
         }
         fn show_cursor(&mut self) -> std::io::Result<()> {
-            self.inner.show_cursor().map_err(|e| match e {})
+            Ok(())
         }
         fn get_cursor_position(&mut self) -> std::io::Result<Position> {
             match self.fail_query {
                 true => Err(std::io::Error::other("the terminal gave no answer")),
-                false => Ok(self.inner.get_cursor_position().unwrap_or_default()),
+                false => Ok(Position::new(self.at.0, self.at.1)),
             }
         }
         fn set_cursor_position<P: Into<Position>>(&mut self, p: P) -> std::io::Result<()> {
-            self.inner.set_cursor_position(p).map_err(|e| match e {})
+            let p = p.into();
+            self.at = (p.x, p.y);
+            Ok(())
         }
         fn clear(&mut self) -> std::io::Result<()> {
-            self.inner.clear().map_err(|e| match e {})
+            self.clear_region(ClearType::All)
         }
         fn clear_region(&mut self, kind: ClearType) -> std::io::Result<()> {
             self.clears += 1;
-            self.inner.clear_region(kind).map_err(|e| match e {})
+            let (rows, cols) = (self.grid.len(), self.grid[0].len());
+            let (x, y) = (usize::from(self.at.0), usize::from(self.at.1));
+            match kind {
+                ClearType::All => self.blank(0..rows, 0..cols),
+                ClearType::AfterCursor => {
+                    self.blank(y..y + 1, x..cols);
+                    self.blank(y + 1..rows, 0..cols);
+                }
+                ClearType::CurrentLine => self.blank(y..y + 1, 0..cols),
+                ClearType::UntilNewLine => self.blank(y..y + 1, x..cols),
+                ClearType::BeforeCursor => {
+                    self.blank(0..y, 0..cols);
+                    self.blank(y..y + 1, 0..x + 1);
+                }
+            }
+            Ok(())
         }
         fn size(&self) -> std::io::Result<ratatui::layout::Size> {
-            self.inner.size().map_err(|e| match e {})
+            Ok(ratatui::layout::Size::new(
+                self.grid[0].len() as u16,
+                self.grid.len() as u16,
+            ))
         }
         fn window_size(&mut self) -> std::io::Result<ratatui::backend::WindowSize> {
-            self.inner.window_size().map_err(|e| match e {})
+            let columns_rows = self.size()?;
+            Ok(ratatui::backend::WindowSize {
+                columns_rows,
+                pixels: columns_rows,
+            })
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
-        // Like tmux: a region of one row is no region, and the whole screen scrolls.
         fn scroll_region_up(&mut self, r: std::ops::Range<u16>, n: u16) -> std::io::Result<()> {
-            let r = if r.len() < 2 {
-                0..self.inner.size().unwrap().height
-            } else {
-                r
-            };
-            self.inner.scroll_region_up(r, n).map_err(|e| match e {})
+            self.scroll(r, n, true);
+            Ok(())
         }
         fn scroll_region_down(&mut self, r: std::ops::Range<u16>, n: u16) -> std::io::Result<()> {
-            let r = if r.len() < 2 {
-                0..self.inner.size().unwrap().height
-            } else {
-                r
-            };
-            self.inner.scroll_region_down(r, n).map_err(|e| match e {})
+            self.scroll(r, n, false);
+            Ok(())
         }
         fn append_lines(&mut self, n: u16) -> std::io::Result<()> {
-            self.inner.append_lines(n).map_err(|e| match e {})
+            for _ in 0..n {
+                match usize::from(self.at.1) + 1 < self.grid.len() {
+                    true => self.at.1 += 1,
+                    false => self.scroll(0..self.grid.len() as u16, 1, true),
+                }
+            }
+            Ok(())
         }
     }
 
@@ -7640,13 +7723,7 @@ mod panel_tests {
         let _g = events::display_test_lock();
         let (mut app, mut w) = (app_with(START), Vec::new());
         app.input.set("draft");
-        let mut inner = TestBackend::new(80, 24);
-        inner.set_cursor_position((0, 10)).unwrap();
-        let mut terminal = inline(Probe {
-            inner,
-            fail_query: false,
-            clears: 0,
-        });
+        let mut terminal = inline(Probe::new(80, 24, 10));
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let want: Vec<String> = screen_of(&terminal);
         let held = [
@@ -7656,17 +7733,13 @@ mod panel_tests {
         ];
         terminal
             .backend_mut()
-            .inner
             .draw(held.iter().map(|(x, y, c)| (*x, *y, c)))
             .unwrap();
         terminal.backend_mut().fail_query = true;
         terminal.backend_mut().clears = 0;
         repaint(&mut terminal, &mut app).unwrap();
         let got = screen_of(&terminal);
-        assert!(
-            got[3].chars().nth(5) == Some('M'),
-            "the row above is left alone"
-        );
+        assert!(got[3].starts_with("     M"), "the row above is left alone");
         assert_eq!(
             got[10..],
             want[10..],
@@ -7681,15 +7754,7 @@ mod panel_tests {
     }
 
     fn screen_of(t: &Terminal<Probe>) -> Vec<String> {
-        let row = |r: &[Cell]| r.iter().map(|c| c.symbol()).collect::<String>();
-        let width = usize::from(t.backend().inner.buffer().area.width);
-        t.backend()
-            .inner
-            .buffer()
-            .content
-            .chunks(width)
-            .map(row)
-            .collect()
+        t.backend().rows()
     }
 
     /// 514-3: the two call sites of `repaint`. After a frame, a changed overlay is drawn again
@@ -7740,46 +7805,69 @@ mod panel_tests {
         assert!(app.pending.is_empty());
     }
 
+    /// The screen after `app` is drawn on a fresh terminal of 60 x `rows` whose viewport starts
+    /// on `row`: what any later sequence of writes must leave.
+    fn fresh_rows(app: &mut App, rows: u16, row: u16) -> Vec<String> {
+        let mut fresh = inline(Probe::new(60, rows, row));
+        fresh.draw(|f| draw(f, app)).unwrap();
+        screen_of(&fresh)
+    }
+
     /// 514-16: at 11 rows the viewport has one row above it. A terminal takes the scroll region
     /// of one row for the whole screen, so an inserted row was drawn over the old first row of
     /// the viewport and left its tail (`  1│ ls -laeys and commands`). The row is now written by
-    /// hand and the viewport drawn again: the screen is the new row over the frame, and nothing else.
+    /// hand and the viewport drawn again: the screen is the new row over the frame, and nothing
+    /// else. Wide symbols keep their place and their tail (CJK, emoji with U+FE0F). With no
+    /// overlay change the redraw is the only thing that puts the viewport back.
     #[test]
     fn a_row_inserted_with_one_row_above_the_viewport_leaves_no_tail() {
         let _g = events::display_test_lock();
-        for list in [true, false] {
+        let wide = "日本語テスト中文日本語テスト中文日本語テスト中文ZZ";
+        let hearts = "hearts ❤️ ok ✔️ end ZZ";
+        for (open, text) in [
+            ("list", "  1│ ls"),
+            ("panel", "  1│ ls"),
+            ("none", wide),
+            ("none", hearts),
+        ] {
             let mut app = app_with(START);
-            let mut inner = TestBackend::new(60, 11);
-            inner.set_cursor_position((0, 0)).unwrap();
-            let mut terminal = inline(Probe {
-                inner,
-                fail_query: false,
-                clears: 0,
-            });
+            let mut terminal = inline(Probe::new(60, 11, 0));
             let mut w = Vec::new();
-            match list {
-                true => app.input.set("/h"),
-                false => ctrl(&mut app, 't', &mut w),
+            match open {
+                "list" => app.input.set("/h"),
+                "panel" => ctrl(&mut app, 't', &mut w),
+                _ => {}
             }
             terminal.draw(|f| draw(f, &mut app)).unwrap();
             after_frame(&mut terminal, &mut app).unwrap();
-            on_line(&mut app, APPROVAL, 60);
+            match open {
+                // The first row of two is drawn by `insert_before` (the viewport has room below it).
+                "none" => app
+                    .pending
+                    .extend([vec![Span::raw("first")], vec![Span::raw(text)]]),
+                _ => on_line(&mut app, APPROVAL, 60),
+            }
             flush(&mut terminal, &mut app).unwrap();
+            // The loop draws next; `flush` has put the viewport back by itself.
+            let got = screen_of(&terminal);
+            let want = fresh_rows(&mut app, 11, 1);
+            assert_eq!(got[0].trim_end(), text, "{open}: {got:?}");
+            assert_eq!(got[1..], want[1..], "{open}");
             terminal.draw(|f| draw(f, &mut app)).unwrap();
             after_frame(&mut terminal, &mut app).unwrap();
-            let mut inner = TestBackend::new(60, 11);
-            inner.set_cursor_position((0, 1)).unwrap();
-            let mut fresh = inline(inner);
-            fresh.draw(|f| draw(f, &mut app)).unwrap();
-            let (got, want) = (screen_of(&terminal), grid(&fresh));
-            assert_eq!(got[0].trim_end(), "  1│ ls", "list={list}: {got:?}");
-            assert_eq!(got[1..], want[1..], "list={list}");
+            assert_eq!(
+                screen_of(&terminal)[1..],
+                want[1..],
+                "{open}, after the next frame"
+            );
         }
     }
 
     /// 514-15: a terminal may draw an emoji with U+FE0F wider than it took it, and after a
     /// delete before it the cells to its right went blank. A draft that holds one is cleared and
-    /// drawn whole when it is edited; other drafts, and a frame with no edit, are not.
+    /// drawn whole when it is edited; other drafts, and a frame with no edit, are not. The
+    /// whole draw leaves what a fresh one shows: the right border, no gap after an emoji, and
+    /// every character of a long draft.
     #[test]
     fn a_draft_with_u_fe0f_is_cleared_and_drawn_whole_when_edited() {
         let _g = events::display_test_lock();
@@ -7790,11 +7878,7 @@ mod panel_tests {
             terminal.backend().clears
         };
         let (mut app, mut w) = (app_with(START), Vec::new());
-        let mut terminal = inline(Probe {
-            inner: TestBackend::new(60, 20),
-            fail_query: false,
-            clears: 0,
-        });
+        let mut terminal = inline(Probe::new(60, 20, 0));
         app.input.set("x ❤️ y");
         assert_eq!(frame(&mut terminal, &mut app), 1, "the draft now holds one");
         assert_eq!(frame(&mut terminal, &mut app), 0, "no edit");
@@ -7816,6 +7900,36 @@ mod panel_tests {
             0,
             "a draft with none is drawn as before"
         );
+        for draft in [
+            "x ❤️ y ✔️ z",
+            "❤️❤️❤️❤️ abc",
+            &format!("❤️ {}J", "abcdefghij".repeat(6)),
+        ] {
+            let (mut app, mut w) = (app_with(START), Vec::new());
+            let mut terminal = inline(Probe::new(60, 20, 0));
+            app.input.set(draft);
+            frame(&mut terminal, &mut app);
+            for edit in [
+                KeyCode::Home,
+                KeyCode::Char('Q'),
+                KeyCode::Char('Q'),
+                KeyCode::Backspace,
+            ] {
+                key(&mut app, edit, &mut w);
+                frame(&mut terminal, &mut app);
+                let mut fresh = inline(Probe::new(60, 20, 0));
+                fresh.draw(|f| draw(f, &mut app)).unwrap();
+                assert_eq!(
+                    screen_of(&terminal),
+                    screen_of(&fresh),
+                    "{draft:?} after {edit:?}"
+                );
+            }
+            assert!(
+                screen_of(&terminal)[2].ends_with('│'),
+                "{draft:?}: the right border"
+            );
+        }
     }
 
     /// 514-8: the draft named on the panel's border is cut before it is escaped, so a huge
