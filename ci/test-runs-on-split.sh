@@ -85,7 +85,7 @@
 # G18 (#164 r503.1) pins that every gate runs before the first step that compiles or runs PR code.
 # G16 lexes and parses each ci.yml run: with a closed shell grammar (SH_COMMANDS), failing closed;
 # G17 finds python wherever the shell would run it (#164).
-# Mutations M1-M430 below prove each rule rejects what it should.
+# Mutations M1-M471 below prove each rule rejects what it should.
 # Plain `python3` (not -I: that drops the PYTHONPATH shim of ci/test-gate-dependencies.sh and a
 # user-site PyYAML), with PYTHONSAFEPATH and a first-line sys.path guard so no module is read from
 # the cwd (M274); missing PyYAML fails closed.
@@ -585,16 +585,24 @@ RUN_TOKEN = re.compile(r"[^\s'\"`;|&()<>=]*/[^\s'\"`;|&()<>=]*|[^\s'\"`;|&()<>=/
 # every ci.yml run: text with a closed grammar and fails closed on anything outside it:
 #   - lexer (sh_lex): words are built from bare, '...' and "..." segments, so the quoting is gone
 #     before any word is judged; backslash-newline is joined; `$NAME`, `${NAME}`, `${NAME[@]}`,
-#     `${NAME[N]}`, `$?` and `$((...))` over names, digits and + - * / are expansions; `$(...)` is
-#     lexed as a nested command list (depth-capped). A backtick, heredoc, process substitution,
-#     brace or tilde expansion, any other `$` form, or an unquoted byte outside SH_BARE: refused.
+#     `${NAME[N]}` and `$?` are expansions; `$(...)` is lexed as a nested command list (depth-capped).
+#     A backtick (bare or inside "..."), heredoc, process substitution, brace or tilde expansion,
+#     any arithmetic expansion but the one ci.yml writes (SH_ARITH_OK), any other `$` form, or an
+#     unquoted byte outside SH_BARE: refused.
 #   - parser (sh_seq): `if/then/elif/else/fi`, `while/until/do/done`, `!`, `{ }`, `for NAME in`
 #     and `case ... in PATTERN) ... ;; esac` are structure; every other simple command's first word
 #     (after NAME=value prefixes) must be a literal guarded repo script or a key of SH_COMMANDS,
-#     whose rule closes its arguments (`bash` only as `bash <guarded script> args`, `cargo` only
-#     fmt/clippy/test/--version, `python3` only `-I -c 'import yaml'`, ...). A subshell, `&`, a
-#     glob outside a case pattern, a non-literal command word or redirect target, an output redirect
-#     other than /dev/null, and setting an upper-case variable (PATH, BASH_ENV, ...): refused.
+#     whose rule closes its arguments: `bash` only as `bash <guarded script> args`; `cargo`, `apt-get`,
+#     `sudo`, `command`, `pip`, `rustc` and `python3` only in the exact argv ci.yml writes (cargo
+#     words must be plain unquoted literals, the one exception being "${sel[@]}"); `[`/`test` only
+#     as a unary -x/-z/-n or binary -eq/-ne/=/!= test. A subshell, `&`, a glob outside a case
+#     pattern, a non-literal command word, a `$( )` in a case subject or pattern, a redirect target
+#     or a for list (bar the one ci.yml writes, SH_FOR_SUB_OK), a `<` from anything but a GUARDED_FILES
+#     or RUN_DATA file, an output redirect other than /dev/null, `case` nested past SH_MAX_DEPTH, and
+#     setting an upper-case variable (PATH, BASH_ENV, ...) or the arithmetic variable: refused.
+#   SCOPE CAP (#164 P61 round 1, GG decision): this grammar is an ALLOWLIST of exactly the constructs
+#     ci.yml uses at the time of writing. A ci.yml edit that needs a construct outside it widens this
+#     table in review, by name; the grammar is not widened in advance for shapes nobody writes.
 #   - every word of the parsed text (quotes removed, expansions kept as text) is also classified
 #     like a path token below, so `"scr"ipts/x.sh` and `"$D/x.sh"` reach run_path_problem.
 SH_MAX_TEXT = 65536  # a run: text longer than this is refused before it is lexed
@@ -602,7 +610,14 @@ SH_MAX_DEPTH = 8  # nested $( ) levels, one shared budget for the lexer and the 
 SH_BARE = re.compile(r"[A-Za-z0-9_./:%+,=@^!#-]")
 SH_REDIR = re.compile(r"[0-9]*(?:<<<|<<-?|<&|>&|>>|&>>?|<>|>\||<\(|>\(|<|>)")
 SH_VAR = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:@|[0-9]+)\])?\}|\$[A-Za-z_][A-Za-z0-9_]*|\$\?")
-SH_ARITH = re.compile(r"[A-Za-z0-9_ +*/-]*")
+# Bash evaluates a variable's value as an expression inside $(( )), subscripts and `$(...)` included,
+# so arithmetic is closed to the one expansion ci.yml writes, and its variable may only be set to 0, 1
+# or that expansion (SH_ARITH_SETS); read / mapfile / for / export may not set it.
+SH_ARITH_OK = {"$((failed + 1))"}
+SH_ARITH_VARS = {"failed"}
+SH_ARITH_SETS = ([("lit", c) for c in "failed=0"], [("lit", c) for c in "failed=1"],
+                 [("lit", c) for c in "failed="] + [("arith", "$((failed + 1))")])
+SH_FOR_SUB_OK = 'seq 1 "$REPEAT_COUNT"'  # the one $( ) a for list holds in ci.yml
 SH_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 SH_SEPS = {";", "nl", "&&", "||", "|"}
 # Variables a run: may set (an assignment, export, read, mapfile or for): lower-case names, plus the
@@ -650,8 +665,8 @@ class Word:
 def sh_dollar(text, i, word, depth):
     if text.startswith("$((", i):
         j = text.find("))", i + 3)
-        if j < 0 or not SH_ARITH.fullmatch(text, i + 3, j):
-            raise ShellRefused("an arithmetic expansion outside names, digits and + - * /")
+        if j < 0 or text[i:j + 2] not in SH_ARITH_OK:
+            raise ShellRefused(f"an arithmetic expansion other than {sorted(SH_ARITH_OK)}")
         word.expansion("arith", text[i:j + 2])
         return j + 2
     if text.startswith("$(", i):
@@ -776,10 +791,32 @@ def sh_lex(text, i=0, depth=0, in_sub=False):
     return toks, i
 
 
-def sh_set_name(name):
-    """Refuse setting a variable that is not a plain lower-case name or one of SH_UPPER_OK."""
+def sh_set_name(name, word=None):
+    """Refuse setting a variable that is not a plain lower-case name or one of SH_UPPER_OK. The
+    arithmetic variable may only be set by an assignment word in SH_ARITH_SETS."""
     if not (SH_NAME_OK.fullmatch(name) or name in SH_UPPER_OK):
         raise ShellRefused(f"sets the variable {name!r} (only lower-case names and {sorted(SH_UPPER_OK)})")
+    if name in SH_ARITH_VARS and (word is None or word.parts not in SH_ARITH_SETS):
+        raise ShellRefused(f"sets the arithmetic variable {name!r} other than to 0, 1 or {sorted(SH_ARITH_OK)}")
+
+
+def sh_no_sub(word, where):
+    """Refuse a $( ) in a word the grammar does not run as a command list (case, redirect, for)."""
+    if any(kind == "sub" for kind, _ in word.parts):
+        raise ShellRefused(f"a $( ) in {where}")
+
+
+def sh_shape(toks):
+    """A comparable form of a token list without substitutions (None when it has one)."""
+    out = []
+    for kind, val in toks:
+        if kind == "w":
+            if any(k == "sub" for k, _ in val.parts):
+                return None
+            out.append(("w", tuple(val.parts), val.quoted))
+        else:
+            out.append((kind, val))
+    return out
 
 
 def sh_keyword(tok):
@@ -836,8 +873,12 @@ def sh_for(toks, i, depth):
     if i < len(toks) and sh_keyword(toks[i]) == "in":
         i += 1
         while i < len(toks) and toks[i][0] == "w":
-            sh_subs(toks[i][1], depth)
-            if toks[i][1].glob:
+            word = toks[i][1]
+            subs = [v for k, v in word.parts if k == "sub"]
+            if subs and (len(word.parts) != 1 or sh_shape(subs[0]) != sh_shape(sh_lex(SH_FOR_SUB_OK)[0])):
+                raise ShellRefused(f"a $( ) in a for list other than $({SH_FOR_SUB_OK})")
+            sh_subs(word, depth)
+            if word.glob:
                 raise ShellRefused("a glob in a for list")
             i += 1
     if i < len(toks) and not (toks[i][0] == "op" and toks[i][1] in (";", "nl")):
@@ -846,7 +887,9 @@ def sh_for(toks, i, depth):
 
 
 def sh_case(toks, i, depth):
-    sh_subs(sh_need_word(toks, i, "the case subject"), depth)
+    if depth + 1 > SH_MAX_DEPTH:
+        raise ShellRefused(f"case nested deeper than {SH_MAX_DEPTH}")
+    sh_no_sub(sh_need_word(toks, i, "the case subject"), "a case subject")
     i += 1
     while i < len(toks) and toks[i] == ("op", "nl"):
         i += 1
@@ -862,14 +905,14 @@ def sh_case(toks, i, depth):
             return i + 1
         if toks[i] == ("op", "("):
             i += 1
-        sh_subs(sh_need_word(toks, i, "a case pattern"), depth)
+        sh_no_sub(sh_need_word(toks, i, "a case pattern"), "a case pattern")
         i += 1
         while i < len(toks) and toks[i] == ("op", "|"):
-            sh_subs(sh_need_word(toks, i + 1, "a case pattern"), depth)
+            sh_no_sub(sh_need_word(toks, i + 1, "a case pattern"), "a case pattern")
             i += 2
         if i >= len(toks) or toks[i] != ("op", ")"):
             raise ShellRefused("a case pattern that does not end at `)`")
-        i = sh_seq(toks, i + 1, depth, True)
+        i = sh_seq(toks, i + 1, depth + 1, True)
         if toks[i] == ("op", ";;"):
             i += 1
 
@@ -884,7 +927,7 @@ def sh_simple(toks, i, depth):
             raise ShellRefused(f"{'a subshell' if val == '(' else repr(val)} inside a command")
         if kind == "r":
             target = sh_need_word(toks, i + 1, f"the target of {val!r}")
-            sh_subs(target, depth)
+            sh_no_sub(target, "a redirect target")
             lit = target.literal()
             if val in (">&", "<&"):
                 if lit is None or not re.fullmatch(r"[0-9]+|-", lit):
@@ -893,6 +936,8 @@ def sh_simple(toks, i, depth):
                 raise ShellRefused(f"a redirect target that is not a literal path ({target.flat()!r})")
             elif val in (">", ">>", "&>", "&>>") and lit != "/dev/null":
                 raise ShellRefused(f"writes to {lit!r} (an output redirect may only go to /dev/null)")
+            elif val == "<" and lit not in GUARDED and lit not in RUN_DATA:
+                raise ShellRefused(f"reads {lit!r} (an input redirect may only read a GUARDED_FILES or RUN_DATA file)")
             i += 2
             continue
         words.append(val)
@@ -901,11 +946,14 @@ def sh_simple(toks, i, depth):
         sh_subs(word, depth)
     j = 0
     while j < len(words) and SH_ASSIGN.match(words[j].bare):
-        sh_set_name(words[j].bare.split("=", 1)[0])
+        sh_set_name(words[j].bare.split("=", 1)[0], words[j])
         j += 1
     if j == len(words):
         return i
     name, args = words[j].literal(), words[j + 1:]
+    for arg in args:
+        if arg.glob:
+            raise ShellRefused(f"a glob in an argument ({arg.flat()!r})")
     if name is None:
         raise ShellRefused(f"a command word that is not a fixed literal ({words[j].flat()!r})")
     if "/" in name:
@@ -934,13 +982,26 @@ def sh_rule_shell(args):
     return None
 
 
+CARGO_SEL = '"${sel[@]}"'  # the one non-literal cargo word ci.yml writes (a guarded script's selection)
+CARGO_ARGV = (  # every cargo argv ci.yml writes, compared whole
+    ["--version"], ["fmt", "--all", "--check"],
+    ["clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"],
+    ["test", "--workspace", "--locked", "--no-fail-fast", "--no-run", CARGO_SEL],
+    ["test", "--workspace", "--locked", "--no-fail-fast", CARGO_SEL, "--", "--exact"],
+)
+
+
 def sh_rule_cargo(args):
-    sub = args[0].literal() if args else None
-    if sub not in ("fmt", "clippy", "test", "--version"):
-        return f"subcommand {args[0].flat() if args else ''!r} is not fmt, clippy, test or --version"
+    argv = []
     for arg in args:
-        if (arg.literal() or "").startswith(("--config", "-Z", "+")):
-            return f"option {arg.literal()!r} changes what cargo runs"
+        if arg.quoted and arg.parts == [("var", "${sel[@]}")]:
+            argv.append(CARGO_SEL)
+        elif not arg.quoted and arg.literal() is not None:
+            argv.append(arg.literal())
+        else:
+            return f"argument {arg.flat()!r} is not a plain unquoted literal (a variable or quote-split word could carry --config, -Z or +toolchain)"
+    if argv not in [list(s) for s in CARGO_ARGV]:
+        return f"argv {argv!r} is not one ci.yml writes (CARGO_ARGV)"
     return None
 
 
@@ -964,6 +1025,24 @@ def sh_rule_plain(args):
     return None
 
 
+def sh_rule_test(bracket):
+    """`[ ... ]` / `test ...`: one unary -x/-z/-n or one binary -eq/-ne/=/!= test. `-v` and `-R`
+    evaluate an array subscript (and the `$( )` in it); a two-argument test with a variable first
+    word lets the value pick the operator. Neither is allowed."""
+    def rule(args):
+        if bracket:
+            if not args or args[-1].literal() != "]":
+                return "a [ without a closing ]"
+            args = args[:-1]
+        ops = [a.literal() for a in args]
+        if len(args) == 2 and ops[0] in ("-x", "-z", "-n"):
+            return None
+        if len(args) == 3 and ops[1] in ("-eq", "-ne", "=", "!="):
+            return None
+        return f"test {' '.join(a.flat() for a in args)!r} is not a unary -x/-z/-n or binary -eq/-ne/=/!= test"
+    return rule
+
+
 def sh_rule_setter(args):
     """export / read / mapfile: options, then the names they set (each through sh_set_name)."""
     for arg in args:
@@ -974,7 +1053,7 @@ def sh_rule_setter(args):
             if lit not in ("-r", "-a", "-t"):
                 return f"option {lit!r} (only -r, -a and -t)"
             continue
-        sh_set_name(lit)
+        sh_set_name(lit, arg if SH_ASSIGN.match(arg.bare) else None)
     return None
 
 
@@ -985,13 +1064,13 @@ SH_COMMANDS = {  # the closed command table of ci.yml run: texts; each rule clos
     "python3": sh_rule_exact(["-I", "-c", "import yaml"]),
     "pip": sh_rule_exact(["install", "--quiet", "--require-hashes", "--only-binary", ":all:", "--no-deps",
                           "-r", "ci/gate-requirements.txt"]),
-    "apt-get": sh_rule_first({"update", "install"}),
+    "apt-get": sh_rule_exact(["update", "-qq"], ["install", "-y", "--no-install-recommends", "tmux"]),
     "sudo": lambda a: sh_rule_first({"apt-get"})(a) or SH_COMMANDS["apt-get"](a[1:]),
-    "command": lambda a: None if len(a) == 2 and a[0].literal() == "-v" and a[1].literal() else "only `command -v <name>`",
+    "command": sh_rule_exact(["-v", "apt-get"]),
     "mapfile": sh_rule_setter, "read": sh_rule_setter, "export": sh_rule_setter,
     "echo": sh_rule_plain, "exit": sh_rule_plain, "continue": sh_rule_plain,
     "true": sh_rule_plain, "false": sh_rule_plain, "tr": sh_rule_plain, "base64": sh_rule_plain,
-    "seq": sh_rule_plain, "[": sh_rule_plain, "test": sh_rule_plain,
+    "seq": sh_rule_plain, "[": sh_rule_test(True), "test": sh_rule_test(False),
 }
 
 
@@ -1090,11 +1169,44 @@ def is_tracked(word):
 # `&&` is judged too; combined short flags are read letter by letter, left to right, and c, m, W and
 # X end the options (`-mPwn` runs module Pwn, it is not -P); and when any PYTHON* variable other than
 # PYTHONSAFEPATH is set (a prefix, an export, or a workflow / job / step env:), only -I counts, since
-# -P and PYTHONSAFEPATH leave PYTHONPATH on sys.path. A comment line (after joining) is not a command.
+# -P and PYTHONSAFEPATH leave PYTHONPATH on sys.path. Round 1 (P61): quote and backslash characters are
+# deleted before matching (`p''ython3` reads as python3), a comment line is dropped before joining (a
+# trailing backslash does not continue a comment), and the LAST PYTHONSAFEPATH= of the prefix must be
+# 1 (an empty one turns it off again). LIMIT, stated: a python word built from a variable (`${py}on3`) is not followed here; in
+# ci.yml G16 refuses it, elsewhere the workflow file itself needs the `ci-change` label.
 PYTHON_CMD = re.compile(r"(?<![A-Za-z0-9_.+-])python(?:[0-9](?:\.[0-9]+)?)?(?![A-Za-z0-9_+-])")
 PY_ENV_SET = re.compile(r"(?<![A-Za-z0-9_])PYTHON(?!SAFEPATH=)[A-Z0-9_]*=")
-PY_SAFE_PREFIX = re.compile(r"(?:^|[\s;&|(`\"'])PYTHONSAFEPATH=1[ \t]+(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&|]*[ \t]+)*"
-                            r"(?:[^\s;&|()`\"']*/)?$")
+PY_PREFIX_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=\S*")
+
+
+def py_text(run):
+    """The run: text as G17 reads it (#164 P61 round 1). A comment line is dropped first, and a
+    comment never continues past its newline even with a trailing backslash; then a line ending in
+    an odd number of backslashes is joined to the next; then every quote and backslash character is
+    deleted, so a quote-split word (p''ython3, py"thon3", p\\ython3) reads whole and an empty
+    quoted value ("") reads as empty."""
+    out, cont = [], False
+    for line in run.split("\n"):
+        if not cont and line.lstrip().startswith("#"):
+            continue
+        cont = (len(line) - len(line.rstrip("\\"))) % 2 == 1
+        out.append(line[:-1] if cont else line + "\n")
+    return re.sub(r"[\"'\\\\]", "", "".join(out))
+
+
+def py_safe_prefix(seg):
+    """True when the words before a python word on its simple command are only NAME=value
+    assignments (plus the interpreter's own directory) and the LAST PYTHONSAFEPATH= is exactly 1."""
+    seg = re.split(r"[;&|(`\n]", seg)[-1]
+    words = seg.split()
+    if seg and not seg[-1].isspace():
+        if not words or not words[-1].endswith("/"):
+            return False
+        words = words[:-1]
+    if not words or not all(PY_PREFIX_WORD.fullmatch(w) for w in words):
+        return False
+    vals = [w.split("=", 1)[1] for w in words if w.startswith("PYTHONSAFEPATH=")]
+    return bool(vals) and vals[-1] == "1"  # stricter than python (any non-empty value): M327 keeps =0 out
 
 
 def py_isolated(rest, only_i):
@@ -1118,14 +1230,14 @@ def env_sets_python(*envs):
 
 def python_problems(run, env_extra=False):
     """The lines holding an unisolated python word of a run: text."""
-    text = "\n".join(l for l in run.replace("\\\n", "").split("\n") if not l.lstrip().startswith("#"))
+    text = py_text(run)
     only_i = env_extra or bool(PY_ENV_SET.search(text))
     bad = []
     for m in PYTHON_CMD.finditer(text):
         start = text.rfind("\n", 0, m.start()) + 1
         end = text.find("\n", m.end())
         end = len(text) if end < 0 else end
-        if not only_i and PY_SAFE_PREFIX.search(text, start, m.start()):
+        if not only_i and py_safe_prefix(text[start:m.start()]):
             continue
         if not py_isolated(text[m.end():end], only_i):
             bad.append(text[start:end].strip())
@@ -3054,8 +3166,8 @@ for gname, gtext in G16_BYPASS:
 for aname, atext in (("A1 a guarded script with a variable argument", 'scripts/vendor-blobs-digest.sh "$EXPECTED_BLOBS_SHA256"'),
                      ("A2 a case with alternatives", 'case "$x" in a|b) echo y ;; *) exit 1 ;; esac'),
                      ("A3 if, test and redirects", "if [ -x /bin/tmux ] 2>/dev/null; then exit 0; fi"),
-                     ("A4 a for loop over a substitution", 'for i in $(seq 1 "$N"); do echo "$i"; done'),
-                     ("A5 a here-string and arithmetic", 'read -r -a sel <<< "$inv"; n=$((n + 1))'),
+                     ("A4 the for loop over a substitution ci.yml writes", 'for i in $(seq 1 "$REPEAT_COUNT"); do echo "$i"; done'),
+                     ("A5 a here-string and the arithmetic ci.yml writes", 'read -r -a sel <<< "$inv"; failed=$((failed + 1))'),
                      ("A6 a backslash-newline inside a word", "car\\\ngo --version")):
     d = copy.deepcopy(docs)
     add_run(atext + "\n")(d[CI])
@@ -3067,12 +3179,12 @@ for aname, atext in (("A1 a guarded script with a variable argument", 'scripts/v
         print(f"RUNS-ON-SPLIT ok:   G16 {aname} is accepted")
 # A word with quotes removed is classified like a path token: an unguarded script hidden by quoting.
 mutate_guard("M392 an unguarded repo file named through quotes (\"scr\"ipts/...)", lambda g: g,
-             add_run('tr -d x < "scr"ipts/gate-rules-guard.sh\n'),
+             add_run('echo "scr"ipts/gate-rules-guard.sh\n'),
              "G16 ci.yml: scripts/gate-rules-guard.sh is a repository file a run: names, but not in")
 mutate_guard("M418 a heredoc into a guarded script", lambda g: g, add_run("scripts/ci-test.sh <<EOF\n"),
              "G16 ci.yml: shell grammar: a heredoc")
 mutate_guard("M419 cargo --config split from its value", lambda g: g, add_run("cargo test --config x\n"),
-             "G16 ci.yml: shell grammar: cargo: option '--config'")
+             "G16 ci.yml: shell grammar: cargo: argv")
 # Each grammar rule on its own (the path-token scan also catches some of these, so the rows pin the
 # grammar's own message).
 for gname, gtext, gwhy in (
@@ -3202,6 +3314,69 @@ def g17_action(name, run, expect_bad):
 
 g17_action("M415 a composite action running python3 -c", "python3 -c 'import yaml'\n", True)
 g17_action("M416 a composite action running python3 -I -c", "python3 -I -c 'import yaml'\n", False)
+
+# #164 P61 round 1 (r613a / r613b): every review finding is a row, red on fdd17713. G16 is an
+# allowlist of exactly what ci.yml writes (see the SCOPE CAP above SH_MAX_TEXT).
+for gname, gtext, gwhy in (
+        ("M431 apt-get -o hook (Pre-Invoke) under sudo", "sudo apt-get update -qq -o APT::Update::Pre-Invoke::=x", "sudo: arguments"),
+        ("M432 apt-get -o hook in a quoted word", 'sudo apt-get install -y "-oDpkg::Pre-Invoke::=x -a" tmux', "sudo: arguments"),
+        ("M433 apt-get with an extra option", "apt-get install -y tmux -o x", "apt-get: arguments"),
+        ("M434 a cargo option from an unquoted variable", "x=--config; cargo test $x", "cargo: argument"),
+        ("M435 cargo options from quoted variables", 'cargo test "$o" "$v"', "cargo: argument"),
+        ("M436 a cargo argv ci.yml does not write", "cargo test --workspace --manifest-path x", "cargo: argv"),
+        ("M437 a cargo option from brace expansion", "cargo test x{,--config=y}", "a brace inside a word"),
+        ("M438 arithmetic over another variable", "echo $((x))", "an arithmetic expansion other than"),
+        ("M439 the arithmetic variable set to an expression", "failed='y[z]'; failed=$((failed + 1))",
+         "sets the arithmetic variable 'failed'"),
+        ("M440 the arithmetic variable read from a file", "read -r failed < ci/gate-requirements.txt",
+         "sets the arithmetic variable 'failed'"),
+        ("M441 [ -v (evaluates a subscript)", "[ -v 'a[x]' ]", "[: test"),
+        ("M442 test -v", "test -v x", "test: test"),
+        ("M443 a two-argument test led by a variable", '[ "$x" y ]', "[: test"),
+        ("M444 a backtick inside double quotes", 'echo "`true`"', "a backtick"),
+        ("M445 & as a separator", "true & true", "'&'"),
+        ("M446 >& into a file", "echo a >& file", ">& to 'file', not a file descriptor"),
+        ("M447 a $( ) in a case pattern", "case x in $(echo y)) true ;; esac", "a $( ) in a case pattern"),
+        ("M448 a $( ) in a case subject", "case $(echo y) in y) true ;; esac", "a $( ) in a case subject"),
+        ("M449 a $( ) in a for list", "for x in $(echo y); do true; done", "a $( ) in a for list other than"),
+        ("M450 a $( ) in a redirect target", "tr -d x < $(echo ci/rust-toolchain.version)", "a $( ) in a redirect target"),
+        ("M451 a $( ) in a here-string", 'read -r x <<< "$(echo y)"', "a $( ) in a redirect target"),
+        ("M452 an input redirect from /dev/tcp", "read -r x < /dev/tcp/h/1", "reads '/dev/tcp/h/1'"),
+        ("M453 an input redirect from a variable", 'tr x y < "$F"', "a redirect target that is not a literal path"),
+        ("M455 a quoted keyword is a command word", '"!" true', "command '!'"),
+        ("M456 a tilde", "echo ~", "an unquoted '~'"),
+        ("M457 a glob in an argument", "echo *", "a glob in an argument"),
+        ("M458 command -v of something else", "command -v bash", "command: arguments"),
+        ("M467 a $( ) in a later case pattern", "case x in y|$(echo z)) true ;; esac", "a $( ) in a case pattern"),
+        ("M468 a bare backtick", "echo `true`", "a backtick"),
+        ("M469 a [ without its ]", "[ -n x", "[: a [ without a closing ]"),
+        ("M470 a binary test outside -eq/-ne/=/!=", "[ x -nt y ]", "[: test")):
+    mutate_guard(gname, lambda g: g, add_run(gtext + "\n"), f"G16 ci.yml: shell grammar: {gwhy}")
+
+deep_case = {}
+def deep_case_run():
+    deep_case["a"] = sh_outcome("case x in a) " * 2000 + "true" + " ;; esac" * 2000)
+    deep_case["b"] = sh_outcome("case x in a) " * SH_MAX_DEPTH + "true" + " ;; esac" * SH_MAX_DEPTH)
+threading.stack_size(256 * 1024)
+worker = threading.Thread(target=deep_case_run)
+worker.start()
+worker.join()
+threading.stack_size(0)
+if deep_case == {"a": "refused", "b": "ok"}:
+    print(f"RUNS-ON-SPLIT ok:   M454 case nested 2000 deep is refused by the depth cap on a 256 KiB stack; {SH_MAX_DEPTH} levels pass")
+else:
+    fails += 1
+    print(f"RUNS-ON-SPLIT FAIL: M454 deep case nesting gave {deep_case}")
+
+g17("M459 a comment ending in a backslash does not hide the next line", "# note \\\npython3 -m pytest bench -q\n", True, BENCH)
+g17("M460 a quote-split python word (p''ython3)", "p''ython3 -m pytest\n", True, BENCH)
+g17("M461 a quote-split python word (py\"thon3\")", "py\"thon3\" -m pytest\n", True, BENCH)
+g17("M462 a backslash-split python word", "p\\ython3 -m pytest\n", True, BENCH)
+g17("M463 PYTHONSAFEPATH set and then emptied", "PYTHONSAFEPATH=1 PYTHONSAFEPATH= python3 x.py\n", True, BENCH)
+g17("M464 PYTHONSAFEPATH set and then emptied by quotes", "PYTHONSAFEPATH=1 PYTHONSAFEPATH=\"\" python3 x.py\n", True, BENCH)
+g17("M465 -XI is an -X option, not -I", "python3 -XI -c 'x'\n", True, BENCH)
+g17("M466 PYTHONSAFEPATH=1 before an interpreter path", "PYTHONSAFEPATH=1 /usr/bin/python3 -m pytest bench\n", False, BENCH)
+g17("M471 a command word between PYTHONSAFEPATH=1 and python", "PYTHONSAFEPATH=1 env -u PYTHONSAFEPATH python3 x.py\n", True, BENCH)
 
 if fails:
     print(f"RUNS-ON-SPLIT FAILED: {fails} problem(s)")
