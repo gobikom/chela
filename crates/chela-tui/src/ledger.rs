@@ -2460,7 +2460,9 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
                 let _ = (parse(0, text), parse(1, text), request("1", text));
             }
         };
-        let thread = std::thread::Builder::new().stack_size(256 * 1024);
+        // A debug build on Windows needs more for the same depth; the readers have 2 MiB.
+        let kib = if cfg!(windows) { 1024 } else { 256 };
+        let thread = std::thread::Builder::new().stack_size(kib * 1024);
         thread.spawn(run).unwrap().join().unwrap();
     }
 
