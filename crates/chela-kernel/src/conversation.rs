@@ -7185,8 +7185,11 @@ where
         user_input: impl Into<String>,
     ) -> Result<TurnSummary, RuntimeError> {
         #[cfg(feature = "test-hooks")]
-        if std::env::var("CHELA_TEST_PANIC_TURN").as_deref() == Ok("1") {
-            panic!("chela test-hooks: CHELA_TEST_PANIC_TURN");
+        match std::env::var("CHELA_TEST_PANIC_TURN").as_deref() {
+            // `armed`: only once an earlier turn armed a delegation (the panic-path callback).
+            Ok("armed") if self.delegation_info.is_none() => {}
+            Ok("1" | "armed") => panic!("chela test-hooks: CHELA_TEST_PANIC_TURN"),
+            _ => {}
         }
         #[cfg(feature = "test-hooks")]
         if std::env::var("CHELA_TEST_FORCE_EXHAUST").as_deref() == Ok("1") {

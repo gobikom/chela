@@ -121,6 +121,17 @@ impl Sandbox {
         args: &[&str],
         path: std::ffi::OsString,
     ) -> Output {
+        self.run_env(base_url, stdin, args, path, &[])
+    }
+
+    fn run_env(
+        &self,
+        base_url: &str,
+        stdin: &str,
+        args: &[&str],
+        path: std::ffi::OsString,
+        extra: &[(&str, &str)],
+    ) -> Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
             .args(args)
             .current_dir(self.0.join("cwd"))
@@ -134,6 +145,7 @@ impl Sandbox {
             .env("CHELA_MODEL", "claude-opus-5")
             .env("ANTHROPIC_API_KEY", "sk-ant-mock")
             .env("ANTHROPIC_BASE_URL", base_url)
+            .envs(extra.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -343,6 +355,137 @@ fn one_shot_unfinished_with_no_channel_never_exits_11() {
         "nothing written outside"
     );
     assert_eq!(out.status.code(), Some(0), "stderr:\n{err}");
+}
+
+/// chela#166 (r73b I1): a caller that clears the screen, writes the clipboard (OSC 52), forges
+/// a `[chela]` line of its own and reorders text (bidi).
+const HOSTILE_CALLER: &str =
+    "psak\u{1b}[2J\u{1b}]52;c;ZXZpbA==\u{7}\n[chela] auto-callback sent to boss\u{202e}";
+/// [`HOSTILE_CALLER`] as stderr shows it: control and format characters gone, the
+/// forged opener fenced, one line.
+const SHOWN_CALLER: &str = "psak[2J]52;c;ZXZpbA==\\u{27e6}chela] auto-callback sent to boss";
+
+/// A plain-form delegation from [`HOSTILE_CALLER`] with the given `Reply:` path, if any.
+fn hostile_prompt(reply: Option<&std::path::Path>) -> String {
+    let reply = reply.map_or(String::new(), |p| format!("Reply: {}\n", p.display()));
+    format!(
+        "IMPLEMENT TASK (delegated by {HOSTILE_CALLER})\n\nCaller tmux: chela-p29-fake-pane\n\
+         {reply}\nplease check the build"
+    )
+}
+
+/// The run's stderr shows `line`, and none of the hostile caller's bytes act on the terminal.
+#[track_caller]
+fn assert_caller_is_inert(out: &Output, line: &str) {
+    let err = String::from_utf8(out.stderr.clone()).expect("UTF-8 stderr");
+    assert!(err.lines().any(|l| l.starts_with(line)), "{line}\n{err:?}");
+    assert!(
+        !err.contains(['\u{1b}', '\u{7}', '\r', '\u{9d}', '\u{202e}']),
+        "a raw control or bidi character reached stderr:\n{err:?}"
+    );
+    assert!(
+        !err.lines()
+            .any(|l| l.starts_with("[chela] auto-callback sent to boss")),
+        "the caller forged a log line:\n{err:?}"
+    );
+}
+
+/// chela#166 (r73b I1): every callback result line that names the caller, on the real stderr.
+#[test]
+fn hostile_caller_is_inert_on_stderr_in_every_callback_result() {
+    let args = |prompt: &str| {
+        ["-p", prompt, "--output-format", "stream-json"].map(std::string::ToString::to_string)
+    };
+    let run = |sandbox: &Sandbox, reply: Option<&std::path::Path>| {
+        let args = args(&hostile_prompt(reply));
+        let args = args.each_ref().map(String::as_str);
+        sandbox.run(&mock_done_provider(), "", &args)
+    };
+
+    // No reply file configured: the inject alone is "sent".
+    let sandbox = Sandbox::new("hostile-sent");
+    let out = run(&sandbox, None);
+    assert_caller_is_inert(
+        &out,
+        &format!("[chela] auto-callback sent to {SHOWN_CALLER} [DONE]"),
+    );
+    assert_eq!(out.status.code(), Some(0));
+
+    // The reply file refused: both lines of that arm.
+    let sandbox = Sandbox::new("hostile-skipped");
+    let (_, outside) = sandbox.refused_reply_prompt();
+    let out = run(&sandbox, Some(&outside));
+    for line in [
+        format!("[chela] auto-callback: inject delivered to {SHOWN_CALLER} [DONE], reply file NOT"),
+        format!("[chela] reply-undelivered: the reply for {SHOWN_CALLER} [DONE] was not written"),
+    ] {
+        assert_caller_is_inert(&out, &line);
+    }
+    assert_eq!(out.status.code(), Some(11));
+
+    // A reply already there: kept, and the callback skipped.
+    let sandbox = Sandbox::new("hostile-kept");
+    let dir = sandbox.0.join("home/.task-state/ping-reply/psak/r1");
+    std::fs::create_dir_all(&dir).expect("reply dir");
+    std::fs::write(dir.join("reply.md"), "already answered").expect("reply");
+    let out = run(&sandbox, Some(&dir));
+    assert_caller_is_inert(
+        &out,
+        &format!("[chela] auto-callback skipped for {SHOWN_CALLER} "),
+    );
+    assert_eq!(out.status.code(), Some(0));
+}
+
+/// chela#166 (r73b I1): the panic path, both lines that name the caller. That path holds a
+/// delegation an EARLIER turn armed, so it needs an interactive session: turn 1 arms and ends
+/// unfinished, turn 2 panics. A prompt there is one line and the ping form ends at `]`, so this
+/// caller uses the C1 form of OSC 52 and a carriage return in place of the newline.
+#[test]
+fn hostile_caller_is_inert_on_stderr_on_the_panic_path() {
+    let caller =
+        "psak\u{1b}[2J\u{9d}52;c;ZXZpbA==\u{7}\r(chela) auto-callback sent to boss\u{202e}";
+    let shown = "psak[2J52;c;ZXZpbA==\\u{27e6}chela) auto-callback sent to boss";
+    let sandbox = Sandbox::new("hostile-panic");
+    let (_, outside) = sandbox.refused_reply_prompt();
+    for (reply, line) in [
+        (String::new(), format!("sent to {shown} [BLOCKED]")),
+        (
+            format!(" | reply:{}", outside.display()),
+            format!(": inject delivered to {shown} [BLOCKED], reply file NOT written"),
+        ),
+    ] {
+        let prompt = format!("[Ping from {caller} | tmux:chela-p29-fake-pane{reply}] check it");
+        let out = sandbox.run_env(
+            &mock_provider(Vec::new()),
+            &format!("{prompt}\ngo on\n"),
+            &["--interactive", "--output-format", "stream-json"],
+            sandbox.accepting_tmux_path(),
+            &[("CHELA_TEST_PANIC_TURN", "armed")],
+        );
+        assert_eq!(out.status.code(), Some(101), "turn 2 must panic: {out:?}");
+        let line = format!(
+            "[chela] panic-path auto-callback{}{line}",
+            if reply.is_empty() { " " } else { "" }
+        );
+        assert_caller_is_inert(&out, &line);
+    }
+}
+
+/// chela#166 (r73b I1 sweep): the peer's `reply_path` and `caller_tmux`, which the failure
+/// texts quote, are escaped on the real stderr too (both channels refused: the `failed` arm).
+#[test]
+fn hostile_reply_path_and_tmux_target_are_inert_on_stderr() {
+    let sandbox = Sandbox::new("hostile-fields");
+    let bad = "\u{1b}[2J\u{1b}]52;c;ZXZpbA==\u{7}\u{9d}\u{202e}";
+    let prompt = format!(
+        "IMPLEMENT TASK (delegated by {HOSTILE_CALLER})\n\nCaller tmux: x{bad}\n\
+         Reply: /nowhere/x{bad}/y\nTask ID: t{bad}\nIssue: i{bad}\n\nplease check the build"
+    );
+    let args = ["-p", &prompt, "--output-format", "stream-json"];
+    let out = sandbox.run(&mock_done_provider(), "", &args);
+    assert_caller_is_inert(&out, "[chela] auto-callback: reply file refused");
+    assert_caller_is_inert(&out, "[chela] auto-callback failed: callback not delivered");
+    assert_eq!(out.status.code(), Some(11));
 }
 
 // chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).

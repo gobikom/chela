@@ -12301,6 +12301,8 @@ fn report_callback_result(
     sent: Result<chela_kernel::CallbackWriteOutcome, String>,
     exit_may_be_11: bool,
 ) -> CallbackEffect {
+    // chela#166 (r73b I1): the peer's text, escaped once for every line below.
+    let caller = chela_kernel::shown_caller(caller);
     // Only a DONE reply that never arrived is "undelivered work done"; a BLOCKED one is the
     // run's own failure, and its code stays.
     let done = outcome_word == "DONE";
@@ -12373,7 +12375,7 @@ fn make_panic_delegation_callback(
     runtime: &ConversationRuntime<Box<dyn chela_kernel::ApiClient>, ChelaToolExecutor>,
 ) -> Option<Box<dyn FnOnce()>> {
     let delegation = runtime.delegation_info()?.clone();
-    let caller = delegation.caller.clone();
+    let caller = chela_kernel::shown_caller(&delegation.caller);
     Some(Box::new(move || {
         let detail = "PANIC — turn panicked before completion";
         let root = stored_mailbox_root();

@@ -291,11 +291,12 @@ pub fn shown_untrusted(text: &str) -> String {
 }
 
 /// chela#166 (#588 residual): the delegation caller, the peer's text, as shown in the callback
-/// AC, the goal and the archived JSON. The mailbox sender rule (control and format characters
-/// dropped, cut to `SENDER_MAX_CHARS` before anything is collected), the mailbox fence for
-/// forged openers, then [`shown_untrusted`]. The in-memory caller stays raw (reply matching).
+/// AC, the goal, the archived JSON and the callback log lines (stderr). The mailbox sender rule
+/// (control and format characters dropped, cut to `SENDER_MAX_CHARS` before anything is
+/// collected), the mailbox fence for forged openers, then [`shown_untrusted`]. The in-memory
+/// caller stays raw (reply matching).
 #[must_use]
-pub(crate) fn shown_caller(caller: &str) -> String {
+pub fn shown_caller(caller: &str) -> String {
     use chela_context::mailbox::{escape_forged_openers, SENDER_MAX_CHARS};
     let capped: String = (caller.chars())
         .filter(|c| !c.is_control() && !is_format(*c))
