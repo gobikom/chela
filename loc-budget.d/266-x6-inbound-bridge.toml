@@ -1,0 +1,8 @@
+# chela#266: the inbound X6 bridge (worker output to mailbox). mailbox.rs gains send_worker_output,
+# worker_output_body, worker_summary and check_recipient (send's recipient rule factored out);
+# orchestrate_cli.rs gains the --mail-to flag and the MailBridge producer on Completed.
+# Measured with scripts/loc-gate.sh on base db4aa3c6 plus this change: chela-context 13585 to 13676 (base cap 13591),
+# chela 29024 to 29126.
+[budgets]
+chela-context = 85
+chela = 102

@@ -29,11 +29,11 @@ use crate::tasks_cli::{
 
 const FILE_MAX: u64 = 1024 * 1024;
 /// #254: the report's mail line. Rows are joined by dispatch id from the `mail_dispatch` side
-/// table; the only producer is the supervisor nudge, and the inbound adapter bridge is not built.
+/// table; the producers are the supervisor nudge and the #266 `--mail-to` worker-output bridge.
 fn mail_line(rows: Option<usize>) -> String {
     match rows {
         None => "mail: not available (store predates dispatch-correlated mail)".into(),
-        Some(0) => "mail: 0 rows joined by dispatch id (producer: supervisor nudge only; inbound adapter bridge not built)".into(),
+        Some(0) => "mail: 0 rows joined by dispatch id (producers: supervisor nudge, --mail-to worker output)".into(),
         Some(n) => format!("mail: {n} rows joined by dispatch id (bodies not shown)"),
     }
 }
@@ -68,6 +68,8 @@ pub(crate) enum OrchestrateOptions {
         gate_file: Option<PathBuf>,
         /// chela#282: concurrent supervisor slots, 1..=8 (1 = today's single loop).
         max_parallel: u8,
+        /// #266: the session that receives each accepted worker result as mail (opt-in).
+        mail_to: Option<Box<str>>,
     },
     Report {
         id: String,
@@ -84,7 +86,7 @@ impl OrchestrateOptions {
                 "--quiet" | "--json" | "--allow-external-author" => "",
                 "--batch" | "--report" | "--worker" | "--claude-bin" | "--gate-file"
                 | "--issues" | "--repo" | "--batch-id" | "--gh-bin" | "--agent"
-                | "--max-parallel" => args
+                | "--max-parallel" | "--mail-to" => args
                     .next()
                     .filter(|v| !v.is_empty() && (flag == "--report" || !v.starts_with("--")))
                     .ok_or_else(|| format!("chela orchestrate: {flag} requires a value"))?,
@@ -125,6 +127,11 @@ impl OrchestrateOptions {
                         max_parallel: flags
                             .remove("--max-parallel")
                             .map_or(Ok(1), parse_parallel)
+                            .map_err(usage)?,
+                        mail_to: flags
+                            .remove("--mail-to")
+                            .map(parse_mail_to)
+                            .transpose()
                             .map_err(usage)?,
                     }
                 }
@@ -648,6 +655,86 @@ fn parse_parallel(value: &str) -> Result<u8, String> {
         .ok_or_else(|| "--max-parallel must be an integer 1..=8".into())
 }
 
+/// #266 `--mail-to SESSION_ID`: `[A-Za-z0-9._:-]{1,128}`.
+fn parse_mail_to(value: &str) -> Result<Box<str>, String> {
+    let ok = (1..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b));
+    ok.then(|| value.into())
+        .ok_or_else(|| "--mail-to must match [A-Za-z0-9._:-]{1,128}".into())
+}
+
+/// #266: the inbound X6 bridge. After a completion commits, an accepted (`done`) task's result
+/// summary is mailed to the operator-named session through `mailbox::send_worker_output`
+/// (bounded, fenced, labelled as data). A failure is one stderr token and never fails the batch.
+struct MailBridge {
+    to: String,
+    cwd: Option<ledger::CanonCwd>,
+}
+
+impl MailBridge {
+    /// Before any submit: the addressee must exist in the batch's own cwd.
+    fn check(&mut self, db: &Connection, cwd: &str) -> Result<(), String> {
+        let own = ledger::canonical_cwd(Path::new(cwd)).map_err(|e| e.to_string())?;
+        match mailbox::check_recipient(db, &self.to, &own) {
+            Ok(()) => {
+                self.cwd = Some(own);
+                Ok(())
+            }
+            Err(mailbox::MailError::UnknownRecipient) => {
+                Err(format!("--mail-to: no session {} in this cwd", self.to))
+            }
+            Err(e) => Err(format!("--mail-to: {e}")),
+        }
+    }
+
+    /// Mail task `id`'s accepted output; `Ok(false)` when it is not `done` (nothing to mail).
+    fn on_completed(&self, db: &Connection, path: &Path, id: i64) -> Result<bool, &'static str> {
+        let q =
+            "SELECT status, CASE WHEN length(CAST(result_json AS BLOB)) <= ?2 THEN result_json \
+                 END, length(CAST(result_json AS BLOB)) > ?2 FROM ledger_tasks WHERE id=?1";
+        let cap = i64::try_from(mailbox::WORKER_RESULT_READ_MAX).unwrap_or(i64::MAX);
+        let row = db.query_row(q, rusqlite::params![id, cap], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<bool>>(2)?,
+            ))
+        });
+        let (status, json, over) = row.map_err(|_| "mail-error")?;
+        if status != TaskStatus::Done.as_str() {
+            return Ok(false);
+        }
+        if over == Some(true) {
+            return Err("too-large");
+        }
+        let q =
+            "SELECT dispatch_id FROM ledger_events WHERE task_id=?1 AND kind='dispatch_started' \
+                 AND dispatch_id IS NOT NULL ORDER BY id DESC LIMIT 1";
+        let dispatch: String = db
+            .query_row(q, [id], |r| r.get(0))
+            .map_err(|_| "no-dispatch")?;
+        let summary = json.as_deref().and_then(mailbox::worker_summary);
+        let out = mailbox::WorkerOutput {
+            to: &self.to,
+            cwd: self.cwd.clone().ok_or("mail-error")?,
+            task_id: id,
+            dispatch_id: &dispatch,
+            text: summary.as_deref().unwrap_or(""),
+        };
+        let sent = mailbox::MailStore::open_writer(path)
+            .and_then(|mut w| mailbox::send_worker_output(w.conn(), &SystemClock, &out));
+        sent.map(|_| true).map_err(|e| match e {
+            mailbox::MailError::UnknownRecipient => "unknown-session",
+            mailbox::MailError::MailboxFull => "mailbox-full",
+            mailbox::MailError::RateLimited { .. } => "rate-limited",
+            mailbox::MailError::DedupeConflict { .. } => "conflict",
+            _ => "mail-error",
+        })
+    }
+}
+
 /// Whether `cwd` or an ancestor holds a `.git` entry (a directory, or a file for a worktree).
 fn in_git_work_tree(cwd: &str) -> bool {
     Path::new(cwd)
@@ -668,6 +755,8 @@ struct Observer {
     report: Option<BatchReport>,
     /// The batch driver lock (chela#256), held until the process ends.
     lock: Option<File>,
+    /// #266: the `--mail-to` bridge, when the operator asked for one.
+    bridge: Option<MailBridge>,
 }
 
 impl LoopHooks for Observer {
@@ -700,6 +789,10 @@ impl LoopHooks for Observer {
         let db =
             Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e.to_string()))?;
+        if let Some(bridge) = &mut self.bridge {
+            (bridge.check(writer, cwd))
+                .map_err(|e| diagnostic(err, r, ExitCode::PolicyBlock, &e))?;
+        }
         scope
             .submit(writer, &self.batch, label)
             .map_err(|e| diagnostic(err, r, ExitCode::PolicyBlock, &e))?;
@@ -731,6 +824,14 @@ impl LoopHooks for Observer {
     fn after_tick(&mut self, outcome: &TickOutcome, err: &mut dyn Write) -> Option<SupervisorExit> {
         let id = &self.batch.batch_id;
         let db = self.db.as_ref()?;
+        if let (Some(bridge), TickOutcome::Completed(task)) = (&self.bridge, outcome) {
+            if let Err(token) = bridge.on_completed(db, &self.path, *task) {
+                let _ = writeln!(
+                    err,
+                    "[chela] orchestrate {id}: task {task} output not mailed ({token})"
+                );
+            }
+        }
         let scope = Scope { cwd: &self.cwd, id };
         let read = || {
             let txn = db.unchecked_transaction().map_err(|e| e.to_string())?;
@@ -1077,6 +1178,7 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
             quiet,
             gate_file,
             max_parallel,
+            mail_to,
         } => {
             let batch = match &source {
                 Source::File(path) => {
@@ -1130,6 +1232,10 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
                 failures: 0,
                 report: None,
                 lock: None,
+                bridge: mail_to.map(|to| MailBridge {
+                    to: to.into(),
+                    cwd: None,
+                }),
             };
             let exit = supervisor_cli::run_hooked(options, &mut hooks);
             if exit == SupervisorExit::Signal {
@@ -1275,6 +1381,7 @@ mod tests {
                 failures: 0,
                 report: None,
                 lock: None,
+                bridge: None,
             }
         }
         fn drive(&self, mode: &'static str) -> (SupervisorExit, String, String) {
@@ -1422,6 +1529,133 @@ mod tests {
                 format!("chela orchestrate: unknown argument: {word}")
             );
         }
+    }
+
+    /// #266: the bridge mails only a `done` task, refuses an over-cap stored result inside SQL
+    /// (nothing read, nothing mailed), names a missing dispatch, and labels a result with no
+    /// readable summary; its addressee must exist in the batch's own cwd.
+    #[test]
+    fn mail_bridge_reads_only_a_bounded_done_result() {
+        let fx = Fixture::new();
+        let db = fx.db();
+        let q = "INSERT INTO sessions (id, created_at, updated_at, model, cwd) VALUES (?1, 't', 't', 'm', ?2)";
+        db.execute(q, ["parent", fx.cwd.as_str()]).unwrap();
+        db.execute(q, ["away", "/"]).unwrap();
+        let mut away = MailBridge {
+            to: "away".into(),
+            cwd: None,
+        };
+        assert_eq!(
+            away.check(&db, &fx.cwd).unwrap_err(),
+            "--mail-to: no session away in this cwd"
+        );
+        let mut bridge = MailBridge {
+            to: "parent".into(),
+            cwd: None,
+        };
+        bridge.check(&db, &fx.cwd).unwrap();
+        let task = |status: &str, json: Option<String>, dispatch: &[&str]| -> i64 {
+            let q = "INSERT INTO ledger_tasks (cwd, queue, spec_json, status, created_ms, \
+                     updated_ms) VALUES (?1, 'q', '{}', 'queued', 1, 1)";
+            db.execute(q, [&fx.cwd]).unwrap();
+            let id = db.last_insert_rowid();
+            let q = "INSERT INTO ledger_events (task_id, from_status, to_status, attempt, actor, \
+                     at_ms, kind, dispatch_id, idempotency_key) VALUES (?1, 'queued', 'queued', 0, \
+                     's', 1, 'dispatch_started', ?2, ?2)";
+            for d in dispatch {
+                db.execute(q, rusqlite::params![id, d]).unwrap();
+            }
+            let q = "UPDATE ledger_tasks SET status=?2, attempt=1, result_json=?3 WHERE id=?1";
+            db.execute(q, rusqlite::params![id, status, json]).unwrap();
+            id
+        };
+        let bodies = || -> Vec<String> {
+            let mut stmt = db
+                .prepare("SELECT body FROM mail_messages ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let path = fx.path();
+        let ok = task(
+            "done",
+            Some(r#"{"summary":"all good"}"#.into()),
+            &["d-0", "d-1"],
+        );
+        assert_eq!(bridge.on_completed(&db, &path, ok), Ok(true));
+        let failed = task("failed", Some(r#"{"summary":"nope"}"#.into()), &["d-2"]);
+        assert_eq!(bridge.on_completed(&db, &path, failed), Ok(false));
+        let big = format!(
+            r#"{{"summary":"x","pad":"{}"}}"#,
+            "p".repeat(mailbox::WORKER_RESULT_READ_MAX)
+        );
+        let over = task("done", Some(big), &["d-3"]);
+        assert_eq!(bridge.on_completed(&db, &path, over), Err("too-large"));
+        let head = r#"{"summary":"edge","pad":""#;
+        let pad = "p".repeat(mailbox::WORKER_RESULT_READ_MAX - head.len() - 2);
+        let edge = task("done", Some(format!("{head}{pad}\"}}")), &["d-5"]);
+        assert_eq!(
+            bridge.on_completed(&db, &path, edge),
+            Ok(true),
+            "exactly at the cap"
+        );
+        let lost = task("done", Some(r#"{"summary":"x"}"#.into()), &[]);
+        assert_eq!(bridge.on_completed(&db, &path, lost), Err("no-dispatch"));
+        let junk = task("done", Some("{[".into()), &["d-4"]);
+        assert_eq!(bridge.on_completed(&db, &path, junk), Ok(true));
+        let again = bridge.on_completed(&db, &path, junk);
+        assert_eq!(again, Ok(true), "a retry reuses the row");
+        let got = bodies();
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!(
+            got[0].contains(&format!("task {ok}, dispatch d-1.")),
+            "newest dispatch: {got:?}"
+        );
+        assert!(
+            got[0].ends_with(":\nall good") && got[1].ends_with(":\nedge"),
+            "{got:?}"
+        );
+        assert!(got[2].ends_with(":\n(no summary)"), "{got:?}");
+        assert!(
+            got[2].contains(&format!("task {junk}, dispatch d-4")),
+            "{got:?}"
+        );
+    }
+
+    /// #266: `--mail-to` takes one session id, `[A-Za-z0-9._:-]{1,128}`, batch/issues only.
+    #[test]
+    fn mail_to_parses_one_session_id() {
+        let to = |line: &str| match parse(line) {
+            Ok(OrchestrateOptions::Batch { mail_to, .. }) => mail_to,
+            other => panic!("{line}: {other:?}"),
+        };
+        assert_eq!(to("--batch f.json"), None);
+        assert_eq!(
+            to("--batch f.json --mail-to s-1:a.b_C").as_deref(),
+            Some("s-1:a.b_C")
+        );
+        let long = "a".repeat(128);
+        assert_eq!(
+            to(&format!("--batch f.json --mail-to {long}")),
+            Some(long.into())
+        );
+        let fixed = "chela orchestrate: --mail-to must match [A-Za-z0-9._:-]{1,128}";
+        for bad in ["a/b", "x'y", "é", &"a".repeat(129)] {
+            let line = format!("--batch f.json --mail-to {bad}");
+            assert_eq!(parse(&line).unwrap_err(), fixed, "{bad}");
+        }
+        let need = "chela orchestrate: --mail-to requires a value";
+        assert_eq!(parse("--batch f.json --mail-to").unwrap_err(), need);
+        assert_eq!(parse("--batch f.json --mail-to --quiet").unwrap_err(), need);
+        let twice = "chela orchestrate: duplicate flag --mail-to";
+        assert_eq!(
+            parse("--batch f.json --mail-to a --mail-to b").unwrap_err(),
+            twice
+        );
+        let mode = "chela orchestrate: flags do not match the selected mode";
+        assert_eq!(parse("--report r --mail-to a").unwrap_err(), mode);
     }
 
     /// chela#282 T1: `--max-parallel` is digits only, 1..=8, once, and batch/issues only.
