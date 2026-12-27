@@ -656,7 +656,7 @@ fn parse_parallel(value: &str) -> Result<u8, String> {
 }
 
 /// #266 `--mail-to SESSION_ID`: `[A-Za-z0-9._:-]{1,128}`.
-fn parse_mail_to(value: &str) -> Result<Box<str>, String> {
+pub(crate) fn parse_mail_to(value: &str) -> Result<Box<str>, String> {
     let ok = (1..=128).contains(&value.len())
         && value
             .bytes()
@@ -668,14 +668,22 @@ fn parse_mail_to(value: &str) -> Result<Box<str>, String> {
 /// #266: the inbound X6 bridge. After a completion commits, an accepted (`done`) task's result
 /// summary is mailed to the operator-named session through `mailbox::send_worker_output`
 /// (bounded, fenced, labelled as data). A failure is one stderr token and never fails the batch.
-struct MailBridge {
+/// `supervisor run --mail-to` drives this same bridge.
+pub(crate) struct MailBridge {
     to: String,
     cwd: Option<ledger::CanonCwd>,
 }
 
 impl MailBridge {
-    /// Before any submit: the addressee must exist in the batch's own cwd.
-    fn check(&mut self, db: &Connection, cwd: &str) -> Result<(), String> {
+    pub(crate) fn new(to: Box<str>) -> Self {
+        Self {
+            to: to.into(),
+            cwd: None,
+        }
+    }
+
+    /// Before any submit or lease: the addressee must exist in the run's own cwd.
+    pub(crate) fn check(&mut self, db: &Connection, cwd: &str) -> Result<(), String> {
         let own = ledger::canonical_cwd(Path::new(cwd)).map_err(|e| e.to_string())?;
         match mailbox::check_recipient(db, &self.to, &own) {
             Ok(()) => {
@@ -690,7 +698,12 @@ impl MailBridge {
     }
 
     /// Mail task `id`'s accepted output; `Ok(false)` when it is not `done` (nothing to mail).
-    fn on_completed(&self, db: &Connection, path: &Path, id: i64) -> Result<bool, &'static str> {
+    pub(crate) fn on_completed(
+        &self,
+        db: &Connection,
+        path: &Path,
+        id: i64,
+    ) -> Result<bool, &'static str> {
         let q =
             "SELECT status, CASE WHEN length(CAST(result_json AS BLOB)) <= ?2 THEN result_json \
                  END, length(CAST(result_json AS BLOB)) > ?2 FROM ledger_tasks WHERE id=?1";
@@ -1232,10 +1245,7 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
                 failures: 0,
                 report: None,
                 lock: None,
-                bridge: mail_to.map(|to| MailBridge {
-                    to: to.into(),
-                    cwd: None,
-                }),
+                bridge: mail_to.map(MailBridge::new),
             };
             let exit = supervisor_cli::run_hooked(options, &mut hooks);
             if exit == SupervisorExit::Signal {
