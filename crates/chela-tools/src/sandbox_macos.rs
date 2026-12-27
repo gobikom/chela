@@ -696,6 +696,7 @@ mod tests {
         std::fs::create_dir_all(&other).unwrap();
         let git = fake.join("usr/bin/git");
         std::fs::write(&git, "#!/bin/sh\n").unwrap();
+        // exec-ok: never run, only its owner and mode are read.
         std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
         let uid = std::fs::metadata(&git).unwrap().uid();
         let dir = fake.to_str().unwrap();
