@@ -4,7 +4,7 @@
 use chela_kernel::ToolExecutor;
 use chela_tools::ChelaToolExecutor;
 
-const PNG: &str = "iVBORw0KGgoAAAANSUhEUg==";
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ";
 
 const SERVER: &str = r#"
 import sys, json
@@ -52,7 +52,7 @@ fn an_mcp_image_is_taken_once_and_never_by_a_later_call() {
     let mut executor = ChelaToolExecutor::new().with_mcp_registry(registry, rt.handle().clone());
 
     let text = executor.execute("mcp__shots__take", "{}").unwrap();
-    assert_eq!(text, "shot:\n[image: png, 16 bytes]");
+    assert_eq!(text, "shot:\n[image: png, 33 bytes]");
     let images = executor.take_images();
     assert_eq!(images.len(), 1);
     assert_eq!(images[0].base64(), PNG);

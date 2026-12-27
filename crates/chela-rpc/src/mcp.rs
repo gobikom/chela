@@ -59,13 +59,12 @@ pub fn take_stderr_tail(server: &str) -> Vec<String> {
 pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 /// The longest base64 text a [`MAX_IMAGE_BYTES`] image needs; longer is refused unread.
 const MAX_IMAGE_BASE64: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
-/// chela#10: the image types passed on, with the leading bytes each must start with.
-const IMAGE_TYPES: [(&str, &[u8]); 4] = [
-    ("image/png", b"\x89PNG\r\n\x1a\n"),
-    ("image/jpeg", b"\xff\xd8\xff"),
-    ("image/gif", b"GIF8"),
-    ("image/webp", b"RIFF"),
-];
+/// chela#10: the image types passed on.
+const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+/// chela#10 (review r616a M2): at most this many images are kept from one result; later
+/// image blocks become a note without being read. Matches the per-request cap in
+/// `chela_providers::types::MAX_REQUEST_IMAGES`.
+pub const MAX_RESULT_IMAGES: usize = 20;
 
 /// chela#10: a validated image of a tool result. `Debug` prints its placeholder only.
 #[derive(Clone, PartialEq, Eq)]
@@ -155,7 +154,12 @@ pub fn parse_tool_result(result: Value) -> Result<McpToolOutput, McpError> {
                     _ => String::new(),
                 };
                 let mime = block.get("mimeType").and_then(Value::as_str);
-                match validate_image(mime, &data) {
+                let checked = if images.len() == MAX_RESULT_IMAGES {
+                    Err("more than 20 images in one result")
+                } else {
+                    validate_image(mime, &data)
+                };
+                match checked {
                     Ok((mime, decoded_len)) => {
                         let image = McpImage {
                             mime,
@@ -181,14 +185,14 @@ pub fn parse_tool_result(result: Value) -> Result<McpToolOutput, McpError> {
 
 /// chela#10: check an untrusted image without decoding it into memory. The base64 length is
 /// capped first, then each character is checked and the decoded size computed from the
-/// length; only the first 12 bytes are decoded (on the stack) to match the type's
-/// signature, so a provider never receives bytes that contradict their declared type.
-/// The reason never echoes the input.
+/// length; only the first 18 bytes are decoded (on the stack) to check the type's header
+/// ([`header_fits`]), so a provider never receives bytes that contradict their declared
+/// type. The reason never echoes the input.
 fn validate_image(mime: Option<&str>, data: &str) -> Result<(&'static str, usize), &'static str> {
-    let Some(&(mime, magic)) = mime.and_then(|mime| {
+    let Some(&mime) = mime.and_then(|mime| {
         IMAGE_TYPES
             .iter()
-            .find(|(known, _)| known.eq_ignore_ascii_case(mime))
+            .find(|known| known.eq_ignore_ascii_case(mime))
     }) else {
         return Err("type not allowed (png, jpeg, gif or webp only)");
     };
@@ -211,7 +215,7 @@ fn validate_image(mime: Option<&str>, data: &str) -> Result<(&'static str, usize
     if decoded_len > MAX_IMAGE_BYTES {
         return Err("larger than the 5 MB image cap");
     }
-    let mut head = [0u8; 12];
+    let mut head = [0u8; 18];
     for (quad, out) in bytes
         .as_chunks::<4>()
         .0
@@ -223,12 +227,34 @@ fn validate_image(mime: Option<&str>, data: &str) -> Result<(&'static str, usize
         });
         out.copy_from_slice(&word.to_be_bytes()[1..]);
     }
-    let head = &head[..decoded_len.min(head.len())];
-    let webp_ok = mime != "image/webp" || head.get(8..12) == Some(b"WEBP".as_slice());
-    if !head.starts_with(magic) || !webp_ok {
+    if !header_fits(mime, &head[..decoded_len.min(head.len())], decoded_len) {
         return Err("bytes do not match the declared type");
     }
     Ok((mime, decoded_len))
+}
+
+/// chela#10 (review M3): the signature plus a minimal structure a provider can decode: PNG
+/// with a 13-byte IHDR chunk first, JPEG SOI followed by a marker, GIF with its logical
+/// screen descriptor, WebP whose RIFF size matches the data.
+fn header_fits(mime: &str, head: &[u8], len: usize) -> bool {
+    match mime {
+        "image/png" => len >= 33 && head.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR"),
+        "image/jpeg" => {
+            head.starts_with(b"\xff\xd8\xff")
+                && head.get(3).is_some_and(|m| (0xc0..0xff).contains(m))
+        }
+        "image/gif" => len >= 13 && (head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a")),
+        "image/webp" => {
+            let riff = head
+                .get(4..8)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            len >= 20
+                && head.starts_with(b"RIFF")
+                && head.get(8..12) == Some(b"WEBP".as_slice())
+                && riff.and_then(|n| usize::try_from(n).ok()) == Some(len - 8)
+        }
+        _ => false,
+    }
 }
 
 /// One standard-alphabet base64 character's value.
@@ -247,8 +273,8 @@ fn sextet(b: u8) -> Option<u8> {
 mod image_tests {
     use super::*;
 
-    /// The first 16 bytes of a PNG (signature + IHDR start).
-    const PNG: &str = "iVBORw0KGgoAAAANSUhEUg==";
+    /// A 33-byte PNG: signature and a 1x1 IHDR chunk.
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ";
 
     fn image(mime: &str, data: &str) -> Value {
         json!({"type": "image", "mimeType": mime, "data": data})
@@ -285,22 +311,40 @@ mod image_tests {
             image("image/png", PNG),
         ])
         .unwrap();
-        assert_eq!(out.text, "shot:\n[image: png, 16 bytes]");
+        assert_eq!(out.text, "shot:\n[image: png, 33 bytes]");
         assert_eq!(out.images.len(), 1);
         assert_eq!(out.images[0].base64(), PNG);
         assert_eq!(out.images[0].mime(), "image/png");
-        assert_eq!(format!("{:?}", out.images[0]), "[image: png, 16 bytes]");
+        assert_eq!(format!("{:?}", out.images[0]), "[image: png, 33 bytes]");
+    }
+
+    /// The 33-byte PNG decoded.
+    fn png_bytes() -> Vec<u8> {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend_from_slice(&[
+            0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89,
+        ]);
+        png
+    }
+
+    /// A WebP of `len` bytes whose RIFF size is `riff`.
+    fn webp(len: usize, riff: u32) -> Vec<u8> {
+        let mut webp = b"RIFF".to_vec();
+        webp.extend_from_slice(&riff.to_le_bytes());
+        webp.extend_from_slice(b"WEBPVP8 ");
+        webp.resize(len, 0);
+        webp
     }
 
     #[test]
     fn every_allowed_type_passes_with_its_signature() {
-        let mut webp = b"RIFF\0\0\0\0WEBPVP8 ".to_vec();
-        webp.push(0);
+        assert_eq!(b64(&png_bytes()), PNG);
         for (mime, bytes) in [
-            ("image/png", b"\x89PNG\r\n\x1a\n\0\0\0\0".to_vec()),
+            ("image/png", png_bytes()),
             ("IMAGE/JPEG", b"\xff\xd8\xff\xe0".to_vec()),
-            ("image/gif", b"GIF89a\x01\0".to_vec()),
-            ("image/webp", webp),
+            ("image/gif", b"GIF89a\x01\0\x01\0\0\0\0".to_vec()),
+            ("image/gif", b"GIF87a\x01\0\x01\0\0\0\0".to_vec()),
+            ("image/webp", webp(20, 12)),
         ] {
             let out = parse(vec![image(mime, &b64(&bytes))]).unwrap();
             assert_eq!(out.images.len(), 1, "{mime}: {}", out.text);
@@ -311,6 +355,8 @@ mod image_tests {
     #[test]
     fn a_rejected_image_is_a_fixed_note_that_never_echoes_its_input() {
         let png_as_jpeg = image("image/jpeg", PNG);
+        let mut ihdx = png_bytes();
+        ihdx[15] = b'X';
         let riff_not_webp = image("image/webp", &b64(b"RIFF\0\0\0\0WAVEfmt "));
         for (block, reason) in [
             (image("image/svg+xml", PNG), "type not allowed"),
@@ -328,6 +374,45 @@ mod image_tests {
                 "not valid base64",
             ),
             (png_as_jpeg, "bytes do not match"),
+            // Review r616a/b M3: a signature alone is not a decodable image.
+            (
+                image("image/png", &b64(&png_bytes()[..32])),
+                "bytes do not match",
+            ),
+            (image("image/png", &b64(&ihdx)), "bytes do not match"),
+            (
+                image("image/jpeg", &b64(b"\xff\xd8\xff")),
+                "bytes do not match",
+            ),
+            (
+                image("image/jpeg", &b64(b"\xff\xd8\xff\x00")),
+                "bytes do not match",
+            ),
+            (
+                image("image/gif", &b64(b"GIF89a\x01\0\x01\0\0\0")),
+                "bytes do not match",
+            ),
+            (
+                image("image/gif", &b64(b"GIF88a\x01\0\x01\0\0\0\0")),
+                "bytes do not match",
+            ),
+            (
+                image("image/webp", &b64(&webp(20, 13))),
+                "bytes do not match",
+            ),
+            (
+                image("image/webp", &b64(&webp(19, 11))),
+                "bytes do not match",
+            ),
+            // Review r616b L1: a bad first character is a base64 error, not a type error.
+            (
+                image("image/png", &format!("!{}", &PNG[1..])),
+                "not valid base64",
+            ),
+            (
+                image("image/png", &format!("{}!{}", &PNG[..20], &PNG[21..])),
+                "not valid base64",
+            ),
             (riff_not_webp, "bytes do not match"),
             (image("image/png", &b64(b"\x89PN")), "bytes do not match"),
         ] {
@@ -344,7 +429,7 @@ mod image_tests {
 
     #[test]
     fn the_cap_is_on_decoded_bytes_and_the_base64_length_is_checked_first() {
-        let mut at_cap = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut at_cap = png_bytes();
         at_cap.resize(MAX_IMAGE_BYTES, 0);
         let out = parse(vec![image("image/png", &b64(&at_cap))]).unwrap();
         assert_eq!(out.images[0].decoded_len(), MAX_IMAGE_BYTES);
@@ -367,6 +452,23 @@ mod image_tests {
         );
     }
 
+    /// Review r616a M2: one result keeps at most 20 images; the rest are notes, never read.
+    #[test]
+    fn one_result_keeps_at_most_twenty_images() {
+        let mut blocks: Vec<Value> = (0..MAX_RESULT_IMAGES)
+            .map(|_| image("image/png", PNG))
+            .collect();
+        blocks.push(image("image/png", PNG));
+        blocks.push(image("image/svg+xml", "!"));
+        let out = parse(blocks).unwrap();
+        assert_eq!(out.images.len(), MAX_RESULT_IMAGES);
+        let notes: Vec<&str> = out.text.lines().skip(MAX_RESULT_IMAGES).collect();
+        assert_eq!(
+            notes, ["[image omitted: more than 20 images in one result]"; 2],
+            "checked before validation: even an invalid one gets the count note"
+        );
+    }
+
     #[test]
     fn an_error_result_returns_its_text_and_no_images() {
         let err = parse_tool_result(json!({
@@ -376,7 +478,7 @@ mod image_tests {
         .unwrap_err();
         assert_eq!(
             err.to_string(),
-            "mcp tool call: failed\n[image: png, 16 bytes]"
+            "mcp tool call: failed\n[image: png, 33 bytes]"
         );
     }
 
@@ -1638,7 +1740,7 @@ for line in sys.stdin:
     elif method == 'tools/call':
         respond({'jsonrpc': '2.0', 'id': rid, 'result': {'content': [
             {'type': 'text', 'text': 'shot:'},
-            {'type': 'image', 'mimeType': 'image/png', 'data': 'iVBORw0KGgoAAAANSUhEUg=='}
+            {'type': 'image', 'mimeType': 'image/png', 'data': 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ'}
         ]}})
     elif method == 'shutdown':
         sys.exit(0)
@@ -1649,7 +1751,7 @@ for line in sys.stdin:
             .await
             .unwrap();
         let text = client.call_tool("shot", "{}").await.unwrap();
-        assert_eq!(text, "shot:\n[image: png, 16 bytes]");
+        assert_eq!(text, "shot:\n[image: png, 33 bytes]");
         client.shutdown().await;
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }

@@ -227,18 +227,61 @@ impl std::fmt::Debug for ImageSource {
     }
 }
 
-/// chela#10: whether `wire_model` of `kind` takes image input. An allowlist: a model not
-/// named here gets a text note in place of each image, never the bytes.
+/// chela#10: whether `wire_model` of `kind` takes image input. An allowlist of exact model
+/// ids (a dated snapshot `-YYYY-MM-DD` of one counts as it): no prefix match, so a text-only
+/// sibling such as `o3-mini` or `gpt-4o-audio-preview` is never let through (review r616 I1).
+/// Claude is the one family rule, with the text-only generations excluded. A model not named
+/// here gets a text note in place of each image, never the bytes.
 #[must_use]
 pub fn supports_vision(kind: crate::ProviderKind, wire_model: &str) -> bool {
     use crate::ProviderKind as K;
-    let any = |prefixes: &[&str]| prefixes.iter().any(|p| wire_model.starts_with(p));
+    const OPENAI: [&str; 9] = [
+        "gpt-4o",
+        "gpt-4o-mini",
+        "gpt-4.1",
+        "gpt-4.1-mini",
+        "gpt-4.1-nano",
+        "gpt-5",
+        "gpt-5-mini",
+        "gpt-5-nano",
+        "o3",
+    ];
+    const OPENAI_MORE: [&str; 2] = ["o3-pro", "o4-mini"];
+    let model = wire_model.strip_suffix("[1m]").unwrap_or(wire_model);
+    let listed = |ids: &[&str]| ids.iter().any(|id| is_snapshot_of(model, id));
     match kind {
-        K::Anthropic => any(&["claude-"]),
-        K::OpenAI => any(&["gpt-4o", "gpt-4.1", "gpt-5", "o3", "o4"]),
-        K::ChatGptCodex => any(&["gpt-5"]),
+        K::Anthropic => {
+            model.starts_with("claude-")
+                && !["claude-1", "claude-2", "claude-instant"]
+                    .iter()
+                    .any(|old| model.starts_with(old))
+        }
+        K::OpenAI => listed(&OPENAI) || listed(&OPENAI_MORE) || is_gpt5_point(model),
+        K::ChatGptCodex => listed(&["gpt-5", "gpt-5-codex"]) || is_gpt5_point(model),
         K::GLM | K::Grok | K::DeepSeek | K::OpenCode => false,
     }
+}
+
+/// `model` is `id` itself or its dated snapshot `id-YYYY-MM-DD`.
+fn is_snapshot_of(model: &str, id: &str) -> bool {
+    model.strip_prefix(id).is_some_and(|rest| {
+        rest.is_empty()
+            || (rest.len() == 11
+                && rest.bytes().enumerate().all(|(i, b)| {
+                    if matches!(i, 0 | 5 | 8) {
+                        b == b'-'
+                    } else {
+                        b.is_ascii_digit()
+                    }
+                }))
+    })
+}
+
+/// A GPT-5 point release, `gpt-5.N` (digits only), as the Codex route serves them.
+fn is_gpt5_point(model: &str) -> bool {
+    model
+        .strip_prefix("gpt-5.")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// chela#10: a request carries at most this many images, newest first...
@@ -796,11 +839,71 @@ mod image_tests {
 
     #[test]
     fn vision_is_an_allowlist_by_provider_and_model() {
-        assert!(supports_vision(K::Anthropic, "claude-opus-5-5"));
-        assert!(!supports_vision(K::Anthropic, "my-proxy-model"));
-        assert!(supports_vision(K::OpenAI, "gpt-4o-mini"));
-        assert!(!supports_vision(K::OpenAI, "gpt-3.5-turbo"));
+        for model in [
+            "claude-opus-5-5",
+            "claude-sonnet-4-5[1m]",
+            "claude-3-5-sonnet-20241022",
+        ] {
+            assert!(supports_vision(K::Anthropic, model), "{model}");
+        }
+        for model in [
+            "my-proxy-model",
+            "claude-2.1",
+            "claude-instant-1.2",
+            "claude-1",
+        ] {
+            assert!(!supports_vision(K::Anthropic, model), "{model}");
+        }
+        for model in [
+            "gpt-4o",
+            "gpt-4o-2024-08-06",
+            "gpt-4o-mini",
+            "gpt-4.1",
+            "gpt-4.1-mini",
+            "gpt-4.1-nano-2025-04-14",
+            "gpt-5",
+            "gpt-5-mini",
+            "gpt-5-nano",
+            "gpt-5.2",
+            "o3",
+            "o3-2025-04-16",
+            "o3-pro",
+            "o4-mini",
+        ] {
+            assert!(supports_vision(K::OpenAI, model), "{model}");
+        }
+        // Review r616 I1: the text-only siblings of every listed id, and look-alikes.
+        for model in [
+            "o3-mini",
+            "o3-mini-high",
+            "o3-mini-2025-01-31",
+            "o1",
+            "o1-mini",
+            "o1-preview",
+            "o4",
+            "o4-mini-high",
+            "gpt-4o-audio-preview",
+            "gpt-4o-search-preview",
+            "gpt-4o-realtime-preview",
+            "gpt-4o-mini-tts",
+            "gpt-4o-transcribe",
+            "gpt-4",
+            "gpt-4-turbo",
+            "gpt-3.5-turbo",
+            "gpt-4.1x",
+            "gpt-5-chat-latest",
+            "gpt-5.",
+            "gpt-5.x",
+            "gpt-5-2025-08-0",
+            "gpt-5x2025-08-07",
+            "o3-2025-04-1a",
+        ] {
+            assert!(!supports_vision(K::OpenAI, model), "{model}");
+        }
         assert!(supports_vision(K::ChatGptCodex, "gpt-5.5"));
+        assert!(supports_vision(K::ChatGptCodex, "gpt-5-codex"));
+        assert!(!supports_vision(K::ChatGptCodex, "gpt-5-codex-mini"));
+        assert!(!supports_vision(K::ChatGptCodex, "o3-mini"));
         for kind in [K::GLM, K::Grok, K::DeepSeek, K::OpenCode] {
             assert!(!supports_vision(kind, "gpt-5"), "{kind:?}");
         }
@@ -819,6 +922,12 @@ mod image_tests {
         assert_eq!(plan.next(&png()), Err(IMAGE_NOT_RESENT), "past the end");
         let mut blind = ImagePlan::new(&messages, false);
         assert_eq!(blind.next(&png()), Err(IMAGE_NOT_SUPPORTED));
+
+        // Review r616a L1: exactly the byte budget is still sent (`<=`, not `<`).
+        let exact = history(vec![big(five), big(five), big(five)]);
+        assert_eq!(3 * five, MAX_REQUEST_IMAGE_BYTES);
+        let mut plan = ImagePlan::new(&exact, true);
+        assert!((0..3).all(|_| plan.next(&png()).is_ok()));
 
         let many = history((0..MAX_REQUEST_IMAGES + 2).map(|_| png()).collect());
         let mut plan = ImagePlan::new(&many, true);

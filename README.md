@@ -821,14 +821,19 @@ Keep secrets in `env`, not arguments, and keep config and backups private. Edits
 An MCP tool result may hold `image` content (a screenshot from a browser server, for example).
 chela keeps an image only when its `mimeType` is `image/png`, `image/jpeg`, `image/gif` or
 `image/webp`, its `data` is standard padded base64, it is at most 5 MB decoded, and its first
-bytes match the declared type. The result text the model, the event log, the transcript and the
+bytes carry the declared type's header (PNG signature and IHDR chunk, JPEG start-of-image and
+a marker, GIF header and screen descriptor, WebP RIFF header whose size matches). One result
+keeps at most 20 images; later ones become a note unread. The result text the model, the event log, the transcript and the
 display see holds `[image: png, 48213 bytes]` where the image stood; an image that fails a check
 is `[image omitted: <reason>]` and is dropped. A stdio or SSE MCP response is also bounded by the
 4 MiB line limit of the transport, so in practice an image over about 3 MB does not arrive.
 
-The image itself goes only to a model that takes image input: Claude models (`claude-*`),
-OpenAI `gpt-4o*`, `gpt-4.1*`, `gpt-5*`, `o3*`, `o4*`, and `chatgpt-codex/gpt-5*`. Every other
-model (GLM, DeepSeek, OpenCode, Grok) reads `[image not shown: this model does not take images]`
+The image itself goes only to a model that takes image input, named exactly (a dated
+snapshot such as `gpt-4o-2024-08-06` counts as its model): Claude models (`claude-*` except
+`claude-1`, `claude-2` and `claude-instant`), OpenAI `gpt-4o`, `gpt-4o-mini`, `gpt-4.1`,
+`gpt-4.1-mini`, `gpt-4.1-nano`, `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `gpt-5.N`, `o3`, `o3-pro`
+and `o4-mini`, and `chatgpt-codex/` `gpt-5`, `gpt-5-codex` and `gpt-5.N`. Every other model
+(text-only ones such as `o3-mini`, and GLM, DeepSeek, OpenCode, Grok) reads `[image not shown: this model does not take images]`
 in its place, never the bytes. Anthropic gets the image inside its tool result; the OpenAI and
 Responses formats get it in one user message after the tool results. One request carries at
 most 20 images and 15 MB of them, newest first; an older image is replaced by a note.

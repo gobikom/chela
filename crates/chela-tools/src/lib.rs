@@ -9328,7 +9328,7 @@ mod tests {
     /// chela#10: an MCP image joins its tool result for a vision model, a note otherwise.
     #[test]
     fn anthropic_conversion_puts_an_mcp_image_inside_its_tool_result() {
-        const PNG: &str = "iVBORw0KGgoAAAANSUhEUg==";
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ";
         let raw = serde_json::json!({"content": [
             {"type": "image", "mimeType": "image/png", "data": PNG}]});
         let images = super::mcp_tool_images(chela_rpc::mcp::parse_tool_result(raw).unwrap().images);
