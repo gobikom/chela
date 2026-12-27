@@ -6082,6 +6082,7 @@ mod queue_tests {
 
     #[test]
     fn quit_lists_queued_lines_not_run() {
+        let _g = events::display_test_lock();
         let rows = "  not run (quit): a|  not run (quit): b";
         for key in ["/exit", "/quit", "d", "c", "cc"] {
             let (mut app, mut w) = queued_two();

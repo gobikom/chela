@@ -2766,6 +2766,7 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
 
     /// #545 (521-16): a child gets the names of `ENV` (the locale ones by name) and no other, whatever else the UI
     /// has: a random mix of names (seed 545), none of the secret ones passes.
+    #[cfg(unix)] // the fake chela is a shell script
     #[test]
     fn a_child_of_a_read_has_only_the_names_it_needs() {
         let mut seed = 545u64;
