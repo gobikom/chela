@@ -11593,8 +11593,8 @@ fn model_switch_build_closure<'a>(
     }
 }
 
-/// The chat commands both interactive loops run (chela#609), with what they read of the session.
-/// A framed session has no renderer.
+/// The typed chat commands with what they read of the session, apart from the plain loop so that
+/// the framed loop can run them too (chela#609).
 struct ChatCommands<'a> {
     runs: &'a mut orchestrate_repl::Runs,
     redactor: &'a chela_context::redactor::SecretRedactor,

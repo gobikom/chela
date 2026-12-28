@@ -1,0 +1,8 @@
+# Refs chela#609 (chat commands in one place, loc_bump): the bodies of /status, /bg, /skills, /tasks and
+# /orchestrate move out of the plain chat loop into one function that the framed loop will call too, so
+# the two cannot drift. The added lines are its struct and signature. The commands read the state of
+# the running session, so they cannot move to an MCP server. The repository owner approved the
+# chela-tui parity plan on 2026-12-28, with no line limit for that plan. Measured with
+# scripts/loc-gate.sh before and after this change: chela 30323 to 30344.
+[budgets]
+chela = 21
