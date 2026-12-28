@@ -18,7 +18,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use crate::json::JsonValue;
 use crate::ledger::{LedgerClock, SystemClock};
 use crate::mailbox::{self, MailAck, SaveAcks};
-use crate::redactor::{folded_form, json_unescaped};
+use crate::redactor::{folded_form, SecretRedactor};
 use crate::session::{ConversationMessage, Session, SessionError};
 use crate::usage::Spend;
 
@@ -1873,37 +1873,33 @@ pub fn text_start(stored: &[u8], cap: usize) -> (String, bool) {
 }
 
 /// chela#545: the last place in `text`, which was cut at its end, with at least `guard` bytes
-/// between it and the cut; `None` when there is none. The bytes are those of the form the
-/// redactor searches ([`folded_form`], every line break deleted), so whatever it finds a secret
-/// across is no distance: the least of the text and its JSON-unescaped view, with string
-/// sequences read to ST, as ending them at BEL too only leaves more. A sequence the cut left open
-/// counts as nothing, as its end may be past the cut. Blanks are left out as well: the redactor
-/// joins a value across a tab or a line break, not across a plain space, and leaving out every
-/// blank only errs to the safe side.
+/// between it and the cut; `None` when there is none. It is the least over the views the
+/// redactor searches ([`SecretRedactor::one_line_views`]), each counted on its [`folded_form`]
+/// with every line break deleted: what the redactor finds a secret across there is no distance.
+/// String sequences are read to ST, as ending them at BEL too only leaves more. A sequence the
+/// cut left open counts as nothing, as its end may be past the cut. Blanks are left out as well:
+/// the redactor joins a value across a tab or a line break, not across a plain space, and
+/// leaving out every blank only errs to the safe side.
 #[must_use]
 pub fn clear_of_cut(text: &str, guard: usize) -> Option<usize> {
     // Ends any sequence still open: a final byte, then a string terminator.
     const CLOSE: &str = "m\u{1b}\\";
-    let clear = |form: &str| {
-        let fold = folded_form(&format!("{form}{CLOSE}"), true, false, false);
+    let clear = |(mut view, at): (String, Vec<usize>)| {
+        view.push_str(CLOSE);
+        let fold = folded_form(&view, true, false, false);
         let solid = |(i, c): (usize, char)| {
-            (!c.is_whitespace() && fold.at[i] < form.len()).then(|| (fold.at[i], c.len_utf8()))
+            let from = at.get(fold.at[i]).filter(|_| !c.is_whitespace())?;
+            Some((*from, c.len_utf8()))
         };
         let mut left = guard;
-        fold.text
-            .char_indices()
-            .rev()
-            .filter_map(solid)
-            .find_map(|(at, len)| {
-                left = left.saturating_sub(len);
-                (left == 0).then_some(at)
-            })
+        let mut solids = fold.text.char_indices().rev().filter_map(solid);
+        solids.find_map(|(from, len)| {
+            left = left.saturating_sub(len);
+            (left == 0).then_some(from)
+        })
     };
-    let mut end = clear(text)?;
-    if let Some((view, at)) = json_unescaped(text) {
-        end = end.min(at[clear(&view)?]);
-    }
-    Some(end)
+    let mut views = SecretRedactor::one_line_views(text).into_iter();
+    views.try_fold(text.len(), |end, view| Some(end.min(clear(view)?)))
 }
 
 /// chela#32: the sessions of `cwd` (`None`: every directory), newest first, at most
@@ -6299,7 +6295,14 @@ mod tests {
             "\u{200b}",
             "\t\n ",
         ];
-        for unit in nothing {
+        // The sanitize step makes a split escape whole; the last mixes raw and written forms.
+        let split = [
+            "\\u200\u{ad}b",
+            "\\\u{7f}t",
+            "\\u00\u{1}1b[0m",
+            "\u{1b}[0m\\u200b",
+        ];
+        for unit in nothing.into_iter().chain(split) {
             let text = format!("abc{}de", unit.repeat(9));
             assert_eq!(clear_of_cut(&text, 1), Some(text.len() - 1), "{unit:?}");
             assert_eq!(clear_of_cut(&text, 3), Some(2), "{unit:?}");

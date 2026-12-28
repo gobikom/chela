@@ -25,14 +25,18 @@ use chela_context::{
     open_read_only, search, session_messages, CanonicalCwd, OwnCwdError, ReadOnlyDb, SearchError,
     SessionMessagesError, SessionStore, SkippedHits, StoreError,
 };
+use chela_transport::text::joined_keeps;
 use chela_transport::ExitCode;
 
 /// THE CUT RULE (chela#32): nothing within this many bytes of a real cut is ever shown, counted
-/// by [`clear_of_cut`] on the form the redactor searches. The redactor cannot know a secret whose
-/// end was cut off, and what is left of it reaches to the cut; so its start stays out of sight.
-/// Two limits: a secret with more than this many bytes before the cut can show its start, and a
-/// long prompt that is mostly blanks or terminal sequences is always withheld.
+/// by [`clear_of_cut`] as the least over the views the redactor searches, with [`solid_bytes`]
+/// of its output as a floor. The redactor cannot know a secret whose end was cut off, and what
+/// is left of it reaches to the cut; so its start stays out of sight. Two limits: a secret with
+/// more than this many bytes before the cut can show its start, and a long prompt that is mostly
+/// blanks, written escapes or terminal sequences is always withheld.
 const CUT_GUARD: usize = 16 * 1024;
+/// The start of a cut prompt that is redacted alone first ([`preview_of`]).
+const NEAR_BYTES: usize = 4096;
 const SHOW_BYTES: usize = 2048;
 /// A search line, including the id and the snippet, never exceeds this.
 const LINE_CAP: usize = 240;
@@ -393,18 +397,40 @@ fn prompt_preview(session: &ListedSession, redactor: &SecretRedactor) -> Option<
 }
 
 /// `text` redacted, then cut to a line. When `text` was itself cut, the cut rule ([`CUT_GUARD`])
-/// holds with `guard`: the line is shown only when the part of `text` clear of the cut
+/// holds with `guard`: the line is shown only when a start of `text` that ends clear of the cut
 /// ([`clear_of_cut`]), redacted alone, gives the same line. So the line holds nothing from past
-/// that part, and a secret that ends past it but before the cut is still masked.
+/// that start, and a secret that ends past it but before the cut is still masked. A short start
+/// is tried first, as it costs little; any that is clear of the cut proves the same.
 fn preview_of(text: &str, cut: bool, guard: usize, redactor: &SecretRedactor) -> String {
-    let line = |text: &str| cap_line(redactor.one_line_safe(text).trim());
+    let safe = |end: usize| redactor.one_line_safe(&text[..end]);
     if !cut {
-        return line(text);
+        return cap_line(safe(text.len()).trim());
     }
-    clear_of_cut(text, guard)
-        .map(|end| (line(text), line(&text[..end])))
-        .filter(|(whole, clear)| whole == clear)
-        .map_or_else(|| "(prompt too long to preview)".into(), |(line, _)| line)
+    let shown = clear_of_cut(text, guard).and_then(|end| {
+        let whole = safe(text.len());
+        let line = cap_line(whole.trim());
+        let near = text.floor_char_boundary(end.min(NEAR_BYTES));
+        let same = |end: usize| cap_line(safe(end).trim()) == line;
+        let clear =
+            solid_bytes(&whole) >= LINE_CAP + guard && (same(near) || (near < end && same(end)));
+        clear.then_some(line)
+    });
+    shown.unwrap_or_else(|| "(prompt too long to preview)".into())
+}
+
+/// The bytes of already-redacted `text`, blanks, characters the redactor's joined form drops and
+/// written escapes (a backslash and up to 5 characters) aside. The older and coarser measure
+/// (chela#32), kept as a floor under [`clear_of_cut`]: it does not follow the redactor's views,
+/// so it also holds back escapes the redactor does not read.
+fn solid_bytes(text: &str) -> usize {
+    let mut escape = 0u8;
+    let solid = |c: &char| {
+        escape = if *c == '\\' { 6 } else { escape };
+        let counts = escape == 0 && !c.is_whitespace() && joined_keeps(*c);
+        escape = escape.saturating_sub(1);
+        counts
+    };
+    text.chars().filter(solid).map(char::len_utf8).sum()
 }
 
 /// What a view left out, on stderr: `what` whose stored directory could not be read, then
@@ -2712,9 +2738,65 @@ mod tests {
         assert!(leaks.is_empty(), "{} leaks, first {first:?}", leaks.len());
     }
 
-    /// chela#545 (640-1), over generated fillers: when the redactor masks a value with a filler of
-    /// mixed sequences, controls and written escapes inside it, no cut in that filler shows the
-    /// value's start.
+    /// The rule before chela#545, on the redacted output alone: whether it showed the preview.
+    fn old_rule_shows(text: &str, guard: usize, redactor: &SecretRedactor) -> bool {
+        let mut escape = 0u8;
+        let solid = |c: &char| {
+            escape = if *c == '\\' { 6 } else { escape };
+            let counts = escape == 0 && !c.is_whitespace() && joined_keeps(*c);
+            escape = escape.saturating_sub(1);
+            counts
+        };
+        let safe = redactor.one_line_safe(text);
+        let solids: usize = safe.chars().filter(solid).map(char::len_utf8).sum();
+        solids >= LINE_CAP + guard
+    }
+
+    /// Written escapes split in two by a character the redactor may drop, every kind of each.
+    fn split_escapes() -> Vec<String> {
+        let dropped = [
+            "\0",
+            "\u{7}",
+            "\u{b}",
+            "\u{c}",
+            "\u{9b}",
+            "\u{90}",
+            "\u{9d}",
+            "\u{1b}[0m",
+            "\u{1b}",
+            "\u{85}",
+            "\u{ad}",
+            "\u{200b}",
+            "\u{200d}",
+            "\u{202e}",
+            "\u{2060}",
+            "\u{feff}",
+            "\u{301}",
+            "\u{e0041}",
+            "\n",
+            "\t",
+        ];
+        let mut out = Vec::new();
+        for escape in [
+            "\\u200b",
+            "\\u001b",
+            "\\u0007",
+            "\\u009b",
+            "\\n",
+            "\\u001b[0m",
+        ] {
+            for at in 1..escape.len() {
+                let (left, right) = escape.split_at(at);
+                out.extend(dropped.map(|d| format!("{left}{d}{right}")));
+            }
+        }
+        out
+    }
+
+    /// chela#545 (640-1), over generated fillers of sequences, controls, written escapes and
+    /// split ones: when the redactor masks a value with a filler inside it, that filler is no
+    /// distance from a cut in it, and no such cut shows the value's start. Nor does any cut show
+    /// it where the rule before chela#545 held the prompt back, masked or not.
     #[test]
     fn no_cut_inside_a_generated_filler_shows_the_value() {
         let redactor = cut_redactor();
@@ -2749,35 +2831,86 @@ mod tests {
             "\\n",
             "\\",
             "\\\\",
+            "\\u",
+            "\\u20",
+            "0b",
+            "\\u00",
+            "1b",
         ];
+        let split = split_escapes();
         let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
-        let (mut joined, mut leaks) = (0, Vec::new());
-        for _ in 0..GENERATED {
-            let mut filler = String::new();
-            for _ in 0..14 {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                let at = usize::try_from(seed % 29).unwrap();
-                filler.push_str(&pieces[at].repeat(if seed >> 60 == 0 { 20 } else { 1 }));
-            }
-            // Long enough that what a cut leaves of it could pass for a line and the guard.
-            let filler = filler.repeat(20);
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % (1 << 32)).unwrap() % n
+        };
+        let (mut joined, mut old_held, mut far, mut leaks) = (0, 0, Vec::new(), Vec::new());
+        for round in 0..GENERATED {
+            // Few pieces, then long enough to pass for a line and the guard.
+            let count = 1 + next(6);
+            let of = |k: usize| {
+                if k < pieces.len() {
+                    pieces[k]
+                } else {
+                    &split[k - pieces.len()]
+                }
+            };
+            let all = pieces.len() + split.len();
+            let one: String = (0..count)
+                .map(|_| {
+                    if next(2) == 0 {
+                        of(next(pieces.len()))
+                    } else {
+                        of(next(all))
+                    }
+                })
+                .collect();
+            let filler = one.repeat(1200 / one.len() + 1);
             let prompt = format!("do {head}{filler}{tail} now");
-            if shows_a_secret(&redactor.one_line_safe(&prompt)) {
-                continue;
-            }
-            joined += 1;
+            let masked = !shows_a_secret(&redactor.one_line_safe(&prompt));
+            joined += usize::from(masked);
             let start = 3 + head.len();
-            for cap in (start..=start + filler.len()).step_by(filler.len() / 7 + 1) {
-                if shows_a_secret(&preview_at(&prompt, cap, 16, &redactor)) {
-                    leaks.push((filler.clone(), cap));
+            let step = filler.len() / 3;
+            for cap in [
+                start + step + round % 9,
+                start + 2 * step,
+                start + filler.len(),
+            ] {
+                let (text, _) = chela_context::store::text_start(prompt.as_bytes(), cap);
+                if masked && clear_of_cut(&text, 28).is_some_and(|end| end > 3) {
+                    far.push((one.clone(), cap));
+                }
+                let shows = shows_a_secret(&preview_of(&text, true, 28, &redactor));
+                let held = shows && !old_rule_shows(&text, 28, &redactor);
+                old_held += usize::from(held);
+                if shows && (masked || held) {
+                    leaks.push((one.clone(), cap));
                 }
             }
         }
-        let first = leaks.first();
-        assert!(leaks.is_empty(), "{} leaks, first {first:?}", leaks.len());
+        let first = (far.first(), leaks.first());
+        let counts = (far.len(), leaks.len(), old_held);
+        assert_eq!(
+            counts,
+            (0, 0, 0),
+            "of {GENERATED}, {joined} joined: {first:?}"
+        );
         assert!(joined > GENERATED / 20, "{joined}");
+    }
+
+    /// chela#545: escapes the redactor does not read (written twice) do not count either.
+    #[test]
+    fn the_older_measure_is_a_floor() {
+        let head = &CUT_VALUE[..11];
+        let text = format!("do {head}{}", "\\\\u200b".repeat(400));
+        assert!(clear_of_cut(&text, 64).is_some());
+        assert!(!shows_a_secret(&preview_of(
+            &text,
+            true,
+            64,
+            &cut_redactor()
+        )));
     }
 
     /// chela#545 (640-1), at the real sizes and through `list`, in both forms; ordinary coloured
@@ -2792,6 +2925,7 @@ mod tests {
             across("\u{1b}(B".repeat(30_000)),
             across("\u{9b}0m".repeat(20_000)),
             across("\\u001b[0m".repeat(10_000)),
+            across("\\u00\u{ad}1b[0m".repeat(9_000)),
             format!("start here {}", "\u{1b}[32mword\u{1b}[0m ".repeat(10_000)),
             format!(
                 "start here {}",
@@ -2806,13 +2940,13 @@ mod tests {
             assert_eq!(code, ExitCode::Clean);
             assert!(!shows_a_secret(&out), "{out}");
             let held = out.matches("(prompt too long to preview)").count();
-            assert_eq!((held, out.matches("start here").count()), (5, 2), "{out}");
+            assert_eq!((held, out.matches("start here").count()), (6, 2), "{out}");
         }
         let _ = fs::remove_dir_all(&seeded.home);
     }
 
     /// chela#32: whatever character the redactor finds a secret across is no distance from a cut,
-    /// raw or written.
+    /// raw, written, or between the halves of a written escape.
     #[test]
     fn a_character_a_secret_can_hide_behind_is_no_distance_from_the_cut() {
         let redactor = cut_redactor();
@@ -2826,12 +2960,13 @@ mod tests {
         ];
         let mut joined = 0;
         for c in ranges.into_iter().flatten().filter_map(char::from_u32) {
-            for unit in [c.to_string(), format!("\\u{:04x}", u32::from(c))] {
+            let written = format!("\\u{:04x}", u32::from(c));
+            for unit in [c.to_string(), written, format!("\\u200{c}b")] {
                 let short = redactor.one_line_safe(&format!("{head}{unit}{tail}"));
                 if !short.contains(head) {
                     joined += 1;
-                    let prompt = format!("{head}{}{tail}", unit.repeat(300 / unit.len() + 1));
-                    let shown = preview_at(&prompt, 300, 40, &redactor);
+                    let prompt = format!("{head}{}{tail}", unit.repeat(600 / unit.len() + 1));
+                    let shown = preview_at(&prompt, 600, 40, &redactor);
                     assert!(!shows_a_secret(&shown), "{unit:?}: {shown}");
                 }
             }

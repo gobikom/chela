@@ -21,7 +21,7 @@ pub const PREVIEW_SOURCE_MAX: usize = 1 << 20;
 /// BUX-3 #1114 item 1: `text` with one level of JSON string escapes decoded, plus `at[i]`,
 /// the raw byte offset of view byte `i` (`at[view.len()] == text.len()`). `None` when
 /// `text` holds no `\`. A malformed escape or a lone surrogate is copied literally.
-pub(crate) fn json_unescaped(text: &str) -> Option<(String, Vec<usize>)> {
+fn json_unescaped(text: &str) -> Option<(String, Vec<usize>)> {
     fn hex4(raw: &str, at: usize) -> Option<u32> {
         let digits = raw.get(at + 2..at + 6)?;
         let ok = raw[at..].starts_with("\\u") && digits.chars().all(|c| c.is_ascii_hexdigit());
@@ -1450,6 +1450,32 @@ impl SecretRedactor {
         let visible_spans = only_rules(Only::Main, || self.display_spans(&visible));
         spans.extend(spans_from_aligned(text, &visible, visible_spans));
         self.display_safe(&sanitize_one_line(&replace_spans(text, spans)))
+    }
+
+    /// chela#545: the views of `text` [`Self::one_line_safe`] searches, each with the byte of
+    /// `text` every byte of it came from: the text, the line [`sanitize_one_line`] makes of it
+    /// (all [`Self::display_safe`] then reads), and the JSON-unescaped view of each, as the
+    /// sanitize step can make a written escape whole. The other forms the stages search leave
+    /// out only what [`folded_form`] leaves out of these too. A new stage that unescapes a text,
+    /// or drops more from one, needs its view here. A line that cannot be mapped maps to 0.
+    pub(crate) fn one_line_views(text: &str) -> Vec<(String, Vec<usize>)> {
+        let line = sanitize_one_line(text);
+        let (mut line_at, unmapped) = align_map(text, &line);
+        if unmapped.is_some() {
+            line_at.fill(0);
+        }
+        let mut views = vec![
+            (text.to_string(), (0..text.len()).collect()),
+            (line, line_at),
+        ];
+        for k in 0..2 {
+            if let Some((view, at)) = json_unescaped(&views[k].0) {
+                let at = at.iter().filter_map(|i| views[k].1.get(*i).copied());
+                let at = at.collect();
+                views.push((view, at));
+            }
+        }
+        views
     }
 
     /// chela#1142: the preview of a tool's COMPLETE output: [`Self::display_safe`] over the
