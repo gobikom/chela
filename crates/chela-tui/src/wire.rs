@@ -206,7 +206,8 @@ pub fn frame_for(text: &str, skills: &[Listed], commands: Option<&[String]>) -> 
         return Err(Error::other(format!("/{name} takes no argument")));
     }
     if word.is_some() && announced {
-        if !command_args_ok(rest) {
+        // The part before `rest` too: a pasted line break there is no typed command either.
+        if !command_args_ok(rest) || !command_args_ok(&line[..line.len() - rest.len()]) {
             let why = "takes one line of at most 4096 bytes, without control characters";
             return Err(Error::other(format!("/{name} {why}")));
         }
@@ -344,6 +345,7 @@ mod tests {
             &*format!("{most}x"),
             "a\rb",
             "a\u{2028}b",
+            "\u{2028}approve 5",
             "a\u{85}b",
             "a\u{1b}b",
         ] {
