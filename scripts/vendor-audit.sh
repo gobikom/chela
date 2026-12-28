@@ -643,13 +643,16 @@ ok "patches: $(printf '%s\n' "$modified_dests" | grep -c .) modified files each 
 # #164: a dated record may not disappear. Every dated row of the base (PATCHES.md and patches.d/) is
 # split into one entry per file-cell token: the token, plus the row's date, change and why. Each
 # entry must still be there, in either place and at least as often. The exceptions follow the file:
-#   - the path is gone from this tree: the entry may go too, or become `removed:<path>`;
+#   - the path is in the base and gone from this tree: the entry may go too, or become `removed:<path>`;
 #   - git sees the path as renamed: the entry stays as it is or names the new path;
 #   - an entry written `removed:<path>` may name the path again.
-# A token that is not a path (old rows hold some) has to stay. Editing the text of a row counts as
-# deleting it: the log is append-only. Limits: a file moved with more than half of it rewritten is
-# not seen as a rename (a MODIFIED destination still needs its own dated entry, above), and only
-# dated rows are compared: the verdict table and the MANIFEST have their own checks.
+# Any other entry has to stay: a `removed:<path>`, a path that was gone before, a token that is not a
+# plain path (old rows hold some). Editing the text of a row counts as deleting it: the log is
+# append-only. Limits: a file moved with more than half of it rewritten is not seen as a rename (a
+# MODIFIED destination still needs its own dated entry, above); a deleted file is seen as one if the
+# change adds a similar file; a directory token is not followed through a rename; a row in an HTML
+# comment or a code fence counts; and only dated rows are compared: the verdict table and the
+# MANIFEST have their own checks.
 #
 # The base in GitHub Actions is HEAD^1 of the commit under test: for a pull request (a fork's too)
 # the base branch, as HEAD is GitHub's merge commit; for a push to main, main before its last commit;
@@ -712,14 +715,14 @@ check_records() {
     path=${tok#removed:}
     if [ "$path" != "$tok" ] && grep -qxF -- "$path"$'\t'"$rest" <<<"$head"; then continue; fi
     if [[ "$path" =~ ^[A-Za-z0-9_.][A-Za-z0-9_./-]*$ ]] && [ ! -e "$path" ] && [ ! -L "$path" ] \
-      && { [[ "$path" == */* ]] || git cat-file -e "$R_BASE:$path" 2>/dev/null; }; then
+      && git cat-file -e "$R_BASE:$path" 2>/dev/null; then
       new=$(awk -F'\t' -v p="$path" '$2 == p { print $3; exit }' <<<"$renames")
       [ -n "$new" ] || continue
       if grep -qxF -- "$new"$'\t'"$rest" <<<"$head"; then continue; fi
       fail "a dated record is gone, but its file was only renamed: $path is now $new (keep the row, or name the new path in it): ${rest:0:90}"
       continue
     fi
-    fail "a dated record of the base is gone or was edited, while what it describes is still here: $tok: ${rest:0:90}"
+    fail "a dated record of the base is gone or was edited, and this change does not remove its file: $tok: ${rest:0:90}"
   done <<<"$missing"
   ok "records: $n dated entries of the base ${R_BASE:0:12} compared"
 }

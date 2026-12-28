@@ -24,6 +24,7 @@ if ! found=$(git --no-literal-pathspecs ls-files -- ':(top,glob,icase)**/.cargo'
 fi
 if [ -n "$found" ]; then
   echo "::error::refuse-cargo-config: this repo tracks no .cargo (cargo would run what its config names); remove:"
-  printf '%s\n' "$found" | head -20
+  # Text before each name, and no `##[`: a name must not read as a workflow command to the runner.
+  sed -n -e 's/##\[/#_[/g' -e '1,20s/^/refuse-cargo-config: tracked: /p' <<<"$found"
   exit 1
 fi

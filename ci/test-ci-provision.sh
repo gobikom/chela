@@ -430,8 +430,9 @@ CC_BLOB=$(printf 'x' | git -C "$CCT" hash-object -w --stdin)
 CC_COMMIT=0123456789abcdef0123456789abcdef01234567
 CC_OUT=""
 cc_run() { # cc_run <script> <local|self-hosted|github-hosted> [ARG]; sets CC_OUT, returns the exit code
-  local script=$1 vars=()
-  [ "$2" = local ] || vars=(GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$2" GITHUB_ENV="$SCRATCH/github-env-cc")
+  # shellcheck disable=SC2206 # CC_ENV is a word list: more variables for a case
+  local script=$1 vars=(${CC_ENV:-})
+  [ "$2" = local ] || vars+=(GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$2" GITHUB_ENV="$SCRATCH/github-env-cc")
   shift 2
   : > "$LOG"
   : > "$SCRATCH/github-env-cc"
@@ -463,8 +464,17 @@ cc_case CC4-letter-case 1 100644 "$CC_BLOB" crates/.CARGO/Config.TOML
 cc_case CC5-config-symlink 1 120000 "$CC_BLOB" .cargo/config.toml
 cc_case CC6-dir-symlink 1 120000 "$CC_BLOB" vendor/x/.cargo
 cc_case CC7-dir-submodule 1 160000 "$CC_COMMIT" .Cargo
-cc_case CC8-trailing-dot 1 100644 "$CC_BLOB" crates/.cargo./config.toml
+cc_case CC8-trailing-dot 1 100644 "$CC_BLOB" crates/.Cargo./config.toml
 cc_case CC9-control-other-names 0 100644 "$CC_BLOB" docs/cargo/config.toml
+cc_case CC11-trailing-space 1 100644 "$CC_BLOB" 'crates/.cargo /config.toml'
+cc_case CC12-trailing-space-symlink 1 120000 "$CC_BLOB" 'vendor/x/.CARGO '
+CC_ENV=GIT_LITERAL_PATHSPECS=1 cc_case CC13-literal-pathspecs-env 1 100644 "$CC_BLOB" .cargo/config.toml
+# CC14: a tracked name is printed so that the runner cannot read it as a workflow command.
+cc_case CC14-command-like-name 1 100644 "$CC_BLOB" '::notice::x/##[debug]y/.cargo/config.toml'
+CASES=$((CASES + 1))
+if grep -qE '^[[:space:]]*::notice|##\[' <<<"$CC_OUT" || ! grep -q '^refuse-cargo-config: tracked: ::notice::x/' <<<"$CC_OUT"; then
+  fail "CC14-command-like-name: printed as a workflow command, or not at all: $CC_OUT"
+else pass "CC14-command-like-name: the name follows fixed text"; fi
 # CC10: an index git cannot read is a refusal, not a pass.
 printf 'not an index' > "$CCT/.git/index"
 cc_modes CC10-git-fails 1
