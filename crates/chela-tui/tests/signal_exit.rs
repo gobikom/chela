@@ -63,6 +63,7 @@ impl Tui {
         std::fs::create_dir_all(dir.join("work")).unwrap();
         let fake = dir.join("chela");
         let at = dir.display();
+        std::fs::write(dir.join("batch.sh"), BATCH).unwrap();
         // `exec`: the pid written is the process that stays. HUP is ignored by the fake, so
         // only chela-tui can end it when the terminal goes.
         exec_support::write_executable(
@@ -75,6 +76,7 @@ impl Tui {
                  ulimit -Hc > '{at}'/$role.core\n\
                  echo $$ > '{at}'/$role.new\nmv '{at}'/$role.new '{at}'/$role.pid\n\
                  [ \"$2\" = list ] && [ -e '{at}'/tasks ] && exec cat '{at}'/tasks\n\
+                 case \"$*\" in *batch-*) . ../batch.sh;; esac\n\
                  case \"$*\" in *stubborn) while :; do sleep 0.05; done;; esac\n\
                  exec sleep 60\n"
             ),
@@ -448,6 +450,49 @@ fn a_quit_and_a_term_ask_chela_twice_before_they_kill_it() {
         let terms = std::fs::read_to_string(tui.dir.join("terms")).unwrap();
         assert_eq!(terms, "term\nterm\n", "quit: {quit}");
         tui.assert_restored();
+    }
+}
+
+/// A chela that started a batch: one that says at the end of its input that the batch goes on, one
+/// whose batch ended before, and one that says nothing.
+const BATCH: &str = r#"
+say() { printf '{"type":"command_reply","command":"orchestrate","lines":["[orchestrate] %s"]}\n' "$1"; }
+say 'started batch b1 (pid 77): 1 task'
+case "$*" in *ended) say 'batch b1 exited 0 - done';; esac
+cat > /dev/null
+case "$*" in
+  *runs) sleep 0.3; say 'batch b1 (pid 77) is still running; \u001b[31mstop \u202eit';;
+  *ended) sleep 0.8; echo > ../waited;;
+esac
+"#;
+
+/// chela#609: a quit shows, on the restored terminal, that a batch goes on without chela. It waits
+/// for chela to say so, for a bounded time, and not at all when no batch runs.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_quit_tells_of_a_batch_that_goes_on() {
+    let runs = "batch b1 (pid 77) is still running; [31mstop ⟨U+202E⟩it";
+    let mute = "batch b1 (pid 77) may still be running";
+    for (args, said) in [
+        (&["--model", "batch-runs"][..], Some(runs)),
+        (&["--answer-approvals", "--model", "batch-runs"], Some(runs)),
+        (&["--model", "batch-mute"], Some(mute)),
+        (&["--model", "batch-ended"], None),
+    ] {
+        let program = may_hold_a_key("batch");
+        let mut tui = Tui::start_program(program, "batch", false, args);
+        let ready = ["started batch", "exited 0"][usize::from(said.is_none())];
+        until("the batch", || tui.wrote(ready));
+        tui.send(b"\x03");
+        assert!(tui.exit().success(), "{args:?}");
+        tui.assert_restored();
+        if let Some(said) = said {
+            until(said, || tui.wrote(said));
+        }
+        let seen = String::from_utf8_lossy(&tui.seen.lock().unwrap().0).into_owned();
+        let after = seen.rfind("\x1b[?2004l").map_or("", |at| &seen[at..]);
+        assert_eq!(after.matches("still").count(), usize::from(said.is_some()));
+        assert!(!tui.dir.join("waited").exists());
     }
 }
 

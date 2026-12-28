@@ -107,6 +107,11 @@ fn taken<'a>(wire: &Option<wire::Wire>, live: &'a events::Live) -> Option<&'a [S
     wire.is_some().then_some(&live.commands[..])
 }
 
+/// The commands chela announced; `None` while it has not started.
+fn announced(live: &events::Live) -> Option<&[String]> {
+    live.started.then_some(&live.commands[..])
+}
+
 /// What `/help` prints, as rows of at most `width` cells that break at spaces (the key
 /// column hangs), with the approvals row not advising `--sandbox` when one is already on.
 fn help_rows(boxed: bool, wired: Option<&[String]>, width: u16) -> Vec<String> {
@@ -799,9 +804,16 @@ fn run(mode: Mode, answers: bool) -> std::io::Result<()> {
                 ));
             }
         }
+        let batches = &app.live.batches;
+        let mut told = !batches.is_empty() && batch_notices(&rx, BATCH_WAIT);
         signals::end(c.id() as i32, || !matches!(c.try_wait(), Ok(None)));
         let _ = c.kill();
         let _ = c.wait();
+        // The rest of what it wrote: with the channel on, a TERM lets it end in order.
+        told |= !batches.is_empty() && batch_notices(&rx, Duration::from_millis(500));
+        for batch in batches.iter().filter(|_| !told) {
+            batch_row(&format!("[orchestrate] batch {batch} may still be running"));
+        }
         if std::fs::metadata(&log)
             .map(|m| m.len() == 0)
             .unwrap_or(false)
@@ -815,6 +827,33 @@ fn run(mode: Mode, answers: bool) -> std::io::Result<()> {
         signals::die(signal); // `terminal` is not dropped: it prints, and may have hung up
     }
     exit_error(result, died)
+}
+
+/// How long a quit waits for chela to say that a batch of `/orchestrate` goes on without it; the
+/// watchdog gives the main thread four seconds from a signal, and `signals::end` takes 1.5.
+const BATCH_WAIT: Duration = Duration::from_millis(1500);
+
+/// Prints what chela still says about its batches until its output ends; whether it said any.
+/// The terminal is restored by now.
+fn batch_notices(rx: &Receiver<Msg>, wait: Duration) -> bool {
+    let end = Instant::now() + wait;
+    let mut told = false;
+    while let Ok(Msg::Line(line)) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        let event: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+        if event["type"] == "command_reply" && event["command"] == "orchestrate" {
+            let lines = event["lines"].as_array().into_iter().flatten();
+            for line in lines.filter_map(|l| l.as_str()) {
+                batch_row(line);
+                told = true;
+            }
+        }
+    }
+    told
+}
+
+fn batch_row(line: &str) {
+    let line = scrub::scrub(&events::sanitize(line.to_string()));
+    let _ = writeln!(std::io::stderr(), "{}", stderr_safe(&line));
 }
 
 /// #1076 M1: the TUI's error and chela's death are both reported; neither hides the other.
@@ -1773,6 +1812,8 @@ fn last_value<'a>(extra: &'a [String], flag: &str) -> Option<&'a String> {
 
 /// The live chela child: queue events (chela#1013; an older chela ignores them, the TUI echoes
 /// at submit) and the terminal-chat marker (chela#465: a default sandbox, `process_start.sandbox`).
+/// #609: no `--include-tool-progress` here: an older chela refuses an unknown option and the chat
+/// would not start. `chela-tui --include-tool-progress` passes it on, and the strip shows it.
 fn live_command(bin: &str, extra: &[String]) -> Command {
     let mut cmd = Command::new(bin);
     cmd.args(["--interactive", "--output-format", "stream-json"])
@@ -1807,7 +1848,7 @@ fn send_line(app: &mut App, stdin: Option<&mut dyn Write>, line: &str) -> bool {
         // #1076 M2: one buffer, newline included, so a failed write never leaves a
         // line without its end for the next line to join.
         Some(w) => match match &mut app.wire {
-            Some(wire) => wire::frame_for(line, &app.live.skills, &app.live.commands)
+            Some(wire) => wire::frame_for(line, &app.live.skills, announced(&app.live))
                 .and_then(|frame| wire.send(w, frame))
                 .map(|_| ()),
             None => w
@@ -1855,6 +1896,10 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
             .into_iter()
             .map(|r| vec![Span::styled(r, events::dim())]);
         app.pending.extend(rows);
+        if app.wire.is_some() && !app.live.started {
+            let more = "  chela is still starting; it may take more commands once it has started";
+            app.pending.push(vec![Span::styled(more, events::dim())]);
+        }
         return Ok(());
     }
     if app.wire.is_some() {
@@ -1894,7 +1939,9 @@ fn submit_framed(app: &mut App, stdin: Option<&mut dyn Write>, text: &str) {
     }
     if !send_line(app, stdin, text) {
         let name = text.trim().strip_prefix('/');
-        if !app.closed && name.is_none_or(|name| wire::offered(name, &app.live.commands)) {
+        let later = |name| !app.live.started && wire::may_come(name);
+        let has = |name| later(name) || wire::offered(name, &app.live.commands);
+        if !app.closed && name.is_none_or(has) {
             app.input.insert(text);
         }
         return;
@@ -1902,7 +1949,7 @@ fn submit_framed(app: &mut App, stdin: Option<&mut dyn Write>, text: &str) {
     for row in [queue::echo_row(text), vec![]] {
         legacy_row(app, row);
     }
-    let frame = wire::frame_for(text, &app.live.skills, &app.live.commands);
+    let frame = wire::frame_for(text, &app.live.skills, announced(&app.live));
     let Ok(frame) = frame else { return };
     let compact = frame["name"] == "compact";
     if let Some(wire) = app.wire.as_ref().filter(|_| compact) {
@@ -2056,6 +2103,12 @@ fn draw(f: &mut Frame, app: &mut App) {
         ),
         dim,
     ));
+    // #609: what the running tool printed last. At the end, so a narrow terminal cuts only it.
+    if app.live.tool.is_some() && !app.live.progress.is_empty() {
+        let text = thai::display(&app.live.progress);
+        let last = format!("   {} {text}", events::glyph("⎿", "L"));
+        strip_line.push(Span::styled(last, dim));
+    }
     f.render_widget(Paragraph::new(Line::from(strip_line)), strip);
 
     if let Some(appr) = &app.live.pending_approval {
@@ -2900,6 +2953,32 @@ mod approval_card_tests {
 
     fn rendered_text(app: &mut App) -> String {
         rendered_text_at(app, 60, VIEWPORT_ROWS)
+    }
+
+    /// #609: the strip shows what the running tool printed last, after its own figures, and
+    /// stops with the tool.
+    #[test]
+    fn strip_shows_the_last_line_of_the_running_tool() {
+        let mut app = app_with_pending("x");
+        app.live.pending_approval = None;
+        for event in [
+            r#"{"type":"tool_call","id":"c1","name":"bash"}"#,
+            r#"{"type":"tool_progress","id":"c1","chunk":"compiling a\nlast-line-seen"}"#,
+        ] {
+            events::apply(event, &mut app.live, 80);
+        }
+        let text = rendered_text_at(&mut app, 80, VIEWPORT_ROWS);
+        let (figures, tail) = (text.find("events 2"), text.find("last-line-seen"));
+        assert!(
+            figures.is_some() && figures < tail && tail < Some(90),
+            "{text}"
+        );
+        let narrow = rendered_text_at(&mut app, 45, VIEWPORT_ROWS);
+        assert!(narrow.contains("events 2"), "{narrow}");
+        let end = r#"{"type":"tool_result","id":"c1","output":"done"}"#;
+        events::apply(end, &mut app.live, 80);
+        let text = rendered_text_at(&mut app, 80, VIEWPORT_ROWS);
+        assert!(!text.contains("last-line-seen"), "{text}");
     }
 
     /// Regression for the review round-5 Important finding: `input_area` was
@@ -12529,6 +12608,24 @@ mod wire_tests {
             assert_eq!(app.input.take(), kept);
             assert!(app.live.busy, "the running turn goes on");
         }
+        // Until `process_start` it is not known what chela takes: said so, and the draft stays.
+        app.live.started = false;
+        for line in ["/status", "/model", "/model --list", "/tasks list"] {
+            app.pending.clear();
+            type_line(&mut app, line, &mut out);
+            assert!(text(&app).contains("chela is still starting"), "{line}");
+            assert_eq!(app.input.take(), line);
+        }
+        app.pending.clear();
+        type_line(&mut app, "/steer", &mut out);
+        assert!(text(&app).contains("/steer is not available") && app.input.is_empty());
+        type_line(&mut app, "/help", &mut out);
+        assert!(text(&app).contains("it may take more commands once"));
+        app.live.started = true;
+        app.live.commands = vec!["tasks".into()];
+        let long = format!("/tasks {}", "x".repeat(4097));
+        type_line(&mut app, &long, &mut out);
+        assert_eq!(app.input.take(), long);
         app.pending.clear();
         app.input.insert("left");
         key(&mut app, KeyCode::Enter, KeyModifiers::ALT, &mut out);

@@ -48,7 +48,8 @@ pub use render::{
 };
 pub use session::{
     task_state_from_json, AcStatus, AcceptanceCriterion, ContentBlock, ConversationMessage,
-    MessageOrigin, MessageRole, Session, SessionError, TaskPhase, TaskState, UNASSIGNED_MESSAGE_ID,
+    MessageOrigin, MessageRole, Session, SessionError, TaskPhase, TaskState,
+    BRIDGE_CALL_NOT_RECORDED, UNASSIGNED_MESSAGE_ID,
 };
 pub use store::{
     fts_quote, open_read_only, search, session_messages, ArchivedTaskRecord, CanonicalCwd,

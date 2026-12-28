@@ -1,0 +1,11 @@
+# Refs chela#609 (typed commands in the framed loop, loc_bump): a signed `command` frame also runs
+# /retry, which sends the last failed task or refused prompt as a new turn, and chela-tui shows it as
+# busy until it is answered. It changes the running session, so it cannot move to an MCP server.
+# The repository owner approved the chela-tui parity plan on 2026-12-28, with no line limit for that
+# plan. Measured with scripts/loc-gate.sh before and after this change:
+# chela 30479 to 30531, chela-transport 12480 to 12482, chela-tui 7377 to 7381,
+# total 147495 to 147553.
+[budgets]
+chela = 52
+chela-transport = 2
+chela-tui = 4

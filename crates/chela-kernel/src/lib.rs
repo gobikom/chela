@@ -24,6 +24,7 @@ pub mod conversation;
 pub mod gate;
 pub mod gate_rules;
 pub mod interrupt;
+pub mod irreversible;
 pub mod permissions;
 pub mod plan;
 pub mod prompt;

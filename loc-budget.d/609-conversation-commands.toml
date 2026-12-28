@@ -1,11 +1,12 @@
 # Refs chela#609 (typed commands in the framed loop, loc_bump): a signed `command` frame also runs
-# /goal, /compact and /retry, the first two with a short outcome code in the reply, and chela-tui shows a
-# running /compact or /retry as busy. They change the running session, so none can move to an MCP server.
+# /goal and /compact, with a short outcome code in the reply, and chela-tui shows a running /compact
+# as busy, tells of a batch that outlives a quit, and gives the true reason for a line it refuses.
+# They work on the running session and its exit, so none can move to an MCP server.
 # The repository owner approved the chela-tui parity plan on 2026-12-28, with no line limit for that
 # plan. Measured with scripts/loc-gate.sh before and after this change:
-# chela 30391 to 30503, chela-transport 12465 to 12478, chela-tui 7038 to 7065,
-# total 146317 to 146469.
+# chela 30419 to 30479, chela-transport 12469 to 12480, chela-tui 7293 to 7377,
+# total 147340 to 147495.
 [budgets]
-chela = 112
-chela-transport = 13
-chela-tui = 27
+chela = 60
+chela-transport = 11
+chela-tui = 84

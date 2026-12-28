@@ -550,7 +550,7 @@ pub const COMMAND_NAMES: [&str; 9] = [
     "retry",
 ];
 
-/// chela#609: `args` is one typed line of at most 4096 bytes. `model` takes nothing or `--list`:
+/// chela#609: `args` is one typed line ([`command_args_ok`]). `model` takes nothing or `--list`:
 /// a switch is a `set_model` frame, with its own checks and result. `retry` takes nothing.
 fn command_shape_ok(payload: &serde_json::Map<String, serde_json::Value>) -> bool {
     let text = |key: &str| payload.get(key).and_then(serde_json::Value::as_str);
@@ -558,10 +558,15 @@ fn command_shape_ok(payload: &serde_json::Map<String, serde_json::Value>) -> boo
         return false;
     };
     COMMAND_NAMES.contains(&name)
-        && args.len() <= 4096
-        && one_typed_line(args)
+        && command_args_ok(args)
         && (name != "model" || matches!(args.trim(), "" | "--list"))
         && (name != "retry" || args.trim().is_empty())
+}
+
+/// chela#609: whether a `command` frame may carry `args`. chela-tui asks before it sends one.
+#[must_use]
+pub fn command_args_ok(args: &str) -> bool {
+    args.len() <= 4096 && one_typed_line(args)
 }
 
 /// No line break of any kind (\r, \x0b, \x0c, U+0085, U+2028, U+2029) and no other control

@@ -185,12 +185,15 @@ if [ -z "${RUNS_ON_SPLIT_SHADOW_CHILD:-}" ] && [ -z "$MODE" ]; then
   untracked=$(mktemp -d "${TMPDIR:-/tmp}/runs-on-split-untracked.XXXXXX")
   # M452 (#164): the copy is taken from a scratch repo that also has an action outside .github/, ci/ and
   # scripts/, pinned with --print-pins. The copy must hold it, so the M306 run proves that a pinned action
-  # at any path leaves every row green.
+  # at any path leaves every row green. M455 (#164): a second one sits under vendor/, a directory the M306
+  # setup makes itself. (One under target/, or in a directory named like a word of a run:, is still red:
+  # there G16 itself fails closed on a word that is now a tracked path, see M306 to M310.)
   planted=$(mktemp -d "${TMPDIR:-/tmp}/runs-on-split-planted.XXXXXX")
   trap 'rm -rf "$shadow" "$untracked" "$planted"' EXIT
   scratch_copy "$planted"
-  mkdir -p "$planted/m452 dir/act"
+  mkdir -p "$planted/m452 dir/act" "$planted/vendor/m455"
   printf '%s\n' 'name: m452' 'runs:' '  using: composite' '  steps:' '    - run: "true"' '      shell: bash' > "$planted/m452 dir/act/action.yml"
+  cp "$planted/m452 dir/act/action.yml" "$planted/vendor/m455/action.yml"
   git -C "$planted" init -q
   git -C "$planted" -c core.excludesFile=/dev/null add -f -A
   bash "$planted/ci/test-runs-on-split.sh" --print-pins > "$planted/.pins"
@@ -199,13 +202,13 @@ if [ -z "${RUNS_ON_SPLIT_SHADOW_CHILD:-}" ] && [ -z "$MODE" ]; then
        !skip { print }
        /^\}$/ { skip = 0 }' "$planted/.pins" ci/test-runs-on-split.sh > "$planted/ci/test-runs-on-split.sh"
   (cd "$planted" && scratch_copy "$untracked")
-  if [ ! -f "$untracked/m452 dir/act/action.yml" ] || ! grep -q "^    'm452 dir/act/action.yml': {" "$untracked/ci/test-runs-on-split.sh"; then
+  if [ ! -f "$untracked/m452 dir/act/action.yml" ] || [ ! -f "$untracked/vendor/m455/action.yml" ] || ! grep -q "^    'm452 dir/act/action.yml': {" "$untracked/ci/test-runs-on-split.sh"; then
     echo "RUNS-ON-SPLIT FAIL: M452 a pinned action outside .github/, ci/ and scripts/ is not in the scratch copy"
     exit 1
   fi
   git -C "$untracked" init -q
   git -C "$untracked" -c core.excludesFile=/dev/null add -f -A
-  mkdir "$untracked/target" "$untracked/vendor"
+  mkdir -p "$untracked/target" "$untracked/vendor"  # -p: a pinned action may already sit in one (M455)
   : > "$untracked/target/debug.log"
   for w in build check test part parts step run; do : > "$untracked/$w"; done
   rc=0
@@ -217,6 +220,7 @@ if [ -z "${RUNS_ON_SPLIT_SHADOW_CHILD:-}" ] && [ -z "$MODE" ]; then
   fi
   echo "RUNS-ON-SPLIT ok:   M306 an untracked target/ directory and untracked files change nothing"
   echo "RUNS-ON-SPLIT ok:   M452 a pinned action outside .github/, ci/ and scripts/ leaves every row green"
+  echo "RUNS-ON-SPLIT ok:   M455 so does a pinned action under vendor/"
 fi
 
 python3 - "$MODE" <<'PY'
