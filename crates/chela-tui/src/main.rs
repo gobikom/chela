@@ -1871,14 +1871,14 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
     Ok(())
 }
 
-/// chela#471: a line on the signed channel is echoed once it was written, and only a prompt
-/// makes the session busy; one that was not written goes back to the box.
+/// chela#471: a line on the signed channel is echoed once written; only a prompt makes it busy.
+/// An unwritten one goes back to the box, but not a command this mode does not have (chela#545).
 fn submit_framed(app: &mut App, stdin: Option<&mut dyn Write>, text: &str) {
     if text.trim().is_empty() {
         return; // chela refuses an empty prompt
     }
     if !send_line(app, stdin, text) {
-        if !app.closed {
+        if !app.closed && text.trim().strip_prefix('/').is_none_or(wire::offered) {
             app.input.insert(text);
         }
         return;
@@ -11754,6 +11754,29 @@ mod wire_tests {
     }
 
     #[test]
+    fn a_refused_command_does_not_stay_in_the_box() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = wired();
+        for line in ["/status", " /Status ", "/steer"] {
+            type_line(&mut app, line, &mut out);
+            assert_eq!(app.input.text(), "", "{line}");
+        }
+        let shown = format!("{:?}", app.pending);
+        assert!(shown.contains("/status"), "the refusal shows: {shown}");
+        type_line(&mut app, "hello", &mut out);
+        let sent = frames(&out);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].1["text"], "hello");
+        // What the user can still use or mend stays: a draft, a command with text, `/model`.
+        for line in ["/steer go left", "/model", "/exit now"] {
+            app.input = Default::default();
+            type_line(&mut app, line, &mut out);
+            assert_eq!(app.input.text(), line);
+        }
+        assert_eq!(frames(&out).len(), 1, "none of them was sent");
+    }
+
+    #[test]
     fn every_line_is_the_key_first_or_a_frame_chela_takes() {
         let _g = events::display_test_lock();
         let (mut app, mut out) = wired();
@@ -12372,7 +12395,9 @@ mod wire_tests {
             type_line(&mut app, line, &mut out);
             assert_eq!(app.pending.len(), 1);
             assert!(text(&app).contains(why), "{}", text(&app));
-            assert_eq!(app.input.take(), line);
+            // chela#545: a bare command with no use here is not kept.
+            let kept = if line == "/status" { "" } else { line };
+            assert_eq!(app.input.take(), kept);
             assert!(app.live.busy, "the running turn goes on");
         }
         app.pending.clear();
