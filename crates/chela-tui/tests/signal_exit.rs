@@ -72,6 +72,7 @@ impl Tui {
                  case \"$*\" in *stubborn) trap \"echo term >> '{at}'/terms\" TERM;; esac\n\
                  [ \"$1\" = tasks ] && role=panel\n\
                  case \"$*\" in *--approval-channel*refuse) exit 10;; *--approval-channel*) role=wired;; esac\n\
+                 ulimit -Hc > '{at}'/$role.core\n\
                  echo $$ > '{at}'/$role.new\nmv '{at}'/$role.new '{at}'/$role.pid\n\
                  [ \"$2\" = list ] && [ -e '{at}'/tasks ] && exec cat '{at}'/tasks\n\
                  case \"$*\" in *stubborn) while :; do sleep 0.05; done;; esac\n\
@@ -457,12 +458,13 @@ fn a_quit_and_a_term_ask_chela_twice_before_they_kill_it() {
 fn term_ends_the_chela_with_the_approval_channel_and_the_one_after_it() {
     for (role, model) in [("wired", "m"), ("session", "refuse")] {
         let args = ["--answer-approvals", "--model", model];
-        let program = may_hold_a_key(role);
-        let mut tui = Tui::start_program(program.clone(), role, false, &args);
-        if cfg!(target_os = "macos") {
-            std::fs::remove_file(program).unwrap(); // the copy; it runs on without its name
-        }
+        let mut tui = Tui::start_program(may_hold_a_key(role), role, false, &args);
         let pid = tui.pid(role);
+        if cfg!(target_os = "macos") {
+            // chela#609: chela-tui took core dumps from itself, so from what it starts too.
+            let core = std::fs::read_to_string(tui.dir.join(format!("{role}.core"))).unwrap();
+            assert_eq!(core.trim(), "0", "{role}");
+        }
         tui.signal(libc::SIGTERM);
         assert_eq!(tui.exit().signal(), Some(libc::SIGTERM), "{role}");
         assert_gone(&[pid]);
@@ -476,16 +478,45 @@ fn may_hold_a_key(_tag: &str) -> PathBuf {
     env!("CARGO_BIN_EXE_chela-tui").into()
 }
 
-/// chela#609: on macOS a copy signed with hardened runtime. Each caller has its own copy.
+/// chela#609: on macOS a copy signed with hardened runtime.
 #[cfg(target_os = "macos")]
 fn may_hold_a_key(tag: &str) -> PathBuf {
-    let name = format!("chela-tui-signed-{tag}-{}", std::process::id());
-    let copy = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-    std::fs::copy(env!("CARGO_BIN_EXE_chela-tui"), &copy).unwrap();
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/sign-macos.sh");
-    let signed = Command::new(script).arg(&copy).output().unwrap();
+    signed_copy(tag, &mut Command::new(script))
+}
+
+/// A copy of chela-tui that `sign`, given its path, has signed. One file per `tag`, replaced by
+/// the next run: a new file each time, as macOS remembers the signature of a file it ran.
+#[cfg(target_os = "macos")]
+fn signed_copy(tag: &str, sign: &mut Command) -> PathBuf {
+    let copy = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("chela-tui-{tag}"));
+    let _ = std::fs::remove_file(&copy);
+    std::fs::copy(env!("CARGO_BIN_EXE_chela-tui"), &copy).unwrap();
+    let _one = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+    let signed = sign.arg(&copy).output().unwrap();
     assert!(signed.status.success(), "{signed:?}");
     copy
+}
+
+/// chela#609: hardened runtime with an entitlement that opens it again makes no key either.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_chela_tui_signed_with_an_entitlement_starts_without_the_approval_channel() {
+    let plist = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("entitled.plist");
+    let key = "com.apple.security.cs.allow-dyld-environment-variables";
+    let text = format!("<plist version=\"1.0\"><dict><key>{key}</key><true/></dict></plist>");
+    std::fs::write(&plist, text).unwrap();
+    let mut sign = Command::new("/usr/bin/codesign");
+    sign.args(["--force", "--sign", "-", "--options", "runtime"]);
+    let program = signed_copy("entitled", sign.arg("--entitlements").arg(&plist));
+    let mut tui = Tui::start_program(program, "entitled", false, &["--answer-approvals"]);
+    let pid = tui.pid("session");
+    until("the reason", || tui.wrote("entitlements"));
+    assert!(!tui.dir.join("wired.pid").exists());
+    tui.signal(libc::SIGTERM);
+    assert_eq!(tui.exit().signal(), Some(libc::SIGTERM));
+    assert_gone(&[pid]);
+    tui.assert_restored();
 }
 
 /// chela#609: a chela-tui that is not signed makes no key. It says why, and the session is the
