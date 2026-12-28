@@ -3606,6 +3606,25 @@ fn orchestrate_no_commands_refuses_a_folder_overlapping_settings() {
         refused.push((sb.cwd.clone(), vec![("CLAUDE_CONFIG_DIR", later.clone())]));
         refused.push((sb.cwd.clone(), vec![("CHELA_HOME", later)]));
     }
+    // A real settings folder with one file or folder linked into the work folder, as a
+    // dotfiles repo does; the target need not exist yet.
+    fs::create_dir_all(in_cwd("dotfiles/skills/one")).unwrap();
+    fs::write(in_cwd("dotfiles/settings.json"), "{}").unwrap();
+    for (name, target) in [
+        ("linked-file", "dotfiles/settings.json"),
+        ("linked-later", "dotfiles/unmade.json"),
+        ("linked-dir", "dotfiles/skills"),
+    ] {
+        fs::create_dir_all(sb.path(name)).unwrap();
+        symlink(in_cwd(target), sb.path(name).join("entry")).unwrap();
+        for key in ["CLAUDE_CONFIG_DIR", "CHELA_HOME"] {
+            refused.push((sb.cwd.clone(), vec![(key, sb.path(name))]));
+        }
+    }
+    refused.push((
+        in_cwd("dotfiles/skills/one"),
+        vec![("CLAUDE_CONFIG_DIR", sb.path("linked-dir"))],
+    ));
     // macOS folds letter case, for folders that exist and ones that do not yet.
     // Both are found by file identity.
     if cfg!(target_os = "macos") {
@@ -3649,8 +3668,11 @@ fn orchestrate_no_commands_refuses_a_folder_overlapping_settings() {
         assert!(!sb.path(name).exists(), "{name}");
     }
 
-    // A sibling folder is fine, even one whose name only starts like a settings folder's.
+    // A sibling folder is fine, even one whose name only starts like a settings folder's,
+    // and so is a settings folder whose links lead somewhere else.
     fs::create_dir_all(sb.path("chela-home-work")).unwrap();
+    fs::create_dir_all(sb.path("elsewhere")).unwrap();
+    symlink(sb.path("elsewhere"), sb.path("home/.claude/skills")).unwrap();
     for work in [sb.cwd.clone(), sb.path("chela-home-work")] {
         let mut cmd = sb.command();
         cmd.args(["orchestrate", "--no-commands", "--batch"])

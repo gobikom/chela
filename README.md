@@ -1283,13 +1283,14 @@ gives one back, and configured `verify_commands` and `test_after_edit` do not ru
 the in-process worker; `exec-claude` and named workers are refused. Because jobs write files,
 it also refuses to start, before any work, when the work folder is, holds or is inside
 `$CHELA_HOME`, `~/.chela`, `$CLAUDE_CONFIG_DIR` or `~/.claude` (so your home folder and its
-parents are refused too): exit `12`, with `protected_work_folder` in the message. It is chosen
+parents are refused too), or the target of a symlink directly in one of them (a dotfiles repo
+your `settings.json` links to, for example): exit `12`, with `protected_work_folder` in the message. It is chosen
 per run and not recorded: pass it again when you rerun a batch. Setting `CHELA_NO_COMMANDS` to
 any value, even `0` or empty, turns the same limit on. What it does not cover: your hooks still
 run, and MCP servers marked `allow_in_children` are still started (their tools are not
 offered); a job can still write files that you or your tools later run, and can still send
 data over the network; other folders whose files programs act on (`~/.config`, for example)
-are not refused. A client asks `chela doctor --json` and reads
+are not refused, and symlinks deeper inside a settings folder are not checked. A client asks `chela doctor --json` and reads
 `orchestrate_no_commands`; an older chela has no such key and refuses the flag.
 
 Rerun the same file with the same worker to resume a batch. Changing membership,

@@ -1488,8 +1488,9 @@ executor refuses any other name; configured verify commands are dropped. It is a
 so a new tool is denied until classified. `agent/` children are covered: `claude` runs with
 `--tools ""` and calls chela's executor. Foreign workers cannot be limited, so the
 combination is refused. The driver and each child also refuse a work folder that overlaps the
-chela home, `~/.chela`, `$CLAUDE_CONFIG_DIR` or `~/.claude` (`protected_folder.rs`; driver exit
-12, code `protected_work_folder`), because a job's files there would change what a later start
+chela home, `~/.chela`, `$CLAUDE_CONFIG_DIR` or `~/.claude`, or the target of a symlink
+directly in one of them (`protected_folder.rs`; driver exit 12, code
+`protected_work_folder`), because a job's files there would change what a later start
 runs. Any value of `CHELA_NO_COMMANDS`, even empty, means on.
 
 Every `claude` that chela's `agent/` provider or login check starts gets

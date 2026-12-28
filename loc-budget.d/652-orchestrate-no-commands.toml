@@ -3,9 +3,9 @@
 # bridge offers), `orchestrate --no-commands` with its refusal of work folders that overlap a
 # settings folder, and `--setting-sources user` on every claude that chela-providers starts.
 # All of it narrows this process and the ones it starts, so it cannot move to an MCP server.
-# Measured with scripts/loc-gate.sh on main 43993f6d plus this change: chela 30144 to 30280,
-# chela-providers 13621 to 13642, chela-tools 28292 to 28321, total 145559 to 145745.
+# Measured with scripts/loc-gate.sh on main 43993f6d plus this change: chela 30144 to 30299,
+# chela-providers 13621 to 13642, chela-tools 28292 to 28321, total 145559 to 145760.
 [budgets]
-chela = 135
+chela = 150
 chela-providers = 21
 chela-tools = 25

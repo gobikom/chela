@@ -10,7 +10,8 @@ pub(crate) const EXIT: u8 = 12;
 
 /// Why the current work folder is refused: it is, holds or is inside `$CHELA_HOME`,
 /// `~/.chela` (workers.toml is read there even with `CHELA_HOME` set),
-/// `$CLAUDE_CONFIG_DIR` or `~/.claude`. An unreadable current directory is refused too.
+/// `$CLAUDE_CONFIG_DIR` or `~/.claude`, or a link directly in one of them leads there (a
+/// dotfiles repo). A current directory or settings folder that cannot be read is refused too.
 pub(crate) fn refusal() -> Option<String> {
     let Ok(work) = std::env::current_dir() else {
         return Some("--no-commands cannot read the work folder".into());
@@ -24,16 +25,35 @@ pub(crate) fn refusal() -> Option<String> {
         home.map(|h| h.join(".claude")),
     ];
     let work = resolve(&work, 0);
+    let overlaps = |path: &Path| {
+        let real = resolve(path, 0);
+        within(&work, &real) || within(&real, &work)
+    };
     settings.into_iter().flatten().find_map(|dir| {
-        let real = resolve(&dir, 0);
-        (within(&work, &real) || within(&real, &work)).then(|| {
+        (overlaps(&dir) || links(&dir).map_or(true, |l| l.iter().any(|p| overlaps(p)))).then(|| {
             format!(
                 "--no-commands refuses this work folder: it is, holds or is inside the \
-                 settings folder {}; choose another folder",
+                 settings folder {} or the target of a link in it; choose another folder",
                 dir.display()
             )
         })
     })
+}
+
+/// The symlinks directly in `dir`; none when it does not exist.
+fn links(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        entries => entries?,
+    };
+    let mut found = vec![];
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_symlink() {
+            found.push(entry.path());
+        }
+    }
+    Ok(found)
 }
 
 /// `path` made absolute with every symlink followed, a missing tail kept: the path it has,
