@@ -36,8 +36,10 @@ the keys `list --json` gives for the session (at any age) and three more:
 - A `user` text is what you typed. The plan notes, the note of files you edited and the shared
   shell output that chela puts in front of a prompt are cut off; a skill turn shows its
   arguments only; `[continuation]`, the `/retry` prompt and a skill turn without arguments are
-  left out. These are known by their exact stored form, so text you type in that very form is
-  treated the same way.
+  left out. The placeholder for attachments that are not kept is cut off too, so a prompt that
+  was only attachments is left out. These are known by their exact stored form, so text you type
+  or paste in that very form and place is treated the same way. When a compaction has cut a
+  stored prompt short inside one of those blocks, the message is left out.
 - `first_prompt` is the same as in `list --json`: it can hold what is cut off above, and after a
   compaction the summary or the notice. The closing summary of the `done`
   tool is a tool input, so it is not in `text`: such a message has `"tools":["done"]` and can
@@ -110,7 +112,9 @@ chela sessions show <id> [--all-cwd] [--full | --json]
 - `text` ของ `user` คือสิ่งที่คุณพิมพ์ หมายเหตุของ plan, หมายเหตุว่าคุณแก้ไฟล์ใด และผลลัพธ์ shell ที่แชร์
   ซึ่ง chela ใส่ไว้หน้า prompt จะถูกตัดออก turn ของ skill แสดงเฉพาะอาร์กิวเมนต์ ส่วน `[continuation]`,
   prompt ของ `/retry` และ turn ของ skill ที่ไม่มีอาร์กิวเมนต์จะไม่แสดง ทั้งหมดนี้จำจากรูปแบบที่บันทึกไว้แบบตรงตัว
-  ข้อความที่คุณพิมพ์ในรูปแบบนั้นพอดีจึงถูกจัดการแบบเดียวกัน
+  ข้อความแทนไฟล์แนบที่ไม่ได้เก็บไว้ก็ถูกตัดออกด้วย prompt ที่มีแต่ไฟล์แนบจึงไม่แสดง
+  ข้อความที่คุณพิมพ์หรือวางในรูปแบบและตำแหน่งนั้นพอดีจะถูกจัดการแบบเดียวกัน ถ้า compaction ตัด prompt
+  ที่บันทึกไว้ให้สั้นลงกลางบล็อกเหล่านั้น ข้อความนั้นจะไม่แสดง
 - `first_prompt` เหมือนใน `list --json` จึงอาจมีส่วนที่ถูกตัดข้างต้น และหลัง compaction อาจเป็นบทสรุปหรือประกาศ
 - ขีดจำกัด: ข้อความละ 64 KiB (`truncated` เป็น `true` และตัดส่วนท้าย) รวม 1 MiB และไม่เกิน 1000 ข้อความ
   ขีดจำกัดรวมตัดข้อความเก่าสุดทิ้งและนับไว้ใน `omitted_messages` ขนาดวัดก่อน escape เป็น JSON

@@ -9,5 +9,5 @@
 # 14353, chela-kernel 23171 to 23232.
 [budgets]
 chela = 166
-chela-context = 40
-chela-kernel = 61
+chela-context = 50
+chela-kernel = 94

@@ -5,11 +5,12 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use chela_context::compaction::compact;
 use chela_context::store::SessionStore;
 use chela_context::{ContentBlock, ConversationMessage as Msg, Session, Spend};
 use chela_kernel::approval::PlanNote;
 use chela_kernel::plan::render_notes;
-use chela_kernel::{UserShellLedger, UserShellRun};
+use chela_kernel::{attachment_placeholder, UserShellLedger, UserShellRun};
 use serde_json::Value;
 
 struct Home {
@@ -538,5 +539,94 @@ fn a_block_of_an_unknown_type_is_skipped() {
     assert_eq!(
         pairs(&home.show(&id).0),
         [("assistant".into(), "ok".into())]
+    );
+}
+
+/// The texts `show --json` gives of these stored user messages.
+fn shown_of(messages: Vec<Msg>) -> Vec<String> {
+    let home = Home::new();
+    let (_store, id, _) = home.seed(messages);
+    let (object, _) = home.show(&id);
+    pairs(&object).into_iter().map(|(_, text)| text).collect()
+}
+
+#[test]
+fn the_attachment_placeholder_is_not_the_users_words() {
+    let with = |typed: &str| Msg::user_text(format!("{typed}{}", attachment_placeholder(90)));
+    let middle = format!("see{} there", attachment_placeholder(9));
+    let not_a_size =
+        "x\n\n[prompt attachments: many bytes, sent with this turn only and not kept in history]";
+    let shown = shown_of(vec![
+        with("read this"),
+        with("[continuation]"),
+        with("ARGUMENTS: (none)"),
+        with("ARGUMENTS:\nthe diff"),
+        with(&framed("shared", true, &["HIDDEN-out"])),
+        // Attachments and no words: no message of the user's.
+        with(""),
+        with(&framed("", false, &["HIDDEN-out"])),
+        Msg::user_text(&middle),
+        Msg::user_text(not_a_size),
+    ]);
+    assert_eq!(
+        shown,
+        ["read this", "the diff", "shared", &middle, not_a_size]
+    );
+}
+
+/// One message as the compaction truncator leaves it when nothing is left to drop.
+fn truncated(text: String) -> Msg {
+    let mut kept = compact(&[Msg::user_text(text)], 1, 1, false);
+    kept.remove(0)
+}
+
+#[test]
+fn a_block_cut_by_compaction_is_not_the_users_words() {
+    let long = "HIDDEN ".repeat(2_000);
+    let notice = "\n\n[...truncated by chela: content exceeded the 1 token budget]";
+    let mut messages = vec![
+        truncated(framed("typed", false, &[&long])),
+        truncated(framed("typed", true, &["HIDDEN-small", &long])),
+    ];
+    // The cut at byte 1024 falls after the closing tag, one and two line breaks further.
+    let empty = framed("", false, &[""]).len() - 2;
+    for block in [1022, 1023, 1024] {
+        let output = "h".repeat(block - empty);
+        messages.push(truncated(framed(&long, false, &[&output])));
+    }
+    // Inside the edit note.
+    let mut ledger = UserShellLedger::default();
+    for n in 0..5 {
+        ledger.external_edit(&format!("HIDDEN-{n}{}", "p".repeat(500)));
+    }
+    messages.push(truncated(ledger.prompt_with_shared("typed")));
+    assert!(messages.iter().all(|m| m.plain_text().ends_with(notice)));
+    assert_eq!(shown_of(messages), Vec::<String>::new());
+
+    // What was typed after a whole block is kept, with the notice that says it was cut.
+    let words = "word ".repeat(2_000);
+    let kept = shown_of(vec![truncated(framed(&words, false, &["HIDDEN-small"]))]);
+    assert!(
+        kept[0].starts_with("word word ") && kept[0].ends_with(notice),
+        "{kept:?}"
+    );
+    assert!(!kept[0].contains("HIDDEN"), "{kept:?}");
+
+    // An opening fence that the user typed and never closed, with no notice, stays.
+    let whole = framed("", false, &["shown"]);
+    let open = whole[..whole.find("shown").unwrap()].to_string();
+    assert_eq!(shown_of(vec![Msg::user_text(&open)]), [open.trim_end()]);
+}
+
+#[test]
+fn the_first_closing_fence_ends_a_shared_block() {
+    let prompt = framed("", false, &["HIDDEN-out"]);
+    let close = prompt.trim_end().rsplit('\n').next().unwrap();
+    assert!(close.starts_with("</shared-shell-output nonce="), "{close}");
+    // The user quotes the closing line of the block just shared.
+    let typed = format!("what is\n{close}\n\nfor?");
+    assert_eq!(
+        shown_of(vec![Msg::user_text(format!("{prompt}{typed}"))]),
+        [typed]
     );
 }

@@ -697,8 +697,8 @@ pub(crate) const RETRY_PROMPT_LIST: &str = " ACs pending:\n";
 pub(crate) const SKILL_ARGUMENTS_HEAD: &str = "ARGUMENTS:\n";
 pub(crate) const SKILL_NO_ARGUMENTS: &str = "ARGUMENTS: (none)";
 
-/// What the person typed of a stored prompt: without the blocks chela put in front of it, and
-/// for a skill turn the arguments only. `None` when chela wrote all of it.
+/// What the person typed of a stored prompt: without what chela put around it, and for a skill
+/// turn the arguments only. `None` when chela wrote all of it.
 fn typed_words(prompt: &str) -> Option<&str> {
     let prompt = typed_prompt(prompt);
     let retry = prompt.strip_prefix(RETRY_PROMPT_HEAD).is_some_and(|rest| {
