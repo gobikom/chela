@@ -1499,11 +1499,8 @@ fn on_card_key(
     last: Option<Instant>,
     stdin: Option<&mut dyn Write>,
 ) -> std::io::Result<()> {
-    let editing = app
-        .live
-        .pending_approval
-        .as_ref()
-        .is_some_and(|a| a.editing);
+    let card = app.live.pending_approval.as_ref();
+    let editing = card.is_some_and(|a| a.editing);
     let answers = match k.code {
         KeyCode::Enter => editing,
         code => !editing && matches!(code, KeyCode::Char(_)),
@@ -1572,29 +1569,17 @@ fn on_card_key(
         }
         return Ok(());
     }
-    let editable = app
-        .live
-        .pending_approval
-        .as_ref()
-        .is_some_and(|a| a.editable);
+    let card = app.live.pending_approval.as_ref();
+    let editable = card.is_some_and(|a| a.editable);
     let fits = app.card_fits;
     let closed_panel = app.panel_closed.is_some_and(|at| at.elapsed() < ARM_DELAY);
-    let armed = match (&app.card_shown, app.live.pending_approval.as_ref()) {
+    let armed = match (&app.card_shown, card) {
         (Some((key, at)), Some(appr)) => *key == approval_key(appr) && at.elapsed() >= ARM_DELAY,
         _ => false,
     };
-    let malformed = app
-        .live
-        .pending_approval
-        .as_ref()
-        .map(|a| a.malformed.join(", "))
-        .unwrap_or_default();
-    let plan = (app.live.pending_approval.as_ref()).is_some_and(|a| a.plan.is_some());
-    let deny_only = app
-        .live
-        .pending_approval
-        .as_ref()
-        .and_then(approval::PendingApproval::deny_only_reason);
+    let malformed = card.map(|a| a.malformed.join(", ")).unwrap_or_default();
+    let plan = card.is_some_and(|a| a.plan.is_some());
+    let deny_only = card.and_then(approval::PendingApproval::deny_only_reason);
     match k.code {
         // chela#1248: a masked action is deny-only, whatever the card size or arm state.
         KeyCode::Char('y' | 'a' | 'e') if deny_only.is_some() => {
