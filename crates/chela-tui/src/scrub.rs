@@ -115,7 +115,7 @@ impl<F: Fn(u8) -> bool> Memo<F> {
     }
 }
 
-/// The markers of chela's last mask (`FINAL_MARKERS` in chela-transport), of one length.
+/// The markers of chela's last mask (`FINAL_MARKERS` in chela-transport).
 const FINAL_MARKERS: [&[u8]; 2] = [b"[REDACTED:square-token]", b"[REDACTED:docker-token]"];
 
 /// `text` with credential shapes replaced by `[REDACTED:<label>]`, and how many were.
@@ -199,11 +199,11 @@ fn spans_with(text: &str, legacy: bool) -> Vec<(usize, usize, &'static str)> {
                 spans.push((i, i + 5 + n, "slack-token"));
             }
         }
-        // chela#545: chela's last mask can cut a key in two; what is glued to its marker is key.
-        let at = i + FINAL_MARKERS[0].len();
-        let marker = &b[i..at.min(b.len())];
-        if FINAL_MARKERS.contains(&marker) && b.get(at).is_some_and(|&c| key_char(c)) {
-            spans.push((at, at + bearer.run(b, at), "token"));
+        // chela#545: chela's last mask can cut a key or a `Bearer` value in two: hide the rest.
+        let auth = |at: usize| b[at.saturating_sub(7)..at].eq_ignore_ascii_case(b"bearer ");
+        let cut = |m: &&[u8]| b[..i].ends_with(m) && (key_char(b[i]) || auth(i - m.len()));
+        if !legacy && bearer_char(b[i]) && FINAL_MARKERS.iter().any(cut) {
+            spans.push((i, i + bearer.run(b, i), "token"));
         }
     }
     spans
@@ -494,6 +494,8 @@ mod tests {
                 "sk_live_Zq8",
                 "pi-Zq8Zq8.Zq8=",
                 "Zq8",
+                "-Zq8",
+                "_Zq8",
             ] {
                 for before in ["", "Bearer ", "key=", "x-api-key: ", "a "] {
                     let input = format!("{before}{marker}{rest} end");
@@ -503,14 +505,51 @@ mod tests {
                     assert_eq!(scrub(&out), out, "fixed point {input}");
                 }
             }
+            for (input, want) in [
+                (
+                    format!("{marker}Zq8, x"),
+                    format!("{marker}[REDACTED:token], x"),
+                ),
+                (
+                    format!("{marker}Zq8: x"),
+                    format!("{marker}[REDACTED:token]: x"),
+                ),
+            ] {
+                assert_eq!(scrub(&input), want);
+            }
+            // After `Bearer ` the rest may start with any byte of such a value.
+            for sep in [".", "+", "/", "=", "~"] {
+                for name in ["Bearer", "bearer"] {
+                    let input = format!("{name} {marker}{sep}Zq8Zq8 end");
+                    let want = format!("{name} {marker}[REDACTED:token] end");
+                    assert_eq!(scrub(&input), want);
+                }
+            }
             for same in [
                 format!("token {marker} was used"),
+                format!("Bearer {marker} was used"),
                 format!("({marker}), {marker}. {marker}: x \"{marker}\""),
                 format!("{marker}{marker}\n{marker}/v1"),
                 "[REDACTED:MY_KEY]_suffix".to_string(),
+                "[REDACTED:gitlab-token]_suffix".to_string(),
             ] {
                 assert_eq!(scrub(&same), same);
             }
+        }
+    }
+
+    /// chela#545: `FINAL_MARKERS` here are the markers chela-transport writes.
+    #[cfg(unix)]
+    #[test]
+    fn the_final_markers_are_those_of_the_last_mask() {
+        let square = format!("sq0{}-{}", "atp", "Kv9wPq2RtZ7mXa4LxYz012");
+        let docker = format!("dckr_{}_{}", "pat", "Kv9wPq2RtZ7mXa4LxYz01234567");
+        for (key, marker) in [(square, FINAL_MARKERS[0]), (docker, FINAL_MARKERS[1])] {
+            let masked =
+                chela_transport::scrub::final_mask(&format!("{key}Zq8Zq8 end")).into_owned();
+            let marker = std::str::from_utf8(marker).unwrap();
+            assert_eq!(masked, format!("{marker}Zq8Zq8 end"));
+            assert_eq!(scrub(&masked), format!("{marker}[REDACTED:token] end"));
         }
     }
 
