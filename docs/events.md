@@ -1,0 +1,66 @@
+# Event log (JSONL)
+
+chela always streams NDJSON events to stdout. Set `CHELA_EVENT_LOG=1` to also tee every
+event to a log file, so an operator can inspect what a run did after the fact without
+having captured stdout live:
+
+```bash
+CHELA_EVENT_LOG=1 chela -p "<task>"
+# writes: ~/.chela/logs/events-{session}-{timestamp}-{pid}.jsonl
+#   session   — $CHELA_SESSION_NAME, else "chela" (sanitized to [A-Za-z0-9_-])
+#   timestamp — UTC, YYYYMMDDTHHMMSS
+#   pid       — process ID (prevents same-second collision between concurrent runs)
+```
+
+Off by default — zero file I/O when the env var is unset. A log-write failure (full disk,
+permissions) degrades to a stderr warning and never affects the run or its exit code; only
+a failure to reach stdout is treated as a delivery failure.
+
+The first event of a run, `process_start`, describes the session: model, provider, version,
+the skills and agent definitions it found (`skills[].description`, and `agents: [{name,
+description, source}]` with `source` one of `project`, `user`, `built-in`), and three facts
+about how commands are treated:
+
+- `bash` (chela#510): `off`, `confined` or `unconfined`: whether commands (`bash`) can run in
+  this session and whether they run confined, as the policy this run resolved decides it, so a
+  client does not rebuild the rule from the three keys below. `off` means the policy refuses
+  commands (credentials are available and no sandbox is active) and no override lifts that.
+  Under `--approval-channel` no override lifts the refusal, so it reads `off` there, as the startup notice says. Other layers (a hook, a tier, an approval prompt) can still refuse or ask for a call. Left
+  out when not known.
+- `policy`: the policy the run resolved, `headless` or `allow-all`. It is not always the
+  `--policy` you typed: with none typed, a run that finds no credential resolves to `allow-all`.
+- `confinement_active`: whether the policy engine treats the run as confined to the work
+  folder. `false` is not a statement that a write outside the work folder will succeed.
+- `sandbox` (chela#465): the preset commands run under (`read-only`, `workspace-write` or
+  `danger-full-access`), left out when there is none; `sandbox_default: true` (left out
+  otherwise) says chela chose `workspace-write` for a terminal chat with a credential.
+- `bash_override: true` (left out otherwise): a policy override names the rule that turns
+  commands off. That rule exists only when credentials are available (on disk or in the
+  environment) and no sandbox is active, so the override changes nothing in a session without
+  credentials. It matters when `policy` is `headless` and `confinement_active` is `false`:
+  commands can then run unconfined, but other rules can still refuse a call, such as
+  calls that need approval, calls made while the session is unattended, and calls after the
+  expiry date of an override file entry (`CHELA_POLICY_OVERRIDE` has no expiry). With `confinement_active:
+  true` commands are confined regardless; with `policy: allow-all` there is no rule to lift.
+
+A key is left out when there is nothing to report or the value is not known. The path and
+the body of a definition file are never sent. A name is listed only when it has a plain
+shape, no run of more than 16 letters and digits, is not a UUID or a long (20 or more letters
+and digits) name that holds a digit or a mixed-case run, and redaction leaves it unchanged. This
+is a heuristic that errs towards not listing: some harmless names are not listed while the
+skill or agent itself still works. At most 200 skills are listed (`skill_count` is the whole
+count), and the descriptions of one start are read up to 2 MB of first-line text in all: a
+description past that is left empty, never cut before redaction. When the `agent` tool cannot
+be built (a sub-agent context error), `agents` is left out. A description is the author's own first line,
+redacted by pattern and cut at 200 characters, so text the author wrote, including a path
+they typed, can appear. Example (shortened):
+
+```json
+{"type":"process_start","model":"claude-sonnet-5","provider":"anthropic","interactive":true,"skill_count":1,"skills":[{"name":"recap","source":"project_commands","description":"Summarise the session"}],"mcp_server_count":0,"agents":[{"name":"Explore","description":"Search agent, intended read-only","source":"built-in"}],"policy":"headless","confinement_active":true}
+```
+
+Tail a log human-readably with `jq`:
+
+```bash
+tail -f ~/.chela/logs/events-*.jsonl | jq -r '"\(.type) \(.text // .name // .message // "")"'
+```
