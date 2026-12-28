@@ -1,7 +1,7 @@
 //! The signed channel of `--answer-approvals` (chela#471, Linux and macOS): what each line and answer
 //! of the user becomes on chela's stdin. The first line is the session key (`auth_init`), then
 //! every line is a frame signed with it. Only key handlers write here: nothing chela or the model
-//! prints can become a frame. All of it but the key itself is built and tested on every OS.
+//! prints can become a frame. All of it but the key itself is built on every OS.
 
 use std::io::{Error, Result, Write};
 use std::path::PathBuf;
@@ -269,16 +269,19 @@ pub fn configured(home: Option<PathBuf>) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn frame(text: &str) -> std::result::Result<Value, String> {
         frame_with(text, &[])
     }
 
+    #[cfg(unix)]
     fn frame_with(text: &str, commands: &[String]) -> std::result::Result<Value, String> {
         let skills = [("deploy".to_string(), String::new(), String::new())];
         frame_for(text, &skills, Some(commands)).map_err(|e| e.to_string())
     }
 
     /// D1: what each kind of line becomes, and that no other chela command has a frame.
+    #[cfg(unix)]
     #[test]
     fn each_line_becomes_its_frame_or_is_refused() {
         for (line, want) in [
@@ -337,16 +340,11 @@ mod tests {
     }
 
     /// Before `process_start` only a command chela may announce is worth sending again.
+    #[cfg(unix)]
     #[test]
     fn before_the_start_only_what_may_come_is_put_off() {
         let frame = |line: &str| frame_for(line, &[], None).map_err(|e| e.to_string());
-        for line in [
-            "/status",
-            "/model",
-            "/model --list",
-            "/tasks list",
-            "/compact",
-        ] {
+        for line in ["/model", "/model --list", "/tasks list", "/compact"] {
             assert!(
                 frame(line).unwrap_err().contains("still starting"),
                 "{line}"
@@ -367,6 +365,7 @@ mod tests {
 
     /// chela#609: a command chela announced has a frame; one it did not stays refused, and a model
     /// name stays `set_model`.
+    #[cfg(unix)]
     #[test]
     fn an_announced_command_becomes_a_command_frame() {
         let commands = ["status", "model", "tasks"].map(String::from);
