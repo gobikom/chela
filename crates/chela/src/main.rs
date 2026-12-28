@@ -22880,6 +22880,10 @@ truncated-stream gap"
             .unwrap();
         let line = handle_goal_command(Some("new"), &mut runtime, &no_secrets());
         assert!(line.starts_with("[chela] /goal: goal not saved"), "{line}");
+        assert_eq!(
+            crate::conversation_commands::goal_code(&line, &runtime),
+            "failed"
+        );
         let line = handle_goal_command(Some("clear"), &mut runtime, &no_secrets());
         assert!(
             line.starts_with("[chela] /goal: goal not cleared"),

@@ -883,8 +883,9 @@ fn a_compact_reports_its_outcome_and_its_spend() {
         chat.say(&format!("seed {n}"));
         chat.wait_turns(n);
     }
-    chat.frame(command_frame("compact", ""));
+    chat.frame(command_frame("compact", "keep the notes"));
     chat.wait_evidence(Evidence::Reply("compact", "est. tokens"));
+    assert!(mock.bodies()[3].contains("keep the notes"));
     for n in 4..=7 {
         chat.say(&format!("seed {n}"));
         chat.wait_turns(n);
