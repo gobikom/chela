@@ -88,7 +88,7 @@ Under `--policy allow-all` commands run on your account without the sandbox unle
 
 - It works only on Linux. Elsewhere, or when chela does not accept the signed channel, one line says why and the session starts as it does without the option.
 - `/model <name>`, `/stop`, `/help`, `/exit` and your skills work. `/steer` and the other commands of chela (`/status`, `/compact`, `/bg` and so on) are not available, and a line says so.
-- Commands run under `--sandbox workspace-write` unless you pass `--sandbox` or `--policy` yourself or set `sandbox.preset` in `config.json`. Under that sandbox, Esc and ctrl+c do not stop a command that is already running, and quitting leaves it running.
+- Commands run under `--sandbox workspace-write` unless you pass `--sandbox` or `--policy` yourself or set `sandbox.preset` in `config.json`. Esc and ctrl+c stop a command that is already running, and so does quitting. Two things go on: a command whose chela was killed with SIGKILL, and, outside the sandbox, a process that the command moved to its own session (`setsid`).
 - A request takes a key only after a short pause in typing (under a second), so a line you were typing when it appeared never answers it.
 - `e` opens only the command, and chela gets exactly what you leave in the box. It is offered for shell commands that the box can show as they are; for any other action, allow it or deny it.
 - A plan that waits for your answer is shown the same way: `y` accepts all its steps, `n` or `d` rejects it. You cannot edit a plan here.

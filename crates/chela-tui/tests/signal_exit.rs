@@ -180,6 +180,18 @@ impl Tui {
         unsafe { libc::poll(&mut slave, 1, 0) == 1 }
     }
 
+    /// Every frame writes the cursor, so the pty soon takes no more. Full for a while: the
+    /// loop, which draws every 15 ms, stands in its write.
+    fn wait_until_full(&self) {
+        let mut since = Instant::now();
+        until("the terminal to fill", || {
+            if self.takes_output() {
+                since = Instant::now();
+            }
+            since.elapsed() > Duration::from_millis(300)
+        });
+    }
+
     /// The terminal goes away: the reader stops and the only master is closed.
     fn hang_up(&mut self) {
         self.stop_reading();
@@ -375,21 +387,28 @@ fn term_ends_a_blocked_chela_tui_and_both_children() {
     let session = tui.pid("session");
     let panel = tui.read_tasks();
     tui.stop_reading();
-    // Every frame writes the cursor, so the pty soon takes no more. Full for a while: the
-    // loop, which draws every 15 ms, stands in its write.
-    let mut since = Instant::now();
-    until("the terminal to fill", || {
-        if tui.takes_output() {
-            since = Instant::now();
-        }
-        since.elapsed() > Duration::from_millis(300)
-    });
+    tui.wait_until_full();
     tui.signal(libc::SIGTERM);
     // Well inside the five seconds after which the read would end by itself.
     assert_gone(&[session, panel]);
     tui.read_again(); // a process may not end while its terminal holds output
     assert_eq!(tui.exit().signal(), Some(libc::SIGTERM));
     tui.assert_line_mode();
+}
+
+/// chela#632: the main thread gets free just before the backstop would take over, so it is still
+/// asking chela to end when the backstop comes. That one waits, and the kill still follows.
+#[test]
+fn the_backstop_waits_for_a_main_thread_that_is_ending_chela() {
+    let mut tui = Tui::start_with("late", false, &["--model", "stubborn"]);
+    let session = tui.pid("session");
+    tui.stop_reading();
+    tui.wait_until_full();
+    tui.signal(libc::SIGTERM);
+    std::thread::sleep(Duration::from_millis(1500)); // of the two seconds the backstop gives it
+    tui.read_again();
+    assert_eq!(tui.exit().signal(), Some(libc::SIGTERM));
+    assert_gone(&[session]);
 }
 
 /// A HUP ignored at start (nohup) stays ignored; TERM still ends it cleanly.

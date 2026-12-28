@@ -521,7 +521,8 @@ exec "$__chela_unshare" --user --map-root-user --mount "$__chela_sh" -c "$__chel
 /// chela#632: the kernel drops a SIGTERM for the first process of a pid namespace unless it
 /// has a handler. So there the shell stays, with one, and runs the command as its child: a
 /// cancelled command ends at once, and not after the grace with its next steps run meanwhile.
-/// Its exit ends every process of the namespace.
+/// Its exit ends every process of the namespace, so after a SIGTERM it first gives what is left
+/// up to 4 s to clean up (the caller's SIGKILL comes after 5). The status is the command's own.
 const INNER_SCRIPT: &str = r#"set -euf
 __chela_ws="$1"
 __chela_program="$2"
@@ -559,10 +560,16 @@ if [ "$__chela_no_login" = 1 ]; then
 else
     set -- "$__chela_shell" -lc
 fi
-if [ $$ = 1 ]; then
-    trap "exit 143" TERM
-    "$@" "$__chela_program" || exit $?
-    exit 0
+if [ "$$" = 1 ]; then
+    __chela_status=0
+    __chela_left=0
+    trap "__chela_left=80" TERM
+    "$@" "$__chela_program" || __chela_status="$?"
+    while [ "$__chela_left" -gt 0 ] && kill -0 -1 2>/dev/null; do
+        __chela_left=$((__chela_left - 1))
+        sleep 0.05 || break
+    done
+    exit "$__chela_status"
 fi
 exec "$@" "$__chela_program"
 "#;

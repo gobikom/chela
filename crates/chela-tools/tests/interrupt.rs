@@ -269,6 +269,43 @@ fn interrupt_ends_a_confined_command_at_once_and_its_next_step_does_not_run() {
     }
 }
 
+/// chela#632: a program the cancelled command had started gets to clean up, as it does when the
+/// command is not confined: the end of the namespace would kill it in the middle of that.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_of_a_cancelled_confined_command_gets_to_clean_up() {
+    let (_lock, token) = session_token();
+    let id = std::process::id();
+    let [started, cleaned, next] =
+        ["started", "cleaned", "next"].map(|name| PathBuf::from(format!("chela632-{name}-{id}")));
+    // Without its output: chela stops reading at the cancel, and a write would end the shell.
+    let command = format!(
+        "exec >/dev/null 2>&1; sh -c 'trap \"sleep 0.5; touch {}; exit\" TERM; touch {}; while :; do sleep 0.05; done'; touch {}",
+        cleaned.display(),
+        started.display(),
+        next.display()
+    );
+    let canceller = {
+        let (token, started) = (token.clone(), started.clone());
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            while !started.exists() && start.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            token.cancel(); // always, so a failed start cannot hang the run
+        })
+    };
+    let output = common::confined_output(&command);
+    canceller.join().expect("canceller");
+    token.reset();
+    let [ran, cleaned, next] = [started, cleaned, next].map(|p| std::fs::remove_file(p).is_ok());
+    if output.is_some() {
+        assert!(ran, "the program never started: {output:?}");
+        assert!(cleaned, "it was killed while it cleaned up: {output:?}");
+        assert!(!next, "the step after the cancelled one ran");
+    }
+}
+
 /// chela#632: the shell that stays as the first process of the namespace passes the status on.
 #[cfg(target_os = "linux")]
 #[test]
@@ -278,6 +315,9 @@ fn a_confined_command_keeps_its_exit_status() {
         ("true", None),
         ("exit 7", Some("exit_code:7")),
         ("kill -9 $$", Some("exit_code:137")),
+        // A SIGTERM the command survives does not change its status.
+        ("trap '' TERM; kill 0; true", None),
+        ("kill -TERM 1; exit 7", Some("exit_code:7")),
     ] {
         let Some(output) = common::confined_output(command) else {
             return;

@@ -18,7 +18,7 @@ mod unix {
     static SIGNAL: AtomicI32 = AtomicI32::new(0);
     /// The session's child until one side claims it to kill and reap it: its pid, then 0.
     static SESSION: AtomicI32 = AtomicI32::new(0);
-    /// The children of the work panel that are not reaped yet.
+    /// The children a thread has yet to reap: the panel's, and the session's once `run` has it.
     static PANEL: AtomicUsize = AtomicUsize::new(0);
 
     extern "C" fn keep(signal: libc::c_int) {
@@ -65,7 +65,7 @@ mod unix {
         Some(SESSION.swap(0, SeqCst)).filter(|pid| *pid != 0)
     }
 
-    /// Counts a child of the panel from its start until it is dropped, after it was reaped.
+    /// Counts such a child, from its start or its claim, until it was reaped and this is dropped.
     pub struct PanelChild;
 
     impl PanelChild {
@@ -115,8 +115,8 @@ mod unix {
                 libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) != 0
             });
         }
-        // The panel's threads see the signal and reap their own.
-        let end = Instant::now() + Duration::from_secs(1);
+        // The panel's threads see the signal and reap their own; `run` may be in `end` (1.5 s).
+        let end = Instant::now() + Duration::from_secs(2);
         while PANEL.load(SeqCst) > 0 && Instant::now() < end {
             std::thread::sleep(TICK);
         }
