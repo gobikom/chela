@@ -78,19 +78,28 @@
 # That is the parsed workflow text, not every byte of ci.yml (comments are not pinned) and not the
 # scripts a step runs: G16 requires each repository file a run: names to be in the GUARDED_FILES of
 # scripts/ci-integrity-guard.sh (the `ci-change` label), one level deep.
-# G16 also pins (RUN_PINS, #164 option A) every `run:` step of every OTHER workflow and composite
-# action by exact parsed text, as G12 does for ci.yml: a changed, added or removed run: fails until it is
-# re-pinned here under ci-change. No bash is parsed (the INDIRECTION word list is gone).
+# G16 also pins (RUN_PINS, #164) every OTHER workflow and composite action whole, by exact parsed
+# value, as G12 does for ci.yml: every step in order (run: and uses:), every job key and every top-level
+# key. Any change fails until it is re-pinned here under ci-change. No bash is parsed.
+# G19 (#164) refuses a file of .github/workflows/ that this check does not load (a dot-named one).
 # The workflow files are loaded with a loader that rejects duplicate YAML keys (M112-M114) and,
 # since PyYAML reads YAML 1.1 and GitHub YAML 1.2, everything the two could read differently: a
 # plain `on:` is the key "on" (so `on:` plus `"on":` is a duplicate), and `074`, `off`, `1e3`, `On`,
 # an explicit tag, a timestamp or a non-string key is refused with a named error (M250-M260).
 # G18 (#164 r503.1) pins that every gate runs before the first step that compiles or runs PR code.
-# Mutations M1-M415 below prove each rule rejects what it should.
+# Mutations M1-M449 below prove each rule rejects what it should.
 # Plain `python3` (not -I: that drops the PYTHONPATH shim of ci/test-gate-dependencies.sh and a
 # user-site PyYAML), with PYTHONSAFEPATH and a first-line sys.path guard so no module is read from
 # the cwd (M274); missing PyYAML fails closed.
+#
+# Usage: test-runs-on-split.sh                run the check and its mutations
+#        test-runs-on-split.sh --print-pins   print RUN_PINS for the files as they are now (no check)
 set -euo pipefail
+MODE=${1:-}
+if [ $# -gt 1 ] || { [ $# -eq 1 ] && [ "$MODE" != --print-pins ]; }; then
+  echo "RUNS-ON-SPLIT FAIL: usage: test-runs-on-split.sh [--print-pins]"
+  exit 2
+fi
 # #164 round 2 (A-I1): python 3.11+ (CI) keeps the cwd and a script's own directory off
 # sys.path, so a PR-planted json.py / yaml.py / re.py cannot replace a module the python in
 # this file imports. Not -I: -I also drops PYTHONPATH, which the gate-dependency self-test uses to
@@ -110,7 +119,7 @@ fi
 # root, ci/ or scripts/) must not change this gate's result. A stdin script gets the cwd as
 # sys.path[0], so without the guard below `import json` would run the PR's file. The real run is
 # repeated in a scratch copy with every shadow planted; it must reach the same ok line.
-if [ -z "${RUNS_ON_SPLIT_SHADOW_CHILD:-}" ]; then
+if [ -z "${RUNS_ON_SPLIT_SHADOW_CHILD:-}" ] && [ -z "$MODE" ]; then
   shadow=$(mktemp -d "${TMPDIR:-/tmp}/runs-on-split-shadow.XXXXXX")
   trap 'rm -rf "$shadow"' EXIT
   cp -R .github ci scripts Cargo.toml "$shadow/"
@@ -144,6 +153,15 @@ if [ -z "${RUNS_ON_SPLIT_SHADOW_CHILD:-}" ]; then
   fi
   echo "RUNS-ON-SPLIT ok:   M317 RUNS_ON_SPLIT_TRACKED_LIST outside the scratch run is refused (exit 2)"
 
+  # M449 (#164): an argument other than --print-pins is a named exit 2, never a silent skip of the check.
+  rc=0
+  out=$(bash ci/test-runs-on-split.sh --print-pin 2>&1) || rc=$?
+  if [ "$rc" -ne 2 ] || ! grep -q 'usage: test-runs-on-split.sh' <<<"$out"; then
+    echo "RUNS-ON-SPLIT FAIL: M449 an unknown argument was not a named exit 2 (exit $rc)"
+    exit 1
+  fi
+  echo "RUNS-ON-SPLIT ok:   M449 an unknown argument is refused (exit 2)"
+
   # M306 (#164 chela#516 A2-M1): G16 classifies against the TRACKED tree. A scratch git repo holds the
   # tracked files; an untracked `target/` directory and untracked files named like words of a ci.yml
   # run: (build, check, test, part) sit beside them. They are not in the checkout CI sees, so the run
@@ -166,7 +184,7 @@ if [ -z "${RUNS_ON_SPLIT_SHADOW_CHILD:-}" ]; then
   echo "RUNS-ON-SPLIT ok:   M306 an untracked target/ directory and untracked files change nothing"
 fi
 
-python3 - <<'PY'
+python3 - "$MODE" <<'PY'
 import sys
 if sys.path and sys.path[0] in ("", "."):  # #164 r2 (A-I1): never import from the cwd, the repo root
     del sys.path[0]
@@ -582,55 +600,49 @@ RUN_NOT_PATHS = {  # path-like words of the run: texts that are not repository f
 # pin moved under review, never because a reader of the bash judged it safe. No bash is parsed.
 RUN_TOKEN = re.compile(r"[^\s'\"`;|&()<>=]*/[^\s'\"`;|&()<>=]*|[^\s'\"`;|&()<>=/]+\.(?:sh|bash|py|pl|rb)\b")
 
-# G16 RUN_PINS (#164 option A): every workflow other than ci.yml (ci.yml is G12's), and every tracked
-# composite action, is pinned per job as the ORDERED list of its steps that have a `run:`, each as
-# (label, SHA-256 of canon() of the whole step mapping): run, shell, env, working-directory, if and any
-# other key, because a pinned text run under another shell, a BASH_ENV or another directory is not the
-# text that was reviewed. '@context' pins what changes how EVERY run: of the file executes: the
-# workflow env and defaults, and each job's env, defaults and container.
+# G16 RUN_PINS (#164): every workflow other than ci.yml (ci.yml is G12's), and every tracked composite
+# action, is pinned WHOLE, in three parts so that a failure says where the change is:
+#   '@top'  the SHA-256 of canon() of every top-level key but `jobs` (name, on, permissions, env, defaults,
+#           concurrency and any other); for an action every key but `runs`
+#   job id  (the SHA-256 of the job mapping minus `steps`: if, needs, strategy, permissions, runs-on,
+#           services, container, continue-on-error and any other key; then the ORDERED list of ALL its
+#           steps, each as (label, SHA-256 of the whole step mapping): run and uses steps alike).
+#           An action has one "job", `runs`. A label is the step's name, else its `uses:`.
+# No key is listed by name in the code, so a key GitHub adds later is pinned too.
 # What is compared, and the normalisation (none): the value the strict loader (UniqueKeyLoader)
-# returns, which is what bash receives. Not the file bytes: a YAML presentation change that gives the
-# same value (block style, indentation, a comment outside the scalar) is not a change of what runs.
-# Workflow files are under the ci-change prefix (.github/workflows/) either way; a composite action file
-# is NOT: only its pin, in this file, is guarded. Line endings: a CR anywhere in a workflow or action file is
-# refused at load (strict_load: exit 2), so a CRLF file never reaches the pin; a CR (or any other
-# control character than tab and newline, or a Unicode format character such as U+202E) that reaches a
-# run: value through a YAML escape changes the hash, and is refused even when re-pinned, because a
-# reviewer reading the diff cannot see it.
-# Closed table: a workflow with no entry, a job with a run: and no entry, an added, removed, renamed or
-# reordered run: step, a changed step or context, and a pin that matches nothing (a removed job or
-# workflow file) all fail. Removing a run: step fails too, until it is re-pinned: dropping a gate is a
-# change a reviewer must see, as G12 does for ci.yml.
-# LIMIT: outside ci.yml these stay unpinned, so changing them needs no re-pin: `uses:` steps (action, ref,
-# `with:`) and their order against the run: steps; a job's if, continue-on-error, needs, strategy,
-# permissions, services, runs-on, outputs, timeout-minutes, concurrency and environment; the workflow's
-# name, on, permissions and concurrency; everything in a composite action but its run: steps (`using`,
-# `main`, inputs, outputs); and what a called script does. The runs-on rules and G4-G6 judge some
-# runners and events; for a workflow file, ci-change is the control on the rest.
+# returns, which is what the runner receives; the key `on` is the string "on" there. Not the file bytes:
+# a YAML presentation change that gives the same value (block style, indentation, a comment outside a
+# scalar) is not a change of what runs. Workflow files, and action.yml / action.yaml files, are under the
+# ci-change rule too (scripts/ci-integrity-guard.sh). Line endings: a CR anywhere in a workflow or action
+# file is refused at load (strict_load: exit 2), so a CRLF file never reaches the pin. A character a
+# reviewer cannot tell from a plain space or from nothing (see invisible()) that reaches a value, by a YAML
+# escape or as it is, changes the hash, and is refused even when re-pinned.
+# Closed table: a workflow or job with no entry, an added, removed, renamed or reordered step, a changed
+# step, job or top-level key, and a pin that matches nothing (a removed job or workflow file) all fail.
+# Removing a step fails too, until it is re-pinned: dropping a gate is a change a reviewer must see.
+# LIMIT: what a pinned step reaches is not pinned: the script a run: calls, the Dockerfile or JavaScript
+# of a local action, a reusable workflow or action of another repository (its `uses:` ref is pinned).
+# YAML comments are not pinned either.
 # Review checklist for a re-pin (this file is in GUARDED_FILES, so the PR needs ci-change): no ${{ }}
-# interpolated into run: text, every script it names is guarded, no new network fetch or `curl | sh`, no PYTHON* or BASH_ENV env, python run as `python3 -I` or PYTHONSAFEPATH=1.
-# Regenerate: python3 - <<'X'
-#   import yaml,hashlib,json,glob
-#   h=lambda x: hashlib.sha256(json.dumps(x,sort_keys=True,separators=(',',':')).encode()).hexdigest()
-#   for p in sorted(glob.glob('.github/workflows/*.y*ml')):
-#     if p.endswith('/ci.yml'): continue
-#     d=yaml.safe_load(open(p)); js=d.get('jobs') or {}
-#     print(repr(p), h({'env':d.get('env'),'defaults':d.get('defaults'),
-#           'jobs':{j:{k:v.get(k) for k in ('env','defaults','container')} for j,v in js.items()}}))
-#     for j,v in js.items(): print(' ', j, [(s.get('name'),h(s)) for s in v.get('steps') or [] if 'run' in s])
-# X
+# interpolated into run: text, every script it names is guarded, no new network fetch or `curl | sh`, no PYTHON* or BASH_ENV env, python run as `python3 -I` or PYTHONSAFEPATH=1,
+# every `uses:` at a 40-hex SHA, no wider `permissions:`, no weaker `if:` or `continue-on-error:`.
+# Regenerate: bash ci/test-runs-on-split.sh --print-pins
+#   prints the whole table (composite actions included) as it must stand below, computed by the code
+#   that checks it. A new action file must be tracked (`git add`) to be seen. M437 pins that the output is this text.
 RUN_PINS = {
     '.github/workflows/bench.yml': {
-        '@context': '422b56204c36d06a4987b98c57b3c93be659d0f59a552b43be08b57ca1b6b952',
-        'bench': [
+        '@top': '0ed82dc6c7d609d3ca823cf5ac956af1c3827501956bbda1d79b499b350300b8',
+        'bench': ('81aa9a441622fce74313bbea7574c6099428ff72a4fdaed9ee59aa3cfb298848', [
+            ('actions/checkout@11d5960a326750d5838078e36cf38b85af677262', 'e2832866ea44f894dfacfeaba3d6ca66585772cf73fe123d5b5ca6d661db3bf0'),
             ('provision runner', '9179ee3240027011c20c515ac3c2a33095ba823e44e39e8059662371b51c408b'),
             ('install gate dependencies', 'ddab4fec753b832ad7fdee18caea0b1fc661ea7ff3e4e457809ae3adda634e95'),
             ('bench tests', '7ff4a4cc2e972dc70b62e66b49ffbb0c56daa905e05a9e566b05e1b0a80ae2e5'),
-        ],
+        ]),
     },
     '.github/workflows/gate-rules-guard.yml': {
-        '@context': '76c2508b156e856876fe5c54406883ff4fae5319416d66590fe8ea2c9b57ff95',
-        'gate-rules-guard': [
+        '@top': '5da65a55166c2c2668058f9cce3dec66ab336a946d726777a065dddb782b4b45',
+        'gate-rules-guard': ('9e0f951e6bceb41814be7e67f5cfe5cf5d808315af99a39bc312cbce1c7f0cfb', [
+            ('actions/checkout@11d5960a326750d5838078e36cf38b85af677262', '551f68b57de937d70d92309f63f0575c80badcc4344e238c9d7f0eebc9f28cf5'),
             ('fetch PR head (objects only — never checked out, never executed)', 'b071ba2310c52796d99784d8a85d11071173eaa0af1353565818e8bf435cbca1'),
             ('gate-rules guard', '434af222710153bc61d7f9c8c514d0cf3f8294a72ce569d530340a3f82a88b4e'),
             ('gate-rules guard self-test', 'a50f28986e97a8eb03f111114a56c55bf470baf2c478e958be0719db065a190c'),
@@ -638,49 +650,63 @@ RUN_PINS = {
             ('ci-integrity guard self-test', '8f6722fecc0463ac8f69d00341d696025cfc622e7c995c5eb9006da667259592'),
             ('bench/** only from a bench/* branch (chela#647)', '52cb8584a149185173803faa98e2afc689b6934cc629cba4cf1c860bab5111d6'),
             ('guard-workflow golden self-test', 'b4bb994233e2a0f374d22186097084a17308969d0ddb7c8d47517170d4c80c83'),
-        ],
+        ]),
     },
     '.github/workflows/portability.yml': {
-        '@context': '3f903cdc50fa8c69b08f3acb983a56e92a09639aab085c05cc017e88f8bf9acf',
-        'portability': [
+        '@top': '2f5ead7cbceda55131d15bfa76b5cb73a6fe99dce44e14985eff9e6511b3fc0f',
+        'portability': ('1b3640ad6defd90969edcea402f5c02a11c29afdd5bc8a95abe4f63afe1f29bc', [
+            ('actions/checkout@11d5960a326750d5838078e36cf38b85af677262', 'e2832866ea44f894dfacfeaba3d6ca66585772cf73fe123d5b5ca6d661db3bf0'),
             ('Provision toolchain', '6a53441b1f74eca9f12f935b0021da8ea28a3f3da119d2dff747802ec8bcffb1'),
             ('Show hosted toolchain', '69e34d656df6ed1922c56b25b47894e7605fc57dedede65faf2d557f31936445'),
             ('Build workspace', 'bce3407aebb43fccf5f4b0be602efeae3bd0b92794b358edca29ff48f232e91c'),
             ('Test workspace', '655fae3bfe4890c2dd8b6ec8ecd9989cb8843c466c748c42ae672b4974507177'),
             ('Summarize portability', 'bf381c90cfe0c7e0d9c70043a139ff1261385a38a113442abfa8574c265e21ed'),
+            ('Upload full logs', 'd9211a694ebf40239926bf346676ade220d797644546b8cf3228936ec861f72c'),
             ('Portability verdict', 'a720d99a1fc405b76b435f8faec19c4af9a4da1676feab3d4fd6484ddefd1090'),
-        ],
+        ]),
     },
     '.github/workflows/release.yml': {
-        '@context': 'ede12d62bcfe9e3061163606465b12f6f042814f9c94add6182fa9a48aef53dd',
-        'verify': [
+        '@top': '2633b0b7eb51ee3e5d97df3303e705ce125e895d8d70cc37378e1ad70d738886',
+        'verify': ('8a0b7b6947db0b339473028ab6dbc8483d2bbb872c97d6fccbb744c075502948', [
             ('Validate the requested tag', '8cc069379241609bea93c7e991126facf148bf676f7b7d53018fd9ba188b7a56'),
+            ('actions/checkout@11d5960a326750d5838078e36cf38b85af677262', '80bb848b1dc6252ac09952c92ebd58f38767a614157d9402295dc24437ed3a68'),
             ('Verify tag, branch and version', '0ec54ed2808d89f55efa1b4e78759de4378f66e8176e14e52306c27d5fcc6872'),
-        ],
-        'build': [
+        ]),
+        'build': ('b6615f99e3f3482512b5fbe9d5a7dbe7b4129e0f8d901d710106a95029f5e2ed', [
+            ('actions/checkout@11d5960a326750d5838078e36cf38b85af677262', 'cec7aaf45abc0a66ebd5da3b4de69e4b72a89877779f442938ed9aded88e83ac'),
             ('Provision toolchain', '1f6e3597c2447bf6b55515181b7ad4854fea1ce58e70b3664735b971030c84b3'),
             ('Add target', '0ee139119dca5713d2acefcf56103a6c684527afea8729627d4ab586af83ee33'),
             ('Build', '8a0f5251c077f654044a8c7b362c683afc46964e1e65d745bfdd3af2b1557741'),
             ('Smoke test', 'd643cf8505dad3e7f434357803c3b884944c4043e1abe520e237d4058a21570f'),
             ('Package', 'c58361eed54028fac6f9930efb3c06dcbe5114676721bc78a691e12947228efe'),
-        ],
-        'attest': [
+            ('actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02', '4df51c892292da310fd41fe41664536d0ae982777f773d02b78bdd73c9c9c171'),
+        ]),
+        'attest': ('a01a539820ebd2e4782e424de9af4a0a06b6c8a4de5739cb20a2e2c49f216731', [
+            ('actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333', '861c57dea69bc85bb022d137da0deca1b7cf70ac3f0ed475ec9079bec251f3ca'),
             ('Check the artifacts and write SHA256SUMS', '5ad6d74c4124aab7fd70fcb8c9da7a3870e6f0f3f9bacb434c86736412ab054f'),
+            ('Attest aarch64-apple-darwin', 'da2031cc307e9e5c25d8f2b6d262d5d6ea63e500816fd5f88e0086436580862a'),
+            ('Attest aarch64-unknown-linux-gnu', '198c8f9e9fcd5810de9745eb612eb1b00a27a46070e71345d882fcecce0331a2'),
+            ('Attest x86_64-apple-darwin', 'aea1dfe88d2e0f0e778dcad2ac5f2b889002568eccf8be72ba0c495d83b454f2'),
+            ('Attest x86_64-unknown-linux-gnu', '59e3c7b7d0818f2c816532afe2232cb30c3924d288121fff82c56df764f47552'),
+            ('Attest SHA256SUMS', '90c3650086ccb719a5f15776249bf8f8f5c1acc27ae4682f5b71a86e00798f31'),
             ('Keep the Sigstore bundles', '1dd9aca53774fce50acbcaa443ee1d3d6ab7da4baab638c46bb3ab826fe7bc66'),
-        ],
+            ('actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02', '730e402b28453eebaefbc024ba2a50eab540dc4ef53e236e0b9f2622cf3ddb50'),
+        ]),
     },
     '.github/workflows/tui-matrix.yml': {
-        '@context': '41c7f0bd08c3760f90b11acdee4692af73d374d4fe9f0f27bf6b443fbe13af4d',
-        'tui-matrix': [
+        '@top': 'd08b877525203ac11d074645ce2bb21b15714cd9cf4dfe69d3ae5af66952f5b1',
+        'tui-matrix': ('236dc76a6f4df82212d9c83725d54976bc9c31c20a14df6fbc2e19aad66c9acd', [
+            ('actions/checkout@11d5960a326750d5838078e36cf38b85af677262', 'e2832866ea44f894dfacfeaba3d6ca66585772cf73fe123d5b5ca6d661db3bf0'),
             ('provision toolchain', '939b6777a1ec825ff39662169ba043fa9ab5510dc5a66afec0aa221b85b3edc6'),
             ('toolchain', 'c36ed61c51cfd9b8d67c57a8b97015956667781d0c696d00beab09ceb8f5d91e'),
             ('build chela-tui', 'ac31672a028b55fed741ec2d0676550f660b7dc807c0709d21081128caa8dd2f'),
             ('test chela-tui', 'bee120d81c016aa0a41bf708af8ed2c1420e1dfdcb2611528fc77915c779e5b9'),
-        ],
+        ]),
     },
 }
 RUN_PIN_MAX_DEPTH = 32  # the one depth authority: a deeper value is refused before canon() recurses
 RUN_PIN_REGEN = "re-pin in RUN_PINS under ci-change (see its Regenerate: comment)"
+WF_DIR = ".github/workflows"
 
 
 def pin_depth_ok(x):
@@ -707,71 +733,172 @@ def pin_hash(x):
         return None
 
 
+# Blank or zero-width characters whose category is a letter, mark or symbol: the combining grapheme
+# joiner, the Hangul and Khmer fillers, the Mongolian and the variation selectors, the braille blank.
+BLANK_LOOKING = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0"
+                           "\U000e0100-\U000e01ef]")
+
+
+NOT_PLAIN = re.compile(r"[^\n\t -~]")  # the only characters invisible() has to look up
+
+
 def invisible(text):
-    """The first character of a run: text a reviewer cannot see in a diff, or None."""
+    """The first character of a text a reviewer cannot see, or cannot tell from a plain space, in a diff;
+    or None. Control, format, surrogate and private-use characters, every separator but U+0020 (U+00A0,
+    U+2028, U+2029, ...) and BLANK_LOOKING; newline and tab are allowed."""
     import unicodedata
-    for ch in text:
-        if ch not in "\n\t" and unicodedata.category(ch) in ("Cc", "Cf"):
+    for ch in NOT_PLAIN.findall(text):
+        if unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Co", "Zs", "Zl", "Zp") or BLANK_LOOKING.match(ch):
             return ch
     return None
 
 
+def invisible_in(x):
+    """invisible() over every key and string value of x, or None. Iterative; a value deeper than
+    RUN_PIN_MAX_DEPTH is not entered, because pin_hash() refuses it."""
+    stack = [(x, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, str) and invisible(node):
+            return invisible(node)
+        if depth <= RUN_PIN_MAX_DEPTH and isinstance(node, dict):
+            stack.extend((v, depth + 1) for kv in node.items() for v in kv)
+        elif depth <= RUN_PIN_MAX_DEPTH and isinstance(node, list):
+            stack.extend((v, depth + 1) for v in node)
+    return None
+
+
+def pin_parts(path, doc):
+    """(top, jobs) of a workflow or composite action: together the whole of doc. jobs is None when it is
+    not a mapping. The path decides, not the content: a file directly in WF_DIR is a workflow."""
+    if not isinstance(doc, dict):
+        return {}, None
+    if os.path.dirname(path) == WF_DIR:
+        jobs = doc.get("jobs")
+        return {k: v for k, v in doc.items() if k != "jobs"}, jobs if isinstance(jobs, dict) else None
+    return {k: v for k, v in doc.items() if k != "runs"}, {"runs": doc.get("runs")}
+
+
+def job_parts(job):
+    """(the job minus its steps, [(label, step)]). A `steps` that is not a list stays in the first part."""
+    if not isinstance(job, dict) or not isinstance(job.get("steps"), list):
+        return job, []
+    labelled = []
+    for i, st in enumerate(job["steps"]):
+        names = [st.get(k) for k in ("name", "uses") if isinstance(st.get(k), str)] if isinstance(st, dict) else []
+        labelled.append((names[0] if names else f"(unnamed step {i})", st))
+    return {k: v for k, v in job.items() if k != "steps"}, labelled
+
+
+def pin_entry(path, doc):
+    """The RUN_PINS entry of one file as it is now."""
+    top, jobs = pin_parts(path, doc)
+    entry = {"@top": pin_hash(top)}
+    for jid, job in (jobs or {}).items():
+        rest, steps = job_parts(job)
+        entry[jid] = (pin_hash(rest), [(label, pin_hash(st)) for label, st in steps])
+    return entry
+
+
+def render_pins(table):
+    """RUN_PINS as source text, byte for byte as it stands in this file (--print-pins, M437)."""
+    out = ["RUN_PINS = {"]
+    for path, entry in sorted(table.items()):
+        out += [f"    {path!r}: {{", f"        '@top': {entry['@top']!r},"]
+        for jid, pin in entry.items():
+            if jid != "@top":
+                out.append(f"        {jid!r}: ({pin[0]!r}, [")
+                out += [f"            ({label!r}, {sha!r})," for label, sha in pin[1]]
+                out.append("        ]),")
+        out.append("    },")
+    return "\n".join(out + ["}"]) + "\n"
+
+
+def pin_scopes(docs):
+    """What RUN_PINS covers: every workflow but ci.yml, and every composite action."""
+    scopes = {path: doc for path, doc in composite_actions().items() if os.path.dirname(path) != WF_DIR}
+    scopes.update((path, doc) for path, doc in docs.items() if path != WF_DIR + "/ci.yml")
+    return scopes
+
+
+def invisible_problems(path, doc):
+    """G16: no key or value of a workflow or action holds an invisible character, pinned or not."""
+    found = []
+    top, jobs = pin_parts(path, doc)
+    ch = invisible_in(top)
+    if ch:
+        found.append(f"G16 {path}: a top-level key holds the invisible character U+{ord(ch):04X} (refused even when pinned)")
+    for jid, job in (jobs or {}).items():
+        rest, steps = job_parts(job)
+        ch = invisible_in([jid, rest])
+        if ch:
+            found.append(f"G16 {path} job {jid!a}: a job key holds the invisible character U+{ord(ch):04X} "
+                         "(refused even when pinned)")
+        for label, st in steps:
+            ch = invisible_in(st)
+            if ch:
+                found.append(f"G16 {path} job {jid} step {label!a}: holds the invisible character U+{ord(ch):04X} "
+                             "(refused even when pinned)")
+    return found
+
+
+def unloaded_workflows(tracked, loaded):
+    """G19: the tracked files directly in the workflow directory (any letter case) that were not loaded.
+    GitHub runs a dot-named workflow file (seen in public repositories, 2026-12-28), and glob skips it."""
+    return [f"G19 {path}: in the workflow directory but not loaded by this check (GitHub runs dot-named "
+            "workflow files too): give it a plain lower-case *.yml name" for path in sorted(tracked)
+            if os.path.dirname(path).lower() == WF_DIR and path not in loaded]
+
+
 def run_pin_problems(scopes, pins):
-    """G16 RUN_PINS: scopes maps a path to {'env', 'defaults', 'jobs'}; pins is RUN_PINS."""
+    """G16 RUN_PINS: scopes maps a path to its parsed document; pins is RUN_PINS."""
     found = []
     for path in sorted(set(pins) - set(scopes)):
         found.append(f"G16 RUN_PINS entry {path} matches no workflow (stale pin): {RUN_PIN_REGEN}")
     for path, doc in sorted(scopes.items()):
-        jobs = doc.get("jobs") if isinstance(doc, dict) else None
-        if not isinstance(jobs, dict):
+        found += invisible_problems(path, doc)
+        top, jobs = pin_parts(path, doc)
+        if jobs is None:
             found.append(f"G16 {path}: jobs is not a mapping")
             continue
         if path not in pins:
             found.append(f"G16 {path}: a workflow with no RUN_PINS entry (closed table): {RUN_PIN_REGEN}")
             continue
-        pin = pins[path]
-        ctx = {"env": doc.get("env"), "defaults": doc.get("defaults"),
-               "jobs": {jid: {k: job.get(k) for k in ("env", "defaults", "container")} if isinstance(job, dict) else job
-                        for jid, job in jobs.items()}}
-        now = pin_hash(ctx)
-        if now != pin.get("@context"):
-            found.append(f"G16 {path}: env, defaults or container changed (pinned {str(pin.get('@context'))[:8]}, "
-                         f"now {str(now)[:8]}): {RUN_PIN_REGEN}")
-        for jid in sorted(set(pin) - set(jobs) - {"@context"}):
+        pin, now = pins[path], pin_entry(path, doc)
+        if now["@top"] is None or now["@top"] != pin.get("@top"):
+            found.append(f"G16 {path}: a top-level key changed (keys now {sorted(top)}; pinned "
+                         f"{str(pin.get('@top'))[:8]}, now {str(now['@top'])[:8]}): {RUN_PIN_REGEN}")
+        for jid in sorted(set(pin) - set(jobs) - {"@top"}):
             found.append(f"G16 RUN_PINS entry {path}/{jid} matches no job (stale pin): {RUN_PIN_REGEN}")
         for jid, job in jobs.items():
-            steps = job.get("steps") if isinstance(job, dict) else None
-            runs = []
-            for st in steps if isinstance(steps, list) else []:
+            rest, steps = job_parts(job)
+            if not isinstance(job, dict):
+                found.append(f"G16 {path} job {jid}: not a mapping")
+                continue
+            if "steps" in job and not isinstance(job["steps"], list):
+                found.append(f"G16 {path} job {jid}: steps is not a list")
+            for label, st in steps:
                 if not isinstance(st, dict):
                     found.append(f"G16 {path} job {jid}: a step is not a mapping")
-                elif "run" in st:
-                    name = st.get("name")
-                    runs.append((name if isinstance(name, str) else f"(unnamed run step {len(runs)})", st))
-            for label, st in runs:
-                run = st.get("run")
-                if not isinstance(run, str):
+                elif "run" in st and not isinstance(st["run"], str):
                     found.append(f"G16 {path} job {jid} step {label!r}: run: is not a string")
-                elif invisible(run):
-                    found.append(f"G16 {path} job {jid} step {label!r}: run: holds the invisible character "
-                                 f"U+{ord(invisible(run)):04X} (refused even when pinned)")
-            want = pin.get(jid) if jid != "@context" else None
-            if want is None:
-                for label, _ in runs:
-                    found.append(f"G16 {path} job {jid} step {label!r}: a run: with no RUN_PINS entry (closed table)")
+            if jid not in pin or jid == "@top":
+                found.append(f"G16 {path} job {jid}: a job with no RUN_PINS entry (closed table; steps "
+                             f"{[label for label, _ in steps]}): {RUN_PIN_REGEN}")
                 continue
-            labels = [label for label, _ in runs]
-            if labels != [label for label, _ in want]:
-                added = [l for l in labels if l not in dict(want)]
-                gone = [l for l, _ in want if l not in labels]
-                found.append(f"G16 {path} job {jid}: run: step list changed (new {added}, missing {gone}, "
-                             f"or reordered): {RUN_PIN_REGEN}")
+            (sha, shas), (want, wants) = now[jid], pin[jid]
+            if sha is None or sha != want:
+                found.append(f"G16 {path} job {jid}: a job key other than steps changed (keys now {sorted(rest)}; "
+                             f"pinned {str(want)[:8]}, now {str(sha)[:8]}): {RUN_PIN_REGEN}")
+            labels, pinned = [label for label, _ in shas], [label for label, _ in wants]
+            if labels != pinned:
+                found.append(f"G16 {path} job {jid}: step list changed (new {[l for l in labels if l not in pinned]}, "
+                             f"missing {[l for l in pinned if l not in labels]}, or reordered): {RUN_PIN_REGEN}")
                 continue
-            for (label, st), (_, sha) in zip(runs, want):
-                now = pin_hash(st)
-                if now != sha:
-                    found.append(f"G16 {path} job {jid} step {label!r}: run: step changed (pinned {sha[:8]}, "
-                                 f"now {str(now)[:8]}): {RUN_PIN_REGEN}")
+            for (label, sha), (_, want) in zip(shas, wants):
+                if sha is None or sha != want:
+                    found.append(f"G16 {path} job {jid} step {label!r}: step changed (pinned {str(want)[:8]}, "
+                                 f"now {str(sha)[:8]}): {RUN_PIN_REGEN}")
     return found
 
 
@@ -1403,17 +1530,11 @@ def check(docs):
                     found.append(f"G16 ci.yml: {problem} (job {jid}): an unlabelled PR could change what CI runs")
     for overlap in sorted(set(RUN_DATA) & GUARDED):
         found.append(f"G16 ci.yml: {overlap} is in RUN_DATA but also in GUARDED_FILES: drop the RUN_DATA entry")
-    # G16 RUN_PINS: every run: of every other workflow and composite action is pinned (see RUN_PINS).
-    for jid, job in jobs.items():
-        for st in (job.get("steps") if isinstance(job, dict) else None) or []:
-            run = st.get("run") if isinstance(st, dict) else None
-            if isinstance(run, str) and invisible(run):
-                found.append(f"G16 ci.yml job {jid} step {str(st.get('name') or st.get('uses'))!r}: run: holds the "
-                             f"invisible character U+{ord(invisible(run)):04X} (refused even when pinned)")
-    run_scopes = {path: doc for path, doc in docs.items() if path != ".github/workflows/ci.yml"}
-    for path, action in composite_actions().items():
-        run_scopes[path] = {"jobs": {"runs": action.get("runs") if isinstance(action, dict) else None}}
-    found += run_pin_problems(run_scopes, RUN_PINS)
+    # G16 RUN_PINS: every other workflow and composite action is pinned whole (see RUN_PINS).
+    found += invisible_problems(WF_DIR + "/ci.yml", ci)
+    found += run_pin_problems(pin_scopes(docs), RUN_PINS)
+    # G19: no file of the workflow directory is left unread.
+    found += unloaded_workflows(TRACKED, docs)
     # G17: every python in every workflow run: (and composite action) is isolated.
     scopes = [(path, (doc.get("jobs") or {}).values()) for path, doc in sorted(docs.items()) if isinstance(doc, dict)]
     for path, action in sorted(composite_actions().items()):
@@ -1576,6 +1697,9 @@ try:
 except TrackedListError as err:
     print(f"RUNS-ON-SPLIT FAIL: G16 {err} (fail closed)")
     sys.exit(2)
+if sys.argv[1:] == ["--print-pins"]:
+    print(render_pins({path: pin_entry(path, doc) for path, doc in pin_scopes(docs).items()}), end="")
+    sys.exit(0)
 fails = 0
 try:
     real = check(docs)
@@ -2767,7 +2891,7 @@ else:
     fails += 1
     print("RUNS-ON-SPLIT FAIL: M376 a guarded file listed in RUN_DATA was not rejected")
 
-# #164 option A (G16 RUN_PINS): every run: of every workflow other than ci.yml is pinned, exact text.
+# #164 (G16 RUN_PINS): every workflow other than ci.yml, and every composite action, is pinned whole.
 def run_pin_row(name, edit, expect, pins=None, actions=None):
     """edit(d) changes a deep copy of every workflow; expect is a substring of a G16 line, or None
     when no G16 line may appear. pins replaces RUN_PINS, actions composite_actions(), for the row."""
@@ -2800,30 +2924,19 @@ def set_bench(name, key, value):
     return lambda d: bench_step(d, name).__setitem__(key, value)
 
 
-def repinned(edit):
-    """RUN_PINS re-pinned to whatever edit leaves in the workflows (a reviewer's re-pin)."""
+def repinned(edit, base=None):
+    """RUN_PINS (or base) re-pinned to whatever edit leaves in the workflows (a reviewer's re-pin). Only
+    workflow pins are recomputed or dropped: the pin of a composite action stays."""
     d = copy.deepcopy(docs)
     edit(d)
-    pins = copy.deepcopy(RUN_PINS)
-    for path, doc in d.items():
-        if path == CI:
-            continue
-        jobs = doc.get("jobs") or {}
-        pins[path] = {"@context": pin_hash({"env": doc.get("env"), "defaults": doc.get("defaults"),
-                                            "jobs": {j: {k: v.get(k) for k in ("env", "defaults", "container")}
-                                                     for j, v in jobs.items()}})}
-        for jid, job in jobs.items():
-            runs = [(s.get("name"), pin_hash(s)) for s in job.get("steps") or [] if "run" in s]
-            if runs:
-                pins[path][jid] = runs
-    for path in set(pins) - set(d):
-        del pins[path]
+    pins = {p: pin for p, pin in (RUN_PINS if base is None else base).items() if os.path.dirname(p) != WF_DIR}
+    pins.update((path, pin_entry(path, doc)) for path, doc in d.items() if path != CI)
     return pins
 
 
 BT, PROV, IGD = "bench tests", "provision runner", "install gate dependencies"
 CHANGED = f"G16 {BENCH} job bench step"
-LISTED = f"G16 {BENCH} job bench: run: step list changed"
+LISTED = f"G16 {BENCH} job bench: step list changed"
 # M292-M304 used to test the INDIRECTION word list (dropped): the same shapes are now rejected by the pin.
 for iname, itext in (("M292 cd", "cd ci && bash helper"), ("M293 python3 -m", "python3 -m ci.gate_helper"),
                      ("M294 find -exec", "find ci -name 'x*' -exec bash {} \\;"), ("M295 base64", "echo Y2k= | base64 -d | bash"),
@@ -2832,29 +2945,29 @@ for iname, itext in (("M292 cd", "cd ci && bash helper"), ("M293 python3 -m", "p
                      ("M301 $( )", "bash \"$(echo ci/x)\""), ("M302 a backtick", "bash `echo ci/x`"),
                      ("M303 bash -c", "bash -c 'true'"), ("M304 a heredoc", "bash <<EOF")):
     run_pin_row(f"{iname} in bench.yml's pinned bench tests run:", set_bench(BT, "run", itext + "\n"),
-                f"{CHANGED} {BT!r}: run: step changed")
+                f"{CHANGED} {BT!r}: step changed")
 run_pin_row("M377 one byte of a pinned bench.yml run: edited", lambda d: bench_step(d, PROV).__setitem__(
-    "run", bench_step(d, PROV)["run"] + "true\n"), f"{CHANGED} {PROV!r}: run: step changed")
+    "run", bench_step(d, PROV)["run"] + "true\n"), f"{CHANGED} {PROV!r}: step changed")
 run_pin_row("M378 a run: step added to bench.yml", lambda d: d[BENCH]["jobs"]["bench"]["steps"].append(
     {"name": "extra", "run": "true\n"}), f"{LISTED} (new ['extra']")
 EDIT = set_bench(BT, "run", "python3 -I -m pytest bench -q\n")
 run_pin_row("M379 the same edit re-pinned in RUN_PINS", EDIT, None, pins=repinned(EDIT))
 run_pin_row("M380 a trailing space on a line of a pinned run:", lambda d: bench_step(d, IGD).__setitem__(
-    "run", bench_step(d, IGD)["run"].replace("\n", " \n", 1)), f"{CHANGED} {IGD!r}: run: step changed")
+    "run", bench_step(d, IGD)["run"].replace("\n", " \n", 1)), f"{CHANGED} {IGD!r}: step changed")
 run_pin_row("M381 a tab in place of a space in a pinned run:", lambda d: bench_step(d, PROV).__setitem__(
-    "run", bench_step(d, PROV)["run"].replace(" ", "\t", 1)), f"{CHANGED} {PROV!r}: run: step changed")
+    "run", bench_step(d, PROV)["run"].replace(" ", "\t", 1)), f"{CHANGED} {PROV!r}: step changed")
 run_pin_row("M382 `|` read as `|-` (the final newline dropped)", lambda d: bench_step(d, IGD).__setitem__(
-    "run", bench_step(d, IGD)["run"].rstrip("\n")), f"{CHANGED} {IGD!r}: run: step changed")
+    "run", bench_step(d, IGD)["run"].rstrip("\n")), f"{CHANGED} {IGD!r}: step changed")
 mutate_load("M383 bench.yml with CRLF line endings (refused at load, never reaches the pin)",
             open(BENCH).read().replace("\n", "\r\n"), "split lines differently")
 # A CR reaches a value only through a YAML escape ("\r" in a double-quoted scalar): the loader passes it.
 CR_RUN = strict_load('run: "true\\r\\necho x\\n"\n')["run"]
 CR_EDIT = set_bench(PROV, "run", CR_RUN)
 run_pin_row("M384 a CR from a YAML \\r escape in a run:, even re-pinned", CR_EDIT,
-            f"{CHANGED} {PROV!r}: run: holds the invisible character U+000D", pins=repinned(CR_EDIT))
+            f"{CHANGED} {PROV!r}: holds the invisible character U+000D", pins=repinned(CR_EDIT))
 RLO_EDIT = set_bench(PROV, "run", "echo safe \u202e;hs.live\n")
 run_pin_row("M385 a U+202E bidi override in a run:, even re-pinned", RLO_EDIT,
-            f"{CHANGED} {PROV!r}: run: holds the invisible character U+202E", pins=repinned(RLO_EDIT))
+            f"{CHANGED} {PROV!r}: holds the invisible character U+202E", pins=repinned(RLO_EDIT))
 NEW_WF = ".github/workflows/new.yml"
 ADD_WF = lambda d: d.__setitem__(NEW_WF, {"name": "new", "on": {"push": None}, "jobs": {  # noqa: E731
     "j": {"runs-on": "ubuntu-24.04", "steps": [{"name": "s", "run": "true\n"}]}}})
@@ -2883,27 +2996,27 @@ run_pin_row("M392 a pinned job removed (stale pin)", lambda d: d[REL]["jobs"].po
 run_pin_row("M393 a pinned workflow file removed (stale pin)", lambda d: d.pop(".github/workflows/portability.yml"),
             "G16 RUN_PINS entry .github/workflows/portability.yml matches no workflow (stale pin)")
 run_pin_row("M394 BASH_ENV in a pinned step's env (the text unchanged)", set_bench(PROV, "env", {"BASH_ENV": "ci/x.sh"}),
-            f"{CHANGED} {PROV!r}: run: step changed")
+            f"{CHANGED} {PROV!r}: step changed")
 run_pin_row("M395 a pinned step's shell changed (the text unchanged)", set_bench(PROV, "shell", "python {0}"),
-            f"{CHANGED} {PROV!r}: run: step changed")
+            f"{CHANGED} {PROV!r}: step changed")
 run_pin_row("M396 a pinned step's working-directory set (the text unchanged)", set_bench(PROV, "working-directory", "ci"),
-            f"{CHANGED} {PROV!r}: run: step changed")
+            f"{CHANGED} {PROV!r}: step changed")
 run_pin_row("M397 BASH_ENV in the workflow env", lambda d: d[BENCH]["env"].__setitem__("BASH_ENV", "ci/x.sh"),
-            f"G16 {BENCH}: env, defaults or container changed")
+            f"G16 {BENCH}: a top-level key changed")
 run_pin_row("M398 a job defaults.run.shell", lambda d: d[BENCH]["jobs"]["bench"].__setitem__(
-    "defaults", {"run": {"shell": "python {0}"}}), f"G16 {BENCH}: env, defaults or container changed")
+    "defaults", {"run": {"shell": "python {0}"}}), f"G16 {BENCH} job bench: a job key other than steps changed")
 run_pin_row("M399 a job container", lambda d: d[TUI]["jobs"]["tui-matrix"].__setitem__("container", "evil:latest"),
-            f"G16 {TUI}: env, defaults or container changed")
+            f"G16 {TUI} job tui-matrix: a job key other than steps changed")
 run_pin_row("M400 a new job with a run: in a pinned workflow", lambda d: d[BENCH]["jobs"].__setitem__(
     "bench2", {"runs-on": "ubuntu-24.04", "steps": [{"name": "s", "run": "true\n"}]}),
-    f"G16 {BENCH} job bench2 step 's': a run: with no RUN_PINS entry")
+    f"G16 {BENCH} job bench2: a job with no RUN_PINS entry")
 ACTION = ".github/actions/x/action.yml"
 run_pin_row("M401 a composite action with a run: and no pin", lambda d: None,
             f"G16 {ACTION}: a workflow with no RUN_PINS entry",
             actions={ACTION: {"runs": {"using": "composite", "steps": [{"name": "s", "run": "true\n", "shell": "bash"}]}}})
 run_pin_row("M402 a run: that is not a string", set_bench(PROV, "run", ["true"]), f"{CHANGED} {PROV!r}: run: is not a string")
 run_pin_row("M403 a U+202E bidi override in a ci.yml run:", lambda d: d[CI]["jobs"][GATES_ID]["steps"].append(
-    {"name": "extra", "run": "echo \u202e\n"}), "G16 ci.yml job check-gates step 'extra': run: holds the invisible character U+202E")
+    {"name": "extra", "run": "echo \u202e\n"}), "G16 .github/workflows/ci.yml job check-gates step 'extra': holds the invisible character U+202E")
 
 
 def presentation_only():
@@ -2929,11 +3042,12 @@ else:
     run_pin_row("M404 a YAML presentation change with the same value (no normalisation needed)",
                 lambda d: d.__setitem__(BENCH, copy.deepcopy(PRES)), None)
 guard_text = open(GUARD_SCRIPT).read()
-if "ci/test-runs-on-split.sh" in GUARDED and "CI_PREFIX='.github/workflows/'" in guard_text:
-    print("RUNS-ON-SPLIT ok:   M405 RUN_PINS (this file) and every workflow file are guarded by ci-change")
+if "ci/test-runs-on-split.sh" in GUARDED and "CI_PREFIX='.github/workflows/'" in guard_text \
+        and re.search(r"^GUARDED_BASENAMES=\(.*\baction\.yml action\.yaml\)$", guard_text, re.M):
+    print("RUNS-ON-SPLIT ok:   M405 RUN_PINS (this file), every workflow and every action file are guarded by ci-change")
 else:
     fails += 1
-    print("RUNS-ON-SPLIT FAIL: M405 RUN_PINS or the workflows are not guarded by ci-change")
+    print("RUNS-ON-SPLIT FAIL: M405 RUN_PINS, the workflows or the action files are not guarded by ci-change")
 
 
 # M406 no panic: run_pin_problems on deep, short and random UTF-8 input, on a 256 KiB-stack thread.
@@ -2989,9 +3103,9 @@ else:
 
 # #622 round 1: reject rows for shapes the head already refused with no row of their own.
 run_pin_row("M407 workflow-level defaults changed", lambda d: d[BENCH].__setitem__(
-    "defaults", {"run": {"working-directory": "ci"}}), f"G16 {BENCH}: env, defaults or container changed")
+    "defaults", {"run": {"working-directory": "ci"}}), f"G16 {BENCH}: a top-level key changed")
 run_pin_row("M408 a job-level env changed", lambda d: d[BENCH]["jobs"]["bench"].__setitem__(
-    "env", {"BASH_ENV": "ci/x.sh"}), f"G16 {BENCH}: env, defaults or container changed")
+    "env", {"BASH_ENV": "ci/x.sh"}), f"G16 {BENCH} job bench: a job key other than steps changed")
 run_pin_row("M409 a step with an empty run: added", lambda d: d[BENCH]["jobs"]["bench"]["steps"].append(
     {"name": "extra", "run": ""}), f"{LISTED} (new ['extra']")
 run_pin_row("M410 a step that is not a mapping", lambda d: d[BENCH]["jobs"]["bench"]["steps"].append("true"),
@@ -3009,12 +3123,8 @@ def action_file_row(name, raw, refused=None, finding=None):
         path = os.path.join(tmp, "action.yml")
         with open(path, "wb") as handle:
             handle.write(raw)
-        runs = yaml.safe_load(raw.replace(b"\r\n", b"\n"))["runs"]
         TRACKED = saved[0] | {path}
-        RUN_PINS = {**saved[1], path: {
-            "@context": pin_hash({"env": None, "defaults": None,
-                                  "jobs": {"runs": {"env": None, "defaults": None, "container": None}}}),
-            "runs": [(st["name"], pin_hash(st)) for st in runs["steps"]]}}
+        RUN_PINS = {**saved[1], path: pin_entry(path, yaml.safe_load(raw.replace(b"\r\n", b"\n")))}
         try:
             with contextlib.redirect_stdout(said):
                 got = check(copy.deepcopy(docs))
@@ -3048,6 +3158,106 @@ action_file_row("M413 a composite action file with a scalar YAML 1.1 and 1.2 rea
 action_file_row("M414 a well-formed pinned composite action file", ACTION_OK)
 action_file_row("M415 G17 still reads a composite action file (unisolated python)",
                 ACTION_OK.replace(b"        true\n", b"        python3 -c 'x'\n"), finding="python not isolated")
+
+# #164: the whole job, the top-level keys, the uses: steps and the whole action are pinned.
+def bench_job(key, value):
+    return lambda d: d[BENCH]["jobs"]["bench"].__setitem__(key, value)
+
+
+def bench_uses(d):
+    return next(s for s in d[BENCH]["jobs"]["bench"]["steps"] if "uses" in s)
+
+
+JOB_KEY, TOP_KEY = f"G16 {BENCH} job bench: a job key other than steps changed", f"G16 {BENCH}: a top-level key changed"
+for mname, key, value in (("M416", "if", "always()"), ("M417", "continue-on-error", True), ("M418", "needs", []),
+                          ("M419", "strategy", {"fail-fast": False}), ("M420", "permissions", {"contents": "write"}),
+                          ("M421", "services", {"db": {"image": "x"}}), ("M422", "runs-on", "ubuntu-22.04"),
+                          ("M423", "outputs", {"o": "x"}), ("M424", "timeout-minutes", 359),
+                          ("M425", "concurrency", "x"), ("M426", "environment", "prod"),
+                          ("M427", "a-key-github-adds-later", "x")):
+    run_pin_row(f"{mname} bench.yml's job key {key} changed", bench_job(key, value), JOB_KEY)
+for mname, key, value in (("M428", "on", {"workflow_dispatch": None}), ("M429", "permissions", {"contents": "write"}),
+                          ("M430", "concurrency", "x"), ("M431", "name", "other")):
+    run_pin_row(f"{mname} bench.yml's top-level key {key} changed", lambda d: d[BENCH].__setitem__(key, value), TOP_KEY)
+USES = bench_uses(docs)
+USES_LABEL = USES.get("name") or USES["uses"]
+run_pin_row("M432 a uses: step's with: changed", lambda d: bench_uses(d).__setitem__("with", {"ref": "x"}),
+            f"{CHANGED} {USES_LABEL!r}: step changed")
+run_pin_row("M433 a uses: step at another ref", lambda d: bench_uses(d).__setitem__("uses", "actions/checkout@" + "0" * 40),
+            f"G16 {BENCH} job bench")
+run_pin_row("M434 a uses: step added", lambda d: d[BENCH]["jobs"]["bench"]["steps"].append(
+    {"uses": "x/y@" + "0" * 40}), f"{LISTED} (new ['x/y@{'0' * 40}']")
+run_pin_row("M435 a uses: step moved below the run: steps", lambda d: d[BENCH]["jobs"]["bench"]["steps"].append(
+    d[BENCH]["jobs"]["bench"]["steps"].pop(d[BENCH]["jobs"]["bench"]["steps"].index(bench_uses(d)))),
+    f"{LISTED} (new [], missing [], or reordered)")
+JOB_EDIT = bench_job("timeout-minutes", 359)
+run_pin_row("M436 a changed job key once re-pinned", JOB_EDIT, None, pins=repinned(JOB_EDIT))
+
+# M437: --print-pins (render_pins) gives the table of this file, byte for byte, and an action is in it.
+self_text = open("ci/test-runs-on-split.sh", encoding="utf-8").read()
+table_text = re.search(r"^RUN_PINS = \{\n.*?^\}\n", self_text, re.S | re.M).group(0)
+if render_pins({path: pin_entry(path, doc) for path, doc in pin_scopes(docs).items()}) == table_text:
+    print("RUNS-ON-SPLIT ok:   M437 --print-pins reproduces the RUN_PINS table exactly")
+else:
+    fails += 1
+    print("RUNS-ON-SPLIT FAIL: M437 --print-pins does not reproduce the RUN_PINS table (order, format or a value)")
+
+# M438-M441: a composite action, pinned whole; a workflow re-pin leaves its pin alone (M379, M387 and
+# M389b stay green once the repository has one).
+ACTION_DOC = {"name": "x", "inputs": {"i": {"default": "1"}}, "runs": {"using": "composite", "steps": [
+    {"name": "s", "run": "true\n", "shell": "bash"}, {"uses": "x/y@" + "0" * 40}]}}
+WITH_ACTION = {**RUN_PINS, ACTION: pin_entry(ACTION, ACTION_DOC)}
+
+
+def action_row(name, edit_action, expect, edit=lambda d: None):
+    doc = copy.deepcopy(ACTION_DOC)
+    edit_action(doc)
+    run_pin_row(name, edit, expect, pins=repinned(edit, WITH_ACTION), actions={**composite_actions(), ACTION: doc})
+
+
+for mname, edit in (("M379", EDIT), ("M387", ADD_WF), ("M389b", REMOVE)):
+    action_row(f"M438 {mname}'s re-pin with a pinned composite action in the tree", lambda a: None, None, edit)
+action_row("M439 a composite action's inputs changed", lambda a: a["inputs"]["i"].__setitem__("default", "2"),
+           f"G16 {ACTION}: a top-level key changed")
+action_row("M440 a composite action's runs.using changed", lambda a: a["runs"].__setitem__("using", "node20"),
+           f"G16 {ACTION} job runs: a job key other than steps changed")
+action_row("M441 a uses: step of a composite action changed", lambda a: a["runs"]["steps"][1].__setitem__("with", {"k": "v"}),
+           f"G16 {ACTION} job runs step 'x/y@{'0' * 40}': step changed")
+
+# M442, M443: an unread file in the workflow directory; a plain one, and one in a subdirectory, are fine.
+G19_BAD = [".github/workflows/.new.yml", ".github/workflows/.new.yaml", ".github/workflows/New.YML", ".GitHub/Workflows/new.yml"]
+got = unloaded_workflows(set(docs) | set(G19_BAD) | {".github/workflows", ".github/workflows/x/action.yml", "docs/.a.yml"}, docs)
+if [l.split(":")[0] for l in got] == [f"G19 {p}" for p in sorted(G19_BAD)]:
+    print("RUNS-ON-SPLIT ok:   M442 a dot-named or oddly cased workflow file is refused, no other file is")
+else:
+    fails += 1
+    print(f"RUNS-ON-SPLIT FAIL: M442 the unread workflow files are not exactly the ones refused: {got}")
+saved_tracked = TRACKED
+TRACKED = TRACKED | {G19_BAD[0]}
+try:
+    got = check(copy.deepcopy(docs))
+finally:
+    TRACKED = saved_tracked
+if any(l.startswith(f"G19 {G19_BAD[0]}") for l in got):
+    print("RUNS-ON-SPLIT ok:   M443 check() refuses a tracked dot-named workflow file")
+else:
+    fails += 1
+    print("RUNS-ON-SPLIT FAIL: M443 check() did not refuse a tracked dot-named workflow file")
+
+# M444-M446: characters a reviewer cannot tell from a space or from nothing, refused even when re-pinned.
+for code in (0x00A0, 0x2028, 0x2029, 0x2003, 0x3000, 0x2800, 0x3164, 0xFE0F, 0xE000):
+    BLANK_EDIT = set_bench(PROV, "run", f"echo a{chr(code)}b\n")
+    run_pin_row(f"M444 U+{code:04X} in a run:, even re-pinned", BLANK_EDIT,
+                f"{CHANGED} {PROV!r}: holds the invisible character U+{code:04X}", pins=repinned(BLANK_EDIT))
+IF_EDIT, TOP_EDIT = bench_job("if", "a\u00a0b"), lambda d: d[BENCH].__setitem__("run-name", "a\u2028b")
+run_pin_row("M445 U+00A0 in a job key, even re-pinned", IF_EDIT,
+            f"G16 {BENCH} job 'bench': a job key holds the invisible character U+00A0", pins=repinned(IF_EDIT))
+run_pin_row("M446 U+2028 in a top-level key, even re-pinned", TOP_EDIT,
+            f"G16 {BENCH}: a top-level key holds the invisible character U+2028", pins=repinned(TOP_EDIT))
+STEPS_EDIT = bench_job("steps", {"a": 1})
+run_pin_row("M447 a steps: that is not a list", STEPS_EDIT, JOB_KEY)
+run_pin_row("M448 a steps: that is not a list, even re-pinned", STEPS_EDIT, f"G16 {BENCH} job bench: steps is not a list",
+            pins=repinned(STEPS_EDIT))
 
 if fails:
     print(f"RUNS-ON-SPLIT FAILED: {fails} problem(s)")
