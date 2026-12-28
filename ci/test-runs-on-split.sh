@@ -87,7 +87,7 @@
 # plain `on:` is the key "on" (so `on:` plus `"on":` is a duplicate), and `074`, `off`, `1e3`, `On`,
 # an explicit tag, a timestamp or a non-string key is refused with a named error (M250-M260).
 # G18 (#164 r503.1) pins that every gate runs before the first step that compiles or runs PR code.
-# Mutations M1-M449 below prove each rule rejects what it should.
+# Mutations M1-M451 below prove each rule rejects what it should.
 # Plain `python3` (not -I: that drops the PYTHONPATH shim of ci/test-gate-dependencies.sh and a
 # user-site PyYAML), with PYTHONSAFEPATH and a first-line sys.path guard so no module is read from
 # the cwd (M274); missing PyYAML fails closed.
@@ -1594,7 +1594,19 @@ class UniqueKeyLoader(yaml.SafeLoader):
     values differ (`074`, `off`, `1e3`, `On`), an explicit tag, a type outside the 1.2 core schema (a
     timestamp) and a mapping key that is not a string (also the unhashable ones). The one exception is
     the plain key `on`, read as the string "on" as GitHub does, so `on:` and `"on":` are ONE key and
-    both together are a duplicate."""
+    both together are a duplicate.
+    #164: an alias is refused as it is parsed. No workflow here uses one, and a few lines of nested
+    aliases expand to millions of nodes in every later walk (pins, hashes, the character scan)."""
+
+    def compose_node(self, parent, index):
+        if self.check_event(yaml.events.AliasEvent):
+            event = self.peek_event()
+            target = self.anchors.get(event.anchor)
+            # A collection gets its end_mark when it is complete, so none yet: the alias is inside it.
+            kind = "a recursive alias" if target is not None and target.end_mark is None else "an alias"
+            raise yaml.composer.ComposerError(
+                None, None, f"{kind} (*{event.anchor}) is refused: write the value out", event.start_mark)
+        return super().compose_node(parent, index)
 
     def construct_object(self, node, deep=False):
         if node not in self.constructed_objects:
@@ -1643,14 +1655,6 @@ SCANNER_SPLIT = re.compile("[\r\x85\u2028\u2029]")
 DIRECTIVE = re.compile(r"^%", re.M)
 
 
-def refuse_cycles(x, path=()):
-    if isinstance(x, (dict, list)):
-        if any(x is p for p in path):
-            raise yaml.YAMLError("a recursive alias (a node that contains itself) is refused")
-        for v in (x.values() if isinstance(x, dict) else x):
-            refuse_cycles(v, path + (x,))
-
-
 def strict_load(text):
     bad = SCANNER_SPLIT.search(text)
     if bad:
@@ -1661,13 +1665,11 @@ def strict_load(text):
     loader = UniqueKeyLoader(text)
     loader.on_keys = set()
     try:
-        data = loader.get_single_data()
+        return loader.get_single_data()
     except ValueError as err:  # PyYAML's own int()/float() on a scalar like `0x_`
         raise yaml.YAMLError(f"a scalar PyYAML cannot read: {err}") from None
     finally:
         loader.dispose()
-    refuse_cycles(data)
-    return data
 
 
 def load(path):
@@ -1676,7 +1678,7 @@ def load(path):
             return strict_load(handle.read().decode("utf-8"))
     except (yaml.YAMLError, UnicodeDecodeError) as err:
         print(f"RUNS-ON-SPLIT FAIL: {path}: not loadable (duplicate key, merge key, a value YAML 1.1 and 1.2 "
-              f"read differently, or bad YAML): "
+              f"read differently, an alias, or bad YAML): "
               f"{str(err).splitlines()[0]}")
         sys.exit(2)
 
@@ -3258,6 +3260,11 @@ STEPS_EDIT = bench_job("steps", {"a": 1})
 run_pin_row("M447 a steps: that is not a list", STEPS_EDIT, JOB_KEY)
 run_pin_row("M448 a steps: that is not a list, even re-pinned", STEPS_EDIT, f"G16 {BENCH} job bench: steps is not a list",
             pins=repinned(STEPS_EDIT))
+
+# M450, M451: every alias is refused while parsing, so nested ones never reach a walk that expands them.
+mutate_load("M450 an alias that is not recursive", open(CI).read() + "x-a: &a [k]\nx-b: *a\n", "an alias (*a) is refused")
+mutate_load("M451 sixteen levels of nested aliases", open(CI).read() + "x-0: &a0 [k, k]\n"
+            + "".join(f"x-{i}: &a{i} [*a{i - 1}, *a{i - 1}]\n" for i in range(1, 17)), "an alias (*a0) is refused")
 
 if fails:
     print(f"RUNS-ON-SPLIT FAILED: {fails} problem(s)")
