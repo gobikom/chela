@@ -2899,6 +2899,25 @@ mod tests {
         assert!(joined > GENERATED / 20, "{joined}");
     }
 
+    /// chela#545: a line that reaches past the clear part is held back, though there is clear
+    /// text before it; a line that needs more than the short start tried first is shown.
+    #[test]
+    fn a_line_is_shown_only_when_a_clear_start_gives_it() {
+        let redactor = cut_redactor();
+        let words = "some plain words ".repeat(4);
+        let text = format!("{words}{}{}", &CUT_VALUE[..11], "\u{1b}[0m".repeat(300));
+        assert!(clear_of_cut(&text, 28).is_some_and(|end| end > 28 && end < words.len()));
+        let shown = preview_of(&text, true, 28, &redactor);
+        assert_eq!(shown, "(prompt too long to preview)");
+        let late = format!(
+            "start {}{}",
+            "\u{200b}".repeat(NEAR_BYTES),
+            words.repeat(20)
+        );
+        let shown = preview_of(&late, true, 28, &redactor);
+        assert!(shown.starts_with("start some plain words"), "{shown}");
+    }
+
     /// chela#545: escapes the redactor does not read (written twice) do not count either.
     #[test]
     fn the_older_measure_is_a_floor() {
