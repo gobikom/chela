@@ -2,8 +2,12 @@
 
 ## Layout
 
-- `crates/` — kernel workspace stubs (budgets: `loc-budget.toml` plus optional per-PR raises in `loc-budget.d/`, gate: `scripts/loc-gate.sh`)
-- `bench/` — benchmark runner (`run.py`), tasks, fixtures; standards in
+- `crates/` — the workspace crates (budgets: `loc-budget.toml` plus optional per-PR raises in `loc-budget.d/`, the total ceiling being the sum of the per-crate caps; gate: `scripts/loc-gate.sh`):
+  `chela` (the command line), `chela-tui` (terminal UI), `chela-kernel` (agent loop, system prompt, configuration),
+  `chela-providers` (model providers), `chela-tools` (tools), `chela-policy` (policy engine), `chela-context`
+  (sessions, usage, compaction), `chela-store` (storage), `chela-orchestrate` (session continuation,
+  supervision, orchestration), `chela-hooks` (hooks), `chela-rpc` (MCP client), `chela-transport` (stream-json wire format)
+- `bench/` — benchmark runner (`run.py`) and verifiers, see [bench/README.md](../bench/README.md); standards in
   [docs/EVAL-STANDARDS.md](EVAL-STANDARDS.md)
 - `vendor/MANIFEST.md` + `NOTICE` + `PATCHES.md` — vendored-code governance (claw-code + thclaws pins)
 - `CLAUDE.md` — chela-dev executor role for agent sessions in this repo
@@ -26,9 +30,11 @@
 
 ## Bench quickstart
 
+The repository ships no task files at present. `bench/run.py` takes them with `--tasks`:
+
 ```bash
-python3 bench/run.py --tasks bench/tasks/batch1 --max-runs 2 --harness claude-code
-# caps + sandbox are code-enforced: --max-runs/--harness required, bwrap mandatory
+python3 bench/run.py --tasks <task-file-or-dir> --max-runs 2 --harness claude-code
+# caps + sandbox are code-enforced: --tasks/--max-runs/--harness required, bwrap mandatory
 # for real harnesses (--no-sandbox is operator-only), verify runs network-off
 ```
 

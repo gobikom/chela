@@ -1,5 +1,17 @@
 # Interactive sessions
 
+## Starting a chat
+
+In a terminal, `chela` with no arguments opens the terminal UI when `chela-tui` is installed next to it, and the plain prompt (the same as `chela --interactive`) otherwise. `chela --model <name>` (or `--cwd`, `--sandbox`, `--policy`, each with a value) with no task starts the same chat. Run `chela doctor` first if you are not sure you are signed in.
+
+A chat that finds a credential and is given no `--sandbox`, `--policy`, `sandbox.preset` or other sandbox grant runs its commands under `--sandbox workspace-write` by default and says so once when it starts (see [Sandbox configuration](sandbox.md#sandbox-configuration)).
+
+When a credential is present and no sandbox is active, the policy refuses commands (`bash`) for the whole session. A chat says so once when it starts and names the option that turns them on (`--sandbox workspace-write`), or, when the default sandbox could not start, the reason.
+
+A script or a pipe is unaffected: `chela` with no arguments, or with only those options, there still prints the usage error and exits 10.
+
+## Commands
+
 `/compact [instructions]` (chela#844) summarises the conversation on demand. It runs
 between turns — a line typed mid-turn is queued until the turn ends — and it ignores the
 auto-compaction estimate, so it fires even when the automatic path would decline the

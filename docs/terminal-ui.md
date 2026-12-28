@@ -1,3 +1,88 @@
 # Terminal UI
 
-`chela-tui` takes chela's own options directly (for example `chela-tui --model <name>`), and typing `/help` in it lists its keys and commands. Typing `/` there lists the commands and the skills of the session, and ctrl+t opens a work panel in place of the input box: the sub-agents of the session with the agent definitions on one tab, the skills on another (Enter on a skill puts `/name ` in the draft, Esc closes the panel), the tasks of the work folder on a third and the configured MCP servers on a fourth. The last two are read-only snapshots that `chela-tui` reads itself with `chela tasks list --json` and `chela mcp list --json` (at most 5 seconds and 1 MiB each), so they also work in a session where `/tasks` is off and after chela exited: choosing the tab reads it, `r` reads it again, and the row above the list says how old it is. Up, Down, Home, End, PageUp and PageDown move the mark, which stays on its task or server when a read changes the rows. In these two tabs a key asks for an action on the selected row: `a` approves, `d` denies and `c` cancels a task; `e` enables, `x` disables and `t` tests a server. The panel then shows the whole command (`run chela mcp enable docs --json?`), and only a plain `y` pressed after that row is on screen runs it; any other key, a paste, an approval request, a read that no longer lists the row or lists it changed in any column as shown (for a task also in its whole reason, which names the request it waits on, though the row shows only its first 64 characters), or 30 seconds since the action key was pressed end it with nothing run. In a terminal too narrow to show the whole command, or the whole footer sentence that says where it runs (under 59 columns), the panel says so and `y` runs nothing; the 30 seconds go on meanwhile, and a terminal made wide enough within them shows the command again, with `y` counting from 300 ms after that. `a` differs in one way: it first reads the request the task waits on, with `chela tasks show <id> --json` (the limits of the other reads, one such read at a time); until the answer is there the row says `reading the request of #4` and `y` runs nothing. The question then shows that request above the command: which point asks (dispatch, accept or irreversible), the gate that asked and the reason of its rule, and for an irreversible request the action and the command. Each character of these texts is drawn or named (`⟨U+202E⟩`), and a long text goes on in the next row, set in by four cells: nothing is cut, and no row begins with a text of the request (runs of blanks in who asked and the reason are shown as one blank). Only the first row, which begins with the panel's own `approve #4?`, and the rows of the command begin at the edge. Every other row of the request (what goes on from a row, and the row of the action and its command) is plain too, and only the command that `y` runs is bold. The command under it names the request that was read, `--expect-request` with its dispatch id and, for an irreversible request, `--expect-sha` with the whole digest of its command, so chela approves only the request that was on screen and refuses when the task waits on another one by then. `y` counts only when every row of the request, every row of the command and the footer sentence are on screen whole; the panel has 6 rows, of which the question gets 5, also in a session that shows the red `⚠` row: a question that needs that row too is asked with the red text, whole, on the panel's top border in place of the tab names (a question that fits under the red row leaves it there, and so does a terminal too narrow to hold it whole on the border). A request and its command that do not fit in those rows are not asked about (`too long to show here: read it with chela tasks show 4`). There is no question either, and one row says why, when the request could not be read, when the task is not blocked on a gate request, when chela would not approve the request (`not approvable: <reason>`), and when it is a repeat (`repeat request: approve it from a shell with --repeat`): the panel never passes `--repeat` or `--all-cwd`. For `a` the 30 seconds count from the answer of that read, since the key started a read and not a question. The command is `chela tasks approve <id> --expect-request <dispatch id> [--expect-sha <digest>]`, `chela tasks deny|cancel <id> --reason "<text>"` with a fixed text (`denied from the terminal UI`, `cancelled from the terminal UI`), or `chela mcp enable|disable|test <name> --json`, started by `chela-tui` itself with the same chela program as the reads: it runs as you, outside the session's sandbox and policy, exactly as the same line typed in a shell would (`t` starts the server's configured command). `t` alone runs in `/` and not in the work folder, so that a relative path in that command does not start a file the session wrote there (an entry that sets its own `cwd`, or names a file in the work folder by its full path, still can); a server that needs the work folder may therefore fail its test here. One action runs at a time; `chela-tui` stops a chela that has not ended after 30 seconds, and after 45 seconds for `chela mcp test`, which gives a server up to 31 seconds itself (the limit is on chela: a server that `t` started can outlive a chela that was stopped at the limit or by quitting `chela-tui`). Its first line of output, or why it failed, is written to the transcript, and the tab is read again. When you quit before it ended, a row names the command and says that its result is unknown. A failure is followed by why, in chela's own words: the first line with text of what chela printed, else of its error output (of which the first 4 KiB are kept), cleaned like every other text of chela and cut to 200 characters, also on the row above a list that could not be read (`not read · r reads again · as of 3s ago · chela exit status: 1: …`, the reason last so a narrow terminal cuts it and not the way to read again; the transcript gets the whole reason, once for each new failure). A failed approve still ends in `press a to read the request again`, because the task may wait on another request by then, or chela may have recorded the approval of a task that had already moved on (`chela tasks show <id>` says which). A row whose id is not a plain word (letters, digits, `.`, `_`, `-`; at most 64; a letter or digit first) cannot be acted on from the panel. The two tabs are unavailable (`could not start chela`) when the chela program itself lives inside the work folder. The panel needs 10 terminal rows and closes when an approval request arrives.
+`chela-tui` takes chela's own options directly (for example `chela-tui --model <name>`). Typing `/help` in it lists its keys and commands. Typing `/` there lists the commands and the skills of the session.
+
+## Work panel
+
+ctrl+t opens a work panel in place of the input box. It has four tabs:
+
+1. The sub-agents of the session, with the agent definitions.
+2. The skills. Enter on a skill puts `/name ` in the draft. Esc closes the panel.
+3. The tasks of the work folder.
+4. The configured MCP servers.
+
+The panel needs 10 terminal rows and closes when an approval request arrives.
+
+### Reading tasks and servers
+
+The last two tabs are read-only snapshots that `chela-tui` reads itself with `chela tasks list --json` and `chela mcp list --json` (at most 5 seconds and 1 MiB each). So they also work in a session where `/tasks` is off and after chela exited. Choosing the tab reads it, `r` reads it again, and the row above the list says how old it is. Up, Down, Home, End, PageUp and PageDown move the mark, which stays on its task or server when a read changes the rows.
+
+## Actions on a task or server
+
+In the tasks and MCP tabs a key asks for an action on the selected row:
+
+| Tab | Keys |
+| --- | --- |
+| Tasks | `a` approves, `d` denies, `c` cancels |
+| MCP servers | `e` enables, `x` disables, `t` tests |
+
+### Confirming with `y`
+
+The panel then shows the whole command (`run chela mcp enable docs --json?`), and only a plain `y` pressed after that row is on screen runs it. The question ends with nothing run on any of these:
+
+- any other key, or a paste
+- an approval request
+- a read that no longer lists the row, or lists it changed in any column as shown (for a task also in its whole reason, which names the request it waits on, though the row shows only its first 64 characters)
+- 30 seconds since the action key was pressed
+
+In a terminal too narrow to show the whole command, or the whole footer sentence that says where it runs (under 59 columns), the panel says so and `y` runs nothing. The 30 seconds go on meanwhile. A terminal made wide enough within them shows the command again, with `y` counting from 300 ms after that.
+
+### Approving a task
+
+`a` differs in one way: it first reads the request the task waits on, with `chela tasks show <id> --json` (the limits of the other reads, one such read at a time). Until the answer is there the row says `reading the request of #4` and `y` runs nothing.
+
+The question then shows that request above the command: which point asks (dispatch, accept or irreversible), the gate that asked and the reason of its rule, and for an irreversible request the action and the command.
+
+How the request is drawn:
+
+- Each character of these texts is drawn or named (`⟨U+202E⟩`), and a long text goes on in the next row, set in by four cells. Nothing is cut, and no row begins with a text of the request (runs of blanks in who asked and the reason are shown as one blank).
+- Only the first row, which begins with the panel's own `approve #4?`, and the rows of the command begin at the edge.
+- Every other row of the request (what goes on from a row, and the row of the action and its command) is plain too, and only the command that `y` runs is bold.
+
+The command under it names the request that was read: `--expect-request` with its dispatch id, then `--expect-sha` with the whole digest of its command for an irreversible request, or `--expect-point` with the asking point otherwise. So chela approves only the request that was on screen and refuses when the task waits on another one by then.
+
+`y` counts only when every row of the request, every row of the command and the footer sentence are on screen whole. The panel has 6 rows, of which the question gets 5, also in a session that shows the red `⚠` row. A question that needs that row too is asked with the red text, whole, on the panel's top border in place of the tab names. A question that fits under the red row leaves it there, and so does a terminal too narrow to hold it whole on the border.
+
+A request and its command that do not fit in those rows are not asked about (`too long to show here: read it with chela tasks show 4`). There is no question either, and one row says why, when:
+
+- the request could not be read
+- the task is not blocked on a gate request
+- chela would not approve the request (`not approvable: <reason>`)
+- it is a repeat (`repeat request: approve it from a shell with --repeat`): the panel never passes `--repeat` or `--all-cwd`
+
+For `a` the 30 seconds count from the answer of that read, since the key started a read and not a question.
+
+## What `y` runs
+
+The command is one of:
+
+- `chela tasks approve <id> --expect-request <dispatch id>` with `--expect-sha <digest>` or `--expect-point <point>`
+- `chela tasks deny <id> --reason "denied from the terminal UI"`
+- `chela tasks cancel <id> --reason "cancelled from the terminal UI"`
+- `chela mcp enable|disable|test <name> --json`
+
+`chela-tui` starts it itself, with the same chela program as the reads. **It runs as you, outside the session's sandbox and policy,** exactly as the same line typed in a shell would (`t` starts the server's configured command).
+
+`t` alone runs in `/` and not in the work folder, so that a relative path in that command does not start a file the session wrote there. An entry that sets its own `cwd`, or names a file in the work folder by its full path, still can. A server that needs the work folder may therefore fail its test here.
+
+One action runs at a time. `chela-tui` stops a chela that has not ended after 30 seconds, and after 45 seconds for `chela mcp test`, which gives a server up to 31 seconds itself. The limit is on chela: a server that `t` started can outlive a chela that was stopped at the limit or by quitting `chela-tui`.
+
+## Results and failures
+
+The action's first line of output, or why it failed, is written to the transcript, and the tab is read again. When you quit before it ended, a row names the command and says that its result is unknown.
+
+A failure is followed by why, in chela's own words: the first line with text of what chela printed, else of its error output (of which the first 4 KiB are kept), cleaned like every other text of chela and cut to 200 characters. It is also on the row above a list that could not be read (`not read · r reads again · as of 3s ago · chela exit status: 1: …`, the reason last so a narrow terminal cuts it and not the way to read again). The transcript gets the whole reason, once for each new failure.
+
+A failed approve still ends in `press a to read the request again`, because the task may wait on another request by then, or chela may have recorded the approval of a task that had already moved on (`chela tasks show <id>` says which).
+
+A row whose id is not a plain word (letters, digits, `.`, `_`, `-`; at most 64; a letter or digit first) cannot be acted on from the panel. The two tabs run no chela, and say why in place of a result, when the chela program lives inside the work folder, has other hard links, is no longer where it was at start-up, or cannot be found (`could not start chela`).

@@ -173,7 +173,7 @@ OPTIONS:
                           reach other tmux servers, including this agent's own; the
                           'cannot type into its own pane' invariant does NOT hold while it
                           is active. Grant only a dedicated worker server you are willing
-                          to expose. Inert when Bash runs unconfined. See README.
+                          to expose. Inert when Bash runs unconfined. See docs/sandbox.md.
         --gh-token-file <path>  Grant confined Bash a GitHub token from an absolute file path
         --no-gh                Keep confined Bash logged out (default; conflicts with a token file)
         --fallback <m[,m]>    Pre-build extra /model candidates (repeatable; no agent/ models).
