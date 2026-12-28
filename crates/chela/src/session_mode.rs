@@ -37,7 +37,7 @@ use chela_transport::session_spool::session::{
 use chela_transport::session_spool::INPUT_SPOOL_MAX_BYTES;
 use chela_transport::{AckStatus, EndReason, Event, ExitCode, StreamEmitter};
 
-use crate::conversation_commands::{compact_reply, goal_code, LastPrompt};
+use crate::conversation_commands::{compact_reply, goal_code, Retry};
 use crate::orchestrate_repl::say_coded;
 use crate::{build_runtime_with_emitter, AttachOptions, CommonOptions, OutputFormat};
 
@@ -994,7 +994,7 @@ fn run_framed_loop(
     }));
     // chela#758: the observer fills it per response; each turn_end and process_end drains it.
     let usage_ledger = bundle.usage_ledger.clone();
-    let mut last_prompt = LastPrompt::default();
+    let mut last_failed = Retry::default();
     let runtime = &mut bundle.runtime;
     let restored = crate::restored_unknown(&runtime.spend());
     let mut orchestrate_runs = crate::orchestrate_repl::Runs::new(orchestrate_restricted);
@@ -1131,7 +1131,7 @@ fn run_framed_loop(
                 let retry = frame.kind == FrameKind::Command && frame.payload["name"] == "retry";
                 let mut nothing_to_retry = None;
                 if retry {
-                    match last_prompt.retry() {
+                    match last_failed.prompt() {
                         Ok((payload, state)) => {
                             // The plain chat did it when it archived the failed task.
                             runtime.reset_task_budget();
@@ -1140,7 +1140,7 @@ fn run_framed_loop(
                             }
                             (frame.kind, frame.payload) = (FrameKind::Prompt, payload);
                         }
-                        Err([message, _]) => nothing_to_retry = Some(message),
+                        Err(message) => nothing_to_retry = Some(message),
                     }
                 }
                 let field = |name: &str| {
@@ -1309,7 +1309,7 @@ fn run_framed_loop(
                         },
                     };
                     if let Some((code, message)) = refusal {
-                        last_prompt.refused |= !retry;
+                        last_failed.refused |= !retry;
                         demux.set_turn_running(false);
                         emitter.emit_lossy(&Event::Error {
                             code: code.to_string(),
@@ -1357,7 +1357,7 @@ fn run_framed_loop(
                             runtime.set_attachment_block(block.text);
                         }
                         Err(refusal) => {
-                            last_prompt.refused |= !retry;
+                            last_failed.refused |= !retry;
                             demux.set_turn_running(false);
                             emitter.emit_lossy(&Event::Error {
                                 code: "attachment_refused".to_string(),
@@ -1415,9 +1415,7 @@ fn run_framed_loop(
                         errno: note.errno,
                     });
                 }
-                let undone = runtime.take_rolled_back_task();
-                let tasks = [runtime.task_state(), undone.as_ref()];
-                last_prompt.ended(&frame.payload, &result, tasks);
+                last_failed.turn_ended(&frame.payload, &result, runtime);
                 finish_turn(&emitter, &result, usage_ledger.end_turn());
                 if let Some(end) = terminal_condition(&emitter, signals, &session_dir, last_work) {
                     break 'session end;

@@ -93,6 +93,12 @@ started before you work on it, then done or failed. Only an approved step, or on
 user asked to retry, can start.";
 /// Step notes listed per drain; the rest are counted (plan §Notes rule 3).
 const MAX_NOTES: usize = 8;
+const NOTE_HEAD: &str = "[plan] ";
+const PLAN_CANCELLED: &str = ": the user cancelled the plan; stop executing its steps.";
+const STEP_RETRY: &str = ": the user asked to retry it.";
+const STEP_CANCELLED: &str = ": the user cancelled this step.";
+const NOTES_OVER: &str = " further step decisions are not listed; call plan_step only for steps \
+    you still intend to run.";
 
 #[must_use]
 pub fn plan_step_schema() -> serde_json::Value {
@@ -128,17 +134,15 @@ pub fn render_notes(notes: &[PlanNote]) -> Option<String> {
     for note in notes {
         let plan = note.plan_id.as_str();
         match &note.step_id {
-            None => lines.push(format!(
-                "[plan] {plan}: the user cancelled the plan; stop executing its steps."
-            )),
+            None => lines.push(format!("{NOTE_HEAD}{plan}{PLAN_CANCELLED}")),
             Some(step) if listed < MAX_NOTES => {
                 listed += 1;
                 let what = if note.retry {
-                    "asked to retry it"
+                    STEP_RETRY
                 } else {
-                    "cancelled this step"
+                    STEP_CANCELLED
                 };
-                lines.push(format!("[plan] {plan} step {step}: the user {what}."));
+                lines.push(format!("{NOTE_HEAD}{plan} step {step}{what}"));
             }
             Some(_) => match over.iter_mut().find(|(id, _)| *id == plan) {
                 Some((_, count)) => *count += 1,
@@ -147,13 +151,30 @@ pub fn render_notes(notes: &[PlanNote]) -> Option<String> {
         }
     }
     for (plan, count) in over {
-        lines.push(format!("[plan] {plan}: {count} further step decisions are not listed; call plan_step only for steps you still intend to run."));
+        lines.push(format!("{NOTE_HEAD}{plan}: {count}{NOTES_OVER}"));
         let _ = writeln!(
             chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
             "chela: {count} plan note(s) of {plan} over the cap of {MAX_NOTES}"
         );
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// What follows the leading paragraph of `prompt` when every line of it is a note that
+/// [`render_notes`] writes; otherwise `prompt`.
+pub(crate) fn after_notes(prompt: &str) -> &str {
+    let is_note = |line: &str| {
+        line.strip_prefix(NOTE_HEAD).is_some_and(|note| {
+            note.ends_with(PLAN_CANCELLED)
+                || note.ends_with(NOTES_OVER)
+                || (note.contains(" step ")
+                    && (note.ends_with(STEP_RETRY) || note.ends_with(STEP_CANCELLED)))
+        })
+    };
+    match prompt.split_once("\n\n") {
+        Some((head, rest)) if head.split('\n').all(is_note) => rest,
+        _ => prompt,
+    }
 }
 
 /// The tool result the model sees for a step report, and whether it is an error.

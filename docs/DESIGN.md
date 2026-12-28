@@ -1169,18 +1169,18 @@ resume(session_id) -> session                           # reattach from SQLite s
     (the goal was not changed), `failed` (also a goal that cannot be stored), `nothing_to_compact`, `interrupted` or `blocked` (a PreCompact
     hook or an unreadable goal); no other reply has one. A turn counts as running while `compact`
     works, so an `interrupt` cancels it and leaves the history; one that comes later is refused
-    `no_turn_running`. A provider or billing error is the plain REPL's `credits_exhausted` `error`
-    event, then the reply with `failed` and no lines. `retry` becomes a prompt before any check of a
-    prompt runs, so it skips none, and resets the task budget as the end of a task does. This loop
-    never archives a task; it remembers how the last prompt ended instead. A failed or
-    interrupted prompt with a task goal gives the plain REPL's `[RETRY]` text, also for a goal that
-    it set and the kernel rolled back; a goal that had ended before is not its own, and one set
-    again with the same text and criteria counts as that goal. A prompt that billing refused before
-    it set a goal is sent again whole, with its skill and attachments. After a
-    success there is nothing to retry (the plain REPL would still look further back), nor after a
-    prompt that was refused for its skill or an attachment. A transient error and a skipped duplicate
-    change nothing, and a resumed session remembers no prompt. With nothing to retry the answer is the
-    `error` event `retry_failed` alone; its text can differ from the plain REPL's.
+    `no_turn_running`. A billing error is the plain REPL's `credits_exhausted` `error` event, then
+    the reply with `failed` and no lines; after another provider error the oldest messages are
+    dropped without a summary and the code is `ok`. `retry` becomes a prompt before any check of a
+    prompt runs, so it skips none, and resets the task budget as the end of a task does in the plain
+    REPL. A task ends where the plain REPL ends it and the same rule picks
+    the task to resume, but this loop never archives one: the session keeps the state, marked as
+    ended, and the model still sees it. Three things differ from the plain REPL. A prompt that
+    billing refused before it set a goal is sent again whole, also after a transient error or a
+    skipped duplicate. After a prompt that was refused for its skill or an attachment there is
+    nothing to retry until another prompt runs. The mark is not saved, so a resumed session takes
+    its saved goal as open. With nothing to retry the answer is the `error` event `retry_failed`
+    alone.
     **`--allow-set-model`** (framed interactive input only, else a usage error): accepts
     `set_model` without the approval channel, and no other frame that needs the channel. It
     changes no policy, sandbox or approval tier and is not passed to sub-agents. The frame MAC

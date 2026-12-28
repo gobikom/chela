@@ -267,6 +267,8 @@ pub struct TaskState {
     pub phase: TaskPhase,
     pub phase_step: Option<u32>,
     pub phase_total: Option<u32>,
+    /// chela#609: the task has ended in a session that keeps its state. Not saved.
+    pub ended: bool,
 }
 
 impl TaskState {
@@ -281,6 +283,7 @@ impl TaskState {
             phase: TaskPhase::Planning,
             phase_step: None,
             phase_total: None,
+            ended: false,
         }
     }
 
@@ -677,6 +680,23 @@ impl ConversationMessage {
         JsonValue::Object(object)
     }
 
+    /// One message as the session store keeps it, for display: a block of a type this version
+    /// does not know (a newer chela wrote it) is left out, not an error.
+    pub fn from_stored(json: &str) -> Result<Self, SessionError> {
+        let known = |block: &JsonValue| {
+            let kind = block.as_object().and_then(|b| b.get("type"));
+            kind.and_then(JsonValue::as_str)
+                .is_none_or(|kind| ["text", "reasoning", "tool_use", "tool_result"].contains(&kind))
+        };
+        let mut value = JsonValue::parse(json)?;
+        if let JsonValue::Object(message) = &mut value {
+            if let Some(JsonValue::Array(blocks)) = message.get_mut("blocks") {
+                blocks.retain(known);
+            }
+        }
+        Self::from_json(&value)
+    }
+
     pub(crate) fn from_json(value: &JsonValue) -> Result<Self, SessionError> {
         let object = value
             .as_object()
@@ -1045,6 +1065,7 @@ pub fn task_state_from_json(value: &JsonValue) -> Result<TaskState, SessionError
         phase,
         phase_step,
         phase_total,
+        ended: false,
     })
 }
 
@@ -1362,6 +1383,7 @@ mod tests {
             phase: super::TaskPhase::Verifying,
             phase_step: None,
             phase_total: None,
+            ended: false,
         });
 
         let nanos = SystemTime::now()
@@ -1386,6 +1408,7 @@ mod tests {
             phase: super::TaskPhase::Executing,
             phase_step: Some(3),
             phase_total: Some(8),
+            ended: false,
         });
 
         let nanos = SystemTime::now()
