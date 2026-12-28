@@ -173,6 +173,9 @@ pub struct ConversationMessage {
     /// chela#1388 P2: the mail rows this injected message was rendered from (provenance). Set
     /// only by [`ConversationMessage::injected_mail`]; the store acks and reconciles by it.
     pub mail_ids: Vec<i64>,
+    /// chela#673: distinct names of the tools an `agent/` turn called through the bridge, on
+    /// that turn's assistant message. Names only: inputs and results are never recorded here.
+    pub bridge_tools: Vec<String>,
 }
 
 /// Status of one acceptance criterion in a [`TaskState`].
@@ -468,6 +471,7 @@ impl ConversationMessage {
             usage: None,
             origin: MessageOrigin::Prompt,
             mail_ids: Vec::new(),
+            bridge_tools: Vec::new(),
         }
     }
 
@@ -499,6 +503,7 @@ impl ConversationMessage {
             usage: None,
             origin: MessageOrigin::Prompt,
             mail_ids: Vec::new(),
+            bridge_tools: Vec::new(),
         }
     }
 
@@ -511,6 +516,7 @@ impl ConversationMessage {
             usage: None,
             origin: MessageOrigin::Prompt,
             mail_ids: Vec::new(),
+            bridge_tools: Vec::new(),
         }
     }
 
@@ -523,6 +529,7 @@ impl ConversationMessage {
             usage,
             origin: MessageOrigin::Prompt,
             mail_ids: Vec::new(),
+            bridge_tools: Vec::new(),
         }
     }
 
@@ -547,6 +554,7 @@ impl ConversationMessage {
             usage: None,
             origin: MessageOrigin::Prompt,
             mail_ids: Vec::new(),
+            bridge_tools: Vec::new(),
         }
     }
 
@@ -637,6 +645,13 @@ impl ConversationMessage {
             let ids = self.mail_ids.iter().map(|id| JsonValue::Number(*id));
             object.insert("mail_ids".to_string(), JsonValue::Array(ids.collect()));
         }
+        if !self.bridge_tools.is_empty() {
+            let names = self.bridge_tools.iter().cloned().map(JsonValue::String);
+            object.insert(
+                "bridge_tools".to_string(),
+                JsonValue::Array(names.collect()),
+            );
+        }
         JsonValue::Object(object)
     }
 
@@ -686,6 +701,17 @@ impl ConversationMessage {
             .and_then(JsonValue::as_array)
             .map(|ids| ids.iter().filter_map(JsonValue::as_i64).collect())
             .unwrap_or_default();
+        // Lenient too: a session saved before chela#673 has none.
+        let bridge_tools: Vec<String> = object
+            .get("bridge_tools")
+            .and_then(JsonValue::as_array)
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(|name| name.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(Self {
             id,
             role,
@@ -693,6 +719,7 @@ impl ConversationMessage {
             usage,
             origin,
             mail_ids,
+            bridge_tools,
         })
     }
 }
@@ -1150,6 +1177,7 @@ mod tests {
                 }],
                 usage: None,
                 mail_ids: Vec::new(),
+                bridge_tools: Vec::new(),
             }],
         );
 
@@ -1206,6 +1234,22 @@ mod tests {
                 .origin,
             MessageOrigin::Prompt
         );
+    }
+
+    /// chela#673: the names survive a save and load; without any, a row is as it was before.
+    #[test]
+    fn bridge_tools_round_trip_and_older_rows_load_without_them() {
+        let mut message = ConversationMessage::assistant(vec![ContentBlock::Text {
+            text: "done".to_string(),
+        }]);
+        let older = message.to_json();
+        assert!(!older.render().contains("bridge_tools"));
+        let loaded = ConversationMessage::from_json(&older).expect("older row");
+        assert!(loaded.bridge_tools.is_empty());
+
+        message.bridge_tools = vec!["write_file".to_string(), "bash".to_string()];
+        let loaded = ConversationMessage::from_json(&message.to_json()).expect("row");
+        assert_eq!(loaded, message);
     }
 
     /// chela#1388 P2: `mail_ids` round-trips as `"mail_ids":[…]` beside `"origin":"injected"`.

@@ -855,6 +855,7 @@ mod tests {
         // Block-level, not message-level: an assistant turn can carry text beside a
         // result, and dropping the text with it would lose content for no reason.
         let mut messages = vec![ConversationMessage {
+            bridge_tools: Vec::new(),
             id: 1,
             origin: crate::session::MessageOrigin::Prompt,
             mail_ids: Vec::new(),

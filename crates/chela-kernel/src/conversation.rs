@@ -85,7 +85,9 @@ pub enum AssistantEvent {
     },
     MessageStop,
     /// Tool call already executed by a subprocess (agent/ mode).
-    /// Telemetry only — must NOT become ContentBlock::ToolUse.
+    /// Telemetry only — must NOT become ContentBlock::ToolUse in the session: the executor
+    /// would run it again, and no result exists to pair it with. Only the tool's name is kept
+    /// (`ConversationMessage::bridge_tools`, chela#673).
     SubprocessToolCall {
         name: String,
         input: String,
@@ -2916,6 +2918,14 @@ impl TurnSummary {
 /// Known fields for report_phase input validation. Fields outside this
 /// set are rejected to match the tool schema's `additionalProperties: false`.
 const REPORT_PHASE_KNOWN_FIELDS: &[&str] = &["phase", "step", "total", "label", "mark_ac"];
+
+/// The tool-name shape the direct providers accept.
+fn is_wire_tool_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
 
 /// Strip an MCP bridge prefix (`mcp__<server>__`) to get the bare tool name.
 /// In bridge mode, subprocess tools arrive as e.g. `mcp__chela__report_phase`;
@@ -7649,6 +7659,7 @@ where
                 let mut usage = None;
                 let mut cost_tail = None;
                 let mut calls = Vec::new();
+                let mut bridge_tools: Vec<String> = Vec::new();
 
                 for event in &outcome.events {
                     match event {
@@ -7669,6 +7680,11 @@ where
                             // In bridge mode, tool names arrive MCP-prefixed
                             // (e.g. mcp__chela__report_phase) — strip to match.
                             let bare = strip_mcp_prefix(name);
+                            // chela#673: the name comes from the model. Keep only one a
+                            // provider accepts in history, so it cannot fail a later request.
+                            if is_wire_tool_name(bare) && !bridge_tools.iter().any(|n| n == bare) {
+                                bridge_tools.push(bare.to_owned());
+                            }
                             if bare == "report_phase" {
                                 self.handle_report_phase(input);
                             } else if bare == "skill" {
@@ -7741,7 +7757,8 @@ where
                 // chela#1126: a truncated stream's warning is an in-band `ProviderWarning`
                 // event (agent_sdk), already delivered by the loop above for both branches.
 
-                let assistant_message = ConversationMessage::assistant(blocks);
+                let mut assistant_message = ConversationMessage::assistant(blocks);
+                assistant_message.bridge_tools = bridge_tools;
                 self.session.push(assistant_message.clone());
                 assistant_messages.push(assistant_message);
                 break;
@@ -13131,6 +13148,7 @@ mod tests {
         let session = Session::with_messages(
             1,
             vec![ConversationMessage {
+                bridge_tools: Vec::new(),
                 id: 1,
                 origin: chela_context::MessageOrigin::Prompt,
                 mail_ids: Vec::new(),
@@ -17037,6 +17055,7 @@ mod tests {
         Session::with_messages(
             1,
             vec![ConversationMessage {
+                bridge_tools: Vec::new(),
                 id: 1,
                 origin: chela_context::MessageOrigin::Prompt,
                 mail_ids: Vec::new(),
@@ -17771,6 +17790,42 @@ mod tests {
                 },
                 ObserverCall::Text("b".to_string()),
             ]
+        );
+    }
+
+    /// chela#673: an `agent/` turn keeps the names of the tools it called, once each and
+    /// without the bridge prefix, and nothing else of the calls.
+    #[test]
+    fn subprocess_turn_keeps_only_the_names_of_its_tools() {
+        let call = |name: &str| AssistantEvent::SubprocessToolCall {
+            name: name.to_string(),
+            input: r#"{"command":"cat private.txt"}"#.to_string(),
+        };
+        let long = "x".repeat(65);
+        let events = vec![
+            call("mcp__chela__write_file"),
+            call("mcp__chela__bash"),
+            call("mcp__chela__bash"),
+            call("not a tool name"),
+            call(&long),
+            call(""),
+            AssistantEvent::TextDelta("done".to_string()),
+            AssistantEvent::MessageStop,
+        ];
+        let (mut runtime, _observer) = subprocess_runtime(events);
+        let summary = runtime.run_turn("test").expect("turn");
+
+        let saved = runtime.session().messages.last().expect("answer");
+        assert_eq!(saved.bridge_tools, ["write_file", "bash"]);
+        assert_eq!(
+            saved.blocks,
+            [ContentBlock::Text {
+                text: "done".to_string()
+            }]
+        );
+        assert_eq!(
+            summary.assistant_messages[0].bridge_tools,
+            saved.bridge_tools
         );
     }
 
@@ -23798,6 +23853,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
         fn done_summary_returns_some_when_done_tool_present() {
             let summary = TurnSummary {
                 assistant_messages: vec![ConversationMessage {
+                    bridge_tools: Vec::new(),
                     id: 1,
                     origin: chela_context::MessageOrigin::Prompt,
                     mail_ids: Vec::new(),
@@ -23822,6 +23878,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
         fn done_summary_returns_none_when_no_done_tool() {
             let summary = TurnSummary {
                 assistant_messages: vec![ConversationMessage {
+                    bridge_tools: Vec::new(),
                     id: 1,
                     origin: chela_context::MessageOrigin::Prompt,
                     mail_ids: Vec::new(),

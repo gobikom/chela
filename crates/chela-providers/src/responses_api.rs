@@ -1192,6 +1192,7 @@ mod tests {
 
     fn message(role: MessageRole, blocks: Vec<ContentBlock>) -> ConversationMessage {
         ConversationMessage {
+            bridge_tools: Vec::new(),
             id: 0,
             origin: chela_context::MessageOrigin::Prompt,
             mail_ids: Vec::new(),

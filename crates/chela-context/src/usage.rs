@@ -1541,6 +1541,7 @@ mod tests {
         let session = Session::with_messages(
             1,
             vec![ConversationMessage {
+                bridge_tools: Vec::new(),
                 id: 1,
                 origin: crate::session::MessageOrigin::Prompt,
                 mail_ids: Vec::new(),
