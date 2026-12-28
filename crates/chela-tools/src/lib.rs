@@ -4478,7 +4478,6 @@ fn map_provider_error_for_model(error: chela_providers::ApiError, model: &str) -
         return RuntimeError::credits_exhausted(
             chela_providers::provider_name_for_model(model),
             model,
-            "credit balance is too low",
         );
     }
     map_provider_error(error)
