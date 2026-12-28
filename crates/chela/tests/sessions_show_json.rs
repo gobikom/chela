@@ -616,6 +616,10 @@ fn a_block_cut_by_compaction_is_not_the_users_words() {
     let whole = framed("", false, &["shown"]);
     let open = whole[..whole.find("shown").unwrap()].to_string();
     assert_eq!(shown_of(vec![Msg::user_text(&open)]), [open.trim_end()]);
+    // Nor does a line that only looks like the notice count as one.
+    let like =
+        format!("{open}\n\n[...truncated by chela: content exceeded the whole token budget]");
+    assert_eq!(shown_of(vec![Msg::user_text(&like)]), [like.as_str()]);
 }
 
 #[test]
