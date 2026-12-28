@@ -191,7 +191,8 @@ options, a source of `parallel` that is standard input next to sources on the co
 source that holds only blanks, two counts together, a list several commands write in a group, and
 a NUL that a `printf` format writes as digits. In the other direction, some long but honest
 commands stay refused: what they cost to read is over the work budget (a list of tens of kilobytes
-for a replace string in a shell script), or a launcher has more than 64 options of its own.
+for a replace string in a shell script, or a command with hundreds of options behind `xcrun` or
+another launcher, sooner when a word holds `IFS`), or a launcher has more than 64 options of its own.
 
 ### 4.4 Display-only invariants (BUX-4, chela#567 #759)
 
