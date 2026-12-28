@@ -38,11 +38,17 @@ fn is_word(b: u8) -> bool {
 }
 
 /// Whether a word may start at `i`: not after a word character, but a JSON-escaped break or
-/// tab (`\n`, `\r`, `\t` as text) before it is a boundary (chela#67).
+/// tab (`\n`, `\r`, `\t` as text) before it is a boundary (chela#67), and so is a colour code,
+/// with its ESC or as the `[31m` that `sanitize` leaves of one (chela#52).
 fn word_start(b: &[u8], i: usize) -> bool {
     i == 0
         || !is_word(b[i - 1])
         || i >= 2 && b[i - 2] == b'\\' && matches!(b[i - 1], b'n' | b'r' | b't')
+        || b[i - 1].is_ascii_alphabetic() && {
+            let params = |c: &&u8| matches!(c, b'0'..=b'?');
+            let n = b[..i - 1].iter().rev().take_while(params).count();
+            b[..i - 1 - n].last() == Some(&b'[')
+        }
 }
 
 /// chela#54: the length of the run of whole `[REDACTED:<label>]` markers at `at`, 0 when none
@@ -537,6 +543,9 @@ mod tests {
             "\u{b}",
             "\u{2028}",
             "\u{2029}",
+            "\u{1b}[31m",
+            "[0m",
+            "sk-ant-Zq8Zq8Zq8Zq8Zq8Zq8Zq8Zq8",
             "\u{85}",
         ];
         for _ in 0..4000 {
@@ -560,6 +569,32 @@ mod tests {
                     "new shows what legacy hides: {text:?} -> {old:?} / {new:?}"
                 );
             }
+        }
+    }
+
+    /// chela#52: a key or a header right after a colour code is masked, with the ESC and as
+    /// `sanitize` leaves it.
+    #[test]
+    fn a_key_after_a_colour_code_is_masked() {
+        let v = "Zq8".repeat(8);
+        for code in ["[31m", "[m", "[1;38:5:196m", "[?25l", "[2K"] {
+            for esc in ["", "\u{1b}"] {
+                for key in [
+                    format!("sk-ant-{v}"),
+                    format!("x-api-key: {v}"),
+                    format!("Bearer {v}"),
+                ] {
+                    let out = scrub(&format!("see {esc}{code}{key} end"));
+                    assert!(!out.contains(&v), "{esc:?}{code}{key} -> {out}");
+                    assert!(out.starts_with(&format!("see {esc}{code}")), "{out}");
+                    assert!(out.contains("[REDACTED:"), "{out}");
+                }
+            }
+        }
+        // A letter that ends a word, a list or a range is still not a boundary.
+        for glued in ["m", "31m", "a[1]m", "[x1m", "(31m"] {
+            let text = format!("{glued}sk-ant-{v}");
+            assert_eq!(scrub(&text), text);
         }
     }
 

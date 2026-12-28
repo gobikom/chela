@@ -96,6 +96,7 @@ Under `--policy allow-all` commands run on your account without the sandbox unle
 - A plan that waits for your answer is shown the same way: `y` accepts all its steps, `n` or `d` rejects it. You cannot edit a plan here.
 - Esc does not close a request, because chela is waiting for the answer: press `y` or `a` to allow, `n` or `d` to deny, or ctrl+c to stop the turn.
 - The option belongs to the terminal UI. With `--plain` or without a terminal it is ignored and a line says so.
+- Known limit: for a moment at the start of a session, before chela protects its own process, a program that already runs under your account may be able to read the session's key. The session's own commands start later and cannot.
 
 Need a reminder of a command or flag later? `chela help` prints a short page and `chela help <topic>` one section (`commands`, `options`, `auth`, `tools`, `exit-codes`, `login-json`, `all`).
 
