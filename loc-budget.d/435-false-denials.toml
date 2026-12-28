@@ -1,0 +1,13 @@
+# chela#435 (credential command check, loc_bump): ordinary commands the check refused by mistake, and a panic in the
+# reader of a parallel list. Each command that is now allowed is proved harmless by the structure of its words: an xargs
+# that is the whole command and only prints its list, a certificate check turned on, a git config look-up, and a debug
+# option followed by a file name. The git proofs hold only for a git call that stands in the text of the check itself
+# with git as its first word, and only when the whole text has simple syntax (no expansion, substitution, parenthesis,
+# backslash, comment, odd character, alias or function), so the shell sees the same call. The xargs proof needs that
+# syntax too. Two forms main let through by mistake are refused: a look-up that a later or unread option takes back, and
+# the command after an option of xargs that takes no word of its own. The options of a list are looked up once.
+# The check runs before every bash call inside the policy chain, so it cannot move to an MCP server.
+# Measured with scripts/loc-gate.sh on main a30f931e plus this change: chela-policy 12445 to 12626,
+# total 146809 to 146990.
+[budgets]
+chela-policy = 181
