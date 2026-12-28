@@ -10096,25 +10096,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // that hides earlier unknown cost. Restored PRICED USD is deliberately not re-added:
     // the process that spent it already reported it at its own end. `process_end` counts
     // this process alone, so the two differ by the restored unknown calls by design.
-    let restored = runtime.spend();
-    let restored = UsageTotals {
-        calls: restored
-            .usage_missing_calls
-            .saturating_add(restored.unpriced_calls),
-        usage_missing_calls: restored.usage_missing_calls,
-        unpriced_calls: restored.unpriced_calls,
-        ..UsageTotals::default()
-    };
-    let session_spend = move |renderer: &mut TextRenderer, (usage, cost): TurnSpend| {
-        renderer.set_session_spend(cost, usage.as_ref());
-        if restored.calls > 0 {
-            renderer.add_turn_cost(None, Some(&restored));
-        }
-    };
+    let restored = restored_unknown(&runtime.spend());
     let render_end = |text_renderer: &Option<Arc<Mutex<TextRenderer>>>| {
         if let Some(ref renderer) = text_renderer {
             let mut renderer = lock_renderer(renderer);
-            session_spend(&mut renderer, end_ledger.process());
+            session_spend(&mut renderer, end_ledger.process(), &restored);
             renderer.render_session_end();
         }
     };
@@ -10576,98 +10562,26 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             }
             continue;
         }
-        // chela#281: `/orchestrate` starts, lists and stops detached batches; human lines only.
-        if let Some(arg) = orchestrate_repl::command_line(trimmed, wake_source.is_some()) {
-            let reply = orchestrate_runs.command(arg, &secret_redactor);
-            let sink = reply_json.then_some(&emitter);
-            orchestrate_repl::say(&secret_redactor, sink, "orchestrate", &reply);
-            if let Some(ref renderer) = text_renderer {
-                lock_renderer(renderer).render_prompt_block();
-            }
-            continue;
-        }
-        // chela#281 PR-281b: `/tasks <args>` runs `chela tasks <args>` (bounded) and shows it.
-        if let Some(arg) = orchestrate_repl::tasks_arg(trimmed, wake_source.is_some()) {
-            let reply = orchestrate_runs.tasks(arg);
-            let sink = reply_json.then_some(&emitter);
-            orchestrate_repl::say(&secret_redactor, sink, "tasks", &reply);
-            if let Some(ref renderer) = text_renderer {
-                lock_renderer(renderer).render_prompt_block();
-            }
-            continue;
-        }
-        // chela#463: with no text renderer (stream-json) these four reply as `command_reply`.
-        let reply = |command: &str, text: &str| {
-            orchestrate_repl::say(&secret_redactor, Some(&emitter), command, text);
+        let mut commands = ChatCommands {
+            runs: &mut orchestrate_runs,
+            redactor: &secret_redactor,
+            emitter: &emitter,
+            renderer: text_renderer.as_ref(),
+            ledger: &usage_ledger,
+            restored: &restored,
+            model: &model_for_pricing,
+            subscription: is_agent_model,
+            policy: status_policy,
+            context_gauge: &context_gauge,
+            skills: &skill_summaries,
+            mcp_servers: mcp_server_count,
+            background: &background_view,
         };
-        let status_note = no_argument_note(trimmed, "/status");
-        if trimmed == "/status" || status_note.is_some() {
-            if let (Some(note), Some(renderer)) = (&status_note, &text_renderer) {
-                lock_renderer(renderer).write_line(note);
-            }
+        if commands.run(trimmed, wake_source.is_some()) {
             if let Some(ref renderer) = text_renderer {
-                session_spend(&mut lock_renderer(renderer), usage_ledger.process());
-                lock_renderer(renderer).render_status();
                 lock_renderer(renderer).render_prompt_block();
-            } else {
-                let facts = StatusFacts {
-                    model: &model_for_pricing,
-                    subscription: is_agent_model,
-                    policy: status_policy,
-                    cost: session_cost(usage_ledger.process(), &restored),
-                    context_pct: context_gauge.load(Ordering::Relaxed),
-                    skills: skill_summaries.len(),
-                    mcp_servers: mcp_server_count,
-                };
-                let text = status_reply(&facts);
-                let note = status_note.map_or(String::new(), |note| format!("{note}\n"));
-                reply("status", &format!("{note}{text}"));
             }
             continue;
-        }
-        let bg_note = no_argument_note(trimmed, "/bg");
-        if trimmed == "/bg" || bg_note.is_some() {
-            if let Some(ref renderer) = text_renderer {
-                if let Some(note) = &bg_note {
-                    lock_renderer(renderer).write_line(note);
-                }
-                lock_renderer(renderer).render_bg_list();
-                lock_renderer(renderer).render_prompt_block();
-            } else {
-                let note = bg_note.map_or(String::new(), |note| format!("{note}\n"));
-                reply("bg", &format!("{note}{}", bg_reply(&background_view)));
-            }
-            continue;
-        }
-        if trimmed == "/skills" || trimmed == "/" {
-            if let Some(ref renderer) = text_renderer {
-                let shown = shown_skills(&secret_redactor, &skill_summaries);
-                lock_renderer(renderer).render_skill_list(&shown, None);
-                lock_renderer(renderer).render_prompt_block();
-            } else {
-                reply(
-                    "skills",
-                    &skills_reply(&secret_redactor, &skill_summaries, None),
-                );
-            }
-            continue;
-        }
-        if let Some(prefix) = trimmed
-            .strip_prefix("/skills ")
-            .filter(|_| !trimmed.contains('\n'))
-        {
-            let prefix = prefix.trim();
-            if !prefix.is_empty() {
-                if let Some(ref renderer) = text_renderer {
-                    let shown = shown_skills(&secret_redactor, &skill_summaries);
-                    lock_renderer(renderer).render_skill_list(&shown, Some(prefix));
-                    lock_renderer(renderer).render_prompt_block();
-                } else {
-                    let text = skills_reply(&secret_redactor, &skill_summaries, Some(prefix));
-                    reply("skills", &text);
-                }
-                continue;
-            }
         }
 
         // chela#999 PR-4: a wake turn must answer the self-check; a human line reopens the
@@ -11704,6 +11618,117 @@ fn model_switch_build_closure<'a>(
             &extra_tools,
             secret_redactor,
         )
+    }
+}
+
+/// The typed chat commands with what they read of the session, apart from the plain loop so that
+/// the framed loop can run them too (chela#609).
+struct ChatCommands<'a> {
+    runs: &'a mut orchestrate_repl::Runs,
+    redactor: &'a chela_context::redactor::SecretRedactor,
+    emitter: &'a StreamEmitter,
+    /// With none (stream-json, chela#463) each reply is one `command_reply` event.
+    renderer: Option<&'a Arc<Mutex<TextRenderer>>>,
+    ledger: &'a UsageLedger,
+    restored: &'a UsageTotals,
+    model: &'a str,
+    subscription: bool,
+    policy: Option<&'a str>,
+    context_gauge: &'a AtomicU8,
+    skills: &'a [(String, String)],
+    mcp_servers: usize,
+    background: &'a chela_transport::text::BackgroundHandle,
+}
+
+impl ChatCommands<'_> {
+    /// Runs `line` when it is one of these commands, and says whether it was.
+    fn run(&mut self, line: &str, wake: bool) -> bool {
+        let sink = self.renderer.is_none().then_some(self.emitter);
+        let reply = |command: &str, text: &str| {
+            orchestrate_repl::say(self.redactor, sink, command, text);
+        };
+        // chela#281: `/orchestrate` starts, lists and stops detached batches; human lines only.
+        if let Some(arg) = orchestrate_repl::command_line(line, wake) {
+            reply("orchestrate", &self.runs.command(arg, self.redactor));
+            return true;
+        }
+        // chela#281 PR-281b: `/tasks <args>` runs `chela tasks <args>` (bounded) and shows it.
+        if let Some(arg) = orchestrate_repl::tasks_arg(line, wake) {
+            reply("tasks", &self.runs.tasks(arg));
+            return true;
+        }
+        let status_note = no_argument_note(line, "/status");
+        if line == "/status" || status_note.is_some() {
+            if let Some(renderer) = self.renderer {
+                let mut renderer = lock_renderer(renderer);
+                if let Some(note) = &status_note {
+                    renderer.write_line(note);
+                }
+                session_spend(&mut renderer, self.ledger.process(), self.restored);
+                renderer.render_status();
+            } else {
+                let facts = StatusFacts {
+                    model: self.model,
+                    subscription: self.subscription,
+                    policy: self.policy,
+                    cost: session_cost(self.ledger.process(), self.restored),
+                    context_pct: self.context_gauge.load(Ordering::Relaxed),
+                    skills: self.skills.len(),
+                    mcp_servers: self.mcp_servers,
+                };
+                let text = status_reply(&facts);
+                let note = status_note.map_or(String::new(), |note| format!("{note}\n"));
+                reply("status", &format!("{note}{text}"));
+            }
+            return true;
+        }
+        let bg_note = no_argument_note(line, "/bg");
+        if line == "/bg" || bg_note.is_some() {
+            if let Some(renderer) = self.renderer {
+                if let Some(note) = &bg_note {
+                    lock_renderer(renderer).write_line(note);
+                }
+                lock_renderer(renderer).render_bg_list();
+            } else {
+                let note = bg_note.map_or(String::new(), |note| format!("{note}\n"));
+                reply("bg", &format!("{note}{}", bg_reply(self.background)));
+            }
+            return true;
+        }
+        let prefix = line
+            .strip_prefix("/skills ")
+            .filter(|_| !line.contains('\n'))
+            .map(str::trim)
+            .filter(|prefix| !prefix.is_empty());
+        if line == "/skills" || line == "/" || prefix.is_some() {
+            if let Some(renderer) = self.renderer {
+                let shown = shown_skills(self.redactor, self.skills);
+                lock_renderer(renderer).render_skill_list(&shown, prefix);
+            } else {
+                reply("skills", &skills_reply(self.redactor, self.skills, prefix));
+            }
+            return true;
+        }
+        false
+    }
+}
+
+/// A resumed session's calls of unknown cost, the only part of its spend `/status` counts.
+fn restored_unknown(spend: &chela_context::Spend) -> UsageTotals {
+    UsageTotals {
+        calls: spend
+            .usage_missing_calls
+            .saturating_add(spend.unpriced_calls),
+        usage_missing_calls: spend.usage_missing_calls,
+        unpriced_calls: spend.unpriced_calls,
+        ..UsageTotals::default()
+    }
+}
+
+fn session_spend(renderer: &mut TextRenderer, (usage, cost): TurnSpend, restored: &UsageTotals) {
+    renderer.set_session_spend(cost, usage.as_ref());
+    if restored.calls > 0 {
+        renderer.add_turn_cost(None, Some(restored));
     }
 }
 
