@@ -97,7 +97,7 @@ for v in false TRUE True yes 1 'true ' ' true' 'true
 done
 
 # 5. Path precision: look-alikes outside .github/workflows/ must not trigger.
-commit_on feat/lookalike docs/.github/workflows/__cig_d.yml .github/actions/__cig_d.yml
+commit_on feat/lookalike docs/.github/workflows/__cig_d.yml .github/actions-old/__cig_d.yml
 expect_ok "look-alike paths outside $CI_DIR/"
 # But a file nested deeper UNDER .github/workflows/ triggers.
 commit_on feat/nested "$CI_DIR/sub/__cig_e.yml"
@@ -250,6 +250,21 @@ expect_reject_from "$cfgbase" "a file renamed into .cargo/" "crates/chela/.cargo
 expect_ok "look-alikes of the cargo configuration" "$BASE" \
   "$(raw_commit docs/cargo/config.toml .cargo-old/config.toml x.cargo/y rust-toolchain.toml.bak \
     docs/rust-toolchain.md crates/a/my-rust-toolchain)"
+
+# 8a5. #164: a local action runs in the job of the workflow that uses it. action.yml / action.yaml at any
+# depth and everything under .github/actions/ (the bare directory as a symlink too) need the label.
+for own in action.yml action.yaml tools/x/action.yml crates/chela/action.yaml .github/actions/x/action.yml \
+           .github/actions/x/run.sh .github/actions/x/Dockerfile .GitHub/Actions/x/run.sh tools/x/Action.YML; do
+  head=$(raw_commit "$own")
+  expect_reject "an added $own" "$own" "$head"
+  out=$(HAS_LABEL=true "$GATE" "$BASE" "$head" 2>&1) || fail "guard rejected a labelled add of $own: $out"
+  grep -qF "$own" <<<"$out" || fail "guard passed a labelled add without naming $own: $out"
+done
+expect_reject "the bare .github/actions as a symlink" ".github/actions" "$(raw_commit -l .github/actions)"
+actbase=$(raw_commit tools/x/action.yml)
+expect_reject_from "$actbase" "a deleted tools/x/action.yml" "tools/x/action.yml" "$(raw_commit -b "$actbase" -d tools/x/action.yml)"
+expect_ok "look-alikes of the local actions" "$BASE" \
+  "$(raw_commit docs/action.md tools/x/my-action.yml tools/action.yml.bak tools/action.yml/x .github/actions-old/x docs/.github/actions/x)"
 
 # 8b. #164 c3.1: a case-insensitive checkout (default macOS and Windows) writes a case variant
 # onto the guarded file, so every guarded name and prefix matches case-folded. Built with
