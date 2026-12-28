@@ -8690,10 +8690,10 @@ mod tests {
         let list = |run: &str, n: usize| cost(format!("{run} <<E\n{}E", "aaaaaaaa\n".repeat(n)));
         // One reading per run.
         assert!(list("xargs -n1 sudo", 800) > 800 * 2 * WORK_STEP);
-        // The item is copied into every place that takes it.
+        // The item is copied into every place that takes it (`git log`: no later reader pays).
         let places = |n: usize| {
             cost(format!(
-                "parallel echo {} ::: {}",
+                "parallel git log {} ::: {}",
                 "{1}".repeat(n),
                 "a".repeat(2_000)
             ))
