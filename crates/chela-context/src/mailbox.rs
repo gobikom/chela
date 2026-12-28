@@ -3191,11 +3191,12 @@ NN state='bogus'";
     ];
 
     /// Bracketed text in the scanned files that is not a marker a mail could abuse: stderr log
-    /// prefixes, the notes that replace a stripped forgery, and the truncation note, which is
-    /// ordinary wording and carries no authority.
-    const NOT_MARKERS: [(&str, &str); 5] = [
+    /// prefixes, the notes that replace a stripped forgery, redaction masks, and the truncation
+    /// note, which is ordinary wording. None of them carries authority.
+    const NOT_MARKERS: [(&str, &str); 6] = [
         ("chela-tools/src/attachments.rs", "truncated"),
         ("chela-kernel/src/compact.rs", "compact"),
+        ("chela-kernel/src/compact.rs", "REDACTED"),
         (
             "chela-kernel/src/compact.rs",
             "forged instruction marker removed",
