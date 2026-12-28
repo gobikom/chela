@@ -1,0 +1,4 @@
+# chela#608, crates/chela-kernel/src/compact.rs: the line a failed compaction summariser prints, and the provider warning of the same call, pass one helper that masks registered values and credential shapes on the full text and cuts last. chela#452, crates/chela-providers/src/error.rs: an http body or decode error names its cause in fixed words chosen by type. Both run where the kernel and the provider client print their own errors and cannot move to an MCP server. Measured with scripts/loc-gate.sh on main 923ba845 plus this change: chela-kernel 22773 to 22797, chela-providers 13621 to 13669.
+[budgets]
+chela-kernel = 24
+chela-providers = 48

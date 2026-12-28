@@ -11,6 +11,7 @@
 //! chela#108 required that a rival signal not survive, and the estimate below is
 //! a sizing function only.
 
+use chela_context::redactor::SecretRedactor;
 use chela_context::{compaction, ConversationMessage, Session, TokenUsage};
 
 use crate::conversation::{ApiClient, ApiRequest, AssistantEvent, RuntimeError};
@@ -382,6 +383,7 @@ pub fn compact_session<C: ApiClient>(
     target_tokens: usize,
     client: &mut C,
     trigger: &CompactTrigger,
+    redactor: Option<&SecretRedactor>,
 ) -> Result<CompactionResult, RuntimeError> {
     let echo = client.echoes_reasoning();
     let before = estimate_session_tokens(session, echo);
@@ -457,6 +459,7 @@ pub fn compact_session<C: ApiClient>(
             target_tokens,
             client,
             instructions.as_deref(),
+            redactor,
         )?
     };
 
@@ -595,6 +598,7 @@ fn summarise<C: ApiClient>(
     target_tokens: usize,
     client: &mut C,
     instructions: Option<&str>,
+    redactor: Option<&SecretRedactor>,
 ) -> Result<Summary, RuntimeError> {
     // BOUND THE REQUEST. `messages` is everything but the preserved window, and this runs
     // only once occupancy is already past 80% — so sending it whole is a request the
@@ -666,13 +670,7 @@ fn summarise<C: ApiClient>(
         Ok(outcome) => (outcome.events, outcome.provider_finished),
         Err(error) if error.is_credits_exhausted() => return Err(error),
         Err(error) => {
-            // Sanitised: the message can carry a provider response body verbatim
-            // (`chela-providers`' `ApiError::Api` formats one when the JSON shape is
-            // unexpected), and this goes straight to the operator's terminal.
-            let line = format!(
-                "[compact] summarisation failed, falling back to drop-oldest: {}",
-                sanitise_for_terminal(&error.to_string())
-            );
+            let line = summariser_failure_line(&error.to_string(), redactor);
             eprintln!("{}", chela_transport::scrub::final_mask(&line));
             return Ok((CompactionOutcome::SummariserFailed, String::new(), None));
         }
@@ -734,7 +732,7 @@ fn summarise<C: ApiClient>(
             AssistantEvent::ProviderWarning(message) => {
                 let _lost = write_warning_best_effort(
                     &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
-                    &provider_warning_line(&message),
+                    &provider_warning_line(&message, redactor),
                 );
             }
         }
@@ -777,15 +775,14 @@ fn summarise<C: ApiClient>(
 /// The control/bidi filter shared by every terminal-bound writer —
 /// length-preserving; the caller decides the cap. (chela#844 W3-2 round 1
 /// review: the manual-instructions path used to run through
-/// `sanitise_for_terminal`'s 512-char terminal cap, which silently truncated
+/// a 512-char terminal cap, which silently truncated
 /// `/compact` instructions long before the documented 2,000-char cap could
 /// fire — the cap branch and its operator notice were unreachable dead code.)
 ///
 /// Filters slightly MORE than its twin in `conversation`: U+061C (arabic
 /// letter mark — a genuine bidi control that `is_control()` misses, same
 /// Trojan-Source class as the ranges beside it), U+180E, and U+2060..=U+2064.
-/// Review found the gap in both; fixing it here rather than nowhere, and the
-/// consolidation note below is where the other half gets it.
+/// Review found the gap in both; fixing it here rather than nowhere.
 fn strip_terminal_unsafe(text: &str) -> impl Iterator<Item = char> + '_ {
     text.chars().filter(|character| {
         (*character == '\t' || !character.is_control())
@@ -802,25 +799,21 @@ fn strip_terminal_unsafe(text: &str) -> impl Iterator<Item = char> + '_ {
     })
 }
 
-/// Strip control and bidi characters, and cap the length at 512, before
-/// writing a string that came from off-process to the operator's terminal.
-///
-/// Mirrors `chela-providers`' `sanitize_diag`, which exists for exactly this
-/// and cannot be called from here — `chela-providers` sits ABOVE this crate,
-/// so importing it would be a dependency cycle. Duplicated deliberately
-/// rather than left unsanitised; noted so a future move of that helper into a
-/// shared layer collapses both. The filter itself lives in
-/// `strip_terminal_unsafe` so callers with a different cap (the manual
-/// /compact instructions path) can share it without this one's 512.
-fn sanitise_for_terminal(text: &str) -> String {
-    strip_terminal_unsafe(text).take(512).collect()
+/// chela#608: the stderr line for a failed summariser call. The message can carry a provider
+/// response body verbatim (`chela-providers`' `ApiError::Api` formats one when the JSON shape
+/// is unexpected), so it is masked like a provider warning.
+fn summariser_failure_line(message: &str, redactor: Option<&SecretRedactor>) -> String {
+    format!(
+        "[compact] summarisation failed, falling back to drop-oldest: {}",
+        off_process_text(message, redactor)
+    )
 }
 
 /// chela#1062: the stderr line for a provider warning during compaction.
-fn provider_warning_line(message: &str) -> String {
+fn provider_warning_line(message: &str, redactor: Option<&SecretRedactor>) -> String {
     format!(
         "[compact] provider warning: {}\n",
-        provider_warning_text(message)
+        off_process_text(message, redactor)
     )
 }
 
@@ -864,19 +857,50 @@ pub fn warning_delivery_failed() -> bool {
 pub fn provider_warning_stderr_line(message: &str) -> String {
     format!(
         "[chela] provider warning: {}\n",
-        provider_warning_text(message)
+        off_process_text(message, None)
     )
 }
 
-/// A provider warning's text for a terminal. It is server-supplied, so it is redacted
-/// (credential patterns) and stripped of terminal control characters.
-fn provider_warning_text(message: &str) -> String {
-    // Order matters: strip first, so a token split by a zero-width character is whole when
-    // redacted, and truncate last, so no prefix of a secret survives a cut.
-    let stripped: String = strip_terminal_unsafe(message).collect();
-    let redacted = chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::new())
-        .redact_for_display(&stripped);
-    redacted.chars().take(512).collect()
+/// The most bytes of off-process text one line reads (more only when a registered value is
+/// longer than a sixteenth of it).
+const OFF_PROCESS_READ: usize = 64 * 1024;
+/// The most characters of it one line shows.
+const OFF_PROCESS_SHOWN: usize = 512;
+
+/// Text a provider or its server wrote (a warning, a failed call's error), for one terminal
+/// line: registered values and credential shapes masked on the full text by the shared
+/// one-line sink (a split secret included), terminal control characters stripped, and cut
+/// last, never inside a mark, so no part of a secret survives the cut (chela#608).
+fn off_process_text(message: &str, redactor: Option<&SecretRedactor>) -> String {
+    let none;
+    let redactor = match redactor {
+        Some(redactor) => redactor,
+        None => {
+            none = SecretRedactor::new(&std::collections::HashMap::new());
+            &none
+        }
+    };
+    // The read is bounded first. A secret that bound cuts is no longer recognised, so the end
+    // of what was read, longer than any registered value's JSON-escaped spelling, is not shown.
+    let edge = (OFF_PROCESS_READ / 16).max(8 * redactor.max_value_len());
+    let read = message.floor_char_boundary(OFF_PROCESS_READ.max(2 * edge));
+    let mut masked = redactor.one_line_safe(&message[..read]);
+    if read < message.len() {
+        masked.truncate(masked.floor_char_boundary(masked.len().saturating_sub(edge)));
+    }
+    let line: String = strip_terminal_unsafe(&masked).collect();
+    // Before the cut: a token only the final mask knows must be whole when it is read.
+    let line = chela_transport::scrub::final_mask(&line);
+    let Some((mut end, _)) = line.char_indices().nth(OFF_PROCESS_SHOWN) else {
+        return line.into_owned();
+    };
+    let marks = line.match_indices("[REDACTED:").map(|(at, _)| at);
+    if let Some(at) = marks.take_while(|at| *at < end).last() {
+        if line[at..].find(']').is_some_and(|close| at + close >= end) {
+            end = at;
+        }
+    }
+    line[..end].to_string()
 }
 
 /// Header of the appended manual-instructions block. An authority marker —
@@ -1045,7 +1069,7 @@ mod tests {
         client: &mut C,
         trigger: &CompactTrigger,
     ) -> CompactionResult {
-        super::compact_session(session, config, target, client, trigger)
+        super::compact_session(session, config, target, client, trigger, None)
             .expect("compaction succeeds or falls back")
     }
 
@@ -1251,7 +1275,7 @@ mod tests {
     #[test]
     fn provider_warning_line_redacts_credentials_and_control_bytes() {
         let token = format!("ghp_{}", "a".repeat(36));
-        let line = provider_warning_line(&format!("bad {token} \u{1b}[2Jend"));
+        let line = provider_warning_line(&format!("bad {token} \u{1b}[2Jend"), None);
         assert!(!line.contains(&token), "{line}");
         assert!(!line.contains('\u{1b}'), "{line}");
         assert!(line.starts_with("[compact] provider warning: ") && line.ends_with('\n'));
@@ -1274,9 +1298,163 @@ mod tests {
     #[test]
     fn provider_warning_line_redacts_a_token_split_by_a_zero_width_character() {
         let token = format!("ghp_{}\u{200B}{}", "a".repeat(18), "b".repeat(18));
-        let line = provider_warning_line(&format!("bad {token}"));
+        let line = provider_warning_line(&format!("bad {token}"), None);
         assert!(!line.contains("ghp_aaaa"), "{line}");
         assert!(!line.contains('\u{200B}'), "{line}");
+    }
+
+    const VALUE: &str = "QaSyntheticBlueCedar7174";
+
+    fn value_redactor() -> super::SecretRedactor {
+        super::SecretRedactor::new(&std::collections::HashMap::from([(
+            "TOKEN_A".to_string(),
+            VALUE.to_string(),
+        )]))
+    }
+
+    /// Both lines compaction prints from off-process text, as they reach stderr, without
+    /// their fixed heads.
+    fn printed(message: &str) -> [String; 2] {
+        let redactor = value_redactor();
+        let failure = super::summariser_failure_line(message, Some(&redactor));
+        let warning = provider_warning_line(message, Some(&redactor));
+        [
+            (
+                failure,
+                "[compact] summarisation failed, falling back to drop-oldest: ",
+            ),
+            (warning, "[compact] provider warning: "),
+        ]
+        .map(|(line, head)| {
+            let line = chela_transport::scrub::final_mask(&line).into_owned();
+            line.strip_prefix(head).expect(&line).trim_end().to_string()
+        })
+    }
+
+    /// The key-shaped tokens and the registered value, each with a head no line may show.
+    fn secrets() -> [(String, &'static str); 3] {
+        [
+            (VALUE.to_string(), "QaSy"),
+            (format!("ghp_{}", "a1B2".repeat(9)), "a1B2"),
+            (format!("sq0atp-{}", "Zq9x".repeat(5) + "Zq"), "Zq9x"),
+        ]
+    }
+
+    /// chela#608: masked on the full text and cut last, wherever the 512 cut falls: before,
+    /// inside or after the secret or its mark.
+    #[test]
+    fn off_process_lines_show_no_part_of_a_secret_at_the_cut() {
+        for (secret, head) in secrets() {
+            for lead in 440..=515 {
+                let body = format!("{} {secret} {}", "w".repeat(lead), "tail ".repeat(200));
+                for line in printed(&format!("api returned 500: {body}")) {
+                    assert!(!line.contains(head), "{lead}: {line}");
+                    assert_eq!(
+                        line.matches("[REDACTED").count(),
+                        line.matches(']').count(),
+                        "{lead}: a mark was cut: {line}"
+                    );
+                    assert!(!line.ends_with("[REDACTE"), "{lead}: {line}");
+                    assert!(line.chars().count() <= 512, "{lead}: {line}");
+                    assert!(line.starts_with("api returned 500: www"), "{line}");
+                }
+            }
+            // Away from the cut the mark is there and the rest of the text stays.
+            for line in printed(&format!("api returned 500: {secret} tail")) {
+                assert!(line.starts_with("api returned 500: [REDACTED:"), "{line}");
+                assert!(line.ends_with("] tail"), "{line}");
+            }
+        }
+    }
+
+    /// chela#608: a secret a zero-width character, a control or a terminal sequence splits
+    /// shows neither half.
+    #[test]
+    fn off_process_lines_mask_a_split_secret() {
+        for (secret, head) in &secrets()[..2] {
+            for split in [
+                "\u{200B}",
+                "\u{200C}",
+                "\u{200D}",
+                "\u{2060}",
+                "\u{7}",
+                "\u{1b}[0m",
+                "\u{1b}[1;31m",
+            ] {
+                for at in [6, secret.len() / 2, secret.len() - 6] {
+                    let (a, b) = secret.split_at(at);
+                    for line in printed(&format!("api returned 500: {a}{split}{b} end")) {
+                        assert!(
+                            !line.contains(head) && !line.contains(&b[b.len() - 6..]),
+                            "{split:?} at {at}: {line}"
+                        );
+                        assert!(
+                            !line.contains(['\u{1b}', '\u{200C}', '\u{200D}']),
+                            "{line:?}"
+                        );
+                        assert!(line.ends_with("end"), "{line}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// chela#608: at most `OFF_PROCESS_READ` bytes are read, and a secret that bound cuts
+    /// is not shown in part.
+    #[test]
+    fn off_process_text_is_bounded() {
+        let hidden = "\u{200B}".repeat(super::OFF_PROCESS_READ / 3);
+        for line in printed(&format!("start{hidden} past the bound")) {
+            assert!(!line.contains("bound"), "{line}");
+        }
+        let hidden = "\u{200B}".repeat(super::OFF_PROCESS_READ / 3 - 4);
+        for line in printed(&format!("{hidden}{VALUE} {}", "w".repeat(200))) {
+            assert!(!line.contains("QaSy"), "{line}");
+        }
+    }
+
+    /// chela#608: any text, on a small stack, is one bounded line and never a panic.
+    #[test]
+    fn off_process_text_never_panics_on_a_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let deep = |open: &str| open.repeat(8_000);
+                let mut inputs = vec![
+                    String::new(),
+                    "[REDACTED:".to_string(),
+                    deep("{\"a\":["),
+                    deep("[REDACTED:"),
+                    deep("\u{1b}["),
+                    deep("\u{e9}\u{200D}"),
+                ];
+                let alphabet: Vec<char> =
+                    "aZ9 _-=:\"\\[]{}\n\t\r\u{0}\u{1b}\u{7}\u{200B}\u{202E}\u{e9}\u{e01}\u{1F600}"
+                        .chars()
+                        .collect();
+                let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+                for len in 0..200 {
+                    inputs.push(
+                        (0..len)
+                            .map(|_| {
+                                state ^= state << 13;
+                                state ^= state >> 7;
+                                state ^= state << 17;
+                                alphabet[(state % alphabet.len() as u64) as usize]
+                            })
+                            .collect(),
+                    );
+                }
+                for input in &inputs {
+                    for line in printed(input) {
+                        assert!(line.chars().count() <= 512);
+                        assert!(!line.contains(['\n', '\u{1b}', '\u{202E}']), "{line:?}");
+                    }
+                }
+            })
+            .expect("thread")
+            .join()
+            .expect("no panic");
     }
 
     #[test]
@@ -1875,16 +2053,18 @@ mod tests {
     #[test]
     fn terminal_output_from_off_process_is_stripped_of_control_characters() {
         // The summariser's error can carry a raw provider response body.
-        let hostile = "boom \u{1b}]52;c;cGF5bG9hZA==\u{7}\u{202E}reversed\u{061C}mark";
-        let safe = super::sanitise_for_terminal(hostile);
+        let hostile =
+            "boom \u{1b}]52;c;cGF5bG9hZA==\u{7}\u{202E}reversed\u{061C}mark jo\u{200C}in\u{200D}ed";
+        let safe = super::off_process_text(hostile, None);
 
         assert!(!safe.contains('\u{1b}'), "an escape survived: {safe:?}");
         assert!(!safe.contains('\u{202E}'), "a bidi override survived");
         assert!(!safe.contains('\u{061C}'), "an arabic letter mark survived");
+        assert!(safe.ends_with("joined"), "a joiner survived: {safe:?}");
         assert!(safe.contains("boom"), "the message itself was destroyed");
         // Capped, so a hostile body cannot flood the terminal.
         assert!(
-            super::sanitise_for_terminal(&"a".repeat(10_000))
+            super::off_process_text(&"a".repeat(10_000), None)
                 .chars()
                 .count()
                 <= 512
@@ -2127,7 +2307,7 @@ mod tests {
     }
 
     /// Round 1 review: the documented 2,000-char cap was dead code — the
-    /// instructions went through `sanitise_for_terminal`'s 512-char terminal
+    /// instructions went through the 512-char terminal
     /// cap first, so anything past 512 was silently cut and the cap's notice
     /// could never fire. 600 chars (past the old silent cut) must arrive
     /// whole.
