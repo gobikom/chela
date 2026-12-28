@@ -1,11 +1,15 @@
 use chela_transport::main_compat;
 pub use chela_transport::scrub::pattern_scrub;
 use chela_transport::scrub::{
-    credential_prefix_tail, credential_spans, current_only, flat_block_spans, hidden_split_spans,
-    hidden_views, is_marker_label, is_pattern_label, only_rules, pattern_spans, reads_hidden,
-    replace_spans, spans_by_alignment, Only, Span,
+    credential_prefix_tail, current_only, flat_block_spans, hidden_split_spans, hidden_views,
+    is_marker_label, is_pattern_label, only_rules, reads_hidden, replace_spans, spans_by_alignment,
+    Only, Span,
 };
+#[cfg(not(test))]
+use chela_transport::scrub::{credential_spans, pattern_spans};
 use chela_transport::text::{joined_keeps, sanitize_one_line, separator_forms, Preview};
+#[cfg(test)]
+use counted::{credential_spans, pattern_spans};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -185,6 +189,71 @@ fn replaced_at(text: &str, mut spans: Vec<Span>) -> (String, Vec<usize>) {
     out.push_str(&text[cursor..]);
     at.extend(cursor..text.len());
     (out, at)
+}
+
+// chela#545: work counts, so a test of cost does not compare timings (per test thread).
+#[cfg(test)]
+thread_local! {
+    /// Passes of a credential matcher, whoever in this file asked for one.
+    static MATCHER_PASSES: Cell<usize> = const { Cell::new(0) };
+    /// Cover ranges [`SecretRedactor::opener_hid`] sorted or merged.
+    static COVER_STEPS: Cell<usize> = const { Cell::new(0) };
+    /// Merged ranges [`SecretRedactor::opener_hid`] looked at to place its kept spans.
+    static LOOKUP_STEPS: Cell<usize> = const { Cell::new(0) };
+    /// Bytes asked of the allocator: a copy made for each item shows here, wherever it is
+    /// written.
+    static ALLOCATED: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+#[global_allocator]
+static TEST_ALLOCATOR: counted::CountingAllocator = counted::CountingAllocator;
+
+/// chela#545: in a test build every matcher call of this file goes through here, so a pass
+/// added anywhere in it is counted.
+#[cfg(test)]
+mod counted {
+    use super::{Span, ALLOCATED, MATCHER_PASSES};
+    use std::alloc::{GlobalAlloc, Layout, System};
+
+    pub(super) struct CountingAllocator;
+
+    fn count(bytes: usize) {
+        // `try_with`: a thread that is ending still allocates.
+        let _ = ALLOCATED.try_with(|a| a.set(a.get().wrapping_add(bytes)));
+    }
+
+    // SAFETY: every call goes to the system allocator unchanged; counting allocates nothing.
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            count(layout.size());
+            System.alloc(layout)
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            count(layout.size());
+            System.alloc_zeroed(layout)
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            count(size);
+            System.realloc(ptr, layout, size)
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            System.dealloc(ptr, layout);
+        }
+    }
+
+    pub(super) fn credential_spans(text: &str) -> Vec<Span> {
+        MATCHER_PASSES.set(MATCHER_PASSES.get() + 1);
+        chela_transport::scrub::credential_spans(text)
+    }
+
+    pub(super) fn pattern_spans(text: &str) -> Vec<Span> {
+        MATCHER_PASSES.set(MATCHER_PASSES.get() + 1);
+        chela_transport::scrub::pattern_spans(text)
+    }
 }
 
 /// chela#436: a line break, CR, TAB, VT, FF, NEL or U+2028/9: deleted from the folded form
@@ -1065,16 +1134,26 @@ impl SecretRedactor {
             None => cover.extend(self.display_spans(text).into_iter().map(|s| s.range)),
         }
         // Merged once, then one binary search per kept span: linear-log, not K x C.
-        cover.sort_by_key(|r| r.start);
+        cover.sort_by_key(|r| {
+            #[cfg(test)]
+            COVER_STEPS.set(COVER_STEPS.get() + 1);
+            r.start
+        });
         let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(cover.len());
         for c in cover {
+            #[cfg(test)]
+            COVER_STEPS.set(COVER_STEPS.get() + 1);
             match merged.last_mut() {
                 Some(m) if c.start <= m.end => m.end = m.end.max(c.end),
                 _ => merged.push(c),
             }
         }
         kept.iter().any(|k| {
-            let i = merged.partition_point(|m| m.start <= k.range.start);
+            let i = merged.partition_point(|m| {
+                #[cfg(test)]
+                LOOKUP_STEPS.set(LOOKUP_STEPS.get() + 1);
+                m.start <= k.range.start
+            });
             k.range.start < k.range.end && (i == 0 || merged[i - 1].end < k.range.end)
         })
     }
@@ -4767,45 +4846,53 @@ mod tests {
     }
 
     /// I2 (round 3): a line break after a credential opener costs a lookup, not a matcher
-    /// pass: one-shot openers a line and streamed `xoxb-` lines cost about what main's
-    /// rules cost (5a1d5208: 20x to 36x one-shot, 19x streamed).
+    /// pass: one-shot openers a line and streamed `xoxb-` lines (5a1d5208: 20x to 36x main
+    /// one-shot, 19x streamed). chela#545: the passes are counted, not timed.
     #[test]
-    fn opener_breaks_cost_what_main_s_rules_do() {
+    fn opener_breaks_cost_a_lookup_not_a_matcher_pass() {
         let r = SecretRedactor::new(&HashMap::new());
-        let mut failed = Vec::new();
-        // chela#601: text with a sequence is read twice more, without its ESC and without the
-        // whole sequence (measured 5x).
-        for (unit, bound) in [("ghp_\n", 3.0), ("xoxb-\n", 3.0), ("ghp_\u{1b}Px\n", 8.0)] {
-            let text = unit.repeat(256 * 1024 / unit.len());
-            let verdict = within_ratio(
-                || {
-                    std::hint::black_box(r.redact_for_display(&text));
-                },
-                // Main's display sink: one pass of every rule over the text.
-                || {
-                    std::hint::black_box(pattern_spans(&text));
-                },
-                bound,
-                std::time::Duration::from_secs(30),
+        // Each distinct token run costs one pass in each rule scope, however many lines end
+        // in it, beside the sink's own few passes: 9 or 10 today, against one a line (tens
+        // of thousands) with a pass for each break.
+        const PASSES: usize = 16;
+        // One case with a cold memo, so each is counted by itself: its bytes allocated.
+        let measure = |what: &str, run: &dyn Fn()| {
+            OPENER_MEMO.with(|m| m.borrow_mut().clear());
+            LAST_OPENER.set(None);
+            MATCHER_PASSES.set(0);
+            ALLOCATED.set(0);
+            run();
+            let (passes, bytes) = (MATCHER_PASSES.get(), ALLOCATED.get());
+            assert!(
+                (1..=PASSES).contains(&passes),
+                "{what}: {passes} matcher passes"
             );
-            if let Err(why) = verdict {
-                failed.push(format!("{unit:?}: {why}"));
-            }
+            bytes
+        };
+        // chela#545: and the bytes allocated stay linear one-shot, so a copy of the text for
+        // each break fails too: 4x the text, under 6x the bytes.
+        for unit in ["ghp_\n", "xoxb-\n", "ghp_\u{1b}Px\n"] {
+            let one_shot = |n: usize| {
+                let text = unit.repeat(n / unit.len());
+                measure(&format!("{unit:?}"), &|| {
+                    std::hint::black_box(r.redact_for_display(&text));
+                })
+            };
+            // Once first, so that what is built once per process is not counted.
+            one_shot(64 * 1024);
+            let (small, large) = (one_shot(64 * 1024), one_shot(256 * 1024));
+            assert!(small >= 64 * 1024, "{unit:?}: {small} bytes");
+            assert!(
+                large < small * 6,
+                "{unit:?}: 4x the text allocated {large} bytes against {small}"
+            );
         }
+        // Streamed, only the passes: each delta copies the buffer held so far, so the bytes
+        // already grow with the square of the text (about 4x for twice the text).
         let text = "xoxb-\n".repeat(8 * 1024 / 6);
-        let verdict = within_ratio(
-            || {
-                std::hint::black_box(stream(&r, &text, 1));
-            },
-            // Main streams every line; its rules alone redact each.
-            || only_rules(Only::Main, || stream_reference(&r, &text, 1)),
-            3.0,
-            std::time::Duration::from_secs(30),
-        );
-        if let Err(why) = verdict {
-            failed.push(format!("stream xoxb-/1: {why}"));
-        }
-        assert!(failed.is_empty(), "{failed:#?}");
+        measure("stream", &|| {
+            std::hint::black_box(stream(&r, &text, 1));
+        });
     }
 
     /// M1 (round 3): a cut never falls inside a terminal sequence whose end came on a later
@@ -6506,12 +6593,13 @@ mod p51_opener_tests {
     }
 
     /// chela#485 (r592b I1): one opener join and one ESC make every later credential a kept
-    /// span; checking them against the cover must stay linear. Quadratic work grows 16x from
-    /// N to 4N credentials; linear work about 4x (6x is the bound).
+    /// span; checking them against the cover must stay linear. chela#545: work is counted,
+    /// not timed. Quadratic work grows 16x from N to 4N credentials; linear work 4x to 5x
+    /// (6x is the bound).
     #[test]
     fn p51_opener_kept_spans_scale_linearly() {
         let r = SecretRedactor::new(&HashMap::new());
-        let text = |n: usize| {
+        let work = |n: usize| {
             let mut t = String::from("log gh\nX \x1b[0m ");
             for i in 0..n {
                 t.push_str(&format!(
@@ -6519,25 +6607,30 @@ mod p51_opener_tests {
                     (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 4
                 ));
             }
-            t
+            COVER_STEPS.set(0);
+            LOOKUP_STEPS.set(0);
+            ALLOCATED.set(0);
+            let out = r.redact_for_display(&t);
+            let work = [COVER_STEPS.get(), LOOKUP_STEPS.get(), ALLOCATED.get()];
+            assert!(!out.contains("AKIA"), "every key is masked");
+            work
         };
-        let best = |t: &str| {
-            (0..3)
-                .map(|_| {
-                    let start = std::time::Instant::now();
-                    let out = r.redact_for_display(t);
-                    assert!(!out.contains("AKIA"), "every key is masked");
-                    start.elapsed()
-                })
-                .min()
-                .expect("timed")
-        };
-        let (small, large) = (text(4_000), text(16_000));
-        let (t1, t4) = (best(&small), best(&large));
-        assert!(
-            t4 < t1 * 6 + std::time::Duration::from_millis(50),
-            "4x the credentials took {t4:?} against {t1:?}"
-        );
+        // Once first, so that what is built once per process is not counted.
+        work(1_000);
+        let (small, large) = (work(1_000), work(4_000));
+        for (i, what) in ["cover ranges sorted or merged", "lookup steps", "bytes"]
+            .into_iter()
+            .enumerate()
+        {
+            // At least one per credential: the check ran and is counted.
+            assert!(small[i] >= 1_000, "{what}: {}", small[i]);
+            assert!(
+                large[i] < small[i] * 6,
+                "4x the credentials took {} {what} against {}",
+                large[i],
+                small[i]
+            );
+        }
     }
 
     /// chela#485: a line that ends in a credential opener (`gh`, `sk`, `AK`, ...) joins the

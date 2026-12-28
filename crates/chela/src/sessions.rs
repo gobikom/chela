@@ -2922,7 +2922,7 @@ mod tests {
     #[test]
     fn the_older_measure_is_a_floor() {
         let head = &CUT_VALUE[..11];
-        let text = format!("do {head}{}", "\\\\u200b".repeat(400));
+        let text = format!("do {head}{}", "\\\\u0e01".repeat(400));
         assert!(clear_of_cut(&text, 64).is_some());
         assert!(!shows_a_secret(&preview_of(
             &text,
@@ -2991,6 +2991,8 @@ mod tests {
             }
         }
         assert!(joined > 400, "{joined}");
+        // chela#545 (656-1): the floor itself: `a`, the Thai letter and the last `b` count.
+        assert_eq!(solid_bytes("a\u{e01} \u{301}\u{200d}\\u200b\\\\u200bb"), 5);
     }
 
     /// chela#545: the preview takes any text on a 256 KiB stack, and stays one capped line.

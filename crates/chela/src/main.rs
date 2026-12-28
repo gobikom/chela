@@ -12895,9 +12895,12 @@ fn error_texts_of(raw: &str, code: &str, redactor: Option<&Redactor>) -> [String
         let line = line_of(&t);
         (fits(0, &t) && fits(1, &line)).then_some([t, line])
     });
+    // One count for an error: `error_texts` asks for the text twice.
     #[cfg(test)]
-    k8_superset_tests::GUARD
-        .with(|n| n.set((n.get().0 + 1, n.get().1 + usize::from(new.is_none()))));
+    if chela_transport::scrub::reads_hidden() {
+        k8_superset_tests::GUARD
+            .with(|n| n.set((n.get().0 + 1, n.get().1 + usize::from(new.is_none()))));
+    }
     new.unwrap_or_else(|| {
         let main_spans = redactor.map_or_else(Vec::new, |r| r.display_spans(&full));
         let extra = spans
@@ -30950,9 +30953,10 @@ mod k8_superset_tests {
                 assert!(shown.contains("[REDACTED:"), "{shown}");
                 assert!(!shown.contains(part), "{shown}");
             }
-            // The same input on main's path shows it.
-            let old =
-                super::error_message_shown(redactor.redact_for_display(&raw), Some(&redactor));
+            // The same input on the path before chela#601 shows it.
+            let old = chela_transport::scrub::without_hidden(|| {
+                super::error_message_shown(redactor.redact_for_display(&raw), Some(&redactor))
+            });
             assert!(old.contains(part), "{old}");
         }
     }
@@ -31008,8 +31012,10 @@ mod k8_superset_tests {
             let before = GUARD.with(std::cell::Cell::get);
             let texts = super::error_texts(&raw, "turn_error", Some(&redactor));
             assert_eq!(GUARD.with(std::cell::Cell::get).1, before.1 + 1);
-            let old =
-                super::error_message_shown(redactor.redact_for_display(&raw), Some(&redactor));
+            // As before chela#601.
+            let old = chela_transport::scrub::without_hidden(|| {
+                super::error_message_shown(redactor.redact_for_display(&raw), Some(&redactor))
+            });
             (texts, old)
         };
         let tail = "q4_CeNwpcJYss9nP6r1LwdF6iDAYBdPfMGbJHB6anJUGH7PV1eGDU8EEHLEW2Z";

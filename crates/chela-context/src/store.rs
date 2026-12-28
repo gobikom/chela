@@ -1888,8 +1888,8 @@ pub fn clear_of_cut(text: &str, guard: usize) -> Option<usize> {
         view.push_str(CLOSE);
         let fold = folded_form(&view, true, false, false);
         let solid = |(i, c): (usize, char)| {
-            let from = at.get(fold.at[i]).filter(|_| !c.is_whitespace())?;
-            Some((*from, c.len_utf8()))
+            let from = *at.get(fold.at[i]).filter(|_| !c.is_whitespace())?;
+            (from < text.len()).then_some((from, c.len_utf8()))
         };
         let mut left = guard;
         let mut solids = fold.text.char_indices().rev().filter_map(solid);
@@ -1898,7 +1898,15 @@ pub fn clear_of_cut(text: &str, guard: usize) -> Option<usize> {
             (left == 0).then_some(from)
         })
     };
-    let mut views = SecretRedactor::one_line_views(text).into_iter();
+    // chela#601: and over each view without what is hidden in it, a sequence cut open closed first.
+    let mut views = SecretRedactor::one_line_views(text);
+    for (mut view, mut at) in views.clone() {
+        view.push_str(CLOSE);
+        at.resize(view.len(), text.len());
+        let bare = chela_transport::scrub::hidden_views(&view).into_iter();
+        views.extend(bare.map(|(v, from)| (v, from.into_iter().map(|i| at[i]).collect())));
+    }
+    let mut views = views.into_iter();
     views.try_fold(text.len(), |end, view| Some(end.min(clear(view)?)))
 }
 
@@ -6294,6 +6302,10 @@ mod tests {
             "\\n",
             "\u{200b}",
             "\t\n ",
+            // chela#601: a sequence whose ESC was dropped or spelled another way.
+            "\0[0m",
+            "\\x1b[0m",
+            "\\u005b0m",
         ];
         // The sanitize step makes a split escape whole; the last mixes raw and written forms.
         let split = [
@@ -6317,6 +6329,7 @@ mod tests {
             "\u{1b}Pt\u{7}t",
             "\u{9d}t",
             "\\u001b]t",
+            "\0[0;1",
         ] {
             assert_eq!(clear_of_cut(&format!("abc{open}"), 1), Some(2), "{open:?}");
         }
