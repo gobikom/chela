@@ -195,6 +195,10 @@ pub struct Live {
     pub model: String,
     pub busy: bool,
     pub tool: Option<(String, Instant)>,
+    /// #609: the last line the running `tool` printed (`tool_progress`), drawn at the strip's end.
+    pub progress: String,
+    /// #609: the last row drawn for a `plan` snapshot, so an unchanged count is not drawn again.
+    plan_row: String,
     pub turn: u64,
     /// The sum of the session's logged turn costs; see [`Live::session_cost`].
     pub cost: f64,
@@ -412,9 +416,52 @@ fn start_list(v: &Value, key: &str) -> Vec<Listed> {
 
 /// One line of output as kept: a line of any length never makes a row of any length.
 fn bound(line: &str) -> String {
+    bound_to(line, ROW_CHARS)
+}
+fn bound_to(line: &str, max: usize) -> String {
     let mut chars = line.chars();
-    let head: String = chars.by_ref().take(ROW_CHARS).collect();
+    let head: String = chars.by_ref().take(max).collect();
     format!("{head}{}", if chars.next().is_some() { "…" } else { "" })
+}
+
+/// #609: [`row_of`] for a text inside a notice: at most 200 characters.
+fn short(v: &Value, key: &str) -> String {
+    bound_to(&row_of(v, key), 200)
+}
+
+/// #609: one notice row. Only chela-tui's own words (`label`) get the colour and the own tag;
+/// what the wire said (`rest`) is dim.
+fn notice(mark: &str, color: Color, label: &str, rest: String) -> Vec<Logical> {
+    let style = own(fg(color).add_modifier(Modifier::BOLD));
+    vec![vec![s(format!("{mark} {label} "), style), s(rest, dim())]]
+}
+
+/// #456: keeps an output of more than one line for ctrl+o and returns the sign that says so.
+fn keep_output(live: &mut Live, lines: &[String], tail: usize, style: Style) -> String {
+    if lines.len() < 2 {
+        return String::new();
+    }
+    live.last_output = Some(kept_rows(lines, tail, style));
+    live.last_collapsed_diff = None;
+    format!("  (+{} lines · ctrl+o)", lines.len() - 1)
+}
+
+/// #609: a `plan` snapshot as one line: the counts, then the step in progress.
+fn plan_line(v: &Value) -> Option<String> {
+    let steps = v["steps"].as_array().filter(|steps| !steps.is_empty())?;
+    let count = |status: &str| steps.iter().filter(|x| x["status"] == status).count();
+    let more = if v["truncated"] == true { "+" } else { "" };
+    let mut row = format!("{}/{}{more} done", count("done"), steps.len());
+    for status in ["failed", "skipped"] {
+        match count(status) {
+            0 => {}
+            n => row.push_str(&format!(", {n} {status}")),
+        }
+    }
+    if let Some(step) = steps.iter().find(|x| x["status"] == "in_progress") {
+        row.push_str(&format!(" · now: {}", short(step, "title")));
+    }
+    Some(row)
 }
 
 /// #456: the rows of a long output kept for ctrl+o. Head-first, but the last `tail` lines (the
@@ -828,9 +875,29 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
         "task_start" => {
             live.task_tools = 0;
             live.last_stop_reason.clear();
+            live.plan_row.clear();
             vec![]
         }
-        "heartbeat" | "policy_evaluated" => vec![],
+        // #609, silent on purpose: `message_delta` is a preview of the `message` that follows;
+        // a `budget_charge` is bookkeeping, the plain chat prints none either; and the `plan`
+        // snapshot sent just before a `plan_step_status` has drawn that change.
+        "heartbeat"
+        | "policy_evaluated"
+        | "message_delta"
+        | "message_delta_reset"
+        | "budget_charge"
+        | "plan_step_status" => vec![],
+        // #609: in place, on the strip. A chunk for any call but the one shown there (a late
+        // one, after its `tool_result`) is dropped.
+        "tool_progress" => {
+            let (id, chunk) = (str_of(&v, "id"), str_of(&v, "chunk"));
+            let shown = live.tool_names.last().is_some_and(|(open, _)| *open == id);
+            let last = chunk.lines().rfind(|l| !l.trim().is_empty());
+            if let Some(last) = last.filter(|_| shown && live.tool.is_some()) {
+                live.progress = crate::thai_words::field_display(&bound_to(last.trim(), 200));
+            }
+            vec![]
+        }
         "subagent_progress" => {
             agent_run_update(live, &v, false);
             vec![]
@@ -847,6 +914,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
         "tool_call" => {
             let name = str_of(&v, "name");
             live.tool = Some((name.clone(), Instant::now()));
+            live.progress.clear();
             live.task_tools += 1;
             let id = str_of(&v, "id");
             live.tool_names.retain(|(open, _)| *open != id);
@@ -942,15 +1010,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 let (lines, tail, code) = envelope
                     .unwrap_or_else(|| (out.lines().map(bound).collect(), 0, String::new()));
                 let first = lines.first().cloned().unwrap_or_default();
-                let n = lines.len();
-                let more = if n > 1 {
-                    // #456: kept (already sanitized and scrubbed by `str_of`) for ctrl+o.
-                    live.last_output = Some(kept_rows(&lines, tail, style));
-                    live.last_collapsed_diff = None;
-                    format!("  (+{} lines · ctrl+o)", n - 1)
-                } else {
-                    String::new()
-                };
+                let more = keep_output(live, &lines, tail, style);
                 vec![vec![s(
                     format!("  {}  {first}{more}{code}", glyph("⎿", "L")),
                     style,
@@ -1427,6 +1487,133 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                     fg(Color::Red),
                 ),
             ]]
+        }
+        "policy_override" => {
+            let (tool, by) = (short(&v, "tool_name"), short(&v, "override_source"));
+            let (rule, why) = (
+                short(&v, "original_policy_id"),
+                short(&v, "override_reason"),
+            );
+            let rest = format!("{tool} · {rule} refused it, {by} allowed it: {why}");
+            notice(glyph("⚠", "!"), Color::Yellow, "policy override", rest)
+        }
+        "turn_retry" => {
+            let (n, max) = (short(&v, "attempt"), short(&v, "max"));
+            let wait = sane(&v, "backoff_secs").map_or(String::new(), |d| format!(" in {d:.1}s"));
+            let rest = format!("attempt {n}/{max}{wait} · {}", short(&v, "reason"));
+            notice(glyph("▲", "!"), Color::Yellow, "retrying", rest)
+        }
+        "phase_change" => {
+            let (step, total) = (sane(&v, "step"), sane(&v, "total"));
+            let at = step.zip(total).map(|(n, of)| format!("step {n}/{of}"));
+            let label = Some(short(&v, "label")).filter(|l| !l.is_empty());
+            let detail: Vec<String> = at.into_iter().chain(label).collect();
+            let mut rest = short(&v, "to");
+            if !detail.is_empty() {
+                rest.push_str(&format!(" ({})", detail.join(": ")));
+            }
+            notice(glyph("◇", "*"), Color::Cyan, "phase", rest)
+        }
+        "plan" => match plan_line(&v) {
+            Some(row) if row != live.plan_row => {
+                live.plan_row.clone_from(&row);
+                notice(glyph("◇", "*"), Color::Cyan, "plan", row)
+            }
+            _ => vec![],
+        },
+        "plan_progress" => match (short(&v, "step_id"), short(&v, "status")) {
+            (step, status) if step.is_empty() => {
+                notice(glyph("◇", "*"), Color::Cyan, "plan ended", status)
+            }
+            // The snapshot and the step status that came with this one drew it.
+            _ if prev_kind == "plan_step_status" => vec![],
+            (step, status) => {
+                let rest = format!("{step} {status}");
+                notice(glyph("◇", "*"), Color::Cyan, "plan step", rest)
+            }
+        },
+        "goal_done" => {
+            let rest = match v["diff_lines"].as_u64() {
+                Some(n) => format!("{n} lines changed"),
+                None => "size of the change unknown".to_string(),
+            };
+            notice(glyph("✓", "OK"), Color::Green, "goal done", rest)
+        }
+        "goal_wake_held" => {
+            let why = short(&v, "reason");
+            notice(glyph("▲", "!"), Color::Yellow, "wakes held", why)
+        }
+        "killed_by_switch" => {
+            let hard = v["hard"] == true;
+            let rest = match short(&v, "path") {
+                path if path.is_empty() && hard => {
+                    "still in force: wakes held; /proactive resume releases it".to_string()
+                }
+                path if hard => format!("{path} · wakes held, running agents cancelled"),
+                path => format!("{path} · wakes held"),
+            };
+            let label = if hard { "hard STOP" } else { "STOP" };
+            notice(glyph("■", "#"), Color::Red, label, rest)
+        }
+        "budget_exhausted" => {
+            let why = short(&v, "reason");
+            let rest = format!("no new wakes or agents this session · {why}");
+            notice(glyph("■", "#"), Color::Red, "budget exhausted", rest)
+        }
+        "budget_raised" => {
+            let limit = |side: &str, key: &str| {
+                let said = Some(short(&v[side], key)).filter(|n| !n.is_empty());
+                said.unwrap_or_else(|| "no limit".to_string())
+            };
+            let names = ["wakes", "spawns", "forks", "usd", "tokens"].into_iter();
+            let changed = names.filter_map(|name| {
+                let key = format!("max_{name}");
+                let (from, to) = (limit("from", &key), limit("to", &key));
+                (from != to).then(|| format!("{name} {from} {} {to}", glyph("→", "->")))
+            });
+            let rest = changed.collect::<Vec<_>>().join(", ");
+            notice(glyph("▲", "!"), Color::Yellow, "budget raised", rest)
+        }
+        "budget_unsaved" => {
+            let tail = if v["pending"] == false {
+                "spend written again since"
+            } else {
+                "a resume may undercount the spend"
+            };
+            let rest = format!("{tail} · {}", short(&v, "reason"));
+            notice(glyph("▲", "!"), Color::Yellow, "budget not saved", rest)
+        }
+        // #609: the answers to a `!command` and a file read of the person.
+        "user_shell_result" | "read_file_result" => {
+            let shell = kind == "user_shell_result";
+            let read = format!("read {}", short(&v, "path"));
+            let (what, refused, body, why) = match shell {
+                true => ("shell", "blocked", "output", "output"),
+                false => (read.as_str(), "refused", "content", "reason"),
+            };
+            let rule = short(&v, refused);
+            let bad = !rule.is_empty() || (shell && v["exit_code"] != 0);
+            let style = if bad { fg(Color::Red) } else { dim() };
+            let rest = if rule.is_empty() {
+                let lines: Vec<String> = str_of(&v, body).lines().map(bound).collect();
+                let more = keep_output(live, &lines, 0, style);
+                let first = lines.first().map_or("", String::as_str);
+                let cut = if v["truncated"] == true {
+                    " · cut"
+                } else {
+                    ""
+                };
+                let code = short(&v, "exit_code");
+                let code = Some(code).filter(|c| !c.is_empty() && c != "0");
+                let code = code.map_or(String::new(), |c| format!(" · exit code {c}"));
+                format!("{first}{more}{cut}{code}")
+            } else {
+                format!("{refused} by {rule}: {}", short(&v, why))
+            };
+            vec![vec![s(
+                format!("  {}  {what} · {rest}", glyph("⎿", "L")),
+                style,
+            )]]
         }
         other => vec![vec![s(format!("[{}]", first_line(other)), dim())]],
     }
@@ -3163,6 +3350,368 @@ mod tests {
             .len()
                 <= 1
         );
+    }
+
+    /// #609: `event` as chela writes it (a real `StreamEmitter`), one wire line per event.
+    #[cfg(unix)]
+    fn wire(event: &chela_transport::Event) -> Vec<String> {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Recorder(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Recorder {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("lock").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let recorder = Recorder::default();
+        let emitter = chela_transport::StreamEmitter::new(Box::new(recorder.clone()), "test-agent");
+        emitter.emit(event).expect("emit");
+        let bytes = recorder.0.lock().expect("lock").clone();
+        let text = String::from_utf8(bytes).expect("utf8");
+        text.lines().map(String::from).collect()
+    }
+
+    #[cfg(unix)]
+    fn shown(event: &chela_transport::Event, live: &mut Live) -> String {
+        let lines = wire(event);
+        let rows: Vec<Logical> = lines.iter().flat_map(|l| line(l, live)).collect();
+        plain(&rows)
+    }
+
+    /// #609: every event that was drawn as `[name]`, through the real wire format.
+    #[test]
+    #[cfg(unix)]
+    fn kernel_events_are_drawn_as_rows() {
+        use chela_transport::{BudgetLimits, Event};
+        let _guard = display_test_lock();
+        let limits = |max_wakes, max_usd| BudgetLimits {
+            max_wakes,
+            max_spawns: 4,
+            max_forks: 2,
+            max_usd,
+            max_tokens: None,
+        };
+        let phase = |step, total, label: Option<&str>| Event::PhaseChange {
+            from: None,
+            to: "implement".into(),
+            step,
+            total,
+            label: label.map(String::from),
+        };
+        let shell = |exit_code, output: &str, blocked: Option<&str>| Event::UserShellResult {
+            id: "u1".into(),
+            exit_code,
+            output: output.into(),
+            truncated: false,
+            blocked: blocked.map(String::from),
+        };
+        let read = |content: Option<&str>, refused: Option<&str>| Event::ReadFileResult {
+            id: "r1".into(),
+            path: "src/a.rs".into(),
+            content: content.map(String::from),
+            size: content.map(|c| c.len() as u64),
+            refused: refused.map(String::from),
+            reason: refused.map(|_| "outside the work folder".into()),
+        };
+        let progress = |step: Option<&str>, status: &str| Event::PlanProgress {
+            plan_id: "p1".into(),
+            step_id: step.map(String::from),
+            status: status.into(),
+        };
+        let stop = |hard, path: &str| Event::ProactiveStop {
+            hard,
+            path: path.into(),
+        };
+        let unsaved = |pending| Event::BudgetUnsaved {
+            reason: "disk full".into(),
+            pending,
+        };
+        for (event, want) in [
+            (
+                Event::PolicyOverride {
+                    tool_name: "bash".into(),
+                    original_policy_id: "headless".into(),
+                    override_source: "config-signed".into(),
+                    override_reason: "release job".into(),
+                },
+                "⚠ policy override bash · headless refused it, config-signed allowed it: release job",
+            ),
+            (
+                Event::TurnRetry {
+                    attempt: 2,
+                    max: 5,
+                    reason: "overloaded".into(),
+                    backoff_secs: 4.0,
+                },
+                "▲ retrying attempt 2/5 in 4.0s · overloaded",
+            ),
+            (
+                phase(Some(2), Some(6), Some("tests")),
+                "◇ phase implement (step 2/6: tests)",
+            ),
+            (phase(Some(2), Some(6), None), "◇ phase implement (step 2/6)"),
+            (phase(None, None, Some("tests")), "◇ phase implement (tests)"),
+            (phase(None, None, None), "◇ phase implement"),
+            (progress(Some("s2"), "started"), "◇ plan step s2 started"),
+            (progress(None, "superseded"), "◇ plan ended superseded"),
+            (
+                Event::GoalDone {
+                    diff_lines: Some(42),
+                },
+                "✓ goal done 42 lines changed",
+            ),
+            (
+                Event::GoalDone { diff_lines: None },
+                "✓ goal done size of the change unknown",
+            ),
+            (
+                Event::GoalHeld {
+                    reason: "goal is blocked".into(),
+                },
+                "▲ wakes held goal is blocked",
+            ),
+            (stop(false, "/h/STOP"), "■ STOP /h/STOP · wakes held"),
+            (
+                stop(true, "/h/STOP"),
+                "■ hard STOP /h/STOP · wakes held, running agents cancelled",
+            ),
+            (
+                stop(true, ""),
+                "■ hard STOP still in force: wakes held; /proactive resume releases it",
+            ),
+            (
+                Event::BudgetExhausted {
+                    reason: "max wakes 10".into(),
+                },
+                "■ budget exhausted no new wakes or agents this session · max wakes 10",
+            ),
+            (
+                Event::BudgetRaised {
+                    from: limits(5, Some(2.5)),
+                    to: limits(10, None),
+                },
+                "▲ budget raised wakes 5 → 10, usd 2.5 → no limit",
+            ),
+            (
+                unsaved(true),
+                "▲ budget not saved a resume may undercount the spend · disk full",
+            ),
+            (
+                unsaved(false),
+                "▲ budget not saved spend written again since · disk full",
+            ),
+            (
+                shell(Some(0), "one\ntwo", None),
+                "  ⎿  shell · one  (+1 lines · ctrl+o)",
+            ),
+            (shell(Some(3), "no", None), "  ⎿  shell · no · exit code 3"),
+            (
+                shell(None, "not allowed", Some("headless")),
+                "  ⎿  shell · blocked by headless: not allowed",
+            ),
+            (
+                read(Some("fn a() {}\n}\n"), None),
+                "  ⎿  read src/a.rs · fn a() {}  (+1 lines · ctrl+o)",
+            ),
+            (
+                read(None, Some("workspace")),
+                "  ⎿  read src/a.rs · refused by workspace: outside the work folder",
+            ),
+        ] {
+            assert_eq!(shown(&event, &mut Live::default()), want, "{event:?}");
+        }
+    }
+
+    /// #609: a plan is drawn once per change, however many events chela sends for it.
+    #[test]
+    #[cfg(unix)]
+    fn a_plan_is_drawn_once_per_change() {
+        use chela_transport::plan_snapshot::{PlanStepWire, StepStatus};
+        use chela_transport::Event;
+        let _guard = display_test_lock();
+        let mut live = Live::default();
+        let plan = |status| Event::Plan {
+            schema: 1,
+            revision: 1,
+            task: Some(1),
+            turn: 1,
+            steps: [("s1", "read", StepStatus::Done), ("s2", "write", status)]
+                .map(|(id, title, status)| PlanStepWire {
+                    id: id.into(),
+                    title: title.into(),
+                    status,
+                })
+                .into(),
+            truncated: false,
+            replay: false,
+        };
+        let started = plan(StepStatus::InProgress);
+        assert_eq!(shown(&started, &mut live), "◇ plan 1/2 done · now: write");
+        let step = Event::PlanStepStatus {
+            schema: 1,
+            revision: 1,
+            task: Some(1),
+            turn: 1,
+            id: "s2".into(),
+            status: StepStatus::InProgress,
+            source: "reported",
+        };
+        assert_eq!(shown(&step, &mut live), "");
+        let progress = Event::PlanProgress {
+            plan_id: "p1".into(),
+            step_id: Some("s2".into()),
+            status: "started".into(),
+        };
+        assert_eq!(shown(&progress, &mut live), "");
+        assert_eq!(shown(&started, &mut live), "", "a replay repeats it");
+        let failed = plan(StepStatus::Failed);
+        assert_eq!(shown(&failed, &mut live), "◇ plan 1/2 done, 1 failed");
+        line(r#"{"type":"task_start"}"#, &mut live);
+        assert_ne!(shown(&failed, &mut live), "", "a new task says it again");
+    }
+
+    /// #609: progress changes the running tool in place, only for the call on the strip.
+    #[test]
+    #[cfg(unix)]
+    fn tool_progress_updates_the_running_tool_and_adds_no_row() {
+        let progress = |id: &str, chunk: &str| chela_transport::Event::ToolProgress {
+            id: id.into(),
+            chunk: chunk.into(),
+        };
+        let mut live = Live::default();
+        let call = r#"{"type":"tool_call","id":"c1","name":"bash","input":"{}"}"#;
+        line(call, &mut live);
+        assert_eq!(shown(&progress("c1", "one\ntwo\n\n"), &mut live), "");
+        assert_eq!(live.progress, "two");
+        shown(&progress("other", "three"), &mut live);
+        assert_eq!(live.progress, "two");
+        line(r#"{"type":"tool_result","id":"c1","output":""}"#, &mut live);
+        shown(&progress("c1", "late"), &mut live);
+        assert_eq!(live.progress, "two", "drawn only while a tool runs");
+        line(&call.replace("c1", "c2"), &mut live);
+        assert_eq!(live.progress, "", "the next call starts clean");
+    }
+
+    /// #609: hostile text in any field of the new rows: no escape, no secret, one bounded row,
+    /// and never in the style of chela-tui's own words.
+    #[test]
+    fn new_event_rows_clean_and_bound_wire_text() {
+        let _guard = display_test_lock();
+        let key = "sk-ant-0123456789abcdefghijklmnopqrstuvwxyz";
+        let bad = format!(
+            "\u{1b}[31m{key} \u{1b}]0;t\u{7}{}\n■ budget exhausted",
+            "x".repeat(5000)
+        );
+        for (kind, fields) in [
+            (
+                "policy_override",
+                &[
+                    "tool_name",
+                    "original_policy_id",
+                    "override_source",
+                    "override_reason",
+                ][..],
+            ),
+            ("turn_retry", &["attempt", "max", "reason"]),
+            ("phase_change", &["to", "label"]),
+            ("plan_progress", &["step_id", "status"]),
+            ("goal_wake_held", &["reason"]),
+            ("killed_by_switch", &["path"]),
+            ("budget_exhausted", &["reason"]),
+            ("budget_unsaved", &["reason"]),
+            ("user_shell_result", &["blocked", "output"]),
+            ("read_file_result", &["path", "refused", "reason"]),
+        ] {
+            let mut event = json!({ "type": kind });
+            for field in fields {
+                event[*field] = json!(bad);
+            }
+            let rows = line(&event.to_string(), &mut Live::default());
+            let text = plain(&rows);
+            assert_eq!(rows.len(), 1, "{kind}");
+            assert!(!text.contains(['\u{1b}', '\u{7}', '\n']), "{kind}: {text}");
+            assert!(!text.contains(key), "{kind}: {text}");
+            assert_eq!(
+                text.matches("■ budget").count(),
+                usize::from(kind == "budget_exhausted"),
+                "{kind}"
+            );
+            assert!(text.chars().count() < 1000, "{kind}: {}", text.len());
+            for span in rows[0].iter().filter(|s| s.content.contains("xxx")) {
+                assert!(
+                    !span.style.sub_modifier.contains(Modifier::HIDDEN),
+                    "{kind}"
+                );
+            }
+        }
+        let steps = json!([{"id":"s1","title":bad,"status":"in_progress"}]);
+        let limits = json!({ "max_wakes": bad });
+        let raised = json!({"type":"budget_raised","from":limits,"to":{"max_wakes":2}});
+        for event in [json!({"type":"plan","steps":steps}), raised] {
+            let text = plain(&line(&event.to_string(), &mut Live::default()));
+            assert!(
+                !text.contains(['\u{1b}', '\n']) && !text.contains(key),
+                "{text}"
+            );
+            assert!(text.chars().count() < 300, "{text}");
+        }
+        let mut live = Live::default();
+        line(r#"{"type":"tool_call","id":"c","name":"bash"}"#, &mut live);
+        let chunk = bad.replace("\n■ budget exhausted", "");
+        let event = json!({"type":"tool_progress","id":"c","chunk":chunk});
+        assert!(line(&event.to_string(), &mut live).is_empty());
+        let text = &live.progress;
+        assert!(text.contains("xxx") && text.chars().count() < 300, "{text}");
+        assert!(!text.contains('\u{1b}') && !text.contains(key), "{text}");
+    }
+
+    /// #609: every event chela can send is drawn, or is on this list. The names come from
+    /// `Event::type_name`, whose match the compiler keeps complete, so a new event fails here
+    /// until someone decides how it is shown.
+    #[test]
+    fn every_kernel_event_is_drawn_or_silent_by_choice() {
+        const SILENT: [&str; 15] = [
+            // State only: the strip, the panel, the cost or the input queue shows it.
+            "turn_start",
+            "task_start",
+            "provider_usage",
+            "subagent_progress",
+            "tool_progress",
+            // Silent for the bare event below; drawn when it has something to say.
+            "spawn_decision",
+            "command_reply",
+            "plan",
+            "input_ack",
+            "message_delta",
+            "message_delta_reset",
+            "heartbeat",
+            "policy_evaluated",
+            "budget_charge",
+            "plan_step_status",
+        ];
+        let source = include_str!("../../chela-transport/src/lib.rs");
+        let body = source
+            .split_once("fn type_name(&self)")
+            .expect("type_name")
+            .1;
+        let body = body.split_once("\n    }").expect("its end").0;
+        let names: Vec<&str> = body
+            .lines()
+            .filter_map(|l| l.split_once("=> \"")?.1.split('"').next())
+            .collect();
+        assert!(names.len() > 50, "{names:?}");
+        assert_eq!(names.len(), body.matches("Self::").count());
+        for name in &names {
+            let event = json!({ "type": name }).to_string();
+            let rows = line(&event, &mut Live::default());
+            assert_ne!(plain(&rows), format!("[{name}]"), "{name} is not handled");
+            assert_eq!(rows.is_empty(), SILENT.contains(name), "{name}");
+        }
     }
 
     #[cfg(unix)]
