@@ -1167,13 +1167,14 @@ resume(session_id) -> session                           # reattach from SQLite s
     `no_turn_running`. A provider or billing error is the plain REPL's `credits_exhausted` `error`
     event, then the reply with `failed` and no lines. `retry` becomes a prompt before any check of a
     prompt runs, so it skips none. This loop never archives a task; it remembers how the last prompt
-    ended instead. A failed or interrupted prompt with a task state gives the plain REPL's
-    `[RETRY]` text; one that billing refused before it set a task is sent again whole, with its skill
-    and attachments; after a success there is nothing to retry (the plain REPL would still look
-    further back). A transient error and a skipped duplicate change nothing, and a resumed session
-    remembers no prompt. With nothing to retry the answer is the `error` event `retry_failed`
-    alone. When a failing turn replaced an earlier goal, the kernel rolls that goal back, so
-    `retry` cannot resume the new one.
+    ended instead. A failed or interrupted prompt with a task goal gives the plain REPL's `[RETRY]`
+    text, also for a goal that it set and the kernel rolled back; a goal that had ended before is not
+    its own, and one set again with the same text and criteria counts as that goal. A prompt that
+    billing refused before it set a goal is sent again whole, with its skill and attachments. After a
+    success there is nothing to retry (the plain REPL would still look further back), nor after a
+    prompt that was refused for its skill or an attachment. A transient error and a skipped duplicate
+    change nothing, and a resumed session remembers no prompt. With nothing to retry the answer is the
+    `error` event `retry_failed` alone; its text can differ from the plain REPL's.
     **`--allow-set-model`** (framed interactive input only, else a usage error): accepts
     `set_model` without the approval channel, and no other frame that needs the channel. It
     changes no policy, sandbox or approval tier and is not passed to sub-agents. The frame MAC

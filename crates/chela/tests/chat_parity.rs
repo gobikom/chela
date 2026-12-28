@@ -956,6 +956,77 @@ fn a_retry_runs_only_after_a_failed_turn() {
     chat.finish();
 }
 
+/// A finished goal is not run again, also when the next prompt reported a step; a goal that a
+/// failing prompt set is, though the kernel rolled it back.
+#[test]
+fn a_retry_runs_the_goal_of_the_failed_prompt() {
+    let sandbox = Sandbox::new();
+    let gate = Gate::default();
+    let held = gate.clone();
+    let mock = Mock::start(move |_, n| match n {
+        0..=5 => Reply::finished_goal(n),
+        6 => Reply::tool(
+            "report_phase",
+            &json!({"phase": "implementing", "step": 1, "total": 3}),
+        ),
+        7 => {
+            held.wait();
+            Reply::text("late")
+        }
+        8 => Reply::tool("set_task_goal", &json!({"goal": "second goal"})),
+        9 => Reply::error("bad request"),
+        _ => Reply::text("ok"),
+    });
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+    chat.say("start the task");
+    chat.wait_turns(1);
+    chat.say("go on");
+    chat.wait("the held request", |c| c.mock.bodies().len() == 8);
+    chat.frame(json!({"type": "interrupt"}));
+    chat.wait_event("turn_end", "interrupted");
+    gate.open();
+    chat.frame(command_frame("retry", ""));
+    chat.wait_event("error", "no failed task with saved state");
+    chat.say("another task");
+    chat.wait_turns(3);
+    chat.frame(command_frame("retry", ""));
+    chat.wait_turns(4);
+    assert_eq!(retried(&chat), (1, 1), "{}", chat.report());
+    let request = &mock.bodies()[10];
+    assert!(last_prompt(request).contains("Goal: second goal."));
+    // The model is told of the goal it resumes, not of the finished one.
+    assert!(!request.contains("Goal: parity goal"), "{request}");
+    chat.finish();
+}
+
+/// A prompt refused for its skill or attachment never ran: `/retry` says so and does not send
+/// the task that failed before it.
+#[test]
+fn a_retry_after_a_refused_prompt_sends_no_older_one() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, n| match n {
+        0 => Reply::goal(),
+        1 | 2 => Reply::error("bad request"),
+        _ => Reply::text("ok"),
+    });
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+    for (turns, field, value, code) in [
+        (1, "skill", json!("none"), "unknown_skill"),
+        (2, "attachments", json!(["none.md"]), "attachment_refused"),
+    ] {
+        chat.say("start the task");
+        chat.wait_turns(turns);
+        let mut prompt = json!({"type": "prompt", "text": "the hall"});
+        prompt[field] = value;
+        chat.frame(prompt);
+        chat.wait_event("error", code);
+        chat.frame(command_frame("retry", ""));
+        chat.wait("the refusal", |c| retried(c) == (0, turns));
+    }
+    assert!(chat.has(Evidence::Event("error", "refused before it ran")));
+    chat.finish();
+}
+
 /// chela#673: the answers of an `agent/` model carry the names of the tools it used, and another
 /// model gets them as calls. `/compact` keeps that for the answers it keeps.
 #[test]
@@ -993,13 +1064,7 @@ fn a_retry_sends_a_prompt_without_a_task_again() {
         assert!(git.status().expect("git").success());
     }
     let mock = Mock::start(|_, n| match n {
-        0 => Reply::goal(),
-        1 => Reply::tool("update_task_ac", &json!({"id": "ac1", "status": "passed"})),
-        2..=4 => {
-            let phase = ["executing", "verifying", "done"][n - 2];
-            Reply::tool("task_phase", &json!({"phase": phase}))
-        }
-        5 => Reply::tool("done", &json!({"summary": "did it"})),
+        0..=5 => Reply::finished_goal(n),
         6 => Reply::out_of_credits(),
         _ => Reply::text("ok"),
     });
@@ -1465,10 +1530,27 @@ impl Reply {
         )
     }
 
+    /// The answers 0 to 5 of a turn that sets that goal and finishes it.
+    fn finished_goal(n: usize) -> Self {
+        match n {
+            0 => Self::goal(),
+            1 => Self::tool("update_task_ac", &json!({"id": "ac1", "status": "passed"})),
+            5 => Self::tool("done", &json!({"summary": "did it"})),
+            _ => {
+                let phase = ["executing", "verifying", "done"][n - 2];
+                Self::tool("task_phase", &json!({"phase": phase}))
+            }
+        }
+    }
+
     fn out_of_credits() -> Self {
+        Self::error("Your credit balance is too low to access the Anthropic API.")
+    }
+
+    fn error(message: &str) -> Self {
         Self {
             status: "400 Bad Request",
-            body: json!({"type": "error", "error": {"type": "invalid_request_error", "message": "Your credit balance is too low to access the Anthropic API."}}).to_string(),
+            body: json!({"type": "error", "error": {"type": "invalid_request_error", "message": message}}).to_string(),
         }
     }
 }

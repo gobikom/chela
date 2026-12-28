@@ -3384,6 +3384,8 @@ pub struct ConversationRuntime<C, T> {
     /// step-advance auto-infer that keeps the AC counter moving when the
     /// model reports phases but never calls update_task_ac.
     last_report_step: Option<(String, u32)>,
+    /// The task state that the last rollback replaced by an earlier one.
+    rolled_back_task: Option<TaskState>,
     /// chela#560 (AC2): where the turn-start recall section sits in
     /// `system_prompt`, so a phase-transition recall can replace it in place
     /// instead of stacking sections. `None` until the first recall fires.
@@ -3638,6 +3640,7 @@ where
             plan_notes_held: Vec::new(),
             recent_assistant_prefixes: std::collections::VecDeque::new(),
             last_report_step: None,
+            rolled_back_task: None,
             recall_section_index: None,
             turn_base_len,
             pending_attachment_block: String::new(),
@@ -5066,6 +5069,11 @@ where
             self.sync_task_state_to_session();
             self.notify_task_state();
         }
+    }
+
+    /// chela#609: the task of a failed turn, where the rollback brought back an earlier one.
+    pub fn take_rolled_back_task(&mut self) -> Option<TaskState> {
+        self.rolled_back_task.take()
     }
 
     /// chela#347: read-only view of the runtime task state.
@@ -7225,7 +7233,8 @@ where
         // callback can still access them. Reverting to None would silently
         // drop the callback — the exact bug chela#346 fixed for the success path.
         if snapshot.task_state.is_some() {
-            self.task_state = snapshot.task_state.clone();
+            self.rolled_back_task =
+                std::mem::replace(&mut self.task_state, snapshot.task_state.clone());
         }
         if snapshot.delegation_info.is_some() {
             self.delegation_info = snapshot.delegation_info.clone();

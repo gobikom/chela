@@ -1307,6 +1307,7 @@ fn run_framed_loop(
                         },
                     };
                     if let Some((code, message)) = refusal {
+                        last_prompt.refused |= !retry;
                         demux.set_turn_running(false);
                         emitter.emit_lossy(&Event::Error {
                             code: code.to_string(),
@@ -1354,6 +1355,7 @@ fn run_framed_loop(
                             runtime.set_attachment_block(block.text);
                         }
                         Err(refusal) => {
+                            last_prompt.refused |= !retry;
                             demux.set_turn_running(false);
                             emitter.emit_lossy(&Event::Error {
                                 code: "attachment_refused".to_string(),
@@ -1411,7 +1413,9 @@ fn run_framed_loop(
                         errno: note.errno,
                     });
                 }
-                last_prompt.ended(&frame.payload, &result, runtime.task_state());
+                let undone = runtime.take_rolled_back_task();
+                let tasks = [runtime.task_state(), undone.as_ref()];
+                last_prompt.ended(&frame.payload, &result, tasks);
                 finish_turn(&emitter, &result, usage_ledger.end_turn());
                 if let Some(end) = terminal_condition(&emitter, signals, &session_dir, last_work) {
                     break 'session end;

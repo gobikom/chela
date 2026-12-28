@@ -57,6 +57,16 @@ pub(crate) fn error_task_outcome(error: &RuntimeError) -> TaskOutcome {
     }
 }
 
+/// Goal and criteria make a task; its phase, its steps and what has passed are progress.
+fn same_task(a: &TaskState, b: &TaskState) -> bool {
+    let criteria = |t: &TaskState| -> Vec<_> {
+        let all = t.acceptance_criteria.iter();
+        all.map(|ac| (ac.id.clone(), ac.description.clone()))
+            .collect()
+    };
+    a.goal == b.goal && criteria(a) == criteria(b)
+}
+
 /// How the last prompt of a framed session ended. That loop never archives a task, so this is
 /// what `/retry` goes by.
 #[derive(Default)]
@@ -66,40 +76,56 @@ pub(crate) struct LastPrompt {
     resend: Option<Payload>,
     /// The live task state when a task ended: a later prompt did not set it.
     closed: Option<TaskState>,
+    /// A later prompt was refused for its skill or an attachment, and never ran.
+    pub(crate) refused: bool,
 }
 
 impl LastPrompt {
     /// Remember a finished turn. As in the plain chat, a transient error and a skipped
     /// duplicate end no task, and a failure without a task keeps an earlier one resumable.
+    /// `tasks` is the live state, then the one a rollback took away. The prompt's own task is
+    /// the first that had not ended before, or that had failed and went on in this prompt.
     pub(crate) fn ended(
         &mut self,
         payload: &Payload,
         result: &Result<TurnSummary, RuntimeError>,
-        live: Option<&TaskState>,
+        tasks: [Option<&TaskState>; 2],
     ) {
-        self.resend = None;
         let outcome = match result {
             Ok(summary) if summary.ended == TurnEnd::DuplicateSkipped => return,
             Err(error) if error.is_transient() => return,
             Ok(summary) => crate::task_outcome_for(summary.ended),
             Err(error) => error_task_outcome(error),
         };
-        let own = live.filter(|s| self.closed.as_ref() != Some(*s)).cloned();
+        (self.resend, self.refused) = (None, false);
+        let failed = match &self.last {
+            Some((o, Some(s))) if crate::is_retryable_outcome(*o) => Some(s),
+            _ => None,
+        };
+        let is_own = |s: &&TaskState| match &self.closed {
+            Some(c) if same_task(c, s) => c != *s && failed.is_some_and(|f| same_task(f, s)),
+            _ => true,
+        };
+        let own = tasks.into_iter().flatten().find(is_own).cloned();
+        let keep = own.is_none() && failed.is_some() && crate::is_retryable_outcome(outcome);
         if own.is_none() && matches!(result, Err(e) if e.is_credits_exhausted()) {
             self.resend = Some(payload.clone());
         }
         if !matches!(result, Ok(s) if s.ended == TurnEnd::AssistantStopped) {
-            self.closed = live.cloned();
+            self.closed = tasks[0].cloned();
         }
-        let resumable = matches!(&self.last, Some((o, Some(_))) if crate::is_retryable_outcome(*o));
-        if own.is_some() || !crate::is_retryable_outcome(outcome) || !resumable {
+        if !keep {
             self.last = Some((outcome, own));
         }
     }
 
     /// The payload of the prompt `/retry` runs, and the task state to restore for it.
     pub(crate) fn retry(&mut self) -> Result<(Payload, Option<TaskState>), [&'static str; 2]> {
-        if let Some(payload) = self.resend.take() {
+        if self.refused {
+            let message = "a prompt was refused before it ran — nothing to retry";
+            return Err([message, message]);
+        }
+        if let Some(payload) = self.resend.clone() {
             return Ok((payload, None));
         }
         let (text, state) = resume(self.last.clone())?;
@@ -219,7 +245,7 @@ mod tests {
             (failed("credits_exhausted"), resumed("failed")),
         ] {
             let mut last = LastPrompt::default();
-            last.ended(&p, &result, Some(&a));
+            last.ended(&p, &result, [Some(&a), None]);
             assert_eq!(retry(&mut last), expected, "{result:?}");
         }
     }
@@ -228,15 +254,15 @@ mod tests {
     fn a_finished_goal_is_not_resumed_and_an_open_one_is() {
         let (a, p) = (TaskState::new("a"), payload("p"));
         let mut last = LastPrompt::default();
-        last.ended(&p, &turn(TurnEnd::Done), Some(&a));
-        last.ended(&p, &failed("turn_failed"), Some(&a));
+        last.ended(&p, &turn(TurnEnd::Done), [Some(&a), None]);
+        last.ended(&p, &failed("turn_failed"), [Some(&a), None]);
         assert_eq!(retry(&mut last), NO_STATE);
         let mut last = LastPrompt::default();
-        last.ended(&p, &turn(TurnEnd::AssistantStopped), Some(&a));
-        last.ended(&p, &failed("turn_failed"), Some(&a));
+        last.ended(&p, &turn(TurnEnd::AssistantStopped), [Some(&a), None]);
+        last.ended(&p, &failed("turn_failed"), [Some(&a), None]);
         assert!(retry(&mut last).contains("Goal: a."));
         // The retried turn owns the task again.
-        last.ended(&p, &turn(TurnEnd::Interrupted), Some(&a));
+        last.ended(&p, &turn(TurnEnd::Interrupted), [Some(&a), None]);
         assert!(retry(&mut last).contains("(failed: replied)"));
     }
 
@@ -244,32 +270,59 @@ mod tests {
     fn a_transient_error_a_duplicate_and_a_failure_without_a_task_keep_the_failed_one() {
         let (a, p) = (TaskState::new("a"), payload("p"));
         let mut last = LastPrompt::default();
-        last.ended(&p, &failed("turn_failed"), Some(&a));
+        last.ended(&p, &failed("turn_failed"), [Some(&a), None]);
         for result in [
             Err(RuntimeError::transient("later")),
             turn(TurnEnd::DuplicateSkipped),
             failed("turn_failed"),
         ] {
-            last.ended(&p, &result, Some(&a));
+            last.ended(&p, &result, [Some(&a), None]);
             assert!(last
                 .retry()
                 .is_ok_and(|(_, state)| state.as_ref() == Some(&a)));
             last.closed = Some(a.clone());
         }
-        last.ended(&p, &turn(TurnEnd::AssistantStopped), Some(&a));
+        last.ended(&p, &turn(TurnEnd::AssistantStopped), [Some(&a), None]);
         let later = Err(RuntimeError::transient("later"));
-        last.ended(&p, &later, Some(&TaskState::new("b")));
+        last.ended(&p, &later, [Some(&TaskState::new("b")), None]);
         assert_eq!(retry(&mut last), NOT_FAILED);
     }
 
     #[test]
-    fn a_prompt_billing_refused_before_a_task_is_sent_again_once() {
+    fn a_failed_prompt_owns_a_task_only_if_none_like_it_had_finished() {
+        let (a, b, p) = (TaskState::new("a"), TaskState::new("b"), payload("p"));
+        let mut moved = a.clone();
+        (moved.phase_step, moved.phase_total) = (Some(1), Some(3));
         let mut last = LastPrompt::default();
-        last.ended(&payload("p"), &failed("credits_exhausted"), None);
-        assert_eq!(last.retry(), Ok((payload("p"), None)));
+        last.ended(&p, &turn(TurnEnd::Done), [Some(&a), None]);
+        last.ended(&p, &turn(TurnEnd::Interrupted), [Some(&moved), None]);
         assert_eq!(retry(&mut last), NO_STATE);
-        last.ended(&payload("p"), &failed("credits_exhausted"), None);
-        last.ended(&payload("q"), &turn(TurnEnd::AssistantStopped), None);
+        // The rollback of a failed turn brings the finished goal back.
+        last.ended(&p, &failed("turn_failed"), [Some(&a), Some(&b)]);
+        assert_eq!(last.retry().expect("b").1.as_ref(), Some(&b));
+        // A failed goal that went on is resumed from where it is now, an open one as it was.
+        let mut last = LastPrompt::default();
+        last.ended(&p, &failed("turn_failed"), [Some(&a), None]);
+        last.ended(&p, &turn(TurnEnd::Interrupted), [Some(&moved), None]);
+        assert_eq!(last.retry().expect("a").1.as_ref(), Some(&moved));
+        last.ended(&p, &failed("turn_failed"), [Some(&a), Some(&b)]);
+        assert_eq!(last.retry().expect("a").1.as_ref(), Some(&a));
+    }
+
+    #[test]
+    fn a_prompt_billing_refused_before_a_task_is_kept_until_a_prompt_ends() {
+        let mut last = LastPrompt::default();
+        last.ended(&payload("p"), &failed("credits_exhausted"), [None; 2]);
+        for result in [
+            Err(RuntimeError::transient("later")),
+            turn(TurnEnd::DuplicateSkipped),
+        ] {
+            assert_eq!(last.retry(), Ok((payload("p"), None)));
+            last.ended(&payload("q"), &result, [None; 2]);
+        }
+        last.refused = true;
+        assert!(retry(&mut last).contains("refused before it ran"));
+        last.ended(&payload("q"), &turn(TurnEnd::AssistantStopped), [None; 2]);
         assert_eq!(retry(&mut last), NOT_FAILED);
     }
 
