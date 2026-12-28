@@ -4,7 +4,7 @@ A subagent is never launched with `--mcp` or `--recall`, and a caller cannot add
 starts servers (operator-configured commands), and `--mcp NAME` would start even an
 `autoload: false` server the parent never started. The child's MCP tools are bounded by the
 `--tools` list it is given, which holds only the parent's. The child itself starts only the
-servers marked `allow_in_children: true` (see [MCP servers below](mcp.md#mcp-servers-chelaconfigjson)). An `agent` tool `model` (per call or
+servers marked `allow_in_children: true` (see [MCP servers](mcp.md#mcp-servers-chelaconfigjson)). An `agent` tool `model` (per call or
 from a definition's `model:`) must run on the parent's provider and credential set: the `agent/`
 bridge, `anthropic`, `codex`, `openai`, `zai`, `grok`, `deepseek` and `opencode` are separate.
 A model registry alias is resolved first, through the registry the child would read

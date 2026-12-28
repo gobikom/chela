@@ -2,6 +2,15 @@
 
 ## Sandbox configuration
 
+**What counts as a credential.** Only these turn on the default sandbox described below:
+
+- a sign-in file that chela reads: `credentials.json`, `codex-auth/default.json` or `grok-auth/default.json` under `$CHELA_HOME` (default `~/.chela`);
+- Claude Code's `.credentials.json` or `credentials.json` under `~/.claude` (or `$CLAUDE_CONFIG_HOME`);
+- Codex CLI's `~/.codex/auth.json`;
+- a non-empty `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`.
+
+Nothing else counts: not `OPENAI_API_KEY` or another provider's key, not a Grok CLI sign-in, and not a sign-in kept only in a keychain. With none of these, a run that is given no `--policy` uses `--policy allow-all`: **commands run unasked and, without `--sandbox`, unconfined.** Pass `--sandbox workspace-write` to confine them. With one of them, `-p` refuses commands unless a confining preset is active.
+
 Set `sandbox.preset` in `config.json`, for example `{"sandbox":{"preset":"workspace-write"}}`.
 The `--sandbox` flag overrides this setting. The available presets are `read-only`,
 `workspace-write`, and `danger-full-access`. Without the setting a run has no preset, with one
@@ -12,7 +21,7 @@ commands on the host, outside any sandbox) runs under `workspace-write` (chela#4
 in one start-up line (`this chat runs sandboxed (workspace-write): …`), and `process_start`
 carries `"sandbox":"workspace-write","sandbox_default":true`. Commands may then write only inside
 the work folder (operator verify commands excepted, see below), and on macOS they have no network and cannot read the home directory outside
-the work folder. To opt out, start with `--sandbox danger-full-access` or `--policy allow-all`:
+the work folder. **On Linux, commands under the presets (the default included) keep network access.** To opt out, start with `--sandbox danger-full-access` or `--policy allow-all`:
 `--sandbox danger-full-access` turns the default off, but commands then stay refused as without
 it; only `--policy allow-all` gives unconfined commands. Under it chela still refuses the pushes to
 `main`/`master` it recognises, but that check reads command text and can be missed: protect

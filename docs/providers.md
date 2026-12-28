@@ -1,5 +1,16 @@
 # Providers and models
 
+## Signing in
+
+- `chela login` stores a Claude subscription sign-in. It is used only with `--auth subscription`.
+- `chela login codex` stores a ChatGPT Codex subscription sign-in, used by `chatgpt-codex/` models.
+- `chela login grok` stores an xAI Grok subscription sign-in, used by `grok-sub/` models.
+- Or skip signing in and set the API key of your provider as an environment variable (table below).
+
+`chela login <claude|codex|grok> --json` emits NDJSON progress events with fixed failure codes for wrappers. `chela logout <claude|codex|grok> [--json]` clears chela's stored login again; a running session keeps its in-memory token until it exits.
+
+`chela doctor` checks the setup: which providers are signed in, the model and config in use, and the next step if something is missing. It only reads, never prints a key or a token, and exits 0 when ready, 1 when not.
+
 ## Providers and model selection
 
 chela routes by model-name prefix (`crates/chela-providers/src/provider.rs`,
@@ -11,6 +22,7 @@ chela routes by model-name prefix (`crates/chela-providers/src/provider.rs`,
 | `gpt-`, `o1-`, `o3-`, `o4-` | OpenAI | `OPENAI_API_KEY` | `OPENAI_BASE_URL` (`https://api.openai.com/v1`) |
 | `glm-` | GLM (z.ai, OpenAI-compatible) | `GLM_API_KEY` | `GLM_BASE_URL` (`https://open.bigmodel.cn/api/paas/v4`) |
 | `chatgpt-codex/` | ChatGPT Codex backend | file-based auth store | `CHATGPT_CODEX_BASE_URL` |
+| `grok-sub/` | xAI Grok subscription | file-based auth store | `GROK_SUB_BASE_URL` |
 | `deepseek-` | DeepSeek (OpenAI-compatible Chat Completions) | `DEEPSEEK_API_KEY` | `DEEPSEEK_BASE_URL` (`https://api.deepseek.com`) |
 | `opencode/` | OpenCode gateway (OpenAI-compatible; the prefix is stripped on the wire) | `OPENCODE_API_KEY` | `OPENCODE_BASE_URL` (`https://opencode.ai/inference/openai/v1`) |
 
