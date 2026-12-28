@@ -80,14 +80,16 @@
 # scripts/ci-integrity-guard.sh (the `ci-change` label), one level deep.
 # G16 also pins (RUN_PINS, #164) every OTHER workflow and composite action whole, by exact parsed
 # value, as G12 does for ci.yml: every step in order (run: and uses:), every job key and every top-level
-# key. Any change fails until it is re-pinned here under ci-change. No bash is parsed.
-# G19 (#164) refuses a file of .github/workflows/ that this check does not load (a dot-named one).
+# key. A change of any parsed value, or of the order of a list, fails until it is re-pinned here under
+# ci-change; comments, YAML presentation and the order of mapping keys are not in the pin. No bash is parsed.
+# G19 (#164) refuses anything directly in .github/workflows/ that this check does not load: a dot-named
+# file, an oddly cased name, a subdirectory. G20 (#164) refuses a workflow or action file that is a symlink.
 # The workflow files are loaded with a loader that rejects duplicate YAML keys (M112-M114) and,
 # since PyYAML reads YAML 1.1 and GitHub YAML 1.2, everything the two could read differently: a
 # plain `on:` is the key "on" (so `on:` plus `"on":` is a duplicate), and `074`, `off`, `1e3`, `On`,
 # an explicit tag, a timestamp or a non-string key is refused with a named error (M250-M260).
 # G18 (#164 r503.1) pins that every gate runs before the first step that compiles or runs PR code.
-# Mutations M1-M451 below prove each rule rejects what it should.
+# Mutations M1-M454 below prove each rule rejects what it should.
 # Plain `python3` (not -I: that drops the PYTHONPATH shim of ci/test-gate-dependencies.sh and a
 # user-site PyYAML), with PYTHONSAFEPATH and a first-line sys.path guard so no module is read from
 # the cwd (M274); missing PyYAML fails closed.
@@ -115,6 +117,19 @@ if [ -n "${RUNS_ON_SPLIT_TRACKED_LIST+x}" ] && [ -z "${RUNS_ON_SPLIT_SHADOW_CHIL
   exit 2
 fi
 
+# What the scratch runs below need, copied to $1: the check's own inputs, and every tracked action file
+# wherever it is, because composite_actions() reads each one (M452). Links are copied as links.
+scratch_copy() {
+  local f
+  cp -R .github ci scripts Cargo.toml "$1/"
+  git ls-files -z -- ':(glob)**/action.yml' ':(glob)**/action.yaml' | while IFS= read -r -d '' f; do
+    if { [ -f "$f" ] || [ -L "$f" ]; } && [ ! -e "$1/$f" ] && [ ! -L "$1/$f" ]; then
+      mkdir -p "$(dirname "$1/$f")"
+      cp -P "./$f" "$1/$f"
+    fi
+  done
+}
+
 # M274 (#164 round 2, A-I1): a module shadow a PR plants (json.py, yaml.py, re.py, ... in the repo
 # root, ci/ or scripts/) must not change this gate's result. A stdin script gets the cwd as
 # sys.path[0], so without the guard below `import json` would run the PR's file. The real run is
@@ -122,7 +137,7 @@ fi
 if [ -z "${RUNS_ON_SPLIT_SHADOW_CHILD:-}" ] && [ -z "$MODE" ]; then
   shadow=$(mktemp -d "${TMPDIR:-/tmp}/runs-on-split-shadow.XXXXXX")
   trap 'rm -rf "$shadow"' EXIT
-  cp -R .github ci scripts Cargo.toml "$shadow/"
+  scratch_copy "$shadow"
   # the copy has no .git: G16 reads the tracked tree from this list (`git ls-files -z` of the real repo)
   git ls-files -z > "$shadow/.tracked-list"
   for d in "$shadow" "$shadow/ci" "$shadow/scripts"; do
@@ -134,6 +149,7 @@ if [ -z "${RUNS_ON_SPLIT_SHADOW_CHILD:-}" ] && [ -z "$MODE" ]; then
   out=$(cd "$shadow" && RUNS_ON_SPLIT_SHADOW_CHILD=1 RUNS_ON_SPLIT_TRACKED_LIST="$shadow/.tracked-list" bash ci/test-runs-on-split.sh 2>&1) || rc=$?
   if [ "$rc" -ne 0 ] || grep -q 'SHADOWED' <<<"$out" || ! grep -q '^RUNS-ON-SPLIT ok: Invariant holds' <<<"$out"; then
     echo "RUNS-ON-SPLIT FAIL: M274 the run in a scratch copy with planted module shadows did not reach the ok line (exit $rc):"
+    printf '%s\n' "$out" | grep -E '^  G[0-9]' | head -10 || true  # what the check itself found, if anything
     printf '%s\n' "$out" | tail -5
     exit 1
   fi
@@ -167,8 +183,26 @@ if [ -z "${RUNS_ON_SPLIT_SHADOW_CHILD:-}" ] && [ -z "$MODE" ]; then
   # run: (build, check, test, part) sit beside them. They are not in the checkout CI sees, so the run
   # must still reach the ok line. (Red on base: lexists matched them, "cannot classify 'target'".)
   untracked=$(mktemp -d "${TMPDIR:-/tmp}/runs-on-split-untracked.XXXXXX")
-  trap 'rm -rf "$shadow" "$untracked"' EXIT
-  cp -R .github ci scripts Cargo.toml "$untracked/"
+  # M452 (#164): the copy is taken from a scratch repo that also has an action outside .github/, ci/ and
+  # scripts/, pinned with --print-pins. The copy must hold it, so the M306 run proves that a pinned action
+  # at any path leaves every row green.
+  planted=$(mktemp -d "${TMPDIR:-/tmp}/runs-on-split-planted.XXXXXX")
+  trap 'rm -rf "$shadow" "$untracked" "$planted"' EXIT
+  scratch_copy "$planted"
+  mkdir -p "$planted/m452 dir/act"
+  printf '%s\n' 'name: m452' 'runs:' '  using: composite' '  steps:' '    - run: "true"' '      shell: bash' > "$planted/m452 dir/act/action.yml"
+  git -C "$planted" init -q
+  git -C "$planted" -c core.excludesFile=/dev/null add -f -A
+  bash "$planted/ci/test-runs-on-split.sh" --print-pins > "$planted/.pins"
+  awk 'FNR == NR { pins = pins $0 "\n"; next }
+       /^RUN_PINS = \{$/ { printf "%s", pins; skip = 1 }
+       !skip { print }
+       /^\}$/ { skip = 0 }' "$planted/.pins" ci/test-runs-on-split.sh > "$planted/ci/test-runs-on-split.sh"
+  (cd "$planted" && scratch_copy "$untracked")
+  if [ ! -f "$untracked/m452 dir/act/action.yml" ] || ! grep -q "^    'm452 dir/act/action.yml': {" "$untracked/ci/test-runs-on-split.sh"; then
+    echo "RUNS-ON-SPLIT FAIL: M452 a pinned action outside .github/, ci/ and scripts/ is not in the scratch copy"
+    exit 1
+  fi
   git -C "$untracked" init -q
   git -C "$untracked" -c core.excludesFile=/dev/null add -f -A
   mkdir "$untracked/target" "$untracked/vendor"
@@ -177,11 +211,12 @@ if [ -z "${RUNS_ON_SPLIT_SHADOW_CHILD:-}" ] && [ -z "$MODE" ]; then
   rc=0
   out=$(cd "$untracked" && RUNS_ON_SPLIT_SHADOW_CHILD=1 bash ci/test-runs-on-split.sh 2>&1) || rc=$?
   if [ "$rc" -ne 0 ] || ! grep -q '^RUNS-ON-SPLIT ok: Invariant holds' <<<"$out"; then
-    echo "RUNS-ON-SPLIT FAIL: M306 an untracked target/ and untracked files named like ci.yml words made the run fail (exit $rc):"
+    echo "RUNS-ON-SPLIT FAIL: M306/M452 an untracked target/, untracked files named like ci.yml words, or a pinned action outside .github/ made the run fail (exit $rc):"
     printf '%s\n' "$out" | tail -5
     exit 1
   fi
   echo "RUNS-ON-SPLIT ok:   M306 an untracked target/ directory and untracked files change nothing"
+  echo "RUNS-ON-SPLIT ok:   M452 a pinned action outside .github/, ci/ and scripts/ leaves every row green"
 fi
 
 python3 - "$MODE" <<'PY'
@@ -609,7 +644,7 @@ RUN_TOKEN = re.compile(r"[^\s'\"`;|&()<>=]*/[^\s'\"`;|&()<>=]*|[^\s'\"`;|&()<>=/
 #           steps, each as (label, SHA-256 of the whole step mapping): run and uses steps alike).
 #           An action has one "job", `runs`. A label is the step's name, else its `uses:`.
 # No key is listed by name in the code, so a key GitHub adds later is pinned too.
-# What is compared, and the normalisation (none): the value the strict loader (UniqueKeyLoader)
+# What is compared, with no normalisation but sorted mapping keys: the value the strict loader (UniqueKeyLoader)
 # returns, which is what the runner receives; the key `on` is the string "on" there. Not the file bytes:
 # a YAML presentation change that gives the same value (block style, indentation, a comment outside a
 # scalar) is not a change of what runs. Workflow files, and action.yml / action.yaml files, are under the
@@ -707,6 +742,7 @@ RUN_PINS = {
 RUN_PIN_MAX_DEPTH = 32  # the one depth authority: a deeper value is refused before canon() recurses
 RUN_PIN_REGEN = "re-pin in RUN_PINS under ci-change (see its Regenerate: comment)"
 WF_DIR = ".github/workflows"
+ACTION_NAMES = ("action.yml", "action.yaml")
 
 
 def pin_depth_ok(x):
@@ -843,11 +879,21 @@ def invisible_problems(path, doc):
 
 
 def unloaded_workflows(tracked, loaded):
-    """G19: the tracked files directly in the workflow directory (any letter case) that were not loaded.
-    GitHub runs a dot-named workflow file (seen in public repositories, 2026-12-28), and glob skips it."""
+    """G19: the tracked entries directly in the workflow directory (any letter case) that were not loaded.
+    GitHub runs a dot-named workflow file (seen in public repositories, 2026-12-28), and glob skips it.
+    tracked holds directories too, so a subdirectory is refused by its own name: no workflow belongs there."""
     return [f"G19 {path}: in the workflow directory but not loaded by this check (GitHub runs dot-named "
-            "workflow files too): give it a plain lower-case *.yml name" for path in sorted(tracked)
+            "workflow files too): a workflow needs a plain lower-case *.yml name, and a subdirectory or any "
+            "other file belongs elsewhere" for path in sorted(tracked)
             if os.path.dirname(path).lower() == WF_DIR and path not in loaded]
+
+
+def linked_files(tracked, loaded):
+    """G20: every workflow or action file, or the workflow directory itself, that is a symlink. The loader
+    follows a link, so its pin would hold for the target's text while the tracked file is only a path."""
+    paths = {".github", WF_DIR} | set(loaded) | {p for p in tracked if os.path.basename(p) in ACTION_NAMES}
+    return [f"G20 {path}: is a symlink: a workflow or action must be a regular file" for path in sorted(paths)
+            if os.path.islink(path)]
 
 
 def run_pin_problems(scopes, pins):
@@ -1006,7 +1052,7 @@ def composite_actions():
     file loader the workflows go through: a file it refuses (duplicate key, ambiguous scalar, CR) is exit 2."""
     found = {}
     for path in sorted(TRACKED):
-        if os.path.basename(path) in ("action.yml", "action.yaml") and os.path.isfile(path):
+        if os.path.basename(path) in ACTION_NAMES and os.path.isfile(path):
             found[path] = load(path)
     return found
 
@@ -1535,6 +1581,8 @@ def check(docs):
     found += run_pin_problems(pin_scopes(docs), RUN_PINS)
     # G19: no file of the workflow directory is left unread.
     found += unloaded_workflows(TRACKED, docs)
+    # G20: no workflow or action file is a symlink.
+    found += linked_files(TRACKED, docs)
     # G17: every python in every workflow run: (and composite action) is isolated.
     scopes = [(path, (doc.get("jobs") or {}).values()) for path, doc in sorted(docs.items()) if isinstance(doc, dict)]
     for path, action in sorted(composite_actions().items()):
@@ -3116,15 +3164,18 @@ run_pin_row("M410 a step that is not a mapping", lambda d: d[BENCH]["jobs"]["ben
 
 # #622 round 1: composite actions read from real files by the real composite_actions(). Each file is
 # pinned to what a lenient reader (yaml.safe_load) makes of it, so only the loader can refuse it.
-def action_file_row(name, raw, refused=None, finding=None):
-    """refused: a named exit 2 whose text holds it. finding: a check() line holding it. Neither: accepted."""
+def action_file_row(name, raw, refused=None, finding=None, link=False):
+    """refused: a named exit 2 whose text holds it. finding: a check() line holding it. Neither: accepted.
+    link: the action file is a symlink to a file with the text raw."""
     global fails, TRACKED, RUN_PINS
     import contextlib, io, tempfile
     saved, said, code, got = (TRACKED, RUN_PINS), io.StringIO(), None, []
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "action.yml")
-        with open(path, "wb") as handle:
+        with open(path + ".target" if link else path, "wb") as handle:
             handle.write(raw)
+        if link:
+            os.symlink("action.yml.target", path)
         TRACKED = saved[0] | {path}
         RUN_PINS = {**saved[1], path: pin_entry(path, yaml.safe_load(raw.replace(b"\r\n", b"\n")))}
         try:
@@ -3226,11 +3277,13 @@ action_row("M440 a composite action's runs.using changed", lambda a: a["runs"]._
 action_row("M441 a uses: step of a composite action changed", lambda a: a["runs"]["steps"][1].__setitem__("with", {"k": "v"}),
            f"G16 {ACTION} job runs step 'x/y@{'0' * 40}': step changed")
 
-# M442, M443: an unread file in the workflow directory; a plain one, and one in a subdirectory, are fine.
-G19_BAD = [".github/workflows/.new.yml", ".github/workflows/.new.yaml", ".github/workflows/New.YML", ".GitHub/Workflows/new.yml"]
-got = unloaded_workflows(set(docs) | set(G19_BAD) | {".github/workflows", ".github/workflows/x/action.yml", "docs/.a.yml"}, docs)
+# M442, M443: an unread entry of the workflow directory, a subdirectory included (TRACKED holds the
+# directory itself; the file in it is not named a second time); a loaded file and other places are fine.
+G19_BAD = [".github/workflows/.new.yml", ".github/workflows/.new.yaml", ".github/workflows/New.YML",
+           ".GitHub/Workflows/new.yml", ".github/workflows/sub"]
+got = unloaded_workflows(set(docs) | set(G19_BAD) | {".github/workflows", ".github/workflows/sub/n.yml", "docs/.a.yml"}, docs)
 if [l.split(":")[0] for l in got] == [f"G19 {p}" for p in sorted(G19_BAD)]:
-    print("RUNS-ON-SPLIT ok:   M442 a dot-named or oddly cased workflow file is refused, no other file is")
+    print("RUNS-ON-SPLIT ok:   M442 a dot-named or oddly cased workflow file and a subdirectory are refused, no other file is")
 else:
     fails += 1
     print(f"RUNS-ON-SPLIT FAIL: M442 the unread workflow files are not exactly the ones refused: {got}")
@@ -3260,6 +3313,22 @@ STEPS_EDIT = bench_job("steps", {"a": 1})
 run_pin_row("M447 a steps: that is not a list", STEPS_EDIT, JOB_KEY)
 run_pin_row("M448 a steps: that is not a list, even re-pinned", STEPS_EDIT, f"G16 {BENCH} job bench: steps is not a list",
             pins=repinned(STEPS_EDIT))
+
+# M453, M454: a symlink with unchanged text behind it is refused: an action file (a real link), then a
+# workflow, ci.yml and the directories above them (islink() answers for one path at a time).
+action_file_row("M453 a pinned composite action file that is a symlink", ACTION_OK, finding="is a symlink", link=True)
+real_islink = os.path.islink
+for lpath in (BENCH, CI, WF_DIR, ".github"):
+    os.path.islink = lambda p: p == lpath
+    try:
+        got = [l for l in check(copy.deepcopy(docs)) if l.startswith("G20")]
+    finally:
+        os.path.islink = real_islink
+    if [l.split(":")[0] for l in got] == [f"G20 {lpath}"]:
+        print(f"RUNS-ON-SPLIT ok:   M454 {lpath} as a symlink rejected")
+    else:
+        fails += 1
+        print(f"RUNS-ON-SPLIT FAIL: M454 {lpath} as a symlink was not the one finding: {got}")
 
 # M450, M451: every alias is refused while parsing, so nested ones never reach a walk that expands them.
 mutate_load("M450 an alias that is not recursive", open(CI).read() + "x-a: &a [k]\nx-b: *a\n", "an alias (*a) is refused")
