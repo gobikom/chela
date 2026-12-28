@@ -16,7 +16,8 @@
 #                  unnoticed since M2 because nothing compared the bytes.
 #   5. VERDICTS  — every support module named in the plan's support/stub map has a verdict
 #                  recorded in PATCHES.md, and every modified vendored file has a dated
-#                  PATCHES entry.
+#                  PATCHES entry. No dated entry of the base may disappear while its file stays
+#                  (#164).
 #
 # Exit 1 on any violation.
 #
@@ -72,6 +73,7 @@ P_NAME_RE="^[${P_DIG}]{1,${P_MAX_DIGITS}}-[${P_LOW}${P_DIG}][${P_LOW}${P_DIG}-]*
 P_ROW_RE="^\\| 20[${P_DIG}]{2}-(0[1-9]|1[012])-(0[1-9]|[12][${P_DIG}]|3[01]) \\| ${P_CELL} \\| ${P_CELL} \\| ${P_CELL} \\|\$"
 PATCHES_DIR=patches.d
 PATCHES_LOG=""  # PATCHES.md only (legacy rows; read by exact cells since chela#164 c4.2)
+PATCHES_FRAG_ROWS=""   # newline list: the row of every valid fragment (read by the record check, #164)
 PATCHES_FRAG_PATHS=""  # newline list: the plain (non-removed:) file-cell tokens of every valid fragment
 [ -f "$PATCHES" ] && PATCHES_LOG=$(cat "$PATCHES")
 # Day number of a proleptic Gregorian date (plain bash arithmetic: no GNU/BSD `date` arithmetic).
@@ -210,6 +212,7 @@ patches_load_fragments() { # appends every valid fragment row to PATCHES_LOG; fa
     # by substring over the merged text. `removed:` tokens are skipped everywhere: they grant nothing.
     # The file cell was validated above, so each token is a strict path or removed:<path>.
     line=$P_LINE
+    PATCHES_FRAG_ROWS+=$line$'\n'
     cell=${line:15}; cell=${cell%% | *}
     IFS=',' read -ra toks <<<"$cell"
     for tok in ${toks[@]+"${toks[@]}"}; do
@@ -637,12 +640,96 @@ for d in $modified_dests; do
 done
 ok "patches: $(printf '%s\n' "$modified_dests" | grep -c .) modified files each have a dated entry"
 
-# chela#164 c4.2, rows a PR deletes: NOT detected, by design of what this script can see. The
-# audit reads only the checked-out tree; CI's vendor verify step is a depth-1 checkout of the
-# merge commit and passes no base, so there is nothing to diff a deleted row against. Deleting a
-# row (or a fragment) still needs the ci-change label (#501 guards PATCHES.md and patches.d/), and
-# deleting the only dated row of a MODIFIED file fails the check above. See chela#164 for the
-# proposed base comparison.
+# #164: a dated record may not disappear. Every dated row of the base (PATCHES.md and patches.d/) is
+# split into one entry per file-cell token: the token, plus the row's date, change and why. Each
+# entry must still be there, in either place and at least as often. The exceptions follow the file:
+#   - the path is gone from this tree: the entry may go too, or become `removed:<path>`;
+#   - git sees the path as renamed: the entry stays as it is or names the new path;
+#   - an entry written `removed:<path>` may name the path again.
+# A token that is not a path (old rows hold some) has to stay. Editing the text of a row counts as
+# deleting it: the log is append-only. Limits: a file moved with more than half of it rewritten is
+# not seen as a rename (a MODIFIED destination still needs its own dated entry, above), and only
+# dated rows are compared: the verdict table and the MANIFEST have their own checks.
+#
+# The base in GitHub Actions is HEAD^1 of the commit under test: for a pull request (a fork's too)
+# the base branch, as HEAD is GitHub's merge commit; for a push to main, main before its last commit;
+# for a manual run, the commit before. A depth-1 checkout lacks it, so it is fetched as in
+# scripts/loc-gate.sh (public repo, no credential). No base is a FAILURE there. Locally the base is
+# the merge-base with origin/main, and without one the check says that it was skipped.
+R_BASE="" R_WHY=""
+records_base() { # sets R_BASE, or R_WHY and returns 1
+  local sha parents bound=()
+  [ -e .git ] || { R_WHY="this tree is not a git checkout"; return 1; }
+  sha=$(git rev-parse --verify --quiet HEAD) || { R_WHY="git cannot read HEAD"; return 1; }
+  if [ "${GITHUB_ACTIONS:-}" != true ]; then
+    R_BASE=$(git merge-base HEAD refs/remotes/origin/main 2>/dev/null) || { R_WHY="no merge-base with origin/main (run: git fetch origin main)"; return 1; }
+    return 0
+  fi
+  [ "$sha" = "${GITHUB_SHA:-}" ] || { R_WHY="HEAD is not GITHUB_SHA"; return 1; }
+  parents=$(git cat-file commit HEAD | awk '/^$/ {exit} /^parent / {n++} END {print n+0}')
+  if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] && [ "$parents" != 2 ]; then
+    R_WHY="HEAD of a pull_request run is not a merge commit"; return 1
+  fi
+  if ! git cat-file -e 'HEAD^1^{commit}' 2>/dev/null; then
+    if command -v timeout > /dev/null 2>&1; then bound=(timeout 60); fi
+    GIT_TERMINAL_PROMPT=0 ${bound[@]+"${bound[@]}"} git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20 \
+      fetch --no-tags --quiet --depth=2 origin "$sha" > /dev/null 2>&1 || true
+  fi
+  R_BASE=$(git rev-parse --verify --quiet 'HEAD^1^{commit}') || { R_WHY="the first parent of HEAD could not be fetched"; return 1; }
+}
+record_entries() { # stdin: rows; prints `token<TAB>date | change | why |` per file-cell token of a dated row
+  local l rest cell tok toks
+  while IFS= read -r l || [ -n "$l" ]; do
+    [[ "$l" =~ ^\|\ 20[0-9]{2}-[0-9]{2}-[0-9]{2}\ \|\ .*\ \|\  ]] || continue
+    rest=${l:15}; cell=${rest%% | *}; rest="${l:2:10} | ${rest#* | }"
+    IFS=',' read -ra toks <<<"$cell"
+    for tok in ${toks[@]+"${toks[@]}"}; do
+      tok=${tok#"${tok%%[! ]*}"}; tok=${tok%"${tok##*[! ]}"}
+      [ -z "$tok" ] || printf '%s\t%s\n' "$tok" "$rest"
+    done
+  done
+}
+base_rows() { # the rows of PATCHES.md and of every fragment at R_BASE; fails if git cannot read one
+  local names name
+  git cat-file blob "$R_BASE:$PATCHES" || return 1
+  names=$(git ls-tree --name-only "$R_BASE" "$PATCHES_DIR/") || return 1
+  while IFS= read -r name; do
+    [ -z "$name" ] || { echo; git cat-file blob "$R_BASE:$name"; } || return 1
+  done <<<"$names"
+}
+check_records() {
+  local rows base head renames missing tok rest path new n
+  rows=$(base_rows 2>/dev/null) || { fail "records: cannot read $PATCHES and $PATCHES_DIR/ at the base $R_BASE"; return; }
+  base=$(record_entries <<<"$rows" | LC_ALL=C sort)
+  [ -n "$base" ] || { fail "records: the base $R_BASE holds no dated row, so nothing can be compared"; return; }
+  head=$(record_entries <<<"$PATCHES_LOG"$'\n'"$PATCHES_FRAG_ROWS" | LC_ALL=C sort)
+  renames=$(git diff --no-ext-diff -M -l0 --diff-filter=R --name-status "$R_BASE" --) \
+    || { fail "records: git cannot compare this tree with the base $R_BASE"; return; }
+  missing=$(LC_ALL=C comm -23 <(printf '%s\n' "$base") <(printf '%s\n' "$head"))
+  n=$(grep -c . <<<"$base")
+  while IFS=$'\t' read -r tok rest; do
+    [ -n "$tok" ] || continue
+    path=${tok#removed:}
+    if [ "$path" != "$tok" ] && grep -qxF -- "$path"$'\t'"$rest" <<<"$head"; then continue; fi
+    if [[ "$path" =~ ^[A-Za-z0-9_.][A-Za-z0-9_./-]*$ ]] && [ ! -e "$path" ] && [ ! -L "$path" ] \
+      && { [[ "$path" == */* ]] || git cat-file -e "$R_BASE:$path" 2>/dev/null; }; then
+      new=$(awk -F'\t' -v p="$path" '$2 == p { print $3; exit }' <<<"$renames")
+      [ -n "$new" ] || continue
+      if grep -qxF -- "$new"$'\t'"$rest" <<<"$head"; then continue; fi
+      fail "a dated record is gone, but its file was only renamed: $path is now $new (keep the row, or name the new path in it): ${rest:0:90}"
+      continue
+    fi
+    fail "a dated record of the base is gone or was edited, while what it describes is still here: $tok: ${rest:0:90}"
+  done <<<"$missing"
+  ok "records: $n dated entries of the base ${R_BASE:0:12} compared"
+}
+if records_base; then
+  check_records
+elif [ "${GITHUB_ACTIONS:-}" = true ]; then
+  fail "records: no base to compare the dated records with: $R_WHY"
+else
+  echo "VENDOR-AUDIT note:  deleted dated records NOT checked: $R_WHY"
+fi
 
 # NOTICE must name both upstreams with their verified licences.
 grep -q '6b5331576e8f2d2246205cc6587e22e3ea2fbd8e' NOTICE || fail "NOTICE missing claw-code pin"

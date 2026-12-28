@@ -364,7 +364,8 @@ fi
 B3TREE="$SCRATCH/b3"
 mkdir -p "$B3TREE/ci" "$B3TREE/scripts"
 cp scripts/ci-provision.sh "$B3TREE/scripts/"
-cp ci/provision-toolchain.sh "$B3TREE/ci/"
+cp ci/provision-toolchain.sh ci/refuse-cargo-config.sh "$B3TREE/ci/"
+git -C "$B3TREE" init -q  # refuse-cargo-config.sh reads the index
 B3_ENV="$SCRATCH/github-env-b3"
 for b3 in '1.98' 'v1.98.1' '' '1.98.1 extra' ' 1.98.1 '; do
   printf '%s\n' "$b3" > "$B3TREE/ci/rust-toolchain.version"
@@ -400,7 +401,8 @@ else fail "B3-crlf-pin: CRLF pin refused or exported '$(cat "$B3_ENV")'"; fi
 CDT="$SCRATCH/cdpath"
 mkdir -p "$CDT/ci" "$CDT/scripts" "$CDT/evil/ci" "$CDT/evil/scripts"
 cp scripts/ci-provision.sh "$CDT/scripts/"
-cp ci/provision-toolchain.sh "$CDT/ci/"
+cp ci/provision-toolchain.sh ci/refuse-cargo-config.sh "$CDT/ci/"
+git -C "$CDT" init -q
 printf '1.98.1\n' > "$CDT/ci/rust-toolchain.version"
 printf '9.9.9\n' > "$CDT/evil/ci/rust-toolchain.version"
 printf '#!/bin/sh\n: > "%s"\n' "$SCRATCH/cdpath-decoy-ran" > "$CDT/evil/ci/provision-toolchain.sh"
@@ -415,6 +417,57 @@ for p21 in scripts/ci-provision.sh ci/provision-toolchain.sh; do
   elif [ "$(cat "$B3_ENV")" != "RUSTUP_TOOLCHAIN=1.98.1" ]; then fail "P21-cdpath[$p21]: exported '$(cat "$B3_ENV")', expected the tree's own pin 1.98.1"
   else pass "P21-cdpath[$p21]: CDPATH does not redirect the script's cd"; fi
 done
+
+# CC (#164): a tracked .cargo is refused by both provision scripts, on every runner and locally, before
+# any tool runs. The entries are put in the index only (update-index), so every letter case, symlink
+# and submodule shape works on any file system.
+CCT="$SCRATCH/cc"
+mkdir -p "$CCT/ci" "$CCT/scripts"
+cp scripts/ci-provision.sh "$CCT/scripts/"
+cp ci/provision-toolchain.sh ci/refuse-cargo-config.sh ci/rust-toolchain.version "$CCT/ci/"
+git -C "$CCT" init -q
+CC_BLOB=$(printf 'x' | git -C "$CCT" hash-object -w --stdin)
+CC_COMMIT=0123456789abcdef0123456789abcdef01234567
+CC_OUT=""
+cc_run() { # cc_run <script> <local|self-hosted|github-hosted> [ARG]; sets CC_OUT, returns the exit code
+  local script=$1 vars=()
+  [ "$2" = local ] || vars=(GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$2" GITHUB_ENV="$SCRATCH/github-env-cc")
+  shift 2
+  : > "$LOG"
+  : > "$SCRATCH/github-env-cc"
+  CC_OUT=$(env -i PATH="$STUBS:/usr/bin:/bin" HOME="$SCRATCH/home" ${vars[@]+"${vars[@]}"} bash "$CCT/$script" "$@" 2>&1)
+}
+cc_modes() { # cc_modes <case> <0|1>: every script and runner; 1 = refused by name with no tool run
+  local name=$1 want=$2 mode ec bad=""
+  CASES=$((CASES + 1))
+  for mode in "scripts/ci-provision.sh local" "scripts/ci-provision.sh self-hosted" "scripts/ci-provision.sh github-hosted" \
+    "scripts/ci-provision.sh github-hosted --system" "ci/provision-toolchain.sh local" "ci/provision-toolchain.sh github-hosted"; do
+    ec=0
+    # shellcheck disable=SC2086 # the mode is a word list
+    cc_run $mode || ec=$?
+    if [ "$ec" -ne "$want" ]; then bad+=" [$mode: exit $ec: $CC_OUT]"
+    elif [ "$want" -eq 1 ] && ! grep -q '^::error::refuse-cargo-config: ' <<<"$CC_OUT"; then bad+=" [$mode: not named: $CC_OUT]"
+    elif [ "$want" -eq 1 ] && [ -s "$LOG" ]; then bad+=" [$mode: a tool ran first: $(head -1 "$LOG")]"; fi
+  done
+  if [ -n "$bad" ]; then fail "$name:$bad"; else pass "$name: exit $want in all 6 modes"; fi
+}
+cc_case() { # cc_case <case> <0|1> <mode> <object> <path>: the index holds only this entry
+  git -C "$CCT" read-tree --empty
+  git -C "$CCT" update-index --add --cacheinfo "$3,$4,$5"
+  cc_modes "$1" "$2"
+}
+cc_case CC1-config-toml 1 100644 "$CC_BLOB" .cargo/config.toml
+cc_case CC2-config 1 100644 "$CC_BLOB" .cargo/config
+cc_case CC3-any-directory 1 100644 "$CC_BLOB" crates/chela/.cargo/config.toml
+cc_case CC4-letter-case 1 100644 "$CC_BLOB" crates/.CARGO/Config.TOML
+cc_case CC5-config-symlink 1 120000 "$CC_BLOB" .cargo/config.toml
+cc_case CC6-dir-symlink 1 120000 "$CC_BLOB" vendor/x/.cargo
+cc_case CC7-dir-submodule 1 160000 "$CC_COMMIT" .Cargo
+cc_case CC8-trailing-dot 1 100644 "$CC_BLOB" crates/.cargo./config.toml
+cc_case CC9-control-other-names 0 100644 "$CC_BLOB" docs/cargo/config.toml
+# CC10: an index git cannot read is a refusal, not a pass.
+printf 'not an index' > "$CCT/.git/index"
+cc_modes CC10-git-fails 1
 
 # P9: the pin.
 CASES=$((CASES + 1))
