@@ -21,8 +21,8 @@ unicode-width = { workspace = true }
 unicode-segmentation = "1"
 
 # chela#471: `--answer-approvals` signs its input with chela-transport's own key and frame code
-# (one HMAC implementation), after a `prctl`. Linux only, as chela's approval channel is.
-[target.'cfg(target_os = "linux")'.dependencies]
+# (one HMAC implementation), in a hardened process. Linux and macOS, as chela's approval channel is.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 chela-transport = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -34,7 +34,7 @@ libc = { workspace = true }
 chela-policy = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
-# chela#849 round 5 (I3): off Linux chela-tui has no dependency on chela-transport at
+# chela#849 round 5 (I3): off Linux and macOS chela-tui has no dependency on chela-transport at
 # runtime (it parses raw NDJSON `serde_json::Value`s directly) — this is
 # test-only, so a real `Event::CompactNotice` can be serialised through the
 # real `StreamEmitter` and fed into chela-tui's real `apply()`, proving the

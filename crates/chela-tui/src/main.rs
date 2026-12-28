@@ -51,7 +51,7 @@ usage: chela-tui [OPTIONS] [<chela options>]
   --replay <file>      replay recorded stream-json (zero cost) [--delay-ms N]
   --plain              exec `chela --interactive` with the remaining arguments (no TUI);
                        the same happens when stdin or stdout is not a terminal
-  --answer-approvals   answer chela's approval requests on this screen (Linux only). In this mode
+  --answer-approvals   answer chela's approval requests on this screen (Linux, macOS). In this mode
                        /steer and the chela commands other than /model, /stop and skills are off, and
                        commands run with --sandbox workspace-write unless you chose a sandbox or a policy
   --sara-am on|off     display-only U+0E33 -> U+0E4D U+0E32 (default on; Terminal.app fix)
@@ -87,7 +87,7 @@ const HELP_ROWS: &[&str] = &[
     "  /model [--list|<name>]   /retry   /compact [text]   /goal [text]   /skills [prefix]",
     "  /status   /bg   /tasks   /steer <text>   /stop   /orchestrate [text]   /exit   /quit",
     "approvals:",
-    "  approvals can be answered here only on Linux, with --answer-approvals. Otherwise restart with --sandbox workspace-write, or with --policy allow-all.",
+    "  approvals can be answered here only on Linux and macOS, with --answer-approvals. Otherwise restart with --sandbox workspace-write, or with --policy allow-all.",
 ];
 /// What the approvals row advises, and the same without `--sandbox` once a sandbox is on.
 const APPROVALS_OPEN: &str =
@@ -1715,7 +1715,7 @@ fn send_approval_answer(
                 }
             },
             _ => format!(
-                "not sent: approvals can be answered only on Linux, with --answer-approvals. {}",
+                "not sent: approvals can be answered only on Linux and macOS, with --answer-approvals. {}",
                 if app.sandboxed || app.live.sandboxed {
                     APPROVALS_BOXED
                 } else {
@@ -11629,6 +11629,7 @@ mod startup_tests {
         let open: Vec<&str> = open.split_whitespace().collect();
         assert!(open.join(" ").contains("--sandbox workspace-write"));
         let boxed = help_rows(true, false, 120).join(" ");
+        let boxed = boxed.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             !boxed.contains("--sandbox") && boxed.contains("--policy allow-all"),
             "{boxed}"
@@ -12658,6 +12659,6 @@ mod wire_tests {
         let later = args(&["--model", "m", "--answer-approvals"]);
         assert!(!plain::wants_answers(&later));
         assert!(parse_args(args(&["--answer-approvals", "--replay", "f"])).is_err());
-        assert!(HELP.contains("--answer-approvals") && HELP.contains("Linux only"));
+        assert!(HELP.contains("--answer-approvals") && HELP.contains("(Linux, macOS)"));
     }
 }

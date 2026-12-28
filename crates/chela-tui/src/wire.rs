@@ -1,4 +1,4 @@
-//! The signed channel of `--answer-approvals` (chela#471, Linux only): what each line and answer
+//! The signed channel of `--answer-approvals` (chela#471, Linux and macOS): what each line and answer
 //! of the user becomes on chela's stdin. The first line is the session key (`auth_init`), then
 //! every line is a frame signed with it. Only key handlers write here: nothing chela or the model
 //! prints can become a frame. All of it but the key itself is built and tested on every OS.
@@ -25,7 +25,7 @@ pub trait Key {
     fn sign(&self, frame: &Value) -> String;
 }
 
-#[cfg(any(target_os = "linux", all(test, unix)))]
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
 impl Key for chela_transport::session_spool::input::SessionKey {
     fn hello(&self, out: &mut dyn Write) -> Result<()> {
         self.write_auth_init(out)
@@ -35,21 +35,84 @@ impl Key for chela_transport::session_spool::input::SessionKey {
     }
 }
 
-/// The session key, made after this process stopped being dumpable: another process of the same
-/// user then cannot read its memory through `/proc` or attach to it.
+/// Another process of the same user then cannot read this one's memory through `/proc` or attach
+/// to it.
 #[cfg(target_os = "linux")]
-fn session_key() -> Result<Box<dyn Key>> {
+fn harden() -> Result<()> {
     // SAFETY: PR_SET_DUMPABLE takes one integer and touches no memory of ours.
-    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
-        return Err(Error::last_os_error());
+    match unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } {
+        0 => Ok(()),
+        _ => Err(Error::last_os_error()),
     }
+}
+
+/// chela#609: the barrier on macOS is this program's own signature with hardened runtime;
+/// `PT_DENY_ATTACH` and a zero core limit (the chela it starts inherits it) are extra layers. The
+/// System Integrity Protection of the machine is chela's to check: it refuses the channel when
+/// that is relaxed, before it reads the key, and the key is then used for nothing.
+#[cfg(target_os = "macos")]
+fn harden() -> Result<()> {
+    // From xnu `bsd/sys/codesign.h` (not in the public SDK), as in chela's `session_mode.rs`:
+    // https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/codesign.h
+    const CS_OPS_STATUS: libc::c_uint = 0;
+    const CS_OPS_ENTITLEMENTS_BLOB: libc::c_uint = 7;
+    extern "C" {
+        fn csops(p: libc::pid_t, op: libc::c_uint, to: *mut libc::c_void, n: usize) -> libc::c_int;
+    }
+    let read = |op, to: &mut [u8]| {
+        // SAFETY: the kernel writes at most `to.len()` bytes into `to`.
+        unsafe { csops(libc::getpid(), op, to.as_mut_ptr().cast(), to.len()) == 0 }
+    };
+    let (mut flags, mut blob) = ([0u8; 4], [0u8; 8]);
+    let flags = read(CS_OPS_STATUS, &mut flags).then(|| u32::from_ne_bytes(flags));
+    // No entitlements reads back as an empty 8-byte header; more does not fit, and the call fails.
+    let bare = read(CS_OPS_ENTITLEMENTS_BLOB, &mut blob) && blob == [0u8; 8];
+    signed(flags, bare).map_err(Error::other)?;
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: PT_DENY_ATTACH reads neither the address nor the data; `none` outlives its call.
+    let done = unsafe {
+        libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0) == 0
+            && libc::setrlimit(libc::RLIMIT_CORE, &none) == 0
+    };
+    done.then_some(()).ok_or_else(Error::last_os_error)
+}
+
+/// Whether a program with these code-signing `flags` (`None`: not read), and with no entitlement
+/// when `bare`, may hold the key. The same rule as chela's own (`approval_channel_code_signing`).
+#[cfg(any(target_os = "macos", test))]
+fn signed(flags: Option<u32>, bare: bool) -> std::result::Result<(), String> {
+    const CS_VALID: u32 = 0x0000_0001;
+    const CS_GET_TASK_ALLOW: u32 = 0x0000_0004;
+    const CS_RUNTIME: u32 = 0x0001_0000;
+    const CS_DEBUGGED: u32 = 0x1000_0000;
+    let why = match flags {
+        None => "its code signature could not be read",
+        Some(f) if f & CS_DEBUGGED != 0 => "it has been debugged",
+        Some(f) if f & CS_VALID == 0 => "its code signature is not valid",
+        Some(f) if f & CS_RUNTIME == 0 => "it is not signed with hardened runtime",
+        Some(f) if f & CS_GET_TASK_ALLOW != 0 || !bare => "it is signed with entitlements",
+        Some(_) => return Ok(()),
+    };
+    Err(format!(
+        "chela-tui cannot keep the key safe: {why}. Sign it, and chela too, with \
+         `codesign -f -s - -o runtime <path>`, and start again"
+    ))
+}
+
+/// The session key, made only in a process that is hardened first.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn session_key() -> Result<Box<dyn Key>> {
+    harden()?;
     let key = chela_transport::session_spool::input::SessionKey::generate()?;
     Ok(Box::new(key))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn session_key() -> Result<Box<dyn Key>> {
-    Err(Error::other("it works only on Linux"))
+    Err(Error::other("it works only on Linux and macOS"))
 }
 
 /// The writer of one session: its key and the number of its last frame.
@@ -269,12 +332,42 @@ mod tests {
         assert_eq!(config_home(None, None), None);
     }
 
-    /// D4: off Linux the channel says why it is off, and no key is made.
-    #[cfg(not(target_os = "linux"))]
+    /// chela#609: only a valid signature with hardened runtime and no entitlement, on a program
+    /// that was never debugged. Everything else is refused, with the reason and the way out.
     #[test]
-    fn off_linux_the_channel_does_not_open() {
+    fn only_a_hardened_signature_may_hold_the_key() {
+        const GOOD: u32 = 0x0001_0001; // CS_RUNTIME | CS_VALID
+        assert_eq!(signed(Some(GOOD), true), Ok(()));
+        assert_eq!(signed(Some(GOOD | 0x2000_0002), true), Ok(()), "ad hoc");
+        for (flags, bare, why) in [
+            (None, true, "could not be read"),
+            (Some(0), true, "not valid"),
+            (Some(0x0001_0000), true, "not valid"),
+            (Some(0x0002_0003), true, "not signed with hardened runtime"),
+            (Some(GOOD | 0x4), true, "signed with entitlements"),
+            (Some(GOOD), false, "signed with entitlements"),
+            (Some(GOOD | 0x1000_0000), true, "has been debugged"),
+        ] {
+            let said = signed(flags, bare).unwrap_err();
+            assert!(said.contains(why), "{flags:?}: {said}");
+            assert!(said.contains("codesign -f -s - -o runtime"), "{said}");
+        }
+    }
+
+    /// chela#609: this test program is a plain build, so the real check refuses it: no key.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn on_macos_a_plain_build_gets_no_key() {
         let why = Wire::open().err().unwrap().to_string();
-        assert_eq!(why, "it works only on Linux");
+        assert!(why.contains("not signed with hardened runtime"), "{why}");
+    }
+
+    /// D4: on another system the channel says why it is off, and no key is made.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn elsewhere_the_channel_does_not_open() {
+        let why = Wire::open().err().unwrap().to_string();
+        assert_eq!(why, "it works only on Linux and macOS");
     }
 
     /// On Linux the key is made in a process that is no longer dumpable.
