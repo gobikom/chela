@@ -570,10 +570,12 @@ pub enum Event {
     },
     /// chela#281 PR-281b: what a REPL slash command (`/orchestrate`, `/tasks`) answered, so a
     /// client that never sees the child's stderr (chela-tui) can show it. Each line is already
-    /// redacted and one line long.
+    /// redacted and one line long. `code` (chela#609: `/goal`, `/compact`) is the outcome.
     CommandReply {
         command: String,
         lines: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
     },
     /// chela#651 P1d (K7): `propose_plan` put this plan to the human. A
     /// proposal answer must name `plan_id` AND echo `plan_hash`.
@@ -3592,6 +3594,7 @@ mod tests {
         let event = Event::CommandReply {
             command: "orchestrate".to_string(),
             lines: vec!["first".to_string(), "second".to_string()],
+            code: None,
         };
         assert_eq!(event.type_name(), "command_reply");
         emitter.emit(&event).expect("emit");
@@ -3600,6 +3603,7 @@ mod tests {
         assert_eq!(value["type"], "command_reply");
         assert_eq!(value["command"], "orchestrate");
         assert_eq!(value["lines"], serde_json::json!(["first", "second"]));
+        assert!(value.get("code").is_none(), "{value}");
     }
 
     /// chela#844 W3-2 round 2 (I2): the manual no-op/interrupted notice — the

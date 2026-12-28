@@ -1153,8 +1153,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     **typed command** (chela#609, `--approval-channel` only, refused `no_human_channel` otherwise,
     with `--allow-set-model` too): `command {name, args}` is a work frame, acked at once and run
     between turns in arrival order with prompts, as the plain REPL runs a typed line. `name` is
-    one of `process_start.commands` (`status`, `bg`, `skills`, `model`, `tasks`, `orchestrate`)
-    and `args` a string of at most 4096 bytes in one line (no line
+    one of `process_start.commands` (`status`, `bg`, `skills`, `model`, `tasks`, `orchestrate`,
+    `goal`, `compact`) and `args` a string of at most 4096 bytes in one line (no line
     break and no control character but a tab); for `model` it is empty or `--list` (a name goes through `set_model`). Any other
     `name` or `args` is `malformed`; other extra keys are ignored. Both loops call the same functions, so the refusals are the same
     (`tasks` and `orchestrate` in a session with CLI restrictions, such as `--sandbox` or
@@ -1165,6 +1165,12 @@ resume(session_id) -> session                           # reattach from SQLite s
     MAC it verified: model text and tool output
     cannot run a command. A `tasks` command holds the next turn for up to about 34 s, while the
     reader goes on. A client sends the frame only when `commands` lists the name.
+    `goal` and `compact` answer with one `command_reply` each, which has a `code`: `ok`, `refused`
+    (the goal was not changed), `failed` (also a goal that cannot be stored), `nothing_to_compact`, `interrupted` or `blocked` (a PreCompact
+    hook or an unreadable goal); no other reply has one. A turn counts as running while `compact`
+    works, so an `interrupt` cancels it and leaves the history; one that comes later is refused
+    `no_turn_running`. A provider or billing error is the plain REPL's `credits_exhausted` `error`
+    event, then the reply with `failed` and no lines.
     **`--allow-set-model`** (framed interactive input only, else a usage error): accepts
     `set_model` without the approval channel, and no other frame that needs the channel. It
     changes no policy, sandbox or approval tier and is not passed to sub-agents. The frame MAC

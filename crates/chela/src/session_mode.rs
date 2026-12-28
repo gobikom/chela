@@ -37,6 +37,8 @@ use chela_transport::session_spool::session::{
 use chela_transport::session_spool::INPUT_SPOOL_MAX_BYTES;
 use chela_transport::{AckStatus, EndReason, Event, ExitCode, StreamEmitter};
 
+use crate::conversation_commands::{compact_reply, goal_code};
+use crate::orchestrate_repl::say_coded;
 use crate::{build_runtime_with_emitter, AttachOptions, CommonOptions, OutputFormat};
 
 /// chela#651 P1a (L2 I2): every diagnostic in session mode is best-effort.
@@ -1133,6 +1135,12 @@ fn run_framed_loop(
                 };
                 // chela#651 P1c: user requests run here, between turns, never as a turn.
                 if frame.kind != FrameKind::Prompt {
+                    // The turn flag stays on for `/compact`: an interrupt stops the summariser.
+                    let compact = (frame.kind == FrameKind::Command && field("name") == "compact")
+                        .then(|| {
+                            let text = Some(field("args").trim()).filter(|a| !a.is_empty());
+                            runtime.compact_manual(text.map(str::to_string))
+                        });
                     demux.set_turn_running(false);
                     let id = frame.id().unwrap_or("");
                     if frame.kind == FrameKind::UserShell {
@@ -1173,7 +1181,30 @@ fn run_framed_loop(
                         emitter.emit_lossy(&result);
                     } else if frame.kind == FrameKind::Command {
                         let (name, args) = (field("name"), field("args").trim());
-                        if name == "model" {
+                        let reply = |code: &str, text: &str| {
+                            let redactor = &bundle.secret_redactor;
+                            say_coded(redactor, Some(&emitter), name, Some(code), text);
+                        };
+                        if let Some(report) = compact {
+                            match report {
+                                Ok(report) => {
+                                    let (code, text) = compact_reply(&report);
+                                    reply(code, &text);
+                                }
+                                Err(error) => {
+                                    let error = error.to_string();
+                                    crate::report_interactive_billing_error(
+                                        &emitter, None, &error, None,
+                                    );
+                                    reply("failed", "");
+                                }
+                            }
+                        } else if name == "goal" {
+                            let arg = Some(args).filter(|a| !a.is_empty());
+                            let text =
+                                crate::handle_goal_command(arg, runtime, &bundle.secret_redactor);
+                            reply(goal_code(&text, runtime), &text);
+                        } else if name == "model" {
                             crate::handle_model_command(
                                 (!args.is_empty()).then(|| args.to_string()),
                                 runtime,

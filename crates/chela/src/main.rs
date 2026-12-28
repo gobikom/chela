@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use chela_context::{ModelTable, Selected, SessionStore};
 use chela_hooks::{
     validate_compact_hooks, validate_hooks, validate_post_compact_hooks, HookEngine,
-    HookPolicyEngine, HooksSection, PreCompactOutcome,
+    HookPolicyEngine, HooksSection,
 };
 use chela_kernel::config::{SandboxGh, SandboxPreset, SandboxTmux};
 use chela_kernel::{
@@ -57,6 +57,7 @@ macro_rules! elog {
 }
 
 mod batch_lock;
+mod conversation_commands;
 mod intent_nudge;
 #[cfg(unix)]
 mod interactive_signals;
@@ -11316,68 +11317,26 @@ fn select_retry_task(
         .map(|t| (t.outcome, t.task_state.clone()))
 }
 
-/// chela#844 W3-2: one always-on stderr line per `/compact` outcome — the
-/// stream-json `compact` event already carries the numbers; this is the
-/// operator's terminal line, and in text mode the only surface. B3, B6 and
-/// B10's exact phrasings live here.
+/// chela#844 W3-2: the operator's terminal lines for a `/compact` outcome, and in text mode
+/// the only surface.
 fn report_manual_compact(
     report: &chela_kernel::conversation::ManualCompactReport,
     text_renderer: &Option<Arc<Mutex<TextRenderer>>>,
 ) {
-    use chela_kernel::compact::CompactionOutcome;
+    let (code, text) = conversation_commands::compact_reply(report);
+    // chela#844 W3-3: a PreCompact hook already printed its own reason
+    // (`[chela] PreCompact blocked: {reason}`) at the point of decision — and, chela#936,
+    // the `compact_blocked` notice put it in the text pane through `TextObserver`.
+    if code == "blocked" {
+        return;
+    }
     // chela#759 r4 I1: through the renderer, above any pinned block (raw stderr would
     // land under it and the next re-pin would erase a line); raw with no renderer.
-    let say = |line: &str| match text_renderer {
-        Some(renderer) => lock_renderer(renderer).write_note(line),
-        None => chela_transport::feprintln!("{line}"),
-    };
-    // chela#844 W3-3: a PreCompact hook already printed its own reason
-    // (`[chela] PreCompact blocked: {reason}`) at the point of decision —
-    // and, chela#936, the `compact_blocked` notice put it in the text pane
-    // through `TextObserver` — nothing else in this report is meaningful to
-    // print. A fail-open hook
-    // failure is NOT this case: compaction still ran, so the report below
-    // still applies.
-    if matches!(
-        report.pre_compact_outcome,
-        PreCompactOutcome::Blocked { .. }
-    ) {
-        return;
-    }
-    if report.interrupted {
-        say("[chela] /compact: interrupted — history untouched, back at the prompt");
-        return;
-    }
-    match report.outcome {
-        CompactionOutcome::NothingToSummarise => {
-            // Round 1 branched on the token delta; round 2 review (I1) replaced
-            // it with the structural fact from `compact_session`: the fallback
-            // adds a `FALLBACK_NOTICE` head while possibly dropping and
-            // truncating nothing, so a REWRITE can leave the estimate unmoved or
-            // HIGHER — the delta test reported "nothing to compact yet" for a
-            // session that was rewritten. `rewrote_session` is the arm; the
-            // true no-op (B3) keeps the old line.
-            if report.rewrote_session {
-                say(&format!(
-                    "[chela] /compact: nothing summarisable — compacted {} -> {} est. \
-                     tokens by fallback",
-                    report.tokens_before, report.tokens_after
-                ));
-            } else {
-                say("[chela] /compact: nothing to compact yet");
-            }
+    for line in text.lines() {
+        match text_renderer {
+            Some(renderer) => lock_renderer(renderer).write_note(line),
+            None => chela_transport::feprintln!("{line}"),
         }
-        _ => {
-            say(&format!(
-                "[chela] /compact: {} — {} -> {} est. tokens",
-                report.outcome.label(),
-                report.tokens_before,
-                report.tokens_after
-            ));
-        }
-    }
-    if report.exhausted {
-        say("[chela] /compact: still over target after compaction");
     }
 }
 
@@ -22922,6 +22881,10 @@ truncated-stream gap"
             .unwrap();
         let line = handle_goal_command(Some("new"), &mut runtime, &no_secrets());
         assert!(line.starts_with("[chela] /goal: goal not saved"), "{line}");
+        assert_eq!(
+            crate::conversation_commands::goal_code(&line, &runtime),
+            "failed"
+        );
         let line = handle_goal_command(Some("clear"), &mut runtime, &no_secrets());
         assert!(
             line.starts_with("[chela] /goal: goal not cleared"),

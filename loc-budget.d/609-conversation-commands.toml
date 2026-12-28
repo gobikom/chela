@@ -1,0 +1,12 @@
+# Refs chela#609 (typed commands in the framed loop, loc_bump): a signed `command` frame also runs
+# /goal and /compact, with a short outcome code in the reply, and chela-tui shows a running /compact
+# as busy, tells of a batch that outlives a quit, and gives the true reason for a line it refuses.
+# They work on the running session and its exit, so none can move to an MCP server.
+# The repository owner approved the chela-tui parity plan on 2026-12-28, with no line limit for that
+# plan. Measured with scripts/loc-gate.sh before and after this change:
+# chela 30419 to 30481, chela-transport 12469 to 12480, chela-tui 7293 to 7383,
+# total 147521 to 147684.
+[budgets]
+chela = 62
+chela-transport = 11
+chela-tui = 90

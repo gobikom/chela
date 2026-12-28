@@ -52,7 +52,7 @@ usage: chela-tui [OPTIONS] [<chela options>]
   --plain              exec `chela --interactive` with the remaining arguments (no TUI);
                        the same happens when stdin or stdout is not a terminal
   --answer-approvals   answer chela's approval requests on this screen (Linux, macOS). In this mode
-                       /steer, /retry, /compact and /goal are off, and
+                       /steer and /retry are off, and
                        commands run with --sandbox workspace-write unless you chose a sandbox or a policy
   --sara-am on|off     display-only U+0E33 -> U+0E4D U+0E32 (default on; Terminal.app fix)
   <chela options>      anything else goes to chela unchanged (for example --model X); -- also works.
@@ -804,9 +804,15 @@ fn run(mode: Mode, answers: bool) -> std::io::Result<()> {
                 ));
             }
         }
+        batch_notices(&rx, &mut app.live, BATCH_WAIT);
         signals::end(c.id() as i32, || !matches!(c.try_wait(), Ok(None)));
         let _ = c.kill();
         let _ = c.wait();
+        // The rest of what it wrote: with the channel on, a TERM lets it end in order.
+        batch_notices(&rx, &mut app.live, Duration::from_millis(500));
+        for batch in &app.live.batches {
+            batch_row(&format!("[orchestrate] batch {batch} may still be running"));
+        }
         if std::fs::metadata(&log)
             .map(|m| m.len() == 0)
             .unwrap_or(false)
@@ -820,6 +826,35 @@ fn run(mode: Mode, answers: bool) -> std::io::Result<()> {
         signals::die(signal); // `terminal` is not dropped: it prints, and may have hung up
     }
     exit_error(result, died)
+}
+
+/// How long a quit waits for chela to say that a batch of `/orchestrate` goes on without it; the
+/// watchdog gives the main thread four seconds from a signal, and `signals::end` takes 1.5.
+const BATCH_WAIT: Duration = Duration::from_millis(1500);
+
+/// Prints what chela still says about its batches, until it said it of each or its output ends.
+/// The terminal is restored by now.
+fn batch_notices(rx: &Receiver<Msg>, live: &mut events::Live, wait: Duration) {
+    let end = Instant::now() + wait;
+    while !live.batches.is_empty() && Instant::now() < end {
+        let left = end.saturating_duration_since(Instant::now());
+        let Ok(Msg::Line(line)) = rx.recv_timeout(left) else {
+            return;
+        };
+        let event: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+        if event["type"] == "command_reply" && event["command"] == "orchestrate" {
+            let lines = event["lines"].as_array().into_iter().flatten();
+            for line in lines.filter_map(|l| l.as_str()) {
+                batch_row(line);
+                live.batch_line(line);
+            }
+        }
+    }
+}
+
+fn batch_row(line: &str) {
+    let line = scrub::scrub(&events::sanitize(line.to_string()));
+    let _ = writeln!(std::io::stderr(), "{}", stderr_safe(&line));
 }
 
 /// #1076 M1: the TUI's error and chela's death are both reported; neither hides the other.
@@ -1862,6 +1897,10 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
             .into_iter()
             .map(|r| vec![Span::styled(r, events::dim())]);
         app.pending.extend(rows);
+        if app.wire.is_some() && !app.live.started {
+            let more = "  chela is still starting; it may take more commands once it has started";
+            app.pending.push(vec![Span::styled(more, events::dim())]);
+        }
         return Ok(());
     }
     if app.wire.is_some() {
@@ -1892,7 +1931,8 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
     Ok(())
 }
 
-/// chela#471: a line on the signed channel is echoed once written; only a prompt makes it busy.
+/// chela#471: a line on the signed channel is echoed once written; a prompt and
+/// `/compact` make it busy.
 /// An unwritten one goes back to the box, but not a command this mode does not have (chela#545).
 fn submit_framed(app: &mut App, stdin: Option<&mut dyn Write>, text: &str) {
     if text.trim().is_empty() {
@@ -1900,8 +1940,9 @@ fn submit_framed(app: &mut App, stdin: Option<&mut dyn Write>, text: &str) {
     }
     if !send_line(app, stdin, text) {
         let name = text.trim().strip_prefix('/');
-        let has = |name| wire::offered(name, &app.live.commands);
-        if !app.closed && (!app.live.started || name.is_none_or(has)) {
+        let later = |name| !app.live.started && wire::may_come(name);
+        let has = |name| later(name) || wire::offered(name, &app.live.commands);
+        if !app.closed && name.is_none_or(has) {
             app.input.insert(text);
         }
         return;
@@ -1910,7 +1951,12 @@ fn submit_framed(app: &mut App, stdin: Option<&mut dyn Write>, text: &str) {
         legacy_row(app, row);
     }
     let frame = wire::frame_for(text, &app.live.skills, announced(&app.live));
-    app.live.busy |= frame.is_ok_and(|frame| frame["type"] == "prompt");
+    let Ok(frame) = frame else { return };
+    let compact = frame["name"] == "compact";
+    if let Some(wire) = app.wire.as_ref().filter(|_| compact) {
+        app.live.compacts.push(wire.last_id());
+    }
+    app.live.busy |= frame["type"] == "prompt" || compact;
 }
 
 /// An older chela's row for a sent line: shown now, or with the echo it waits for.
@@ -12296,6 +12342,54 @@ mod wire_tests {
         assert_eq!(frames(&out).len(), 3);
     }
 
+    /// chela#609: `/compact` shows as work until chela answers it, also
+    /// past the end of the turn it waited for, and esc cancels it. `/goal` is only a question.
+    #[test]
+    fn a_compact_is_busy_until_answered() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = wired();
+        let start = json!({"type": "process_start", "commands": ["goal", "compact"]});
+        let answered =
+            json!({"type": "command_reply", "command": "compact", "lines": [], "code": "failed"});
+        feed(&mut app, start.clone());
+        type_line(&mut app, "/goal ship it", &mut out);
+        assert!(!app.live.busy);
+        type_line(&mut app, "/compact", &mut out);
+        assert!(app.live.busy);
+        key(&mut app, KeyCode::Esc, KeyModifiers::NONE, &mut out);
+        assert_eq!(
+            frames(&out).last().expect("a frame").0,
+            FrameKind::Interrupt
+        );
+        feed(
+            &mut app,
+            json!({"type": "command_reply", "command": "goal", "lines": []}),
+        );
+        assert!(app.live.busy, "another command's answer");
+        feed(&mut app, answered.clone());
+        assert!(!app.live.busy);
+
+        type_line(&mut app, "go on", &mut out);
+        feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+        type_line(&mut app, "/compact", &mut out);
+        let id = app.live.compacts[0].clone();
+        assert_eq!(frames(&out).last().expect("a frame").1["id"], json!(id));
+        feed(&mut app, json!({"type": "turn_end", "stop_reason": "done"}));
+        assert!(app.live.busy, "the compact runs now");
+        feed(
+            &mut app,
+            json!({"type": "input_ack", "input_id": id, "status": "rejected", "reason": "overflow"}),
+        );
+        assert!(!app.live.busy);
+
+        type_line(&mut app, "/compact", &mut out);
+        feed(&mut app, start);
+        assert!(
+            app.live.compacts.is_empty(),
+            "a new chela has no old compact"
+        );
+    }
+
     /// Only keys write: text of the model that looks like a frame is a row, not an answer.
     #[test]
     fn model_text_that_looks_like_a_frame_is_shown_and_never_written() {
@@ -12512,6 +12606,11 @@ mod wire_tests {
             assert!(text(&app).contains("chela is still starting"), "{line}");
             assert_eq!(app.input.take(), line);
         }
+        app.pending.clear();
+        type_line(&mut app, "/steer", &mut out);
+        assert!(text(&app).contains("/steer is not available") && app.input.is_empty());
+        type_line(&mut app, "/help", &mut out);
+        assert!(text(&app).contains("it may take more commands once"));
         app.live.started = true;
         app.live.commands = vec!["tasks".into()];
         let long = format!("/tasks {}", "x".repeat(4097));
