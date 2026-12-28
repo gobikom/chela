@@ -1114,7 +1114,6 @@ fn unwrap_env(args: &[String], sets: &mut Vec<String>) -> Result<Option<Vec<Stri
         } else if a.starts_with('-') && a.len() > 1 {
             let chars: Vec<char> = a.chars().skip(1).collect();
             for (k, ch) in chars.iter().enumerate() {
-                WIDE_OPTION.set(WIDE_OPTION.get() || !ch.is_ascii());
                 // chela#435: `env -a NAME` (argv0) shifts the command: refused unread.
                 if *ch == 'a' {
                     return Err(LexError);
@@ -8695,7 +8694,7 @@ mod tests {
         let places = |n: usize| {
             cost(format!(
                 "parallel echo {} ::: {}",
-                "{}".repeat(n),
+                "{1}".repeat(n),
                 "a".repeat(2_000)
             ))
         };
@@ -8740,12 +8739,13 @@ mod tests {
         let filled = fill_places("x{}", Some("{}"), true, &[], &slots);
         assert_eq!(filled.len(), slots.len() + 1);
         assert_bounded("env -S", &format!("env {}ls", fill("-S -i ", 64)));
+        // Items in many places: refused once the copies are past the budget.
         assert_bounded(
             "places",
             &format!(
-                "parallel {} ::: {}",
-                "{}".repeat(8_000),
-                "a ".repeat(20_000)
+                "parallel echo {} ::: {}",
+                "{1}".repeat(1_000),
+                format!("{} ", "a".repeat(500)).repeat(60)
             ),
         );
     }
