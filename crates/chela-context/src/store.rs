@@ -1701,6 +1701,11 @@ pub struct SessionMessage {
     pub message_id: i64,
     pub turn_number: Option<i64>,
     pub plain_text: String,
+    /// When the row was first saved (UTC, RFC 3339); empty when the store holds no text there.
+    pub saved_at: String,
+    /// The stored message ([`ConversationMessage::from_stored`]); bytes that are not UTF-8
+    /// become replacement characters.
+    pub message_json: String,
 }
 
 /// A session's transcript from [`session_messages`].
@@ -1911,9 +1916,24 @@ pub fn list_sessions(
     db: &Connection,
     cwd: Option<&CanonicalCwd>,
 ) -> Result<(Vec<ListedSession>, SkippedHits)> {
+    list_matching(db, cwd, None)
+}
+
+/// The [`list_sessions`] row of one session in any directory, however old. It checks no scope:
+/// the caller has, through [`session_messages`]. `None` for an unknown id and for a stored cwd
+/// that is not text.
+pub fn listed_session(db: &Connection, id: &str) -> Result<Option<ListedSession>> {
+    Ok(list_matching(db, None, Some(id))?.0.pop())
+}
+
+fn list_matching(
+    db: &Connection,
+    cwd: Option<&CanonicalCwd>,
+    only: Option<&str>,
+) -> Result<(Vec<ListedSession>, SkippedHits)> {
     let mut stmt = db.prepare(
         "SELECT rowid, id, updated_at, model, cwd, status, task_count FROM sessions \
-         ORDER BY updated_at DESC, rowid DESC",
+         WHERE ?1 IS NULL OR id=?1 ORDER BY updated_at DESC, rowid DESC",
     )?;
     // A damaged `message_json` is no prompt; the CASE keeps the JSON functions off it.
     let mut prompt = db.prepare(
@@ -1933,7 +1953,7 @@ pub fn list_sessions(
         })
     };
     let (mut listed, mut skipped) = (Vec::new(), SkippedHits::default());
-    let mut rows = stmt.query([])?;
+    let mut rows = stmt.query([only])?;
     while let Some(row) = rows.next()? {
         let id = lossy(row, 1)?;
         let Some(stored) = text_cell(row, 4)? else {
@@ -2095,7 +2115,7 @@ pub fn session_messages(
     };
     let mut stmt = db
         .prepare(
-            "SELECT message_id, turn_number, plain_text FROM messages \
+            "SELECT message_id, turn_number, plain_text, created_at, message_json FROM messages \
              WHERE session_id=?1 ORDER BY message_id",
         )
         .map_err(|error| SessionMessagesError::Store(error.into()))?;
@@ -2105,6 +2125,11 @@ pub fn session_messages(
                 message_id: row.get(0)?,
                 turn_number: row.get(1)?,
                 plain_text: row.get(2)?,
+                saved_at: text_cell(row, 3)?.unwrap_or_default(),
+                message_json: String::from_utf8_lossy(
+                    row.get_ref(4)?.as_bytes().unwrap_or_default(),
+                )
+                .into_owned(),
             })
         })
         .map_err(|error| SessionMessagesError::Store(error.into()))?;

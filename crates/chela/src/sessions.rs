@@ -11,20 +11,28 @@
 //! Notes (the list was cut, rows were hidden or skipped) go to stderr, never into the array. New
 //! keys may be added; these keep their name and type.
 //!
+//! `show <id> --json` prints one object: the `list --json` keys of that session, `messages`
+//! (`role` user or assistant, `text`, `saved_at`, `truncated` and, when the turn called tools,
+//! `tools`: names only), `omitted_messages` and `compacted` (`docs/sessions.md`).
+//!
 //! SEARCH-SCOPE / CLEAN-PARSE / NO-NEW-EXPOSURE: this cwd only unless `--all-cwd`, every
 //! term quoted unless `--raw`, and the store is never created or written.
 
 use std::io::Write;
 use std::path::Path;
 
+use chela_context::compaction::SUMMARY_PREFIX;
 use chela_context::redactor::SecretRedactor;
 use chela_context::store::{
-    clear_of_cut, list_sessions, refused_home, ListedSession, SESSION_LIST_LIMIT,
+    clear_of_cut, list_sessions, listed_session, refused_home, ListedSession, SESSION_LIST_LIMIT,
 };
 use chela_context::{
-    open_read_only, search, session_messages, CanonicalCwd, OwnCwdError, ReadOnlyDb, SearchError,
-    SessionMessagesError, SessionStore, SkippedHits, StoreError,
+    open_read_only, search, session_messages, CanonicalCwd, ContentBlock, ConversationMessage,
+    MessageOrigin, MessageRole, OwnCwdError, ReadOnlyDb, SearchError, SessionMessagesError,
+    SessionStore, SessionTranscript, SkippedHits, StoreError,
 };
+use chela_kernel::compact::FALLBACK_NOTICE;
+use chela_kernel::steering::STEERING_PREFIX;
 use chela_transport::text::joined_keeps;
 use chela_transport::ExitCode;
 
@@ -42,6 +50,11 @@ const SHOW_BYTES: usize = 2048;
 const LINE_CAP: usize = 240;
 /// A listed field other than the prompt, after redaction (chela#545); no real path is longer.
 const FIELD_CAP: usize = 4096;
+/// `show --json`: the text of one message, of all messages together (redacted, before JSON
+/// escaping), and the most messages. The newest are kept and every cut is stated.
+const JSON_MESSAGE_CAP: usize = 64 * 1024;
+const JSON_TOTAL_CAP: usize = 1024 * 1024;
+const JSON_MAX_MESSAGES: usize = 1000;
 const SNIPPET_TOKENS: usize = 24;
 /// The mark on a session whose stored directory no longer exists (chela#162 154.2).
 const DIR_MISSING: &str = "(dir missing)";
@@ -68,6 +81,7 @@ enum Command {
         id: String,
         all_cwd: bool,
         full: bool,
+        json: bool,
     },
 }
 
@@ -153,10 +167,12 @@ fn parse_show(args: &[String]) -> Result<SessionsOptions, String> {
     let mut id = None;
     let mut all_cwd = false;
     let mut full = false;
+    let mut json = false;
     for arg in args {
         match arg.as_str() {
             "--all-cwd" => all_cwd = true,
             "--full" => full = true,
+            "--json" => json = true,
             other if other.starts_with('-') => {
                 return Err("unknown sessions flag".to_string());
             }
@@ -172,8 +188,16 @@ fn parse_show(args: &[String]) -> Result<SessionsOptions, String> {
     if id.trim().is_empty() {
         return Err("show requires a session id".to_string());
     }
+    if full && json {
+        return Err("--full cannot be used with --json".to_string());
+    }
     Ok(SessionsOptions {
-        command: Command::Show { id, all_cwd, full },
+        command: Command::Show {
+            id,
+            all_cwd,
+            full,
+            json,
+        },
     })
 }
 
@@ -287,7 +311,17 @@ fn run_resolved(
         Command::Search {
             query, raw, limit, ..
         } => run_search(&db, query, scope, *raw, *limit, redactor, out, err),
-        Command::Show { id, full, .. } => run_show(&db, id, scope, *full, redactor, out, err),
+        Command::Show { id, full, json, .. } => {
+            let transcript = match transcript_of(&db, id, scope, redactor, err) {
+                Ok(transcript) => transcript,
+                Err(code) => return code,
+            };
+            if *json {
+                run_show_json(&db, id, transcript, redactor, out, err)
+            } else {
+                run_show(transcript, *full, redactor, out)
+            }
+        }
     }
 }
 
@@ -345,21 +379,8 @@ fn run_list(
     }
     let safe = |text: &str| cap_at(&redactor.one_line_safe(text), FIELD_CAP);
     let text = if json {
-        let rows: Vec<serde_json::Value> = listed
-            .iter()
-            .map(|s| {
-                serde_json::json!({
-                    "id": safe(&s.id),
-                    "updated_at": safe(&s.updated_at),
-                    "cwd": safe(&s.cwd),
-                    "dir_missing": s.dir_missing,
-                    "model": safe(&s.model),
-                    "status": safe(&s.status),
-                    "task_count": s.task_count,
-                    "first_prompt": prompt_preview(s, redactor),
-                })
-            })
-            .collect();
+        let rows: Vec<serde_json::Value> =
+            listed.iter().map(|s| session_row(s, redactor)).collect();
         format!("{}\n", serde_json::Value::Array(rows))
     } else if listed.is_empty() && skipped.count() == 0 {
         match scope {
@@ -388,6 +409,21 @@ fn run_list(
         return ExitCode::TaskFailed;
     }
     ExitCode::Clean
+}
+
+/// One session as `list --json` gives it.
+fn session_row(s: &ListedSession, redactor: &SecretRedactor) -> serde_json::Value {
+    let safe = |text: &str| cap_at(&redactor.one_line_safe(text), FIELD_CAP);
+    serde_json::json!({
+        "id": safe(&s.id),
+        "updated_at": safe(&s.updated_at),
+        "cwd": safe(&s.cwd),
+        "dir_missing": s.dir_missing,
+        "model": safe(&s.model),
+        "status": safe(&s.status),
+        "task_count": s.task_count,
+        "first_prompt": prompt_preview(s, redactor),
+    })
 }
 
 /// The start of the first prompt; `None` without one.
@@ -576,30 +612,25 @@ pub(crate) fn resume_hint(id: &str) -> String {
     format!("resume: chela --continue {id} --result chela-continue-{id}.json")
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_show(
+/// The transcript both forms of `show` print, or the refusal, already written to `err`.
+fn transcript_of(
     db: &rusqlite::Connection,
     id: &str,
     scope: Option<&CanonicalCwd>,
-    full: bool,
     redactor: &SecretRedactor,
-    out: &mut dyn Write,
     err: &mut dyn Write,
-) -> ExitCode {
-    let transcript = match session_messages(db, id, scope) {
-        Ok(transcript) => transcript,
+) -> Result<SessionTranscript, ExitCode> {
+    match session_messages(db, id, scope) {
+        Ok(transcript) => return Ok(transcript),
         Err(SessionMessagesError::NoSuchSession) => {
             let _ = writeln!(err, "no such session");
-            return ExitCode::TaskFailed;
         }
         Err(SessionMessagesError::OtherCwd) => {
             let _ = writeln!(err, "session is not in this cwd (use --all-cwd)");
-            return ExitCode::TaskFailed;
         }
         Err(SessionMessagesError::DirMissing) => {
             // chela#162 154.2: foreign like any other session, named for what it is.
             let _ = writeln!(err, "session directory missing (use --all-cwd)");
-            return ExitCode::TaskFailed;
         }
         Err(SessionMessagesError::Cwd(e)) => {
             // Only the session's STORED cwd reaches here (the own cwd is resolved at entry).
@@ -608,7 +639,6 @@ fn run_show(
                 e.kind()
             );
             scrubbed(redactor, err, &line);
-            return ExitCode::TaskFailed;
         }
         Err(SessionMessagesError::Store(error)) => {
             store_fault(
@@ -617,9 +647,17 @@ fn run_show(
                 "could not read the session from the store",
                 &error,
             );
-            return ExitCode::TaskFailed;
         }
-    };
+    }
+    Err(ExitCode::TaskFailed)
+}
+
+fn run_show(
+    transcript: SessionTranscript,
+    full: bool,
+    redactor: &SecretRedactor,
+    out: &mut dyn Write,
+) -> ExitCode {
     // chela#162 154.2: `--all-cwd` shows a session whose stored directory is gone, marked.
     if transcript.dir_missing && writeln!(out, "--- {DIR_MISSING} ---").is_err() {
         return ExitCode::Internal;
@@ -648,6 +686,112 @@ fn run_show(
         }
     }
     ExitCode::Clean
+}
+
+/// What `show --json` gives of one stored message: its role, the text of its text blocks and the
+/// names of the tools it called. `None` for what is not part of the chat: system and tool rows,
+/// injected notes (a steer is the user's own words and stays) and empty messages. Reasoning,
+/// tool inputs and tool results are never read.
+fn chat_entry(message: &ConversationMessage) -> Option<(&'static str, String, Vec<String>)> {
+    let mut texts = Vec::new();
+    let mut tools = message.bridge_tools.clone();
+    for block in &message.blocks {
+        match block {
+            ContentBlock::Text { text } if !text.is_empty() => texts.push(text.as_str()),
+            ContentBlock::ToolUse { name, .. } => {
+                ConversationMessage::push_bridge_tool(&mut tools, name);
+            }
+            _ => {}
+        }
+    }
+    let mut text = texts.join("\n");
+    let role = match message.role {
+        MessageRole::User if message.origin == MessageOrigin::Injected => {
+            let steer = text.strip_prefix(STEERING_PREFIX)?.strip_prefix('\n')?;
+            text = steer.to_string();
+            "user"
+        }
+        MessageRole::User => "user",
+        MessageRole::Assistant => "assistant",
+        MessageRole::System | MessageRole::Tool => return None,
+    };
+    (!text.trim().is_empty() || !tools.is_empty()).then_some((role, text, tools))
+}
+
+/// The summary, or the notice of a missing one, that compaction puts in place of older messages.
+/// It is stored as the user's and under a newer id than the messages kept after it.
+fn is_compaction_head(message: &ConversationMessage) -> bool {
+    let text = message.plain_text();
+    message.role == MessageRole::User
+        && (text.starts_with(SUMMARY_PREFIX) || text.starts_with(FALLBACK_NOTICE))
+}
+
+/// `show --json`: one object, or an error on stderr and nothing on stdout.
+fn run_show_json(
+    db: &rusqlite::Connection,
+    id: &str,
+    transcript: SessionTranscript,
+    redactor: &SecretRedactor,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> ExitCode {
+    let mut fail = |what: &str| {
+        scrubbed(redactor, err, &format!("chela sessions: {what}"));
+        ExitCode::TaskFailed
+    };
+    let session = match listed_session(db, id) {
+        Ok(Some(session)) => session,
+        Ok(None) => return fail("could not read the session from the store"),
+        Err(e) => {
+            let kind = e.kind().describe();
+            return fail(&format!(
+                "could not read the session from the store ({kind})"
+            ));
+        }
+    };
+    let (mut chat, mut compacted) = (Vec::new(), false);
+    for stored in &transcript.messages {
+        let Ok(message) = ConversationMessage::from_stored(&stored.message_json) else {
+            return fail("could not read the session from the store (damaged message)");
+        };
+        if is_compaction_head(&message) {
+            compacted = true;
+        } else if let Some(entry) = chat_entry(&message) {
+            chat.push((entry, stored.saved_at.as_str()));
+        }
+    }
+    // Newest first, so that the limits drop the oldest.
+    let (mut messages, mut used) = (Vec::new(), 0);
+    for ((role, text, tools), saved_at) in chat.iter().rev().take(JSON_MAX_MESSAGES) {
+        // The final-write mask of the text form, applied before JSON escapes a line break.
+        let safe = redactor.display_safe(text);
+        let safe = chela_transport::scrub::final_mask(&safe);
+        let shown = cut_keeping_markers(&safe, JSON_MESSAGE_CAP);
+        used += shown.len();
+        if used > JSON_TOTAL_CAP {
+            break;
+        }
+        let mut entry = serde_json::json!({
+            "role": role,
+            "text": shown,
+            "saved_at": redactor.one_line_safe(saved_at),
+            "truncated": shown.len() < safe.len(),
+        });
+        if !tools.is_empty() {
+            let names: Vec<String> = tools.iter().map(|n| redactor.one_line_safe(n)).collect();
+            entry["tools"] = names.into();
+        }
+        messages.push(entry);
+    }
+    messages.reverse();
+    let mut object = session_row(&session, redactor);
+    object["omitted_messages"] = (chat.len() - messages.len()).into();
+    object["messages"] = messages.into();
+    object["compacted"] = compacted.into();
+    match writeln!(out, "{object}") {
+        Ok(()) => ExitCode::Clean,
+        Err(_) => ExitCode::Internal,
+    }
 }
 
 /// First 2 KiB of already-redacted text, on a char boundary, without splitting a marker.

@@ -115,7 +115,7 @@ USAGE:
     chela usage budget        # current host paid-API budget (read-only)
     chela sessions list [--all-cwd] [--json]
     chela sessions search <q> [--all-cwd] [--raw] [--limit N]
-    chela sessions show <id> [--all-cwd] [--full]
+    chela sessions show <id> [--all-cwd] [--full | --json]
     chela tasks list [--status S] [--batch B] [--queue Q] [--limit N] [--all-cwd] [--json]
     chela tasks show <id> [--all-cwd] [--json]   # read-only task ledger view
     chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat] [--expect-request ID [--expect-sha SHA256] [--expect-point POINT]]  # approve a gate-blocked task (re-queues it); --expect-* refuse when the request is not the one named

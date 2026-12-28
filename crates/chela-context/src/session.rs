@@ -677,6 +677,11 @@ impl ConversationMessage {
         JsonValue::Object(object)
     }
 
+    /// One message as the session store keeps it.
+    pub fn from_stored(json: &str) -> Result<Self, SessionError> {
+        Self::from_json(&JsonValue::parse(json)?)
+    }
+
     pub(crate) fn from_json(value: &JsonValue) -> Result<Self, SessionError> {
         let object = value
             .as_object()

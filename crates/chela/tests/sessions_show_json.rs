@@ -1,0 +1,393 @@
+//! `chela sessions show <id> --json`: the shape, what is left out, redaction, the size limits,
+//! the refusals shared with the text form, and that reading takes no lease. Temp homes only.
+#![cfg(unix)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use chela_context::store::SessionStore;
+use chela_context::{ContentBlock, ConversationMessage as Msg, Session, Spend};
+use serde_json::Value;
+
+struct Home {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl Home {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        Self { _dir: dir, root }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    fn db(&self) -> PathBuf {
+        self.path("sessions.db")
+    }
+
+    /// A stored session of `work`; the returned store still holds its lease.
+    fn seed(&self, messages: Vec<Msg>) -> (SessionStore, String, Session) {
+        let cwd = self.path("work");
+        let mut store =
+            SessionStore::open_or_create(&self.db(), "m", &cwd.to_string_lossy()).unwrap();
+        let mut session = Session::new();
+        for message in messages {
+            session.push(message);
+        }
+        store.save_turn(&session, 1, &Spend::default()).unwrap();
+        let id = store.session_id().to_string();
+        (store, id, session)
+    }
+
+    fn run_in(&self, cwd: &str, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_chela"))
+            .arg("sessions")
+            .args(args)
+            .current_dir(self.path(cwd))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &self.root)
+            .env("CHELA_HOME", &self.root)
+            .output()
+            .unwrap()
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.run_in("work", args)
+    }
+
+    /// `show <id> --json` that must succeed; stdout is one line holding one object.
+    fn show(&self, id: &str) -> (Value, String) {
+        let out = self.run(&["show", id, "--json"]);
+        let stdout = String::from_utf8(out.stdout).expect("utf-8");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{stderr}");
+        assert_eq!(stdout.matches('\n').count(), 1, "{stdout}");
+        (serde_json::from_str(&stdout).unwrap(), stdout)
+    }
+}
+
+fn said(text: &str) -> Msg {
+    Msg::assistant(vec![ContentBlock::Text { text: text.into() }])
+}
+
+fn pairs(object: &Value) -> Vec<(String, String)> {
+    let text = |v: &Value| v.as_str().unwrap().to_string();
+    let messages = object["messages"].as_array().unwrap();
+    messages
+        .iter()
+        .map(|m| (text(&m["role"]), text(&m["text"])))
+        .collect()
+}
+
+fn keys(value: &Value) -> Vec<&str> {
+    let mut keys: Vec<&str> = value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+#[test]
+fn shape_is_the_list_row_plus_the_chat_and_nothing_hidden() {
+    let home = Home::new();
+    let calls = Msg::assistant(vec![
+        ContentBlock::Reasoning {
+            text: "HIDDEN-reasoning".into(),
+        },
+        ContentBlock::Text {
+            text: "looking".into(),
+        },
+        ContentBlock::ToolUse {
+            id: "t1".into(),
+            name: "bash".into(),
+            input: "HIDDEN-input".into(),
+        },
+        ContentBlock::ToolResult {
+            tool_use_id: "t0".into(),
+            tool_name: "bash".into(),
+            output: "HIDDEN-inline-result".into(),
+            is_error: false,
+        },
+    ]);
+    let only_a_call = Msg::assistant(vec![ContentBlock::ToolUse {
+        id: "t2".into(),
+        name: "done".into(),
+        input: "HIDDEN-done".into(),
+    }]);
+    let mut bridged = said("bridged");
+    bridged.bridge_tools = vec!["read_file".into()];
+    let (_store, id, _) = home.seed(vec![
+        Msg::system_text("HIDDEN-system"),
+        Msg::user_text("first ask"),
+        calls,
+        Msg::tool_result("t1", "bash", "HIDDEN-result", false),
+        Msg::injected_text("HIDDEN-note"),
+        Msg::injected_text("[The user is steering this turn]\nalso this"),
+        said(""),
+        only_a_call,
+        bridged,
+    ]);
+    let (object, stdout) = home.show(&id);
+    assert!(!stdout.contains("HIDDEN"), "{stdout}");
+    let want = [
+        ("user", "first ask"),
+        ("assistant", "looking"),
+        ("user", "also this"),
+        ("assistant", ""),
+        ("assistant", "bridged"),
+    ];
+    let want: Vec<(String, String)> = want.map(|(r, t)| (r.into(), t.into())).into();
+    assert_eq!(pairs(&object), want);
+    let messages = object["messages"].as_array().unwrap();
+    assert_eq!(
+        keys(&messages[0]),
+        ["role", "saved_at", "text", "truncated"]
+    );
+    assert_eq!(messages[1]["tools"], serde_json::json!(["bash"]));
+    assert_eq!(messages[3]["tools"], serde_json::json!(["done"]));
+    assert_eq!(messages[4]["tools"], serde_json::json!(["read_file"]));
+    let at = messages[0]["saved_at"].as_str().unwrap();
+    assert!(at.len() == 20 && at.ends_with('Z'), "{at}");
+    assert_eq!(object["omitted_messages"], 0);
+    assert_eq!(object["compacted"], false);
+
+    let list = home.run(&["list", "--json"]);
+    let row: Value = serde_json::from_slice::<Value>(&list.stdout).unwrap()[0].clone();
+    let mut all = keys(&row);
+    all.extend(["compacted", "messages", "omitted_messages"]);
+    all.sort_unstable();
+    assert_eq!(keys(&object), all);
+    for key in keys(&row) {
+        assert_eq!(object[key], row[key], "{key}");
+    }
+}
+
+#[test]
+fn redaction_is_that_of_the_text_form() {
+    let home = Home::new();
+    let registered = "sekritvalue-4417-zebra";
+    let env_file = home.path("s.env");
+    std::fs::write(&env_file, format!("MY_SECRET={registered}\n")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::create_dir_all(home.path(".config/chela")).unwrap();
+    let config = serde_json::json!({"sources": [{"path": env_file, "format": "dotenv"}]});
+    std::fs::write(home.path(".config/chela/secrets.json"), config.to_string()).unwrap();
+    let github = format!("ghp_{}", "a1B2".repeat(9));
+    // Masked at the final write only: a JSON `\n` before it must not hide it from that mask.
+    let square = format!("sq0atp-{}", "q".repeat(22));
+    let texts = [
+        format!("mine {registered} and {github}"),
+        format!("line one\n{square}\n\u{1b}[31mred\u{1b}[0m \u{202e}bidi\u{0}nul \"q\" \\ tab\t."),
+    ];
+    let (_store, id, _) = home.seed(vec![Msg::user_text(&texts[0]), said(&texts[1])]);
+    let (object, stdout) = home.show(&id);
+    for hidden in [registered, &github, &square] {
+        assert!(!stdout.contains(hidden), "{hidden}: {stdout}");
+    }
+    assert!(stdout.contains("[REDACTED:square-token]"), "{stdout}");
+    let plain = home.run(&["show", &id, "--full"]);
+    let plain = String::from_utf8(plain.stdout).unwrap();
+    for (index, (_, text)) in pairs(&object).iter().enumerate() {
+        assert!(plain.contains(text), "message {index}: {text:?} {plain:?}");
+        let stray = |c: char| (c.is_control() && c != '\n') || c == '\u{202e}';
+        assert!(!text.chars().any(stray), "{text:?}");
+    }
+}
+
+#[test]
+fn the_cut_never_leaves_the_start_of_a_token() {
+    let home = Home::new();
+    // The limit falls inside the token: the final-write mask alone would see only its start.
+    let text = format!("{} sq0atp-{}", "word ".repeat(13_104), "q".repeat(22));
+    let (_store, id, _) = home.seed(vec![Msg::user_text(&text)]);
+    let (object, stdout) = home.show(&id);
+    assert_eq!(object["messages"][0]["truncated"], true);
+    assert!(
+        !stdout.contains("sq0atp"),
+        "{}",
+        &stdout[stdout.len() - 200..]
+    );
+}
+
+#[test]
+fn a_long_message_is_cut_and_says_so() {
+    let home = Home::new();
+    let long = "word ".repeat(20_000);
+    let (_store, id, _) = home.seed(vec![Msg::user_text(&long), said("short")]);
+    let (object, _) = home.show(&id);
+    let messages = object["messages"].as_array().unwrap();
+    assert_eq!(messages[0]["truncated"], true);
+    assert_eq!(messages[0]["text"].as_str().unwrap(), &long[..64 * 1024]);
+    assert_eq!(messages[1]["truncated"], false);
+    assert_eq!(object["omitted_messages"], 0);
+}
+
+#[test]
+fn the_total_limit_drops_the_oldest_and_counts_them() {
+    let home = Home::new();
+    let messages = (0..20)
+        .map(|i| Msg::user_text(format!("{i:02} {}", "word ".repeat(12_000))))
+        .collect();
+    let (_store, id, _) = home.seed(messages);
+    let (object, _) = home.show(&id);
+    let kept = pairs(&object);
+    // 60 003 bytes each: 17 fit in 1 MiB.
+    assert_eq!(kept.len(), 17);
+    assert_eq!(object["omitted_messages"], 3);
+    assert!(kept[0].1.starts_with("03 "), "{}", &kept[0].1[..8]);
+    assert!(kept[16].1.starts_with("19 "), "{}", &kept[16].1[..8]);
+}
+
+#[test]
+fn the_message_count_limit_drops_the_oldest_and_counts_them() {
+    let home = Home::new();
+    let messages = (0..1005)
+        .map(|i| Msg::user_text(format!("ask {i}")))
+        .collect();
+    let (_store, id, _) = home.seed(messages);
+    let (object, _) = home.show(&id);
+    let kept = pairs(&object);
+    assert_eq!(kept.len(), 1000);
+    assert_eq!(object["omitted_messages"], 5);
+    assert_eq!(kept[0].1, "ask 5");
+    assert_eq!(kept[999].1, "ask 1004");
+}
+
+#[test]
+fn compaction_heads_are_left_out_and_flagged() {
+    for head in [
+        "[Conversation summary — earlier messages were compacted]\n\nHIDDEN-summary",
+        chela_kernel::compact::FALLBACK_NOTICE,
+    ] {
+        let home = Home::new();
+        let (mut store, id, mut session) =
+            home.seed(vec![Msg::user_text("kept ask"), said("kept answer")]);
+        // As compaction stores it: first in the session, under a newer id than what it keeps.
+        session.push(Msg::user_text(head));
+        session.messages.rotate_right(1);
+        store.save_turn(&session, 2, &Spend::default()).unwrap();
+        let (object, stdout) = home.show(&id);
+        assert_eq!(object["compacted"], true);
+        assert!(!stdout.contains("HIDDEN") && !stdout.contains("[Compaction ran"));
+        assert_eq!(pairs(&object).len(), 2, "{stdout}");
+    }
+}
+
+/// `--json` fails as the text form does: same code, same stderr, nothing on stdout.
+fn refused(home: &Home, cwd: &str, id: &str, want: &str) {
+    let text = home.run_in(cwd, &["show", id]);
+    let json = home.run_in(cwd, &["show", id, "--json"]);
+    let err = String::from_utf8_lossy(&json.stderr).into_owned();
+    assert_eq!(json.status.code(), Some(1), "{err}");
+    assert_eq!(text.status.code(), Some(1), "{err}");
+    assert_eq!(text.stderr, json.stderr, "{err}");
+    assert!(err.contains(want), "{want}: {err}");
+    assert!(json.stdout.is_empty(), "{:?}", json.stdout);
+}
+
+#[test]
+fn refusals_match_the_text_form() {
+    let home = Home::new();
+    refused(&home, "work", "nope", "no session store");
+    let (_store, id, _) = home.seed(vec![Msg::user_text("ask")]);
+    refused(&home, "elsewhere", &id, "session is not in this cwd");
+    let all = home.run_in("elsewhere", &["show", &id, "--json", "--all-cwd"]);
+    assert_eq!(all.status.code(), Some(0));
+    for bad in ["0000", "../../x", "a' OR '1'='1", "%"] {
+        refused(&home, "work", bad, "no such session");
+    }
+    std::fs::rename(home.path("work"), home.path("moved")).unwrap();
+    refused(&home, "elsewhere", &id, "session directory missing");
+    let all = home.run_in("elsewhere", &["show", &id, "--json", "--all-cwd"]);
+    let all: Value = serde_json::from_slice(&all.stdout).unwrap();
+    assert_eq!(all["dir_missing"], true);
+
+    for args in [
+        &["show", "--json"][..],
+        &["show", &id, "--json", "--full"][..],
+    ] {
+        let out = home.run_in("elsewhere", args);
+        assert_eq!(out.status.code(), Some(10), "{args:?}");
+        assert!(out.stdout.is_empty() && !out.stderr.is_empty(), "{args:?}");
+    }
+
+    let broken = Home::new();
+    std::fs::write(broken.db(), "this is not a database ".repeat(200)).unwrap();
+    refused(&broken, "work", "0000", "chela sessions:");
+}
+
+#[test]
+fn bytes_that_are_not_utf8_are_safe_and_damage_is_an_error() {
+    let home = Home::new();
+    let (_store, id, _) = home.seed(vec![Msg::user_text("ask")]);
+    let conn = rusqlite::Connection::open(home.db()).unwrap();
+    let set = |column: &str, value: &[u8]| {
+        let sql = format!("UPDATE messages SET {column} = CAST(?1 AS TEXT)");
+        conn.execute(&sql, [value]).unwrap();
+    };
+    set(
+        "message_json",
+        b"{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"a\xffb\"}]}",
+    );
+    let (object, _) = home.show(&id);
+    assert_eq!(object["messages"][0]["text"], "a\u{fffd}b");
+
+    set("message_json", b"{not json");
+    let out = home.run(&["show", &id, "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("damaged message"), "{err}");
+
+    set("plain_text", b"a\xffb");
+    refused(
+        &home,
+        "work",
+        &id,
+        "could not read the session from the store",
+    );
+}
+
+/// The lease columns and every row version: a reader changes none of them.
+fn lease(db: &Path) -> (Option<String>, Option<String>, String, String) {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row(
+            "SELECT owner_token, heartbeat_at, status, updated_at FROM sessions",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap()
+}
+
+#[test]
+fn reading_neither_takes_nor_breaks_the_lease() {
+    let home = Home::new();
+    let (mut store, id, mut session) = home.seed(vec![Msg::user_text("ask")]);
+    // While another process holds the session.
+    let held = lease(&home.db());
+    assert!(held.0.as_deref().is_some_and(|t| !t.is_empty()), "{held:?}");
+    home.show(&id);
+    let after = lease(&home.db());
+    // The holder's own heartbeat may move `heartbeat_at` meanwhile.
+    assert_eq!((&after.0, &after.2, &after.3), (&held.0, &held.2, &held.3));
+    session.push(said("still mine"));
+    store.save_turn(&session, 2, &Spend::default()).unwrap();
+    assert_eq!(home.show(&id).0["messages"][1]["text"], "still mine");
+    // And a free session stays free.
+    drop(store);
+    let free = lease(&home.db());
+    home.show(&id);
+    assert_eq!(lease(&home.db()), free);
+}
