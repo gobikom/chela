@@ -30,7 +30,7 @@ use chela_context::tool_cache::cache_key;
 use chela_context::{
     cache_policy_for, render_tool_output_with_limit, truncate_output, CachePolicy, CacheStats,
     ContentBlock, ContentWitness, ConversationMessage, MessageRole, RenderedOutput,
-    ToolOutputBudgets, ToolResultCache,
+    ToolOutputBudgets, ToolResultCache, BRIDGE_CALL_NOT_RECORDED,
 };
 use chela_kernel::config::{SandboxGh, SandboxTmux};
 use chela_kernel::skill_engine::{self};
@@ -3721,6 +3721,9 @@ pub struct PolicyAwareBridge {
     /// chela#651 P1b: the runtime's approval channel, so an `agent/` model's tool
     /// calls are asked like the direct path's (empty channel: `check`, never wait).
     approvals: Option<std::sync::Arc<chela_kernel::approval::ApprovalChannel>>,
+    /// The supervised child's irreversible-action check, shared with the runtime. Until one
+    /// is shared, a gate without a grant: it refuses, and spends nothing.
+    irreversible: std::sync::Arc<chela_kernel::irreversible::IrreversibleGate>,
     /// chela#859: the run's hook engine, so PostToolUse fires for bridge calls
     /// exactly as it does on the direct path (`conversation.rs`). PreToolUse
     /// already runs through the `HookPolicyEngine` wrap of `policy_engine`.
@@ -3745,6 +3748,17 @@ impl PolicyAwareBridge {
         self
     }
 
+    /// Share the runtime's irreversible-action check, so its one-time grant works here too
+    /// and requests refused here reach the result file.
+    #[must_use]
+    pub fn with_irreversible_gate(
+        mut self,
+        gate: std::sync::Arc<chela_kernel::irreversible::IrreversibleGate>,
+    ) -> Self {
+        self.irreversible = gate;
+        self
+    }
+
     pub fn new(
         executor: ChelaToolExecutor,
         policy_engine: Box<dyn chela_policy::PolicyEngine>,
@@ -3761,6 +3775,9 @@ impl PolicyAwareBridge {
             budget_spent: 0,
             name_map,
             approvals: None,
+            irreversible: std::sync::Arc::new(
+                chela_kernel::irreversible::IrreversibleGate::from_env_without_grant(),
+            ),
             hook_engine: None,
         }
     }
@@ -3986,7 +4003,15 @@ impl PolicyAwareBridge {
         name: &str,
         input: &str,
     ) -> (chela_kernel::BridgeCallResult, String, String) {
-        let internal_name = match self.resolve_internal_name(name) {
+        let resolved = self.resolve_internal_name(name);
+        // The direct path's first check, also for a tool the bridge does not offer.
+        if let Some(chela_policy::PolicyDecision::Deny { policy_id, reason }) =
+            (self.irreversible).refuse_delegation(resolved.unwrap_or(name))
+        {
+            let refusal = chela_kernel::BridgeCallResult::PolicyDenied { policy_id, reason };
+            return (refusal, name.to_string(), input.to_string());
+        }
+        let internal_name = match resolved {
             Some(n) => n.to_string(),
             None => {
                 return (
@@ -4040,6 +4065,10 @@ impl PolicyAwareBridge {
                 info.tool_name, info.original_policy_id, info.override_source, info.override_reason
             ));
         }
+        // The direct path's last check, on the effective input after every other decision.
+        let redactor = &self.executor.redactor;
+        let decision =
+            (self.irreversible).check(&internal_name, input, decision, || redactor.clone());
         let result = match decision {
             chela_policy::PolicyDecision::Allow if is_task_tool => {
                 let mut state = self
@@ -4257,6 +4286,60 @@ pub struct AnthropicRuntimeClient {
     /// re-reads the stored OAuth token, and never `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN`
     /// (which would change billing, or fail).
     subscription_oauth: Option<chela_kernel::OAuthConfig>,
+}
+
+/// chela#673: the name this request offers for a tool kept from an `agent/` turn. The bridge
+/// shows an MCP tool `mcp__server__tool` as `server_tool`, and a built-in keeps its own name.
+/// `None` when nothing offered matches, or two MCP tools do: a call under a name the request
+/// does not define may be refused by the provider or repeated by the model, and a guess between
+/// two would report work by a tool that never ran.
+fn offered_name<'a>(kept: &str, offered: &[&'a str]) -> Option<&'a str> {
+    if let Some(name) = offered.iter().find(|name| **name == kept) {
+        return Some(name);
+    }
+    // The bridge runs a built-in ahead of any MCP tool flattened to the same name.
+    if chela_tool_specs().iter().any(|spec| spec.name == kept) {
+        return None;
+    }
+    let mut matches = offered
+        .iter()
+        .filter(|name| PolicyAwareBridge::flatten_mcp_name(name) == kept);
+    match (matches.next(), matches.next()) {
+        (Some(name), None) => Some(name),
+        _ => None,
+    }
+}
+
+/// chela#673: give a direct provider the tool calls of earlier `agent/` turns. The session
+/// holds such a turn as text alone ([`ConversationMessage::bridge_tools`] keeps the names),
+/// and a model reading requests for work answered with text alone was seen to copy that,
+/// reporting work it never did. In the request only, each tool `offered` here becomes a call with an
+/// empty input, paired with [`BRIDGE_CALL_NOT_RECORDED`], ahead of the turn's answer.
+fn restore_bridge_calls(messages: &mut Vec<ConversationMessage>, offered: &[&str]) {
+    if messages.iter().all(|m| m.bridge_tools.is_empty()) {
+        return;
+    }
+    for message in std::mem::take(messages) {
+        let calls: Vec<(String, &str)> = message
+            .bridge_tools
+            .iter()
+            .filter_map(|kept| offered_name(kept, offered))
+            .enumerate()
+            .map(|(i, name)| (format!("chela_bridge_{}_{i}", message.id), name))
+            .collect();
+        if !calls.is_empty() {
+            let uses = calls.iter().map(|(id, name)| ContentBlock::ToolUse {
+                id: id.clone(),
+                name: (*name).to_string(),
+                input: "{}".to_string(),
+            });
+            messages.push(ConversationMessage::assistant(uses.collect()));
+            messages.extend(calls.iter().map(|(id, name)| {
+                ConversationMessage::tool_result(id, *name, BRIDGE_CALL_NOT_RECORDED, false)
+            }));
+        }
+        messages.push(message);
+    }
 }
 
 /// Opening/closing wrapper around a replayed transcript. A prior message cannot forge these:
@@ -4881,6 +4964,9 @@ impl ApiClient for AnthropicRuntimeClient {
             .strip_prefix(chela_providers::CHELA_MODEL_PREFIX)
             .unwrap_or(&self.model)
             .to_string();
+        let mut request = request;
+        let offered: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+        restore_bridge_calls(&mut request.messages, &offered);
         let message_request = build_anthropic_request(
             &request,
             &api_model,
@@ -5969,6 +6055,9 @@ impl ApiClient for OpenAIRuntimeClient {
         let thinking = self
             .thinking_enabled()
             .then(|| serde_json::json!({"type": "enabled"}));
+        let mut request = request;
+        let offered: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+        restore_bridge_calls(&mut request.messages, &offered);
         let openai_messages = openai_messages_for_request(
             &request,
             system.as_deref(),
@@ -6228,6 +6317,12 @@ impl ApiClient for ChatGptCodexRuntimeClient {
         request: ApiRequest,
         sink: &mut dyn chela_kernel::LiveSink,
     ) -> Result<StreamOutcome, RuntimeError> {
+        let mut request = request;
+        let specs = tool_specs_for_allowed_tools(Some(&self.allowed_tools));
+        let offered: Vec<&str> = (specs.iter().map(|spec| spec.name.as_str()))
+            .chain(self.extra_tools.iter().map(|def| def.name.as_str()))
+            .collect();
+        restore_bridge_calls(&mut request.messages, &offered);
         let responses_request = self.build_request(&request);
 
         // chela#1120: a failed stream has no events to carry the credential warnings, so
@@ -16383,5 +16478,316 @@ mod parallel_read_tests {
             single.to_string()
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// chela#673: each direct client's request states the tools an earlier `agent/` turn called.
+#[cfg(test)]
+mod bridge_history_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    const ANTHROPIC: &str = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",",
+        "\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",",
+        "\"stop_reason\":null,\"stop_sequence\":null,",
+        "\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,",
+        "\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",",
+        "\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},",
+        "\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    );
+    const OPENAI: &str = concat!(
+        "data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"ok\"},",
+        "\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+    );
+    const RESPONSES: &str = concat!(
+        "event: response.output_text.delta\ndata: {\"delta\":\"ok\"}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{}}\n\n",
+    );
+
+    /// Serves one request with `sse` and returns its JSON body.
+    fn sent_to(sse: &'static str, send: impl FnOnce(String)) -> Value {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let (mut raw, mut buf) = (Vec::new(), [0_u8; 8192]);
+            while let Ok(n @ 1..) = conn.read(&mut buf) {
+                raw.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&raw);
+                let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                    continue;
+                };
+                let length = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:")?.trim().parse().ok());
+                if body.len() >= length.unwrap_or(0) {
+                    tx.send(body.to_string()).expect("send body");
+                    break;
+                }
+            }
+            let _ = write!(
+                conn,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+        });
+        send(url);
+        server.join().expect("server");
+        serde_json::from_str(&rx.recv().expect("body")).expect("JSON body")
+    }
+
+    fn history() -> ApiRequest {
+        let mut answer = ConversationMessage::assistant(vec![ContentBlock::Text {
+            text: "the answer".to_string(),
+        }]);
+        answer.bridge_tools = vec!["write_file".to_string(), "bash".to_string()];
+        answer.id = 7;
+        ApiRequest {
+            system_prompt: vec!["provider test".to_string()],
+            task_state: None,
+            ledger_block: None,
+            turn_skill: None,
+            messages: vec![
+                ConversationMessage::user_text("do it"),
+                answer,
+                ConversationMessage::user_text("again"),
+            ],
+        }
+    }
+
+    fn tools(offered: bool) -> BTreeSet<String> {
+        let names = ["bash", "write_file"].map(String::from);
+        offered.then_some(names).into_iter().flatten().collect()
+    }
+
+    fn anthropic(offered: bool) -> Value {
+        anthropic_with(tools(offered), Vec::new(), history())
+    }
+
+    fn anthropic_with(
+        allowed: BTreeSet<String>,
+        extra: Vec<chela_rpc::McpToolDef>,
+        request: ApiRequest,
+    ) -> Value {
+        sent_to(ANTHROPIC, |url| {
+            AnthropicRuntimeClient::with_auth(
+                AuthSource::ApiKey(chela_providers::Credential::new("k")),
+                "claude-sonnet-5",
+                LoopConfig::default(),
+                allowed,
+            )
+            .expect("client")
+            .with_base_url(url)
+            .with_extra_tools(extra)
+            .stream(request)
+            .expect("stream");
+        })
+    }
+
+    fn openai(offered: bool) -> Value {
+        openai_with(tools(offered), Vec::new(), history())
+    }
+
+    fn openai_with(
+        allowed: BTreeSet<String>,
+        extra: Vec<chela_rpc::McpToolDef>,
+        request: ApiRequest,
+    ) -> Value {
+        sent_to(OPENAI, |url| {
+            OpenAIRuntimeClient::new_from_client(
+                chela_providers::openai::OpenAIClient::new(chela_providers::Credential::new("k"))
+                    .with_base_url(url),
+                "gpt-6",
+                LoopConfig::default(),
+                allowed,
+            )
+            .expect("client")
+            .with_extra_tools(extra)
+            .stream(request)
+            .expect("stream");
+        })
+    }
+
+    fn responses(offered: bool) -> Value {
+        responses_with(tools(offered), Vec::new(), history())
+    }
+
+    fn responses_with(
+        allowed: BTreeSet<String>,
+        extra: Vec<chela_rpc::McpToolDef>,
+        request: ApiRequest,
+    ) -> Value {
+        sent_to(RESPONSES, |url| {
+            ChatGptCodexRuntimeClient::new_from_client(
+                chela_providers::responses_api::ResponsesApiClient::new(
+                    chela_providers::Credential::new("k"),
+                    "account".to_string(),
+                )
+                .with_base_url(format!("{url}/v1/responses")),
+                "chatgpt-codex/gpt-6",
+                LoopConfig::default(),
+                allowed,
+            )
+            .expect("client")
+            .with_extra_tools(extra)
+            .stream(request)
+            .expect("stream");
+        })
+    }
+
+    /// `(kind, id, name)` of every tool call and result in a body, in order.
+    fn calls(body: &Value, out: &mut Vec<(&'static str, String, String)>) {
+        let text = |key: &str| body[key].as_str().unwrap_or_default().to_string();
+        match body["type"].as_str() {
+            Some("tool_use") => out.push(("call", text("id"), text("name"))),
+            Some("tool_result") => out.push(("result", text("tool_use_id"), String::new())),
+            Some("function_call") => out.push(("call", text("call_id"), text("name"))),
+            Some("function_call_output") => {
+                out.push(("result", text("call_id"), String::new()));
+            }
+            _ => {}
+        }
+        if let Some(chat) = body["tool_calls"].as_array() {
+            for call in chat {
+                let field = |v: &Value| v.as_str().unwrap_or_default().to_string();
+                out.push(("call", field(&call["id"]), field(&call["function"]["name"])));
+            }
+        }
+        if body["role"] == "tool" {
+            out.push(("result", text("tool_call_id"), String::new()));
+        }
+        match body {
+            Value::Array(items) => items.iter().for_each(|item| calls(item, out)),
+            // The request's own tool definitions are not history.
+            Value::Object(map) => map
+                .iter()
+                .filter(|(key, _)| !["tools", "tool_calls"].contains(&key.as_str()))
+                .for_each(|(_, item)| calls(item, out)),
+            _ => {}
+        }
+    }
+
+    fn check(body: &Value, offered: bool) {
+        let mut got = Vec::new();
+        calls(body, &mut got);
+        let raw = body.to_string();
+        if !offered {
+            assert!(got.is_empty(), "{got:?}");
+            assert!(!raw.contains(BRIDGE_CALL_NOT_RECORDED), "{raw}");
+            return;
+        }
+        let want = [
+            ("call", "chela_bridge_7_0", "write_file"),
+            ("call", "chela_bridge_7_1", "bash"),
+            ("result", "chela_bridge_7_0", ""),
+            ("result", "chela_bridge_7_1", ""),
+        ]
+        .map(|(kind, id, name)| (kind, id.to_string(), name.to_string()));
+        assert_eq!(got, want, "{raw}");
+        assert_eq!(raw.matches(BRIDGE_CALL_NOT_RECORDED).count(), 2, "{raw}");
+        // The calls come ahead of the answer they led to.
+        let at = |needle: &str| {
+            raw.find(needle)
+                .unwrap_or_else(|| panic!("{needle}: {raw}"))
+        };
+        assert!(at("chela_bridge_7_1") < at("the answer"), "{raw}");
+    }
+
+    #[test]
+    fn every_direct_client_states_the_tools_of_an_agent_turn() {
+        let _lock = test_env_lock();
+        let _no_proxy = TestEnvVar::set("NO_PROXY", "*");
+        let _no_proxy_lower = TestEnvVar::set("no_proxy", "*");
+        for offered in [true, false] {
+            check(&anthropic(offered), offered);
+            check(&openai(offered), offered);
+            check(&responses(offered), offered);
+        }
+    }
+
+    fn mcp(name: &str) -> chela_rpc::McpToolDef {
+        chela_rpc::McpToolDef {
+            name: name.to_string(),
+            description: "test tool".to_string(),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+
+    #[test]
+    fn a_replayed_mcp_call_carries_a_name_the_request_offers() {
+        let _lock = test_env_lock();
+        let _no_proxy = TestEnvVar::set("NO_PROXY", "*");
+        let _no_proxy_lower = TestEnvVar::set("no_proxy", "*");
+        // What the bridge reports: a flattened MCP name, one that two offered tools share,
+        // one that nothing offers, and a built-in this run does not allow.
+        let request = || {
+            let mut request = history();
+            request.messages[1].bridge_tools = ["srv_note", "a_b_c", "gone_tool", "web_search"]
+                .map(String::from)
+                .to_vec();
+            request
+        };
+        let extra = || {
+            [
+                "mcp__srv__note",
+                "mcp__a__b_c",
+                "mcp__a_b__c",
+                "mcp__web__search",
+            ]
+            .map(mcp)
+            .to_vec()
+        };
+        for body in [
+            anthropic_with(tools(true), extra(), request()),
+            openai_with(tools(true), extra(), request()),
+            responses_with(tools(true), extra(), request()),
+        ] {
+            let mut got = Vec::new();
+            calls(&body, &mut got);
+            let names: Vec<&str> = got
+                .iter()
+                .filter(|(kind, ..)| *kind == "call")
+                .map(|(.., name)| name.as_str())
+                .collect();
+            assert_eq!(names, ["mcp__srv__note"], "{body}");
+            assert_eq!(got.len(), 2, "{body}");
+        }
+    }
+
+    #[test]
+    fn the_token_estimate_covers_the_added_calls() {
+        // Names kept as they are sent, and MCP names that go out longer than they are kept.
+        let longer = ["mcp__srv__note_a_long_one", "mcp__srv__another_tool_x"];
+        for (kept, offered) in [
+            (["write_file", "bash"], ["write_file", "bash"]),
+            (["srv_note_a_long_one", "srv_another_tool_x"], longer),
+        ] {
+            let mut answer = history().messages.swap_remove(1);
+            answer.bridge_tools = kept.map(String::from).to_vec();
+            let mut sent = vec![answer.clone()];
+            restore_bridge_calls(&mut sent, &offered);
+            assert_eq!(sent.len(), 4);
+            let actual: usize = sent
+                .iter()
+                .map(|m| {
+                    let mut bare = m.clone();
+                    bare.bridge_tools.clear();
+                    chela_context::estimate_message_tokens(&bare, false)
+                })
+                .sum();
+            let estimate = chela_context::estimate_message_tokens(&answer, false);
+            // Never under what is sent, and over by no more than the longer MCP name may need.
+            assert!(estimate >= actual, "{estimate} < {actual}");
+            assert!(estimate <= actual + 4 * kept.len(), "{estimate} > {actual}");
+        }
     }
 }

@@ -174,7 +174,7 @@ OPTIONS:
                           reach other tmux servers, including this agent's own; the
                           'cannot type into its own pane' invariant does NOT hold while it
                           is active. Grant only a dedicated worker server you are willing
-                          to expose. Inert when Bash runs unconfined. See README.
+                          to expose. Inert when Bash runs unconfined. See docs/sandbox.md.
         --gh-token-file <path>  Grant confined Bash a GitHub token from an absolute file path
         --no-gh                Keep confined Bash logged out (default; conflicts with a token file)
         --fallback <m[,m]>    Pre-build extra /model candidates (repeatable; no agent/ models).
@@ -6041,6 +6041,7 @@ fn build_agent_bridge(
     hook_engine: &HookEngine,
     policy_context: PolicyContext,
     approval_channel: Arc<chela_kernel::approval::ApprovalChannel>,
+    irreversible: Arc<chela_kernel::irreversible::IrreversibleGate>,
     unattended: Option<&proposals::Unattended>,
 ) -> chela_tools::PolicyAwareBridge {
     let has_hooks = hook_engine.has_hooks();
@@ -6051,7 +6052,8 @@ fn build_agent_bridge(
     };
     let policy = propose_wrap(unattended, policy);
     let bridge = chela_tools::PolicyAwareBridge::new(executor, policy, Some(policy_context))
-        .with_approval_channel(approval_channel);
+        .with_approval_channel(approval_channel)
+        .with_irreversible_gate(irreversible);
     if has_hooks {
         bridge.with_hook_engine(hook_engine.clone())
     } else {
@@ -7343,6 +7345,9 @@ fn build_runtime_with_emitter(
     // chela#651 P1b: one approval channel for the runtime AND the agent/ bridge;
     // empty (never waits) unless an --approval-channel session installs a gate.
     let approval_channel = std::sync::Arc::new(chela_kernel::approval::ApprovalChannel::default());
+    // chela#651: likewise one irreversible-action check, the only holder of this child's
+    // one-time grant.
+    let irreversible_gate = Arc::new(chela_kernel::irreversible::IrreversibleGate::from_env());
     // chela#1202: a child of an attended parent gets a gate that always refuses. With a gate the
     // channel decides on the parent's approval path (`check_with_approval`: no override applies),
     // so the child is never looser than the parent. One Arc: the runtime and the bridge share it.
@@ -7386,6 +7391,7 @@ fn build_runtime_with_emitter(
                 &hook_engine,
                 policy_context.clone(),
                 approval_channel.clone(),
+                irreversible_gate.clone(),
                 unattended.as_ref(),
             )
         },
@@ -7968,6 +7974,7 @@ fn build_runtime_with_emitter(
     )
     .with_policy_context(policy_context)
     .with_approval_channel(approval_channel)
+    .with_irreversible_gate(irreversible_gate)
     .with_hook_engine(hook_engine)
     // chela#162 151.3: compact hooks are told the cwd read once above, never a fresh read.
     .with_compact_hook_cwd(&cwd)
@@ -8390,6 +8397,22 @@ fn status_for(ended: chela_kernel::TurnEnd) -> chela_context::WorkerStatus {
         chela_kernel::TurnEnd::DuplicateSkipped => chela_context::WorkerStatus::Stopped,
         // chela#651 P1a: interrupted is not a failure — the session continues.
         chela_kernel::TurnEnd::Interrupted => chela_context::WorkerStatus::Stopped,
+    }
+}
+
+/// chela#651: an `agent/` turn never ends in `done` (the external program runs the tool loop, so
+/// the kernel sees an ordinary stop). A stop that left requests for a person reports `Blocked`,
+/// the status the supervisor accepts such requests from; every other ending keeps its own.
+fn held_agent_status(
+    ended: chela_kernel::TurnEnd,
+    status: chela_context::WorkerStatus,
+    is_agent_model: bool,
+    has_requests: bool,
+) -> chela_context::WorkerStatus {
+    if is_agent_model && has_requests && ended == chela_kernel::TurnEnd::AssistantStopped {
+        chela_context::WorkerStatus::Blocked
+    } else {
+        status
     }
 }
 
@@ -8818,7 +8841,7 @@ fn run_one_shot_with_lifetime(
         start_facts,
         instructions,
         skill_files: _,
-        is_agent_model: _,
+        is_agent_model,
         mcp_server_count,
         mcp_servers,
         mcp_servers_unlisted,
@@ -9438,6 +9461,12 @@ fn run_one_shot_with_lifetime(
                     cwd: &cwd_now,
                 });
                 result.irreversible_requests = runtime.take_irreversible_requests();
+                result.status = held_agent_status(
+                    summary.ended,
+                    result.status,
+                    is_agent_model,
+                    !result.irreversible_requests.is_empty(),
+                );
                 result.chain_depth = chain_depth;
                 if report
                     .as_ref()
@@ -14246,6 +14275,9 @@ mod tests {
                     &no_hooks,
                     PolicyContext::default(),
                     Arc::new(chela_kernel::approval::ApprovalChannel::default()),
+                    Arc::new(chela_kernel::irreversible::IrreversibleGate::new(
+                        None, None,
+                    )),
                     None,
                 )
             });
@@ -14277,6 +14309,9 @@ mod tests {
             &no_hooks,
             PolicyContext::default(),
             Arc::new(chela_kernel::approval::ApprovalChannel::default()),
+            Arc::new(chela_kernel::irreversible::IrreversibleGate::new(
+                None, None,
+            )),
             None,
         );
         let (marker, input) = agent_bridge_touch(&root);
@@ -14311,6 +14346,9 @@ mod tests {
             &no_hooks,
             PolicyContext::default(),
             Arc::new(chela_kernel::approval::ApprovalChannel::default()),
+            Arc::new(chela_kernel::irreversible::IrreversibleGate::new(
+                None, None,
+            )),
             None,
         );
         let (marker, input) = agent_bridge_touch(&root);
@@ -14386,6 +14424,9 @@ mod tests {
             &HookEngine::new(HooksSection::default()),
             PolicyContext::default(),
             Arc::new(chela_kernel::approval::ApprovalChannel::default()),
+            Arc::new(chela_kernel::irreversible::IrreversibleGate::new(
+                None, None,
+            )),
             Some(&u),
         );
         let (marker, input) = agent_bridge_touch(&root);
@@ -15191,6 +15232,9 @@ mod tests {
             &engine,
             PolicyContext::default(),
             Arc::new(chela_kernel::approval::ApprovalChannel::default()),
+            Arc::new(chela_kernel::irreversible::IrreversibleGate::new(
+                None, None,
+            )),
             None,
         );
         let (marker, input) = agent_bridge_touch(&root);
@@ -15219,6 +15263,9 @@ mod tests {
             &engine,
             PolicyContext::default(),
             Arc::new(chela_kernel::approval::ApprovalChannel::default()),
+            Arc::new(chela_kernel::irreversible::IrreversibleGate::new(
+                None, None,
+            )),
             None,
         );
         let (marker, input) = agent_bridge_touch(&root);
@@ -20174,6 +20221,7 @@ truncated-stream gap"
         let with = |blocks: Vec<ContentBlock>, ended| {
             let mut s = summary(ended, false);
             s.assistant_messages = vec![ConversationMessage {
+                bridge_tools: Vec::new(),
                 id: 1,
                 origin: chela_context::MessageOrigin::Prompt,
                 mail_ids: Vec::new(),
@@ -25626,6 +25674,32 @@ truncated-stream gap"
         let err = Cli::parse(&args(&["--interactive", "--result", "/tmp/test.json"]));
         assert!(err.is_err());
         assert!(err.unwrap_err().contains("requires -p"));
+    }
+
+    /// chela#651: only an ordinary stop on the `agent/` path that left requests is `Blocked`.
+    #[test]
+    fn p94_only_a_held_agent_stop_reports_blocked() {
+        use chela_context::WorkerStatus;
+        use chela_kernel::TurnEnd;
+        for ended in [
+            TurnEnd::Done,
+            TurnEnd::AssistantStopped,
+            TurnEnd::DoneFailed,
+            TurnEnd::ContextExhausted,
+            TurnEnd::DuplicateSkipped,
+            TurnEnd::Interrupted,
+        ] {
+            for (agent, requests) in [(true, true), (true, false), (false, true), (false, false)] {
+                let plain = super::status_for(ended);
+                let want = if agent && requests && ended == TurnEnd::AssistantStopped {
+                    WorkerStatus::Blocked
+                } else {
+                    plain.clone()
+                };
+                let got = super::held_agent_status(ended, plain, agent, requests);
+                assert_eq!(got, want, "{ended:?} agent={agent} requests={requests}");
+            }
+        }
     }
 
     #[test]

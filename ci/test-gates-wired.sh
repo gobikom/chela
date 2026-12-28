@@ -371,6 +371,7 @@ NOT_A_GATE = {
 # Invoked BY another gate rather than directly by CI.
 INDIRECT = {
     "ci/stub-chela-orchestrate.sh": "invoked by ci/test-orchestrate.sh as CHELA_BIN stub",
+    "ci/refuse-cargo-config.sh": "run first by scripts/ci-provision.sh and ci/provision-toolchain.sh (CC cases in ci/test-ci-provision.sh)",
 }
 
 # Both lists are declared sets, so both are checked against reality. An entry naming a file

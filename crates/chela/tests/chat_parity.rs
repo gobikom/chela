@@ -462,14 +462,25 @@ fn command(kind: Loop, setup: Setup, line: &str, frame: fn() -> Value, evidence:
 /// The report the kernel gives the model for a finished background agent.
 const FINISHED: &str = "(rev) finished";
 
-fn background(kind: Loop, after_turn: bool, proactive: bool) -> Seen {
-    let sandbox = Sandbox::new();
+fn write_agent(sandbox: &Sandbox) {
     std::fs::create_dir_all(sandbox.path("ws/.claude/agents")).expect("agents");
     std::fs::write(
         sandbox.path("ws/.claude/agents/rev.md"),
         "---\nname: rev\ndescription: reviews code\ntools: Read\nmodel: sonnet\n---\nYou are a reviewer.",
     )
     .expect("agent file");
+}
+
+fn start_reviewer() -> Reply {
+    Reply::tool(
+        "agent",
+        &json!({"subagent_type": "rev", "description": "d", "prompt": "p", "run_in_background": true}),
+    )
+}
+
+fn background(kind: Loop, after_turn: bool, proactive: bool) -> Seen {
+    let sandbox = Sandbox::new();
+    write_agent(&sandbox);
     // The agent's reply is held, so it ends on the side of the turn's end the row asks for.
     let gate = Gate::default();
     let held = gate.clone();
@@ -479,10 +490,7 @@ fn background(kind: Loop, after_turn: bool, proactive: bool) -> Seen {
             return Reply::text("child report");
         }
         match body.matches(r#""type":"tool_result""#).count() {
-            0 => Reply::tool(
-                "agent",
-                &json!({"subagent_type": "rev", "description": "d", "prompt": "p", "run_in_background": true}),
-            ),
+            0 => start_reviewer(),
             // `done` ends the turn at once; a text reply would hold it open.
             1 if after_turn => Reply::tool("done", &json!({"summary": "started it"})),
             _ => Reply::text("ok"),
@@ -669,6 +677,92 @@ fn a_restricted_session_says_so_and_a_reply_is_redacted() {
     chat.wait_evidence(Evidence::Reply("skills", "No skills matching"));
     assert!(!chat.report().contains(key), "{}", chat.report());
     chat.finish();
+}
+
+/// `/status` has the current model and counts the calls of unknown cost of a resumed session, and
+/// `/bg` lists an agent that still runs.
+#[test]
+fn status_and_bg_show_the_session_as_it_is_now() {
+    let sandbox = Sandbox::new();
+    write_agent(&sandbox);
+    let gate = Gate::default();
+    let held = gate.clone();
+    let mock = Mock::start(move |body, n| {
+        let mut reply = match n {
+            0 => Reply::text("seeded"),
+            1 => start_reviewer(),
+            _ if !is_parent(body) => {
+                held.wait();
+                Reply::text("child report")
+            }
+            _ => Reply::tool("done", &json!({"summary": "started it"})),
+        };
+        // The model name `mock` has no price; the resumed session's calls cost enough to show.
+        if n > 0 {
+            reply.body = reply.body.replace("\"mock\"", "\"claude-opus-5\"");
+            reply.body = reply.body.replace("tokens\":2", "tokens\":20000");
+        }
+        reply
+    });
+    let mut seed = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+    seed.say("a call without a price");
+    seed.wait_turns(1);
+    seed.finish();
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &["--continue"]);
+    chat.say("start a reviewer");
+    chat.wait_turns(1);
+    chat.frame(command_frame("bg", ""));
+    chat.wait_evidence(Evidence::Reply("bg", "Background (1)"));
+    chat.frame(json!({"type": "set_model", "model": "claude-sonnet-5"}));
+    chat.frame(command_frame("status", ""));
+    chat.wait_evidence(Evidence::Reply("status", "Model      claude-sonnet-5"));
+    let cost = |c: &Chat| {
+        c.has(Evidence::Reply("status", "Cost       $"))
+            && c.has(Evidence::Reply("status", " + n/a"))
+    };
+    assert!(cost(&chat), "{}", chat.report());
+    gate.open();
+    chat.finish();
+}
+
+/// A batch that ended is told of before the next frame runs, and one that goes on at the end.
+#[test]
+fn a_batch_is_told_of_when_it_ends_and_when_it_outlives_the_session() {
+    let sandbox = Sandbox::new();
+    write_agent(&sandbox);
+    let gate = Gate::default();
+    let held = gate.clone();
+    let mock = Mock::start(move |body, _| {
+        if body.contains("slow work") {
+            held.wait();
+        }
+        Reply::text("ok")
+    });
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+    for id in ["quick", "slow"] {
+        let spec = json!({"agent": {"subagent_type": "rev", "description": id, "prompt": format!("{id} work")}});
+        let batch = json!({"batch_id": id, "tasks": [{"key": "a", "spec": spec}]});
+        let file = sandbox.path(&format!("ws/{id}.json"));
+        std::fs::write(&file, batch.to_string()).expect("batch");
+        let args = format!("--batch {}", file.display());
+        chat.frame(command_frame("orchestrate", &args));
+    }
+    chat.wait("the slow job", |c| c.has(Evidence::Request("slow work")));
+    let ended = Evidence::Reply("orchestrate", "batch quick exited 0");
+    let limit = Instant::now() + WAIT;
+    while !chat.poll(Duration::from_millis(500), |c| c.has(ended)) {
+        assert!(Instant::now() < limit, "{}", chat.report());
+        chat.frame(command_frame("bg", ""));
+    }
+    let events = chat.events.clone();
+    chat.finish();
+    let events = events.lock().expect("events");
+    let notice = &events[events.len() - 2];
+    assert_eq!(notice["command"], "orchestrate", "{notice}");
+    assert!(notice["lines"][0]
+        .as_str()
+        .is_some_and(|l| l.contains("batch slow (pid ") && l.contains("still running")));
+    gate.open();
 }
 
 /// The `code` of each `command_reply` for `command`, oldest first.
