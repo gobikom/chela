@@ -899,6 +899,13 @@ fn off_process_text(message: &str, redactor: Option<&SecretRedactor>) -> String 
     } else {
         text.len()
     };
+    // chela#601: this line is main's or one marker, so the readings it is held to are main's too.
+    redactor.withhold(text, &|text| off_process_line(text, end, redactor))
+}
+
+/// The line [`off_process_text`] makes of `text`, which it read up to `end`.
+fn off_process_line(text: &str, end: usize, redactor: &SecretRedactor) -> String {
+    let cut = end < text.len();
     let mut spans = joined_spans(text, redactor);
     spans.extend(reading_spans(text, redactor));
     spans.retain(|span| span.range.start < end);
@@ -1548,9 +1555,13 @@ mod tests {
     /// The final mask ends each.
     fn single_readings(text: &str, redactor: &super::SecretRedactor) -> [String; 3] {
         let stripped: String = super::strip_terminal_unsafe(text).collect();
-        let raw = redactor.one_line_safe(text);
+        // chela#601: masked as main does, which is what the line is made of.
+        let (whole, raw) = chela_transport::scrub::without_hidden(|| {
+            let whole = redactor.redact_for_display(&stripped);
+            (whole, redactor.one_line_safe(text))
+        });
         [
-            redactor.redact_for_display(&stripped),
+            whole,
             super::strip_terminal_unsafe(&raw).collect(),
             stripped,
         ]
@@ -1775,6 +1786,24 @@ mod tests {
             line.contains("] and [REDACTED:") && line.ends_with("] end"),
             "{line}"
         );
+    }
+
+    /// chela#601: a split value the line would still show is withheld with the whole line, also
+    /// where the read bound leaves an end out. One the line masks keeps the other words.
+    #[test]
+    fn off_process_text_is_the_old_line_or_one_marker() {
+        let (a, b) = VALUE.split_at(VALUE.len() / 2);
+        let redactor = value_redactor();
+        for tail in ["end".to_string(), "ab ".repeat(9_000)] {
+            for (split, shown) in [("[31m", true), ("\u{1b}[31m", false)] {
+                let text = format!("api returned 500: {a}{split}{b} {tail}");
+                let line = || super::off_process_text(&text, Some(&redactor));
+                let old = chela_transport::scrub::without_hidden(line);
+                assert_eq!(old.contains(b), shown, "{old}");
+                let marker = "[REDACTED:TOKEN_A]".to_string();
+                assert_eq!(line(), if shown { marker } else { old }, "{split:?}");
+            }
+        }
     }
 
     /// chela#608: a token the read bound cuts shows nothing, longer than the dropped edge or
