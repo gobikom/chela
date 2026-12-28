@@ -3240,9 +3240,8 @@ pub struct ConversationRuntime<C, T> {
     api_client: C,
     tool_executor: T,
     policy_engine: Box<dyn PolicyEngine>,
-    ledger_supervised: bool,
-    irreversible_grant: Option<crate::worker::IrreversibleGrant>,
-    irreversible_requests: Vec<chela_context::worker_result::IrreversibleRequest>,
+    /// The supervised child's irreversible-action check, shared with the `agent/` bridge.
+    irreversible: std::sync::Arc<crate::irreversible::IrreversibleGate>,
     /// chela#651 P1b: the human channel, shared with the `agent/` bridge. Empty
     /// (every mode but `--approval-channel`) it is `PolicyEngine::check` — never wait.
     approvals: std::sync::Arc<ApprovalChannel>,
@@ -3576,20 +3575,12 @@ where
         // initialise from it rather than starting fresh.
         let task_state = session.task_state.clone();
         let turn_base_len = system_prompt.len();
-        let parent = std::env::var_os("CHELA_PARENT_CALL_ID");
         Self {
             session,
             api_client,
             tool_executor,
             policy_engine: policy_engine.into(),
-            irreversible_requests: Vec::new(),
-            ledger_supervised: ledger_supervised(parent.as_deref()),
-            irreversible_grant: crate::worker::IrreversibleGrant::read(
-                parent.as_deref(),
-                std::env::var(crate::worker::IRREVERSIBLE_GRANT_ENV)
-                    .ok()
-                    .as_deref(),
-            ),
+            irreversible: std::sync::Arc::new(crate::irreversible::IrreversibleGate::from_env()),
             approvals: std::sync::Arc::default(),
             hook_engine: None,
             compact_hook_cwd: None,
@@ -4317,7 +4308,7 @@ where
     pub fn take_irreversible_requests(
         &mut self,
     ) -> Vec<chela_context::worker_result::IrreversibleRequest> {
-        std::mem::take(&mut self.irreversible_requests)
+        self.irreversible.take_requests()
     }
 
     /// Per-call policy decision through the shared approval channel; requests are
@@ -4342,15 +4333,8 @@ where
     ) -> (PolicyDecision, String, bool) {
         // Model calls converge here; replay of an approved proposal is a separate
         // human-entry path, not an approval route exposed to a supervised child.
-        if self.ledger_supervised && matches!(tool_name, "agent" | "agent_send" | "msg_send") {
-            return (
-                PolicyDecision::Deny {
-                    policy_id: "supervised_nested_agent".into(),
-                    reason: "nested_agent_supervised".into(),
-                },
-                input,
-                false,
-            );
+        if let Some(refusal) = self.irreversible.refuse_delegation(tool_name) {
+            return (refusal, input, false);
         }
         let observer = &mut self.observer;
         let mut asked = false;
@@ -4365,60 +4349,9 @@ where
             },
         );
         // Classify the effective input after any edit and all approval answers.
-        if self.ledger_supervised
-            && chela_policy::is_command_tool(tool_name)
-            && matches!(decision, PolicyDecision::Allow)
-        {
-            if let Ok(parsed) = serde_json::from_str(&input) {
-                if let Some(action) = chela_policy::irreversible_action(tool_name, &parsed) {
-                    if let Some(command) = parsed.get("command").and_then(serde_json::Value::as_str)
-                    {
-                        let mut request = chela_context::worker_result::IrreversibleRequest {
-                            tool: tool_name.into(),
-                            action: action.into(),
-                            command: command.into(),
-                            approvable: true,
-                            unapprovable_reason: None,
-                        };
-                        let redactor = self.tool_executor.display_redactor().unwrap_or_else(|| {
-                            chela_context::redactor::SecretRedactor::new(&Default::default())
-                        });
-                        crate::gate::sanitize_irreversible_request(&mut request, &redactor);
-                        use sha2::{Digest, Sha256};
-                        if request.approvable
-                            // Ordinary Bash input only; null counts as an absent optional field.
-                            && parsed.as_object().is_some_and(|fields| {
-                                fields.iter().all(|(key, value)| match key.as_str() {
-                                    "command" => value.is_string(),
-                                    "timeout" => value.is_null() || value.is_u64(),
-                                    "description" => value.is_null() || value.is_string(),
-                                    "run_in_background" => value.is_null() || value.is_boolean(),
-                                    _ => false,
-                                })
-                            })
-                            && self.irreversible_grant.as_ref().is_some_and(|grant| {
-                                grant.tool == tool_name
-                                    && grant.action == action
-                                    && grant.sha256
-                                        == format!("{:x}", Sha256::digest(command.as_bytes()))
-                            })
-                        {
-                            self.irreversible_grant.take();
-                            return (decision, input, asked);
-                        }
-                        request.record(&mut self.irreversible_requests);
-                    }
-                    return (
-                        PolicyDecision::Deny {
-                            policy_id: "gate.irreversible".into(),
-                            reason: format!("irreversible_requires_human:{action}"),
-                        },
-                        input,
-                        asked,
-                    );
-                }
-            }
-        }
+        let executor = &self.tool_executor;
+        let decision =
+            (self.irreversible).check(tool_name, &input, decision, || executor.display_redactor());
         (decision, input, asked)
     }
 
@@ -4667,6 +4600,17 @@ where
     #[must_use]
     pub fn with_approval_channel(mut self, approvals: std::sync::Arc<ApprovalChannel>) -> Self {
         self.approvals = approvals;
+        self
+    }
+
+    /// Share one irreversible-action check between this runtime and the `agent/` bridge, so a
+    /// one-time grant is spent once and every refused request reaches the result file.
+    #[must_use]
+    pub fn with_irreversible_gate(
+        mut self,
+        gate: std::sync::Arc<crate::irreversible::IrreversibleGate>,
+    ) -> Self {
+        self.irreversible = gate;
         self
     }
 
@@ -9255,13 +9199,6 @@ fn apply_task_phase(
         state.phase = target;
     }
     (format!("Task phase: {}", target.as_str()), false, true)
-}
-
-fn ledger_supervised(call_id: Option<&std::ffi::OsStr>) -> bool {
-    call_id.is_some_and(|id| {
-        id.as_encoded_bytes()
-            .starts_with(crate::worker::LEDGER_CALL_ID_PREFIX.as_bytes())
-    })
 }
 
 /// chela#1432: the `policy_evaluated` input summary. The registered values are masked
@@ -24122,17 +24059,16 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             tools: Vec<(&'static str, &'static str, String)>,
             ledger: bool,
         ) -> ConversationRuntime<ToolsThenText, GateExec> {
-            let mut runtime = ConversationRuntime::new(
+            let runtime = ConversationRuntime::new(
                 Session::new(),
                 ToolsThenText { tools, calls: 0 },
                 GateExec::default(),
                 Box::new(chela_policy::GitSafetyPolicy) as Box<dyn PolicyEngine>,
                 vec![],
             );
-            runtime.ledger_supervised = crate::conversation::ledger_supervised(
-                ledger.then_some(std::ffi::OsStr::new("ledger-1-d")),
-            );
-            runtime
+            runtime.with_irreversible_gate(std::sync::Arc::new(
+                crate::irreversible::IrreversibleGate::test_new(ledger, None),
+            ))
         }
 
         fn assert_irreversible(d: PolicyDecision) {
@@ -24275,7 +24211,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 action: "agent_spawn".into(),
                 sha256: format!("{:x}", Sha256::digest(AGENT_CMD.as_bytes())),
             };
-            runtime.irreversible_grant = Some(grant.clone());
+            runtime.irreversible.test_set_grant(grant.clone());
             for (id, command, allowed) in [
                 ("changed", "chela -p changed", false),
                 ("exact", AGENT_CMD, true),
@@ -24287,7 +24223,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 let turn = runtime.run_turn(id).unwrap();
                 if id == "changed" {
                     assert!(!marker.exists(), "changed command executed");
-                    assert_eq!(runtime.irreversible_grant.as_ref(), Some(&grant));
+                    assert_eq!(runtime.irreversible.test_grant().as_ref(), Some(&grant));
                 }
                 assert!(
                     matches!(&turn.tool_results[0].blocks[0], ContentBlock::ToolResult { is_error, .. } if *is_error != allowed),
@@ -24301,7 +24237,8 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
         fn p5c2b2a_child_report_only_records_safe_policy_denials() {
             let mut runtime = gate_runtime(vec![], true);
             assert_irreversible(runtime.decide_with_approval("bash", bash(PUSH), None).0);
-            assert!(runtime.irreversible_requests[0].approvable);
+            assert!(runtime.take_irreversible_requests()[0].approvable);
+            assert_irreversible(runtime.decide_with_approval("bash", bash(PUSH), None).0);
             for (tool, command) in [
                 ("bash", PUSH.to_owned()),
                 (
@@ -24393,29 +24330,29 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 ("digest", parsed.clone(), "git push origin different"),
             ] {
                 let mut runtime = gate_runtime(vec![], true);
-                runtime.irreversible_grant = Some(candidate.clone());
+                runtime.irreversible.test_set_grant(candidate.clone());
                 let decision = runtime.decide_with_approval("bash", bash(command), None).0;
                 assert!(
                     matches!(decision, PolicyDecision::Deny { ref policy_id, .. } if policy_id == IRREVERSIBLE),
                     "{field} mismatch: {decision:?}"
                 );
                 assert_eq!(
-                    runtime.irreversible_grant,
+                    runtime.irreversible.test_grant(),
                     Some(candidate),
                     "{field} mismatch must not consume"
                 );
             }
             let mut ordinary = gate_runtime(vec![], false);
-            ordinary.irreversible_grant = Some(parsed.clone());
+            ordinary.irreversible.test_set_grant(parsed.clone());
             assert!(matches!(
                 ordinary.decide_with_approval("bash", bash(PUSH), None).0,
                 PolicyDecision::Allow
             ));
             assert!(ordinary.take_irreversible_requests().is_empty());
-            assert_eq!(ordinary.irreversible_grant, Some(parsed.clone()));
+            assert_eq!(ordinary.irreversible.test_grant(), Some(parsed.clone()));
 
             let mut runtime = gate_runtime(vec![], true);
-            runtime.irreversible_grant = Some(parsed.clone());
+            runtime.irreversible.test_set_grant(parsed.clone());
             assert_irreversible(
                 runtime
                     .decide_with_approval("monitor_start", bash(PUSH), None)
@@ -24432,13 +24369,16 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 sha256: format!("{:x}", Sha256::digest(b"gh pr merge 1")),
                 ..parsed
             };
-            runtime.irreversible_grant = Some(policy_denied.clone());
+            runtime.irreversible.test_set_grant(policy_denied.clone());
             assert!(
                 matches!(runtime.decide_with_approval("bash", bash("gh pr merge 1"), None).0,
                 PolicyDecision::Deny { policy_id, .. } if policy_id != IRREVERSIBLE)
             );
             assert!(runtime.take_irreversible_requests().is_empty());
-            assert_eq!(runtime.irreversible_grant, Some(policy_denied.clone()));
+            assert_eq!(
+                runtime.irreversible.test_grant(),
+                Some(policy_denied.clone())
+            );
             let nonledger = IrreversibleGrant {
                 call_id: "toolu-child".into(),
                 ..policy_denied
@@ -24450,7 +24390,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
         fn p5c2b2b_child_rejects_extra_bash_grant_keys() {
             let grant = crate::supervisor::tests::issued_test_grant(PUSH);
             let mut runtime = gate_runtime(vec![], true);
-            runtime.irreversible_grant = Some(grant.clone());
+            runtime.irreversible.test_set_grant(grant.clone());
             let mut input = serde_json::json!({
                 "command": PUSH, "timeout": 1000, "description": "approved", "run_in_background": false,
             });
@@ -24460,7 +24400,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                     .decide_with_approval("bash", input.to_string(), None)
                     .0,
             );
-            assert_eq!(runtime.irreversible_grant, Some(grant));
+            assert_eq!(runtime.irreversible.test_grant(), Some(grant));
             input
                 .as_object_mut()
                 .unwrap()
@@ -24471,14 +24411,14 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                     .0,
                 PolicyDecision::Allow
             ));
-            assert!(runtime.irreversible_grant.is_none());
+            assert!(runtime.irreversible.test_grant().is_none());
         }
 
         #[test]
         fn p5c2b2b_child_rejects_invalid_bash_grant_types() {
             let grant = crate::supervisor::tests::issued_test_grant(PUSH);
             let mut runtime = gate_runtime(vec![], true);
-            runtime.irreversible_grant = Some(grant.clone());
+            runtime.irreversible.test_set_grant(grant.clone());
             for bad in [
                 serde_json::json!({"timeout": "x"}),
                 serde_json::json!({"timeout": -1}),
@@ -24492,7 +24432,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                         .decide_with_approval("bash", input.to_string(), None)
                         .0,
                 );
-                assert_eq!(runtime.irreversible_grant.as_ref(), Some(&grant));
+                assert_eq!(runtime.irreversible.test_grant().as_ref(), Some(&grant));
             }
             let valid = serde_json::json!({"command": PUSH, "timeout": 1000, "description": "approved", "run_in_background": false});
             assert!(matches!(
@@ -24501,7 +24441,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                     .0,
                 PolicyDecision::Allow
             ));
-            assert!(runtime.irreversible_grant.is_none());
+            assert!(runtime.irreversible.test_grant().is_none());
         }
 
         /// chela#240.6: an explicit JSON null for an optional bash field is the field absent:
@@ -24516,14 +24456,15 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                     let outcome = |input: serde_json::Value| {
                         let mut runtime = gate_runtime(vec![], supervised);
                         if granted {
-                            runtime.irreversible_grant =
-                                Some(crate::supervisor::tests::issued_test_grant(PUSH));
+                            runtime
+                                .irreversible
+                                .test_set_grant(crate::supervisor::tests::issued_test_grant(PUSH));
                         }
                         let decision =
                             runtime.decide_with_approval("bash", input.to_string(), None);
                         (
                             format!("{:?}", decision.0),
-                            runtime.irreversible_grant.is_some(),
+                            runtime.irreversible.test_grant().is_some(),
                             format!("{:?}", runtime.take_irreversible_requests()),
                         )
                     };
@@ -24539,7 +24480,9 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             }
             // The granted command ran through the grant for null, exactly as for absent.
             let mut runtime = gate_runtime(vec![], true);
-            runtime.irreversible_grant = Some(crate::supervisor::tests::issued_test_grant(PUSH));
+            runtime
+                .irreversible
+                .test_set_grant(crate::supervisor::tests::issued_test_grant(PUSH));
             let input = serde_json::json!({"command": PUSH, "timeout": null});
             assert!(matches!(
                 runtime
@@ -24547,22 +24490,22 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                     .0,
                 PolicyDecision::Allow
             ));
-            assert!(runtime.irreversible_grant.is_none());
+            assert!(runtime.irreversible.test_grant().is_none());
             // Any other key, null or not, is still refused and the slot is kept.
             let grant = crate::supervisor::tests::issued_test_grant(PUSH);
             let mut runtime = gate_runtime(vec![], true);
-            runtime.irreversible_grant = Some(grant.clone());
+            runtime.irreversible.test_set_grant(grant.clone());
             let input = serde_json::json!({"command": PUSH, "dangerouslyDisableSandbox": null});
             assert_irreversible(
                 runtime
                     .decide_with_approval("bash", input.to_string(), None)
                     .0,
             );
-            assert_eq!(runtime.irreversible_grant.as_ref(), Some(&grant));
+            assert_eq!(runtime.irreversible.test_grant().as_ref(), Some(&grant));
             // `command: null` is no command at all: nothing to classify, the slot is untouched.
             let input = serde_json::json!({"command": null});
             let _ = runtime.decide_with_approval("bash", input.to_string(), None);
-            assert_eq!(runtime.irreversible_grant.as_ref(), Some(&grant));
+            assert_eq!(runtime.irreversible.test_grant().as_ref(), Some(&grant));
         }
 
         /// chela#240.3: `gh pr merge` is never approvable at classification.
@@ -24667,8 +24610,11 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
         fn p5c2a_t4_unsupervised_unchanged() {
             for call_id in [None, Some("call-x"), Some("ledgerX")] {
                 let mut runtime = gate_runtime(vec![("one", "bash", bash(PUSH))], false);
-                runtime.ledger_supervised =
-                    crate::conversation::ledger_supervised(call_id.map(std::ffi::OsStr::new));
+                runtime.irreversible =
+                    std::sync::Arc::new(crate::irreversible::IrreversibleGate::new(
+                        call_id.map(std::ffi::OsStr::new),
+                        None,
+                    ));
                 runtime.run_turn("go").unwrap();
                 assert_eq!(
                     runtime.tool_executor.ran,

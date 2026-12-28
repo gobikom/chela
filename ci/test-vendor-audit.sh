@@ -143,6 +143,9 @@ case "$PINNED" in
     echo "                the value from Settings > Actions > Variables to exercise them."
     ;;
 esac
+# #164: from here on every audit run is a local one unless a case sets GITHUB_ACTIONS itself. The scratch
+# trees below are not git checkouts, which the record check refuses in Actions.
+unset GITHUB_ACTIONS
 
 trap 'cp "$BACKUP" "$PRISTINE"; cp "$BLOBS_BACKUP" "$BLOBS"; rm -f "$BACKUP" "$BLOBS_BACKUP" "$STRAY"; cleanup_tmp_dirs' EXIT
 
@@ -1068,6 +1071,145 @@ pt_expect_fail "a separator cell that is not dashes" "has no separator row"
 pt_usage_reset; p13_append "| 2026-01-02 | $UF"
 pt_expect_fail "an unterminated legacy dated row" "no dated PATCHES entry: $UF"
 pt_reset
+
+# 7m. #164: a dated record of the base may not disappear while its file stays. RB_TREE is a git repo
+#     whose base commit is the real log plus one fragment (two files) and one legacy row. Each case
+#     changes the tree in place (as a local run sees it) and is undone by rb_reset.
+mk_tmp_dir RB_TREE
+cp -r scripts crates vendor NOTICE PATCHES.md "$RB_TREE/"
+[ ! -d patches.d ] || cp -r patches.d "$RB_TREE/"
+pt_seed "$RB_TREE"
+RB_A=docs/rb-a.txt RB_B=docs/rb-b.txt
+mkdir -p "$RB_TREE/docs" "$RB_TREE/patches.d"
+seq 1 60 > "$RB_TREE/$RB_A"; seq 1000 1200 > "$RB_TREE/$RB_B"
+RB_FRAG="$RB_TREE/patches.d/900001-rb.md"
+RB_ROW="| 2026-01-02 | $RB_A, $RB_B | rb change | rb why |"
+RB_ONLY_B="| 2026-01-02 | $RB_B | rb change | rb why |"
+RB_OLD="| 2026-01-03 | $RB_A | rb legacy | rb why |"
+printf '%s\n' "$RB_ROW" > "$RB_FRAG"
+printf '\n%s\n%s\n%s\n' "$RB_OLD" "| 2026-01-04 | a note, not a path | rb prose | rb why |" \
+  "| 2026-01-04 | a note / not a path | rb slash | rb why |" >> "$RB_TREE/PATCHES.md"
+rb_git() { git -C "$RB_TREE" -c user.name=t -c user.email=t@t -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"; }
+rb_git init -q
+rb_git symbolic-ref HEAD refs/heads/main
+rb_git add -f -A; rb_git commit -q -m base
+RB_BASE=$(rb_git rev-parse HEAD)
+rb_git update-ref refs/remotes/origin/main "$RB_BASE"
+rb_reset() { rb_git reset -q --hard "$RB_BASE"; rb_git clean -fdxq; }
+RB_OUT="" RB_RC=0
+rb_run() { # rb_run [NAME=value...]: the audit in RB_TREE
+  RB_RC=0
+  RB_OUT=$(cd "$RB_TREE" && env ${@+"$@"} scripts/vendor-audit.sh 2>&1) || RB_RC=$?
+}
+rb_check() { # $1 = description, $2 = ok | the text the failure must name
+  if [ "$2" = ok ]; then
+    if [ "$RB_RC" -ne 0 ] || ! grep -q 'VENDOR-AUDIT ok:   records: [1-9]' <<<"$RB_OUT"; then
+      echo "SELF-TEST FAIL: 7m: $1 must pass with the records compared, got rc=$RB_RC:"; grep -E 'FAIL|record' <<<"$RB_OUT"; exit 1
+    fi
+  elif [ "$RB_RC" -eq 0 ] || ! grep -F 'VENDOR-AUDIT FAIL:' <<<"$RB_OUT" | grep -qF -- "$2"; then
+    echo "SELF-TEST FAIL: 7m: $1 must fail naming '$2', got rc=$RB_RC:"; grep -E 'FAIL|record' <<<"$RB_OUT"; exit 1
+  fi
+}
+rb_case() { rb_git add -f -A; rb_run; rb_check "$1" "$2"; rb_reset; }
+rb_drop() { grep -vF -- "$1" "$RB_TREE/PATCHES.md" > "$RB_TREE/P.new"; mv "$RB_TREE/P.new" "$RB_TREE/PATCHES.md"; }
+RB_GONE="a dated record of the base is gone or was edited"
+rb_run; rb_check "the unchanged tree" ok
+rm "$RB_FRAG";                                       rb_case "a deleted fragment" "$RB_GONE"
+rb_drop 'rb legacy';                                 rb_case "a deleted legacy row" "$RB_GONE"
+rb_drop 'rb prose';                                  rb_case "a deleted row whose cell is not a path" "$RB_GONE"
+rb_drop 'rb slash';                                  rb_case "a deleted row whose cell has a slash but is not a path" "$RB_GONE"
+sed_i 's/rb change/rb other/' "$RB_FRAG";            rb_case "an edited row" "$RB_GONE"
+sed_i 's/2026-01-02/2026-01-01/' "$RB_FRAG";         rb_case "a row whose date alone changed" "$RB_GONE"
+sed_i 's/rb why/rb other why/' "$RB_FRAG";           rb_case "a row whose why alone changed" "$RB_GONE"
+printf '%s\n' "$RB_ONLY_B" > "$RB_FRAG"
+rb_case "a file dropped from a row that stays" "$RB_GONE"
+rm "$RB_FRAG"; printf '%s\n' "$RB_ROW" >> "$RB_TREE/PATCHES.md"
+rb_case "a row moved from its fragment to PATCHES.md" ok
+rm "$RB_FRAG" "$RB_TREE/$RB_A" "$RB_TREE/$RB_B"; rb_drop 'rb legacy'
+rb_case "rows deleted with every file they name" ok
+rm "$RB_FRAG" "$RB_TREE/$RB_A"
+rb_case "a row deleted while one of its two files stays" "$RB_GONE, and this change does not remove its file: $RB_B"
+rm "$RB_TREE/$RB_A"; printf '%s\n' "| 2026-01-02 | removed:$RB_A, $RB_B | rb change | rb why |" > "$RB_FRAG"
+rb_case "a deleted file rewritten as removed:" ok
+rm "$RB_TREE/$RB_A"; ln -s no-such-file "$RB_TREE/$RB_A"; rb_drop 'rb legacy'; printf '%s\n' "$RB_ONLY_B" > "$RB_FRAG"
+rb_case "a row deleted while its file became a dangling symlink" "$RB_GONE, and this change does not remove its file: $RB_A"
+rb_git mv "$RB_A" docs/rb-c.txt; sed_i 's/^30$/x/' "$RB_TREE/docs/rb-c.txt"
+printf '%s\n' "$RB_ONLY_B" > "$RB_FRAG"
+rb_case "a row that drops a file renamed with an edit" "its file was only renamed: $RB_A is now docs/rb-c.txt"
+mv "$RB_TREE/$RB_A" "$RB_TREE/$RB_B"; rb_drop 'rb legacy'; printf '%s\n' "$RB_ONLY_B" > "$RB_FRAG"
+rb_case "a row that drops a file moved onto another one" "its file was only renamed: $RB_A is now $RB_B"
+rb_git mv "$RB_A" docs/rb-c.txt; printf '%s\n' "| 2026-01-02 | docs/rb-c.txt, $RB_B | rb change | rb why |" > "$RB_FRAG"
+rb_case "a row that names the new path of a renamed file" ok
+# A base with rows whose file is not there: only a file that THIS change removes frees its row. The
+# last row names a file whose name git quotes, so a rename of it cannot be looked up.
+RB_Q='docs/rb"q.txt'; seq 200 260 > "$RB_TREE/$RB_Q"; cp "$RB_TREE/$RB_A" "$RB_TREE/docs/rb-0.txt"
+printf '%s\n' "| 2026-01-06 | removed:docs/rb-d.txt | rb back | rb why |" "| 2026-01-06 | docs/rb-never.txt | rb never | rb why |" \
+  "| 2026-01-06 | rb-word | rb word | rb why |" "| 2026-01-06 | $RB_Q | rb quote | rb why |" >> "$RB_TREE/PATCHES.md"
+rb_git add -f -A; rb_git commit -q -m removed; rb_git update-ref refs/remotes/origin/main HEAD
+RB_ABSENT=$(rb_git rev-parse HEAD)
+rb_absent() { rb_git reset -q --hard "$RB_ABSENT"; }
+rb_drop 'rb back';                                   rb_case "a deleted removed: row" "$RB_GONE"
+rb_absent; rb_drop 'rb never';                       rb_case "a deleted row whose path the base did not have" "$RB_GONE"
+rb_absent; rb_drop 'rb word';                        rb_case "a deleted row whose root file the base did not have" "$RB_GONE"
+rb_absent; rb_git mv "$RB_Q" docs/rb-e.txt; rb_drop 'rb quote'
+rb_case "a deleted row whose file has a quoted name and was renamed" "$RB_GONE"
+rb_absent; rb_git mv "$RB_A" docs/rb-c.txt; seq 5000 5300 > "$RB_TREE/docs/rb-0.txt"; rb_drop 'rb legacy'; printf '%s\n' "$RB_ONLY_B" > "$RB_FRAG"
+rb_case "a row that drops a renamed file while its copy is rewritten" "its file was only renamed: $RB_A is now docs/rb-c.txt"
+# A `removed:` row may name its path again once the file is back.
+rb_absent
+echo d > "$RB_TREE/docs/rb-d.txt"; sed_i 's/removed:docs\/rb-d/docs\/rb-d/' "$RB_TREE/PATCHES.md"
+rb_case "a removed: row that names its restored file" ok
+rb_git update-ref refs/remotes/origin/main "$RB_BASE"
+# A comparison that cannot run is a failure.
+mk_tmp_dir RB_STUB; printf '#!/bin/sh\nexit 1\n' > "$RB_STUB/comm"; chmod +x "$RB_STUB/comm"
+rm "$RB_FRAG"; rb_run PATH="$RB_STUB:$PATH"; rb_check "a comm that fails" "comm cannot compare the rows"; rb_reset
+# Two equal rows: one of them may not go.
+printf '%s\n' "$RB_OLD" >> "$RB_TREE/PATCHES.md"; rb_git add -f -A; rb_git commit -q -m twice
+rb_git update-ref refs/remotes/origin/main HEAD
+awk -v r="$RB_OLD" '$0 == r && !d { d = 1; next } { print }' "$RB_TREE/PATCHES.md" > "$RB_TREE/P.new"; mv "$RB_TREE/P.new" "$RB_TREE/PATCHES.md"
+rb_case "one of two equal rows deleted" "$RB_GONE"
+# A base with no row to compare is refused.
+printf 'empty\n' > "$RB_TREE/PATCHES.md"; rm -rf "$RB_TREE/patches.d"; rb_git add -f -A; rb_git commit -q -m empty
+rb_git update-ref refs/remotes/origin/main HEAD
+rb_case "a base without any dated row" "holds no dated row"
+# Locally, no origin/main is a skip that says so.
+rb_git update-ref -d refs/remotes/origin/main
+rm "$RB_FRAG"; rb_run
+if [ "$RB_RC" -ne 0 ] || ! grep -q 'note:  deleted dated records NOT checked: no merge-base with origin/main' <<<"$RB_OUT"; then
+  echo "SELF-TEST FAIL: 7m: a local run without origin/main must pass and say that the check was skipped, got rc=$RB_RC:"; grep -E 'FAIL|record' <<<"$RB_OUT"; exit 1
+fi
+rb_reset
+# In Actions. A PR that deletes the fragment, as GitHub's merge commit; main has moved on meanwhile and
+# added a row the PR branch never had. RB_SHALLOW is the depth-1 checkout of a commit, as CI has it.
+rb_git checkout -q -b pr; rm "$RB_FRAG"; rb_git add -f -A; rb_git commit -q -m drop; RB_PR=$(rb_git rev-parse HEAD)
+rb_git checkout -q -B good "$RB_BASE"; echo x > "$RB_TREE/docs/other.txt"; rb_git add -f -A; rb_git commit -q -m good
+rb_git checkout -q main
+printf '%s\n' "| 2026-01-05 | $RB_B | rb later | rb why |" > "$RB_TREE/patches.d/900002-rb.md"; rb_git add -f -A; rb_git commit -q -m later
+RB_MAIN=$(rb_git rev-parse HEAD)
+rb_git checkout -q --detach main; rb_git merge -q --no-ff -m m pr; RB_BAD_MERGE=$(rb_git rev-parse HEAD)
+rb_git checkout -q --detach main; rb_git merge -q --no-ff -m m good; RB_GOOD_MERGE=$(rb_git rev-parse HEAD)
+rb_git update-ref refs/remotes/origin/main "$RB_MAIN"; rb_git checkout -q good
+rb_run; rb_check "a local branch behind origin/main" ok
+RB_FULL=$RB_TREE
+rb_shallow() { # $1 = commit: RB_TREE becomes a depth-1 checkout of it
+  mk_tmp_dir RB_TREE
+  rb_git init -q; rb_git remote add origin "file://$RB_FULL"
+  rb_git fetch -q --depth=1 origin "$1"; rb_git checkout -q --detach FETCH_HEAD
+  if rb_git cat-file -e 'HEAD^1^{commit}' 2>/dev/null; then echo "SELF-TEST FAIL: 7m: the depth-1 fixture holds its parent"; exit 1; fi
+}
+RB_CI=(GITHUB_ACTIONS=true VENDOR_AUDIT_REQUIRE_UPSTREAM= GITHUB_EVENT_NAME=pull_request)
+rb_shallow "$RB_GOOD_MERGE"; rb_run "${RB_CI[@]}" GITHUB_SHA="$RB_GOOD_MERGE"; rb_check "a pull request behind main that deletes nothing" ok
+rb_shallow "$RB_BAD_MERGE"
+rb_git remote set-url origin "file://$RB_FULL/no-such-repo"
+rb_run "${RB_CI[@]}" GITHUB_SHA="$RB_BAD_MERGE"; rb_check "a base that cannot be fetched" "the first parent of HEAD could not be fetched"
+rb_git remote set-url origin "file://$RB_FULL"
+rb_run "${RB_CI[@]}" GITHUB_SHA="$RB_BAD_MERGE"; rb_check "a pull request that deletes a fragment" "$RB_GONE"
+rb_run "${RB_CI[@]}" GITHUB_SHA="$RB_MAIN"; rb_check "a HEAD that is not GITHUB_SHA" "HEAD is not GITHUB_SHA"
+rb_shallow "$RB_PR"; rb_run "${RB_CI[@]}" GITHUB_SHA="$RB_PR"; rb_check "a pull_request run not on a merge commit" "is not a merge commit"
+rb_run GITHUB_ACTIONS=true GITHUB_EVENT_NAME=push GITHUB_SHA="$RB_PR"; rb_check "a push whose last commit deletes a fragment" "$RB_GONE"
+rb_shallow "$RB_MAIN"; rb_run GITHUB_ACTIONS=true GITHUB_EVENT_NAME=push GITHUB_SHA="$RB_MAIN"; rb_check "a push that adds a row" ok
+rm -rf "$RB_TREE/.git"; rb_run GITHUB_ACTIONS=true GITHUB_EVENT_NAME=push GITHUB_SHA="$RB_MAIN"
+rb_check "a tree that is not a git checkout" "this tree is not a git checkout"
 
 # 8. Clean tree must pass both the audit and the digest binding.
 rm -f "$BACKUP" "$BLOBS_BACKUP"; trap 'cleanup_tmp_dirs' EXIT
