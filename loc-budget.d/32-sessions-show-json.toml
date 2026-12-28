@@ -5,8 +5,8 @@
 # the text form, so they cannot move to an MCP server. The kernel lines take back off a stored prompt
 # the plan notes, edit note and shared shell blocks that chela itself put in front of it, beside the
 # code that writes them, so that they are not shown as the words of the user. Measured with
-# scripts/loc-gate.sh before and after this change: chela 30372 to 30538, chela-context 14313 to
-# 14353, chela-kernel 23171 to 23232.
+# scripts/loc-gate.sh before and after this change: chela 30419 to 30585, chela-context 14313 to
+# 14363, chela-kernel 23171 to 23265.
 [budgets]
 chela = 166
 chela-context = 50
