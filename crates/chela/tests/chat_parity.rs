@@ -12,6 +12,8 @@
 //! flips the row. A gap closed with another frame is still refused here as `malformed`:
 //! [`frame_kinds_are_all_in_the_table`] stops building when a frame kind is added, and the
 //! row's `frame` must then become the real one.
+//! A command added as a FIELD on an existing frame is not caught by that match: change its
+//! row by hand.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -45,6 +47,12 @@ enum Seen {
     Works,
     /// Framed only: the frame is refused as `malformed`, and the typed text is a prompt.
     Gap,
+    /// A finished background agent started a turn with nobody typing.
+    Wakes,
+    /// A finished background agent started nothing; the next prompt carried its report.
+    WaitsForNextPrompt,
+    /// chela exited with this code before it reached the model.
+    ExitsAtStart(i32),
 }
 
 /// Where a command's effect shows.
@@ -83,6 +91,19 @@ enum Probe {
         plain: Evidence,
         framed: Evidence,
     },
+    /// A background agent finishes inside the turn that started it (`false`) or after it.
+    Background {
+        after_turn: bool,
+        proactive: bool,
+    },
+    Continue(Pick),
+}
+
+#[derive(Clone, Copy)]
+enum Pick {
+    Latest,
+    OlderId,
+    UnknownId,
 }
 
 struct Row {
@@ -217,6 +238,54 @@ const ROWS: &[Row] = &[
         || json!({"type": "steer", "text": "fix X"}),
         Evidence::Request("[The user is steering this turn]"),
     ),
+    // The kernel holds a text-ended turn open for its background agents, in both loops.
+    Row {
+        name: "background agent ends inside the turn",
+        probe: Probe::Background {
+            after_turn: false,
+            proactive: false,
+        },
+        plain: Seen::Works,
+        framed: Seen::Works,
+    },
+    // Neither loop wakes by default ...
+    Row {
+        name: "background agent ends after the turn",
+        probe: Probe::Background {
+            after_turn: true,
+            proactive: false,
+        },
+        plain: Seen::WaitsForNextPrompt,
+        framed: Seen::WaitsForNextPrompt,
+    },
+    // ... only `--proactive` with a goal does, and the framed loop refuses that flag.
+    Row {
+        name: "same, --proactive and a goal",
+        probe: Probe::Background {
+            after_turn: true,
+            proactive: true,
+        },
+        plain: Seen::Wakes,
+        framed: Seen::ExitsAtStart(10),
+    },
+    Row {
+        name: "--continue",
+        probe: Probe::Continue(Pick::Latest),
+        plain: Seen::Works,
+        framed: Seen::Works,
+    },
+    Row {
+        name: "--continue <id>",
+        probe: Probe::Continue(Pick::OlderId),
+        plain: Seen::Works,
+        framed: Seen::Works,
+    },
+    Row {
+        name: "--continue <unknown id>",
+        probe: Probe::Continue(Pick::UnknownId),
+        plain: Seen::ExitsAtStart(2),
+        framed: Seen::ExitsAtStart(2),
+    },
 ];
 
 #[test]
@@ -293,6 +362,11 @@ fn run(probe: &Probe, kind: Loop) -> Seen {
             Loop::Plain => command(kind, setup, line, frame, plain),
             Loop::Framed => command(kind, setup, line, frame, framed),
         },
+        Probe::Background {
+            after_turn,
+            proactive,
+        } => background(kind, after_turn, proactive),
+        Probe::Continue(pick) => continue_session(kind, pick),
     }
 }
 
@@ -374,10 +448,147 @@ fn command(kind: Loop, setup: Setup, line: &str, frame: fn() -> Value, evidence:
     seen
 }
 
+/// The report the kernel gives the model for a finished background agent.
+const FINISHED: &str = "(rev) finished";
+
+fn background(kind: Loop, after_turn: bool, proactive: bool) -> Seen {
+    let sandbox = Sandbox::new();
+    std::fs::create_dir_all(sandbox.path("ws/.claude/agents")).expect("agents");
+    std::fs::write(
+        sandbox.path("ws/.claude/agents/rev.md"),
+        "---\nname: rev\ndescription: reviews code\ntools: Read\nmodel: sonnet\n---\nYou are a reviewer.",
+    )
+    .expect("agent file");
+    // The agent's reply is held, so it ends on the side of the turn's end the row asks for.
+    let gate = Gate::default();
+    let held = gate.clone();
+    let mock = Mock::start(move |body, _| {
+        if !is_parent(body) {
+            held.wait();
+            return Reply::text("child report");
+        }
+        match body.matches(r#""type":"tool_result""#).count() {
+            0 => Reply::tool(
+                "agent",
+                &json!({"subagent_type": "rev", "description": "d", "prompt": "p", "run_in_background": true}),
+            ),
+            // `done` ends the turn at once; a text reply would hold it open.
+            1 if after_turn => Reply::tool("done", &json!({"summary": "started it"})),
+            _ => Reply::text("ok"),
+        }
+    });
+    let args: &[&str] = if proactive {
+        &["--policy", "allow-all", "--proactive"]
+    } else {
+        &["--policy", "allow-all"]
+    };
+    let mut chat = Chat::start(kind, &sandbox, &mock, args);
+    if proactive {
+        // A wake needs a goal to work on.
+        if let Some(code) = chat.open("/goal ship it", Evidence::Stderr("[chela] goal set")) {
+            assert!(
+                chat.has(Evidence::Stderr("--proactive needs plain --interactive")),
+                "{}",
+                chat.report()
+            );
+            return Seen::ExitsAtStart(code);
+        }
+    }
+    chat.say("start a reviewer");
+    if !after_turn {
+        chat.wait("the turn's second request", |c| c.parent_requests() == 2);
+        gate.open();
+        chat.wait_turns(1);
+        assert!(chat.has(Evidence::Request(FINISHED)), "{}", chat.report());
+        chat.finish();
+        return Seen::Works;
+    }
+    chat.wait_turns(1);
+    let before = chat.parent_requests();
+    gate.open();
+    chat.wait_event("subagent_end", "");
+    // With `--proactive` a wake is expected, so wait for it; without, give one (the wake
+    // thread polls every 250 ms) time to show.
+    let quiet = if proactive { WAIT } else { QUIET };
+    let woke = chat.poll(quiet, |c| c.parent_requests() > before);
+    if !woke {
+        assert!(!chat.has(Evidence::Request(FINISHED)));
+        chat.say("anything new?");
+        chat.wait("the next prompt's request", |c| {
+            c.parent_requests() > before
+        });
+    }
+    // The first request with the report is the typed prompt's own, unless the loop woke: a
+    // wake later than the quiet time shows here.
+    let told = mock.bodies().into_iter().find(|b| b.contains(FINISHED));
+    assert_eq!(
+        told.map(|b| b.contains("anything new?")),
+        Some(!woke),
+        "{}",
+        chat.report()
+    );
+    chat.wait_turns(2);
+    if woke {
+        chat.wait_event("task_start", "\"wake_source\":\"");
+    }
+    chat.finish();
+    if woke {
+        Seen::Wakes
+    } else {
+        Seen::WaitsForNextPrompt
+    }
+}
+
+fn continue_session(kind: Loop, pick: Pick) -> Seen {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, _| Reply::text("ok"));
+    let mut older = String::new();
+    for text in ["older talk", "newer talk"] {
+        let mut seed = Chat::start(Loop::Plain, &sandbox, &mock, &[]);
+        seed.say(text);
+        seed.wait_turns(1);
+        seed.finish();
+        if older.is_empty() {
+            older = sandbox.only_session_id();
+            // Sessions are ordered by a timestamp in whole seconds.
+            std::thread::sleep(Duration::from_millis(1100));
+        }
+    }
+    let seeded = mock.bodies().len();
+    let args: &[&str] = match pick {
+        Pick::Latest => &["--continue"],
+        Pick::OlderId => &["--continue", &older],
+        Pick::UnknownId => &["--continue", "no-such-session"],
+    };
+    let mut chat = Chat::start(kind, &sandbox, &mock, args);
+    if let Some(code) = chat.open("go on", Evidence::Request("go on")) {
+        assert!(
+            chat.has(Evidence::Event("error", "session-select-failed")),
+            "{}",
+            chat.report()
+        );
+        assert_eq!(mock.bodies().len(), seeded, "nothing reached the model");
+        return Seen::ExitsAtStart(code);
+    }
+    chat.wait_turns(1);
+    let bodies = mock.bodies();
+    let request = &bodies[seeded];
+    let (want, other) = match pick {
+        Pick::OlderId => ("older talk", "newer talk"),
+        _ => ("newer talk", "older talk"),
+    };
+    assert!(request.contains(want), "not resumed: {request}");
+    assert!(!request.contains(other), "the wrong session: {request}");
+    chat.finish();
+    Seen::Works
+}
+
 // ---- harness ----
 
 /// A backstop for an expected event, not a pacing (see `EVENT_WAIT` in approval_e2e.rs).
 const WAIT: Duration = Duration::from_secs(120);
+/// How long nothing must happen before "it does not wake" is accepted.
+const QUIET: Duration = Duration::from_secs(4);
 /// A fixed, test-only session key (32 bytes of 0x07, base64).
 const KEY_B64: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
 
@@ -414,6 +625,13 @@ impl Sandbox {
     fn path(&self, rel: &str) -> PathBuf {
         let root: &Path = self.0.path();
         root.canonicalize().expect("root").join(rel)
+    }
+
+    fn only_session_id(&self) -> String {
+        rusqlite::Connection::open(self.path("chela-home/sessions.db"))
+            .expect("sessions.db")
+            .query_row("SELECT id FROM sessions", [], |row| row.get(0))
+            .expect("one session")
     }
 }
 
@@ -566,6 +784,10 @@ impl<'a> Chat<'a> {
         }
     }
 
+    fn parent_requests(&self) -> usize {
+        self.mock.bodies().iter().filter(|b| is_parent(b)).count()
+    }
+
     fn wait_evidence(&mut self, evidence: Evidence) {
         self.wait("the row's evidence", |c| c.has(evidence));
     }
@@ -611,6 +833,27 @@ impl<'a> Chat<'a> {
         Some(status.code().unwrap_or(-1))
     }
 
+    /// Types the first line of a session that may refuse to start: `None` once `evidence`
+    /// shows, or the code chela exited with. (`process_start` alone proves nothing: the
+    /// session is selected after it.)
+    fn open(&mut self, text: &str, evidence: Evidence) -> Option<i32> {
+        // The write may hit a pipe that chela closed by exiting.
+        let _ = match self.kind {
+            Loop::Plain => self.write_line(text),
+            Loop::Framed => self.try_frame(json!({"type": "prompt", "text": text})).1,
+        };
+        if self.poll(WAIT, |c| c.has(evidence)) {
+            return None;
+        }
+        let code = self.exit_code();
+        assert!(
+            code.is_some(),
+            "neither started nor exited; {}",
+            self.report()
+        );
+        code
+    }
+
     fn report(&self) -> String {
         format!(
             "events {:#?}\n--- stderr ---\n{}",
@@ -637,6 +880,11 @@ impl Drop for Chat<'_> {
             let _ = self.child.wait();
         }
     }
+}
+
+/// The parent offers the `agent` tool; the agent it starts does not.
+fn is_parent(body: &str) -> bool {
+    body.contains(r#""name":"agent""#)
 }
 
 struct Reply {
