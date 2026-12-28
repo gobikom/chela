@@ -732,17 +732,24 @@ fn a2_sigint_during_bash_kills_the_group_and_the_repl_stays_alive() {
             .next()
             .and_then(|l| l.trim().parse().ok())
             .expect("bash pid");
-        let sig_blk = status_field(bash_pid, "SigBlk").expect("SigBlk field");
-        assert!(
+        // chela#647: bash itself blocks SIGINT, and SIGTERM around a fork, for a moment, so the
+        // mask is read again until it is clear. A mask chela left would never clear.
+        let deadline = Instant::now() + TURN_BOUND;
+        loop {
+            let sig_blk = status_field(bash_pid, "SigBlk").expect("SigBlk field");
             // chela#827 PR-A review (round 3, pr-test-analyzer Medium finding):
             // SIGQUIT joined the blocked terminal set (interactive_signals.rs
             // `terminal_sigset()`) — covered here too, not just HUP/INT/TERM.
-            !mask_has_any(
-                &sig_blk,
-                &[libc::SIGHUP, libc::SIGINT, libc::SIGTERM, libc::SIGQUIT]
-            ),
-            "bash child inherited a blocked terminal-signal mask: SigBlk={sig_blk}"
-        );
+            let terminal = [libc::SIGHUP, libc::SIGINT, libc::SIGTERM, libc::SIGQUIT];
+            if !mask_has_any(&sig_blk, &terminal) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "bash child inherited a blocked terminal-signal mask: SigBlk={sig_blk}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     let started = Instant::now();
