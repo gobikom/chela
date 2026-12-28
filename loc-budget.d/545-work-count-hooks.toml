@@ -1,0 +1,8 @@
+# Refs chela#545 (tests that fail on a busy host): work counters behind cfg(test) in the
+# redactor, so two cost tests count matcher passes, cover work, lookups and allocated bytes and
+# no longer compare timings. A normal build is unchanged; the gate counts the hook lines inside
+# product functions and the import a test build swaps for a counting one.
+# Measured with scripts/loc-gate.sh on main 0f782274 plus this change: chela-context 14241 to 14253,
+# total 146103 to 146115.
+[budgets]
+chela-context = 12
