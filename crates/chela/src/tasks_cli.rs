@@ -700,20 +700,18 @@ fn run_decision(
             return ExitCode::TaskFailed;
         }
     };
-    if let Some((existing, recorded_sha)) = existing {
-        if existing != decision {
-            say(
-                err,
-                &format!(
-                    "chela tasks: a human {existing} verdict for dispatch {dispatch_id} is already recorded; refusing to record {decision}"
-                ),
-            );
-            return ExitCode::TaskFailed;
+    // Why a recorded verdict is not this one: the other verdict, or not the named digest (chela#527).
+    let clash = |(found, recorded_sha): (&str, Value)| {
+        if found != decision {
+            return Some(format!("chela tasks: a human {found} verdict for dispatch {dispatch_id} is already recorded; refusing to record {decision}"));
         }
-        // chela#527: the verdict found here must carry the digest that was named.
         let named = expect.and_then(|(_, sha)| sha.as_deref());
-        if named.is_some_and(|sha| recorded_sha != sha) {
-            say(err, &changed);
+        let other = named.is_some_and(|sha| recorded_sha != sha);
+        other.then(|| changed.clone())
+    };
+    if let Some(existing) = existing {
+        if let Some(msg) = clash(existing) {
+            say(err, &msg);
             return ExitCode::TaskFailed;
         }
     } else {
@@ -782,14 +780,8 @@ fn run_decision(
                         return ExitCode::TaskFailed;
                     }
                 };
-                let recorded = recorded.map_or("malformed", |(verdict, _)| verdict);
-                if recorded != decision {
-                    say(
-                        err,
-                        &format!(
-                            "chela tasks: a human {recorded} verdict for dispatch {dispatch_id} is already recorded; refusing to record {decision}"
-                        ),
-                    );
+                if let Some(msg) = clash(recorded.unwrap_or(("malformed", Value::Null))) {
+                    say(err, &msg);
                     return ExitCode::TaskFailed;
                 }
             }
@@ -1168,14 +1160,22 @@ fn show_text(
         (e.kind.as_deref() == Some("dispatch_started"))
             .then(|| workers.get(&e.id).map_or("unknown", String::as_str))
     };
-    let request = if t.status == TaskStatus::Blocked {
+    let mut request = if t.status == TaskStatus::Blocked {
         gate_request(db, t)?
     } else {
         None
     };
-    let irreversible = match request.as_ref().filter(|p| p["point"] == "irreversible") {
+    let irreversible = match request.as_mut().filter(|p| p["point"] == "irreversible") {
         Some(p) => {
             let rows = ledger::events_of_kind(db, t.id, EventKind::GateDecision)?;
+            let id = p["dispatch_id"].as_str().unwrap_or_default();
+            // `approve` refuses a request that already has another verdict.
+            let verdict = first_human_decision(&rows, "irreversible", id);
+            if p["approvable"] == true && verdict.is_some_and(|v| v != "allow") {
+                p["approvable"] = json!(false);
+                p["unapprovable_reason"] = json!("a recorded human verdict is not an allow");
+            }
+            let p = &*p;
             let repeat = p["approvable"] == true && irreversible_repeat(&events, &rows, p);
             Some((p, repeat))
         }
@@ -3881,6 +3881,107 @@ mod tests {
                 both,
             ),
         ]
+    }
+
+    /// chela#607: another command commits its verdict between this approve's reads and its event.
+    /// The winner holds the write lock with its row uncommitted, so the approve reads no verdict
+    /// and waits at its first write.
+    #[test]
+    fn a_verdict_found_after_a_lost_race_is_compared_with_the_named_digest() {
+        let extra = push("git push origin topic", &sha('a'));
+        for (name, verdict, digest, want) in [
+            ("same", "allow", json!(sha('a')), None),
+            (
+                "other",
+                "allow",
+                json!(sha('b')),
+                Some("the request changed"),
+            ),
+            ("none", "allow", Value::Null, Some("the request changed")),
+            ("deny", "deny", Value::Null, Some("a human deny verdict")),
+            (
+                "odd",
+                "maybe",
+                json!(sha('a')),
+                Some("a human malformed verdict"),
+            ),
+        ] {
+            let (home, db, id) = asked_task(&format!("f607-lost-{name}"), "irreversible", &extra);
+            let winner = json!({"point": "irreversible", "decision": verdict, "human": true,
+                "approves_dispatch_id": D1, "command_sha256": digest});
+            let holder = rusqlite::Connection::open(&db).unwrap();
+            holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+            holder
+                .execute(
+                    "INSERT INTO ledger_events (task_id, from_status, to_status, attempt, actor, \
+                     at_ms, kind, dispatch_id, idempotency_key, payload_json) VALUES \
+                     (?1, 'blocked', 'blocked', 1, 'human:w', 1, 'gate_decision', ?2, ?3, ?4)",
+                    rusqlite::params![
+                        id,
+                        D1,
+                        format!("gate:human:irreversible:{D1}"),
+                        winner.to_string()
+                    ],
+                )
+                .unwrap();
+            let cwd = a();
+            let line = format!(
+                "approve {id} --expect-request {D1} --expect-sha {}",
+                sha('a')
+            );
+            let (code, out, err) = std::thread::scope(|s| {
+                let approve = s.spawn(|| run_args(&db, &cwd, &line));
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                assert!(!approve.is_finished(), "{name}: it waits for the lock");
+                holder.execute_batch("COMMIT").unwrap();
+                approve.join().unwrap()
+            });
+            let status = written(&db, id).0.status;
+            match want {
+                None => assert_eq!(
+                    (code, status),
+                    (ExitCode::Clean, TaskStatus::Queued),
+                    "{err}"
+                ),
+                Some(want) => {
+                    let refused = (ExitCode::TaskFailed, TaskStatus::Blocked);
+                    assert_eq!((code, status), refused, "{name}: {out}");
+                    assert!(err.contains(want), "{name}: {err}");
+                }
+            }
+            assert_eq!(gate_events(&db, id).len(), 1, "{name}: one verdict");
+            let _ = fs::remove_dir_all(&home);
+        }
+    }
+
+    /// A deny is recorded and the task is still blocked (the re-queue failed): `approve` would
+    /// refuse, so the view says the request is not approvable and gives no digest.
+    #[test]
+    fn a_recorded_deny_is_not_approvable_in_the_view() {
+        let extra = push("git push origin topic", &sha('a'));
+        let (home, db, id) = asked_task("f607-denied", "irreversible", &extra);
+        assert_eq!(gate_request_of(&db, id)["approvable"], json!(true));
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER stays BEFORE UPDATE ON ledger_tasks \
+             BEGIN SELECT RAISE(ABORT, 'no re-queue'); END",
+        )
+        .unwrap();
+        let (code, _, err) = run_args(&db, &a(), &format!("deny {id} --reason no"));
+        assert_eq!(code, ExitCode::TaskFailed);
+        assert!(err.contains("could not unblock the task"), "{err}");
+        conn.execute_batch("DROP TRIGGER stays").unwrap();
+        let got = gate_request_of(&db, id);
+        let why = "a recorded human verdict is not an allow";
+        assert_eq!(got["approvable"], json!(false), "{got}");
+        assert_eq!(got["unapprovable_reason"], json!(why));
+        assert!(got.get("command_sha256").is_none(), "{got}");
+        let (_, text, _) = run_args(&db, &a(), &format!("show {id}"));
+        assert!(text.contains(why), "{text}");
+        let (code, _, err) = run_args(&db, &a(), &format!("approve {id}"));
+        assert_eq!(code, ExitCode::TaskFailed);
+        assert!(err.contains("a human deny verdict"), "{err}");
+        let _ = fs::remove_dir_all(&home);
     }
 
     /// The task row and every event row of the store: equal before and after means no write.
