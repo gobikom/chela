@@ -16765,27 +16765,29 @@ mod bridge_history_tests {
 
     #[test]
     fn the_token_estimate_covers_the_added_calls() {
-        let answer = history().messages.swap_remove(1);
-        let mut sent = vec![answer.clone()];
-        restore_bridge_calls(&mut sent, &["bash", "write_file"]);
-        let actual: usize = sent
-            .iter()
-            .map(|m| {
-                chela_context::estimate_message_tokens(
-                    &ConversationMessage {
-                        bridge_tools: Vec::new(),
-                        ..m.clone()
-                    },
-                    false,
-                )
-            })
-            .sum();
-        let estimate = chela_context::estimate_message_tokens(&answer, false);
-        // Never under what is sent, and over by no more than the longer MCP name may need.
-        assert!(estimate >= actual, "{estimate} < {actual}");
-        assert!(
-            estimate <= actual + 4 * answer.bridge_tools.len(),
-            "{estimate} > {actual}"
-        );
+        // Names kept as they are sent, and MCP names that go out longer than they are kept.
+        let longer = ["mcp__srv__note_a_long_one", "mcp__srv__another_tool_x"];
+        for (kept, offered) in [
+            (["write_file", "bash"], ["write_file", "bash"]),
+            (["srv_note_a_long_one", "srv_another_tool_x"], longer),
+        ] {
+            let mut answer = history().messages.swap_remove(1);
+            answer.bridge_tools = kept.map(String::from).to_vec();
+            let mut sent = vec![answer.clone()];
+            restore_bridge_calls(&mut sent, &offered);
+            assert_eq!(sent.len(), 4);
+            let actual: usize = sent
+                .iter()
+                .map(|m| {
+                    let mut bare = m.clone();
+                    bare.bridge_tools.clear();
+                    chela_context::estimate_message_tokens(&bare, false)
+                })
+                .sum();
+            let estimate = chela_context::estimate_message_tokens(&answer, false);
+            // Never under what is sent, and over by no more than the longer MCP name may need.
+            assert!(estimate >= actual, "{estimate} < {actual}");
+            assert!(estimate <= actual + 4 * kept.len(), "{estimate} > {actual}");
+        }
     }
 }
