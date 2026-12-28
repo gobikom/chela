@@ -88,7 +88,7 @@ thread_local! {
     /// A table launcher has a multi-byte option letter: main's frozen reader slices inside it
     /// and panics, so such a command is refused before that reader runs (chela#435).
     static WIDE_OPTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// chela#435: which reading of the command this is (0 to 2), and the next one that takes a
+    /// chela#435: which reading of the command this is (0 to 3), and the next one that takes a
     /// word met here for something else (see [`second_reading`], [`third_reading`]).
     static READING: std::cell::Cell<(u8, Option<u8>)> = const { std::cell::Cell::new((0, None)) };
 }
@@ -191,6 +191,16 @@ struct Cmd {
     /// the body's: the index of its first command and the stream the body reads.
     body: Option<(usize, Option<usize>)>,
     touched: bool,
+    /// It has an output redirect.
+    writes: bool,
+    /// The one command of the whole text, as typed ([`scan_text`]).
+    alone: bool,
+    /// Where the first word that is not [`RESERVED`] ends in the script, if it is `git` with
+    /// nothing quoted; 0 for another word or a redirection.
+    first: Option<usize>,
+    /// A git call that stands in the text of the check itself, with `git` as its first word
+    /// ([`scan_text`]). Only the words of such a call are known to reach git as they are read.
+    direct: bool,
 }
 
 /// One remote reading of [`ssh_remote`]: its class, or `Err` when it cannot be read.
@@ -229,6 +239,10 @@ impl Cmd {
             reader_downstream: _,
             body: _,
             touched: _,
+            writes: _,
+            alone: _,
+            first: _,
+            direct: _,
         } = self;
         let streams = list_size(redirs) + list_size(stdin) + list_size(herestrings);
         (list_size(words), streams)
@@ -455,7 +469,14 @@ impl<'a> Lexer<'a> {
         self.in_word = false;
         self.cur.touched = true;
         match std::mem::replace(&mut self.redir, Redir::None) {
-            Redir::None => self.cur.words.push(w),
+            Redir::None => {
+                // Quoted, a reserved word is the name of a program.
+                let reserved = !quoted && RESERVED.contains(&w.as_str());
+                if self.cur.first.is_none() && !reserved {
+                    self.cur.first = Some(if w == "git" && !quoted { self.i } else { 0 });
+                }
+                self.cur.words.push(w);
+            }
             Redir::Out => {}
             Redir::In => self.cur.redirs.push(w),
             Redir::HereString => {
@@ -676,6 +697,8 @@ impl<'a> Lexer<'a> {
             self.quoted = false;
         }
         self.finish_word();
+        // After a redirection the shell knows no reserved word, and the word before it may be gone.
+        self.cur.first.get_or_insert(0);
         let mut op = String::new();
         while let Some(ch @ ('<' | '>' | '&' | '|' | '-')) = self.at(0) {
             // `-` only counts directly after `<<` (`<<-`); `&` and `|` only belong to `>&`, `>|`, `&>`.
@@ -695,6 +718,7 @@ impl<'a> Lexer<'a> {
         } else if op.starts_with('<') {
             Redir::In
         } else {
+            self.cur.writes = true;
             Redir::Out
         };
     }
@@ -1650,6 +1674,44 @@ fn replace_string(base: &str, opts: &[String], run: &[String]) -> Option<String>
     (base == "parallel" && run.iter().any(|w| w.contains("{}"))).then(|| "{}".to_string())
 }
 
+/// Characters that stand for themselves in a word, wherever they are.
+fn plain(c: char) -> bool {
+    c.is_alphanumeric() || "-_./:=@%+,~".contains(c)
+}
+
+/// Whether `word` reaches the tool as the one word it is: no expansion, glob, brace, escape,
+/// quote, blank or operator, and not empty.
+fn as_typed(word: &str) -> bool {
+    !word.is_empty() && word.chars().all(plain)
+}
+
+/// chela#435: whether `cmd`, an `xargs` with these `args`, is the whole text and only prints the
+/// items of its list with `echo`, to nobody but the caller. What the list names is then not read,
+/// as for `xargs echo`. Not with an option outside the table, or `--max-lines` with no value of
+/// its own (which word is the command is then not sure), or one that sets a variable, nor a
+/// redirection, nor through a launcher or `parallel` (it runs a shell). Nor with a list that a
+/// shell may change, or end elsewhere than this check does ([`simple_syntax`]). Nor when the list
+/// could change the name `echo`: this is the one place that checks it, so each run starts with it.
+fn only_echoes(args: &[String], cmd: &Cmd) -> bool {
+    let xargs = |w: &String| shell_basename(w) == "xargs";
+    cmd.alone
+        && !cmd.writes
+        && cmd.redirs.is_empty()
+        && cmd.words.first().is_some_and(xargs)
+        && launcher("xargs").is_some_and(|spec| {
+            let parsed = parse_launcher(&spec, args, 0);
+            // `-I{}` makes no second word.
+            let typed = |a: &String| {
+                as_typed(&a.replace("{}", "x"))
+                    && (a.contains('=') || !long_opt(a, &["max-lines"]))
+                    && !long_opt(a, &["process-slot-var"])
+            };
+            let echo = |k: usize| args[k] == "echo" && args[..k].iter().all(typed);
+            let slot = parsed.option(REPLACE).flatten().unwrap_or("{}");
+            !parsed.unknown && parsed.command.is_some_and(echo) && !"echo".contains(slot)
+        })
+}
+
 /// chela#435: `xargs`/`parallel` run their command with the words they read on stdin appended,
 /// or put in place of the replace string (`echo env | xargs nice`, `xargs -I{} sh -c {}`).
 /// A whole script or command taken from a pipe nobody can read is refused.
@@ -1688,6 +1750,7 @@ fn stdin_args(
         return Err(LexError);
     }
     let git = shell_basename(&run[0]) == "git";
+    let echoes = only_echoes(args, cmd);
     // `xargs nice`: the words read are the command itself, paths included.
     let no_command = run
         .iter()
@@ -1745,6 +1808,7 @@ fn stdin_args(
         // (`xargs git commit -F - <<EOF` with a mention of a credential path).
         match classify_words(&words, &bare, depth + 1, None)? {
             Some(CREDENTIAL_FILE) if replace.is_none() && !no_command => {}
+            Some(CREDENTIAL_FILE) if echoes => {}
             Some(class) => return Ok(Some(class)),
             None => {}
         }
@@ -1806,7 +1870,8 @@ fn list_runs(
     };
     // `-I` takes a line for one item; `-J` cuts it into words, as with no replace string.
     let by_line = !parallel && replace.is_some() && parsed.option(&["J"]).is_none();
-    let mut lists = vec![list_product(&parsed, sources)?];
+    let cuts = ListCuts::new(&parsed, parallel, by_line);
+    let mut lists = vec![list_product(cuts.columns, sources)?];
     let mut texts: Vec<&str> = cmd.stdin.iter().map(String::as_str).collect();
     let known = match &cmd.pipe_in {
         Pipe::Literal(read, known) => {
@@ -1829,6 +1894,7 @@ fn list_runs(
     }
     let bare = cmd.clone_streams();
     let git = shell_basename(first) == "git";
+    let echoes = only_echoes(args, cmd);
     // As in [`classify`]: a path among the items counts for a command that reads its files, and
     // for one that is only launchers (the items are the command itself).
     let launched = run
@@ -1846,10 +1912,10 @@ fn list_runs(
     let uses = run.iter().map(uses).sum::<usize>().max(1);
     texts.dedup();
     for text in texts {
-        lists.push(list_lines(parallel, &parsed, by_line, text)?);
+        lists.push(list_lines(&cuts, text)?);
     }
     for lines in lists {
-        for items in list_items(parallel, &parsed, by_line, &lines) {
+        for items in list_items(&cuts, &lines) {
             let item = items.join(" ");
             // Paid before the copies: the items stand in every place that takes them.
             spend(run_size.saturating_add(uses.saturating_mul(item.len() + 16 * items.len())))?;
@@ -1874,6 +1940,11 @@ fn list_runs(
                     readings.push(words.iter().cloned().chain(split).collect());
                 }
                 words.extend(items);
+            } else if words.is_empty() {
+                // The items are the command, and the cut left none. The separator is a pattern
+                // that [`list_columns`] cuts at more places than the tool may, so what it runs
+                // is not known.
+                return Err(LexError);
             } else if parallel && words[0] != *first {
                 // The items are the command: the shell splits it.
                 readings.push(vec![words.join(" ")]);
@@ -1892,6 +1963,7 @@ fn list_runs(
                 };
                 match class {
                     Some(CREDENTIAL_FILE) if !placed && !reader => {}
+                    Some(CREDENTIAL_FILE) if echoes => {}
                     Some(class) => return Ok(Some(class)),
                     None => {}
                 }
@@ -1901,42 +1973,66 @@ fn list_runs(
     Ok(None)
 }
 
-/// The lines of the list `text` of an `xargs` (`by_line`: a line is one item) or a `parallel`
-/// with the options `parsed`, each cut into its items.
-fn list_lines(
+/// How the options of an `xargs` or a `parallel` cut its list. Looked up once: a command can hold
+/// thousands of options and as many lists.
+struct ListCuts<'a> {
     parallel: bool,
-    parsed: &Parsed<'_>,
+    /// A line is one item.
     by_line: bool,
-    text: &str,
-) -> Result<Vec<Vec<String>>, LexError> {
+    delimiter: Option<char>,
+    /// The column separator of `parallel`.
+    columns: Option<&'a str>,
+    /// How many items, and how many lines, a run takes.
+    words: Option<usize>,
+    lines: Option<usize>,
+}
+
+impl<'a> ListCuts<'a> {
+    fn new(parsed: &Parsed<'a>, parallel: bool, by_line: bool) -> Self {
+        let count = |names: &[&str]| {
+            let n = parsed.option(names)?;
+            Some(n.and_then(|n| n.trim().parse().ok()).unwrap_or(1).max(1))
+        };
+        let null = parsed.option(&["0", "null"]).map(|_| '\0');
+        let columns = parsed.option(&["C", "colsep"]).flatten();
+        ListCuts {
+            parallel,
+            by_line,
+            delimiter: match parsed.option(&["d", "delimiter"]) {
+                Some(d) => d.and_then(list_delimiter),
+                None => null,
+            },
+            columns: columns.filter(|_| parallel),
+            words: count(&["n", "N", "max-args"]),
+            lines: count(&["L", "l", "max-lines"]),
+        }
+    }
+}
+
+/// The lines of the list `text`, each cut into its items.
+fn list_lines(cuts: &ListCuts<'_>, text: &str) -> Result<Vec<Vec<String>>, LexError> {
     spend(text.len())?;
-    let null = parsed.option(&["0", "null"]).map(|_| '\0');
-    let delimiter = match parsed.option(&["d", "delimiter"]) {
-        Some(d) => d.and_then(list_delimiter),
-        None => null,
-    };
-    let lines = match delimiter {
+    let lines = match cuts.delimiter {
         // An escape in the text of a `printf` is not read yet.
         Some(d) => text
             .replace("\\0", "\0")
             .split(d)
             .map(|t| vec![t.to_string()])
             .collect(),
-        None if parallel => text.lines().map(|t| vec![t.to_string()]).collect(),
-        None => text.lines().map(|t| xargs_words(t, by_line)).collect(),
+        None if cuts.parallel => text.lines().map(|t| vec![t.to_string()]).collect(),
+        None => text.lines().map(|t| xargs_words(t, cuts.by_line)).collect(),
     };
-    list_cut(parsed.option(&["C", "colsep"]).filter(|_| parallel), lines)
+    list_cut(cuts.columns, lines)
 }
 
 /// `lines` without the blank ones, cut at the column separator if there is one.
 fn list_cut(
-    separator: Option<Option<&str>>,
-    lines: Vec<Vec<String>>,
+    separator: Option<&str>,
+    mut lines: Vec<Vec<String>>,
 ) -> Result<Vec<Vec<String>>, LexError> {
-    let mut lines = lines;
     lines.retain(|l| l.iter().any(|w| !w.trim().is_empty()));
     spend(lines.iter().map(|l| list_size(l)).sum())?;
-    if let Some(columns) = separator.flatten() {
+    if let Some(columns) = separator {
         for line in &mut lines {
             *line = list_columns(&line.concat(), columns)?;
         }
@@ -1946,11 +2042,11 @@ fn list_cut(
 
 /// The lines `parallel` makes of its input `sources` (`::: a b ::: c`): each combination of a
 /// word from every one. Linked sources (`:::+`) run only some of these.
-fn list_product(parsed: &Parsed<'_>, sources: &[String]) -> Result<Vec<Vec<String>>, LexError> {
+fn list_product(separator: Option<&str>, sources: &[String]) -> Result<Vec<Vec<String>>, LexError> {
     let mut rows = Vec::new();
     for source in sources.split(|a| a.starts_with(":::")) {
         let lines = source.iter().map(|a| vec![a.clone()]).collect();
-        let lines = list_cut(parsed.option(&["C", "colsep"]), lines)?;
+        let lines = list_cut(separator, lines)?;
         if rows.is_empty() || lines.is_empty() {
             rows.extend(lines);
             continue;
@@ -1969,28 +2065,17 @@ fn list_product(parsed: &Parsed<'_>, sources: &[String]) -> Result<Vec<Vec<Strin
 }
 
 /// The items of each run over the `lines` of a list ([`list_lines`]).
-fn list_items(
-    parallel: bool,
-    parsed: &Parsed<'_>,
-    by_line: bool,
-    lines: &[Vec<String>],
-) -> Vec<Vec<String>> {
+fn list_items(cuts: &ListCuts<'_>, lines: &[Vec<String>]) -> Vec<Vec<String>> {
     if lines.is_empty() {
         return Vec::new();
     }
-    let count = |names: &[&str]| {
-        let n = parsed.option(names)?;
-        Some(n.and_then(|n| n.trim().parse().ok()).unwrap_or(1).max(1))
-    };
-    let words = count(&["n", "N", "max-args"]);
-    let by_lines = count(&["L", "l", "max-lines"]);
     let group = |n: usize| lines.chunks(n).map(|c| c.concat()).collect::<Vec<_>>();
-    match (words, by_lines) {
-        _ if by_line => group(1),
-        (Some(n), _) if parallel => group(n),
+    match (cuts.words, cuts.lines) {
+        _ if cuts.by_line => group(1),
+        (Some(n), _) if cuts.parallel => group(n),
         (Some(n), _) => lines.concat().chunks(n).map(<[String]>::to_vec).collect(),
         (None, Some(n)) => group(n),
-        (None, None) if parallel => group(1),
+        (None, None) if cuts.parallel => group(1),
         (None, None) => vec![lines.concat()],
     }
 }
@@ -2130,6 +2215,24 @@ fn git_config_key(text: &str) -> bool {
 const GIT_TLS_KEYS: &str = "sslverify sslversion sslcipherlist sslcainfo sslcapath \
     proxysslcainfo schannelcheckrevoke";
 
+/// What git reads as an explicit "on".
+fn git_on(value: &str) -> bool {
+    let on = ["true", "yes", "on", "1"];
+    on.iter().any(|v| value.eq_ignore_ascii_case(v))
+}
+
+/// Whether the `KEY=VALUE` of a `-c` does what a key of [`git_config_key`] can. Turning the check
+/// of the server's certificate on (`http.sslVerify=true`, for one URL too) is git's default; it
+/// counts in a `direct` call only ([`Cmd`]).
+fn git_config_sets(text: &str, direct: bool) -> bool {
+    let checks = text.split_once('=').is_some_and(|(key, value)| {
+        let key = key.to_ascii_lowercase();
+        let check = key.starts_with("http.") && key.ends_with(".sslverify");
+        direct && check && as_typed(&key) && git_on(value)
+    });
+    !checks && git_config_key(text)
+}
+
 /// Sections of [`git_config_key`] whose every key counts.
 const GIT_RUN_SECTIONS: &str =
     "credential alias include includeif pager filter difftool mergetool \
@@ -2143,17 +2246,20 @@ const GIT_RUN_KEYS: &str =
 
 /// chela#435 Q10: `git -c KEY=V`, `-cKEY=V`, `--config-env[=]KEY=ENV` among the first `end`
 /// words (those before the subcommand) with a key of [`git_config_key`].
-fn git_config_args(args: &[String], end: usize) -> bool {
+fn git_config_args(args: &[String], end: usize, direct: bool) -> bool {
     args[..end].iter().enumerate().any(|(k, a)| {
         // A directory of git's own commands, as `core.hooksPath` is one of hooks.
+        let next = args.get(k + 1).map(String::as_str);
         a.starts_with("--exec-path=")
             || match a.as_str() {
-                "-c" | "--config-env" => args.get(k + 1).map(String::as_str),
+                "-c" => next.is_some_and(|text| git_config_sets(text, direct)),
+                // The value is the name of a variable.
+                "--config-env" => next.is_some_and(git_config_key),
                 _ => a
                     .strip_prefix("--config-env=")
-                    .or_else(|| a.strip_prefix("-c")),
+                    .or_else(|| a.strip_prefix("-c"))
+                    .is_some_and(git_config_key),
             }
-            .is_some_and(git_config_key)
     })
 }
 
@@ -2381,7 +2487,7 @@ fn git_runs(args: &[String], cmd: &Cmd, depth: u8) -> Result<Option<&'static str
     if subs.len() > MAX_GIT_SUBS {
         return Err(LexError);
     }
-    if git_config_args(args, subs.last().copied().unwrap_or(0)) {
+    if git_config_args(args, subs.last().copied().unwrap_or(0), cmd.direct) {
         return Ok(Some(GIT_CREDENTIAL));
     }
     for at in subs {
@@ -2444,16 +2550,22 @@ fn git_runs_sub(
         let next = tail.get(k + 1);
         let long = (sub == "send-email").then(|| perl_option(a)).flatten();
         let a = long.as_ref().unwrap_or(a);
-        if sub == "clone" && option_value(a, next, "c", &["config"]).is_some_and(git_config_key) {
+        let sets = |text| git_config_sets(text, cmd.direct);
+        if sub == "clone" && option_value(a, next, "c", &["config"]).is_some_and(sets) {
             return Ok(Some(GIT_CREDENTIAL));
         }
         // As [`GIT_TLS_KEYS`] are for one call: the roots the mail server is checked against. And
         // the trace of the exchange, which holds the password, unless its level is no number or 0.
+        // Perl takes the next word for the level only when all of it is a number (it lets a line
+        // end follow), so in a direct call a file name that starts with a digit is none.
         if long.is_some() {
             let roots = a.starts_with("--smtp-ssl-") && long_opt(a, &["smtp-ssl-cert-path"]);
             let level = option_value(a, next, "", &["smtp-debug"]).unwrap_or("");
             let level = level.trim_start_matches(['+', '-', '0', '_']);
-            let traced = level.starts_with(|c: char| c.is_ascii_digit());
+            let digit = |c: char| c.is_ascii_digit();
+            let name = |c: char| !(digit(c) || c == '_');
+            let named = cmd.direct && !a.contains('=') && as_typed(level) && level.contains(name);
+            let traced = level.starts_with(digit) && !named;
             if roots || (a.starts_with("--smtp-d") && traced) {
                 return Ok(Some(GIT_CREDENTIAL));
             }
@@ -2471,6 +2583,46 @@ fn git_runs_sub(
     Ok(None)
 }
 
+/// Options of `git config` that may stand by a look-up: with a value (never an optional one, in
+/// any version of git), and without.
+const GIT_CONFIG_VALUED: &str = "--file -f --blob --type --default --comment";
+const GIT_CONFIG_FLAGS: &str = "--global --system --local --worktree --bool --int --bool-or-int \
+    --bool-or-str --path --expiry-date --null -z --name-only --includes --no-includes \
+    --show-origin --show-scope --fixed-value";
+
+/// Whether the words after `git config` only look a key up (`--get`, `--get-all`,
+/// `--get-urlmatch`, ..): such an action stands among the options, and every option up to the
+/// first operand, where git stops reading them, is one of the known ones as typed. Any other may
+/// take the next word, or take the action back (before 2.46 `--no-get` does, and two operands
+/// then set the key). The operand itself must start with a plain character, or it may be one more
+/// option. Unless the call is `direct` ([`Cmd`]), only the form that starts with the action counts,
+/// as on main.
+fn git_config_looks_up(tail: &[String], direct: bool) -> bool {
+    let listed = |list: &str, name: &str| list.split_ascii_whitespace().any(|n| n == name);
+    let action = |a: &String| a.starts_with("--get");
+    let mut looks = false;
+    let mut k = 0;
+    while let Some(a) = tail.get(k).filter(|a| *a != "--") {
+        if !a.starts_with('-') {
+            looks &= a.starts_with(plain);
+            break;
+        }
+        looks |= action(a);
+        let words = match a.split_once('=') {
+            _ if action(a) => 1,
+            Some((name, _)) if name.starts_with("--") && listed(GIT_CONFIG_VALUED, name) => 1,
+            None if listed(GIT_CONFIG_VALUED, a) => 2,
+            None if listed(GIT_CONFIG_FLAGS, a) => 1,
+            _ => return false,
+        };
+        if !tail[k..].iter().take(words).all(|a| as_typed(a)) {
+            return false;
+        }
+        k += words;
+    }
+    looks && (direct || tail.first().is_some_and(action))
+}
+
 /// `git config KEY VALUE` with a key of [`git_config_key`]: setting one is ordinary
 /// (`core.editor vim`, `core.hooksPath .githooks`), so its value is read as the command it is.
 /// Every word that may be the key counts (an option's value can look like one:
@@ -2480,8 +2632,8 @@ fn git_config_write(
     cmd: &Cmd,
     depth: u8,
 ) -> Result<Option<&'static str>, LexError> {
-    // `--get core.pager VALUE-PATTERN` sets nothing; past the first word it may be a value.
-    if tail.first().is_some_and(|a| a.starts_with("--get")) {
+    // `--get core.pager VALUE-PATTERN` sets nothing.
+    if git_config_looks_up(tail, cmd.direct) {
         return Ok(None);
     }
     for w in tail.windows(2).filter(|w| git_config_key(&w[0])) {
@@ -2500,10 +2652,8 @@ fn git_config_value(
     cmd: &Cmd,
     depth: u8,
 ) -> Result<Option<&'static str>, LexError> {
-    let on = ["true", "yes", "on", "1"];
     if key.ends_with(".sslverify") {
-        let off = !on.iter().any(|v| value.eq_ignore_ascii_case(v));
-        return Ok(off.then_some(GIT_CREDENTIAL));
+        return Ok((!git_on(value)).then_some(GIT_CREDENTIAL));
     }
     match value.strip_prefix('!') {
         _ if key.starts_with("credential.") => Ok(None),
@@ -2585,7 +2735,6 @@ fn scan_fed(
     outer: Option<&Cmd>,
 ) -> Result<Option<&'static str>, LexError> {
     let chars: Vec<char> = script.chars().collect();
-    let mut failed = false;
     let mut cmds = lex(&chars, depth)?;
     if let Some(outer) = outer {
         for c in cmds.iter_mut().filter(|c| c.inp == Some(0)) {
@@ -2594,6 +2743,44 @@ fn scan_fed(
             }
         }
     }
+    classify_all(cmds, depth)
+}
+
+/// Whether the lexer and every shell split `text` into the same commands, and its words name what
+/// they say. Read from the characters alone, quoted or not, so it rests on nothing the lexer
+/// believes. No expansion, substitution, array, subshell or function (`$`, a backtick, `(`, `)`);
+/// no backslash (one at a line end moves the end of a heredoc); no `#` (an interactive zsh has no
+/// comments); no carriage return, control character or character outside ASCII (shells differ on
+/// which are blanks); and no `alias` or `function`, also with quotes inside the word.
+fn simple_syntax(text: &str) -> bool {
+    let simple = |c: char| matches!(c, ' '..='~' | '\t' | '\n') && !"$`()\\#".contains(c);
+    let bare = text.replace(['\'', '"'], "");
+    text.chars().all(simple) && !["alias", "function"].iter().any(|w| bare.contains(w))
+}
+
+/// The `command` of a check, `typed` before [`lower_case`] (which moves no character): the one
+/// place that says which commands are [`Cmd::alone`] and which git calls are [`Cmd::direct`].
+/// Neither holds for a command read from any other text: a string or stdin that a shell gets, what
+/// a launcher runs or a word that splits again ([`Cmd::with_words`]). `{`, `if`, `do` and the like
+/// may stand before the first word: they are the shell's. And both need a text of
+/// [`simple_syntax`]: in any other the lexer may see a command where the shell sees none.
+fn scan_text(command: &str, typed: &str) -> Result<Option<&'static str>, LexError> {
+    let chars: Vec<char> = command.chars().collect();
+    let simple = simple_syntax(typed);
+    let typed: Vec<char> = typed.chars().collect();
+    let mut cmds = lex(&chars, 0)?;
+    let alone = simple && cmds.len() == 1;
+    for c in &mut cmds {
+        c.alone = alone;
+        // `GIT` runs git too on some systems, but it is not the word `git`.
+        let word = c.first.and_then(|end| typed.get(..end));
+        c.direct = simple && word.is_some_and(|w| w.ends_with(&['g', 'i', 't']));
+    }
+    classify_all(cmds, 0)
+}
+
+/// The commands of one script, each read on its own.
+fn classify_all(cmds: Vec<Cmd>, depth: u8) -> Result<Option<&'static str>, LexError> {
     // chela#435 M6: one command with more than `MAX_CHAIN` launcher or shell words (`xargs sh
     // -c xargs sh -c ..`) is refused unread: the frozen copy walks it in quadratic time.
     let runs = |w: &String| {
@@ -2606,6 +2793,7 @@ fn scan_fed(
     {
         return Err(LexError);
     }
+    let mut failed = false;
     for cmd in cmds {
         match classify(&cmd, depth, None) {
             Ok(Some(class)) => return Ok(Some(class)),
@@ -2746,9 +2934,13 @@ fn parse_launcher<'a>(spec: &Launcher<'a>, args: &'a [String], mut k: usize) -> 
                     .find(|n| long_opt(a, &[n]) && third_reading())
                     .unwrap_or(name)
             };
+            // chela#435: `--max-lines` may take no word for its value: `xargs` wants it after `=`,
+            // `parallel` takes a number only. Read so in a reading of its own, after the third.
+            let own = name != "max-lines" || attached.is_some() || !in_reading(3);
             if listed(spec.long_value, name) {
-                value = Some(attached.or_else(|| args.get(k).map(String::as_str)));
-                k += usize::from(attached.is_none());
+                let next = args.get(k).filter(|_| attached.is_none() && own);
+                value = Some(attached.or(next.map(String::as_str)));
+                k += usize::from(attached.is_none() && own);
             } else if !listed(spec.long_flag, name) {
                 out.unknown = true;
             }
@@ -4045,23 +4237,24 @@ fn head_class(command: &str) -> Option<&'static str> {
     // chela#435: a case-insensitive file system (macOS) runs `ENV` and opens
     // `~/.GIT-CREDENTIALS`, so the lower-cased spelling is read too; either refuses.
     let lower = lower_case(command);
-    spelling_class(command).or_else(|| (lower != command).then(|| spelling_class(&lower))?)
+    spelling_class(command, command)
+        .or_else(|| (lower != command).then(|| spelling_class(&lower, command))?)
 }
 
-/// The class of one spelling: of main's reading, else of the [`second_reading`] and the
-/// [`third_reading`], each when a word asked for it.
-fn spelling_class(command: &str) -> Option<&'static str> {
+/// The class of one spelling: of main's reading, else of the [`second_reading`], the
+/// [`third_reading`] and the one of `--max-lines` ([`parse_launcher`]), each when a word asked.
+fn spelling_class(command: &str, typed: &str) -> Option<&'static str> {
     READING.set((0, None));
     loop {
-        if let Some(class) = read_once(command) {
+        if let Some(class) = read_once(command, typed) {
             return Some(class);
         }
         READING.set((READING.get().1?, None));
     }
 }
 
-/// One reading of `command`.
-fn read_once(command: &str) -> Option<&'static str> {
+/// One reading of `command` ([`scan_text`]).
+fn read_once(command: &str, typed: &str) -> Option<&'static str> {
     FRAMES.set(0);
     GIT_STEPS.set((false, false));
     SSH_READS.with_borrow_mut(|m| m.clear());
@@ -4069,7 +4262,7 @@ fn read_once(command: &str) -> Option<&'static str> {
     STRING_SEEN.set((0, 0));
     LITERAL_READ.set(0);
     WIDE_OPTION.set(false);
-    let class = scan(command, 0).unwrap_or(Some(UNPARSABLE));
+    let class = scan_text(command, typed).unwrap_or(Some(UNPARSABLE));
     // c1.4: a credential path staged and the index or history printed (`git add F &&
     // git diff --cached`), in any order and at any depth of the one command.
     class
@@ -8678,7 +8871,7 @@ mod tests {
             .map(str::to_owned)
             .collect();
         WORK.set(0);
-        assert!(list_product(&Parsed::default(), &words).is_err());
+        assert!(list_product(None, &words).is_err());
         WORK.set(0);
     }
 
@@ -9130,7 +9323,7 @@ mod tests {
                 "git submodule--helper foreach --recursive env",
                 "git config set --comment alias.x core.pager env",
                 "git config -f credential.x core.pager env",
-                "git config --global --get core.pager env",
+                "git config --global core.pager env",
             ],
         );
         denied(
@@ -9456,6 +9649,7 @@ mod tests {
             ("git merge-index ", "ls"),
             ("xargs -n1 ", "<<< ls"),
             ("parallel --colsep , {1} ", "::: é,x"),
+            ("parallel --colsep ', ' {} ", "::: ', ,'"),
             ("parallel ::: ", "é"),
             ("ssh -o é ", "ls"),
         ];
@@ -9511,6 +9705,11 @@ mod tests {
             "<<<",
             "eval",
             "parallel {}",
+            "parallel --colsep ', '",
+            "', ,'",
+            "echo",
+            "--get",
+            "send-email --smtp-debug",
             "env",
             "-S",
             "-Sé",
@@ -9828,5 +10027,909 @@ mod tests {
         let list = |word: &str| cost(format!("xargs rm <<E\n{}\nE", word.repeat(1_000)));
         let read = |word: &str| cost(format!("xargs cat <<E\n{}\nE", word.repeat(1_000)));
         assert!(read("a ") + list("aa") >= read("aa") + list("a ") + 8 * 999);
+    }
+
+    /// chela#435: a line of nothing but the characters of the column separator leaves no word to
+    /// run, and the reader took the first of none. It is refused: the separator is a pattern, so
+    /// the tool may see a command there.
+    #[test]
+    fn r435_a_line_of_separators_alone_has_no_command() {
+        let separators = [", ", "\\t", "\\s+", "é,", ",;", "ab", "[,]", "\\W"];
+        let lines = [", ,", ",", " , ", "\t", "é", ",é,", "abba", ";;", "[]", ""];
+        for separator in separators {
+            for line in lines {
+                for run in ["{}", "{1}", "", "{} {}", "{2}{1}", "echo {}", "sudo {}"] {
+                    for (list, end) in [("::: ", ""), ("::: a ::: ", ""), ("<<E\n", "\nE")] {
+                        let line = if end.is_empty() {
+                            quoted(line)
+                        } else {
+                            line.to_string()
+                        };
+                        for count in ["", "-n 2 ", "-L 2 "] {
+                            let run = format!("parallel {count}--colsep '{separator}' {run}");
+                            let cmd = format!("{run} {list}{line}{end}");
+                            // No guard here: a panic fails the test.
+                            head_class(&cmd);
+                        }
+                    }
+                }
+            }
+        }
+        denied(
+            UNPARSABLE,
+            &[
+                "parallel --colsep ', ' {} ::: ', ,'",
+                "parallel --colsep ', ' {} <<E\n, ,\nE",
+            ],
+        );
+        denied(
+            ENV_DUMP,
+            &[
+                "parallel --colsep nev {} ::: env",
+                "parallel --colsep 'v|n|e' {} ::: env",
+                "parallel --colsep ', ' {} ::: env ', ,'",
+                "parallel --colsep ', ' env {} ::: ', ,'",
+            ],
+        );
+        allowed(&[
+            "parallel --colsep , {} ::: ,,",
+            "parallel --colsep ', ' echo {} ::: ', ,'",
+            "parallel --colsep '\\s+' {1} ::: 'make a' ' '",
+        ]);
+    }
+
+    /// chela#435: a source of `parallel` with no word at all takes no place, and hides none of the
+    /// others.
+    #[test]
+    fn r435_an_empty_source_hides_no_other() {
+        denied(
+            ENV_DUMP,
+            &[
+                "parallel {1} ::: ::: env",
+                "parallel {1} ::: env :::",
+                "parallel {1} ::: env ::: ::: a",
+                "parallel {2} ::: a ::: ::: env",
+                "parallel {2} ::: a ::: env :::",
+                "parallel {} ::: ::: env",
+            ],
+        );
+        allowed(&[
+            "parallel {1} ::: ::: 'make a'",
+            "parallel echo {1} ::: env :::",
+        ]);
+    }
+
+    /// chela#435: `echo` over the list of an `xargs` that is the whole command prints names and
+    /// reads nothing, as it does with no replace string. Anything that could hand the names on,
+    /// or run something else, is read as before.
+    #[test]
+    fn r435_an_echo_over_a_list_of_names_reads_nothing() {
+        let list = "<<E\nsrc/a\n~/.git-credentials\nE\n";
+        let names = |run: &str| format!("{run} {list}");
+        for run in [
+            "xargs -I{} echo {}",
+            "xargs -I {} echo {}",
+            "xargs -I% echo %",
+            "xargs -i echo {}",
+            "xargs --replace echo {}",
+            "xargs --replace=F echo F",
+            "xargs -t -n1 -I{} echo {}",
+            "xargs -d , -I{} echo {}",
+            "/usr/bin/xargs -I{} echo 'file: {}' {}",
+            "xargs -Ie echo e",
+        ] {
+            let refused = run.starts_with("xargs -Ie");
+            let want = refused.then_some(CREDENTIAL_FILE);
+            assert_eq!(class(&names(run)).as_deref(), want, "{run}");
+        }
+        // The list may change the name `echo`.
+        for slot in ["e", "ec", "echo", "o", "ch"] {
+            assert!(class(&names(&format!("xargs -I{slot} echo {slot}"))).is_some());
+            assert!(class(&names(&format!("xargs -I {slot} echo x {slot}"))).is_some());
+        }
+        for run in [
+            "xargs -I{} cat {}",
+            "xargs -I{} {} echo",
+            "xargs -I{} head -1 {}",
+            "xargs -I{} sudo echo {}",
+            "xargs -I{} env echo {}",
+            "xargs -I{} ./echo {}",
+            "xargs -I{} echo2 {}",
+            "xargs -J % echo %",
+            "xargs -y -I{} echo {}",
+            "xargs --bad 1 -I{} echo {}",
+            "xargs -n $N -I{} echo {}",
+            "xargs $OPTIONS -I{} echo {}",
+            "xargs -n {1,cat} -I{} echo {}",
+            "xargs --process-slot-var=PATH -I{} echo {}",
+            "xargs --process-slot-var PATH -I{} echo {}",
+            "xargs --process-s=PATH -I{} echo {}",
+            "xargs -I{} echo ~/.secrets",
+            "xargs -I{} -a ~/.secrets echo {}",
+            "env xargs -I{} echo {}",
+            "PATH=. xargs -I{} echo {}",
+            "command xargs -I{} echo {}",
+            "coproc xargs -I{} echo {}",
+            "xargs -I{} echo {} >list",
+            "xargs -I{} echo {} >>list",
+            "xargs -I{} echo {} >&3",
+            "xargs -I{} echo {} <~/.secrets",
+            "xargs -I{} echo {} <notes",
+            "xargs -I{} echo {} | xargs cat",
+            "xargs -I{} echo {} 2>&1",
+            "xargs -I{} echo {} &>list",
+            ">list xargs -I{} echo {}",
+            "true; xargs -I{} echo {}",
+            "exec >list; xargs -I{} echo {}",
+            "{ xargs -I{} echo {}; }",
+            "(xargs -I{} echo {})",
+            "( xargs -I{} echo {} ) >list",
+            "while xargs -I{} echo {}; do true; done",
+            "sh -c 'xargs -I{} echo {}'",
+            "bash -c 'xargs -I{} echo {} | xargs cat'",
+            "parallel echo {}",
+            "parallel echo {} ';' cat {}",
+            "parallel 'echo {}; cat {}'",
+        ] {
+            assert!(class(&names(run)).is_some(), "{run}");
+        }
+        for text in [
+            "xargs -I{} echo {} <<E; cat list\n~/.git-credentials\nE",
+            "xargs -I{} echo {} <<E && xargs cat <list\n~/.git-credentials\nE",
+            "xargs -I{} echo {} <<E &\n~/.git-credentials\nE\ncat list",
+            "cat $(xargs -I{} echo {} <<E\n~/.git-credentials\nE\n)",
+            "sh -c 'xargs -I{} echo {} <<E\n~/.git-credentials\nE\n'",
+            "sh -c 'xargs -I{} echo {} <<E\n~/.git-credentials\nE\n' | xargs cat",
+            "eval 'xargs -I{} echo {} <<E\n~/.git-credentials\nE\n' >list",
+            // A text the launcher hands to a shell is not the text of the check.
+            "flock f -c 'xargs -I{} echo {} <<E\n~/.git-credentials\nE\n'",
+            "flock f -c 'xargs -I{} echo {} <<E\n~/.git-credentials\nE\n' >list; xargs cat <list",
+            "watch 'xargs -I{} echo {} <<E\n~/.git-credentials\nE\n'",
+            "cat `xargs -I{} echo {} <<E\n~/.git-credentials\nE\n`",
+            "xargs cat < <(xargs -I{} echo {} <<E\n~/.git-credentials\nE\n)",
+            "xargs -I{} echo {} $(cat ~/.git-credentials) <<E\na\nE",
+            "xargs -I{} echo {} <<E\n$(cat ~/.git-credentials)\nE",
+            "xargs -I{} echo {} <<< ~/.git-credentials",
+            // Lists the shell changes, or may end at another line.
+            "xargs -I{} echo {} <<E\n~/.git-credentials\na\\\nE\nE",
+            "xargs -I{} echo {} <<EF\n~/.git-credentials\nE\\\nF\nls\nEF",
+            "xargs -I{} echo {} <<E\n~/.git-credentials\n$X\nE",
+            "xargs -I{} echo {} <<E\n~/.git-credentials\n`ls`\nE",
+            "xargs -I{} echo {} <<E\n~/.git-credentials\n${ ls;}\nE",
+            "xargs -I{} echo {} <<E\n~/.git-credentials\n$\\\n(ls)\nE",
+            // The shell sees another command, or may.
+            "xargs -I{} echo {} <<E \r# | xargs cat\n~/.git-credentials\nE",
+            "xargs -I{} echo {} <<E # | xargs cat\n~/.git-credentials\nE",
+            "xargs -I{} echo {} \u{e0}# <<E\n~/.git-credentials\nE",
+            "xargs -d '\\n' -I{} echo {} <<E\n~/.git-credentials\nE",
+            "alias echo=cat\nxargs -I{} echo {} <<E\n~/.git-credentials\nE",
+            "echo() { cat; }\nxargs -I{} echo {} <<E\n~/.git-credentials\nE",
+        ] {
+            assert!(class(text).is_some(), "{text}");
+        }
+    }
+
+    /// chela#435: a check of the server's certificate turned on in so many words is git's
+    /// default. Every other value, key or way to set one is refused as before.
+    #[test]
+    fn r435_certificate_checks_turned_on() {
+        let at = "https://h.example/r";
+        for key in [
+            "http.sslVerify",
+            "HTTP.sslverify",
+            "http.https://h.example.sslVerify",
+        ] {
+            for value in ["true", "TRUE", "yes", "on", "1"] {
+                allowed(&[
+                    &format!("git clone -c {key}={value} {at}"),
+                    &format!("git clone --config {key}={value} {at}"),
+                    &format!("git clone --config={key}={value} {at}"),
+                    &format!("git -c {key}={value} clone {at}"),
+                    &format!("git -c '{key}={value}' clone --depth 1 {at} d"),
+                ]);
+            }
+            for value in [
+                "=false",
+                "=0",
+                "=no",
+                "=off",
+                "=",
+                "",
+                "=tru",
+                "=true=false",
+                "=$V",
+                "=2",
+            ] {
+                denied(
+                    GIT_CREDENTIAL,
+                    &[
+                        &format!("git clone -c {key}{value} {at}"),
+                        &format!("git clone --config={key}{value} {at}"),
+                        &format!("git -c {key}{value} clone {at}"),
+                    ],
+                );
+            }
+            denied(
+                GIT_CREDENTIAL,
+                &[
+                    &format!("git clone -c {key}=true -c {key}=false {at}"),
+                    &format!("git -c {key}=true -c {key}=false clone {at}"),
+                    &format!("git -c {key}=true clone -c credential.helper=x {at}"),
+                    // The value names a variable, or stands elsewhere.
+                    &format!("git --config-env {key}=true clone {at}"),
+                    &format!("git --config-env={key}=true clone {at}"),
+                    &format!("GIT_CONFIG_KEY_0={key}=true git clone {at}"),
+                    &format!("GIT_CONFIG_PARAMETERS=\"'{key}=true'\" git clone {at}"),
+                    &format!("GIT_SSL_NO_VERIFY=1 git -c {key}=true clone {at}"),
+                    // The name of the check is in the address, not at the end of the key.
+                    &format!("git -c http.https://h.sslVerify.x.sslCAInfo=1 -c {key}=1 clone {at}"),
+                    &format!("git clone -c http.https://h.sslverify.x/.sslCAPath=true {at}"),
+                ],
+            );
+        }
+        denied(
+            GIT_CREDENTIAL,
+            &[
+                "git clone -c http.$X.sslVerify=true u",
+                "git -c \"http.$X.sslVerify=true\" clone u",
+                "git clone -c http.{a,b}.sslVerify=true u",
+                "git clone -c $'http.a\\x2e.sslVerify=true' u",
+                "git clone -c alias.sslVerify=true u",
+                "git clone -c credential.sslVerify=true u",
+                "git clone -c http.sslCAInfo=true u",
+                "git clone -c http.sslVersion=1 u",
+                "git clone -c core.pager=true u",
+            ],
+        );
+        denied(
+            ENV_DUMP,
+            &[
+                "git clone -c http.sslVerify=true u && env",
+                "git clone -c http.sslVerify=true -u env u",
+                "git -c http.sslVerify=true rebase -x env",
+            ],
+        );
+        denied(
+            CREDENTIAL_FILE,
+            &[
+                "git clone -c http.sslVerify=true u <~/.git-credentials",
+                "git -c http.sslVerify=true diff --no-index a ~/.git-credentials",
+            ],
+        );
+    }
+
+    /// chela#435: `git config --get KEY PATTERN` sets nothing, with other options before it too.
+    /// A `--get` that is an option's value, or that follows the key, looks nothing up.
+    #[test]
+    fn r435_a_config_look_up_after_other_options() {
+        for before in [
+            "--global",
+            "--file a",
+            "-f a",
+            "--file=a",
+            "--type bool --default x",
+            "--type=bool --show-origin -z",
+            "--default --get",
+            "--blob HEAD:a",
+        ] {
+            for look in ["--get", "--get-all", "--get-regexp", "--get-urlmatch"] {
+                allowed(&[
+                    &format!("git config {before} {look} http.sslVerify https://h.example"),
+                    &format!("git config {before} {look} core.pager env"),
+                    &format!("git config {before} {look} user.name"),
+                ]);
+            }
+        }
+        // Every option takes a word of its own, or takes none: a key read as a value is a write missed.
+        for valued in "--file -f --blob --type --default --comment".split(' ') {
+            allowed(&[&format!("git config {valued} a --get http.sslVerify false")]);
+        }
+        let flags =
+            "--global --system --local --worktree --bool --int --bool-or-int --bool-or-str \
+            --path --expiry-date --null -z --name-only --includes --no-includes --show-origin \
+            --show-scope --fixed-value";
+        for flag in flags.split_ascii_whitespace() {
+            allowed(&[&format!("git config {flag} --get http.sslVerify false")]);
+            let write = format!("git config {flag} http.sslVerify --get false");
+            denied(GIT_CREDENTIAL, &[&write]);
+        }
+        for tail in [
+            "--global alias.x '!env'",
+            "--global alias.x '!env' --get",
+            "--global core.pager env --get",
+            "--file --get alias.x '!env'",
+            "-f --get alias.x '!env'",
+            "--blob --get alias.x '!env'",
+            "--type --get alias.x '!env'",
+            "--default --get alias.x '!env'",
+            "--comment --get alias.x '!env'",
+            "--comment --get-all core.pager env",
+            // An option outside the table, or shortened, may take the next word.
+            "--file $F --get alias.x '!env'",
+            "--file $(ls) --get alias.x '!env'",
+            "--file={a,b} --get alias.x '!env'",
+            "$F --get alias.x '!env'",
+            "--comm --get alias.x '!env'",
+            "--new --get alias.x '!env'",
+            "--new=a --get alias.x '!env'",
+            "-e --get alias.x '!env'",
+            "-- --get alias.x '!env'",
+            "--global --replace-all alias.x '!env'",
+            "--global --add core.pager env",
+            "--global --get user.name; env",
+            "--global --get user.name $(env)",
+            "--global --get core.pager | env",
+        ] {
+            denied(ENV_DUMP, &[&format!("git config {tail}")]);
+        }
+        denied(
+            CREDENTIAL_FILE,
+            &[
+                "git config --file ~/.git-credentials --get core.pager x",
+                "git config -f ~/.git-credentials --get-regexp .",
+                "git config --global --get core.pager x <~/.git-credentials",
+            ],
+        );
+        denied(
+            GIT_CREDENTIAL,
+            &["git config --global http.sslVerify false"],
+        );
+        denied(
+            GIT_CREDENTIAL,
+            &["git -c core.pager=env config --global --get user.name x"],
+        );
+    }
+
+    /// chela#435: before git 2.46 an action can be taken back (`--no-get`), and the words then
+    /// set the key. Every word up to the first operand counts, wherever the action stands.
+    #[test]
+    fn r435_a_look_up_that_a_later_word_takes_back() {
+        for tail in [
+            "--global --get --no-get",
+            "--global --get --no-get --add",
+            "--global --get --no-ge",
+            "--global --get-all --no-get-all",
+            "--global --get --add",
+            "--global --get --replace-all",
+            "--global --get -e",
+            "--global --get -l",
+            "--global --get --new",
+            "--global --get $X",
+            "--global --get \"$X\"",
+            "--global --get $(ls)",
+            "--global --get {--no-get,--add}",
+            "--global --get *",
+            "--global --get -f $X",
+            "--global --get --default ''",
+            "--global --get ''",
+            // The same with the action first, which main allows.
+            "--get --no-get",
+            "--get --global --no-get",
+            "--get --add",
+            "--get $X",
+            "--get-all --no-get-all",
+        ] {
+            denied(
+                GIT_CREDENTIAL,
+                &[&format!("git config {tail} http.sslVerify false")],
+            );
+            denied(ENV_DUMP, &[&format!("git config {tail} alias.x '!env'")]);
+        }
+        for tail in [
+            "--global --get --show-origin",
+            "--global --get --type bool -z",
+            "--global --get --type=bool --default x",
+            "--get --global",
+            "--get-all --local --show-scope",
+            "--get --file a --includes",
+            "--get -f ~/.gitconfig --no-includes",
+            "--get --",
+            "--global --get --",
+        ] {
+            allowed(&[
+                &format!("git config {tail} http.sslVerify false"),
+                &format!("git config {tail} core.pager env"),
+                &format!("git config {tail} user.name \"$X\" --no-get"),
+            ]);
+        }
+        allowed(&[
+            "git config --get \"$KEY\"",
+            "git config --get \"$KEY\" env",
+            "git config --get-regexp '^alias\\.'",
+            "git config --get \"branch.$B.remote\"",
+        ]);
+    }
+
+    /// chela#435: `--max-lines` takes no word of its own, so the next one is the command.
+    #[test]
+    fn r435_the_command_after_max_lines() {
+        let list = "<<E\n~/.git-credentials\nE\n";
+        for run in [
+            "xargs --max-lines cat",
+            "xargs --max-lines nl -i1 echo 1",
+            "xargs --max-l nl -i1 echo 1",
+            "xargs -t --max-lines nl -i1 echo 1",
+            "xargs --max-lines nl -I{} echo {}",
+            "xargs --max-lines echo -I{} echo {}",
+            // Main refuses these: the word it takes for a value must not hide the rest.
+            "xargs -ie --max-lines echo -I{} echo {}",
+            "xargs -d , --max-li echo {}",
+            "xargs --max-lines=2 cat",
+            "xargs --max-lines=2 nl -i1 echo 1",
+            "parallel --max-lines cat",
+            "parallel --max-lines 2 cat",
+            "parallel --max-lines=2 cat",
+        ] {
+            let class = class(&format!("{run} {list}"));
+            assert_eq!(class.as_deref(), Some(CREDENTIAL_FILE), "{run}");
+        }
+        allowed(&[
+            &format!("xargs --max-lines=1 -I{{}} echo {{}} {list}"),
+            &format!("xargs --max-args 1 -I{{}} echo {{}} {list}"),
+            "xargs --max-lines ls <<E\na\nE\n",
+        ]);
+    }
+
+    /// The three proofs of a harmless git call: a check turned on, a look-up behind another
+    /// option, the name of a mail after the debug option. Main refuses each of them.
+    const DIRECT: [&str; 6] = [
+        "git clone -c http.sslVerify=true u",
+        "git -c http.sslVerify=true clone u",
+        "git config --global --get http.sslVerify false",
+        "git config --type bool --get-all http.sslVerify false",
+        "git send-email --smtp-debug 1.patch",
+        "git send-email --smtp-debug 2024-fix.patch a",
+    ];
+
+    /// chela#435: the proofs hold for a git call in the text of the check itself, joined with
+    /// others or in a compound command.
+    #[test]
+    fn r435_a_direct_git_call_is_proved_harmless() {
+        for run in DIRECT {
+            for form in [
+                "{}",
+                "  {}  ",
+                "{};",
+                "{} &",
+                "cd d && {}",
+                "{} || true",
+                "ls; {}; ls",
+                "ls\n{}\nls",
+                "{}; {}",
+                "ls | xargs echo; {}",
+                "{} && ls | xargs echo",
+                "! {}",
+                "{ {}; }",
+                "if {}; then {}; else {}; fi",
+                "while {}; do {}; done",
+                "for x in a b; do {}; done",
+                "{ if {}; then { {}; }; fi; }",
+                "{} | cat",
+                "{} >out 2>&1",
+                "{} >'a file'; {}",
+                "[ -d x ] || {}",
+                "cat <<E\na 'b' \"c\"\nE\n{}",
+                "cat <<'E' | cat\na\nE\n{} && ls *.rs {a,b} ~ [a-z]?",
+                "echo 'a; b' \"c | d\" && {}",
+            ] {
+                allowed(&[&form.replace("{}", run)]);
+            }
+        }
+    }
+
+    /// chela#435: a text without simple syntax holds no direct call, wherever the odd part stands:
+    /// the lexer may split it otherwise than the shell does, or `git` may be something else in it.
+    #[test]
+    fn r435_only_a_text_of_simple_syntax_holds_a_direct_call() {
+        // Each character and word on its own, quoted and not.
+        let odd = "$`()\\#\r\u{b}\u{c}\0\u{1b}\u{7f}\u{85}\u{a0}\u{e0}\u{2028}\u{3000}\u{e01}";
+        let odd = odd.chars().map(String::from);
+        let words = ["alias", "function", "unalias", "al''ias", "\"func\"tion"];
+        for odd in odd.chain(words.map(String::from)) {
+            assert!(!simple_syntax(&odd), "{odd:?}");
+            for run in DIRECT {
+                for text in [
+                    format!("ls 'a{odd}b'\n{run}"),
+                    format!("{run}\nls 'a {odd} b'"),
+                    format!("{run} && ls 'a' '{odd}'"),
+                    format!("cat <<'E'\n{odd}\nE\n{run}"),
+                ] {
+                    denied(GIT_CREDENTIAL, &[&text]);
+                }
+                for text in [
+                    format!("ls a{odd}b\n{run}"),
+                    format!("ls \"a{odd}b\"\n{run}"),
+                    format!("{run}\nls {odd}"),
+                    format!("{run}; ls {odd}x"),
+                ] {
+                    assert!(class(&text).is_some(), "{text:?}");
+                }
+            }
+        }
+        // Every other character a keyboard types is simple.
+        for c in (' '..='~').chain(['\t', '\n']) {
+            assert_eq!(simple_syntax(&c.to_string()), !"$`()\\#".contains(c));
+        }
+        for form in [
+            // A separator inside an expansion is none.
+            "ls | xargs -Itrue ${x:-\n{} }",
+            "ls | xargs -Iget ${x:-;{} }",
+            "ls | xargs -I.patch ${x-a\n{} }",
+            "ls | xargs -Itrue ${x:=\n{} }",
+            "ls | sudo xargs -Itrue ${x:-\n{} }",
+            "ls | parallel -Itrue ${x:-\n{} }",
+            "ls | ${x:-xargs -Itrue\n{} }",
+            "sudo ${x:-\n{} }",
+            "ssh h ${x:-\n{} }",
+            "ls | xargs -Itrue ${x#;} {}",
+            "ls | xargs -Itrue ${x+;} {}",
+            "ls | xargs -Iget ${x%|} {}",
+            "ls | xargs -I% ${x//&} {}",
+            "ls | xargs -I% ${x:+&&} {}",
+            "ls | xargs -I% ${x#||}${x#;;} {}",
+            "ls | xargs -Itrue ${x+\n} {}",
+            "ls | parallel -Itrue ${x%;} {}",
+            "ls | xargs -Itrue sh -c ${x//;} {}",
+            "sudo ${x+|} {}",
+            // An array, a git of the text's own.
+            "a=({})",
+            "a=(\n{}\n); ls | xargs \"${a[@]}\"",
+            "git() { ls | xargs command git \"$@\"; }; {}",
+            "git () {\nls\n}\n{}",
+            "f() { {}; }",
+            "f() { {}; }; ls",
+            "function git { ls; }\n{}",
+            "function f {\n{}\n}",
+            "alias git='xargs git'\n{}",
+            "alias ls='{}'\n{}",
+            "al''ias git=ls\n{}",
+            "al\\ias git=ls\n{}",
+            // Lines and comments that end elsewhere for the shell.
+            "ls | xargs -Itrue \r# \\\n{}",
+            "sh <<E\nls \\\nE\n{}\nE",
+            "ls \\\n; {}",
+            // Forms given up with these characters.
+            "( {} )",
+            "({}) && ls",
+            "{} # note",
+            "echo $(ls); {}",
+            "ls $X; {}",
+            "{} $(env)",
+            // Not the shell's reserved words, and words the lexer drops before a redirection.
+            "'if' {}",
+            "\"{\" {}",
+            "i'f' {}",
+            "! '!' {}",
+            ">x { {}\n",
+            "'2'>x {}",
+            "''>x {}",
+            ">out {}",
+            "{ <a {}; }",
+        ] {
+            for run in DIRECT {
+                let text = form.replace("{}", run);
+                assert!(class(&text).is_some(), "{text:?}");
+            }
+        }
+    }
+
+    /// Commands that run or change the git call in place of `{}`.
+    const WRAPPED: &[&str] = &[
+        "sudo {}",
+        "sudo -u a {}",
+        "nice {}",
+        "nice -n 5 {}",
+        "timeout 5 {}",
+        "gtimeout 5 {}",
+        "env {}",
+        "env A=1 {}",
+        "env -i {}",
+        "/usr/bin/env {}",
+        "env -S '{}'",
+        "env -S'{}'",
+        "env -i -S '{}'",
+        "env -vS '{}'",
+        "env --split-string '{}'",
+        "env --split-string='{}'",
+        "env env -S '{}'",
+        "command env -S '{}'",
+        "command {}",
+        "builtin {}",
+        "exec {}",
+        "time {}",
+        "nohup {}",
+        "xcrun {}",
+        "coproc {}",
+        "chronic {}",
+        "watch {}",
+        "watch '{}'",
+        "stdbuf -o0 {}",
+        "setsid {}",
+        "flock f {}",
+        "flock f -c '{}'",
+        "flock -c '{}' f",
+        "su -c '{}'",
+        "su a -c '{}'",
+        "runuser a -c '{}'",
+        "script -c '{}' f",
+        "find . -exec {} ';'",
+        "find . -exec env -S '{}' ';'",
+        // A list, with the name of its tool in any spelling.
+        "ls | xargs {}",
+        "ls | xargs -n1 {}",
+        "ls | xargs -I% {}",
+        "ls | xargs -Itrue {}",
+        "ls | xargs -Iget {}",
+        "ls | /usr/bin/xargs {}",
+        "ls | sudo xargs {}",
+        "ls | env -S 'xargs {}'",
+        "ls | env -S 'x\"arg\"s {}'",
+        "ls | env -S '\"xargs\" -Itrue {}'",
+        "ls | env -i -S 'x\"a\"rgs -Iget {}'",
+        "ls | /usr/bin/env -S 'xarg\"s\" {}'",
+        "ls | env env -S 'x\"args\" {}'",
+        "ls | parallel {}",
+        "ls | parallel -I% {}",
+        "ls | parallel -Itrue {}",
+        "ls | env -S 'parallel {}'",
+        "ls | env -S 'para\"llel\" {}'",
+        "ls | env -S 'par\"all\"el -Iget {}'",
+        "ls | command env -S 'p\"arallel\" {}'",
+        "parallel {} ::: a",
+        "xargs {} <<< a",
+        // Texts that something else reads.
+        "sh -c '{}'",
+        "bash -lc '{}'",
+        "/bin/sh -c '{}'",
+        "sh -c 'sh -c \"{}\"'",
+        "sh -c 'ls; {}'",
+        "eval {}",
+        "eval '{}'",
+        "ssh h {}",
+        "ssh h '{}'",
+        "ssh g ssh h {}",
+        "ssh -p 22 h -- {}",
+        "sh <<E\n{}\nE",
+        "sh <<'E'\n{}\nE",
+        "sh <<< '{}'",
+        "bash -s <<E\nls\n{}\nE",
+        "echo '{}' | sh",
+        "printf '{}\\n' | bash",
+        "echo $({})",
+        "echo \"$({})\"",
+        "echo `{}`",
+        "X=$({})",
+        "cat <({})",
+        "ls >({})",
+        "cat <<E\n$({})\nE",
+        "cat <<E\n`{}`\nE",
+        "echo $(echo $({}))",
+        "git status $({})",
+        "for x in $({}); do ls; done",
+        // Texts that git runs.
+        "git rebase -x '{}'",
+        "git rebase --exec='{}' a",
+        "git submodule foreach '{}'",
+        "git submodule foreach {}",
+        "git bisect run {}",
+        "git -c user.name=x bisect run {}",
+        "GIT_PAGER='{}' git log",
+        "PAGER='{}' ls",
+        // Words before the call.
+        "A=1 {}",
+        "A= {}",
+        "PATH=. {}",
+        "if A=1 {}; then ls; fi",
+        "./{}",
+        "/usr/bin/{}",
+        "~/bin/{}",
+        "../{}",
+        "$IFS{}",
+        "${IFS}{}",
+    ];
+
+    /// chela#435: anything between the check and git can change the words, take some of them for
+    /// itself or put a list among them, so no proof holds there: main's answer stays, a refusal.
+    #[test]
+    fn r435_a_git_call_behind_anything_proves_nothing() {
+        for form in WRAPPED {
+            // The form itself is no reason to refuse.
+            allowed(&[&form.replace("{}", "git clone u")]);
+            for run in DIRECT {
+                let wrapped = form.replace("{}", run);
+                denied(
+                    GIT_CREDENTIAL,
+                    &[
+                        &wrapped,
+                        &format!("{run}\n{wrapped}"),
+                        &format!("{wrapped}\n{run}"),
+                        &format!("{{ {run} && ls; }}\n{wrapped}\n{run}"),
+                    ],
+                );
+            }
+        }
+        // Every tool this crate knows to run the words after it. The others take the next word for
+        // something else (a script, a place, a time, a host) or open a terminal.
+        let named = format!(
+            "{} {STRING_LAUNCHERS} xcrun chronic eval busybox",
+            crate::AGENT_LAUNCHERS
+        );
+        let other = ["find", "timeout", "gtimeout", "tmux", "screen"];
+        for tool in named.split_ascii_whitespace() {
+            if is_shell(tool) || other.contains(&tool) {
+                continue;
+            }
+            for run in DIRECT {
+                for form in [
+                    format!("{tool} {run}"),
+                    format!("ls | {tool} {run}"),
+                    format!("{run}; {tool} {run}"),
+                ] {
+                    assert!(class(&form).is_some(), "{form}");
+                }
+            }
+        }
+    }
+
+    /// chela#435: `GIT` runs git too where file names have no case; it is not the word `git`.
+    #[test]
+    fn r435_only_the_word_git_makes_a_direct_call() {
+        for name in [
+            "GIT", "Git", "G\"I\"T", "\\git", "'git'", "g\"i\"t", "$'git'", "\"\"git",
+        ] {
+            for run in DIRECT {
+                let odd = run.replacen("git", name, 1);
+                denied(
+                    GIT_CREDENTIAL,
+                    &[
+                        &odd,
+                        &format!("ls; {odd}"),
+                        &format!("{run}; {odd}"),
+                        &format!("{odd}; {run}"),
+                    ],
+                );
+                if simple_syntax(name) {
+                    allowed(&[&format!("echo {name}; {run} {name}")]);
+                }
+            }
+        }
+    }
+
+    /// chela#435: a word of a proof is one the shell leaves alone.
+    #[test]
+    fn r435_characters_that_stand_for_themselves() {
+        denied(
+            GIT_CREDENTIAL,
+            &[
+                "git send-email --smtp-debug '1 a.patch'",
+                "git send-email --smtp-debug '1;a.patch'",
+                "git send-email --smtp-debug \"1'a.patch'\"",
+                "git config --default '' --get http.sslVerify false",
+                "git config --default 'a --add' --get http.sslVerify false",
+                "git${IFS}clone -c http.sslVerify=true u",
+                "git clone$IFS-c http.sslVerify=true u",
+            ],
+        );
+        for c in "'\"\\!#$&()*;<>?[]^`{|} \t\n".chars() {
+            assert!(!as_typed(&format!("1{c}a")), "{c:?}");
+        }
+    }
+
+    /// chela#435: a look-up that starts with the action is main's to allow, wherever it stands;
+    /// one that is taken back is refused there too.
+    #[test]
+    fn r435_a_look_up_that_starts_with_the_action_behind_a_launcher() {
+        for form in ["sudo {}", "ssh h {}", "sh -c '{}'", "ls | xargs -n1 {}"] {
+            let with = |tail: &str| form.replace("{}", &format!("git config {tail}"));
+            allowed(&[&with("--get http.sslVerify false")]);
+            for tail in ["--get --no-get", "--get --add", "--get-all --global --add"] {
+                denied(
+                    GIT_CREDENTIAL,
+                    &[&with(&format!("{tail} http.sslVerify false"))],
+                );
+            }
+        }
+    }
+
+    /// chela#435: many words after the command a launcher runs are priced as the frozen reader
+    /// may read them: it takes an option's value for a command too, and then walks the rest once
+    /// for each word. So some long honest commands stay refused: before that reader runs, for it
+    /// would take seconds to minutes on the first ones.
+    #[test]
+    fn r435_many_words_after_the_command_a_launcher_runs() {
+        let refused = |command: &str| {
+            let started = std::time::Instant::now();
+            denied(UNPARSABLE, &[command]);
+            let took = started.elapsed();
+            assert!(took.as_millis() < 2_000, "{took:?}: {}", &command[..40]);
+        };
+        for run in [
+            "sudo -u eval su",
+            "sudo --user eval su",
+            "sudo -g eval ssh",
+            "nice -n eval busybox",
+            "xargs -I eval sudo",
+        ] {
+            for n in [2_200, 3_000, 16_000] {
+                refused(&format!("{run} {}", "A=1 ".repeat(n)));
+            }
+        }
+        let options = "-I inc ".repeat(750);
+        for (run, word) in [
+            ("xcrun clang", "-c"),
+            ("xcrun -sdk macosx clang", "-c"),
+            ("nice clang", "src/SIFSON.c"),
+        ] {
+            refused(&format!("{run} {options}{word} {options}a.c"));
+        }
+    }
+
+    /// chela#435: Perl takes the word after the debug option for its level only when it is a
+    /// number, however it is written.
+    #[test]
+    fn r435_the_debug_level_of_send_email_is_a_number() {
+        for level in [
+            "1", "+1", "-1", "01", "0_1", "_1", "+_0_2", "1_", "$'1\\n'", "'1\n'", "20",
+        ] {
+            denied(
+                GIT_CREDENTIAL,
+                &[
+                    &format!("git send-email --smtp-debug {level} a.patch"),
+                    &format!("git send-email --smtp-debug={level} a.patch"),
+                    &format!("git send-email -smtp-d {level}"),
+                ],
+            );
+        }
+        for level in ["1$X", "1$(ls)", "1*", "1{,a}", "1[a]", "1?"] {
+            denied(
+                GIT_CREDENTIAL,
+                &[&format!("git send-email --smtp-debug {level} a.patch")],
+            );
+        }
+        for word in [
+            "2024-fix.patch",
+            "0001-fix.patch",
+            "1.patch",
+            "+1x",
+            "7/a",
+            "0",
+            "-0",
+            "_",
+        ] {
+            allowed(&[&format!("git send-email --smtp-debug {word}")]);
+        }
+        denied(
+            GIT_CREDENTIAL,
+            &[
+                "git send-email --smtp-debug 2024-fix.patch --smtp-debug 1",
+                "git send-email --smtp-debug=2 2024-fix.patch",
+                "git send-email --smtp-debug=2024-fix.patch",
+                "git send-email --smtp-d=1x a.patch",
+            ],
+        );
+        denied(
+            CREDENTIAL_FILE,
+            &["git send-email --smtp-debug 2024-fix.patch <~/.git-credentials"],
+        );
+    }
+
+    /// chela#435: the options of an `xargs` or `parallel` are looked up once, not for each list:
+    /// many options with many lists cost about what each costs alone, not their product.
+    #[test]
+    fn r435_list_options_are_looked_up_once() {
+        for run in ["xargs", "parallel"] {
+            let time = |options: usize, lists: usize| {
+                let (options, lists) = ("t".repeat(options), "<<< a <<< b ".repeat(lists));
+                let cmd = format!("{run} -{options} echo {lists}");
+                let timer = || {
+                    let started = std::time::Instant::now();
+                    std::hint::black_box(head_class(&cmd));
+                    started.elapsed()
+                };
+                scale_budget::best_of_bounded(timer, 3, scale_budget::HANG_BOUND)
+            };
+            let (alone, both) = (time(24_000, 1) + time(1, 2_000), time(24_000, 2_000));
+            assert!(both < alone * 5, "{run}: {both:?}, alone {alone:?}");
+        }
     }
 }
