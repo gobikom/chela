@@ -1212,10 +1212,11 @@ nothing and exits 1. A `dispatch` block and an
 and a task blocked at another point by then is the same refusal (`the request changed`). The flags
 are refused on `deny` and `cancel`, and a value of another shape is a usage error. Repeating them after the same request was approved answers
 `already re-queued`; there `--expect-sha` is also compared with the digest of the recorded
-allow, and another digest is the refusal. The answer to a repeated approve depends on when it
-runs: `already re-queued` (exit 0) while the task waits in the queue after the approval, also when
-another command queued it at the same moment, and a line with exit 1 once a worker has taken
-the task or it has moved on to another request.
+allow, and another digest is the refusal. The answer to a repeated approve with `--expect-request`
+depends on when it runs: `already re-queued` (exit 0) while the task waits in the queue after the
+approval, also when another command queued it at the same moment, and a line with exit 1 while a
+worker has the task, after it finished, or when it is blocked on another request. Without the
+flags, a task blocked on another request has that new request approved.
 
 `chela tasks cancel <id>` recovers a task stuck in a non-terminal state. It records one
 `X -> cancelled` ledger transition with its event (actor `human:<actor>`, defaulting as for
