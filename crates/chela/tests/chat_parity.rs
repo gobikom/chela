@@ -1,0 +1,753 @@
+//! chela#609: one table of the chat commands, run against the shipped binary in both
+//! interactive loops.
+//!
+//! - plain: `chela --interactive --output-format stream-json` (typed lines)
+//! - framed: `chela --interactive --input-format stream-json --approval-channel` (signed
+//!   frames; what a client that answers approvals has to use)
+//!
+//! [`ROWS`] records what each loop does TODAY. A framed [`Seen::Gap`] is a known gap, not
+//! a wish: the probe sends the frame a client would use and sees it refused, then sends the
+//! same text as a prompt and sees it reach the model as plain text. The PR that closes a gap
+//! with that frame makes its row observe something else, so the test fails until that PR
+//! flips the row. A gap closed with another frame is still refused here as `malformed`:
+//! [`frame_kinds_are_all_in_the_table`] stops building when a frame kind is added, and the
+//! row's `frame` must then become the real one.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+#[allow(dead_code)]
+mod common;
+
+use chela_transport::session_spool::input::{
+    parse_auth_init_line, sign_frame, FrameKind, SessionKey,
+};
+use serde_json::{json, Value};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Loop {
+    Plain,
+    Framed,
+}
+
+/// What a probe saw a loop do.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Seen {
+    /// The feature worked: the row's evidence was observed.
+    Works,
+    /// Framed only: the frame is refused as `malformed`, and the typed text is a prompt.
+    Gap,
+}
+
+/// Where a command's effect shows.
+#[derive(Clone, Copy)]
+enum Evidence {
+    /// A `command_reply` event for this command, with a line that contains the text.
+    Reply(&'static str, &'static str),
+    /// A stderr line that contains the text.
+    Stderr(&'static str),
+    /// An event of this type whose JSON contains the text.
+    Event(&'static str, &'static str),
+    /// A provider request that contains the text.
+    Request(&'static str),
+}
+
+/// What happens before the command is given.
+#[derive(Clone, Copy)]
+enum Setup {
+    Idle,
+    /// Three finished turns, so there is history to compact.
+    ThreeTurns,
+    /// A task with a goal, stopped by a billing error.
+    FailedTask,
+    /// A turn is waiting for the model, whose answer (a tool call, so one more step
+    /// follows) comes after the command was given.
+    TurnRunning,
+}
+
+enum Probe {
+    Command {
+        setup: Setup,
+        /// What the user types.
+        line: &'static str,
+        /// The framed loop's own way to ask for it.
+        frame: fn() -> Value,
+        plain: Evidence,
+        framed: Evidence,
+    },
+}
+
+struct Row {
+    name: &'static str,
+    probe: Probe,
+    plain: Seen,
+    framed: Seen,
+}
+
+/// The planned frame for a slash command; the framed loop knows no such type yet.
+fn command_frame(name: &str, args: &str) -> Value {
+    json!({"type": "command", "name": name, "args": args})
+}
+
+/// A command row whose evidence is the same in both loops, and a gap in the framed one.
+const fn gap(
+    name: &'static str,
+    setup: Setup,
+    line: &'static str,
+    frame: fn() -> Value,
+    evidence: Evidence,
+) -> Row {
+    Row {
+        name,
+        probe: Probe::Command {
+            setup,
+            line,
+            frame,
+            plain: evidence,
+            framed: evidence,
+        },
+        plain: Seen::Works,
+        framed: Seen::Gap,
+    }
+}
+
+const ROWS: &[Row] = &[
+    gap(
+        "/status",
+        Setup::Idle,
+        "/status",
+        || command_frame("status", ""),
+        Evidence::Reply("status", "claude-opus-5"),
+    ),
+    gap(
+        "/bg",
+        Setup::Idle,
+        "/bg",
+        || command_frame("bg", ""),
+        Evidence::Reply("bg", "Background: nothing running"),
+    ),
+    gap(
+        "/skills",
+        Setup::Idle,
+        "/skills",
+        || command_frame("skills", ""),
+        Evidence::Reply("skills", "No skills discovered."),
+    ),
+    gap(
+        "/skills <prefix>",
+        Setup::Idle,
+        "/skills zzz",
+        || command_frame("skills", "zzz"),
+        Evidence::Reply("skills", "No skills matching \"zzz\"."),
+    ),
+    gap(
+        "/model",
+        Setup::Idle,
+        "/model",
+        || command_frame("model", ""),
+        Evidence::Reply("model", "Current: claude-opus-5"),
+    ),
+    gap(
+        "/model --list",
+        Setup::Idle,
+        "/model --list",
+        || command_frame("model", "--list"),
+        Evidence::Reply("model", "claude-opus-5 [active]"),
+    ),
+    // The one command the framed loop has: its own `set_model` frame.
+    Row {
+        name: "/model <name>",
+        probe: Probe::Command {
+            setup: Setup::Idle,
+            line: "/model claude-sonnet-5",
+            frame: || json!({"type": "set_model", "model": "claude-sonnet-5"}),
+            plain: Evidence::Event("model_switch", "claude-sonnet-5"),
+            framed: Evidence::Event("model_switch_result", "\"code\":\"switched\""),
+        },
+        plain: Seen::Works,
+        framed: Seen::Works,
+    },
+    gap(
+        "/tasks",
+        Setup::Idle,
+        "/tasks bogus",
+        || command_frame("tasks", "bogus"),
+        Evidence::Reply("tasks", "unknown tasks command"),
+    ),
+    gap(
+        "/orchestrate",
+        Setup::Idle,
+        "/orchestrate status",
+        || command_frame("orchestrate", "status"),
+        Evidence::Reply("orchestrate", "no batch was started by this session"),
+    ),
+    gap(
+        "/retry",
+        Setup::FailedTask,
+        "/retry",
+        || command_frame("retry", ""),
+        Evidence::Request("[RETRY]"),
+    ),
+    gap(
+        "/compact",
+        Setup::ThreeTurns,
+        "/compact keep the notes",
+        || command_frame("compact", "keep the notes"),
+        Evidence::Event("compact", ""),
+    ),
+    gap(
+        "/goal <text>",
+        Setup::Idle,
+        "/goal ship it",
+        || command_frame("goal", "ship it"),
+        Evidence::Stderr("[chela] goal set"),
+    ),
+    gap(
+        "/steer mid-turn",
+        Setup::TurnRunning,
+        "/steer fix X",
+        || json!({"type": "steer", "text": "fix X"}),
+        Evidence::Request("[The user is steering this turn]"),
+    ),
+];
+
+#[test]
+fn plain_loop_matches_the_table() {
+    check(Loop::Plain);
+}
+
+#[test]
+fn framed_loop_matches_the_table() {
+    check(Loop::Framed);
+}
+
+/// Never called: a new [`FrameKind`] breaks this match. Before adding it here, check whether
+/// it closes a gap in [`ROWS`], and if so give that row the new frame and flip it.
+#[allow(dead_code)]
+fn frame_kinds_are_all_in_the_table(kind: FrameKind) {
+    match kind {
+        // The one kind that is a row: `/model <name>`.
+        FrameKind::SetModel => {}
+        FrameKind::Prompt
+        | FrameKind::Interrupt
+        | FrameKind::ApprovalAnswer
+        | FrameKind::UserShell
+        | FrameKind::ReadFile
+        | FrameKind::ExternalEdit
+        | FrameKind::Share
+        | FrameKind::PlanDecision
+        | FrameKind::End
+        | FrameKind::AttachHello => {}
+    }
+}
+
+/// A row whose probe fails may wait the whole [`WAIT`], so after this many the rest is not
+/// run: the test then reports what moved well before a CI job's time limit.
+const FAILED_PROBES: usize = 3;
+
+/// Runs the rows, then fails once with all rows that moved.
+fn check(kind: Loop) {
+    let (mut moved, mut failed) = (Vec::new(), 0);
+    for row in ROWS {
+        if failed == FAILED_PROBES {
+            moved.push(format!("{}: not run", row.name));
+            continue;
+        }
+        let want = match kind {
+            Loop::Plain => row.plain,
+            Loop::Framed => row.framed,
+        };
+        // A probe that panics already printed its own report.
+        let seen = catch_unwind(AssertUnwindSafe(|| run(&row.probe, kind))).ok();
+        println!("{kind:?} | {} | {seen:?}", row.name);
+        failed += usize::from(seen.is_none());
+        if seen != Some(want) {
+            moved.push(format!("{}: table {want:?}, seen {seen:?}", row.name));
+        }
+    }
+    assert!(
+        moved.is_empty(),
+        "the {kind:?} loop no longer matches ROWS (None = the probe failed, see above). \
+         If a change closed a gap, flip its row:\n{}",
+        moved.join("\n")
+    );
+}
+
+fn run(probe: &Probe, kind: Loop) -> Seen {
+    match *probe {
+        Probe::Command {
+            setup,
+            line,
+            frame,
+            plain,
+            framed,
+        } => match kind {
+            Loop::Plain => command(kind, setup, line, frame, plain),
+            Loop::Framed => command(kind, setup, line, frame, framed),
+        },
+    }
+}
+
+// ---- probes ----
+
+fn command(kind: Loop, setup: Setup, line: &str, frame: fn() -> Value, evidence: Evidence) -> Seen {
+    let sandbox = Sandbox::new();
+    let gate = Gate::default();
+    let held = gate.clone();
+    let mock = Mock::start(move |_, n| {
+        let goal = || {
+            Reply::tool(
+                "set_task_goal",
+                &json!({"goal": "parity goal", "acceptance_criteria": [{"id": "ac1", "description": "pending"}]}),
+            )
+        };
+        match (setup, n) {
+            (Setup::FailedTask, 0) => goal(),
+            (Setup::FailedTask, 1) => Reply::out_of_credits(),
+            (Setup::TurnRunning, 0) => {
+                held.wait();
+                goal()
+            }
+            _ => Reply::text("ok"),
+        }
+    });
+    let mut chat = Chat::start(kind, &sandbox, &mock, &[]);
+    chat.wait_event("process_start", "");
+    match setup {
+        Setup::Idle => {}
+        Setup::ThreeTurns => {
+            for n in 1..=3 {
+                chat.say(&format!("seed {n}"));
+                chat.wait_turns(n);
+            }
+        }
+        Setup::FailedTask => {
+            chat.say("start the task");
+            chat.wait_turns(1);
+        }
+        Setup::TurnRunning => {
+            chat.say("run it");
+            chat.wait("the turn's request", |c| c.mock.bodies().len() == 1);
+        }
+    }
+    let seen = match kind {
+        Loop::Plain => {
+            chat.say(line);
+            if matches!(setup, Setup::TurnRunning) {
+                // The reader routed it while the turn still runs.
+                chat.wait_event("input_received", "\"disposition\":\"steer\"");
+                gate.open();
+            }
+            chat.wait_evidence(evidence);
+            Seen::Works
+        }
+        Loop::Framed => {
+            let id = chat.frame(frame());
+            let ack = chat.wait_ack(&id);
+            if ack["status"] == "rejected" {
+                assert_eq!(ack["reason"], "malformed", "an unknown frame type: {ack}");
+                // Not a command as typed text either: the model gets it as a prompt.
+                chat.say(line);
+                gate.open();
+                let as_prompt = json!(line).to_string();
+                chat.wait("the text as a prompt, or its effect", |c| {
+                    c.has(evidence) || c.mock.bodies().iter().any(|b| b.contains(&as_prompt))
+                });
+                assert!(!chat.has(evidence), "a gap row showed its evidence");
+                Seen::Gap
+            } else {
+                gate.open();
+                chat.wait_evidence(evidence);
+                Seen::Works
+            }
+        }
+    };
+    chat.finish();
+    seen
+}
+
+// ---- harness ----
+
+/// A backstop for an expected event, not a pacing (see `EVENT_WAIT` in approval_e2e.rs).
+const WAIT: Duration = Duration::from_secs(120);
+/// A fixed, test-only session key (32 bytes of 0x07, base64).
+const KEY_B64: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+
+/// Holds a mock reply until the test opens it, so the order of events is decided by the
+/// test and not by timing.
+#[derive(Clone, Default)]
+struct Gate(Arc<AtomicBool>);
+
+impl Gate {
+    fn open(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Bounded: a failed test leaves no thread waiting for good.
+    fn wait(&self) {
+        let limit = Instant::now() + WAIT;
+        while !self.0.load(Ordering::SeqCst) && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+struct Sandbox(tempfile::TempDir);
+
+impl Sandbox {
+    fn new() -> Self {
+        let root = tempfile::tempdir().expect("tempdir");
+        for dir in ["home", "chela-home", "tmp", "ws"] {
+            std::fs::create_dir_all(root.path().join(dir)).expect("sandbox");
+        }
+        Self(root)
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        let root: &Path = self.0.path();
+        root.canonicalize().expect("root").join(rel)
+    }
+}
+
+/// One running chela and everything it wrote so far.
+struct Chat<'a> {
+    kind: Loop,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    events: Arc<Mutex<Vec<Value>>>,
+    stderr: Arc<Mutex<String>>,
+    readers: Vec<JoinHandle<()>>,
+    mock: &'a Mock,
+    key: SessionKey,
+    n: u64,
+}
+
+impl<'a> Chat<'a> {
+    fn start(kind: Loop, sandbox: &Sandbox, mock: &'a Mock, args: &[&str]) -> Self {
+        let mut cmd = Command::new(common::chela_bin(kind == Loop::Framed));
+        cmd.arg("--interactive");
+        cmd.args(match kind {
+            Loop::Plain => &["--output-format", "stream-json"][..],
+            Loop::Framed => &["--input-format", "stream-json", "--approval-channel"][..],
+        });
+        let mut child = cmd
+            .args(args)
+            .current_dir(sandbox.path("ws"))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", sandbox.path("home"))
+            .env("CHELA_HOME", sandbox.path("chela-home"))
+            .env("CLAUDE_CONFIG_HOME", sandbox.path("no-claude-store"))
+            .env("TMPDIR", sandbox.path("tmp"))
+            .env("CHELA_MODEL", "claude-opus-5")
+            // Plain loop only: `input_received` tells when the reader took a `/steer`.
+            .env("CHELA_INPUT_EVENTS", "1")
+            .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+            .env("ANTHROPIC_BASE_URL", &mock.url)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn chela");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let stdout = BufReader::new(child.stdout.take().expect("stdout"));
+        let sink = events.clone();
+        let out_reader = std::thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                if let Ok(event) = serde_json::from_str(&line) {
+                    sink.lock().expect("events").push(event);
+                }
+            }
+        });
+        let mut pipe = child.stderr.take().expect("stderr");
+        let sink = stderr.clone();
+        let err_reader = std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+                let text = String::from_utf8_lossy(&chunk[..n]);
+                sink.lock().expect("stderr").push_str(&text);
+            }
+        });
+        let auth = json!({"type": "auth_init", "key": KEY_B64}).to_string();
+        let mut chat = Self {
+            kind,
+            stdin: child.stdin.take(),
+            child,
+            events,
+            stderr,
+            readers: vec![out_reader, err_reader],
+            mock,
+            key: parse_auth_init_line(&auth).expect("key"),
+            n: 0,
+        };
+        if kind == Loop::Framed {
+            // A start that is refused may have closed the pipe already.
+            let _ = chat.write_line(&auth);
+        }
+        chat
+    }
+
+    fn write_line(&mut self, line: &str) -> std::io::Result<()> {
+        writeln!(self.stdin.as_mut().expect("stdin open"), "{line}")
+    }
+
+    /// What a user types: a line, or a `prompt` frame that the loop accepts.
+    fn say(&mut self, text: &str) {
+        match self.kind {
+            Loop::Plain => self.write_line(text).expect("line"),
+            Loop::Framed => {
+                let id = self.frame(json!({"type": "prompt", "text": text}));
+                let ack = self.wait_ack(&id);
+                assert_ne!(ack["status"], "rejected", "prompt {text:?}: {ack}");
+            }
+        }
+    }
+
+    /// Signs and sends a frame; returns its id.
+    fn frame(&mut self, frame: Value) -> String {
+        let (id, sent) = self.try_frame(frame);
+        sent.expect("frame");
+        id
+    }
+
+    fn try_frame(&mut self, mut frame: Value) -> (String, std::io::Result<()>) {
+        self.n += 1;
+        let id = format!("f{}", self.n);
+        frame["id"] = json!(id);
+        frame["epoch"] = json!(0);
+        frame["n"] = json!(self.n);
+        let line = sign_frame(&self.key, &frame).to_string();
+        let sent = self.write_line(&line);
+        (id, sent)
+    }
+
+    fn wait_ack(&mut self, id: &str) -> Value {
+        let find = |c: &Self| {
+            c.events()
+                .into_iter()
+                .find(|e| e["type"] == "input_ack" && e["input_id"] == id)
+        };
+        self.wait("an input_ack", |c| find(c).is_some());
+        find(self).expect("just seen")
+    }
+
+    fn events(&self) -> Vec<Value> {
+        self.events.lock().expect("events").clone()
+    }
+
+    fn has(&self, evidence: Evidence) -> bool {
+        let event = |kind: &str, text: &str| {
+            self.events()
+                .iter()
+                .any(|e| e["type"] == kind && e.to_string().contains(text))
+        };
+        match evidence {
+            Evidence::Reply(command, text) => self.events().iter().any(|e| {
+                e["type"] == "command_reply"
+                    && e["command"] == command
+                    && e["lines"].as_array().is_some_and(|lines| {
+                        lines
+                            .iter()
+                            .any(|l| l.as_str().is_some_and(|l| l.contains(text)))
+                    })
+            }),
+            Evidence::Stderr(text) => self.stderr.lock().expect("stderr").contains(text),
+            Evidence::Event(kind, text) => event(kind, text),
+            Evidence::Request(text) => self.mock.bodies().iter().any(|b| b.contains(text)),
+        }
+    }
+
+    fn wait_evidence(&mut self, evidence: Evidence) {
+        self.wait("the row's evidence", |c| c.has(evidence));
+    }
+
+    fn wait_event(&mut self, kind: &'static str, text: &'static str) {
+        self.wait(kind, |c| c.has(Evidence::Event(kind, text)));
+    }
+
+    /// Until `n` turns have ended.
+    fn wait_turns(&mut self, n: usize) {
+        self.wait("a turn_end", |c| {
+            c.events()
+                .iter()
+                .filter(|e| e["type"] == "turn_end")
+                .count()
+                >= n
+        });
+    }
+
+    fn wait(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        assert!(self.poll(WAIT, done), "never saw {what}; {}", self.report());
+    }
+
+    /// Whether `done` became true in time. Gives up early when chela has exited and all it
+    /// wrote was read.
+    fn poll(&mut self, limit: Duration, done: impl Fn(&Self) -> bool) -> bool {
+        let deadline = Instant::now() + limit;
+        loop {
+            let over = Instant::now() >= deadline
+                || (self.exit_code().is_some() && self.readers.iter().all(|r| r.is_finished()));
+            if done(self) {
+                return true;
+            }
+            if over {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn exit_code(&mut self) -> Option<i32> {
+        let status = self.child.try_wait().expect("try_wait")?;
+        Some(status.code().unwrap_or(-1))
+    }
+
+    fn report(&self) -> String {
+        format!(
+            "events {:#?}\n--- stderr ---\n{}",
+            self.events(),
+            self.stderr.lock().expect("stderr")
+        )
+    }
+
+    /// Ends the session the way a client does, and expects a clean exit.
+    fn finish(mut self) {
+        if self.kind == Loop::Framed {
+            self.frame(json!({"type": "end"}));
+        }
+        self.stdin.take();
+        self.poll(WAIT, |_| false);
+        assert_eq!(self.exit_code(), Some(0), "{}", self.report());
+    }
+}
+
+impl Drop for Chat<'_> {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+struct Reply {
+    status: &'static str,
+    body: String,
+}
+
+impl Reply {
+    fn sse(block: &Value, delta: &Value, stop: &str) -> Self {
+        let body = [
+            json!({"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant", "content": [], "model": "mock", "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 5, "output_tokens": 1}}}),
+            json!({"type": "content_block_start", "index": 0, "content_block": block}),
+            json!({"type": "content_block_delta", "index": 0, "delta": delta}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": null}, "usage": {"input_tokens": 5, "output_tokens": 2}}),
+            json!({"type": "message_stop"}),
+        ]
+        .iter()
+        .map(|data| format!("event: {}\ndata: {data}\n\n", data["type"].as_str().expect("type")))
+        .collect();
+        Self {
+            status: "200 OK",
+            body,
+        }
+    }
+
+    fn text(text: &str) -> Self {
+        Self::sse(
+            &json!({"type": "text", "text": ""}),
+            &json!({"type": "text_delta", "text": text}),
+            "end_turn",
+        )
+    }
+
+    fn tool(name: &str, input: &Value) -> Self {
+        Self::sse(
+            &json!({"type": "tool_use", "id": format!("toolu_{name}"), "name": name, "input": {}}),
+            &json!({"type": "input_json_delta", "partial_json": input.to_string()}),
+            "tool_use",
+        )
+    }
+
+    fn out_of_credits() -> Self {
+        Self {
+            status: "400 Bad Request",
+            body: json!({"type": "error", "error": {"type": "invalid_request_error", "message": "Your credit balance is too low to access the Anthropic API."}}).to_string(),
+        }
+    }
+}
+
+/// A loopback Anthropic mock: `script(body, n)` answers request number `n` (from 0).
+struct Mock {
+    url: String,
+    bodies: Arc<Mutex<Vec<String>>>,
+}
+
+impl Mock {
+    fn start(script: impl Fn(&str, usize) -> Reply + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let bodies: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (sink, script) = (bodies.clone(), Arc::new(script));
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().map_while(Result::ok) {
+                let (sink, script) = (sink.clone(), script.clone());
+                std::thread::spawn(move || {
+                    let Some(body) = read_request(&mut stream) else {
+                        return;
+                    };
+                    let n = {
+                        let mut bodies = sink.lock().expect("bodies");
+                        bodies.push(body.clone());
+                        bodies.len() - 1
+                    };
+                    let reply = script(&body, n);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {}\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        reply.status,
+                        reply.body.len(),
+                        reply.body
+                    );
+                });
+            }
+        });
+        Self { url, bodies }
+    }
+
+    fn bodies(&self) -> Vec<String> {
+        self.bodies.lock().expect("bodies").clone()
+    }
+}
+
+fn read_request(stream: &mut TcpStream) -> Option<String> {
+    let mut reader = BufReader::new(stream);
+    let mut len = 0;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        if line.trim().is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                len = value.trim().parse().ok()?;
+            }
+        }
+    }
+    let mut body = vec![0; len];
+    reader.read_exact(&mut body).ok()?;
+    Some(String::from_utf8_lossy(&body).into_owned())
+}
