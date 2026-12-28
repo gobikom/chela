@@ -3649,7 +3649,7 @@ pub fn scrub_one_line(text: &str) -> String {
         // and the credentials read on the text without what shows nothing (joiners, terminal
         // sequences: [`HIDDEN`]). Each is placed on its own: alignment reads the ends of the spans it
         // places, so one set never moves where another lands.
-        let split = extras().then(|| hidden_split_spans(text));
+        let split = extras().then(|| hidden_split_spans(&hidden_views(text)));
         for extra in [block_extra_spans(text), split.unwrap_or_default()] {
             spans.extend(place_by_alignment(text, &floor, extra));
         }
@@ -3727,32 +3727,38 @@ pub fn hidden_views(text: &str) -> Vec<(String, Vec<usize>)> {
         (view, at)
     };
     let gaps: Vec<_> = hid.find_iter(text).map(|m| m.range()).collect();
-    let mut views = vec![
-        view(|c| !is_joiner(c), Vec::new()),
-        view(shown, Vec::new()),
-        view(shown, gaps),
-    ];
-    views.truncate(if reads_hidden() { 3 } else { 1 });
+    // Only what can differ is built: this runs on every text shown.
+    let mut views = Vec::new();
+    if text.contains(is_joiner) {
+        views.push(view(|c| !is_joiner(c), Vec::new()));
+    }
+    if reads_hidden() {
+        views.push(view(shown, Vec::new()));
+        if !gaps.is_empty() {
+            views.push(view(shown, gaps));
+        }
+    }
     // Each leaves out all the one before it does: the same length is the same text.
     views.dedup_by_key(|(view, _)| view.len());
     views.retain(|(view, _)| view.len() < text.len());
     views
 }
 
-/// chela#541 item 6, chela#601: the credential spans of the [`hidden_views`] of `text`, as
-/// ranges of `text`: a value or a key something hidden splits. They only join the spans found
-/// on `text` itself.
+/// chela#541 item 6, chela#601: the credential spans of `views`, the [`hidden_views`] of a
+/// text, as ranges of that text: a value or a key something hidden splits. They only join the
+/// spans found on the text itself.
 #[must_use]
-pub fn hidden_split_spans(text: &str) -> Vec<Span> {
-    let on = |(view, at): (String, Vec<usize>)| {
-        let spans = pattern_spans(&view).into_iter();
+pub fn hidden_split_spans(views: &[(String, Vec<usize>)]) -> Vec<Span> {
+    let mut found = Vec::new();
+    for (view, at) in views {
+        let spans = pattern_spans(view).into_iter();
         let spans = spans.filter(|s| s.range.start < s.range.end);
-        spans.map(move |s| Span {
+        found.extend(spans.map(|s| Span {
             range: at[s.range.start]..at[s.range.end - 1] + 1,
             ..s
-        })
-    };
-    hidden_views(text).into_iter().flat_map(on).collect()
+        }));
+    }
+    found
 }
 
 /// The spans of the [`PATTERNS`] only [`Rules::New`] reads (a Google API key, a glued JWT), on

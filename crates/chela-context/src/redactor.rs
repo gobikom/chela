@@ -1075,9 +1075,10 @@ impl SecretRedactor {
             return Vec::new();
         }
         let on = |text: &str| {
-            let mut spans = hidden_split_spans(text);
-            for (view, at) in hidden_views(text) {
-                spans.extend(self.known_on_fold(&view, &at, |c| is_break(c) || joined_keeps(c)));
+            let views = hidden_views(text);
+            let mut spans = hidden_split_spans(&views);
+            for (view, at) in &views {
+                spans.extend(self.known_on_fold(view, at, |c| is_break(c) || joined_keeps(c)));
             }
             spans
         };
@@ -4659,7 +4660,8 @@ mod tests {
 
     /// I2 (round 2): the cut at an invisible char bisects and is budgeted, so text of short
     /// tokens split by NULs costs about what main's rules cost (821b1cd0 re-ran the matcher
-    /// up to 64 times a span: ~360x).
+    /// up to 64 times a span: ~360x). chela#601 reads this text once more without its hidden
+    /// characters: about 6x to 7x here, up to 8x on a busy machine, so the bound is 12.
     #[test]
     fn fold_cut_work_is_bounded() {
         let r = SecretRedactor::new(&HashMap::new());
@@ -4679,7 +4681,7 @@ mod tests {
                 || {
                     std::hint::black_box(only_rules(Only::Main, || sink(&text)));
                 },
-                8.0,
+                12.0,
                 std::time::Duration::from_secs(30),
             );
             assert!(verdict.is_ok(), "{name}: {verdict:?}");
