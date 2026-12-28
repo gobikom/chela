@@ -1568,9 +1568,8 @@ mod tests {
     #[test]
     fn a_request_build_error_names_no_body_cause() {
         let map = std::collections::HashMap::from([((1, 2), 3)]);
-        let request = reqwest::Client::new()
-            .post("http://127.0.0.1:9/")
-            .json(&map);
+        let client = chela_rpc::tls::client_builder().build().expect("client");
+        let request = client.post("http://127.0.0.1:9/").json(&map);
         let error = request.build().unwrap_err();
         assert!(error.is_builder(), "{error:?}");
         let text = ApiError::Http(error).to_string();
