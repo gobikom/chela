@@ -2817,8 +2817,13 @@ fn strip_mcp_prefix(name: &str) -> &str {
 /// chela#1378: the stderr line for a skill that failed to prepare, redacted with the
 /// executor's registered-secret display redactor. The skill name is model-supplied and
 /// can carry a registered value; this line goes to the terminal/log, so it must not.
+/// chela#541: one clean line too, since the name and the skill's path can hold escape codes.
 fn skill_prepare_failed_line(executor: &dyn ToolExecutor, error: &str) -> String {
-    executor.redact_display(&format!("[chela] skill prepare failed: {error}"))
+    let line = executor.redact_display(&format!("[chela] skill prepare failed: {error}"));
+    let redactor = executor.display_redactor();
+    redactor
+        .unwrap_or_else(|| chela_context::redactor::SecretRedactor::new(&Default::default()))
+        .one_line_safe(&line)
 }
 
 /// Map a skill tool invocation to a canonical phase name (chela#311).
@@ -26468,6 +26473,55 @@ mod subagent_batch_tests {
             super::skill_prepare_failed_line(&executor, "unknown skill: not-a-secret"),
             "[chela] skill prepare failed: unknown skill: not-a-secret"
         );
+    }
+
+    /// chela#541: the line is one line without terminal codes or hidden characters, with a
+    /// redactor and without one, and a value the codes split is still masked.
+    #[test]
+    fn skill_prepare_failed_line_is_one_clean_line() {
+        struct Plain;
+        impl ToolExecutor for Plain {
+            fn execute(&mut self, _tool: &str, _input: &str) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+        }
+        struct WithRedactor;
+        impl ToolExecutor for WithRedactor {
+            fn execute(&mut self, _tool: &str, _input: &str) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+            fn redact_display(&self, text: &str) -> String {
+                self.display_redactor()
+                    .expect("redactor")
+                    .redact_for_display(text)
+            }
+            fn display_redactor(&self) -> Option<chela_context::redactor::SecretRedactor> {
+                Some(chela_context::redactor::SecretRedactor::new(
+                    &std::collections::HashMap::from([(
+                        "MY_KEY".to_string(),
+                        "QaSyntheticBlueCedar7174".to_string(),
+                    )]),
+                ))
+            }
+        }
+        let error = "unknown skill: a\u{1b}]0;title\u{7}b\r\nc\u{9b}2Jd\u{202e}e\u{200b}f";
+        for executor in [&Plain as &dyn ToolExecutor, &WithRedactor] {
+            let line = super::skill_prepare_failed_line(executor, error);
+            assert!(
+                line.starts_with("[chela] skill prepare failed: unknown skill: a"),
+                "{line:?}"
+            );
+            assert!(
+                !line
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{200b}')),
+                "{line:?}"
+            );
+        }
+        let split = "unknown skill: QaSynthetic\u{200b}BlueCedar7174";
+        let line = super::skill_prepare_failed_line(&WithRedactor, split);
+        assert!(line.contains("[REDACTED:MY_KEY]"), "{line:?}");
+        assert!(!line.contains("BlueCedar"), "{line:?}");
     }
 }
 
