@@ -193,10 +193,13 @@ a NUL that a `printf` format writes as digits. In the other direction, some long
 commands stay refused: what they cost to read is over the work budget (a list of tens of kilobytes
 for a replace string in a shell script, or a command with hundreds of options behind `xcrun` or
 another launcher, sooner when a word holds `IFS`), or a launcher has more than 64 options of its
-own. So does a command with a word right before a redirection that shells read differently (two or
-more digits, a digit before `&>`, `{name}`): only `exec` and the end of a group or loop may have one.
-And so does a command where a backslash at a line end splits a redirection operator or the start of a
-substitution.
+own. So does a command with a word right before a redirection that shells may read differently: two
+or more digits, a digit before `&>`, and any word in braces (`{name}`, but also a brace list such as
+`{a,b}`). Some arithmetic in `((..))` that compares a number of two or more digits is refused with
+them. Only `exec`, the end of a group or loop, and a redirection with no command may have such a
+word. And so does a command where a backslash at a line end splits a redirection operator or the
+start of a substitution, where an operator stands right before a process substitution, or where `<<`
+stands in arithmetic outside `$((..))`, in a subscript or in `${..}`.
 
 ### 4.4 Display-only invariants (BUX-4, chela#567 #759)
 

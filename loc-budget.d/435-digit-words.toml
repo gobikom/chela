@@ -1,11 +1,15 @@
 # chela#435 (credential command check, loc_bump): the reader of shell text took every number right before a redirection
 # for a descriptor. The shells keep some of them as words. The check now drops a number only where every shell does,
 # lets it fill the place of a word that an operator waits for, and refuses a command where the shells do not agree and
-# something hangs on that word. It also refuses an operator that goes on over a joined line, and a word glued to the
-# sign that closes a descriptor. The lines of an unquoted heredoc body are joined before its end is looked for, and a
-# joined line that splits the start of a substitution or a quoted string is refused.
+# something hangs on that word. It also refuses an operator that goes on over a joined line, a word or a process
+# substitution glued to an operator where the shells do not agree, and a heredoc operator inside arithmetic or a
+# subscript, where it is a shift. The lines of an unquoted heredoc body are joined before its end is looked for, the
+# body is handed on without the backslashes and tabs that the shell takes out, joined lines in backticks vanish first,
+# and a joined line that splits the start of a substitution or a quoted string is refused.
 # The check runs before every bash call inside the policy chain, so it cannot move to an MCP server.
-# Measured with scripts/loc-gate.sh on main d95a3476 plus this change: chela-policy 12626 to 12697,
-# total 147521 to 147592.
+# Measured LOC (scripts/loc-gate.sh, main d95a3476 before, this change after): chela-policy 12626 before and 12745
+# after, all crates 147521 before and 147640 after.
+# Caps: chela-policy 12626 before and 12745 after, the total 147593 before and 147712 after. The measured total of this
+# change is above the old total cap, so the total has to rise too.
 [budgets]
-chela-policy = 71
+chela-policy = 119
