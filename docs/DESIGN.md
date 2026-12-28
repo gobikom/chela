@@ -187,7 +187,12 @@ files, functions, aliases, process substitution, earlier commands and the like) 
 Such a route is a documented limit, not a defect of this check, and is not closed one at a time.
 Known limits of the direct routes: of `xargs` and `parallel`, a replace string behind another
 launcher, `parallel`'s long or computed replacement strings and its header, table and separator
-options, two counts together, and a list several commands write in a group.
+options, a source of `parallel` that is standard input next to sources on the command line, a
+source that holds only blanks, two counts together, a list several commands write in a group, and
+a NUL that a `printf` format writes as digits. In the other direction, some long but honest
+commands stay refused: what they cost to read is over the work budget (a list of tens of kilobytes
+for a replace string in a shell script, or a command with hundreds of options behind `xcrun` or
+another launcher, sooner when a word holds `IFS`), or a launcher has more than 64 options of its own.
 
 ### 4.4 Display-only invariants (BUX-4, chela#567 #759)
 
