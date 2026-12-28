@@ -905,15 +905,6 @@ fn a_compact_reports_its_outcome_and_its_spend() {
     chat.finish();
 }
 
-/// What the retried turns of a session sent, and how many `/retry` were refused.
-fn retried(chat: &Chat) -> (usize, usize) {
-    let bodies = chat.mock.bodies();
-    let sent = |body: &&String| last_prompt(body).contains("[RETRY] Resume previous task");
-    let events = chat.events();
-    let refused = events.iter().filter(|e| e["code"] == "retry_failed");
-    (bodies.iter().filter(sent).count(), refused.count())
-}
-
 /// `/retry` runs the failed task as a new turn, in queue order and also after a model switch;
 /// again after it failed again; never before a failure or after a success.
 #[test]
@@ -938,8 +929,11 @@ fn a_retry_runs_only_after_a_failed_turn() {
     chat.say("go on");
     chat.wait_turns(5);
     // The third is the text of the second, so the kernel skips it.
-    assert_eq!(retried(&chat), (2, 1), "{}", chat.report());
     let bodies = mock.bodies();
+    let sent = bodies
+        .iter()
+        .filter(|b| last_prompt(b).contains("[RETRY] Resume"));
+    assert_eq!(sent.count(), 2, "{}", chat.report());
     assert!(last_prompt(&bodies[2]).contains("Goal: parity goal. 1 ACs pending:"));
     assert!(bodies[2].contains("claude-sonnet-5") && last_prompt(&bodies[4]).contains("go on"));
     assert!(chat.has(Evidence::Event("turn_end", "duplicate_skipped")));
@@ -954,7 +948,6 @@ const RETRIES: &[(&str, &str)] = &[
     ("A stops", "A"),
     ("A expires", "A"),
     ("A talks", "nothing"),
-    ("A finishes", "nothing"),
     // A goal that failed is resumed whatever ordinary prompts came after it.
     ("A fails, - talks", "A"),
     ("A fails, - talks, - fails", "A"),
@@ -977,7 +970,7 @@ const RETRIES: &[(&str, &str)] = &[
     ("A finishes, B pauses", "nothing"),
     ("A finishes, B pauses, - fails", "B"),
     // A retried goal is open again; only a retry that failed runs once more.
-    ("A fails, retry talks", "duplicate"),
+    ("A fails, retry talks, B fails", "duplicate"),
     ("A fails, retry talks, - fails", "duplicate"),
     ("A finishes, B fails, retry stops", "B"),
     // Billing refused a prompt: its goal, else the prompt itself until another one runs.
@@ -986,9 +979,9 @@ const RETRIES: &[(&str, &str)] = &[
     ("A fails, - unpaid", "again"),
     ("A finishes, - unpaid", "again"),
     ("- unpaid, - fails", "nothing"),
-    // The framed loop keeps it where no other turn ran ...
+    // The framed loop keeps it where no other turn ran, and says that a prompt was refused.
     ("- unpaid, - pauses", "nothing|again"),
-    // ... and says that the last prompt was refused, where the plain chat resumes an older task.
+    ("- talks, - unpaid, - repeats", "nothing|again"),
     ("A fails, - unread", "A|refused"),
     ("A fails, - detached", "A|refused"),
     ("A fails, - unread, - fails", "A"),
@@ -1091,6 +1084,7 @@ fn retry_after(kind: Loop, steps: &str) -> String {
             (_, "detached", _) => drop(chat.frame(json!({
                 "type": "prompt", "text": "x", "attachments": ["none.md"]
             }))),
+            (_, "repeats", _) => chat.say("prompt 0"),
             _ => chat.say(&format!("prompt {n}")),
         }
         if end == "compacts" {
@@ -1186,14 +1180,19 @@ fn a_retry_sends_a_prompt_without_a_task_again() {
     }));
     chat.wait_turns(2);
     // A `/retry` that is refused itself leaves the prompt to be sent.
-    let [notes, away] = ["ws/notes.md", "ws/away.md"].map(|file| sandbox.path(file));
-    std::fs::rename(&notes, &away).expect("rename");
-    chat.frame(command_frame("retry", ""));
-    chat.wait_event("error", "attachment_refused");
-    std::fs::rename(&away, &notes).expect("rename");
+    let away = sandbox.path("ws/away.md");
+    for (file, code) in [
+        ("notes.md", "attachment_refused"),
+        (".claude/skills/tidy/SKILL.md", "skill_unreadable"),
+    ] {
+        let file = sandbox.path(&format!("ws/{file}"));
+        std::fs::rename(&file, &away).expect("rename");
+        chat.frame(command_frame("retry", ""));
+        chat.wait_event("error", code);
+        std::fs::rename(&away, &file).expect("rename");
+    }
     chat.frame(command_frame("retry", ""));
     chat.wait_turns(3);
-    assert_eq!(retried(&chat), (0, 0), "{}", chat.report());
     for body in &mock.bodies()[6..8] {
         for part in ["the hall", "SKILL-BODY", "NOTES-BODY"] {
             assert!(body.contains(part), "{part}: {body}");

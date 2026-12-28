@@ -20,7 +20,6 @@ pub(crate) fn last_retryable<'a>(
         .find_map(|(outcome, state)| Some((outcome, state?.clone())))
 }
 
-/// The prompt that resumes such a task.
 pub(crate) fn resume_prompt(outcome: TaskOutcome, ts: &TaskState) -> String {
     let pending: Vec<_> = ts
         .acceptance_criteria
@@ -57,7 +56,6 @@ pub(crate) fn ended_task_outcome<C: ApiClient, T: ToolExecutor + SkillPreparer>(
     Some(crate::task_outcome_for(ended))
 }
 
-/// The outcome a task that ended with `error` is remembered by.
 pub(crate) fn error_task_outcome(error: &RuntimeError) -> TaskOutcome {
     match crate::exit_outcome_for_turn_error(error).0 {
         ExitCode::PolicyBlock => TaskOutcome::PolicyDenied,
