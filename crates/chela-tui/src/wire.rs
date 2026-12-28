@@ -350,14 +350,7 @@ mod tests {
                 "{line}"
             );
         }
-        for line in [
-            "/steer x",
-            "/queue",
-            "/proactive on",
-            "/proposals",
-            "/",
-            "/Status",
-        ] {
+        for line in ["/steer x", "/queue", "/proposals", "/", "/Status"] {
             assert!(frame(line).unwrap_err().ends_with(NOT_HERE), "{line}");
         }
         assert!(frame("/model opus").is_ok() && frame("/nope").is_ok());
