@@ -457,7 +457,8 @@ fn a_quit_and_a_term_ask_chela_twice_before_they_kill_it() {
 /// goes on (`runs`; `late`: only when it is told to end), or that it ended (`unseen`), or that `b2`
 /// goes on and nothing of `b1` (`half`), or nothing, or other lines without end (`flood`). In
 /// `ended` `b1` ended before, and in `again` a new `b1` was started before chela told of that. In
-/// `asked` a third batch was asked for and not answered; in `never` chela ends without running it.
+/// `asked` a third batch was asked for and not answered; in `refused` it was refused, and in `never`
+/// chela ends without running it.
 const BATCH: &str = r#"
 say() { printf '{"type":"command_reply","command":"orchestrate","lines":["[orchestrate] %s"]}\n' "$1"; }
 say 'started batch b0 (pid 76): 1 task'
@@ -467,7 +468,9 @@ say 'batch b1 is already stopping'
 say 'batch b0 exited 0 - done'
 case "$*" in *ended) say 'batch b1 killed by signal 9 - done';; esac
 case "$*" in *again) say 'started batch b1 (pid 79): 1 task'; say 'batch b1 exited 0 (pid 77) - done';; esac
-case "$*" in *asked|*never) say 'batch b1 exited 0 (pid 77) - done'; read -r line; echo > asked;; esac
+case "$*" in *asked|*refused|*never) say 'batch b1 exited 0 (pid 77) - done'; read -r line;; esac
+case "$*" in *refused) say 'c.json: no such file';; esac
+echo > asked
 cat > /dev/null
 case "$*" in
   *late) trap "say 'batch b1 (pid 77) is still running; late'; exit" TERM; while :; do sleep 0.05; done;;
@@ -507,13 +510,14 @@ fn a_quit_tells_of_a_batch_that_goes_on() {
             &["--model", "batch-asked"],
             &["batch of an unanswered /orchestrate may still"],
         ),
+        (&["--model", "batch-refused"], &[]),
         (&["--model", "batch-never"], &[]),
     ] {
         let program = may_hold_a_key("batch");
         let mut tui = Tui::start_program(program, "batch", false, args);
         let ready = match args.last().copied().unwrap_or_default() {
             "batch-ended" => "b1 killed",
-            "batch-again" | "batch-asked" | "batch-never" => "b1 exited",
+            "batch-again" | "batch-asked" | "batch-refused" | "batch-never" => "b1 exited",
             _ => "b0 exited",
         };
         until("the batch", || tui.wrote(ready));
