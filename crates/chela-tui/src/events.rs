@@ -2861,6 +2861,27 @@ mod tests {
         assert!(live.last_collapsed_diff.is_none());
     }
 
+    /// chela#601: chela may send one marker for a whole envelope: the row shows it, no stream or
+    /// exit code is made up, and an input that is only a marker leaves the call's name.
+    #[test]
+    fn a_withheld_bash_envelope_or_input_is_a_plain_row() {
+        let _guard = display_test_lock();
+        let mark = "[REDACTED:github-token]";
+        let mut live = Live::default();
+        for (err, colour) in [(false, dim().fg), (true, Some(Color::Red))] {
+            let row = run_tool(&mut live, "bash", Value::from(mark), err, 80);
+            assert_eq!(plain(&row), format!("  ⎿  {mark}"));
+            assert_eq!(row[0][0].style.fg, colour);
+            assert!(live.last_output.is_none());
+        }
+        let input = serde_json::json!(mark).to_string();
+        let call = serde_json::json!({"type":"tool_call","id":"t","name":"bash","input":input});
+        assert_eq!(
+            plain(&apply(&call.to_string(), &mut live, 80)).trim_end(),
+            "● bash"
+        );
+    }
+
     /// The shapes belong to one tool each: another tool's result, or one with no known
     /// call, is drawn as sent.
     #[test]

@@ -2935,11 +2935,7 @@ fn strip_mcp_prefix(name: &str) -> &str {
 /// can carry a registered value; this line goes to the terminal/log, so it must not.
 /// chela#541: one clean line too, since the name and the skill's path can hold escape codes.
 fn skill_prepare_failed_line(executor: &dyn ToolExecutor, error: &str) -> String {
-    // chela#601: masked twice, so only the last pass reads what something hidden splits: a mask
-    // it adds in the first may take along the key the second needs.
-    let line = chela_transport::scrub::without_hidden(|| {
-        executor.redact_display(&format!("[chela] skill prepare failed: {error}"))
-    });
+    let line = executor.redact_display(&format!("[chela] skill prepare failed: {error}"));
     let redactor = executor.display_redactor();
     redactor
         .unwrap_or_else(|| chela_context::redactor::SecretRedactor::new(&Default::default()))
@@ -26719,10 +26715,6 @@ mod subagent_batch_tests {
         let line = super::skill_prepare_failed_line(&WithRedactor, split);
         assert!(line.contains("[REDACTED:MY_KEY]"), "{line:?}");
         assert!(!line.contains("BlueCedar"), "{line:?}");
-        // chela#601: a mask the first pass adds may not take along the key the second reads.
-        let twice = "refresh_token=\u{c}\u{1b}]8;;http://x.y/\u{1b}\\\r\\x1b[31mKRFJPq7Zk3Wm9";
-        let line = super::skill_prepare_failed_line(&WithRedactor, twice);
-        assert!(!line.contains("KRFJP"), "{line:?}");
     }
 }
 

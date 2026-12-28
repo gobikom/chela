@@ -2868,7 +2868,9 @@ mod tests {
                 .collect();
             let filler = one.repeat(1200 / one.len() + 1);
             let prompt = format!("do {head}{filler}{tail} now");
-            let masked = !shows_a_secret(&redactor.one_line_safe(&prompt));
+            // chela#601: a cut text is a part, so what only the whole withholds does not count.
+            let safe = || redactor.one_line_safe(&prompt);
+            let masked = !shows_a_secret(&chela_transport::scrub::without_hidden(safe));
             joined += usize::from(masked);
             let start = 3 + head.len();
             let step = filler.len() / 3;
@@ -2922,7 +2924,7 @@ mod tests {
     #[test]
     fn the_older_measure_is_a_floor() {
         let head = &CUT_VALUE[..11];
-        let text = format!("do {head}{}", "\\\\u0e01".repeat(400));
+        let text = format!("do {head}{}", "\\\\u200b".repeat(400));
         assert!(clear_of_cut(&text, 64).is_some());
         assert!(!shows_a_secret(&preview_of(
             &text,

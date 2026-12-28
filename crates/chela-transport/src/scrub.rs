@@ -18,7 +18,7 @@ thread_local! {
     static MAIN_FLOOR: std::cell::RefCell<Option<(Vec<Span>, Vec<Span>)>> =
         const { std::cell::RefCell::new(None) };
     static EXTRAS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-    static UNHIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static WITHHOLDS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// The last staged New passes with the PR 567 producers, each keyed by the spans the same
     /// pass gave without them (what the sink got, and hands [`spans_by_alignment`]).
     static EXTRA_PASS: std::cell::RefCell<Vec<ExtraPass>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -355,25 +355,18 @@ pub fn without_extras<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Run `f` as before chela#601: only a joiner is left out ([`hidden_views`]), and only by the
-/// one-line scrub. An error text is held to what these rules show.
+/// chela#601: run `f` with no sink withholding a whole text ([`withhold_split`]): for a pass
+/// over a part of a text (a JSON leaf, a stream), whose whole is read by a later one.
 #[doc(hidden)]
 pub fn without_hidden<R>(f: impl FnOnce() -> R) -> R {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
-            UNHIDE.with(|c| c.set(self.0));
+            WITHHOLDS.with(|c| c.set(self.0));
         }
     }
-    let _restore = Restore(UNHIDE.with(|c| c.replace(false)));
+    let _restore = Restore(WITHHOLDS.with(|c| c.replace(false)));
     f()
-}
-
-/// Whether [`without_hidden`] is off on this thread.
-#[doc(hidden)]
-#[must_use]
-pub fn reads_hidden() -> bool {
-    UNHIDE.with(std::cell::Cell::get)
 }
 
 /// chela#44 round 3b: the rule-A mode on this thread: `None` both, `Some(false)` every rule
@@ -3329,7 +3322,7 @@ pub fn spans_by_alignment(original: &str, out: &str, extra: Vec<Span>) -> (Vec<S
 /// the line by origin: the union of both views. A span that cannot be placed masks the line.
 #[must_use]
 pub fn scrub_one_line_union(text: &str, spans: Vec<Span>) -> String {
-    let line = scrub_one_line(text);
+    let line = scrub_line(text);
     replace_spans(&line, spans_by_alignment(text, &line, spans).0)
 }
 
@@ -3619,6 +3612,11 @@ fn password_spans(text: &str, opaque: impl Fn(usize) -> bool) -> (Vec<Span>, usi
 /// the result. Nothing new ever changes the text main's rules read.
 #[must_use]
 pub fn scrub_one_line(text: &str) -> String {
+    withhold_split(text, &scrub_line, &|_, _| Vec::new())
+}
+
+/// [`scrub_one_line`] before [`withhold_split`].
+fn scrub_line(text: &str) -> String {
     // Inside an `only_rules(Only::Main, ..)` scope this is main's sink alone: the legacy
     // reference every sink is held to.
     if current_only() == Some(Only::Main) {
@@ -3627,7 +3625,7 @@ pub fn scrub_one_line(text: &str) -> String {
     // chela#44 round 3c: main's exact rule set first, then rule A's masks on its finished
     // line, so every byte main masks stays masked.
     if rule_a_mode().is_none() {
-        let floor = without_rule_a(|| scrub_one_line(text));
+        let floor = without_rule_a(|| scrub_line(text));
         let mut spans = rule_a_spans(&floor);
         // r554 round 2: rule A also reads the original, and those spans are placed on the line
         // by alignment. The sanitizer drops an OSC sequence's ESC and BEL but keeps its body, so
@@ -3646,22 +3644,10 @@ pub fn scrub_one_line(text: &str) -> String {
         }
         // chela#440/#541 (PR 567): the producers that only add masks join here, on the finished
         // line, never before a rule reads it: the nested-YAML and same-indent-list block rule,
-        // and the credentials read on the text without what shows nothing (joiners, terminal
-        // sequences: [`HIDDEN`]). Each is placed on its own: alignment reads the ends of the spans it
-        // places, so one set never moves where another lands. chela#601: the joiner-free view is
-        // main's own reading, so its spans are placed apart from those of the other views.
-        let views = if extras() {
-            hidden_views(text)
-        } else {
-            Vec::new()
-        };
-        let joiners = usize::from(text.contains(is_joiner)).min(views.len());
-        let (joined, hidden) = views.split_at(joiners);
-        for extra in [
-            block_extra_spans(text),
-            hidden_split_spans(joined),
-            hidden_split_spans(hidden),
-        ] {
+        // and (the line keeps ZWNJ/ZWJ: scripts, emoji) the credentials read on the text without
+        // its joiners. Each is placed on its own: alignment reads the ends of the spans it
+        // places, so one set never moves where another lands.
+        for extra in [block_extra_spans(text), joiner_split_spans(text)] {
             spans.extend(place_by_alignment(text, &floor, extra));
         }
         return replace_spans(&floor, spans);
@@ -3704,72 +3690,142 @@ fn is_joiner(c: char) -> bool {
     matches!(c, '\u{200C}' | '\u{200D}')
 }
 
+/// chela#541 item 6: the credential spans of `text` read with its ZWNJ/ZWJ removed, as ranges
+/// of `text`: a value a joiner splits (`ghp_ab<ZWJ>cd…`) and a key one splits
+/// (`pa<ZWJ>ssword=v`). They only join the spans found on `text` itself.
+fn joiner_split_spans(text: &str) -> Vec<Span> {
+    if !extras() || !text.contains(is_joiner) {
+        return Vec::new();
+    }
+    let (mut view, mut at) = (
+        String::with_capacity(text.len()),
+        Vec::with_capacity(text.len()),
+    );
+    for (i, c) in text.char_indices().filter(|(_, c)| !is_joiner(*c)) {
+        view.push(c);
+        at.extend((0..c.len_utf8()).map(|k| i + k));
+    }
+    pattern_spans(&view)
+        .into_iter()
+        .filter(|s| s.range.start < s.range.end)
+        .map(|s| Span {
+            range: at[s.range.start]..at[s.range.end - 1] + 1,
+            ..s
+        })
+        .collect()
+}
+
 /// chela#601: what shows nothing: a terminal sequence (its ESC raw, spelled as an escape, or
 /// dropped by an earlier stage: `[31m`), or an invisible char spelled as an escape. A string
 /// body stops at whatever can open the next one, so the scan stays linear.
 const HIDDEN: &str = r"(?i)\x1b[\]PX^_][^\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c})|\\+(?:u001b|x1b|033|e)[\]PX^_][^\\\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c}|\\+(?:u0007|x07|007|a|(?:u001b|x1b|033|e)\\+))|(?:\x1b|\\+(?:u001b|x1b|033|e))(?:\[[0-?]*[ -/]*[@-~]|[ -/]*[0-~])|\x{9b}[0-?]*[ -/]*[@-~]|[\x{90}\x{98}\x{9d}-\x{9f}][^\x07\x1b\x{90}\x{98}\x{9c}-\x{9f}]*(?:\x07|\x1b\\|\x{9c})|\[(?:[0-9;?]+[a-z]|[mK])|\\+(?:u00|x)(?:0[0-8bcef]|1[0-9a-f]|7f|ad)|\\+u(?:00[89][0-9a-f]|200[b-f]|20[26][0-9a-f]|03[0-6][0-9a-f]|180[b-f]|3164|fe0[0-9a-f]|feff)|&(?:zwn?j|shy);";
 
-/// chela#601: `text` without its joiners, without every char [`crate::text::shown_or_break`]
-/// refuses, and that also without the sequences [`HIDDEN`] reads (an ESC alone takes the char
-/// after it along), each with the byte of `text` every byte of it came from. Leaving more out
-/// can also break a match up, so no view replaces another. Only those that differ.
-#[must_use]
-pub fn hidden_views(text: &str) -> Vec<(String, Vec<usize>)> {
-    static HID: OnceLock<Regex> = OnceLock::new();
-    let shown = crate::text::shown_or_break;
-    if !text.contains(|c| matches!(c, '\\' | '[' | '&') || is_joiner(c) || !shown(c)) {
-        return Vec::new();
-    }
-    let hid = HID.get_or_init(|| Regex::new(HIDDEN).expect("hidden forms compile"));
-    let view = |keeps: fn(char) -> bool, gaps: Vec<std::ops::Range<usize>>| {
-        let (mut view, mut at, mut from) = (String::new(), Vec::new(), 0);
-        for gap in gaps
-            .into_iter()
-            .chain(std::iter::once(text.len()..text.len()))
-        {
-            for (i, c) in text[from..gap.start].char_indices() {
-                if keeps(c) {
-                    view.push(c);
-                    at.extend((0..c.len_utf8()).map(|k| from + i + k));
-                }
-            }
-            from = gap.end;
+/// The [`PATTERNS`] with a vendor's fixed prefix: a match is a token, whatever is around it.
+const VENDOR: [usize; 11] = [0, 1, 2, 3, 4, GLUED_SK, 6, AWS_KEY_ID, 13, 14, NEW_SHAPES];
+
+/// chela#601: `text` without the chars [`crate::text::shown_or_break`] refuses and, with
+/// `sequences`, without what [`HIDDEN`] reads; and the byte of `text` each byte came from.
+fn bare(text: &str, sequences: bool) -> (String, Vec<usize>) {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let (mut view, mut at, mut from) = (String::new(), Vec::new(), 0);
+    let mut keep = |part: Range<usize>| {
+        let chars = text[part.clone()].char_indices();
+        for (i, c) in chars.filter(|(_, c)| crate::text::shown_or_break(*c)) {
+            view.push(c);
+            at.extend((0..c.len_utf8()).map(|k| part.start + i + k));
         }
-        (view, at)
     };
-    let gaps: Vec<_> = hid.find_iter(text).map(|m| m.range()).collect();
-    // Only what can differ is built: this runs on every text shown.
-    let mut views = Vec::new();
-    if text.contains(is_joiner) {
-        views.push(view(|c| !is_joiner(c), Vec::new()));
-    }
-    if reads_hidden() {
-        views.push(view(shown, Vec::new()));
-        if !gaps.is_empty() {
-            views.push(view(shown, gaps));
+    if sequences {
+        let hidden = RE.get_or_init(|| Regex::new(HIDDEN).expect("hidden forms compile"));
+        for gap in hidden.find_iter(text) {
+            keep(from..gap.start());
+            from = gap.end();
         }
     }
-    // Each leaves out all the one before it does: the same length is the same text.
-    views.dedup_by_key(|(view, _)| view.len());
-    views.retain(|(view, _)| view.len() < text.len());
-    views
+    keep(from..text.len());
+    (view, at)
 }
 
-/// chela#541 item 6, chela#601: the credential spans of `views`, the [`hidden_views`] of a
-/// text, as ranges of that text: a value or a key something hidden splits. They only join the
-/// spans found on the text itself.
+/// The known values a caller finds on a view of a text (its bytes' places in the text are the
+/// second argument), as ranges of the text.
+pub type FindKnown<'a> = &'a dyn Fn(&str, &[usize]) -> Vec<Span>;
+
+/// chela#601: `sink(text)`, or one marker for all of it when a credential that something hidden
+/// splits still shows there: a value `known` finds, shown in part, or a [`VENDOR`] token shown
+/// whole. Never a text changed in part: a later pass, a decode or another reader could read
+/// that differently and show what it hides now. `key=value` and bearer shapes do not count, so
+/// ordinary text is not lost to a guess.
 #[must_use]
-pub fn hidden_split_spans(views: &[(String, Vec<usize>)]) -> Vec<Span> {
-    let mut found = Vec::new();
-    for (view, at) in views {
-        let spans = pattern_spans(view).into_iter();
-        let spans = spans.filter(|s| s.range.start < s.range.end);
-        found.extend(spans.map(|s| Span {
-            range: at[s.range.start]..at[s.range.end - 1] + 1,
-            ..s
-        }));
+pub fn withhold_split(text: &str, sink: &dyn Fn(&str) -> String, known: FindKnown<'_>) -> String {
+    let out = without_hidden(|| sink(text));
+    let hides = |c| matches!(c, '\\' | '[' | '&') || !crate::text::shown_or_break(c);
+    if !WITHHOLDS.with(std::cell::Cell::get) || current_only().is_some() || !text.contains(hides) {
+        return out;
     }
-    found
+    let mut views = vec![bare(text, false), bare(text, true)];
+    views.retain(|(view, _)| view.len() < text.len());
+    views.dedup_by_key(|(view, _)| view.len());
+    match split_label(text, &out, &views, known) {
+        Some(label) => format!("[REDACTED:{label}]"),
+        None => out,
+    }
+}
+
+/// The label of what [`withhold_split`] withholds `out` for.
+fn split_label(
+    text: &str,
+    out: &str,
+    views: &[(String, Vec<usize>)],
+    known: FindKnown<'_>,
+) -> Option<String> {
+    let mut values: Vec<Span> = views.iter().flat_map(|(v, at)| known(v, at)).collect();
+    values.retain(|s| bare(&text[s.range.clone()], true).0.len() < s.range.len());
+    let placed = without_extras(|| place_by_alignment(text, out, values));
+    let shows = |s: &Span| {
+        bare(&out[s.range.clone()], true)
+            .0
+            .contains(char::is_alphanumeric)
+    };
+    if let Some(value) = placed.into_iter().find(shows) {
+        return Some(value.label);
+    }
+    let mut tokens = [Vec::new(), Vec::new()];
+    for (view, at) in views {
+        for i in VENDOR {
+            let (re, label) = &patterns()[i];
+            for m in re.find_iter(view) {
+                let range = at[m.start()]..at[m.end() - 1] + 1;
+                let word =
+                    i == GLUED_SK && !glued_sk_is_key(view, &m) || i == AWS_KEY_ID && m.len() > 20;
+                if !word && range.len() > m.len() {
+                    // As a sink that drops an ESC but not what follows it shows it.
+                    tokens[0].push((bare(&text[range], false).0, *label));
+                    tokens[1].push((m.as_str().to_string(), *label));
+                }
+            }
+        }
+    }
+    for (mut tokens, sequences) in tokens.into_iter().zip([false, true]) {
+        // With no token the start of another, only the last one not after `rest` can start it:
+        // one search a byte, however many tokens there are.
+        tokens.sort_unstable();
+        tokens.dedup_by(|b, a| b.0.starts_with(&a.0));
+        let shown = if tokens.is_empty() {
+            String::new()
+        } else {
+            bare(out, sequences).0
+        };
+        for i in 0..shown.len() {
+            let rest = &shown.as_bytes()[i..];
+            let n = tokens.partition_point(|(t, _)| t.as_bytes() <= rest);
+            if let Some((t, label)) = n.checked_sub(1).map(|n| &tokens[n]) {
+                if rest.starts_with(t.as_bytes()) {
+                    return Some((*label).to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The spans of the [`PATTERNS`] only [`Rules::New`] reads (a Google API key, a glued JWT), on
@@ -3877,7 +3933,7 @@ fn error_message_parts(line: &str) -> Option<(usize, usize, String)> {
 
 /// Whether every char `new` shows outside a marker (a cut's `…` and a joiner aside) is, in
 /// order, a char `old` shows outside one.
-pub(crate) fn shows_no_more(new: &str, old: &str) -> bool {
+fn shows_no_more(new: &str, old: &str) -> bool {
     let bare = |text: &str| {
         let (mut out, mut rest) = (String::with_capacity(text.len()), text);
         while let Some(at) = rest.find("[REDACTED:") {
@@ -4306,8 +4362,8 @@ mod tests {
         }
     }
 
-    /// B11 r2 T7 (B4, B5): a colour sequence between halves hides neither (chela#601: the
-    /// terminal shows them joined), and benign text (Thai, emoji, ZWJ/ZWNJ) is unchanged.
+    /// B11 r2 T7 (B4, B5): a colour sequence between halves is not re-joined (chela#601: the
+    /// line is withheld), and benign text (Thai, emoji, ZWJ/ZWNJ) is unchanged.
     #[test]
     fn scrub_one_line_masks_colour_split_and_keeps_benign_text() {
         let half = "J".repeat(18);
@@ -9352,7 +9408,8 @@ mod tests {
                 ("error_line", &|t: &str| unjoined(p40_error_line(t, &known))),
             ];
             for (name, sink) in sinks {
-                let (h, b) = (sink(&text), without_extras(|| sink(&text)));
+                let base = || without_extras(|| sink(&text));
+                let (h, b) = (sink(&text), without_hidden(base));
                 let leaks = p40_leaks(&h, &b, &secrets);
                 assert!(leaks.is_empty(), "{name} {text:?}\nhead {h:?}\nbase {b:?}");
             }

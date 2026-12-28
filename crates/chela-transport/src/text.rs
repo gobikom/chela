@@ -4036,7 +4036,8 @@ pub fn joined_keeps(c: char) -> bool {
 }
 
 /// chela#601: [`joined_keeps`], or a break or blank the one-line cleaner turns into a space.
-pub(crate) fn shown_or_break(c: char) -> bool {
+#[must_use]
+pub fn shown_or_break(c: char) -> bool {
     is_token_separator(c) || joined_keeps(c)
 }
 
@@ -4082,21 +4083,9 @@ pub fn separator_forms(text: &str) -> SeparatorForms {
 
 /// [`TextRenderer::render_error`]'s line, uncoloured. chela#1378: a provider error body can
 /// echo a registered value, so `redact` runs before the scrub; chela#464: a JSON body's
-/// message, read from the redacted line (else the line). chela#601: the text is masked more than
-/// once, and a new mask may take along the key a later pass needs, so the line is kept only when
-/// it shows no more than the line without the hidden-split reading.
+/// message, read from the redacted line (else the line).
 #[must_use]
 pub fn error_line(code: &str, message: &str, redact: &dyn Fn(&str) -> String) -> String {
-    let line = error_line_of(code, message, redact);
-    let old = crate::scrub::without_hidden(|| error_line_of(code, message, redact));
-    if crate::scrub::shows_no_more(&line, &old) {
-        line
-    } else {
-        old
-    }
-}
-
-fn error_line_of(code: &str, message: &str, redact: &dyn Fn(&str) -> String) -> String {
     let (code, message) = (redact(code), redact(message));
     let message = crate::scrub::error_message_line(&message, redact)
         .unwrap_or_else(|| error_text_line(&message, redact));

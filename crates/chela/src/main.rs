@@ -41,6 +41,7 @@ use chela_providers::model_registry::{self, Lookup, Registry};
 use chela_providers::{classify_auth_failure, resolve_startup_auth};
 use chela_tools::msg_send::MSG_SEND_TOOL;
 use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
+use chela_transport::scrub::without_hidden;
 use chela_transport::text::TextRenderer;
 use chela_transport::{EndReason, Event, ExitCode, StreamEmitter, UsageTotals};
 use sha2::{Digest, Sha256};
@@ -3328,7 +3329,8 @@ fn fold_tool_input(redactor: &chela_context::redactor::SecretRedactor, input: &s
     let Ok(value) = serde_json::from_str::<serde_json::Value>(input) else {
         return redactor.redact_separated(input);
     };
-    let folded = walk(redactor, &value);
+    // chela#601: a leaf is a part; [`redact_tool_input`] reads the whole.
+    let folded = without_hidden(|| walk(redactor, &value));
     if folded == value {
         input.to_string()
     } else {
@@ -3358,7 +3360,7 @@ fn redact_tool_input(redactor: &chela_context::redactor::SecretRedactor, input: 
         probe.to_string()
     };
     let text_pass = redactor.redact_for_display(&probe_text);
-    let walked = redact_json_leaves(redactor, &probe);
+    let walked = without_hidden(|| redact_json_leaves(redactor, &probe));
     if walked == probe && text_pass == probe_text {
         return input.to_string();
     }
@@ -4140,11 +4142,10 @@ impl VerboseObserver {
     /// The `[tool:NAME] ` prefix and body of a tool-call line.
     fn tool_line(&self, name: &str, input: &str) -> (String, String) {
         let prefix = format!("[tool:{}] ", label_safe(&self.redactor, name));
-        // chela#601: this text is masked twice, and a new mask in the first pass may take along
-        // the key the second one needs, so only the last pass reads what something hidden splits.
-        let input =
-            chela_transport::scrub::without_hidden(|| redact_tool_input(&self.redactor, input));
-        let summary = display_safe(&self.redactor, &summarize_tool_input(&input));
+        let summary = display_safe(
+            &self.redactor,
+            &summarize_tool_input(&redact_tool_input(&self.redactor, input)),
+        );
         let body = self.truncate(&summary, prefix.len()).into_owned();
         (prefix, body)
     }
@@ -12890,6 +12891,24 @@ type Redactor = chela_context::redactor::SecretRedactor;
 /// shows a run main's does not ([`shows_no_more_runs`]), both show main's text with each span
 /// main's redaction lacks masked by its text, else (only pieces of that text show) `unaligned`.
 /// A credit refusal does not come here: its text is chela's own (chela#601).
+///
+/// chela#601: both are withheld when `raw` holds a split credential either still shows.
+fn error_texts(raw: &str, code: &str, redactor: Option<&Redactor>) -> [String; 2] {
+    let none = Redactor::new(&Default::default());
+    let texts = without_hidden(|| error_texts_of(raw, code, redactor));
+    let withhold = |t: &String| redactor.unwrap_or(&none).withhold(raw, &|_| t.clone());
+    let withheld = texts
+        .iter()
+        .map(withhold)
+        .zip(&texts)
+        .find(|(w, t)| w != *t);
+    let Some((mark, _)) = withheld else {
+        return texts;
+    };
+    let code = chela_transport::scrub::scrub_one_line(code);
+    [mark.clone(), format!("✗ [{code}] {mark}")]
+}
+
 fn error_texts_of(raw: &str, code: &str, redactor: Option<&Redactor>) -> [String; 2] {
     use chela_transport::scrub::{final_mask, scrub_one_line as s};
     use chela_transport::scrub::{genuine_marker_len, scrub_one_line_union as union};
@@ -12925,12 +12944,9 @@ fn error_texts_of(raw: &str, code: &str, redactor: Option<&Redactor>) -> [String
         let line = line_of(&t);
         (fits(0, &t) && fits(1, &line)).then_some([t, line])
     });
-    // One count for an error: `error_texts` asks for the text twice.
     #[cfg(test)]
-    if chela_transport::scrub::reads_hidden() {
-        k8_superset_tests::GUARD
-            .with(|n| n.set((n.get().0 + 1, n.get().1 + usize::from(new.is_none()))));
-    }
+    k8_superset_tests::GUARD
+        .with(|n| n.set((n.get().0 + 1, n.get().1 + usize::from(new.is_none()))));
     new.unwrap_or_else(|| {
         let main_spans = redactor.map_or_else(Vec::new, |r| r.display_spans(&full));
         let extra = spans
@@ -12954,34 +12970,6 @@ fn error_texts_of(raw: &str, code: &str, redactor: Option<&Redactor>) -> [String
             }
         }
     })
-}
-
-/// chela#601: [`error_texts_of`], held to what it gives without the hidden-split reading: a new
-/// mask may take along the key a later stage needs, and show that key's value. The new pair is
-/// kept when it shows no more, else the old one when that shows no more, else `unaligned`.
-fn error_texts(raw: &str, code: &str, redactor: Option<&Redactor>) -> [String; 2] {
-    use chela_transport::scrub::{genuine_marker_len, scrub_one_line as s, without_hidden};
-    let new = error_texts_of(raw, code, redactor);
-    let old = without_hidden(|| error_texts_of(raw, code, redactor));
-    if new == old {
-        return new;
-    }
-    let spans = redactor.map_or_else(Vec::new, |r| r.display_json_sink_spans(raw));
-    let known = |label: &str| spans.iter().any(|s| s.known && s.label == label);
-    let marked = |t: &str| genuine_marker_len(t, &known);
-    // The event's message is scrubbed once more where it is written.
-    let fits = |a: &[String; 2], b: &[String; 2]| {
-        (a.iter().zip(b)).all(|(a, b)| shows_no_more_runs(a, b, &marked))
-            && shows_no_more_runs(&s(&a[0]), &s(&b[0]), &marked)
-    };
-    if fits(&new, &old) {
-        new
-    } else if fits(&old, &new) {
-        old
-    } else {
-        let mark = "[REDACTED:unaligned]".to_string();
-        [mark.clone(), format!("✗ [{}] {mark}", s(code))]
-    }
 }
 
 /// chela#541: `masked` with its JSON body replaced by the message (`error_message_line`'s
@@ -17715,6 +17703,55 @@ mod tests {
         assert!(!raw.contains(&ghp) && raw.contains("[REDACTED:"), "{raw}");
     }
 
+    /// chela#601: a token split by a dropped colour code withholds the whole tool input, result,
+    /// error and row, a JSON leaf included; a split key keeps the old text.
+    #[test]
+    fn a_split_token_is_withheld_whole_by_each_event_and_row() {
+        use chela_kernel::TurnObserver;
+        let mark = "[REDACTED:github-token]";
+        let split = format!("ghp_{}[1;31m{}", "K7".repeat(4), "q9".repeat(14));
+        let (mut stream, recorder) = redacting_stream_observer(&[], None);
+        let input = serde_json::json!({"command": format!("echo {split}"), "n": 1}).to_string();
+        stream.on_tool_call("t1", "bash", &input);
+        let key = r#"{"command":"pass[1;31mword=hunter2hunter2"}"#;
+        stream.on_tool_call("t2", "bash", key);
+        let output = serde_json::json!({"stdout": format!("a {split}\n"), "stderr": ""});
+        stream.on_tool_result("t1", &output.to_string(), false);
+        let events: Vec<serde_json::Value> = recorder.events().collect();
+        assert_eq!(events[0]["input"], format!("\"{mark}\""));
+        let old = super::without_hidden(|| super::redact_tool_input(&stream.redactor, key));
+        assert_eq!(events[1]["input"], old);
+        assert_eq!(events[2]["output"], mark);
+        let fold = || super::fold_tool_input(&stream.redactor, &input);
+        assert_eq!(fold(), super::without_hidden(fold));
+
+        for redactor in [None, Some(&stream.redactor)] {
+            let raw = format!("401 bad key {split} given");
+            let [event, line] = super::error_texts(&raw, "turn_error", redactor);
+            assert_eq!(event, mark);
+            assert_eq!(line, format!("✗ [turn_error] {mark}"));
+        }
+
+        let renderer = std::sync::Arc::new(std::sync::Mutex::new(
+            chela_transport::text::TextRenderer::new(),
+        ));
+        renderer.lock().unwrap().record_lines();
+        let mut plain = super::TextObserver {
+            displays: Default::default(),
+            renderer: renderer.clone(),
+            tool_starts: std::collections::HashMap::new(),
+            redactor: stream.redactor.clone(),
+        };
+        plain.on_tool_call("t1", "bash", &input);
+        plain.on_tool_result("t1", &output.to_string(), true);
+        let rows = renderer.lock().unwrap().recorded_lines().join("\n");
+        assert_eq!(rows.matches(mark).count(), 2, "{rows}");
+        assert!(
+            rows.contains(&format!("\"{mark}\"")) && !rows.contains("K7K7"),
+            "{rows}"
+        );
+    }
+
     /// B16 T3b: `redact_tool_input` unit cases (auth-header key, leaf walk).
     #[test]
     fn redact_tool_input_header_keys_and_leaf_walk() {
@@ -18226,10 +18263,6 @@ mod tests {
             assert!(!leaks(&body), "{what}: {body}");
             assert!(body.contains("[REDACTED:"), "{what}: {body}");
         }
-        // chela#601: a mask the first pass adds may not take along the key the second reads.
-        let twice = "(\"x-api-key\",\"V\\x17\u{85})\\1muAkP";
-        let (_, tool) = observer.tool_line("bash", twice);
-        assert!(!tool.contains("muAkP"), "{tool:?}");
     }
 
     /// chela#1075: a tool name, policy id and verdict are one-line, control/bidi-free and
@@ -30301,7 +30334,8 @@ mod k8_superset_tests {
                 let display = error.to_string();
                 // The fixed words of chela#541 (13) are in the old text too: only the body is compared.
                 let old = |text: &str| {
-                    scrub_one_line(&redactor.redact_for_display(&super::error_wording(text)))
+                    let old = || redactor.redact_for_display(&super::error_wording(text));
+                    super::without_hidden(|| scrub_one_line(&old()))
                 };
                 let hint = format!(
                     "{display} — authentication failed on m after retries. Use /model <name> \
@@ -30395,6 +30429,9 @@ mod k8_superset_tests {
                     let entry = families.entry(case.family).or_default();
                     entry.0 += 1;
                     if new != before {
+                        // chela#601: such a text only changes when it is withheld whole.
+                        let withheld = new.ends_with(']') && new.len() < 60;
+                        assert!(case.family != "not an object" || withheld, "{context}");
                         entry.1 += 1;
                         total.2 += 1;
                         *by_sink.entry(sink).or_default() += 1;
@@ -30424,7 +30461,6 @@ mod k8_superset_tests {
                 "{family} is never shortened: {families:?}"
             );
         }
-        assert_eq!(families["not an object"].1, 0, "{families:?}");
     }
 
     // ---- chela#541 rows 1-4 and chela#601: one error-text pipeline, held to main ----
@@ -31031,10 +31067,9 @@ mod k8_superset_tests {
                 assert!(shown.contains("[REDACTED:"), "{shown}");
                 assert!(!shown.contains(part), "{shown}");
             }
-            // The same input on the path before chela#601 shows it.
-            let old = chela_transport::scrub::without_hidden(|| {
-                super::error_message_shown(redactor.redact_for_display(&raw), Some(&redactor))
-            });
+            // The same input on main's path shows it.
+            let old = super::without_hidden(|| redactor.redact_for_display(&raw));
+            let old = super::error_message_shown(old, Some(&redactor));
             assert!(old.contains(part), "{old}");
         }
     }
@@ -31090,10 +31125,8 @@ mod k8_superset_tests {
             let before = GUARD.with(std::cell::Cell::get);
             let texts = super::error_texts(&raw, "turn_error", Some(&redactor));
             assert_eq!(GUARD.with(std::cell::Cell::get).1, before.1 + 1);
-            // As before chela#601.
-            let old = chela_transport::scrub::without_hidden(|| {
-                super::error_message_shown(redactor.redact_for_display(&raw), Some(&redactor))
-            });
+            let old =
+                super::error_message_shown(redactor.redact_for_display(&raw), Some(&redactor));
             (texts, old)
         };
         let tail = "q4_CeNwpcJYss9nP6r1LwdF6iDAYBdPfMGbJHB6anJUGH7PV1eGDU8EEHLEW2Z";

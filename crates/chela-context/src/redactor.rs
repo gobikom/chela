@@ -1,9 +1,8 @@
 use chela_transport::main_compat;
 pub use chela_transport::scrub::pattern_scrub;
 use chela_transport::scrub::{
-    credential_prefix_tail, current_only, flat_block_spans, hidden_split_spans, hidden_views,
-    is_marker_label, is_pattern_label, only_rules, reads_hidden, replace_spans, spans_by_alignment,
-    Only, Span,
+    credential_prefix_tail, current_only, flat_block_spans, is_marker_label, is_pattern_label,
+    only_rules, replace_spans, spans_by_alignment, withhold_split, without_hidden, Only, Span,
 };
 #[cfg(not(test))]
 use chela_transport::scrub::{credential_spans, pattern_spans};
@@ -858,7 +857,16 @@ impl SecretRedactor {
     ///
     /// Inside an [`only_rules`] scope the sink is just what step 1 or 2 asks for.
     fn run(&self, sink: Sink, text: &str) -> String {
-        self.run_with(sink, text, true)
+        self.withhold(text, &|t| self.run_with(sink, t, true))
+    }
+
+    /// chela#601: `sink(text)`, or one marker for all of it when a value of this redactor or a
+    /// vendor token that something hidden splits still shows there ([`withhold_split`]).
+    #[must_use]
+    pub fn withhold(&self, text: &str, sink: &dyn Fn(&str) -> String) -> String {
+        withhold_split(text, sink, &|view, at| {
+            self.known_on_fold(view, at, chela_transport::text::shown_or_break)
+        })
     }
 
     /// [`Self::run`]; `fold` off is the sink as it was before chela#436 (no [`folded_form`]).
@@ -873,35 +881,14 @@ impl SecretRedactor {
         if matches!(sink, Sink::Display | Sink::DisplayJson) {
             return self.main_sink(sink, text);
         }
-        let find = |f: fn(&Self, &str) -> Vec<Span>| only_rules(Only::New, || f(self, text));
-        let folded = fold.then(|| find(|r, t| r.fold_spans(t, true, None)));
-        let mut hidden = fold.then(|| find(|r, t| r.hidden_spans(t, true)));
-        let old = self.staged(sink, text, folded.clone()).1;
-        // chela#601: the sink read with the hidden splits the folded spans do not cover. It is
-        // kept when it shows nothing `old` shows not ([`Self::fold_pick`]): it only adds masks.
-        let mut bare = vec![true; text.len()];
-        for span in folded.iter().flatten() {
-            bare[span.range.clone()].fill(false);
-        }
-        let new = |h: &Span| bare[h.range.clone()].contains(&true);
-        let all = folded
-            .into_iter()
-            .chain(hidden.take_if(|h| h.iter().any(new)));
-        match all.collect::<Vec<_>>() {
-            v if v.len() == 2 => {
-                let new = self.staged(sink, text, Some(v.concat())).1;
-                self.fold_pick(true, new, old)
-            }
-            _ => old,
-        }
+        self.staged(sink, text, fold).1
     }
 
-    /// A staged sink, with the chela#436 spans on `text` (`fold`; `None` is off): its output
-    /// without the PR 567 producers (only with `fold` off; else
+    /// A staged sink: its output without the PR 567 producers (only with `fold` off; else
     /// empty, unused) and with them. chela#485 class B: the chela#436 fold choice is made on
     /// the spans without those producers, exactly as before them, and the producers' spans
     /// then join the result that is kept, so they only ever add masks to it.
-    fn staged(&self, sink: Sink, text: &str, fold: Option<Vec<Span>>) -> (String, String) {
+    fn staged(&self, sink: Sink, text: &str, fold: bool) -> (String, String) {
         let main = only_rules(Only::Main, || self.main_sink(sink, text));
         // The new rules read the original, where the line breaks and the keys are as written,
         // and their spans are placed on main's output by origin; they read that output too, for
@@ -914,7 +901,11 @@ impl SecretRedactor {
         });
         let (mut spans, extra) = spans_by_alignment(text, &main, spans);
         spans.extend(on_main);
-        let (fold, folded) = (fold.is_some(), fold.unwrap_or_default());
+        let folded = if fold {
+            only_rules(Only::New, || self.fold_spans(text, true, None))
+        } else {
+            Vec::new()
+        };
         if folded.is_empty() {
             let without = (!fold && !extra.is_empty()).then(|| replace_spans(&main, spans.clone()));
             spans.extend(extra);
@@ -930,7 +921,7 @@ impl SecretRedactor {
         // it cannot place. chela#485 class B: that choice reads the spans without the PR 567
         // producers, as before them; `x` and `y` are its two results with those producers.
         let before = replace_spans(&main, spans.clone());
-        let (masked, x) = self.staged(sink, &replace_spans(text, folded.clone()), None);
+        let (masked, x) = self.staged(sink, &replace_spans(text, folded.clone()), false);
         let main_keeps = self.shows_no_more(&masked, &before);
         // No producer span on either text: the choice read with them is the same one.
         let with_keeps = if extra.is_empty() && x == masked {
@@ -994,7 +985,6 @@ impl SecretRedactor {
             Sink::Display => {
                 let mut spans = self.display_spans(text);
                 spans.extend(self.fold_spans(text, false, Some(&spans)));
-                spans.extend(self.hidden_spans(text, false));
                 replace_spans(text, spans)
             }
             Sink::DisplayJson => replace_spans(text, self.display_json_sink_spans(text)),
@@ -1009,7 +999,6 @@ impl SecretRedactor {
         let mut spans = self.new_sink_spans(sink, out, on_original);
         if on_original {
             spans.extend(self.fold_spans(out, sink != Sink::Display, None));
-            spans.extend(self.hidden_spans(out, sink != Sink::Display));
         }
         spans
     }
@@ -1079,32 +1068,6 @@ impl SecretRedactor {
                 known: false,
             });
         }
-        spans
-    }
-
-    /// chela#601: the shapes and known values found on the [`hidden_views`] of `text` (and, with
-    /// `json`, of its JSON-unescaped view), as ranges of `text`. Apart from [`Self::fold_spans`],
-    /// so they never change what those decide. Empty inside an [`Only::Main`] scope.
-    fn hidden_spans(&self, text: &str, json: bool) -> Vec<Span> {
-        if current_only() == Some(Only::Main) || !reads_hidden() {
-            return Vec::new();
-        }
-        let on = |text: &str| {
-            let views = hidden_views(text);
-            let mut spans = hidden_split_spans(&views);
-            for (view, at) in &views {
-                spans.extend(self.known_on_fold(view, at, |c| is_break(c) || joined_keeps(c)));
-            }
-            spans
-        };
-        let mut spans = on(text);
-        if let Some((view, at)) = json.then(|| json_unescaped(text)).flatten() {
-            spans.extend(on(&view).into_iter().map(|span| Span {
-                range: at[span.range.start]..at[span.range.end],
-                ..span
-            }));
-        }
-        cover_swallowed_strings(text, &mut spans);
         spans
     }
 
@@ -1429,7 +1392,6 @@ impl SecretRedactor {
     pub fn display_json_sink_spans(&self, text: &str) -> Vec<Span> {
         let mut spans = self.display_json_spans(text);
         spans.extend(self.fold_spans(text, true, Some(&spans)));
-        spans.extend(self.hidden_spans(text, true));
         spans
     }
 
@@ -1813,9 +1775,7 @@ pub const PROBE_LINES: usize = 8;
 
 /// chela#1192 K1: line-granular display redaction of a text stream. Raw provider deltas go
 /// in; only text that is a prefix of `redact_for_display(<everything pushed>)` comes out, so a
-/// preview does not show a byte the final `message` redacts, with one exception: a credential
-/// that a written escape splits across lines (chela#601) can show its first line, as it did
-/// before the final text masked it; the stream then latches. Emission stops at the last `\n`,
+/// preview can never show a byte the final `message` redacts. Emission stops at the last `\n`,
 /// before any unclosed `-----BEGIN`, and before a tail that could still become a known value.
 /// If a later chunk changes an already-emitted span, it latches and stops emitting until
 /// [`Self::finish`] or [`Self::reset`].
@@ -1900,7 +1860,7 @@ impl StreamingRedactor {
         if forced {
             // chela#436: the 4 KiB bound read an unfinished sequence as finished, but its end
             // can still join a token across it: mask its line on and stop (fail closed).
-            let mut redacted = self.redactor.redact_for_display(&self.raw[..end]);
+            let mut redacted = self.display(end);
             redacted.push_str(&format!(
                 "{REDACTION_MARKER_PREFIX}unterminated{REDACTION_MARKER_SUFFIX}"
             ));
@@ -1912,17 +1872,24 @@ impl StreamingRedactor {
             return None;
         }
         self.safe_seen = end;
-        let redacted = self.redactor.redact_for_display(&self.raw[..end]);
+        let redacted = self.display(end);
         self.advance(redacted)
     }
 
+    /// The text up to `end` as the stream shows it. It never withholds what it already sent
+    /// part of; the final `message` does (chela#601).
+    fn display(&self, end: usize) -> String {
+        without_hidden(|| self.redactor.redact_for_display(&self.raw[..end]))
+    }
+
     /// The stream ended: emit the rest of `redact_for_display(everything)` and reset, so the
-    /// emitted deltas add up to exactly the `message` text. `None` when latched or nothing is left.
+    /// emitted deltas add up to the `message` text, or to what a withheld one stands for
+    /// ([`Self::display`]). `None` when latched or nothing is left.
     pub fn finish(&mut self) -> Option<String> {
         let out = if self.latched {
             None
         } else {
-            let redacted = self.redactor.redact_for_display(&self.raw);
+            let redacted = self.display(self.raw.len());
             self.advance(redacted)
         };
         self.reset();
@@ -2421,23 +2388,12 @@ mod tests {
         let sk = format!("sk-{}", "a1".repeat(20));
         let bearer = "Bearer Zq8Zq8Zq8Zq8Zq8Zq8Zq8";
         for token in [ghp.as_str(), sk.as_str(), bearer] {
-            for sep in ["\t", "\r", "\r\r", "\u{2028}", "\u{2029}", " "] {
+            for sep in [
+                "\t", "\r", "\r\r", "\0", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}", " ",
+            ] {
                 for tail in ["X", "XY Z", "word.", "x=1"] {
                     same(&format!("{token}{sep}{tail}"));
                     same(&format!("see {token}{sep}{tail}\nnext line"));
-                }
-            }
-            // chela#601: a char no screen shows glues the word to the token, so that word may
-            // go with it (it may be the token's tail); the text after a blank or break stays.
-            for sep in ["\0", "\u{b}", "\u{c}", "\u{85}"] {
-                for name in names {
-                    let out = call(name, &format!("see {token}{sep}XY Z\nnext line"));
-                    assert!(out.starts_with("see "), "{name} {sep:?} {out:?}");
-                    assert!(
-                        out.contains(" Z") && out.ends_with("next line"),
-                        "{name} {out:?}"
-                    );
-                    assert!(!out.contains(token), "{name} {sep:?} {out:?}");
                 }
             }
         }
@@ -3479,14 +3435,15 @@ mod tests {
     /// PR #1353 r10: main's `display_safe` (be86f77b `crates/chela/src/main.rs`), verbatim;
     /// r11: with main's own helpers ([`main_compat`]), so the oracle cannot drift with HEAD.
     fn main_display_safe(redactor: &SecretRedactor, output: &str) -> String {
-        let redacted = redactor.redact_for_display(output);
+        let main = |t: &str| without_hidden(|| redactor.redact_for_display(t));
+        let redacted = main(output);
         let lines: Vec<String> = redacted
             .lines()
             .map(main_compat::sanitize_one_line)
             .collect();
         // B11 r2 (N1): redact again what the terminal will show, so a secret re-joined by a
         // stripped character cannot print whole.
-        redactor.redact_for_display(&lines.join("\n"))
+        main(&lines.join("\n"))
     }
 
     /// Main's `redact_separated` (be86f77b `crates/chela/src/main.rs`), verbatim, with main's
@@ -3882,13 +3839,13 @@ mod tests {
                 let main_label = main_display_safe(&r, &clean);
                 windows += assert_superset("label_safe", input, &clean, &main_label, &one_line);
                 let visible = main_compat::visible_one_line(input);
-                let main_bg = r.redact_for_display(&visible);
+                let main_bg = without_hidden(|| r.redact_for_display(&visible));
                 windows += assert_superset("display_label", input, &visible, &main_bg, &one_line);
                 let spaced = main_compat::separator_forms(input).spaced;
-                let main_sep = main_redact_separated(&r, input);
+                let main_sep = without_hidden(|| main_redact_separated(&r, input));
                 let sep = r.redact_separated(input);
                 windows += assert_superset("redact_separated", input, &spaced, &main_sep, &sep);
-                let main_raw = r.redact_for_display(input);
+                let main_raw = without_hidden(|| r.redact_for_display(input));
                 let json = r.redact_for_display_json(input);
                 windows += assert_superset("json", input, input, &main_raw, &json);
             }
@@ -4261,16 +4218,11 @@ mod tests {
 
     /// B11 (S1c): a complete token, a line break and an unrelated word: the break and the
     /// word stay. The pinned residual (D2-A): a complete left part does not join its tail.
-    /// chela#601: a hidden char is no gap on screen, so the word glued after it goes too.
     #[test]
     fn complete_credential_then_line_break_keeps_next_line() {
         let r = SecretRedactor::new(&HashMap::new());
         let tok = format!("ghp_{}", "M".repeat(36));
-        for sep in ["\0", "\u{200b}"] {
-            let out = r.redact_for_display(&format!("{tok}{sep}hello you"));
-            assert_eq!(out, "[REDACTED:github-token] you", "{sep:?}");
-        }
-        for sep in ["\n", "\r\n", "\t"] {
+        for sep in ["\n", "\r\n", "\t", "\0", "\u{200b}"] {
             let text = format!("{tok}{sep}hello");
             let out = r.redact_for_display(&text);
             assert_eq!(out, format!("[REDACTED:github-token]{sep}hello"), "{sep:?}");
@@ -4677,8 +4629,7 @@ mod tests {
 
     /// I2 (round 2): the cut at an invisible char bisects and is budgeted, so text of short
     /// tokens split by NULs costs about what main's rules cost (821b1cd0 re-ran the matcher
-    /// up to 64 times a span: ~360x). chela#601 reads this text once more without its hidden
-    /// characters: about 6x to 7x here, up to 8x on a busy machine, so the bound is 12.
+    /// up to 64 times a span: ~360x).
     #[test]
     fn fold_cut_work_is_bounded() {
         let r = SecretRedactor::new(&HashMap::new());
@@ -4698,7 +4649,7 @@ mod tests {
                 || {
                     std::hint::black_box(only_rules(Only::Main, || sink(&text)));
                 },
-                12.0,
+                8.0,
                 std::time::Duration::from_secs(30),
             );
             assert!(verdict.is_ok(), "{name}: {verdict:?}");
@@ -5239,7 +5190,8 @@ mod tests {
                     text.push_str(words[next(words.len())]);
                 }
                 text.push('\n');
-                let once = visible(&r.redact_for_display(&text));
+                // chela#601: a stream sends what a final text that is withheld stands for.
+                let once = visible(&without_hidden(|| r.redact_for_display(&text)));
                 for delta in [1, 4, 16, 64] {
                     let streamed = visible(&stream(&r, &text, delta));
                     let shown: Vec<&str> = (0..body.len().saturating_sub(5))
