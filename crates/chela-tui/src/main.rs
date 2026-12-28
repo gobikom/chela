@@ -804,14 +804,13 @@ fn run(mode: Mode, answers: bool) -> std::io::Result<()> {
                 ));
             }
         }
-        let batches = &app.live.batches;
-        let mut told = !batches.is_empty() && batch_notices(&rx, BATCH_WAIT);
+        batch_notices(&rx, &mut app.live, BATCH_WAIT);
         signals::end(c.id() as i32, || !matches!(c.try_wait(), Ok(None)));
         let _ = c.kill();
         let _ = c.wait();
         // The rest of what it wrote: with the channel on, a TERM lets it end in order.
-        told |= !batches.is_empty() && batch_notices(&rx, Duration::from_millis(500));
-        for batch in batches.iter().filter(|_| !told) {
+        batch_notices(&rx, &mut app.live, Duration::from_millis(500));
+        for batch in &app.live.batches {
             batch_row(&format!("[orchestrate] batch {batch} may still be running"));
         }
         if std::fs::metadata(&log)
@@ -833,22 +832,24 @@ fn run(mode: Mode, answers: bool) -> std::io::Result<()> {
 /// watchdog gives the main thread four seconds from a signal, and `signals::end` takes 1.5.
 const BATCH_WAIT: Duration = Duration::from_millis(1500);
 
-/// Prints what chela still says about its batches until its output ends; whether it said any.
+/// Prints what chela still says about its batches, until it said it of each or its output ends.
 /// The terminal is restored by now.
-fn batch_notices(rx: &Receiver<Msg>, wait: Duration) -> bool {
+fn batch_notices(rx: &Receiver<Msg>, live: &mut events::Live, wait: Duration) {
     let end = Instant::now() + wait;
-    let mut told = false;
-    while let Ok(Msg::Line(line)) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+    while !live.batches.is_empty() && Instant::now() < end {
+        let left = end.saturating_duration_since(Instant::now());
+        let Ok(Msg::Line(line)) = rx.recv_timeout(left) else {
+            return;
+        };
         let event: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
         if event["type"] == "command_reply" && event["command"] == "orchestrate" {
             let lines = event["lines"].as_array().into_iter().flatten();
             for line in lines.filter_map(|l| l.as_str()) {
                 batch_row(line);
-                told = true;
+                live.batch_line(line);
             }
         }
     }
-    told
 }
 
 fn batch_row(line: &str) {

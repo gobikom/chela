@@ -114,10 +114,12 @@ pub(crate) fn goal_code<C: ApiClient, T: ToolExecutor + SkillPreparer>(
     reply: &str,
     runtime: &ConversationRuntime<C, T>,
 ) -> &'static str {
-    if reply.starts_with("[chela] /goal:") {
+    if reply.starts_with("[chela] /goal: goal not ")
+        || runtime.goal().is_none() && runtime.goal_load_error().is_some()
+    {
+        "failed" // the store
+    } else if reply.starts_with("[chela] /goal:") {
         "refused"
-    } else if runtime.goal().is_none() && runtime.goal_load_error().is_some() {
-        "failed"
     } else {
         "ok"
     }

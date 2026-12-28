@@ -70,13 +70,17 @@ fn close_marks_partial(
 
 impl Live {
     /// Keeps `batches` by what chela answers (`orchestrate_repl.rs`).
-    fn batch_line(&mut self, line: &str) {
+    pub fn batch_line(&mut self, line: &str) {
         if let Some(batch) = line.strip_prefix("[orchestrate] started batch ") {
             let batch = batch.split(": ").next().unwrap_or(batch);
             self.batches.push(crate::scrub::scrub(batch));
-        } else if let Some(ended) = line.strip_prefix("[orchestrate] batch ") {
-            self.batches
-                .retain(|batch| ended.split(' ').next() != batch.split(' ').next());
+        } else if let Some(said) = line.strip_prefix("[orchestrate] batch ") {
+            let mut words = said.split(' ');
+            let id = words.next();
+            let ended = matches!(words.next(), Some("exited" | "killed"));
+            if ended || said.contains(" is still running;") {
+                self.batches.retain(|batch| batch.split(' ').next() != id);
+            }
         }
     }
 
@@ -246,7 +250,8 @@ pub struct Live {
     turn_open: bool,
     /// The ids of the `/compact` frames chela has not answered yet: it works until it has.
     pub compacts: Vec<String>,
-    /// The batches `/orchestrate` started that chela has not said the end of: `ID (pid N)`.
+    /// The batches `/orchestrate` started, until chela says that one ended or that it leaves it
+    /// running: `ID (pid N)`.
     pub batches: Vec<String>,
     /// A diff `tool_result` collapsed below 100 cols (AC-649-J): the full styled
     /// lines, ready to append via ctrl+o. Inline-viewport rows are write-once —
