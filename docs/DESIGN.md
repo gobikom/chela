@@ -187,7 +187,12 @@ files, functions, aliases, process substitution, earlier commands and the like) 
 Such a route is a documented limit, not a defect of this check, and is not closed one at a time.
 Known limits of the direct routes: of `xargs` and `parallel`, a replace string behind another
 launcher, `parallel`'s long or computed replacement strings and its header, table and separator
-options, two counts together, and a list several commands write in a group.
+options, a source of `parallel` that is standard input next to sources on the command line, a
+source that holds only blanks, two counts together, a list several commands write in a group, and
+a NUL that a `printf` format writes as digits. In the other direction, some long but honest
+commands stay refused: what they cost to read is over the work budget (a list of tens of kilobytes
+for a replace string in a shell script, or a command with hundreds of options behind `xcrun` or
+another launcher, sooner when a word holds `IFS`), or a launcher has more than 64 options of its own.
 
 ### 4.4 Display-only invariants (BUX-4, chela#567 #759)
 
@@ -671,7 +676,9 @@ resume(session_id) -> session                           # reattach from SQLite s
     computed where the policy is chosen from the same decision the startup notice uses: `off`
     when the engine refuses commands and no override names the rule, else `confined` or
     `unconfined` by `confinement_active`; a hook, a tier or an approval prompt can still
-    refuse or ask. `bash_override: true` (omitted when false) says a policy override, the
+    refuse or ask. `commands` (chela#609, omitted when empty) lists the names a `command` frame
+    may carry in this session; only a framed session with `--approval-channel` sends it.
+    `bash_override: true` (omitted when false) says a policy override, the
     committed file or `CHELA_POLICY_OVERRIDE`, names the rule that turns commands off when
     credentials are available and no sandbox is active (without credentials there is no such
     rule and the override changes nothing). It matters when `policy` is `headless` and
@@ -966,7 +973,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     frame, with `reason` one of `malformed`, `replay`, `duplicate`, `stale_attach`,
     `queue_full`, `not_delivered`, `no_turn_running`, `unsupported_in_this_phase`,
     `no_human_channel` (P1b: `user_shell`, `plan_decision` and `approval_answer`, and with P1c
-    `read_file`, `share` and `external_edit`, carry the user's authority and are refused unless the kernel started with `--approval-channel`,
+    `read_file`, `share` and `external_edit`, and `command` (chela#609), carry the user's authority and are refused unless the kernel started with `--approval-channel`,
     which requires framed input and a protected kernel process, or refuses to start: on Linux it
     makes the kernel non-dumpable and needs `kernel.yama.ptrace_scope` ≥ 1; on macOS (chela#609)
     the running chela must be signed with hardened runtime and no entitlements, with a valid,
@@ -1143,6 +1150,21 @@ resume(session_id) -> session                           # reattach from SQLite s
     naming each path edited since the last one. The result is `read_file_result {id, path, content,
     size}` or `{id, path, refused: <rule>}` with the reason on `policy_block`;
     **model switch** (chela#51, `--approval-channel` or `--allow-set-model` only, refused `not_permitted` otherwise): `set_model {model}` is a work frame, acked at once and run at the next turn boundary in arrival order with prompts, so a prompt sent before it runs on the old model and one sent after it on the new one; send `interrupt` first to switch now. `model` is 1 to 128 bytes, no control character, not starting with `-` (else `malformed`); a registry alias resolves as `/model` resolves it. The history is kept, and an `agent/` or `chela/` model not already in the chain is not built at runtime. Exactly one `model_switch_result {id, code, ...}` answers each accepted frame; on a success the audit `model_switch {from, to}` event comes just before it. `code` is `switched` (with `from`, `to`, `provider`, `provider_changed`, `in_chain`, `auth`: `ok|expired|unknown`; `in_chain: false` means the name was accepted as given and its spelling and sign-in are verified on the first turn, whose failure is that turn's normal error and is not undone), `already_active` (`from == to`), `invalid_model`, `restart_required`, `sign_in_required` (a stored login is expired, checked before any build) or `build_failed`. A failure changes nothing, carries the target's `provider` label and no model name or free text (detail goes to stderr, redacted). Only an explicit frame switches the model. A client of an older chela gets the frame refused `malformed`, so gate on that ack.
+    **typed command** (chela#609, `--approval-channel` only, refused `no_human_channel` otherwise,
+    with `--allow-set-model` too): `command {name, args}` is a work frame, acked at once and run
+    between turns in arrival order with prompts, as the plain REPL runs a typed line. `name` is
+    one of `process_start.commands` (`status`, `bg`, `skills`, `model`, `tasks`, `orchestrate`)
+    and `args` a string of at most 4096 bytes in one line (no line
+    break and no control character but a tab); for `model` it is empty or `--list` (a name goes through `set_model`). Any other
+    `name` or `args` is `malformed`; other extra keys are ignored. Both loops call the same functions, so the refusals are the same
+    (`tasks` and `orchestrate` in a session with CLI restrictions, such as `--sandbox` or
+    `--policy`; a sandbox set only as `sandbox.preset` in `config.json` is not one, as in the
+    plain REPL: the workers of a batch that `orchestrate` starts then run commands without asking through this session's
+    approvals, also when the session itself asks before every command), and the answer is redacted `command_reply` events. They go to the client and never into the conversation. Only the
+    reader makes a frame, from a line of stdin, or of the input spool with `--session-dir`, whose
+    MAC it verified: model text and tool output
+    cannot run a command. A `tasks` command holds the next turn for up to about 34 s, while the
+    reader goes on. A client sends the frame only when `commands` lists the name.
     **`--allow-set-model`** (framed interactive input only, else a usage error): accepts
     `set_model` without the approval channel, and no other frame that needs the channel. It
     changes no policy, sandbox or approval tier and is not passed to sub-agents. The frame MAC
@@ -1251,9 +1273,9 @@ resume(session_id) -> session                           # reattach from SQLite s
     an add-on client per §5, on P1b–P1d plumbing.
     With `chela-tui --answer-approvals` (chela#471, opt-in, Linux and macOS) it writes the framed input
     itself (`crates/chela-tui/src/wire.rs`): the `auth_init` line first, then one signed frame per
-    user input, with ids `t<n>`. It sends `prompt`, `set_model`, `interrupt`, `approval_answer`
-    and `plan_decision` (a plan whole: every step approved, or `cancel`) and refuses the other slash
-    commands locally. A card takes a key only 750 ms after both its first draw and the last key or
+    user input, with ids `t<n>`. It sends `prompt`, `set_model`, `interrupt`, `approval_answer`,
+    `plan_decision` (a plan whole: every step approved, or `cancel`) and, for the names in
+    `process_start.commands`, `command`, and refuses the other slash commands locally. A card takes a key only 750 ms after both its first draw and the last key or
     paste, and never a ctrl or alt chord. An edit starts from the `command` of the action, and the
     answer carries the text of the edit box as it is. When the channel cannot be opened, or chela ends
     before `process_start`, it says why and starts chela again without the channel.

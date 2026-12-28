@@ -243,6 +243,9 @@ pub struct StartFacts {
     /// prompt) can still refuse or ask for a call. Omitted when not known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bash: Option<&'static str>,
+    /// chela#609: the names a signed `command` frame may carry. Empty where none is accepted.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<&'static str>,
 }
 
 /// An instruction layer's load summary, without file paths or contents.
@@ -5063,6 +5066,7 @@ mod subagent_event_tests {
             "sandbox_default",
             "bash_override",
             "bash",
+            "commands",
             "facts",
         ] {
             assert!(before.get(key).is_none(), "{key} in {before}");
@@ -5094,6 +5098,7 @@ mod subagent_event_tests {
             sandbox_default: true,
             bash_override: true,
             bash: Some("unconfined"),
+            commands: vec!["status", "bg"],
         };
         let after = json_of(&start);
         assert_eq!(
@@ -5111,6 +5116,7 @@ mod subagent_event_tests {
         assert_eq!(after["confinement_active"], false);
         assert_eq!(after["bash_override"], true);
         assert_eq!(after["bash"], "unconfined");
+        assert_eq!(after["commands"], serde_json::json!(["status", "bg"]));
         // chela#465: the preset bash runs under, and whether chela chose it for a chat.
         assert_eq!(after["sandbox"], "workspace-write");
         assert_eq!(after["sandbox_default"], true);

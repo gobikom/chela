@@ -107,8 +107,14 @@ pub struct Slash {
 }
 
 impl Slash {
-    /// The items matching `draft` that work when `wired`. None, or a new draft: no row is chosen.
-    pub fn open(&mut self, draft: &str, skills: &[events::Listed], wired: bool) -> Vec<Item> {
+    /// The items matching `draft` that work when `wired` (the commands chela takes on the signed
+    /// channel). None, or a new draft: no row is chosen.
+    pub fn open(
+        &mut self,
+        draft: &str,
+        skills: &[events::Listed],
+        wired: Option<&[String]>,
+    ) -> Vec<Item> {
         if draft != self.draft {
             self.draft = draft.to_string();
             self.closed = false;
@@ -118,9 +124,10 @@ impl Slash {
             Some(typed) => filter(items(skills), typed),
             None => Vec::new(),
         };
-        found.retain(|item| !wired || wire::offered(&item.name));
-        // #545: a bare `/model` lists the models in the plain chat only (`wire::frame_for`).
-        if let Some(model) = found.iter_mut().find(|i| wired && i.name == "model") {
+        found.retain(|item| wired.is_none_or(|commands| wire::offered(&item.name, commands)));
+        // #545: a bare `/model` lists the models only where chela takes it (`wire::frame_for`).
+        let bare = wired.is_none_or(|commands| commands.iter().any(|c| c == "model"));
+        if let Some(model) = found.iter_mut().find(|i| !bare && i.name == "model") {
             model.note = "switch to the model you name".into();
         }
         if found.is_empty() {
@@ -278,27 +285,27 @@ mod tests {
     #[test]
     fn open_follows_the_draft() {
         let mut s = Slash::default();
-        assert_eq!(s.open("/", &[], false).len(), COMMANDS.len());
+        assert_eq!(s.open("/", &[], None).len(), COMMANDS.len());
         s.pick(4, true);
-        assert_eq!(s.open("/", &[], false).len(), COMMANDS.len());
+        assert_eq!(s.open("/", &[], None).len(), COMMANDS.len());
         assert_eq!((s.selected, s.moved), (4, true));
         assert_eq!(
-            names(&s.open("/s", &[], false)),
+            names(&s.open("/s", &[], None)),
             ["skills", "status", "steer", "stop"]
         );
         assert_eq!((s.selected, s.moved), (0, false));
         s.pick(99, true);
-        s.open("/s", &[], false);
+        s.open("/s", &[], None);
         assert_eq!(s.selected, 3, "the selection never passes the last row");
         s.close();
-        assert!(s.open("/s", &[], false).is_empty());
+        assert!(s.open("/s", &[], None).is_empty());
         assert_eq!((s.selected, s.moved), (0, false), "esc forgets the row");
-        assert_eq!(s.open("/st", &[], false).len(), 3);
+        assert_eq!(s.open("/st", &[], None).len(), 3);
         s.pick(2, true);
         s.hidden = true;
-        assert!(s.open("/st", &[], false).is_empty());
+        assert!(s.open("/st", &[], None).is_empty());
         s.hidden = false;
-        assert_eq!(s.open("/st", &[], false).len(), 3);
+        assert_eq!(s.open("/st", &[], None).len(), 3);
         assert_eq!(
             (s.selected, s.moved),
             (2, true),
@@ -312,7 +319,7 @@ mod tests {
         s.step(1);
         assert!(s.moved);
         for closed in ["", "hello", "/st op", "/st\n", "/nothing-like-this"] {
-            assert!(s.open(closed, &[], false).is_empty(), "{closed:?}");
+            assert!(s.open(closed, &[], None).is_empty(), "{closed:?}");
         }
     }
 

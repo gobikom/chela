@@ -42,6 +42,9 @@ about how commands are treated:
   calls that need approval, calls made while the session is unattended, and calls after the
   expiry date of an override file entry (`CHELA_POLICY_OVERRIDE` has no expiry). With `confinement_active:
   true` commands are confined regardless; with `policy: allow-all` there is no rule to lift.
+- `commands` (chela#609): the slash commands this session takes as signed `command` frames
+  (`status`, `bg`, `skills`, `model`, `tasks`, `orchestrate`). Left out without
+  `--approval-channel`.
 
 A key is left out when there is nothing to report or the value is not known. The path and
 the body of a definition file are never sent. A name is listed only when it has a plain

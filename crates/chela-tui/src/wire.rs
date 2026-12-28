@@ -16,6 +16,14 @@ const LINE_MAX: usize = 64 * 1024;
 const NOT_HERE: &str =
     "is not available while approvals are answered here; restart without --answer-approvals";
 
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
+use chela_transport::session_spool::reader::command_args_ok;
+/// No session has the channel on another system.
+#[cfg(not(any(target_os = "linux", target_os = "macos", all(test, unix))))]
+fn command_args_ok(_: &str) -> bool {
+    false
+}
+
 /// The commands of chela's plain chat that the slash list does not name, and a bare `/`.
 const MORE: [&str; 4] = ["", "queue", "proactive", "proposals"];
 
@@ -153,16 +161,18 @@ impl Wire {
 }
 
 /// Whether a line may start with `/name`, and so whether the `/` list offers it: a skill, or a
-/// command that has a frame or is answered on screen.
-pub fn offered(name: &str) -> bool {
+/// command that has a frame or is answered on screen. `commands`: `process_start.commands`.
+pub fn offered(name: &str, commands: &[String]) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(name, "model" | "stop" | "help" | "exit" | "quit")
+        || commands.iter().any(|command| command == name)
         || !MORE.contains(&&*lower) && !slash::COMMANDS.iter().any(|(command, _)| *command == lower)
 }
 
 /// The frame for one line the user sent, or why there is none. `STOP` and `/stop` cancel, as in
-/// the plain chat; any other chela command has no frame. A draft of several lines is a prompt.
-pub fn frame_for(text: &str, skills: &[Listed]) -> Result<Value> {
+/// the plain chat; another chela command has a frame when chela announced it (`commands`,
+/// chela#609; `None` before `process_start`). A draft of several lines is a prompt.
+pub fn frame_for(text: &str, skills: &[Listed], commands: Option<&[String]>) -> Result<Value> {
     let line = text.trim();
     if matches!(line, "STOP" | "/stop") {
         return Ok(json!({"type": "interrupt"}));
@@ -176,13 +186,34 @@ pub fn frame_for(text: &str, skills: &[Listed]) -> Result<Value> {
     if name == "model" && named && !rest.contains(char::is_control) {
         return Ok(json!({"type": "set_model", "model": rest}));
     }
-    if name == "model" {
+    let starting = commands.is_none();
+    let commands = commands.unwrap_or_default();
+    if word.is_some() && starting && (name == "model" || !offered(name, commands)) {
+        let why = format!("chela is still starting; send /{name} again when it has started");
+        return Err(Error::other(why));
+    }
+    let announced = commands.iter().any(|command| command == name);
+    if name == "model" && !(announced && matches!(rest, "" | "--list")) {
+        if announced && rest.starts_with('-') {
+            let given = crate::queue::preview(rest);
+            return Err(Error::other(format!(
+                "unknown option `{given}` — use /model, /model --list, or /model <name>"
+            )));
+        }
         return Err(Error::other("/model needs a model name here"));
     }
     if !rest.is_empty() && matches!(name, "stop" | "help" | "exit" | "quit") {
         return Err(Error::other(format!("/{name} takes no argument")));
     }
-    if word.is_some() && !offered(name) {
+    if word.is_some() && announced {
+        // The part before `rest` too: a pasted line break there is no typed command either.
+        if !command_args_ok(rest) || !command_args_ok(&line[..line.len() - rest.len()]) {
+            let why = "takes one line of at most 4096 bytes, without control characters";
+            return Err(Error::other(format!("/{name} {why}")));
+        }
+        return Ok(json!({"type": "command", "name": name, "args": rest}));
+    }
+    if word.is_some() && !offered(name, commands) {
         return Err(Error::other(format!("/{name} {NOT_HERE}")));
     }
     if skills.iter().any(|(skill, ..)| skill == name) {
@@ -223,8 +254,12 @@ mod tests {
     use super::*;
 
     fn frame(text: &str) -> std::result::Result<Value, String> {
+        frame_with(text, &[])
+    }
+
+    fn frame_with(text: &str, commands: &[String]) -> std::result::Result<Value, String> {
         let skills = [("deploy".to_string(), String::new(), String::new())];
-        frame_for(text, &skills).map_err(|e| e.to_string())
+        frame_for(text, &skills, Some(commands)).map_err(|e| e.to_string())
     }
 
     /// D1: what each kind of line becomes, and that no other chela command has a frame.
@@ -278,6 +313,44 @@ mod tests {
             &long,
         ] {
             assert!(frame(bad).unwrap_err().contains("model name"), "{bad:?}");
+        }
+    }
+
+    /// chela#609: a command chela announced has a frame; one it did not stays refused, and a model
+    /// name stays `set_model`.
+    #[test]
+    fn an_announced_command_becomes_a_command_frame() {
+        let commands = ["status", "model", "tasks"].map(String::from);
+        let frame = |line: &str| frame_with(line, &commands);
+        let command = |name, args| Ok(json!({"type": "command", "name": name, "args": args}));
+        assert_eq!(frame(" /status "), command("status", ""));
+        assert_eq!(frame("/tasks  show 1"), command("tasks", "show 1"));
+        assert_eq!(frame("/model"), command("model", ""));
+        assert_eq!(frame("/model --list"), command("model", "--list"));
+        let set = json!({"type": "set_model", "model": "opus"});
+        assert_eq!(frame("/model opus"), Ok(set));
+        for (line, given) in [("/model -x", "-x"), ("/model  --list x", "--list x")] {
+            let why =
+                format!("unknown option `{given}` — use /model, /model --list, or /model <name>");
+            assert_eq!(frame(line), Err(why));
+        }
+        for line in ["/bg", "/Status", "/compact", "/"] {
+            assert!(frame(line).unwrap_err().ends_with(NOT_HERE), "{line}");
+        }
+        let text = "/status\nof the build";
+        assert_eq!(frame(text), Ok(json!({"type": "prompt", "text": text})));
+        let most = "x".repeat(4096);
+        assert_eq!(frame(&format!("/tasks {most}")), command("tasks", &most));
+        for bad in [
+            &*format!("{most}x"),
+            "a\rb",
+            "a\u{2028}b",
+            "\u{2028}approve 5",
+            "a\u{85}b",
+            "a\u{1b}b",
+        ] {
+            let why = frame(&format!("/tasks {bad}")).unwrap_err();
+            assert!(why.starts_with("/tasks takes one line of at most 4096 bytes"));
         }
     }
 

@@ -271,6 +271,8 @@ pub struct Live {
     /// #467: `process_start.skills`, for the slash list and the work panel. Empty with a
     /// chela that lists none; the description is empty with one that sends names only.
     pub skills: Vec<Listed>,
+    /// chela#609: `process_start.commands`, the names chela takes as a signed `command` frame.
+    pub commands: Vec<String>,
     /// #468, for the work panel: `process_start.agents`; the sub-agents of the session, in
     /// start order; and the warning row for `process_start`'s allow-all or unconfined override.
     pub agent_defs: Vec<Listed>,
@@ -831,6 +833,16 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             live.input_events = v.get("input_events").and_then(Value::as_bool) == Some(true);
             live.started = true;
             live.skills = start_list(&v, "skills");
+            let commands = v["commands"].as_array().into_iter().flatten();
+            live.commands = commands
+                .filter_map(Value::as_str)
+                .filter(|name| {
+                    crate::slash::COMMANDS
+                        .iter()
+                        .any(|(known, _)| known == name)
+                })
+                .map(String::from)
+                .collect();
             live.agent_defs = start_list(&v, "agents");
             live.agent_runs.clear();
             (live.runs_dropped, live.called_skill, live.sandbox_failed) = (0, None, false);

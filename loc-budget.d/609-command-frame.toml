@@ -1,0 +1,11 @@
+# Refs chela#609 (typed commands in the framed loop, loc_bump): a signed `command` frame runs /status,
+# /bg, /skills, /model, /tasks and /orchestrate for a client with the human channel, and chela-tui
+# sends it. The frame check is part of the reader that verifies the session key, and the commands read
+# the state of the running session, so none of it can move to an MCP server. The repository owner
+# approved the chela-tui parity plan on 2026-12-28, with no line limit for that plan. Measured with
+# scripts/loc-gate.sh before and after this change:
+# chela 30372 to 30419, chela-transport 12432 to 12469, chela-tui 7223 to 7293.
+[budgets]
+chela = 47
+chela-transport = 37
+chela-tui = 70

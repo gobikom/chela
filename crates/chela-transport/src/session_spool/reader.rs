@@ -410,6 +410,7 @@ impl Reader {
             | FrameKind::Share
             | FrameKind::ExternalEdit
             | FrameKind::PlanDecision
+            | FrameKind::Command
                 if !self.context.human_channel =>
             {
                 ack(AckStatus::Rejected, Some(RejectReason::NoHumanChannel));
@@ -432,10 +433,12 @@ impl Reader {
             | FrameKind::ReadFile
             | FrameKind::Share
             | FrameKind::ExternalEdit
-            | FrameKind::SetModel => {
+            | FrameKind::SetModel
+            | FrameKind::Command => {
                 let field = match frame.kind {
                     FrameKind::Prompt => "text",
                     FrameKind::SetModel => "model",
+                    FrameKind::Command => "name",
                     FrameKind::UserShell => "command",
                     FrameKind::ReadFile | FrameKind::ExternalEdit => "path",
                     _ => "shell_id",
@@ -480,7 +483,9 @@ impl Reader {
                         .get("model")
                         .and_then(serde_json::Value::as_str)
                         .is_some_and(model_shape_ok);
-                if !has_field || !attachments_ok || !model_ok || !skill_ok {
+                let command_ok =
+                    frame.kind != FrameKind::Command || command_shape_ok(&frame.payload);
+                if !has_field || !attachments_ok || !model_ok || !skill_ok || !command_ok {
                     ack(AckStatus::Rejected, Some(RejectReason::Malformed));
                     return true;
                 }
@@ -530,6 +535,36 @@ fn model_shape_ok(model: &str) -> bool {
         && model.len() <= 128
         && !model.starts_with('-')
         && !model.chars().any(char::is_control)
+}
+
+/// chela#609: the commands a `command` frame may name; `process_start.commands` lists them.
+pub const COMMAND_NAMES: [&str; 6] = ["status", "bg", "skills", "model", "tasks", "orchestrate"];
+
+/// chela#609: `args` is one typed line ([`command_args_ok`]). `model` takes nothing or `--list`:
+/// a switch is a `set_model` frame, with its own checks and result.
+fn command_shape_ok(payload: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let text = |key: &str| payload.get(key).and_then(serde_json::Value::as_str);
+    let (Some(name), Some(args)) = (text("name"), text("args")) else {
+        return false;
+    };
+    COMMAND_NAMES.contains(&name)
+        && command_args_ok(args)
+        && (name != "model" || matches!(args.trim(), "" | "--list"))
+}
+
+/// chela#609: whether a `command` frame may carry `args`. chela-tui asks before it sends one.
+#[must_use]
+pub fn command_args_ok(args: &str) -> bool {
+    args.len() <= 4096 && one_typed_line(args)
+}
+
+/// No line break of any kind (\r, \x0b, \x0c, U+0085, U+2028, U+2029) and no other control
+/// character but a tab.
+#[must_use]
+pub fn one_typed_line(text: &str) -> bool {
+    !text
+        .chars()
+        .any(|c| c.is_control() && c != '\t' || matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
 /// chela#65 item 6: a skill name as `process_start.skills[].name` spells it:
@@ -1176,6 +1211,7 @@ mod tests {
         f.reader.handle(work("read_file", "r1", 4));
         f.reader.handle(work("share", "s1", 5));
         f.reader.handle(work("external_edit", "e1", 6));
+        f.reader.handle(command("c1", 7, "status", ""));
         let no_channel = Some(RejectReason::NoHumanChannel);
         assert_eq!(
             acks(&f),
@@ -1186,6 +1222,7 @@ mod tests {
                 ("r1".to_string(), AckStatus::Rejected, no_channel),
                 ("s1".to_string(), AckStatus::Rejected, no_channel),
                 ("e1".to_string(), AckStatus::Rejected, no_channel),
+                ("c1".to_string(), AckStatus::Rejected, no_channel),
             ]
         );
     }
@@ -1315,12 +1352,13 @@ mod tests {
             "share",
             "external_edit",
             "plan_decision",
+            "command",
         ];
         for (n, kind) in (1..).zip(refused) {
             f.reader.handle(work(kind, kind, n));
         }
         f.reader.handle(signed(serde_json::json!({
-            "type": "prompt", "id": "att", "epoch": 0, "n": 7, "text": "hi", "attachments": ["a"]
+            "type": "prompt", "id": "att", "epoch": 0, "n": 8, "text": "hi", "attachments": ["a"]
         })));
         let mut expected: Vec<_> = refused
             .iter()
@@ -1336,7 +1374,7 @@ mod tests {
         assert_eq!(acks(&f), expected);
 
         let frame = serde_json::json!(
-            {"type": "set_model", "id": "m1", "epoch": 0, "n": 8, "model": "codex/example"}
+            {"type": "set_model", "id": "m1", "epoch": 0, "n": 9, "model": "codex/example"}
         );
         let forged = sign_frame(&SessionKey::new([4u8; 32]), &frame);
         f.reader.handle(BoundedLine::Line(forged));
@@ -1347,6 +1385,151 @@ mod tests {
         let queued = f.demux.close_and_drain();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].kind, FrameKind::SetModel);
+    }
+
+    fn command(id: &str, n: u64, name: &str, args: &str) -> BoundedLine {
+        signed(serde_json::json!(
+            {"type": "command", "id": id, "epoch": 0, "n": n, "name": name, "args": args}
+        ))
+    }
+
+    /// chela#609: while a turn runs a `command` is acked at once and only queued, in arrival
+    /// order with prompts. Mutant: run it in the reader (the queue goes red).
+    #[test]
+    fn every_command_is_queued_during_a_turn() {
+        let mut f = fixture();
+        f.demux.set_turn_running(true);
+        f.reader.handle(work("prompt", "p1", 1));
+        for (n, name) in (2..).zip(COMMAND_NAMES) {
+            f.reader.handle(command(name, n, name, ""));
+        }
+        f.reader.handle(command("list", 8, "model", " --list "));
+        f.reader
+            .handle(command("long", 9, "tasks", &"x".repeat(4096)));
+        assert!(acks(&f).iter().all(|(_, s, _)| *s == AckStatus::Accepted));
+        let queued = f.demux.close_and_drain();
+        let ids: Vec<_> = queued.iter().filter_map(|w| w.id()).collect();
+        assert_eq!(ids[0], "p1");
+        assert_eq!(ids[1..7], COMMAND_NAMES);
+        assert_eq!(ids[7..], ["list", "long"]);
+        assert!(queued[1..].iter().all(|w| w.kind == FrameKind::Command));
+        assert_eq!(f.interrupt.0.load(Ordering::SeqCst), 0);
+    }
+
+    /// An unknown name or a wrong shape is `malformed` and never queued. A model name is one
+    /// too: it needs a `set_model` frame.
+    #[test]
+    fn a_command_of_another_shape_is_malformed() {
+        let mut f = fixture();
+        let mut bad: Vec<serde_json::Value> = [
+            ("", ""),
+            ("Status", ""),
+            ("status ", ""),
+            ("/status", ""),
+            ("stat\u{200b}us", ""),
+            ("st\u{430}tus", ""),
+            ("compact", ""),
+            ("exit", ""),
+            ("model", "codex/example"),
+            ("model", "--list x"),
+            ("model", "\u{200b}"),
+            ("tasks", "list\nmore"),
+            ("tasks", &"x".repeat(4097)),
+        ]
+        .iter()
+        .map(|(name, args)| serde_json::json!({"name": name, "args": args}))
+        .collect();
+        bad.extend([
+            serde_json::json!({}),
+            serde_json::json!({"name": "status"}),
+            serde_json::json!({"args": ""}),
+            serde_json::json!({"name": "status", "args": null}),
+            serde_json::json!({"name": "status", "args": ["x"]}),
+            serde_json::json!({"name": ["status"], "args": ""}),
+            serde_json::json!({"command": "status", "args": ""}),
+        ]);
+        let total = bad.len();
+        for (n, mut frame) in (1u64..).zip(bad) {
+            (frame["type"], frame["id"]) = ("command".into(), format!("c{n}").into());
+            (frame["epoch"], frame["n"]) = (0.into(), n.into());
+            f.reader.handle(signed(frame.clone()));
+            let last = acks(&f).pop().expect("an ack");
+            assert_eq!(last.2, Some(RejectReason::Malformed), "{frame}");
+        }
+        assert_eq!(acks(&f).len(), total);
+        assert!(f.demux.close_and_drain().is_empty());
+    }
+
+    /// Seed 609, 2000 rounds: random `args` are taken only when no character in them breaks a
+    /// line or controls a terminal; the invisible ones that do neither pass as typed.
+    #[test]
+    fn command_args_are_one_line_whatever_they_hold() {
+        const BREAKS: [char; 12] = [
+            '\0', '\n', '\r', '\u{b}', '\u{c}', '\u{1b}', '\u{7f}', '\u{85}', '\u{9b}', '\u{2028}',
+            '\u{2029}', '\u{8}',
+        ];
+        const FINE: [char; 12] = [
+            'a',
+            ' ',
+            '\t',
+            '-',
+            'ก',
+            '\u{200b}',
+            '\u{202e}',
+            '\u{ad}',
+            '\u{600}',
+            '\u{605}',
+            '\u{e0041}',
+            '\u{feff}',
+        ];
+        let mut state = 609u64;
+        let mut next = |bound: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % bound
+        };
+        for round in 0..2000 {
+            let mut args: Vec<char> = (0..next(40)).map(|_| FINE[next(12)]).collect();
+            let broken = round % 2 == 1;
+            if broken {
+                args.insert(next(args.len() + 1), BREAKS[next(12)]);
+            }
+            let args: String = args.into_iter().collect();
+            let frame = serde_json::json!({"name": "tasks", "args": args});
+            let taken = command_shape_ok(frame.as_object().expect("an object"));
+            assert_eq!(taken, !broken, "round {round}: {args:?}");
+        }
+    }
+
+    /// The checks of every other frame hold for `command`: a wrong key is not answered at all,
+    /// and a replayed number, a used id and another epoch are refused by name.
+    #[test]
+    fn a_forged_or_replayed_command_never_runs() {
+        let mut f = fixture();
+        let frame = |id: &str, epoch: u64, n: u64| serde_json::json!({"type": "command", "id": id, "epoch": epoch, "n": n, "name": "tasks", "args": "approve 1"});
+        f.reader
+            .handle(BoundedLine::Line(frame("c0", 0, 1).to_string()));
+        let other = SessionKey::new([4u8; 32]);
+        f.reader
+            .handle(BoundedLine::Line(sign_frame(&other, &frame("c0", 0, 1))));
+        assert!(acks(&f).is_empty(), "an unsigned frame is never acked");
+        f.reader.handle(signed(frame("c1", 0, 1)));
+        f.reader.handle(signed(frame("c2", 0, 1)));
+        f.reader.handle(signed(frame("c1", 0, 2)));
+        f.reader.handle(signed(frame("c3", 7, 3)));
+        let got = acks(&f);
+        assert_eq!(got[0], ("c1".to_string(), AckStatus::Accepted, None));
+        let reasons: Vec<_> = got[1..].iter().map(|a| a.2).collect();
+        assert_eq!(
+            reasons,
+            [
+                Some(RejectReason::Replay),
+                Some(RejectReason::Duplicate),
+                Some(RejectReason::StaleAttach)
+            ]
+        );
+        assert_eq!(f.demux.close_and_drain().len(), 1);
     }
 
     #[test]
