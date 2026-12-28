@@ -4,7 +4,7 @@
 # off-process text, which is made of several sinks, does so once for the whole line. The
 # repository owner delegated the decision on this raise; these are the exact measured numbers,
 # with no slack. Measured with scripts/loc-gate.sh against origin/main: chela-context 14363 to
-# 14377, chela-transport 12469 to 12599, chela-kernel 23265 to 23271, chela 30585 to 30604.
+# 14377, chela-transport 12480 to 12610, chela-kernel 23265 to 23271, chela 30647 to 30666.
 [budgets]
 chela-context = 14
 chela-transport = 130
