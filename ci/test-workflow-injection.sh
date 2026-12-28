@@ -457,6 +457,21 @@ case "$CYCLE_OUT" in
 esac
 rm -rf "$SCRATCH/cyclic"
 
+# 8b. (#164) An alias is refused while parsing, as exit 2: nested ones would expand to millions of nodes.
+cat > "$SCRATCH/.github/workflows/alias.yml" <<'YAML'
+name: alias
+on: [pull_request]
+x-a: &a [k]
+x-b: *a
+YAML
+ALIAS_RC=0
+ALIAS_OUT=$(cd "$SCRATCH" && scripts/workflow-injection-gate.sh 2>&1) || ALIAS_RC=$?
+if [ "$ALIAS_RC" -ne 2 ] || ! grep -qF 'an alias (*a) is refused' <<<"$ALIAS_OUT"; then
+  echo "SELF-TEST FAIL: a YAML alias must be refused with exit 2, got exit $ALIAS_RC:"
+  printf '%s\n' "$ALIAS_OUT"; exit 1
+fi
+rm -f "$SCRATCH/.github/workflows/alias.yml"
+
 # 9. Vacuity: a run that discovers nothing must refuse, not report ok.
 EMPTY=$(mktemp -d)
 mkdir -p "$EMPTY/scripts"
