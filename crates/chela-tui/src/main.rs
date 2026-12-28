@@ -4964,9 +4964,12 @@ mod queue_tests {
             let fake = format!("{mark} chela is no longer running (output closed)");
             // One char per range of the mode; then chars of the other mode, left alone.
             let (like, not): (&[&str], &[&str]) = if ascii {
-                (&["^", "ˆ", "＾", "‸"], &["▌", "█"])
+                (&["^", "ˆ", "＾", "‸", "˄", "⌃"], &["▌", "█"])
             } else {
-                (&["│", "▍", "▮", "❙", "🭰"], &["^", "█ 40%"])
+                (
+                    &["│", "▍", "▮", "❙", "🭰", "⎸", "⏐", "｜", "￨"],
+                    &["^", "█ 40%"],
+                )
             };
             for width in [40u16, 80, 120] {
                 let w = width as usize;
@@ -5560,8 +5563,8 @@ mod queue_tests {
         fact(&mut app, 1, "queue", "", 1);
         on_closed(&mut app, "gone".into());
         let rows = [
-            "  not run (chela exited): one",
-            "  not run (chela exited): two",
+            "not run (chela exited): one",
+            "not run (chela exited): two",
             "gone",
         ];
         assert_eq!(drain(&mut app), rows);
@@ -5721,7 +5724,7 @@ mod queue_tests {
         let (mut app, mut w) = (unstarted_app(), Vec::new());
         send(&mut app, "one", &mut w);
         on_closed(&mut app, "bye".into());
-        assert_eq!(drain(&mut app), ["  not run (chela exited): one", "bye"]);
+        assert_eq!(drain(&mut app), ["not run (chela exited): one", "bye"]);
         check_start_wait(&mut app, Instant::now() + START_WAIT);
         assert!(drain(&mut app).is_empty());
     }
@@ -5739,14 +5742,8 @@ mod queue_tests {
         quit(&mut app);
         exit_drain(&mut app, &rx, 80);
         let rows = drain(&mut app);
-        assert!(
-            rows.iter().any(|r| r == "  not run (quit): one"),
-            "{rows:?}"
-        );
-        assert!(
-            rows.iter().any(|r| r == "  not run (quit): two"),
-            "{rows:?}"
-        );
+        assert!(rows.iter().any(|r| r == "not run (quit): one"), "{rows:?}");
+        assert!(rows.iter().any(|r| r == "not run (quit): two"), "{rows:?}");
         // A line typed after the timeout, before any start, is listed too.
         let (mut app, mut w) = (unstarted_app(), Vec::new());
         check_start_wait(&mut app, Instant::now() + START_WAIT);
@@ -5756,7 +5753,7 @@ mod queue_tests {
         cancel(&mut app, Some(&mut w));
         drain(&mut app);
         exit_drain(&mut app, &rx, 80);
-        assert_eq!(drain(&mut app), ["  not run (quit): three"]);
+        assert_eq!(drain(&mut app), ["not run (quit): three"]);
     }
 
     /// BUX-3 #1351 T1: a late start with input events pairs the early lines by text: they
@@ -5779,7 +5776,7 @@ mod queue_tests {
         let not_run: Vec<&String> = rows.iter().filter(|r| r.contains("not run")).collect();
         assert_eq!(
             not_run,
-            ["  not run (quit): one", "  not run (quit): two"],
+            ["not run (quit): one", "not run (quit): two"],
             "{rows:?}"
         );
         // Taken after the late start: paired by text, not echoed again.
@@ -5850,7 +5847,7 @@ mod queue_tests {
         check_start_wait(&mut app, Instant::now() + START_WAIT);
         let rows = leftover(&mut app);
         assert!(
-            rows.iter().any(|r| r == "  not run (tui error): one"),
+            rows.iter().any(|r| r == "▍ not run (tui error): one"),
             "{rows:?}"
         );
         let (mut app, mut w) = (unstarted_app(), Vec::new());
@@ -5897,8 +5894,8 @@ mod queue_tests {
             assert_eq!(
                 not_run,
                 [
-                    format!("  not run ({reason}): alpha"),
-                    format!("  not run ({reason}): bravo")
+                    format!("not run ({reason}): alpha"),
+                    format!("not run ({reason}): bravo")
                 ]
             );
         }
@@ -5907,7 +5904,7 @@ mod queue_tests {
         send(&mut app, "alpha", &mut w);
         send(&mut app, "STOP", &mut w);
         on_closed(&mut app, "bye".into());
-        assert_eq!(drain(&mut app), ["  not run (chela exited): alpha", "bye"]);
+        assert_eq!(drain(&mut app), ["not run (chela exited): alpha", "bye"]);
         // A late start with input events still pairs the STOP's receipt to the STOP.
         let (mut app, mut w) = (unstarted_app(), Vec::new());
         send(&mut app, "alpha", &mut w);
@@ -6139,7 +6136,7 @@ mod queue_tests {
     #[test]
     fn quit_lists_queued_lines_not_run() {
         let _g = events::display_test_lock();
-        let rows = "  not run (quit): a|  not run (quit): b";
+        let rows = "not run (quit): a|not run (quit): b";
         for key in ["/exit", "/quit", "d", "c", "cc"] {
             let (mut app, mut w) = queued_two();
             app.live.busy = key == "cc";
@@ -6189,7 +6186,7 @@ mod queue_tests {
             r#"{"type":"input_taken","input_seq":1,"source":"user","kind":"turn","waiting":1}"#;
         close_at_quit(&mut app, &[taken]);
         let rows = drain(&mut app);
-        assert_eq!(rows, ["❯ a", "", "  not run (quit): b"], "{rows:?}");
+        assert_eq!(rows, ["❯ a", "", "not run (quit): b"], "{rows:?}");
         assert!(!rows.iter().any(|r| r.contains("resynced")));
     }
 
@@ -6232,7 +6229,7 @@ mod queue_tests {
     fn leftover_names_undrawn_rows_and_lines() {
         let mut app = queued_two().0;
         app.pending.push(vec![Span::raw("undrawn")]);
-        let rows = "undrawn|  not run (tui error): a|  not run (tui error): b";
+        let rows = "undrawn|▍ not run (tui error): a|▍ not run (tui error): b";
         assert_eq!(leftover(&mut app).join("|"), rows);
         assert!(leftover(&mut app).is_empty(), "stores empty");
     }
@@ -6243,7 +6240,7 @@ mod queue_tests {
         app.pending.push(vec![Span::raw("row")]);
         let failed = flush_with(&mut app, 80, |_| Err(std::io::Error::other("x")));
         assert!(failed.is_err() && app.pending.len() == 1);
-        let rows = "row|  not run (tui error): a|  not run (tui error): b";
+        let rows = "row|▍ not run (tui error): a|▍ not run (tui error): b";
         assert_eq!(leftover(&mut app).join("|"), rows);
     }
 
@@ -6631,7 +6628,7 @@ mod bux_goldens {
             quit(&mut app);
             exit_drain(&mut app, &rx, w);
             let text = screen(&mut app, w, h);
-            for row in ["  not run (quit): one", "  not run (quit): two"] {
+            for row in ["▍ not run (quit): one", "▍ not run (quit): two"] {
                 assert!(text.lines().any(|r| r == row), "{text}");
             }
             assert_golden(&format!("slow-start-quit.{w}x{h}.txt"), &text);
@@ -6658,7 +6655,7 @@ mod bux_goldens {
             exit_drain(&mut app, &rx, w);
             let text = screen(&mut app, w, h);
             assert_eq!(text.lines().filter(|r| r.starts_with("❯ one")).count(), 1);
-            assert!(text.lines().any(|r| r == "  not run (quit): one"), "{text}");
+            assert!(text.lines().any(|r| r == "▍ not run (quit): one"), "{text}");
             assert_golden(&format!("late-start-quit.{w}x{h}.txt"), &text);
         }
     }
