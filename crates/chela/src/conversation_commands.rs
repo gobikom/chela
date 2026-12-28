@@ -29,10 +29,12 @@ pub(crate) fn resume_prompt(outcome: TaskOutcome, ts: &TaskState) -> String {
         .map(|ac| format!("  - [{}] {}", ac.id, ac.description))
         .collect();
     format!(
-        "[RETRY] Resume previous task (failed: {}). Goal: {}. {} ACs pending:\n{}",
+        "{}{}). Goal: {}. {}{}{}",
+        crate::sessions::RETRY_PROMPT_HEAD,
         outcome.as_str(),
         ts.goal,
         pending.len(),
+        crate::sessions::RETRY_PROMPT_LIST,
         pending.join("\n"),
     )
 }

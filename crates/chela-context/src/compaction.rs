@@ -373,6 +373,17 @@ pub fn first_paired_index(messages: &[ConversationMessage], candidate: usize) ->
 /// pins that.
 pub(crate) const COMPACTION_TRUNCATION_NOTICE: &str =
     "\n\n[...truncated by chela: content exceeded";
+const COMPACTION_TRUNCATION_END: &str = " token budget]";
+
+/// `text` without the notice this truncator left at its end; `None` when it ends in none.
+#[must_use]
+pub fn before_truncation_notice(text: &str) -> Option<&str> {
+    let (head, budget) = text
+        .strip_suffix(COMPACTION_TRUNCATION_END)?
+        .rsplit_once(COMPACTION_TRUNCATION_NOTICE)?;
+    budget.strip_prefix(" the ")?.parse::<usize>().ok()?;
+    Some(head)
+}
 
 /// Truncate every `Text` and `ToolResult` block in `message` to a per-block
 /// allowance. `ToolUse` blocks are left alone: their input is the model's own
@@ -381,7 +392,8 @@ fn truncate_oversized_message(message: &mut ConversationMessage, budget_tokens: 
     let target_chars = budget_tokens
         .saturating_mul(RESCUE_CHARS_PER_TOKEN)
         .max(RESCUE_MIN_CHARS);
-    let notice = format!("{COMPACTION_TRUNCATION_NOTICE} the {budget_tokens} token budget]");
+    let notice =
+        format!("{COMPACTION_TRUNCATION_NOTICE} the {budget_tokens}{COMPACTION_TRUNCATION_END}");
     for block in &mut message.blocks {
         match block {
             // Reasoning is echoed back verbatim, so an oversized one is cut like text (never
