@@ -163,7 +163,7 @@ child, so the session is never blocked and nothing runs in-process.
 The child runs in its own session, with this session's environment minus the same startup and
 grant keys every supervised child loses, and no `CHELA_INPUT_EVENTS`; nothing is added. Its
 stdout and stderr go to `orchestrate-runs/` next to `sessions.db` (directory `0700`, files
-`0600`). It outlives `/exit`: `/exit` lists the running batches and `kill -TERM -PID` stops one.
+`0600`). It outlives `/exit`: `/exit` lists the running batches (`chela-tui` too, on every quit) and `kill -TERM -PID` stops one.
 A session started with `--sandbox`, `--policy`, `--profile`, `--mcp`, `--no-gh`,
 `--no-user-instructions`, `--proactive` or under an attended parent refuses `/orchestrate`, because the batch builds its worker context from
 configuration defaults and would be wider than the session; run `chela orchestrate` from a
@@ -177,7 +177,9 @@ the session) each reply is one `command_reply` event (`command`, redacted `lines
 reply the same way there (`command` is `status`, `bg`, `skills` or `model`), so every stdout
 line of such a session is JSON; in the plain REPL they are drawn as before. With framed input
 (`--input-format stream-json`) and `--approval-channel` the same commands come as signed
-`command` frames, with the same rules and replies. In the `chela-tui` transcript, a row of model text that starts with a box-drawing or block character, another vertical bar, or `●` `■` `▶` `○` is shown with a leading backslash, so it cannot pass for chela-tui's own rows (in ASCII mode only `^` and its lookalikes are treated so). The `status` reply
+`command` frames, with the same rules and replies. There `/goal` and `/compact` answer with a
+`command_reply` too, which has a `code` (`ok`, `refused`, `failed`, `nothing_to_compact`,
+`interrupted` or `blocked`). In the `chela-tui` transcript, a row of model text that starts with a box-drawing or block character, another vertical bar, or `●` `■` `▶` `○` is shown with a leading backslash, so it cannot pass for chela-tui's own rows (in ASCII mode only `^` and its lookalikes are treated so). The `status` reply
 has the model, auth, policy, cost, context, skill and MCP rows (the turn count and the elapsed
 time are in the turn events), a `skills` reply lists at most 200 skills and then counts the
 rest, and a `/model <name>` switch is still its own `model_switch` event, followed by the one

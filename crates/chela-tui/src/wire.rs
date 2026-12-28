@@ -1,7 +1,7 @@
 //! The signed channel of `--answer-approvals` (chela#471, Linux and macOS): what each line and answer
 //! of the user becomes on chela's stdin. The first line is the session key (`auth_init`), then
 //! every line is a frame signed with it. Only key handlers write here: nothing chela or the model
-//! prints can become a frame. All of it but the key itself is built and tested on every OS.
+//! prints can become a frame. All of it but the key itself is built on every OS.
 
 use std::io::{Error, Result, Write};
 use std::path::PathBuf;
@@ -17,8 +17,10 @@ const NOT_HERE: &str =
     "is not available while approvals are answered here; restart without --answer-approvals";
 
 #[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
-use chela_transport::session_spool::reader::command_args_ok;
+use chela_transport::session_spool::reader::{command_args_ok, COMMAND_NAMES};
 /// No session has the channel on another system.
+#[cfg(not(any(target_os = "linux", target_os = "macos", all(test, unix))))]
+const COMMAND_NAMES: [&str; 0] = [];
 #[cfg(not(any(target_os = "linux", target_os = "macos", all(test, unix))))]
 fn command_args_ok(_: &str) -> bool {
     false
@@ -158,6 +160,11 @@ impl Wire {
         out.flush()?;
         Ok(id)
     }
+
+    /// The id of the last frame.
+    pub fn last_id(&self) -> String {
+        format!("t{}", self.n)
+    }
 }
 
 /// Whether a line may start with `/name`, and so whether the `/` list offers it: a skill, or a
@@ -167,6 +174,11 @@ pub fn offered(name: &str, commands: &[String]) -> bool {
     matches!(name, "model" | "stop" | "help" | "exit" | "quit")
         || commands.iter().any(|command| command == name)
         || !MORE.contains(&&*lower) && !slash::COMMANDS.iter().any(|(command, _)| *command == lower)
+}
+
+/// Whether a chela of this version takes `/name`: before `process_start` it may still announce it.
+pub fn may_come(name: &str) -> bool {
+    COMMAND_NAMES.contains(&name)
 }
 
 /// The frame for one line the user sent, or why there is none. `STOP` and `/stop` cancel, as in
@@ -182,13 +194,18 @@ pub fn frame_for(text: &str, skills: &[Listed], commands: Option<&[String]>) -> 
         word.split_once(char::is_whitespace).unwrap_or((word, ""))
     });
     let rest = rest.trim();
-    let named = !rest.is_empty() && !rest.starts_with('-') && rest.len() <= 128;
-    if name == "model" && named && !rest.contains(char::is_control) {
+    // The part before `rest` too: a pasted line break there is no typed command either.
+    let one_line = command_args_ok(rest) && command_args_ok(&line[..line.len() - rest.len()]);
+    if name == "model" && !rest.is_empty() && !rest.starts_with('-') {
+        if !one_line || rest.len() > 128 || rest.contains('\t') {
+            let why = "/model takes one name of at most 128 bytes, without control characters";
+            return Err(Error::other(why));
+        }
         return Ok(json!({"type": "set_model", "model": rest}));
     }
     let starting = commands.is_none();
     let commands = commands.unwrap_or_default();
-    if word.is_some() && starting && (name == "model" || !offered(name, commands)) {
+    if starting && may_come(name) {
         let why = format!("chela is still starting; send /{name} again when it has started");
         return Err(Error::other(why));
     }
@@ -206,8 +223,7 @@ pub fn frame_for(text: &str, skills: &[Listed], commands: Option<&[String]>) -> 
         return Err(Error::other(format!("/{name} takes no argument")));
     }
     if word.is_some() && announced {
-        // The part before `rest` too: a pasted line break there is no typed command either.
-        if !command_args_ok(rest) || !command_args_ok(&line[..line.len() - rest.len()]) {
+        if !one_line {
             let why = "takes one line of at most 4096 bytes, without control characters";
             return Err(Error::other(format!("/{name} {why}")));
         }
@@ -253,16 +269,19 @@ pub fn configured(home: Option<PathBuf>) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn frame(text: &str) -> std::result::Result<Value, String> {
         frame_with(text, &[])
     }
 
+    #[cfg(unix)]
     fn frame_with(text: &str, commands: &[String]) -> std::result::Result<Value, String> {
         let skills = [("deploy".to_string(), String::new(), String::new())];
         frame_for(text, &skills, Some(commands)).map_err(|e| e.to_string())
     }
 
     /// D1: what each kind of line becomes, and that no other chela command has a frame.
+    #[cfg(unix)]
     #[test]
     fn each_line_becomes_its_frame_or_is_refused() {
         for (line, want) in [
@@ -304,20 +323,42 @@ mod tests {
         for line in ["/", "/ x", "/queue", "/Proactive on", "/proposals"] {
             assert!(frame(line).unwrap_err().ends_with(NOT_HERE), "{line}");
         }
-        let long = format!("/model {}", "m".repeat(129));
-        for bad in [
-            "/model",
-            "/model --list",
-            "/model -x",
-            "/model a\u{7}b",
-            &long,
-        ] {
+        for bad in ["/model", "/model --list", "/model -x"] {
             assert!(frame(bad).unwrap_err().contains("model name"), "{bad:?}");
         }
+        let long = format!("/model {}", "m".repeat(129));
+        let breaks = ['\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'];
+        let pasted = breaks.map(|c| [format!("/model{c}opus"), format!("/model a{c}b")]);
+        let other = ["/model a\u{7}b".into(), "/model a\tb".into(), long];
+        for bad in pasted.iter().flatten().chain(&other) {
+            let why = frame(bad).unwrap_err();
+            assert!(
+                why.contains("one name of at most 128 bytes"),
+                "{bad:?}: {why}"
+            );
+        }
+    }
+
+    /// Before `process_start` only a command chela may announce is worth sending again.
+    #[cfg(unix)]
+    #[test]
+    fn before_the_start_only_what_may_come_is_put_off() {
+        let frame = |line: &str| frame_for(line, &[], None).map_err(|e| e.to_string());
+        for line in ["/model", "/model --list", "/tasks list", "/compact"] {
+            assert!(
+                frame(line).unwrap_err().contains("still starting"),
+                "{line}"
+            );
+        }
+        for line in ["/steer x", "/queue", "/proposals", "/", "/Status"] {
+            assert!(frame(line).unwrap_err().ends_with(NOT_HERE), "{line}");
+        }
+        assert!(frame("/model opus").is_ok() && frame("/nope").is_ok());
     }
 
     /// chela#609: a command chela announced has a frame; one it did not stays refused, and a model
     /// name stays `set_model`.
+    #[cfg(unix)]
     #[test]
     fn an_announced_command_becomes_a_command_frame() {
         let commands = ["status", "model", "tasks"].map(String::from);

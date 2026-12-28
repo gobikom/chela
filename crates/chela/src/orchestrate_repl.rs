@@ -43,15 +43,27 @@ fn cap_line(mut line: String) -> String {
 /// The one place a reply is shown, every line redacted and capped. Text mode (`sink` is `None`)
 /// prints to stderr; stream-json mode emits one `command_reply` event, which chela-tui renders.
 pub(crate) fn say(r: &SecretRedactor, sink: Option<&StreamEmitter>, command: &str, text: &str) {
+    say_coded(r, sink, command, None, text);
+}
+
+/// [`say`] with the outcome as a `code`; such a reply is sent even with no lines.
+pub(crate) fn say_coded(
+    r: &SecretRedactor,
+    sink: Option<&StreamEmitter>,
+    command: &str,
+    code: Option<&str>,
+    text: &str,
+) {
     let lines: Vec<String> = text.lines().map(|l| cap_line(r.one_line_safe(l))).collect();
     match sink {
         None => lines
             .iter()
             .for_each(|l| chela_transport::feprintln!("{l}")),
-        Some(_) if lines.is_empty() => {}
+        Some(_) if lines.is_empty() && code.is_none() => {}
         Some(emitter) => emitter.emit_lossy(&Event::CommandReply {
             command: command.to_string(),
             lines,
+            code: code.map(str::to_string),
         }),
     }
 }
