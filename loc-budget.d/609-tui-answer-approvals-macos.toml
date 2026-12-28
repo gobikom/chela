@@ -1,0 +1,3 @@
+# chela#609 (answer approval requests in the terminal UI on macOS, loc_bump): chela-tui checks its own code signature (hardened runtime, no entitlements) and hardens itself before it makes the session key. The repository owner approved a raise of at most 150 for this part. It is in chela-tui, not shared through chela-transport, because only this cap was approved. Measured with scripts/loc-gate.sh on origin/main 0f782274 plus this change: chela-tui 6937 to 6997.
+[budgets]
+chela-tui = 59

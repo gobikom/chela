@@ -1,6 +1,6 @@
 #!/bin/sh
-# Sign a chela binary with macOS hardened runtime (ad hoc, no entitlements), so that it
-# can offer --approval-channel. A plain cargo build or download cannot. Run it again
+# Sign a chela or chela-tui binary with macOS hardened runtime (ad hoc, no entitlements), so that it
+# can offer --approval-channel (chela) or --answer-approvals (chela-tui). A plain cargo build or download cannot. Run it again
 # after every rebuild or update.
 set -eu
 
@@ -10,7 +10,7 @@ fail() {
 }
 
 [ "$(uname -s)" = Darwin ] || fail "macOS only"
-[ "$#" -eq 1 ] || fail "usage: tools/sign-macos.sh <path to chela>"
+[ "$#" -eq 1 ] || fail "usage: tools/sign-macos.sh <path to chela or chela-tui>"
 bin=$1
 case $bin in -*) bin=./$bin ;; esac
 [ -f "$bin" ] || fail "no such file: $bin"

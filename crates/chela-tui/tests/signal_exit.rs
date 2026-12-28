@@ -53,6 +53,11 @@ impl Tui {
     /// With `args`. The fake that has the approval channel is `wired`, and refuses it when the
     /// arguments say `refuse`.
     fn start_with(tag: &str, ignore_hup: bool, args: &[&str]) -> Self {
+        let program = PathBuf::from(env!("CARGO_BIN_EXE_chela-tui"));
+        Self::start_program(program, tag, ignore_hup, args)
+    }
+
+    fn start_program(program: PathBuf, tag: &str, ignore_hup: bool, args: &[&str]) -> Self {
         let dir = std::env::temp_dir().join(format!("chela-tui-sig-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("work")).unwrap();
@@ -67,6 +72,7 @@ impl Tui {
                  case \"$*\" in *stubborn) trap \"echo term >> '{at}'/terms\" TERM;; esac\n\
                  [ \"$1\" = tasks ] && role=panel\n\
                  case \"$*\" in *--approval-channel*refuse) exit 10;; *--approval-channel*) role=wired;; esac\n\
+                 ulimit -Hc > '{at}'/$role.core\n\
                  echo $$ > '{at}'/$role.new\nmv '{at}'/$role.new '{at}'/$role.pid\n\
                  [ \"$2\" = list ] && [ -e '{at}'/tasks ] && exec cat '{at}'/tasks\n\
                  case \"$*\" in *stubborn) while :; do sleep 0.05; done;; esac\n\
@@ -76,7 +82,7 @@ impl Tui {
         let _one = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
         let (master, slave) = pty();
         let end = || Stdio::from(slave.try_clone().unwrap());
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela-tui"));
+        let mut cmd = Command::new(program);
         cmd.args(args)
             .current_dir(dir.join("work"))
             .env_clear()
@@ -447,18 +453,88 @@ fn a_quit_and_a_term_ask_chela_twice_before_they_kill_it() {
 
 /// chela#471: the chela with the approval channel ends as the other does, and so does the one
 /// that is started when chela refused the channel.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn term_ends_the_chela_with_the_approval_channel_and_the_one_after_it() {
     for (role, model) in [("wired", "m"), ("session", "refuse")] {
         let args = ["--answer-approvals", "--model", model];
-        let mut tui = Tui::start_with(role, false, &args);
+        let mut tui = Tui::start_program(may_hold_a_key(role), role, false, &args);
         let pid = tui.pid(role);
+        if cfg!(target_os = "macos") {
+            // chela#609: chela-tui took core dumps from itself, so from what it starts too.
+            let core = std::fs::read_to_string(tui.dir.join(format!("{role}.core"))).unwrap();
+            assert_eq!(core.trim(), "0", "{role}");
+        }
         tui.signal(libc::SIGTERM);
         assert_eq!(tui.exit().signal(), Some(libc::SIGTERM), "{role}");
         assert_gone(&[pid]);
         tui.assert_restored();
     }
+}
+
+/// The chela-tui that may make a session key: on Linux the built one.
+#[cfg(target_os = "linux")]
+fn may_hold_a_key(_tag: &str) -> PathBuf {
+    env!("CARGO_BIN_EXE_chela-tui").into()
+}
+
+/// chela#609: on macOS a copy signed with hardened runtime.
+#[cfg(target_os = "macos")]
+fn may_hold_a_key(tag: &str) -> PathBuf {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/sign-macos.sh");
+    signed_copy(tag, &mut Command::new(script))
+}
+
+/// A copy of chela-tui that `sign`, given its path, has signed. It is signed under a name of this
+/// process and renamed into place: one file per `tag` stays, and two runs at once do not meet.
+#[cfg(target_os = "macos")]
+fn signed_copy(tag: &str, sign: &mut Command) -> PathBuf {
+    let copy = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("chela-tui-{tag}"));
+    let staged = copy.with_extension(std::process::id().to_string());
+    std::fs::copy(env!("CARGO_BIN_EXE_chela-tui"), &staged).unwrap();
+    let _one = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+    let signed = sign.arg(&staged).output().unwrap();
+    assert!(signed.status.success(), "{signed:?}");
+    std::fs::rename(&staged, &copy).unwrap();
+    copy
+}
+
+/// chela#609: hardened runtime with an entitlement that opens it again makes no key either.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_chela_tui_signed_with_an_entitlement_starts_without_the_approval_channel() {
+    let plist =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{}.plist", std::process::id()));
+    let key = "com.apple.security.cs.allow-dyld-environment-variables";
+    let text = format!("<plist version=\"1.0\"><dict><key>{key}</key><true/></dict></plist>");
+    std::fs::write(&plist, text).unwrap();
+    let mut sign = Command::new("/usr/bin/codesign");
+    sign.args(["--force", "--sign", "-", "--options", "runtime"]);
+    let program = signed_copy("entitled", sign.arg("--entitlements").arg(&plist));
+    std::fs::remove_file(&plist).unwrap();
+    let mut tui = Tui::start_program(program, "entitled", false, &["--answer-approvals"]);
+    let pid = tui.pid("session");
+    until("the reason", || tui.wrote("entitlements"));
+    assert!(!tui.dir.join("wired.pid").exists());
+    tui.signal(libc::SIGTERM);
+    assert_eq!(tui.exit().signal(), Some(libc::SIGTERM));
+    assert_gone(&[pid]);
+    tui.assert_restored();
+}
+
+/// chela#609: a chela-tui that is not signed makes no key. It says why, and the session is the
+/// one without the option.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_unsigned_chela_tui_starts_without_the_approval_channel() {
+    let mut tui = Tui::start_with("unsigned", false, &["--answer-approvals"]);
+    let pid = tui.pid("session");
+    until("the reason", || tui.wrote("hardened"));
+    assert!(!tui.dir.join("wired.pid").exists());
+    tui.signal(libc::SIGTERM);
+    assert_eq!(tui.exit().signal(), Some(libc::SIGTERM));
+    assert_gone(&[pid]);
+    tui.assert_restored();
 }
 
 mod exec_support {

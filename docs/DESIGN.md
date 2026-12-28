@@ -1236,7 +1236,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     uncapped — chela#827 PR-C). A
     second terminal signal exits the process at once with `128 + signal`. Tier 3 (chela-tui) remains
     an add-on client per §5, on P1b–P1d plumbing.
-    With `chela-tui --answer-approvals` (chela#471, opt-in, Linux only) it writes the framed input
+    With `chela-tui --answer-approvals` (chela#471, opt-in, Linux and macOS) it writes the framed input
     itself (`crates/chela-tui/src/wire.rs`): the `auth_init` line first, then one signed frame per
     user input, with ids `t<n>`. It sends `prompt`, `set_model`, `interrupt`, `approval_answer`
     and `plan_decision` (a plan whole: every step approved, or `cancel`) and refuses the other slash
@@ -1244,6 +1244,10 @@ resume(session_id) -> session                           # reattach from SQLite s
     paste, and never a ctrl or alt chord. An edit starts from the `command` of the action, and the
     answer carries the text of the edit box as it is. When the channel cannot be opened, or chela ends
     before `process_start`, it says why and starts chela again without the channel.
+    chela-tui holds the same key as chela, so it hardens itself before it makes one: on Linux it
+    stops being dumpable; on macOS (chela#609) it must be signed with hardened runtime and no
+    entitlements, then sets `PT_DENY_ATTACH` and a zero core limit. System Integrity Protection is
+    checked by chela alone, before it reads the key.
   - `turn_end.stop_reason` reports **how the turn ended** and nothing else: `done`,
     `done_failure`, `assistant_stopped`, `context_exhausted`, `error`, `panic`, or
     `interrupted` (framed sessions, chela#651 P1a — the session stays alive). `done_failure` is a
