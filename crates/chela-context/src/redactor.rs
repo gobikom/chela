@@ -4793,26 +4793,44 @@ mod tests {
         // in it, beside the sink's own few passes: 9 or 10 today, against one a line (tens
         // of thousands) with a pass for each break.
         const PASSES: usize = 16;
-        let passes = |f: &dyn Fn()| {
-            // A cold memo, so each case is counted by itself.
+        // One case with a cold memo, so each is counted by itself: its bytes allocated.
+        let measure = |what: &str, run: &dyn Fn()| {
             OPENER_MEMO.with(|m| m.borrow_mut().clear());
             LAST_OPENER.set(None);
             MATCHER_PASSES.set(0);
-            f();
-            MATCHER_PASSES.get()
+            ALLOCATED.set(0);
+            run();
+            let (passes, bytes) = (MATCHER_PASSES.get(), ALLOCATED.get());
+            assert!(
+                (1..=PASSES).contains(&passes),
+                "{what}: {passes} matcher passes"
+            );
+            bytes
         };
+        // chela#545: and the bytes allocated stay linear one-shot, so a copy of the text for
+        // each break fails too: 4x the text, under 6x the bytes.
         for unit in ["ghp_\n", "xoxb-\n", "ghp_\u{1b}Px\n"] {
-            let text = unit.repeat(256 * 1024 / unit.len());
-            let n = passes(&|| {
-                std::hint::black_box(r.redact_for_display(&text));
-            });
-            assert!((1..=PASSES).contains(&n), "{unit:?}: {n} matcher passes");
+            let one_shot = |n: usize| {
+                let text = unit.repeat(n / unit.len());
+                measure(&format!("{unit:?}"), &|| {
+                    std::hint::black_box(r.redact_for_display(&text));
+                })
+            };
+            // Once first, so that what is built once per process is not counted.
+            one_shot(64 * 1024);
+            let (small, large) = (one_shot(64 * 1024), one_shot(256 * 1024));
+            assert!(small >= 64 * 1024, "{unit:?}: {small} bytes");
+            assert!(
+                large < small * 6,
+                "{unit:?}: 4x the text allocated {large} bytes against {small}"
+            );
         }
+        // Streamed, only the passes: each delta copies the buffer held so far, so the bytes
+        // already grow with the square of the text (about 4x for twice the text).
         let text = "xoxb-\n".repeat(8 * 1024 / 6);
-        let n = passes(&|| {
+        measure("stream", &|| {
             std::hint::black_box(stream(&r, &text, 1));
         });
-        assert!((1..=PASSES).contains(&n), "stream: {n} matcher passes");
     }
 
     /// M1 (round 3): a cut never falls inside a terminal sequence whose end came on a later
