@@ -8,7 +8,10 @@
 //! [`ROWS`] records what each loop does TODAY. A framed [`Seen::Gap`] is a known gap, not
 //! a wish: the probe sends the frame a client would use and sees it refused, then sends the
 //! same text as a prompt and sees it reach the model as plain text. The PR that closes a gap
-//! makes its row observe something else, so the test fails until that PR flips the row.
+//! with that frame makes its row observe something else, so the test fails until that PR
+//! flips the row. A gap closed with another frame is still refused here as `malformed`:
+//! [`frame_kinds_are_all_in_the_table`] stops building when a frame kind is added, and the
+//! row's `frame` must then become the real one.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -24,7 +27,9 @@ use std::time::{Duration, Instant};
 #[allow(dead_code)]
 mod common;
 
-use chela_transport::session_spool::input::{parse_auth_init_line, sign_frame, SessionKey};
+use chela_transport::session_spool::input::{
+    parse_auth_init_line, sign_frame, FrameKind, SessionKey,
+};
 use serde_json::{json, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -291,10 +296,38 @@ fn framed_loop_matches_the_table() {
     check(Loop::Framed);
 }
 
-/// Runs every row, then fails once with all rows that moved.
+/// Never called: a new [`FrameKind`] breaks this match. Before adding it here, check whether
+/// it closes a gap in [`ROWS`], and if so give that row the new frame and flip it.
+#[allow(dead_code)]
+fn frame_kinds_are_all_in_the_table(kind: FrameKind) {
+    match kind {
+        // The one kind that is a row: `/model <name>`.
+        FrameKind::SetModel => {}
+        FrameKind::Prompt
+        | FrameKind::Interrupt
+        | FrameKind::ApprovalAnswer
+        | FrameKind::UserShell
+        | FrameKind::ReadFile
+        | FrameKind::ExternalEdit
+        | FrameKind::Share
+        | FrameKind::PlanDecision
+        | FrameKind::End
+        | FrameKind::AttachHello => {}
+    }
+}
+
+/// A row whose probe fails may wait the whole [`WAIT`], so after this many the rest is not
+/// run: the test then reports what moved well before a CI job's time limit.
+const FAILED_PROBES: usize = 3;
+
+/// Runs the rows, then fails once with all rows that moved.
 fn check(kind: Loop) {
-    let mut moved = Vec::new();
+    let (mut moved, mut failed) = (Vec::new(), 0);
     for row in ROWS {
+        if failed == FAILED_PROBES {
+            moved.push(format!("{}: not run", row.name));
+            continue;
+        }
         let want = match kind {
             Loop::Plain => row.plain,
             Loop::Framed => row.framed,
@@ -302,6 +335,7 @@ fn check(kind: Loop) {
         // A probe that panics already printed its own report.
         let seen = catch_unwind(AssertUnwindSafe(|| run(&row.probe, kind))).ok();
         println!("{kind:?} | {} | {seen:?}", row.name);
+        failed += usize::from(seen.is_none());
         if seen != Some(want) {
             moved.push(format!("{}: table {want:?}, seen {seen:?}", row.name));
         }
@@ -390,21 +424,22 @@ fn command(kind: Loop, setup: Setup, line: &str, frame: fn() -> Value, evidence:
         Loop::Framed => {
             let id = chat.frame(frame());
             let ack = chat.wait_ack(&id);
-            if ack["status"] != "rejected" {
+            if ack["status"] == "rejected" {
+                assert_eq!(ack["reason"], "malformed", "an unknown frame type: {ack}");
+                // Not a command as typed text either: the model gets it as a prompt.
+                chat.say(line);
+                gate.open();
+                let as_prompt = json!(line).to_string();
+                chat.wait("the text as a prompt, or its effect", |c| {
+                    c.has(evidence) || c.mock.bodies().iter().any(|b| b.contains(&as_prompt))
+                });
+                assert!(!chat.has(evidence), "a gap row showed its evidence");
+                Seen::Gap
+            } else {
                 gate.open();
                 chat.wait_evidence(evidence);
-                return Seen::Works;
+                Seen::Works
             }
-            assert_eq!(ack["reason"], "malformed", "an unknown frame type: {ack}");
-            // Not a command as typed text either: the model gets it as a prompt.
-            chat.say(line);
-            gate.open();
-            let as_prompt = json!(line).to_string();
-            chat.wait("the text as a prompt", |c| {
-                c.mock.bodies().iter().any(|b| b.contains(&as_prompt))
-            });
-            assert!(!chat.has(evidence), "a gap row showed its evidence");
-            Seen::Gap
         }
     };
     chat.finish();
@@ -481,7 +516,15 @@ fn background(kind: Loop, after_turn: bool, proactive: bool) -> Seen {
             c.parent_requests() > before
         });
     }
-    assert!(chat.has(Evidence::Request(FINISHED)), "{}", chat.report());
+    // The first request with the report is the typed prompt's own, unless the loop woke: a
+    // wake later than the quiet time shows here.
+    let told = mock.bodies().into_iter().find(|b| b.contains(FINISHED));
+    assert_eq!(
+        told.map(|b| b.contains("anything new?")),
+        Some(!woke),
+        "{}",
+        chat.report()
+    );
     chat.wait_turns(2);
     if woke {
         chat.wait_event("task_start", "\"wake_source\":\"");
