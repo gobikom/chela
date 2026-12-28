@@ -1511,10 +1511,8 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
         }
         "policy_override" => {
             let (tool, by) = (short(&v, "tool_name"), short(&v, "override_source"));
-            let (rule, why) = (
-                short(&v, "original_policy_id"),
-                short(&v, "override_reason"),
-            );
+            let rule = short(&v, "original_policy_id");
+            let why = short(&v, "override_reason");
             let rest = format!("{tool} · {rule} refused it, {by} allowed it: {why}");
             notice(glyph("⚠", "!"), Color::Yellow, "policy override", rest)
         }
@@ -1632,16 +1630,11 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                     },
                     String::as_str,
                 );
-                let cut = if v["truncated"] == true {
-                    " · cut"
-                } else {
-                    ""
-                };
-                // Null: chela sends no code for a signal, a timeout and a command that never
-                // started, and does not say which.
+                let cut = ["", " · cut"][usize::from(v["truncated"] == true)];
+                // Null: chela does not say why there is no code.
                 let code = match short(&v, "exit_code").as_str() {
                     code if !shell || code == "0" => String::new(),
-                    "" => " · no exit code (killed, timed out or did not run)".to_string(),
+                    "" => " · no exit code (killed, timed out, did not run or unknown)".to_string(),
                     code => format!(" · exit code {code}"),
                 };
                 format!("{first}{more}{cut}{code}")
@@ -3784,15 +3777,11 @@ mod tests {
     fn a_shell_result_without_an_exit_code_says_so() {
         let _guard = display_test_lock();
         let event = |out: &str| json!({"type":"user_shell_result","exit_code":null,"output":out});
-        let none = "no exit code (killed, timed out or did not run)";
-        assert_eq!(
-            row_text(&event("part")),
-            format!("  ⎿  shell · part · {none}")
-        );
-        assert_eq!(
-            row_text(&event("")),
-            format!("  ⎿  shell · (no output) · {none}")
-        );
+        let none = "no exit code (killed, timed out, did not run or unknown)";
+        for (out, first) in [("part", "part"), ("", "(no output)")] {
+            let want = format!("  ⎿  shell · {first} · {none}");
+            assert_eq!(row_text(&event(out)), want);
+        }
     }
 
     /// #609 review: an answer with nothing to show says so, and blank first lines are skipped.
