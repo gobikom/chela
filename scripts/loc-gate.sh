@@ -295,6 +295,11 @@ declare -A TEST_BASELINE
 while IFS='=' read -r k v; do
   k=$(echo "$k" | tr -d ' "'); v=$(strip_value "$v")
   [ -n "$k" ] || continue
+  if [ -n "${TEST_BASELINE[$k]+set}" ]; then
+    # As in [budgets]: the last duplicate would win, so a second row could hide the growth.
+    echo "LOC-GATE FAIL: crate '$k' has more than one row in [test_loc_baseline] — one baseline per crate"
+    exit 1
+  fi
   numeric_or_die "$k" "$v" test_loc_baseline
   TEST_BASELINE[$k]=$v
 done < <(sed -n '/^\[test_loc_baseline\]/,/^\[/p' loc-budget.toml | grep '=' || true)

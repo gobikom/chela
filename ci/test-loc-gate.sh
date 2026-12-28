@@ -965,6 +965,16 @@ T=$(derived_tree 'alpha = 1\nalpha = 99999' alpha:3)
 expect_fail "a duplicate crate row (small first)" "$T" "crate 'alpha' has more than one row"
 T=$(derived_tree 'alpha = 99999\nalpha = 1' alpha:3)
 expect_fail "a duplicate crate row (large first)" "$T" "crate 'alpha' has more than one row"
+# (#164) so is a duplicate [test_loc_baseline] row, which used to hide test growth; one row each is fine.
+for rows in 'alpha = 0\nalpha = 9999' 'alpha = 9999\nalpha = 0' 'alpha = 5\n"alpha" = 5'; do
+  T=$(derived_tree 'alpha = 10' alpha:3)
+  printf '\n[test_loc_baseline]\n%b\n' "$rows" >> "$T/loc-budget.toml"
+  expect_fail "a duplicate test baseline row ($rows)" "$T" "crate 'alpha' has more than one row in \[test_loc_baseline\]"
+done
+T=$(derived_tree 'alpha = 10\nbeta = 10' alpha:3 beta:3)
+printf '\n[test_loc_baseline]\nalpha = 0\nbeta = 0\n' >> "$T/loc-budget.toml"
+(cd "$T" && scripts/loc-gate.sh > /dev/null) || { echo "SELF-TEST FAIL: one test baseline row per crate must pass"; exit 1; }
+rm -rf "$T"
 # (B-L3) an orphan `max =` line in [budgets] says max/[total] are gone, not "no directory".
 T=$(derived_tree 'alpha = 10\nmax = 115807' alpha:3)
 expect_fail "an orphan max line" "$T" "max and \[total\] no longer exist"
