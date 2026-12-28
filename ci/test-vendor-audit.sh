@@ -1086,7 +1086,8 @@ RB_FRAG="$RB_TREE/patches.d/900001-rb.md"
 RB_ROW="| 2026-01-02 | $RB_A, $RB_B | rb change | rb why |"
 RB_OLD="| 2026-01-03 | $RB_A | rb legacy | rb why |"
 printf '%s\n' "$RB_ROW" > "$RB_FRAG"
-printf '\n%s\n%s\n' "$RB_OLD" "| 2026-01-04 | a note, not a path | rb prose | rb why |" >> "$RB_TREE/PATCHES.md"
+printf '\n%s\n%s\n%s\n' "$RB_OLD" "| 2026-01-04 | a note, not a path | rb prose | rb why |" \
+  "| 2026-01-04 | a note / not a path | rb slash | rb why |" >> "$RB_TREE/PATCHES.md"
 rb_git() { git -C "$RB_TREE" -c user.name=t -c user.email=t@t -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"; }
 rb_git init -q
 rb_git symbolic-ref HEAD refs/heads/main
@@ -1115,6 +1116,7 @@ rb_run; rb_check "the unchanged tree" ok
 rm "$RB_FRAG";                                       rb_case "a deleted fragment" "$RB_GONE"
 rb_drop 'rb legacy';                                 rb_case "a deleted legacy row" "$RB_GONE"
 rb_drop 'rb prose';                                  rb_case "a deleted row whose cell is not a path" "$RB_GONE"
+rb_drop 'rb slash';                                  rb_case "a deleted row whose cell has a slash but is not a path" "$RB_GONE"
 sed_i 's/rb change/rb other/' "$RB_FRAG";            rb_case "an edited row" "$RB_GONE"
 printf '%s\n' "| 2026-01-02 | $RB_B | rb change | rb why |" > "$RB_FRAG"
 rb_case "a file dropped from a row that stays" "$RB_GONE"
