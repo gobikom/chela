@@ -21,7 +21,7 @@ pub const PREVIEW_SOURCE_MAX: usize = 1 << 20;
 /// BUX-3 #1114 item 1: `text` with one level of JSON string escapes decoded, plus `at[i]`,
 /// the raw byte offset of view byte `i` (`at[view.len()] == text.len()`). `None` when
 /// `text` holds no `\`. A malformed escape or a lone surrogate is copied literally.
-fn json_unescaped(text: &str) -> Option<(String, Vec<usize>)> {
+pub(crate) fn json_unescaped(text: &str) -> Option<(String, Vec<usize>)> {
     fn hex4(raw: &str, at: usize) -> Option<u32> {
         let digits = raw.get(at + 2..at + 6)?;
         let ok = raw[at..].starts_with("\\u") && digits.chars().all(|c| c.is_ascii_hexdigit());
@@ -474,10 +474,10 @@ fn held_value_start(
 
 /// chela#436: the terminal-folded form of a text and where each of its bytes came from.
 #[derive(Debug, Clone, Default)]
-struct Folded {
-    text: String,
+pub(crate) struct Folded {
+    pub(crate) text: String,
     /// `at[i]`: the source byte of folded byte `i`.
-    at: Vec<usize>,
+    pub(crate) at: Vec<usize>,
     /// Folded offsets where a control, format or zero-width char (not a line break, not a
     /// terminal sequence) was deleted.
     joints: Vec<usize>,
@@ -617,7 +617,7 @@ impl FoldScan {
 /// control sequence (CSI, OSC, DCS/SOS/PM/APC, two-byte ESC, their C1 forms) and every char
 /// [`joined_keeps`] drops are deleted; a line break ([`is_break`]) is deleted when
 /// `all_breaks`, else only while the text before it ends in an incomplete credential.
-fn folded_form(text: &str, all_breaks: bool, bel: bool, lone: bool) -> Folded {
+pub(crate) fn folded_form(text: &str, all_breaks: bool, bel: bool, lone: bool) -> Folded {
     folded_form_with(text, all_breaks, bel, lone, false)
 }
 

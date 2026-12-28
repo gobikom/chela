@@ -1,0 +1,8 @@
+# chela#545 (640-1 to 640-5), the preview of `sessions list`: the distance from the cut of a long first prompt is
+# counted on the folded form the redactor itself searches, so a run of terminal sequences inside a secret no longer
+# counts as distance, and every other listed field is capped after redaction. The store cut and the CLI own this
+# path, so it cannot move to an MCP server.
+# Measured with scripts/loc-gate.sh on main 923ba845 plus this change: chela-context 14186 to 14220, chela 30121 to 30123, total 145488 to 145524.
+[budgets]
+chela-context = 34
+chela = 2

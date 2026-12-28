@@ -18,6 +18,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use crate::json::JsonValue;
 use crate::ledger::{LedgerClock, SystemClock};
 use crate::mailbox::{self, MailAck, SaveAcks};
+use crate::redactor::{folded_form, json_unescaped};
 use crate::session::{ConversationMessage, Session, SessionError};
 use crate::usage::Spend;
 
@@ -1869,6 +1870,40 @@ pub fn text_start(stored: &[u8], cap: usize) -> (String, bool) {
     let start = &stored[..stored.len().min(cap)];
     let text = String::from_utf8_lossy(start).into_owned();
     (text, start.len() < stored.len())
+}
+
+/// chela#545: the last place in `text`, which was cut at its end, with at least `guard` bytes
+/// between it and the cut; `None` when there is none. The bytes are those of the form the
+/// redactor searches ([`folded_form`], every line break deleted), so whatever it finds a secret
+/// across is no distance: the least of the text and its JSON-unescaped view, with string
+/// sequences read to ST, as ending them at BEL too only leaves more. A sequence the cut left open
+/// counts as nothing, as its end may be past the cut. Blanks are left out as well: the redactor
+/// joins a value across a tab or a line break, not across a plain space, and leaving out every
+/// blank only errs to the safe side.
+#[must_use]
+pub fn clear_of_cut(text: &str, guard: usize) -> Option<usize> {
+    // Ends any sequence still open: a final byte, then a string terminator.
+    const CLOSE: &str = "m\u{1b}\\";
+    let clear = |form: &str| {
+        let fold = folded_form(&format!("{form}{CLOSE}"), true, false, false);
+        let solid = |(i, c): (usize, char)| {
+            (!c.is_whitespace() && fold.at[i] < form.len()).then(|| (fold.at[i], c.len_utf8()))
+        };
+        let mut left = guard;
+        fold.text
+            .char_indices()
+            .rev()
+            .filter_map(solid)
+            .find_map(|(at, len)| {
+                left = left.saturating_sub(len);
+                (left == 0).then_some(at)
+            })
+    };
+    let mut end = clear(text)?;
+    if let Some((view, at)) = json_unescaped(text) {
+        end = end.min(at[clear(&view)?]);
+    }
+    Some(end)
 }
 
 /// chela#32: the sessions of `cwd` (`None`: every directory), newest first, at most
@@ -6245,5 +6280,46 @@ mod tests {
             "empty" => assert_eq!(path, var("XDG_DATA_HOME").join("chela/sessions.db")),
             _ => assert_eq!(path, var("CHELA_HOME").join("sessions.db")),
         }
+    }
+
+    /// chela#545: the exact place `clear_of_cut` finds: only what the redactor's folded form
+    /// keeps is distance, blanks aside, and an open sequence hides all that follows it.
+    #[test]
+    fn clear_of_cut_counts_only_what_the_redactor_keeps() {
+        let nothing = [
+            "\u{1b}[0m",
+            "\u{1b}]0;t\u{7}",
+            "\u{1b}(B",
+            "\u{9b}1;2m",
+            "\u{1b}Pq\u{7}q\u{1b}\\",
+            "\\u001b[0m",
+            "\\u009b0m",
+            "\\u200b",
+            "\\n",
+            "\u{200b}",
+            "\t\n ",
+        ];
+        for unit in nothing {
+            let text = format!("abc{}de", unit.repeat(9));
+            assert_eq!(clear_of_cut(&text, 1), Some(text.len() - 1), "{unit:?}");
+            assert_eq!(clear_of_cut(&text, 3), Some(2), "{unit:?}");
+            assert_eq!(clear_of_cut(&text, 5), Some(0), "{unit:?}");
+            assert_eq!(clear_of_cut(&text, 6), None, "{unit:?}");
+        }
+        for open in [
+            "\u{1b}",
+            "\u{1b}[0;1",
+            "\u{1b}( ",
+            "\u{1b}]0;tt",
+            "\u{1b}Pt\u{7}t",
+            "\u{9d}t",
+            "\\u001b]t",
+        ] {
+            assert_eq!(clear_of_cut(&format!("abc{open}"), 1), Some(2), "{open:?}");
+        }
+        // Several bytes to a character, and a view whose bytes are fewer than the text's.
+        assert_eq!(clear_of_cut("a\u{e01}\u{e02}", 4), Some(1));
+        assert_eq!(clear_of_cut("a\\u0e01\\u0e02", 4), Some(1));
+        assert_eq!(clear_of_cut("", 0), None);
     }
 }
