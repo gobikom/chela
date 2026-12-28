@@ -1204,13 +1204,18 @@ command, or found already recorded) but the task is not re-queued, and the comma
 `approved the named request, but the task had already moved on; nothing was re-queued — read
 it again with chela tasks show <id>` and exits 1: the exit code is the same as the refusal's,
 the line tells them apart. A ledger error at the re-queue (`could not unblock the task: …`, for
-example a live lease) leaves the recorded allow in place as well. A `dispatch` block and an
+example a live lease) leaves the recorded verdict in place as well, and the line says so. An
+error before that, while the verdict is written (`could not record the human verdict: …`), writes
+nothing and exits 1. A `dispatch` block and an
 `accept` block can have the same dispatch id: `--expect-point <point>` (`dispatch`, `accept` or
 `irreversible`, the `point` of `gate_request`; only with `--expect-request`) names the point too,
 and a task blocked at another point by then is the same refusal (`the request changed`). The flags
 are refused on `deny` and `cancel`, and a value of another shape is a usage error. Repeating them after the same request was approved answers
 `already re-queued`; there `--expect-sha` is also compared with the digest of the recorded
-allow, and another digest is the refusal.
+allow, and another digest is the refusal. The answer to a repeated approve depends on when it
+runs: `already re-queued` (exit 0) while the task waits in the queue after the approval, also when
+another command queued it at the same moment, and a line with exit 1 once a worker has taken
+the task or it has moved on to another request.
 
 `chela tasks cancel <id>` recovers a task stuck in a non-terminal state. It records one
 `X -> cancelled` ledger transition with its event (actor `human:<actor>`, defaulting as for
