@@ -1170,10 +1170,10 @@ fn show_text(
             let rows = ledger::events_of_kind(db, t.id, EventKind::GateDecision)?;
             let id = p["dispatch_id"].as_str().unwrap_or_default();
             // `approve` refuses a request that already has another verdict.
-            if first_human_decision(&rows, "irreversible", id).is_some_and(|v| v != "allow") {
+            let verdict = first_human_decision(&rows, "irreversible", id);
+            if p["approvable"] == true && verdict.is_some_and(|v| v != "allow") {
                 p["approvable"] = json!(false);
-                p["unapprovable_reason"] =
-                    json!("a human verdict that is not an allow is recorded");
+                p["unapprovable_reason"] = json!("a recorded human verdict is not an allow");
             }
             let p = &*p;
             let repeat = p["approvable"] == true && irreversible_repeat(&events, &rows, p);
@@ -3883,6 +3883,77 @@ mod tests {
         ]
     }
 
+    /// chela#607: another command commits its verdict between this approve's reads and its event.
+    /// The winner holds the write lock with its row uncommitted, so the approve reads no verdict
+    /// and waits at its first write.
+    #[test]
+    fn a_verdict_found_after_a_lost_race_is_compared_with_the_named_digest() {
+        let extra = push("git push origin topic", &sha('a'));
+        for (name, verdict, digest, want) in [
+            ("same", "allow", json!(sha('a')), None),
+            (
+                "other",
+                "allow",
+                json!(sha('b')),
+                Some("the request changed"),
+            ),
+            ("none", "allow", Value::Null, Some("the request changed")),
+            ("deny", "deny", Value::Null, Some("a human deny verdict")),
+            (
+                "odd",
+                "maybe",
+                json!(sha('a')),
+                Some("a human malformed verdict"),
+            ),
+        ] {
+            let (home, db, id) = asked_task(&format!("f607-lost-{name}"), "irreversible", &extra);
+            let winner = json!({"point": "irreversible", "decision": verdict, "human": true,
+                "approves_dispatch_id": D1, "command_sha256": digest});
+            let holder = rusqlite::Connection::open(&db).unwrap();
+            holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+            holder
+                .execute(
+                    "INSERT INTO ledger_events (task_id, from_status, to_status, attempt, actor, \
+                     at_ms, kind, dispatch_id, idempotency_key, payload_json) VALUES \
+                     (?1, 'blocked', 'blocked', 1, 'human:w', 1, 'gate_decision', ?2, ?3, ?4)",
+                    rusqlite::params![
+                        id,
+                        D1,
+                        format!("gate:human:irreversible:{D1}"),
+                        winner.to_string()
+                    ],
+                )
+                .unwrap();
+            let cwd = a();
+            let line = format!(
+                "approve {id} --expect-request {D1} --expect-sha {}",
+                sha('a')
+            );
+            let (code, out, err) = std::thread::scope(|s| {
+                let approve = s.spawn(|| run_args(&db, &cwd, &line));
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                assert!(!approve.is_finished(), "{name}: it waits for the lock");
+                holder.execute_batch("COMMIT").unwrap();
+                approve.join().unwrap()
+            });
+            let status = written(&db, id).0.status;
+            match want {
+                None => assert_eq!(
+                    (code, status),
+                    (ExitCode::Clean, TaskStatus::Queued),
+                    "{err}"
+                ),
+                Some(want) => {
+                    let refused = (ExitCode::TaskFailed, TaskStatus::Blocked);
+                    assert_eq!((code, status), refused, "{name}: {out}");
+                    assert!(err.contains(want), "{name}: {err}");
+                }
+            }
+            assert_eq!(gate_events(&db, id).len(), 1, "{name}: one verdict");
+            let _ = fs::remove_dir_all(&home);
+        }
+    }
+
     /// A deny is recorded and the task is still blocked (the re-queue failed): `approve` would
     /// refuse, so the view says the request is not approvable and gives no digest.
     #[test]
@@ -3901,7 +3972,7 @@ mod tests {
         assert!(err.contains("could not unblock the task"), "{err}");
         conn.execute_batch("DROP TRIGGER stays").unwrap();
         let got = gate_request_of(&db, id);
-        let why = "a human verdict that is not an allow is recorded";
+        let why = "a recorded human verdict is not an allow";
         assert_eq!(got["approvable"], json!(false), "{got}");
         assert_eq!(got["unapprovable_reason"], json!(why));
         assert!(got.get("command_sha256").is_none(), "{got}");
