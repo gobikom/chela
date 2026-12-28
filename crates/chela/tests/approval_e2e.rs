@@ -3155,6 +3155,118 @@ fn approval_commands_auto_keeps_set_model() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+// ---- the `--allow-set-model` flag: `set_model` without the channel ------------------
+
+/// A channel-less session started with `--allow-set-model` plus `args`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn allow_set_model_session(tag: &str, first: impl Fn(&Path) -> String, args: &[&str]) -> Session {
+    let mut argv = vec!["--allow-set-model"];
+    argv.extend_from_slice(args);
+    Session::start_full(tag, first, false, &[], &argv, "{}")
+}
+
+/// Under `--policy allow-all` and under `--sandbox workspace-write` the switch is accepted
+/// and applies to the next prompt.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn allow_set_model_switches_without_the_channel() {
+    for (tag, args) in [
+        ("asm-all", ["--policy", "allow-all"]),
+        ("asm-ws", ["--sandbox", "workspace-write"]),
+    ] {
+        let mut session = allow_set_model_session(tag, |_| text_sse(), &args);
+        session.send(json!({"type": "prompt", "id": "p1", "text": "one"}));
+        session.wait_for("turn_end 1", |e| e["type"] == "turn_end");
+        set_model(&mut session, "s1", "claude-sonnet-5");
+        assert_eq!(session.ack("s1")["status"], "accepted", "{tag}");
+        assert_eq!(
+            switch_result(&mut session, "s1")["code"],
+            "switched",
+            "{tag}"
+        );
+        session.send(json!({"type": "prompt", "id": "p2", "text": "two"}));
+        session.wait_for("turn_end 2", |e| e["type"] == "turn_end");
+        assert_eq!(
+            request_models(&session),
+            ["claude-opus-5", "claude-sonnet-5"],
+            "{tag}"
+        );
+        let (_, _, root) = session.finish();
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// The flag opens `set_model` only: every frame with the user's authority is still refused.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn allow_set_model_keeps_the_other_human_frames_refused() {
+    let mut session =
+        allow_set_model_session("asm-rest", |_| text_sse(), &["--policy", "allow-all"]);
+    let frames = [
+        json!({"type": "user_shell", "id": "f1", "command": "touch ran.marker"}),
+        json!({"type": "read_file", "id": "f2", "path": "notes.md"}),
+        json!({"type": "share", "id": "f3", "shell_id": "u1"}),
+        json!({"type": "external_edit", "id": "f4", "path": "notes.md"}),
+        json!({"type": "plan_decision", "id": "f5"}),
+        json!({"type": "approval_answer", "id": "f6", "request_id": "x",
+               "action_hash": "0", "decision": "allow"}),
+        json!({"type": "prompt", "id": "f7", "text": "read", "attachments": ["notes.md"]}),
+    ];
+    for frame in frames {
+        let id = frame["id"].as_str().expect("id").to_string();
+        session.send(frame);
+        let ack = session.ack(&id);
+        assert_eq!(ack["status"], "rejected", "{ack}");
+        assert_eq!(ack["reason"], "no_human_channel", "{ack}");
+    }
+    let (events, _, root) = session.finish();
+    assert!(
+        !events.iter().any(|e| e["type"] == "turn_end"),
+        "{events:#?}"
+    );
+    assert!(!root.join("ran.marker").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The flag does not make the session attended: a sub-agent still runs its commands.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn allow_set_model_leaves_sub_agents_their_commands() {
+    let ws = ws_of("asm-sub");
+    let spawn = tool_call_sse(
+        "agent",
+        &json!({"subagent_type": "rev", "description": "run", "prompt": "run it"}),
+    );
+    let first = format!(
+        "\u{1f}{spawn}\u{1f}{}",
+        bash_call_sse("echo ran >> ran.log")
+    );
+    let mut session = allow_set_model_session(
+        "asm-sub",
+        move |root| {
+            for base in [root.to_path_buf(), root.join("ws")] {
+                let agents = base.join(".claude/agents");
+                std::fs::create_dir_all(&agents).expect("agents dir");
+                std::fs::write(
+                    agents.join("rev.md"),
+                    "---\nname: rev\ndescription: runs shell\ntools: Bash\nmodel: sonnet\n---\nYou run commands.",
+                )
+                .expect("definition");
+            }
+            first.clone()
+        },
+        &["--policy", "allow-all", "--cwd", &ws],
+    );
+    session.send(json!({"type": "prompt", "id": "p1", "text": "delegate"}));
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let (events, _, root) = session.finish();
+    assert!(
+        Path::new(&ws).join("ran.log").exists(),
+        "the child did not run bash: {events:#?}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
 // ---- chela#609: what macOS offers the channel to ------------------------------------
 
 /// Runs `binary` with a temporary `CHELA_HOME`, sending only the `auth_init` line.

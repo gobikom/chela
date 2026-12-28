@@ -297,6 +297,7 @@ fn real_checks(
         session_dir: None,
         detach: false,
         approval_channel: false,
+        allow_set_model: false,
         approval_commands_auto: false,
         intent_nudge: false,
         approval_parent_tools: None,

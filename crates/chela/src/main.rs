@@ -222,6 +222,13 @@ OPTIONS:
         --approval-commands <ask|auto>  With --approval-channel. ask (default): each
                           command waits for approval. auto: commands run unasked unless
                           tool_tiers in the config says otherwise; every refusal stays.
+        --allow-set-model     With --input-format stream-json: accept signed set_model
+                          frames without --approval-channel; its other frames stay
+                          refused. chela's memory is not protected as it is with the
+                          channel: a process of your user that can read it (hooks, MCP
+                          servers, unconfined commands, not --sandbox ones) can forge a
+                          switch, which changes spend and can send the conversation to
+                          another provider. Use a new key for every session.
         --attach <dir>        Rejoin a session dir: replay events.ndjson then follow it
                           live; stdin lines (already-signed frames) are appended
                           verbatim to the input spool.
@@ -1073,6 +1080,8 @@ struct CommonOptions {
     /// chela#651 P1b: `--approval-channel` — a human answers on the framed,
     /// authenticated channel. Requires framed input; hardened at startup.
     approval_channel: bool,
+    /// `--allow-set-model`: accept signed `set_model` frames without the channel.
+    allow_set_model: bool,
     /// chela#609: `--approval-commands auto` — no default `require_approval` for command tools.
     approval_commands_auto: bool,
     /// chela#1011 UX5b: append the intent-line nudge to the system prompt. Set only for
@@ -1452,6 +1461,7 @@ impl Cli {
         let mut session_dir: Option<std::path::PathBuf> = None;
         let mut detach = false;
         let mut approval_channel = false;
+        let mut allow_set_model = false;
         let mut approval_commands = None;
         let mut approval_parent_tools: Option<std::collections::BTreeSet<String>> = None;
         let mut proactive = false;
@@ -1737,6 +1747,10 @@ impl Cli {
                     approval_channel = true;
                     index += 1;
                 }
+                "--allow-set-model" => {
+                    allow_set_model = true;
+                    index += 1;
+                }
                 "--approval-commands" => {
                     approval_commands = Some(match value("--approval-commands")?.as_str() {
                         "ask" => false,
@@ -1940,6 +1954,9 @@ impl Cli {
         // chela#609: up here so no early return drops it silently.
         if approval_commands.is_some() && !approval_channel {
             return Err("--approval-commands needs --approval-channel".to_string());
+        }
+        if allow_set_model && !(interactive && input_format.is_some()) {
+            return Err("--allow-set-model needs --interactive --input-format stream-json".into());
         }
         if budget_flag && !proactive {
             return Err("--proactive-max-* needs --proactive".to_string());
@@ -2327,6 +2344,7 @@ impl Cli {
                 session_dir,
                 detach,
                 approval_channel,
+                allow_set_model,
                 approval_commands_auto: approval_commands == Some(true),
                 approval_parent_tools: approval_parent_tools.clone(),
                 proactive,
@@ -2951,6 +2969,7 @@ fn run_doctor(json: bool) -> i32 {
             "version": chela_policy::BUILD_VERSION,
             "ready": ready,
             "approval_channel": {"available": refused.is_none(), "reason": refused},
+            "allow_set_model": cfg!(unix),
         }));
         return if written == 0 {
             i32::from(!ready)
@@ -8563,7 +8582,7 @@ fn instruction_scope(hermetic: bool, no_user: bool) -> chela_kernel::Instruction
 /// `chela -p` with no flags (no parsing, no registry lookup).
 #[rustfmt::skip] // one line: chela crate LOC budget
 fn supervisor_default_options() -> CommonOptions {
-    CommonOptions { model: None, model_registry_path: None, registry: None, cwd: None, policy: None, auth: None, output_format: OutputFormat::Text, verbose: false, trusted_paths: Vec::new(), sandbox_preset: None, sandbox_gh: SandboxGh::default(), sandbox_tmux: SandboxTmux::default(), fallback_models: Vec::new(), resume: false, continue_session: false, continue_id: None, sessions: false, persist: false, profile: None, mcp_allowlist: None, recall_server: None, tools: None, system_prompt_file: None, hermetic: None, no_user_instructions: false, input_format: None, session_dir: None, detach: false, approval_channel: false, approval_commands_auto: false, intent_nudge: false, approval_parent_tools: None, proactive: false, proactive_limits: chela_tools::budget::Limits::default(), proactive_raise_limits: false, unattended_idle_min: None, include_partial_messages: false, include_tool_progress: false, sandbox_default: Default::default() }
+    CommonOptions { model: None, model_registry_path: None, registry: None, cwd: None, policy: None, auth: None, output_format: OutputFormat::Text, verbose: false, trusted_paths: Vec::new(), sandbox_preset: None, sandbox_gh: SandboxGh::default(), sandbox_tmux: SandboxTmux::default(), fallback_models: Vec::new(), resume: false, continue_session: false, continue_id: None, sessions: false, persist: false, profile: None, mcp_allowlist: None, recall_server: None, tools: None, system_prompt_file: None, hermetic: None, no_user_instructions: false, input_format: None, session_dir: None, detach: false, approval_channel: false, allow_set_model: false, approval_commands_auto: false, intent_nudge: false, approval_parent_tools: None, proactive: false, proactive_limits: chela_tools::budget::Limits::default(), proactive_raise_limits: false, unattended_idle_min: None, include_partial_messages: false, include_tool_progress: false, sandbox_default: Default::default() }
 }
 
 /// chela#1202: the one-shot → common options conversion, its own function so a test can pin that
@@ -8604,6 +8623,7 @@ fn one_shot_common(
         session_dir: None,
         detach: false,
         approval_channel: false,
+        allow_set_model: false,
         approval_commands_auto: false,
         intent_nudge: false,
         approval_parent_tools: options.approval_parent_tools,
@@ -19066,6 +19086,42 @@ mod tests {
         }
     }
 
+    /// `--allow-set-model` belongs to a framed interactive session; elsewhere it is a
+    /// usage error, never silently dropped.
+    #[test]
+    fn allow_set_model_requires_framed_interactive_input() {
+        let framed = ["--interactive", "--input-format", "stream-json"];
+        for flag in [true, false] {
+            let mut argv = framed.to_vec();
+            if flag {
+                argv.push("--allow-set-model");
+            }
+            let Ok(Cli::Interactive(options)) = Cli::parse(&args(&argv)) else {
+                panic!("framed session must parse: {argv:?}");
+            };
+            assert_eq!(options.allow_set_model, flag);
+            assert!(!options.approval_channel);
+        }
+        for argv in [
+            &[][..],
+            &["--interactive"],
+            &["-p", "x"],
+            &["--attach", "/tmp/x"],
+            &["--input-format", "stream-json"],
+        ] {
+            let argv = [argv, &["--allow-set-model"]].concat();
+            let parsed = Cli::parse(&args(&argv));
+            assert!(
+                matches!(&parsed, Err(m) if m == "--allow-set-model needs --interactive --input-format stream-json"),
+                "{argv:?}"
+            );
+        }
+        for other in [&["--orchestrate"][..], &["--result", "/tmp/r.json"]] {
+            let argv = [&framed[..], other, &["--allow-set-model"]].concat();
+            assert!(Cli::parse(&args(&argv)).is_err(), "{argv:?}");
+        }
+    }
+
     /// chela#609: `--approval-commands` means something only on a channel session, so
     /// every other mode refuses it instead of dropping it.
     #[test]
@@ -21649,6 +21705,7 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                allow_set_model: false,
                 approval_commands_auto: false,
                 intent_nudge: false,
                 approval_parent_tools: None,
@@ -21700,6 +21757,7 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                allow_set_model: false,
                 approval_commands_auto: false,
                 intent_nudge: false,
                 approval_parent_tools: None,
@@ -21764,6 +21822,7 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                allow_set_model: false,
                 approval_commands_auto: false,
                 intent_nudge: false,
                 approval_parent_tools: None,
@@ -24632,6 +24691,7 @@ truncated-stream gap"
                 session_dir: None,
                 detach: false,
                 approval_channel: false,
+                allow_set_model: false,
                 approval_commands_auto: false,
                 intent_nudge: false,
                 approval_parent_tools: None,
