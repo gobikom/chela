@@ -2,8 +2,8 @@
 # with the hidden characters taken out, and gives one marker for the whole text when a
 # registered value or a vendor token found there would still show. The repository owner delegated
 # the decision on this raise; these are the exact measured numbers, with no slack.
-# Measured with scripts/loc-gate.sh against origin/main: chela-context 14253 to 14267,
-# chela-transport 12432 to 12562, chela 30351 to 30370.
+# Measured with scripts/loc-gate.sh against origin/main: chela-context 14313 to 14327,
+# chela-transport 12469 to 12599, chela 30419 to 30438.
 [budgets]
 chela-context = 14
 chela-transport = 130
