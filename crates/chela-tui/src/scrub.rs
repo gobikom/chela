@@ -115,7 +115,6 @@ impl<F: Fn(u8) -> bool> Memo<F> {
     }
 }
 
-/// The markers of chela's last mask (`FINAL_MARKERS` in chela-transport).
 const FINAL_MARKERS: [&[u8]; 2] = [b"[REDACTED:square-token]", b"[REDACTED:docker-token]"];
 
 /// `text` with credential shapes replaced by `[REDACTED:<label>]`, and how many were.
@@ -163,8 +162,11 @@ fn spans_with(text: &str, legacy: bool) -> Vec<(usize, usize, &'static str)> {
                 if b.get(at).is_some_and(|c| matches!(c, b'"' | b'\'')) {
                     at += 1;
                 }
-                let n = bearer.run(b, at);
-                if n >= 16 {
+                let mut n = bearer.run(b, at);
+                while let Some(m) = FINAL_MARKERS.iter().find(|m| b[at + n..].starts_with(m)) {
+                    n += m.len() + bearer.run(b, at + n + m.len());
+                }
+                if n >= 16 && !FINAL_MARKERS.contains(&&b[at..at + n]) {
                     spans.push((at, at + n, "auth"));
                 }
             }
@@ -199,10 +201,8 @@ fn spans_with(text: &str, legacy: bool) -> Vec<(usize, usize, &'static str)> {
                 spans.push((i, i + 5 + n, "slack-token"));
             }
         }
-        // chela#545: chela's last mask can cut a key or a `Bearer` value in two: hide the rest.
-        let auth = |at: usize| b[at.saturating_sub(7)..at].eq_ignore_ascii_case(b"bearer ");
-        let cut = |m: &&[u8]| b[..i].ends_with(m) && (key_char(b[i]) || auth(i - m.len()));
-        if !legacy && bearer_char(b[i]) && FINAL_MARKERS.iter().any(cut) {
+        // chela#545: the last mask of chela-transport can end a key early: hide the rest of it.
+        if !legacy && key_char(b[i]) && FINAL_MARKERS.iter().any(|m| b[..i].ends_with(m)) {
             spans.push((i, i + bearer.run(b, i), "token"));
         }
     }
@@ -517,12 +517,24 @@ mod tests {
             ] {
                 assert_eq!(scrub(&input), want);
             }
-            // After `Bearer ` the rest may start with any byte of such a value.
-            for sep in [".", "+", "/", "=", "~"] {
-                for name in ["Bearer", "bearer"] {
-                    let input = format!("{name} {marker}{sep}Zq8Zq8 end");
-                    let want = format!("{name} {marker}[REDACTED:token] end");
-                    assert_eq!(scrub(&input), want);
+            // A `Bearer` value goes on over the marker, whatever byte comes next.
+            for name in [
+                "Bearer ",
+                "bearer  ",
+                "BEARER\t",
+                "Bearer \"",
+                "Bearer \\\"",
+            ] {
+                for sep in [".", "+", "/", "=", "~", "a"] {
+                    for value in [
+                        format!("{marker}{sep}Zq8Zq8"),
+                        format!("Zq8.{marker}"),
+                        format!("Zq8{marker}{sep}Zq8{marker}{marker}{sep}Zq8"),
+                    ] {
+                        let want = format!("{name}[REDACTED:auth] end");
+                        assert_eq!(scrub(&format!("{name}{value} end")), want);
+                        assert_eq!(scrub(&want), want);
+                    }
                 }
             }
             for same in [
