@@ -30,7 +30,7 @@ use chela_context::tool_cache::cache_key;
 use chela_context::{
     cache_policy_for, render_tool_output_with_limit, truncate_output, CachePolicy, CacheStats,
     ContentBlock, ContentWitness, ConversationMessage, MessageRole, RenderedOutput,
-    ToolOutputBudgets, ToolResultCache,
+    ToolOutputBudgets, ToolResultCache, BRIDGE_CALL_NOT_RECORDED,
 };
 use chela_kernel::config::{SandboxGh, SandboxTmux};
 use chela_kernel::skill_engine::{self};
@@ -4259,32 +4259,49 @@ pub struct AnthropicRuntimeClient {
     subscription_oauth: Option<chela_kernel::OAuthConfig>,
 }
 
-/// chela#673: the result stated for a restored bridge call. It claims neither success nor output.
-const BRIDGE_CALL_NOT_RECORDED: &str =
-    "[chela] An earlier model made this call through a separate bridge. Its input and result \
-     were not recorded.";
+/// chela#673: the name this request offers for a tool kept from an `agent/` turn. The bridge
+/// shows an MCP tool `mcp__server__tool` as `server_tool`, and a built-in keeps its own name.
+/// `None` when nothing offered matches, or two MCP tools do: a call under a name the request
+/// does not define may be refused by the provider or repeated by the model, and a guess between
+/// two would report work by a tool that never ran.
+fn offered_name<'a>(kept: &str, offered: &[&'a str]) -> Option<&'a str> {
+    if let Some(name) = offered.iter().find(|name| **name == kept) {
+        return Some(name);
+    }
+    // The bridge runs a built-in ahead of any MCP tool flattened to the same name.
+    if chela_tool_specs().iter().any(|spec| spec.name == kept) {
+        return None;
+    }
+    let mut matches = offered
+        .iter()
+        .filter(|name| PolicyAwareBridge::flatten_mcp_name(name) == kept);
+    match (matches.next(), matches.next()) {
+        (Some(name), None) => Some(name),
+        _ => None,
+    }
+}
 
 /// chela#673: give a direct provider the tool calls of earlier `agent/` turns. The session
 /// holds such a turn as text alone ([`ConversationMessage::bridge_tools`] keeps the names),
 /// and a model that reads requests for work answered with text alone copies that, reporting
-/// work it never did. In the request only, each named tool becomes a call with an empty input,
-/// paired with [`BRIDGE_CALL_NOT_RECORDED`], ahead of the turn's answer. Nothing to do
-/// without tools: a provider may refuse tool blocks in a request that offers none.
-fn restore_bridge_calls(messages: &mut Vec<ConversationMessage>, offers_tools: bool) {
-    if !offers_tools || messages.iter().all(|m| m.bridge_tools.is_empty()) {
+/// work it never did. In the request only, each tool `offered` here becomes a call with an
+/// empty input, paired with [`BRIDGE_CALL_NOT_RECORDED`], ahead of the turn's answer.
+fn restore_bridge_calls(messages: &mut Vec<ConversationMessage>, offered: &[&str]) {
+    if messages.iter().all(|m| m.bridge_tools.is_empty()) {
         return;
     }
     for message in std::mem::take(messages) {
-        let calls: Vec<(String, &String)> = message
+        let calls: Vec<(String, &str)> = message
             .bridge_tools
             .iter()
+            .filter_map(|kept| offered_name(kept, offered))
             .enumerate()
             .map(|(i, name)| (format!("chela_bridge_{}_{i}", message.id), name))
             .collect();
         if !calls.is_empty() {
             let uses = calls.iter().map(|(id, name)| ContentBlock::ToolUse {
                 id: id.clone(),
-                name: (*name).clone(),
+                name: (*name).to_string(),
                 input: "{}".to_string(),
             });
             messages.push(ConversationMessage::assistant(uses.collect()));
@@ -4919,7 +4936,8 @@ impl ApiClient for AnthropicRuntimeClient {
             .unwrap_or(&self.model)
             .to_string();
         let mut request = request;
-        restore_bridge_calls(&mut request.messages, !tools.is_empty());
+        let offered: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+        restore_bridge_calls(&mut request.messages, &offered);
         let message_request = build_anthropic_request(
             &request,
             &api_model,
@@ -6009,7 +6027,8 @@ impl ApiClient for OpenAIRuntimeClient {
             .thinking_enabled()
             .then(|| serde_json::json!({"type": "enabled"}));
         let mut request = request;
-        restore_bridge_calls(&mut request.messages, !tools.is_empty());
+        let offered: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+        restore_bridge_calls(&mut request.messages, &offered);
         let openai_messages = openai_messages_for_request(
             &request,
             system.as_deref(),
@@ -6270,8 +6289,11 @@ impl ApiClient for ChatGptCodexRuntimeClient {
         sink: &mut dyn chela_kernel::LiveSink,
     ) -> Result<StreamOutcome, RuntimeError> {
         let mut request = request;
-        let offers_tools = !self.allowed_tools.is_empty() || !self.extra_tools.is_empty();
-        restore_bridge_calls(&mut request.messages, offers_tools);
+        let specs = tool_specs_for_allowed_tools(Some(&self.allowed_tools));
+        let offered: Vec<&str> = (specs.iter().map(|spec| spec.name.as_str()))
+            .chain(self.extra_tools.iter().map(|def| def.name.as_str()))
+            .collect();
+        restore_bridge_calls(&mut request.messages, &offered);
         let responses_request = self.build_request(&request);
 
         // chela#1120: a failed stream has no events to carry the credential warnings, so
@@ -16514,40 +16536,67 @@ mod bridge_history_tests {
     }
 
     fn tools(offered: bool) -> BTreeSet<String> {
-        offered.then(|| "bash".to_string()).into_iter().collect()
+        let names = ["bash", "write_file"].map(String::from);
+        offered.then_some(names).into_iter().flatten().collect()
     }
 
     fn anthropic(offered: bool) -> Value {
+        anthropic_with(tools(offered), Vec::new(), history())
+    }
+
+    fn anthropic_with(
+        allowed: BTreeSet<String>,
+        extra: Vec<chela_rpc::McpToolDef>,
+        request: ApiRequest,
+    ) -> Value {
         sent_to(ANTHROPIC, |url| {
             AnthropicRuntimeClient::with_auth(
                 AuthSource::ApiKey(chela_providers::Credential::new("k")),
                 "claude-sonnet-5",
                 LoopConfig::default(),
-                tools(offered),
+                allowed,
             )
             .expect("client")
             .with_base_url(url)
-            .stream(history())
+            .with_extra_tools(extra)
+            .stream(request)
             .expect("stream");
         })
     }
 
     fn openai(offered: bool) -> Value {
+        openai_with(tools(offered), Vec::new(), history())
+    }
+
+    fn openai_with(
+        allowed: BTreeSet<String>,
+        extra: Vec<chela_rpc::McpToolDef>,
+        request: ApiRequest,
+    ) -> Value {
         sent_to(OPENAI, |url| {
             OpenAIRuntimeClient::new_from_client(
                 chela_providers::openai::OpenAIClient::new(chela_providers::Credential::new("k"))
                     .with_base_url(url),
                 "gpt-6",
                 LoopConfig::default(),
-                tools(offered),
+                allowed,
             )
             .expect("client")
-            .stream(history())
+            .with_extra_tools(extra)
+            .stream(request)
             .expect("stream");
         })
     }
 
     fn responses(offered: bool) -> Value {
+        responses_with(tools(offered), Vec::new(), history())
+    }
+
+    fn responses_with(
+        allowed: BTreeSet<String>,
+        extra: Vec<chela_rpc::McpToolDef>,
+        request: ApiRequest,
+    ) -> Value {
         sent_to(RESPONSES, |url| {
             ChatGptCodexRuntimeClient::new_from_client(
                 chela_providers::responses_api::ResponsesApiClient::new(
@@ -16557,10 +16606,11 @@ mod bridge_history_tests {
                 .with_base_url(format!("{url}/v1/responses")),
                 "chatgpt-codex/gpt-6",
                 LoopConfig::default(),
-                tools(offered),
+                allowed,
             )
             .expect("client")
-            .stream(history())
+            .with_extra_tools(extra)
+            .stream(request)
             .expect("stream");
         })
     }
@@ -16633,5 +16683,80 @@ mod bridge_history_tests {
             check(&openai(offered), offered);
             check(&responses(offered), offered);
         }
+    }
+
+    fn mcp(name: &str) -> chela_rpc::McpToolDef {
+        chela_rpc::McpToolDef {
+            name: name.to_string(),
+            description: "test tool".to_string(),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+
+    #[test]
+    fn a_replayed_mcp_call_carries_a_name_the_request_offers() {
+        let _lock = test_env_lock();
+        let _no_proxy = TestEnvVar::set("NO_PROXY", "*");
+        let _no_proxy_lower = TestEnvVar::set("no_proxy", "*");
+        // What the bridge reports: a flattened MCP name, one that two offered tools share,
+        // one that nothing offers, and a built-in this run does not allow.
+        let request = || {
+            let mut request = history();
+            request.messages[1].bridge_tools = ["srv_note", "a_b_c", "gone_tool", "web_search"]
+                .map(String::from)
+                .to_vec();
+            request
+        };
+        let extra = || {
+            [
+                "mcp__srv__note",
+                "mcp__a__b_c",
+                "mcp__a_b__c",
+                "mcp__web__search",
+            ]
+            .map(mcp)
+            .to_vec()
+        };
+        for body in [
+            anthropic_with(tools(true), extra(), request()),
+            openai_with(tools(true), extra(), request()),
+            responses_with(tools(true), extra(), request()),
+        ] {
+            let mut got = Vec::new();
+            calls(&body, &mut got);
+            let names: Vec<&str> = got
+                .iter()
+                .filter(|(kind, ..)| *kind == "call")
+                .map(|(.., name)| name.as_str())
+                .collect();
+            assert_eq!(names, ["mcp__srv__note"], "{body}");
+            assert_eq!(got.len(), 2, "{body}");
+        }
+    }
+
+    #[test]
+    fn the_token_estimate_covers_the_added_calls() {
+        let answer = history().messages.swap_remove(1);
+        let mut sent = vec![answer.clone()];
+        restore_bridge_calls(&mut sent, &["bash", "write_file"]);
+        let actual: usize = sent
+            .iter()
+            .map(|m| {
+                chela_context::estimate_message_tokens(
+                    &ConversationMessage {
+                        bridge_tools: Vec::new(),
+                        ..m.clone()
+                    },
+                    false,
+                )
+            })
+            .sum();
+        let estimate = chela_context::estimate_message_tokens(&answer, false);
+        // Never under what is sent, and over by no more than the longer MCP name may need.
+        assert!(estimate >= actual, "{estimate} < {actual}");
+        assert!(
+            estimate <= actual + 4 * answer.bridge_tools.len(),
+            "{estimate} > {actual}"
+        );
     }
 }

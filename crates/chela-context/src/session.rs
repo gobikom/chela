@@ -175,8 +175,17 @@ pub struct ConversationMessage {
     pub mail_ids: Vec<i64>,
     /// chela#673: distinct names of the tools an `agent/` turn called through the bridge, on
     /// that turn's assistant message. Names only: inputs and results are never recorded here.
+    /// Filled through [`ConversationMessage::push_bridge_tool`].
     pub bridge_tools: Vec<String>,
 }
+
+/// chela#673: most tool names kept for one turn.
+const MAX_BRIDGE_TOOLS: usize = 32;
+
+/// chela#673: the result stated for a restored bridge call. It claims neither success nor output.
+pub const BRIDGE_CALL_NOT_RECORDED: &str =
+    "[chela] An earlier model made this call through a separate bridge. Its input and result \
+     were not recorded.";
 
 /// Status of one acceptance criterion in a [`TaskState`].
 ///
@@ -507,6 +516,19 @@ impl ConversationMessage {
         }
     }
 
+    /// chela#673: add one tool name of an `agent/` turn. The name comes from the model or a
+    /// session file, and goes out again in later requests, so only a distinct name of the shape
+    /// the providers accept is kept, up to [`MAX_BRIDGE_TOOLS`].
+    pub fn push_bridge_tool(names: &mut Vec<String>, name: &str) {
+        let wire_shaped = (1..=64).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if wire_shaped && names.len() < MAX_BRIDGE_TOOLS && !names.iter().any(|n| n == name) {
+            names.push(name.to_owned());
+        }
+    }
+
     #[must_use]
     pub fn assistant(blocks: Vec<ContentBlock>) -> Self {
         Self {
@@ -701,17 +723,15 @@ impl ConversationMessage {
             .and_then(JsonValue::as_array)
             .map(|ids| ids.iter().filter_map(JsonValue::as_i64).collect())
             .unwrap_or_default();
-        // Lenient too: a session saved before chela#673 has none.
-        let bridge_tools: Vec<String> = object
-            .get("bridge_tools")
-            .and_then(JsonValue::as_array)
-            .map(|names| {
-                names
-                    .iter()
-                    .filter_map(|name| name.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Lenient too: a session saved before chela#673 has none. Only an answer carries calls:
+        // on any other row they would split a real call from its result.
+        let mut bridge_tools = Vec::new();
+        if matches!(role, MessageRole::Assistant) {
+            let names = object.get("bridge_tools").and_then(JsonValue::as_array);
+            for name in names.into_iter().flatten().filter_map(JsonValue::as_str) {
+                Self::push_bridge_tool(&mut bridge_tools, name);
+            }
+        }
         Ok(Self {
             id,
             role,
@@ -1237,6 +1257,24 @@ mod tests {
     }
 
     /// chela#673: the names survive a save and load; without any, a row is as it was before.
+    #[test]
+    fn loaded_tool_names_are_checked_and_capped() {
+        let mut message = ConversationMessage::assistant(Vec::new());
+        message.bridge_tools = ["bash", "bash", "not a name", "", &"x".repeat(65)]
+            .map(String::from)
+            .into_iter()
+            .chain((0..40).map(|i| format!("tool_{i}")))
+            .collect();
+        let loaded = ConversationMessage::from_json(&message.to_json()).expect("load");
+        assert_eq!(loaded.bridge_tools.len(), 32);
+        assert_eq!(loaded.bridge_tools[..3], ["bash", "tool_0", "tool_1"]);
+
+        // Calls belong to an answer; on any other row they would split a real call and result.
+        message.role = MessageRole::User;
+        let loaded = ConversationMessage::from_json(&message.to_json()).expect("load");
+        assert!(loaded.bridge_tools.is_empty());
+    }
+
     #[test]
     fn bridge_tools_round_trip_and_older_rows_load_without_them() {
         let mut message = ConversationMessage::assistant(vec![ContentBlock::Text {

@@ -10,7 +10,8 @@
 //! summarising compactor lives there. Here it would be a crate cycle.
 
 use crate::session::{
-    ContentBlock, ConversationMessage, MessageOrigin, MessageRole, Session, UNASSIGNED_MESSAGE_ID,
+    ContentBlock, ConversationMessage, MessageOrigin, MessageRole, Session,
+    BRIDGE_CALL_NOT_RECORDED, UNASSIGNED_MESSAGE_ID,
 };
 
 /// Characters per token in the size estimate.
@@ -83,6 +84,21 @@ pub fn estimate_message_tokens(message: &ConversationMessage, count_reasoning: b
     (message.plain_text().chars().count() + reasoning) / CHARS_PER_TOKEN
         + 1
         + image_count(message) * IMAGE_ESTIMATE_TOKENS
+        + bridge_call_tokens(&message.bridge_tools)
+}
+
+/// chela#673: the call and result a direct provider client adds per name, counted as the real
+/// messages would be. An MCP tool goes out under a name up to 6 characters longer than the one
+/// kept (`mcp__server__tool` for `server_tool`), allowed for on every name.
+fn bridge_call_tokens(names: &[String]) -> usize {
+    if names.is_empty() {
+        return 0;
+    }
+    let sent: Vec<usize> = names.iter().map(|name| name.chars().count() + 6).collect();
+    // One message of calls (`name {}` each, one per line), then one result message per name.
+    let calls = sent.iter().map(|name| name + 4).sum::<usize>() - 1;
+    let result = |name: &usize| (name + 1 + BRIDGE_CALL_NOT_RECORDED.len()) / CHARS_PER_TOKEN + 1;
+    calls / CHARS_PER_TOKEN + 1 + sent.iter().map(result).sum::<usize>()
 }
 
 fn image_count(message: &ConversationMessage) -> usize {

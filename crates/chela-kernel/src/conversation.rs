@@ -2919,14 +2919,6 @@ impl TurnSummary {
 /// set are rejected to match the tool schema's `additionalProperties: false`.
 const REPORT_PHASE_KNOWN_FIELDS: &[&str] = &["phase", "step", "total", "label", "mark_ac"];
 
-/// The tool-name shape the direct providers accept.
-fn is_wire_tool_name(name: &str) -> bool {
-    (1..=64).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
 /// Strip an MCP bridge prefix (`mcp__<server>__`) to get the bare tool name.
 /// In bridge mode, subprocess tools arrive as e.g. `mcp__chela__report_phase`;
 /// in direct-API mode they arrive as `report_phase`. Returns the input
@@ -7680,11 +7672,7 @@ where
                             // In bridge mode, tool names arrive MCP-prefixed
                             // (e.g. mcp__chela__report_phase) — strip to match.
                             let bare = strip_mcp_prefix(name);
-                            // chela#673: the name comes from the model. Keep only one a
-                            // provider accepts in history, so it cannot fail a later request.
-                            if is_wire_tool_name(bare) && !bridge_tools.iter().any(|n| n == bare) {
-                                bridge_tools.push(bare.to_owned());
-                            }
+                            ConversationMessage::push_bridge_tool(&mut bridge_tools, bare);
                             if bare == "report_phase" {
                                 self.handle_report_phase(input);
                             } else if bare == "skill" {
