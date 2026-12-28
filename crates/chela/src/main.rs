@@ -12860,7 +12860,7 @@ type Redactor = chela_context::redactor::SecretRedactor;
 /// shows a run main's does not ([`shows_no_more_runs`]), both show main's text with each span
 /// main's redaction lacks masked by its text, else (only pieces of that text show) `unaligned`.
 /// A credit refusal does not come here: its text is chela's own (chela#601).
-fn error_texts(raw: &str, code: &str, redactor: Option<&Redactor>) -> [String; 2] {
+fn error_texts_of(raw: &str, code: &str, redactor: Option<&Redactor>) -> [String; 2] {
     use chela_transport::scrub::{final_mask, scrub_one_line as s};
     use chela_transport::scrub::{genuine_marker_len, scrub_one_line_union as union};
     let redact = |t: &str| redactor.map_or_else(|| t.to_string(), |r| r.redact_for_display(t));
@@ -12921,6 +12921,34 @@ fn error_texts(raw: &str, code: &str, redactor: Option<&Redactor>) -> [String; 2
             }
         }
     })
+}
+
+/// chela#601: [`error_texts_of`], held to what it gives without the hidden-split reading: a new
+/// mask may take along the key a later stage needs, and show that key's value. The new pair is
+/// kept when it shows no more, else the old one when that shows no more, else `unaligned`.
+fn error_texts(raw: &str, code: &str, redactor: Option<&Redactor>) -> [String; 2] {
+    use chela_transport::scrub::{genuine_marker_len, scrub_one_line as s, without_hidden};
+    let new = error_texts_of(raw, code, redactor);
+    let old = without_hidden(|| error_texts_of(raw, code, redactor));
+    if new == old {
+        return new;
+    }
+    let spans = redactor.map_or_else(Vec::new, |r| r.display_json_sink_spans(raw));
+    let known = |label: &str| spans.iter().any(|s| s.known && s.label == label);
+    let marked = |t: &str| genuine_marker_len(t, &known);
+    // The event's message is scrubbed once more where it is written.
+    let fits = |a: &[String; 2], b: &[String; 2]| {
+        (a.iter().zip(b)).all(|(a, b)| shows_no_more_runs(a, b, &marked))
+            && shows_no_more_runs(&s(&a[0]), &s(&b[0]), &marked)
+    };
+    if fits(&new, &old) {
+        new
+    } else if fits(&old, &new) {
+        old
+    } else {
+        let mark = "[REDACTED:unaligned]".to_string();
+        [mark.clone(), format!("✗ [{}] {mark}", s(code))]
+    }
 }
 
 /// chela#541: `masked` with its JSON body replaced by the message (`error_message_line`'s

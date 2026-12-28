@@ -4035,6 +4035,11 @@ pub fn joined_keeps(c: char) -> bool {
         && c.width() != Some(0)
 }
 
+/// chela#601: [`joined_keeps`], or a break or blank the one-line cleaner turns into a space.
+pub(crate) fn shown_or_break(c: char) -> bool {
+    is_token_separator(c) || joined_keeps(c)
+}
+
 /// Spaced form and separator-deleted form. `joined_at[i]` maps joined byte `i` onto `spaced`.
 pub struct SeparatorForms {
     pub spaced: String,
