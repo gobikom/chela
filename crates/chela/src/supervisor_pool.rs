@@ -343,6 +343,8 @@ mod tests {
         running: AtomicUsize,
         max_running: AtomicUsize,
         permits: AtomicUsize,
+        /// Heartbeats asked of any slot's worker: how far the pool's rounds have run.
+        beats: AtomicUsize,
         /// Workers currently holding each task, and the most any task ever had at once.
         live: std::sync::Mutex<BTreeMap<i64, usize>>,
         max_per_task: AtomicUsize,
@@ -434,6 +436,7 @@ mod tests {
         }
 
         fn heartbeat(&mut self, handle: &u64) -> Liveness {
+            self.shared.beats.fetch_add(1, Ordering::SeqCst);
             let entry = self.jobs.get_mut(handle).expect("handle");
             if entry.1 || self.lose || take(self.own.as_deref().unwrap_or(&self.shared.permits)) {
                 entry.1 = true;
@@ -941,6 +944,37 @@ mod tests {
         assert_eq!(shared.started.load(Ordering::SeqCst), 0);
     }
 
+    /// Drives T11 and T13 by what has happened, never by sleeps: task 1 ends, so slot 0 is
+    /// idle below the still-active slot 1; then task 3 ends, which makes the pool thread
+    /// expire task 2's lease. The rest are released only after the fourth dispatch, the run
+    /// that follows that expiry.
+    fn stall_driver(
+        shared: &Arc<Shared>,
+        permits: &[Arc<AtomicUsize>],
+    ) -> std::thread::JoinHandle<()> {
+        let (shared, permits) = (Arc::clone(shared), permits.to_vec());
+        std::thread::spawn(move || {
+            wait_until("three dispatches", || {
+                shared.started.load(Ordering::SeqCst) >= 3
+            });
+            permits[0].store(1, Ordering::SeqCst);
+            wait_until("task 1 collected", || {
+                shared.running.load(Ordering::SeqCst) == 2
+            });
+            // Two slots beat once a round, so six more beats hold a whole round that began
+            // after task 1 ended: slot 0 has ticked as an idle slot.
+            let seen = shared.beats.load(Ordering::SeqCst);
+            wait_until("a round with slot 0 idle", || {
+                shared.beats.load(Ordering::SeqCst) >= seen + 6
+            });
+            permits[2].store(1, Ordering::SeqCst);
+            wait_until("the dispatch after the expiry", || {
+                shared.started.load(Ordering::SeqCst) >= 4
+            });
+            permits.iter().for_each(|p| p.store(1000, Ordering::SeqCst));
+        })
+    }
+
     /// T11: a driver stall expires an active slot's lease while a lower-index slot is idle.
     /// The expired owner must tick first (heartbeat refused, worker cancelled) before the idle
     /// slot's sweep re-leases the task, so no task ever has two live workers; it then runs
@@ -954,25 +988,12 @@ mod tests {
             .iter()
             .map(|p| Held::new(&shared, false).with_own(p))
             .collect();
-        let driver = {
-            let (shared, permits) = (Arc::clone(&shared), permits.clone());
-            std::thread::spawn(move || {
-                wait_until("three dispatches", || {
-                    shared.started.load(Ordering::SeqCst) >= 3
-                });
-                // Task 1 (slot 0) ends, leaving slot 0 idle below the still-active slot 1.
-                permits[0].store(1, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(300));
-                // Task 3 (slot 2) ending makes the pool thread expire task 2's lease.
-                permits[2].store(1, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(600));
-                permits.iter().for_each(|p| p.store(1000, Ordering::SeqCst));
-            })
-        };
+        let driver = stall_driver(&shared, &permits);
         let clock = StepCadence(std::sync::atomic::AtomicU64::new(0));
         let tune = Tune {
             cadence: &clock,
-            poll_ms: 50,
+            // Every round: the idle slot is due in the round the lease expires.
+            poll_ms: 0,
             expire: Some((3, 2)),
         };
         let (exit, err) = pool_with(
@@ -1011,23 +1032,12 @@ mod tests {
             .iter()
             .map(|p| Held::new(&shared, false).with_own(p))
             .collect();
-        let driver = {
-            let (shared, permits) = (Arc::clone(&shared), permits.clone());
-            std::thread::spawn(move || {
-                wait_until("three dispatches", || {
-                    shared.started.load(Ordering::SeqCst) >= 3
-                });
-                permits[0].store(1, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(300));
-                permits[2].store(1, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(600));
-                permits.iter().for_each(|p| p.store(1000, Ordering::SeqCst));
-            })
-        };
+        let driver = stall_driver(&shared, &permits);
         let clock = StepCadence(std::sync::atomic::AtomicU64::new(0));
         let tune = Tune {
             cadence: &clock,
-            poll_ms: 50,
+            // Every round: the idle slot is due in the round the lease expires.
+            poll_ms: 0,
             expire: Some((3, 2)),
         };
         let (exit, err) = pool_with(

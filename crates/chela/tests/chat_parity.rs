@@ -12,6 +12,8 @@
 //! flips the row. A gap closed with another frame is still refused here as `malformed`:
 //! [`frame_kinds_are_all_in_the_table`] stops building when a frame kind is added, and the
 //! row's `frame` must then become the real one.
+//! A command added as a FIELD on an existing frame is not caught by that match: change its
+//! row by hand.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::io::{BufRead, BufReader, Read, Write};
