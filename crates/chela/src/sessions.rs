@@ -2991,6 +2991,8 @@ mod tests {
             }
         }
         assert!(joined > 400, "{joined}");
+        // chela#545 (656-1): the floor itself: `a`, the Thai letter and the last `b` count.
+        assert_eq!(solid_bytes("a\u{e01} \u{301}\u{200d}\\u200b\\\\u200bb"), 5);
     }
 
     /// chela#545: the preview takes any text on a 256 KiB stack, and stays one capped line.
