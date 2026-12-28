@@ -866,7 +866,7 @@ impl SecretRedactor {
 
     /// chela#436: whether every char `new` shows outside a marker this redactor writes is,
     /// in order, a char `old` shows outside one.
-    fn shows_no_more(&self, new: &str, old: &str) -> bool {
+    pub fn shows_no_more(&self, new: &str, old: &str) -> bool {
         let bare = |text: &str| {
             let markers = marker_ranges(text, self.marker_label_window(), |label| {
                 is_pattern_label(label)

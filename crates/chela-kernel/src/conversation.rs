@@ -6470,6 +6470,7 @@ where
             target,
             &mut self.api_client,
             trigger,
+            self.tool_executor.display_redactor().as_ref(),
         );
         // chela#869 R1: a summariser request that failed mid-stream is still a call.
         self.report_failed_calls(None, true);
@@ -14225,6 +14226,78 @@ mod tests {
             original,
             "history was rewritten despite the interrupt"
         );
+    }
+
+    /// chela#608: compaction gets the executor's registered values, so neither its failure line
+    /// nor its provider warning shows one on the real stderr (read from a child process: the
+    /// test harness swallows it here).
+    #[test]
+    fn compaction_stderr_masks_a_registered_value() {
+        const VALUE: &str = "QaSyntheticBlueCedar7174";
+        const CHILD: &str = "COMPACT_STDERR_CHILD";
+        struct Registered;
+        impl ToolExecutor for Registered {
+            fn execute(&mut self, _: &str, _: &str) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+            fn display_redactor(&self) -> Option<chela_context::redactor::SecretRedactor> {
+                let values = [("TOKEN_A".to_string(), VALUE.to_string())];
+                Some(chela_context::redactor::SecretRedactor::new(
+                    &std::collections::HashMap::from(values),
+                ))
+            }
+        }
+        impl SkillPreparer for Registered {
+            fn prepare_skill(&self, _: &str) -> Result<SkillExecution, ToolError> {
+                Err(ToolError::new("no skills"))
+            }
+        }
+        struct Leaky(bool);
+        impl ApiClient for Leaky {
+            fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                if self.0 {
+                    return Err(RuntimeError::new(format!("api returned 500: {VALUE}")));
+                }
+                Ok(finished(vec![
+                    AssistantEvent::ProviderWarning(format!("echo {VALUE}")),
+                    AssistantEvent::TextDelta("summary".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+        if std::env::var_os(CHILD).is_some() {
+            for fails in [true, false] {
+                let mut session = Session::new();
+                for _ in 0..10 {
+                    session.push(ConversationMessage::user_text("x".repeat(4_000)));
+                }
+                let mut runtime = ConversationRuntime::new(
+                    session,
+                    Leaky(fails),
+                    Registered,
+                    PermissionPolicy::allow_all(),
+                    vec!["system".to_string()],
+                )
+                .with_context_window(1_000);
+                runtime.compact_manual(None).unwrap();
+            }
+            return;
+        }
+        let name = std::thread::current().name().unwrap().to_string();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        for line in [
+            "falling back to drop-oldest: api returned 500: [REDACTED:TOKEN_A]",
+            "[compact] provider warning: echo [REDACTED:TOKEN_A]",
+        ] {
+            assert!(stderr.contains(line), "{line}: {stderr}");
+        }
+        assert!(!stderr.contains(VALUE), "{stderr}");
     }
 
     /// B10: still over target after a manual compact is REPORTED, not acted

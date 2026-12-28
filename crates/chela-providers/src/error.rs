@@ -606,7 +606,7 @@ pub(crate) async fn read_error_body_with_hold(
             body
         }
         Err(decode_error) => {
-            let text = format!("<undecodable {status} response body: {decode_error}>");
+            let text = undecodable_body(status, &decode_error);
             let _ = writeln!(
                 chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                 "[chela] WARNING: {text}"
@@ -614,6 +614,11 @@ pub(crate) async fn read_error_body_with_hold(
             text
         }
     }
+}
+
+fn undecodable_body(status: reqwest::StatusCode, error: &reqwest::Error) -> String {
+    let cause = render_http_error(error);
+    format!("<undecodable {status} response body: {cause}>")
 }
 
 /// Parse a provider error body's `error.code` field (chela#882), accepting
@@ -635,6 +640,53 @@ pub fn parse_error_code(body: &str) -> Option<String> {
         serde_json::Value::String(code) => Some(code),
         serde_json::Value::Number(code) => Some(code.to_string()),
         _ => None,
+    }
+}
+
+/// chela#452: [`render_send_error`], and for a body or decode failure its cause in fixed
+/// words. This text reaches fallback.rs's phrase classifier, and a cause's own text can quote
+/// the response (serde names an unknown variant), so the cause is read by type, never printed,
+/// and no wording here is a phrase that classifier (or `is_quota_or_balance`) knows.
+fn render_http_error(error: &reqwest::Error) -> String {
+    let head = render_send_error(error);
+    match body_cause(error) {
+        Some(cause) if !(error.is_request() || error.is_builder()) => format!("{head}: {cause}"),
+        _ => head,
+    }
+}
+
+fn body_cause(error: &reqwest::Error) -> Option<&'static str> {
+    use serde_json::error::Category;
+    if error.is_timeout() {
+        return Some(io_cause(std::io::ErrorKind::TimedOut));
+    }
+    let mut node = std::error::Error::source(error);
+    while let Some(cause) = node {
+        if let Some(json) = cause.downcast_ref::<serde_json::Error>() {
+            return Some(match json.classify() {
+                Category::Eof => "the JSON body ends early",
+                Category::Data => "the JSON body does not have the expected shape",
+                Category::Syntax | Category::Io => "the body is not valid JSON",
+            });
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            return Some(io_cause(io.kind()));
+        }
+        node = cause.source();
+    }
+    None
+}
+
+fn io_cause(kind: std::io::ErrorKind) -> &'static str {
+    use std::io::ErrorKind as K;
+    match kind {
+        K::UnexpectedEof => "the response ended before it was complete",
+        K::TimedOut => "the response took too long",
+        K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe => {
+            "the peer dropped the connection"
+        }
+        K::InvalidData | K::InvalidInput => "the response data was invalid",
+        _ => "the response could not be read",
     }
 }
 
@@ -691,7 +743,7 @@ impl Display for ApiError {
             }
             Self::InvalidBaseUrl(var, problem) => write!(f, "{var} rejected: {problem}"),
             // chela-app and fallback.rs match this prefix: the cause is only appended (chela#402).
-            Self::Http(error) => write!(f, "http error: {}", render_send_error(error)),
+            Self::Http(error) => write!(f, "http error: {}", render_http_error(error)),
             Self::Io(error) => write!(f, "io error: {error}"),
             Self::Json(error) => write!(f, "json error: {error}"),
             Self::Api {
@@ -958,8 +1010,8 @@ pub fn classify_auth_failure(error: &ApiError) -> (&'static str, String) {
 #[cfg(test)]
 mod tests {
     use super::{
-        credit_demotion, parse_error_code, parse_retry_after, ApiError, EnvVarProblem,
-        RateLimitInfo,
+        credit_demotion, is_quota_or_balance, parse_error_code, parse_retry_after,
+        undecodable_body, ApiError, EnvVarProblem, RateLimitInfo,
     };
     use std::env::VarError;
     use std::ffi::OsString;
@@ -1446,6 +1498,151 @@ mod tests {
             error.is_retryable(),
             "a body-decode failure is transport-class and must be retryable: {error}"
         );
+    }
+
+    /// Serve `response` once and read the body as JSON or, with `raw`, as bytes.
+    fn body_error(response: &'static [u8], raw: bool) -> ApiError {
+        #[derive(Debug, serde::Deserialize)]
+        #[allow(dead_code)]
+        enum Known {
+            #[serde(rename = "known")]
+            Known,
+        }
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = stream.read(&mut [0_u8; 2048]);
+            stream.write_all(response).expect("write");
+        });
+        let client = chela_rpc::tls::client_builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+        let error = tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                let url = format!("http://127.0.0.1:{port}/v1?tag=q452");
+                let response = client.get(url).send().await.expect("headers arrived");
+                if raw {
+                    response.bytes().await.map(|_| ()).unwrap_err()
+                } else {
+                    response.json::<Known>().await.map(|_| ()).unwrap_err()
+                }
+            });
+        server.join().expect("server");
+        ApiError::Http(error)
+    }
+
+    /// chela#452: a body or decode failure says why, in fixed words after the head.
+    #[test]
+    fn body_and_decode_errors_name_their_cause() {
+        let cut = b"HTTP/1.1 200 OK\r\ncontent-length: 64\r\n\r\nshort";
+        let chunk = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n";
+        let text = b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\nnot json";
+        let half = b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n\"";
+        let shape = b"HTTP/1.1 200 OK\r\ncontent-length: 7\r\n\r\n\"other\"";
+        for (response, raw, cause) in [
+            (&cut[..], true, "the response ended before it was complete"),
+            (&chunk[..], true, "the response data was invalid"),
+            (&text[..], false, "the body is not valid JSON"),
+            (&half[..], false, "the JSON body ends early"),
+            (
+                &shape[..],
+                false,
+                "the JSON body does not have the expected shape",
+            ),
+        ] {
+            let error = body_error(response, raw);
+            let ApiError::Http(inner) = &error else {
+                panic!("{error:?}")
+            };
+            assert_eq!(error.to_string(), format!("http error: {inner}: {cause}"));
+            assert!(error.is_retryable(), "{error}");
+            assert_neutral(cause);
+        }
+    }
+
+    /// chela#452: a request that could not be built has no response body to blame.
+    #[test]
+    fn a_request_build_error_names_no_body_cause() {
+        let map = std::collections::HashMap::from([((1, 2), 3)]);
+        let client = chela_rpc::tls::client_builder().build().expect("client");
+        let request = client.post("http://127.0.0.1:9/").json(&map);
+        let error = request.build().unwrap_err();
+        assert!(error.is_builder(), "{error:?}");
+        let text = ApiError::Http(error).to_string();
+        assert!(!text.contains("body"), "{text}");
+    }
+
+    /// The words neither make an error retryable nor stop a retryable one.
+    fn assert_neutral(words: &str) {
+        use chela_kernel::RuntimeError;
+        let text = format!("http error: {words}");
+        let plain = RuntimeError::new(text.clone());
+        assert!(!crate::fallback::is_retryable_error(&plain), "{words}");
+        let transient = RuntimeError::transient(text);
+        assert!(crate::fallback::is_retryable_error(&transient), "{words}");
+        assert!(!is_quota_or_balance(None, None, words), "{words}");
+    }
+
+    /// chela#452: naming the cause cannot change what the classifier decides from the rest of
+    /// the text.
+    #[test]
+    fn io_cause_words_are_not_classifier_phrases() {
+        use std::io::ErrorKind as K;
+        for kind in [
+            K::UnexpectedEof,
+            K::TimedOut,
+            K::ConnectionReset,
+            K::ConnectionAborted,
+            K::BrokenPipe,
+            K::InvalidData,
+            K::InvalidInput,
+            K::Other,
+        ] {
+            assert_neutral(super::io_cause(kind));
+        }
+    }
+
+    /// chela#452: an error body cut short is named with its cause too.
+    #[test]
+    fn an_undecodable_error_body_names_its_cause() {
+        let ApiError::Http(error) = body_error(
+            b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 64\r\n\r\nshort",
+            true,
+        ) else {
+            panic!("http")
+        };
+        let text = undecodable_body(reqwest::StatusCode::BAD_GATEWAY, &error);
+        assert!(
+            text.starts_with("<undecodable 502 Bad Gateway response body: "),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(": the response ended before it was complete>"),
+            "{text}"
+        );
+    }
+
+    /// chela#452: text the server chose (serde quotes an unknown name from the body) stays out
+    /// of the display, so it cannot steer fallback.rs's phrase classifier.
+    #[test]
+    fn server_text_in_a_decode_error_never_reaches_the_classifier() {
+        let error = body_error(
+            b"HTTP/1.1 200 OK\r\ncontent-length: 25\r\n\r\n\"context_length_exceeded\"",
+            false,
+        );
+        let ApiError::Http(inner) = &error else {
+            panic!("{error:?}")
+        };
+        let source = std::error::Error::source(inner).expect("serde error");
+        assert!(source.to_string().contains("context_length_exceeded"));
+        let text = error.to_string();
+        assert!(!text.contains("context_length_exceeded"), "{text}");
+        let mapped = chela_kernel::RuntimeError::transient(text);
+        assert!(crate::fallback::is_provider_error(&mapped), "{mapped}");
     }
 
     /// `RetriesExhausted` delegates to its last error, so exhausting retries
