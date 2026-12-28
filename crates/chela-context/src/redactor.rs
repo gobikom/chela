@@ -1,10 +1,14 @@
 use chela_transport::main_compat;
 pub use chela_transport::scrub::pattern_scrub;
 use chela_transport::scrub::{
-    credential_prefix_tail, credential_spans, current_only, flat_block_spans, is_marker_label,
-    is_pattern_label, only_rules, pattern_spans, replace_spans, spans_by_alignment, Only, Span,
+    credential_prefix_tail, current_only, flat_block_spans, is_marker_label, is_pattern_label,
+    only_rules, replace_spans, spans_by_alignment, Only, Span,
 };
+#[cfg(not(test))]
+use chela_transport::scrub::{credential_spans, pattern_spans};
 use chela_transport::text::{joined_keeps, sanitize_one_line, separator_forms, Preview};
+#[cfg(test)]
+use counted::{credential_spans, pattern_spans};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -189,10 +193,66 @@ fn replaced_at(text: &str, mut spans: Vec<Span>) -> (String, Vec<usize>) {
 // chela#545: work counts, so a test of cost does not compare timings (per test thread).
 #[cfg(test)]
 thread_local! {
-    /// Matcher passes [`open_credential_start`] ran (a memo miss).
-    static OPENER_PASSES: Cell<usize> = const { Cell::new(0) };
-    /// Cover ranges [`SecretRedactor::opener_hid`] looked at to place its kept spans.
+    /// Passes of a credential matcher, whoever in this file asked for one.
+    static MATCHER_PASSES: Cell<usize> = const { Cell::new(0) };
+    /// Cover ranges [`SecretRedactor::opener_hid`] sorted or merged.
     static COVER_STEPS: Cell<usize> = const { Cell::new(0) };
+    /// Merged ranges [`SecretRedactor::opener_hid`] looked at to place its kept spans.
+    static LOOKUP_STEPS: Cell<usize> = const { Cell::new(0) };
+    /// Bytes asked of the allocator: a copy made for each item shows here, wherever it is
+    /// written.
+    static ALLOCATED: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+#[global_allocator]
+static TEST_ALLOCATOR: counted::CountingAllocator = counted::CountingAllocator;
+
+/// chela#545: in a test build every matcher call of this file goes through here, so a pass
+/// added anywhere in it is counted.
+#[cfg(test)]
+mod counted {
+    use super::{Span, ALLOCATED, MATCHER_PASSES};
+    use std::alloc::{GlobalAlloc, Layout, System};
+
+    pub(super) struct CountingAllocator;
+
+    fn count(bytes: usize) {
+        // `try_with`: a thread that is ending still allocates.
+        let _ = ALLOCATED.try_with(|a| a.set(a.get().wrapping_add(bytes)));
+    }
+
+    // SAFETY: every call goes to the system allocator unchanged; counting allocates nothing.
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            count(layout.size());
+            System.alloc(layout)
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            count(layout.size());
+            System.alloc_zeroed(layout)
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            count(size);
+            System.realloc(ptr, layout, size)
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            System.dealloc(ptr, layout);
+        }
+    }
+
+    pub(super) fn credential_spans(text: &str) -> Vec<Span> {
+        MATCHER_PASSES.set(MATCHER_PASSES.get() + 1);
+        chela_transport::scrub::credential_spans(text)
+    }
+
+    pub(super) fn pattern_spans(text: &str) -> Vec<Span> {
+        MATCHER_PASSES.set(MATCHER_PASSES.get() + 1);
+        chela_transport::scrub::pattern_spans(text)
+    }
 }
 
 /// chela#436: a line break, CR, TAB, VT, FF, NEL or U+2028/9: deleted from the folded form
@@ -234,8 +294,6 @@ fn open_credential_start(text: &str) -> Option<usize> {
         LAST_OPENER.set(Some((last, found)));
         return found.map(|k| from + k);
     }
-    #[cfg(test)]
-    OPENER_PASSES.set(OPENER_PASSES.get() + 1);
     // A suffix that holds a whole match is not incomplete: start one past the last match.
     let past = credential_spans(&text[first..])
         .iter()
@@ -1031,9 +1089,15 @@ impl SecretRedactor {
             None => cover.extend(self.display_spans(text).into_iter().map(|s| s.range)),
         }
         // Merged once, then one binary search per kept span: linear-log, not K x C.
-        cover.sort_by_key(|r| r.start);
+        cover.sort_by_key(|r| {
+            #[cfg(test)]
+            COVER_STEPS.set(COVER_STEPS.get() + 1);
+            r.start
+        });
         let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(cover.len());
         for c in cover {
+            #[cfg(test)]
+            COVER_STEPS.set(COVER_STEPS.get() + 1);
             match merged.last_mut() {
                 Some(m) if c.start <= m.end => m.end = m.end.max(c.end),
                 _ => merged.push(c),
@@ -1042,7 +1106,7 @@ impl SecretRedactor {
         kept.iter().any(|k| {
             let i = merged.partition_point(|m| {
                 #[cfg(test)]
-                COVER_STEPS.set(COVER_STEPS.get() + 1);
+                LOOKUP_STEPS.set(LOOKUP_STEPS.get() + 1);
                 m.start <= k.range.start
             });
             k.range.start < k.range.end && (i == 0 || merged[i - 1].end < k.range.end)
@@ -4726,15 +4790,16 @@ mod tests {
     fn opener_breaks_cost_a_lookup_not_a_matcher_pass() {
         let r = SecretRedactor::new(&HashMap::new());
         // Each distinct token run costs one pass in each rule scope, however many lines end
-        // in it: 7 or 8 today, against one a line (tens of thousands) without the memo.
+        // in it, beside the sink's own few passes: 9 or 10 today, against one a line (tens
+        // of thousands) with a pass for each break.
         const PASSES: usize = 16;
         let passes = |f: &dyn Fn()| {
             // A cold memo, so each case is counted by itself.
             OPENER_MEMO.with(|m| m.borrow_mut().clear());
             LAST_OPENER.set(None);
-            OPENER_PASSES.set(0);
+            MATCHER_PASSES.set(0);
             f();
-            OPENER_PASSES.get()
+            MATCHER_PASSES.get()
         };
         for unit in ["ghp_\n", "xoxb-\n", "ghp_\u{1b}Px\n"] {
             let text = unit.repeat(256 * 1024 / unit.len());
@@ -6448,13 +6513,13 @@ mod p51_opener_tests {
     }
 
     /// chela#485 (r592b I1): one opener join and one ESC make every later credential a kept
-    /// span; checking them against the cover must stay linear. chela#545: the cover ranges
-    /// looked at are counted, not timed. Quadratic work grows 16x from N to 4N credentials;
-    /// a binary search per kept span about 4.7x (6x is the bound).
+    /// span; checking them against the cover must stay linear. chela#545: work is counted,
+    /// not timed. Quadratic work grows 16x from N to 4N credentials; linear work 4x to 5x
+    /// (6x is the bound).
     #[test]
     fn p51_opener_kept_spans_scale_linearly() {
         let r = SecretRedactor::new(&HashMap::new());
-        let steps = |n: usize| {
+        let work = |n: usize| {
             let mut t = String::from("log gh\nX \x1b[0m ");
             for i in 0..n {
                 t.push_str(&format!(
@@ -6463,17 +6528,29 @@ mod p51_opener_tests {
                 ));
             }
             COVER_STEPS.set(0);
+            LOOKUP_STEPS.set(0);
+            ALLOCATED.set(0);
             let out = r.redact_for_display(&t);
+            let work = [COVER_STEPS.get(), LOOKUP_STEPS.get(), ALLOCATED.get()];
             assert!(!out.contains("AKIA"), "every key is masked");
-            COVER_STEPS.get()
+            work
         };
-        let (small, large) = (steps(1_000), steps(4_000));
-        // At least one look per credential: the check ran and is counted.
-        assert!(small >= 1_000, "{small}");
-        assert!(
-            large < small * 6,
-            "4x the credentials took {large} steps against {small}"
-        );
+        // Once first, so that what is built once per process is not counted.
+        work(1_000);
+        let (small, large) = (work(1_000), work(4_000));
+        for (i, what) in ["cover ranges sorted or merged", "lookup steps", "bytes"]
+            .into_iter()
+            .enumerate()
+        {
+            // At least one per credential: the check ran and is counted.
+            assert!(small[i] >= 1_000, "{what}: {}", small[i]);
+            assert!(
+                large[i] < small[i] * 6,
+                "4x the credentials took {} {what} against {}",
+                large[i],
+                small[i]
+            );
+        }
     }
 
     /// chela#485: a line that ends in a credential opener (`gh`, `sk`, `AK`, ...) joins the
