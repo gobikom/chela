@@ -192,7 +192,9 @@ source that holds only blanks, two counts together, a list several commands writ
 a NUL that a `printf` format writes as digits. In the other direction, some long but honest
 commands stay refused: what they cost to read is over the work budget (a list of tens of kilobytes
 for a replace string in a shell script, or a command with hundreds of options behind `xcrun` or
-another launcher, sooner when a word holds `IFS`), or a launcher has more than 64 options of its own.
+another launcher, sooner when a word holds `IFS`), or a launcher has more than 64 options of its
+own. So does a command with a word right before a redirection that shells read differently (two or
+more digits, a digit before `&>`, `{name}`): only `exec` and the end of a group or loop may have one.
 
 ### 4.4 Display-only invariants (BUX-4, chela#567 #759)
 

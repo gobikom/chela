@@ -1,0 +1,10 @@
+# chela#435 (credential command check, loc_bump): the reader of shell text took every number right before a redirection
+# for a descriptor. The shells keep some of them as words. The check now drops a number only where every shell does,
+# lets it fill the place of a word that an operator waits for, and refuses a command where the shells do not agree and
+# something hangs on that word. It also refuses an operator that goes on over a joined line, and a word glued to the
+# sign that closes a descriptor.
+# The check runs before every bash call inside the policy chain, so it cannot move to an MCP server.
+# Measured with scripts/loc-gate.sh on main d95a3476 plus this change: chela-policy 12626 to 12662,
+# total 147521 to 147557.
+[budgets]
+chela-policy = 36

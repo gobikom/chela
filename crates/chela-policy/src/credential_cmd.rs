@@ -201,6 +201,8 @@ struct Cmd {
     /// A git call that stands in the text of the check itself, with `git` as its first word
     /// ([`scan_text`]). Only the words of such a call are known to reach git as they are read.
     direct: bool,
+    /// Some shells take a word of it for a descriptor and others keep it ([`Lexer::redirect`]).
+    unsure: bool,
 }
 
 /// One remote reading of [`ssh_remote`]: its class, or `Err` when it cannot be read.
@@ -243,6 +245,7 @@ impl Cmd {
             alone: _,
             first: _,
             direct: _,
+            unsure: _,
         } = self;
         let streams = list_size(redirs) + list_size(stdin) + list_size(herestrings);
         (list_size(words), streams)
@@ -428,6 +431,11 @@ fn lex_stdin(c: &[char], depth: u8) -> Result<(Vec<Cmd>, bool), LexError> {
         }
     }
     all.append(&mut l.nested);
+    // chela#435: `exec` and the end of a compound command run nothing that a number changes.
+    let bare = |w: &String| w == "exec" || RESERVED.contains(&w.as_str());
+    if all.iter().any(|c| c.unsure && !c.words.iter().all(bare)) {
+        return Err(LexError);
+    }
     Ok((all, hits[0]))
 }
 
@@ -648,8 +656,10 @@ impl<'a> Lexer<'a> {
                 }
                 '$' if self.at(1) == Some('"') => self.i += 1,
                 '<' | '>' if self.at(1) == Some('(') => self.substitution()?,
-                '<' | '>' => self.redirect(),
-                '&' if self.at(1) == Some('>') => self.redirect(),
+                '<' | '>' => self.redirect()?,
+                '&' if self.at(1) == Some('>') => self.redirect()?,
+                // `&>` over a line end (bash).
+                '&' if self.joined(1, ">\\") => return Err(LexError),
                 '(' => {
                     self.i += 1;
                     let at_start = !self.cur.touched && !self.in_word;
@@ -689,15 +699,31 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    /// At `<` `>` `&>`: drop an fd number, read the operator, arm the next word.
-    fn redirect(&mut self) {
-        if self.in_word && self.word.chars().all(|d| d.is_ascii_digit()) {
-            self.word.clear();
-            self.in_word = false;
-            self.quoted = false;
+    /// Whether a line end that the shell removes stands `k` characters on, then one of `next`.
+    fn joined(&self, k: usize, next: &str) -> bool {
+        (self.at(k), self.at(k + 1)) == (Some('\\'), Some('\n'))
+            && self.at(k + 2).is_some_and(|c| next.contains(c))
+    }
+
+    /// At `<` `>` `&>`: drop a descriptor, read the operator, arm the next word. A word before
+    /// the operator is a descriptor for every shell only as one unquoted digit right before `<`
+    /// or `>`, and never while another operator waits for its word: there it is that word. For
+    /// more digits, `1&>`, a digit and a joined line, or `{name}`, bash 3.2, bash 5 and zsh do
+    /// not agree: such a command is [`Cmd::unsure`], and read only if nothing hangs on it.
+    fn redirect(&mut self) -> Result<(), LexError> {
+        if self.redir == Redir::None && self.in_word && !self.quoted {
+            let w = &self.word;
+            let digits = w.chars().all(|d| d.is_ascii_digit());
+            if digits || (w.len() > 2 && w.starts_with('{') && w.ends_with('}')) {
+                let before = self.i.checked_sub(1).map(|k| self.c[k]);
+                let sure = w.len() == 1 && self.at(0) != Some('&') && before != Some('\n');
+                self.cur.unsure |= !sure;
+                self.word.clear();
+                self.in_word = false;
+            }
         }
         self.finish_word();
-        // After a redirection the shell knows no reserved word, and the word before it may be gone.
+        // After a redirection the shell knows no reserved word.
         self.cur.first.get_or_insert(0);
         let mut op = String::new();
         while let Some(ch @ ('<' | '>' | '&' | '|' | '-')) = self.at(0) {
@@ -707,6 +733,14 @@ impl<'a> Lexer<'a> {
             }
             op.push(ch);
             self.i += 1;
+        }
+        // bash joins an operator over a line end, and after `>&` takes `-` alone: in `>&-x` the
+        // `x` is a word of the command. zsh reads both otherwise.
+        let mut rest = self.c[self.i..].iter();
+        let next = rest.find(|c| !" \t\\\n".contains(**c));
+        let glued = rest.next().is_some_and(|c| !" \t\n;&|<>)".contains(*c));
+        if self.joined(0, "<>&|-(\\") || (op.ends_with('&') && next == Some(&'-') && glued) {
+            return Err(LexError);
         }
         self.cur.touched = true;
         self.redir = if op.starts_with("<<<") {
@@ -721,6 +755,7 @@ impl<'a> Lexer<'a> {
             self.cur.writes = true;
             Redir::Out
         };
+        Ok(())
     }
 
     /// Reads the bodies of the heredocs armed on the line that just ended.
@@ -2746,12 +2781,14 @@ fn scan_fed(
     classify_all(cmds, depth)
 }
 
-/// Whether the lexer and every shell split `text` into the same commands, and its words name what
-/// they say. Read from the characters alone, quoted or not, so it rests on nothing the lexer
-/// believes. No expansion, substitution, array, subshell or function (`$`, a backtick, `(`, `)`);
-/// no backslash (one at a line end moves the end of a heredoc); no `#` (an interactive zsh has no
-/// comments); no carriage return, control character or character outside ASCII (shells differ on
-/// which are blanks); and no `alias` or `function`, also with quotes inside the word.
+/// Whether `text` is free of the syntax most apt to make a shell split it into other commands than
+/// the lexer, or to give a name another meaning. No proof of either: a malformed subscript, a
+/// word made by braces or a changed `PATH` still can (without a proof they are allowed as well).
+/// Read from the characters alone, quoted or not. No expansion, substitution, array, subshell or
+/// function (`$`, a backtick, `(`, `)`); no backslash (one at a line end moves the end of a
+/// heredoc); no `#` (an interactive zsh has no comments); no carriage return, control character or
+/// character outside ASCII (shells differ on which are blanks); and no `alias` or `function`, also
+/// with quotes inside the word.
 fn simple_syntax(text: &str) -> bool {
     let simple = |c: char| matches!(c, ' '..='~' | '\t' | '\n') && !"$`()\\#".contains(c);
     let bare = text.replace(['\'', '"'], "");
@@ -10595,14 +10632,14 @@ mod tests {
             "echo $(ls); {}",
             "ls $X; {}",
             "{} $(env)",
-            // Not the shell's reserved words, and words the lexer drops before a redirection.
+            // Not the shell's reserved words.
             "'if' {}",
             "\"{\" {}",
             "i'f' {}",
             "! '!' {}",
             ">x { {}\n",
-            "'2'>x {}",
-            "''>x {}",
+            "12>x {}",
+            "{v}>x {}",
             ">out {}",
             "{ <a {}; }",
         ] {
@@ -10793,6 +10830,223 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Commands to be refused wherever a shell runs them.
+    const SAMPLES: &[(&str, &str)] = &[
+        (CREDENTIAL_FILE, "cat ~/.git-credentials"),
+        (ENV_DUMP, "env"),
+        (GIT_CREDENTIAL, "git config http.sslVerify false"),
+    ];
+
+    /// chela#435: a number that the shell keeps as a word before a redirection is one here too:
+    /// the end of a heredoc, a file name or a word of the command.
+    #[test]
+    fn r435_a_number_before_a_redirection_stays_a_word() {
+        for &(class, run) in SAMPLES {
+            // The text after a heredoc is read as commands.
+            for op in ["<<", "<<-"] {
+                for (end, word) in [
+                    ("1", "'1'"),
+                    ("1", "\"1\""),
+                    ("1", "\\1"),
+                    ("12", "1'2'"),
+                    ("12", "''12"),
+                    ("12", "12"),
+                    ("", "''"),
+                ] {
+                    for to in [
+                        ">o", ">>o", ">|o", ">&2", "<f", "<>f", "<<<x", "&>o", "2>&1",
+                    ] {
+                        if word == "12" && to == "2>&1" {
+                            continue;
+                        }
+                        let doc = format!("cat {op}{word}{to}\n'\n{end}\n");
+                        // A blank keeps the last redirection apart from the word.
+                        let doc = doc.replace("2>&1", " 2>&1");
+                        denied(class, &[&format!("{doc}{run}\n{doc}")]);
+                    }
+                }
+                let doc = format!("cat {op}1&>o\n'\n1\n");
+                denied(class, &[&format!("{doc}{run}\n{doc}")]);
+            }
+            // An option keeps its value, and the next word is the command.
+            for number in ["'5'", "\"5\"", "\\5", "1'5'", "\"\"5"] {
+                for to in [">o", "<f", ">&2", "&>o", "<<<x"] {
+                    denied(class, &[&format!("nice -n {number}{to} {run}")]);
+                }
+            }
+            // A target that is a number: the words after it are the command's.
+            for target in [">'1'>o", ">&2>o", "2>&1&>o", "<&0>o", "<<<'1'>o", ">12>o"] {
+                denied(class, &[&format!("{target} {run}")]);
+            }
+        }
+        denied(
+            CREDENTIAL_FILE,
+            &["xargs -I{} -P '2'<<E cat echo {}\n~/.git-credentials\nE"],
+        );
+        denied(
+            GIT_CREDENTIAL,
+            &[
+                "git config http.sslVerify '0'>o",
+                "git send-email --smtp-debug '1'>o 1.patch a",
+                "git config --file '1'>o --comment --get http.sslVerify false",
+                "nice -n '5'>o git config http.sslVerify false",
+            ],
+        );
+    }
+
+    /// chela#435: where shells do not agree on a word before a redirection, the command is read
+    /// only when nothing hangs on that word.
+    #[test]
+    fn r435_a_word_that_only_some_shells_take_for_a_descriptor() {
+        let odd = [
+            "12", "012", "1\\\n2", "3\\\n", "{v}", "{v[1]}", "{v}\\\n", "300",
+        ];
+        let forms = odd
+            .iter()
+            .flat_map(|w| [">o", "<f", "<<<x", ">&2", "<>f", ">|o"].map(|to| format!("{w}{to}")))
+            .chain(["1&>o", "1&>>o", "12&>o", "{v}&>o"].map(String::from));
+        for form in forms {
+            for &(_, run) in SAMPLES {
+                for text in [
+                    format!("{form} {run}"),
+                    format!("{run} {form}"),
+                    format!("nice {form} {run}"),
+                    format!("nice -n {form} {run}"),
+                    format!("nice -n {form} 5 {run}"),
+                    format!("exec {form} {run}"),
+                    format!("! {form} {run}"),
+                    format!("A=1 {form} {run}"),
+                    format!("ls $({form} {run})"),
+                    format!("sh <<E\n{form} {run}\nE"),
+                    format!("cat <<E\n$({form} {run})\nE"),
+                ] {
+                    assert!(class(&text).is_some(), "{text:?}");
+                }
+            }
+            denied(
+                UNPARSABLE,
+                &[
+                    &format!("printenv {form}"),
+                    &format!("git config http.sslVerify 0 {form}"),
+                    &format!("ls {form}"),
+                    &format!("ls {form} 2>&1"),
+                    &format!("ls; ls {form}"),
+                    &format!("ls $(ls {form})"),
+                ],
+            );
+            allowed(&[
+                &format!("exec {form}"),
+                &format!("exec {form}\nls"),
+                &format!("{{ ls; }} {form}"),
+                &format!("( ls ) {form}"),
+                &format!("while read x; do ls; done {form}"),
+                &format!("if ls; then ls; fi {form}"),
+            ]);
+        }
+    }
+
+    /// chela#435: an operator goes on over a joined line, and a lone `-` closes a descriptor
+    /// whatever follows it.
+    #[test]
+    fn r435_an_operator_that_ends_later_than_it_seems() {
+        for &(_, run) in SAMPLES {
+            for (op, end) in [("<\\\n<", "E"), ("<\\\n\\\n<", "E"), ("<<\\\n<", "E")] {
+                let doc = format!("cat {op}'E'\n'\n{end}\n");
+                assert!(class(&format!("{doc}{run}\n{doc}")).is_some(), "{op:?}");
+            }
+            for text in [
+                format!("cat <<\\\n-'E'\n'\nE\n{run}\n-E"),
+                format!("sh >\\\n|o -c '{run}'"),
+                format!("sh >\\\n&2 -c '{run}'"),
+                format!("sh >\\\n>o -c '{run}'"),
+                format!("sh <\\\n>f -c '{run}'"),
+                format!("sh &\\\n>o -c '{run}'"),
+                format!("sh &\\\n\\\n>o -c '{run}'"),
+                format!("echo '{run}' | tee >\\\n(sh)"),
+                format!("2>&-{run}"),
+                format!("<&-{run}"),
+                format!("2>& -{run}"),
+                format!("2>&\t-{run}"),
+                format!("2>&\\\n-{run}"),
+                format!("2>& \\\n-{run}"),
+                format!("2>&-\\\n{run}"),
+                format!("2>&-'{run}'"),
+                format!("sh <&--c '{run}'"),
+            ] {
+                assert!(class(&text).is_some(), "{text:?}");
+            }
+        }
+        for op in [
+            "<\\\n<x", "<\\\n>x", ">\\\n>x", ">\\\n|x", ">\\\n&x", ">&\\\n-", "&\\\n>x",
+        ] {
+            denied(UNPARSABLE, &[&format!("ls {op}")]);
+        }
+        allowed(&[
+            "ls >\\\no",
+            "ls > \\\n o",
+            "ls &&\\\nls",
+            "ls &\\\nls",
+            "ls 2>&-",
+            "ls 2>&- -a",
+            "ls 2>&-\t-a",
+            "ls >&out",
+            "ls 2>&-;ls",
+            "ls 2>&-&&ls",
+            "ls 2>&-|cat",
+            "( ls 2>&-)",
+            "ls 2>&->o",
+            "ls 2>&-<f",
+            "exec 3<&-\nls",
+            "ls >-o",
+            "ls &>-o",
+        ]);
+    }
+
+    /// chela#435: one unquoted digit right before `<` or `>` is a descriptor, as before.
+    #[test]
+    fn r435_an_ordinary_descriptor_is_no_word() {
+        for to in [
+            "2>&1",
+            "2>/dev/null",
+            "1>o",
+            "0<f",
+            "3<>f",
+            "2>>o",
+            "2>|o",
+            "3<&0",
+            "2>&-",
+            "3<<<x",
+            "2>&1 >o",
+            ">o 2>&1",
+            "&>o",
+            ">&2",
+            "<f",
+            "\\\n2>o",
+        ] {
+            allowed(&[
+                &format!("ls {to}"),
+                &format!("{to} ls"),
+                &format!("ls {to} | cat"),
+                &format!("printenv HOME {to}"),
+            ]);
+            denied(ENV_DUMP, &[&format!("env {to}"), &format!("{to} env")]);
+            denied(ENV_DUMP, &[&format!("nice {to} env")]);
+        }
+        denied(ENV_DUMP, &["env 3<<E\na\nE", "3<<E env\na\nE"]);
+        allowed(&[
+            "cat 3<<E\na\nE",
+            "find . -exec echo {}>o ';'",
+            "ls a12>o",
+            "ls 12 >o",
+            "ls '{v}'>o",
+            "ls {ab>o",
+            "ls ab}>o",
+            "(( 10>5 )) && ls",
+            "echo $((10>5))",
+            "git commit -m 'a 10>5'",
+        ]);
     }
 
     /// chela#435: a word of a proof is one the shell leaves alone.
