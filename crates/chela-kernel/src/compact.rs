@@ -13,6 +13,7 @@
 
 use chela_context::redactor::SecretRedactor;
 use chela_context::{compaction, ConversationMessage, Session, TokenUsage};
+use chela_transport::scrub::{final_mask, replace_spans, Span};
 
 use crate::conversation::{ApiClient, ApiRequest, AssistantEvent, RuntimeError};
 
@@ -784,19 +785,22 @@ fn summarise<C: ApiClient>(
 /// Trojan-Source class as the ranges beside it), U+180E, and U+2060..=U+2064.
 /// Review found the gap in both; fixing it here rather than nowhere.
 fn strip_terminal_unsafe(text: &str) -> impl Iterator<Item = char> + '_ {
-    text.chars().filter(|character| {
-        (*character == '\t' || !character.is_control())
-            && !matches!(character,
-                '\u{061C}'
-                    | '\u{180E}'
-                    | '\u{200B}'..='\u{200F}'
-                    | '\u{2028}'
-                    | '\u{2029}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2060}'..='\u{2064}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{FEFF}')
-    })
+    text.chars()
+        .filter(|character| !terminal_unsafe(*character))
+}
+
+fn terminal_unsafe(character: char) -> bool {
+    (character != '\t' && character.is_control())
+        || matches!(character,
+            '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}')
 }
 
 /// chela#608: the stderr line for a failed summariser call. The message can carry a provider
@@ -863,14 +867,17 @@ pub fn provider_warning_stderr_line(message: &str) -> String {
 
 /// The most bytes of off-process text one line reads (more only when a registered value is
 /// longer than a sixteenth of it).
-const OFF_PROCESS_READ: usize = 64 * 1024;
+const OFF_PROCESS_READ: usize = 16 * 1024;
 /// The most characters of it one line shows.
 const OFF_PROCESS_SHOWN: usize = 512;
 
 /// Text a provider or its server wrote (a warning, a failed call's error), for one terminal
-/// line: registered values and credential shapes masked on the full text by the shared
-/// one-line sink (a split secret included), terminal control characters stripped, and cut
-/// last, never inside a mark, so no part of a secret survives the cut (chela#608).
+/// line (chela#608). What it hides is the union of two readings of the text: with the terminal
+/// characters and line breaks deleted ([`joined_spans`], as a terminal or a reader may join
+/// it), and as written (the shared one-line sink, which knows terminal sequences and values
+/// that hold a line break). The spans of both are found apart and replaced once, and the sink
+/// runs on that; should it still show a character the sink alone hides, because a mask took the
+/// key or the head it needed, `fold_pick` shows nothing. The cut comes last, never inside a mark.
 fn off_process_text(message: &str, redactor: Option<&SecretRedactor>) -> String {
     let none;
     let redactor = match redactor {
@@ -881,18 +888,37 @@ fn off_process_text(message: &str, redactor: Option<&SecretRedactor>) -> String 
         }
     };
     // The read is bounded first. A secret that bound cuts is no longer recognised, so the end
-    // of what was read, longer than any registered value's JSON-escaped spelling, is not shown.
+    // of what was read is not shown: more than any registered value's JSON-escaped spelling.
     let edge = (OFF_PROCESS_READ / 16).max(8 * redactor.max_value_len());
-    let read = message.floor_char_boundary(OFF_PROCESS_READ.max(2 * edge));
-    let mut masked = redactor.one_line_safe(&message[..read]);
-    if read < message.len() {
-        masked.truncate(masked.floor_char_boundary(masked.len().saturating_sub(edge)));
+    let text = &message[..message.floor_char_boundary(OFF_PROCESS_READ.max(2 * edge))];
+    let cut = text.len() < message.len();
+    let end = if cut {
+        unread_from(text, edge)
+    } else {
+        text.len()
+    };
+    let mut spans = joined_spans(text, redactor);
+    spans.extend(redactor.display_json_sink_spans(text));
+    spans.retain(|span| span.range.start < end);
+    for span in &mut spans {
+        span.range.end = span.range.end.min(end);
     }
-    let line: String = strip_terminal_unsafe(&masked).collect();
     // Before the cut: a token only the final mask knows must be whole when it is read.
-    let line = chela_transport::scrub::final_mask(&line);
+    let line = |text: &str| -> String {
+        let line: String = strip_terminal_unsafe(&redactor.one_line_safe(text)).collect();
+        final_mask(&line).into_owned()
+    };
+    let mut shown = line(&text[..end]);
+    if !spans.is_empty() {
+        let both = line(&replace_spans(&text[..end], spans));
+        shown = redactor.fold_pick(true, both, shown);
+    }
+    if cut {
+        shown.push_str(" [REDACTED:unread]");
+    }
+    let line = shown;
     let Some((mut end, _)) = line.char_indices().nth(OFF_PROCESS_SHOWN) else {
-        return line.into_owned();
+        return line;
     };
     let marks = line.match_indices("[REDACTED:").map(|(at, _)| at);
     if let Some(at) = marks.take_while(|at| *at < end).last() {
@@ -901,6 +927,59 @@ fn off_process_text(message: &str, redactor: Option<&SecretRedactor>) -> String 
         }
     }
     line[..end].to_string()
+}
+
+/// Where the last `edge` kept bytes of `text` start, moved back to the last blank before them, so
+/// a token a read bound cuts is dropped whole however long it is.
+fn unread_from(text: &str, edge: usize) -> usize {
+    let mut kept = 0;
+    for (i, c) in text.char_indices().rev() {
+        if terminal_unsafe(c) {
+            continue;
+        }
+        if kept >= edge && c.is_whitespace() {
+            return i;
+        }
+        kept += c.len_utf8();
+    }
+    0
+}
+
+/// The spans of `text` to mask when its terminal characters and line breaks are deleted, each
+/// from its first to its last kept character.
+fn joined_spans(text: &str, redactor: &SecretRedactor) -> Vec<Span> {
+    let (mut joined, mut at) = (String::with_capacity(text.len()), Vec::new());
+    for (i, c) in text.char_indices().filter(|(_, c)| !terminal_unsafe(*c)) {
+        joined.push(c);
+        at.extend(i..i + c.len_utf8());
+    }
+    let mut spans = redactor.display_json_sink_spans(&joined);
+    // The shapes only the final mask knows, where one is split (it masks a whole one itself).
+    for prefix in ["sq0atp-", "sq0csp-", "dckr_pat_"] {
+        let mut done = 0;
+        for (start, _) in joined.match_indices(prefix) {
+            if start < done {
+                continue;
+            }
+            let token = |b: &&u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+            let run = joined.as_bytes()[start..].iter();
+            let end = start + run.take_while(token).count();
+            done = end;
+            let split = at[end - 1] - at[start] != end - 1 - start;
+            if split && final_mask(&joined[start..end]) != joined[start..end] {
+                spans.push(Span {
+                    range: start..end,
+                    label: "api-key".to_string(),
+                    known: false,
+                });
+            }
+        }
+    }
+    spans.retain(|span| !span.range.is_empty());
+    for span in &mut spans {
+        span.range = at[span.range.start]..at[span.range.end - 1] + 1;
+    }
+    spans
 }
 
 /// Header of the appended manual-instructions block. An authority marker —
@@ -1331,20 +1410,34 @@ mod tests {
         })
     }
 
-    /// The key-shaped tokens and the registered value, each with a head no line may show.
-    fn secrets() -> [(String, &'static str); 3] {
-        [
-            (VALUE.to_string(), "QaSy"),
-            (format!("ghp_{}", "a1B2".repeat(9)), "a1B2"),
-            (format!("sq0atp-{}", "Zq9x".repeat(5) + "Zq"), "Zq9x"),
-        ]
+    /// The registered value and one text per credential family, each with the first characters
+    /// of its hidden part.
+    fn secrets() -> Vec<(String, &'static str)> {
+        const BODY: &str = "Kd7Rw2Xn9Bt4Hs6Lq8Vm3Jf5Pz1Gc0Yk7Tr2Wx9Nb4Sh6";
+        let mut all = vec![(VALUE.to_string(), "QaSy")];
+        for (head, len) in [
+            ("ghp_", 36),
+            ("sq0atp-", 22),
+            ("dckr_pat_", 27),
+            ("sk-ant-api03-", 40),
+            ("xoxb-", 40),
+            ("AIza", 35),
+            ("password=", 20),
+            ("Authorization: Bearer ", 32),
+        ] {
+            all.push((format!("{head}{}", &BODY[..len]), "Kd7R"));
+        }
+        let part = |from: usize| &BODY[from..from + 14];
+        let jwt = format!("eyJ{}.eyJ{}.{}", part(0), part(14), part(28));
+        all.push((jwt, "Kd7R"));
+        all
     }
 
     /// chela#608: masked on the full text and cut last, wherever the 512 cut falls: before,
     /// inside or after the secret or its mark.
     #[test]
     fn off_process_lines_show_no_part_of_a_secret_at_the_cut() {
-        for (secret, head) in secrets() {
+        for (secret, head) in secrets().into_iter().take(3) {
             for lead in 440..=515 {
                 let body = format!("{} {secret} {}", "w".repeat(lead), "tail ".repeat(200));
                 for line in printed(&format!("api returned 500: {body}")) {
@@ -1367,12 +1460,17 @@ mod tests {
         }
     }
 
-    /// chela#608: a secret a zero-width character, a control or a terminal sequence splits
-    /// shows neither half.
+    /// chela#608: a secret a line break, a zero-width character, a control or a terminal
+    /// sequence splits shows neither half.
     #[test]
     fn off_process_lines_mask_a_split_secret() {
-        for (secret, head) in &secrets()[..2] {
+        for (secret, head) in &secrets() {
             for split in [
+                "\n",
+                "\r",
+                "\r\n",
+                "\u{2028}",
+                "\u{2029}",
                 "\u{200B}",
                 "\u{200C}",
                 "\u{200D}",
@@ -1381,6 +1479,12 @@ mod tests {
                 "\u{1b}[0m",
                 "\u{1b}[1;31m",
             ] {
+                // Not covered, on main neither: a terminal sequence, of which the strip leaves the
+                // printable part, in a token only the final mask knows.
+                let final_only = secret.starts_with("sq0") || secret.starts_with("dckr");
+                if final_only && split.starts_with('\u{1b}') {
+                    continue;
+                }
                 for at in [6, secret.len() / 2, secret.len() - 6] {
                     let (a, b) = secret.split_at(at);
                     for line in printed(&format!("api returned 500: {a}{split}{b} end")) {
@@ -1397,6 +1501,159 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The two readings `off_process_text` joins, each alone: main's order before chela#608
+    /// (strip, then redact), and the shared one-line sink on the raw text.
+    fn single_readings(text: &str, redactor: &super::SecretRedactor) -> [String; 2] {
+        let stripped: String = super::strip_terminal_unsafe(text).collect();
+        let raw = redactor.one_line_safe(text);
+        [
+            redactor.redact_for_display(&stripped),
+            super::strip_terminal_unsafe(&raw).collect(),
+        ]
+        .map(|line| super::final_mask(&line).to_string())
+    }
+
+    /// The characters of `line` outside its marks, blanks aside.
+    fn shown(line: &str) -> Vec<char> {
+        let mut out = String::new();
+        let mut rest = line;
+        while let Some(at) = rest.find("[REDACTED:") {
+            out.push_str(&rest[..at]);
+            rest = rest[at..].find(']').map_or("", |end| &rest[at + end + 1..]);
+        }
+        out.push_str(rest);
+        out.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    /// `cases` generated texts on which `off_process_text` shows a character one of
+    /// [`single_readings`] hides, with that reading's index.
+    fn shows_more(seed: u64, cases: usize) -> Vec<String> {
+        let redactor = value_redactor();
+        let separators = [
+            "\n",
+            "\r",
+            "\r\n",
+            "\u{2028}",
+            "\u{2029}",
+            "\n\n",
+            "\u{85}",
+            "\u{b}",
+            "\t",
+            " ",
+            "  ",
+            "\u{200B}",
+            "\u{200C}",
+            "\u{200D}",
+            "\u{2060}",
+            "\u{FEFF}",
+            "\u{0}",
+            "\u{7}",
+            "\u{1b}[0m",
+            "\u{1b}[1;31m",
+            "\u{1b}]0;t\u{7}",
+            "\\n",
+            "\\",
+        ];
+        let plain = [
+            "bad",
+            "echo:",
+            "end",
+            "{\"error\":\"",
+            "\"}",
+            "=",
+            ",",
+            "x_",
+        ];
+        let secrets = secrets();
+        let mut state = seed | 1;
+        let mut next = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) as usize % bound
+        };
+        let mut found = Vec::new();
+        for _ in 0..cases {
+            let mut text = String::new();
+            for _ in 0..=next(3) {
+                text.push_str(plain[next(plain.len())]);
+                text.push_str([" ", "", separators[next(separators.len())]][next(3)]);
+                let mut secret = secrets[next(secrets.len())].0.clone();
+                for _ in 0..next(4) {
+                    let at = secret.floor_char_boundary(next(secret.len()));
+                    secret.insert_str(at, separators[next(separators.len())]);
+                }
+                text.push_str(&secret);
+                text.push_str([" ", "", separators[next(separators.len())]][next(3)]);
+            }
+            let line = super::off_process_text(&text, Some(&redactor));
+            for (reading, single) in single_readings(&text, &redactor).iter().enumerate() {
+                let mut allowed = shown(single).into_iter();
+                if !shown(&line).iter().all(|c| allowed.any(|a| a == *c)) {
+                    found.push(format!("{reading}: {text:?}\n  {single}\n  {line}"));
+                }
+            }
+        }
+        found
+    }
+
+    /// chela#608: what either reading of a text hides, the line hides.
+    #[test]
+    fn off_process_text_shows_nothing_a_single_reading_hides() {
+        let found = shows_more(0x9E37_79B9_7F4A_7C15, 250);
+        assert!(found.is_empty(), "{}: {}", found.len(), found[0]);
+    }
+
+    /// chela#608: where each reading alone hides one of two secrets, both are masked and the
+    /// other words still show.
+    #[test]
+    fn off_process_text_masks_what_only_one_reading_hides_and_keeps_the_words() {
+        let secrets = secrets();
+        let half = |k: usize| secrets[k].0.split_at(secrets[k].0.len() - 9);
+        let ((a, b), (c, d)) = (half(2), half(4));
+        let text = format!("bad {a}\n{b} and {c}\u{1b}]0;t\u{7}{d} end");
+        let line = super::off_process_text(&text, Some(&value_redactor()));
+        assert!(line.starts_with("bad [REDACTED:"), "{line}");
+        assert!(
+            line.contains("] and [REDACTED:") && line.ends_with("] end"),
+            "{line}"
+        );
+    }
+
+    /// chela#608: a token the read bound cuts shows nothing, longer than the dropped edge or
+    /// not, whole or split by line breaks, and the line says that text was left out.
+    #[test]
+    fn a_token_over_the_read_bound_is_not_shown() {
+        let redactor = value_redactor();
+        let bound = super::OFF_PROCESS_READ;
+        for len in [40, 4_000, 8_000] {
+            let token = format!("eyJ{}", "Kd7Rw2Xn".repeat(len / 8));
+            for token in [token.clone(), token.replace("w2", "w\n2")] {
+                // Filler the line does not show, so what follows it is inside the cut.
+                let filler = "\u{200B}".repeat((bound - token.len() / 2) / 3 - 9);
+                let text = format!("api {filler} {token}{}", "z".repeat(bound));
+                let line = super::off_process_text(&text, Some(&redactor));
+                assert!(
+                    !line.contains("Kd7R") && line.ends_with("[REDACTED:unread]"),
+                    "{line}"
+                );
+                assert!(len == 40 || line.starts_with("api "), "{line}");
+            }
+        }
+        // A mark the dropped end would have split.
+        let text = format!(
+            "api {} {VALUE} {}",
+            "\u{200B}".repeat(4_900),
+            "ab ".repeat(9_000)
+        );
+        let line = super::off_process_text(&text, Some(&redactor));
+        assert_eq!(
+            line.matches("[REDACTED:").count(),
+            line.matches(']').count(),
+            "{line}"
+        );
     }
 
     /// chela#608: at most `OFF_PROCESS_READ` bytes are read, and a secret that bound cuts

@@ -853,7 +853,7 @@ impl SecretRedactor {
     /// read without them (`main_keeps`: the masked re-run `x`, else the placed `y`). The result
     /// that shows nothing the other shows not is kept, and when neither is, nothing is shown:
     /// the output hides every byte either choice hides.
-    fn fold_pick(&self, main_keeps: bool, x: String, y: String) -> String {
+    pub fn fold_pick(&self, main_keeps: bool, x: String, y: String) -> String {
         let (kept, other) = if main_keeps { (x, y) } else { (y, x) };
         if self.shows_no_more(&other, &kept) {
             other
