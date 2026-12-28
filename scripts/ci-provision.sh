@@ -6,7 +6,8 @@
 # provisioned by hand. This script is what makes a fresh hosted VM equivalent for the steps
 # that follow. Three cases, from variables the runner sets
 # (tools/local-gates.sh passes none of them through to a step):
-#   local run (no GITHUB_ACTIONS=true)   a NO-OP.
+#   local run (no GITHUB_ACTIONS=true)   a NO-OP after the .cargo refusal (ci/refuse-cargo-config.sh),
+#                                        which every case runs first.
 #   self-hosted runner (goko)            step 3 only: install the toolchain pinned by
 #                                        ci/rust-toolchain.version and export RUSTUP_TOOLCHAIN,
 #                                        so goko's push-to-main run never depends on rustup
@@ -56,6 +57,9 @@ elif [ "$#" -ne 0 ]; then
   echo "usage: $0 [--system]" >&2
   exit 2
 fi
+
+# 0. Every run, local ones included: no tracked .cargo, before any cargo call (#164).
+bash ci/refuse-cargo-config.sh
 
 hosted=false
 [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ] && hosted=true

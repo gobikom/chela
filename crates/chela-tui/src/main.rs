@@ -1773,6 +1773,8 @@ fn last_value<'a>(extra: &'a [String], flag: &str) -> Option<&'a String> {
 
 /// The live chela child: queue events (chela#1013; an older chela ignores them, the TUI echoes
 /// at submit) and the terminal-chat marker (chela#465: a default sandbox, `process_start.sandbox`).
+/// #609: no `--include-tool-progress` here: an older chela refuses an unknown option and the chat
+/// would not start. `chela-tui --include-tool-progress` passes it on, and the strip shows it.
 fn live_command(bin: &str, extra: &[String]) -> Command {
     let mut cmd = Command::new(bin);
     cmd.args(["--interactive", "--output-format", "stream-json"])
@@ -2050,6 +2052,12 @@ fn draw(f: &mut Frame, app: &mut App) {
         ),
         dim,
     ));
+    // #609: what the running tool printed last. At the end, so a narrow terminal cuts only it.
+    if app.live.tool.is_some() && !app.live.progress.is_empty() {
+        let text = thai::display(&app.live.progress);
+        let last = format!("   {} {text}", events::glyph("⎿", "L"));
+        strip_line.push(Span::styled(last, dim));
+    }
     f.render_widget(Paragraph::new(Line::from(strip_line)), strip);
 
     if let Some(appr) = &app.live.pending_approval {
@@ -2894,6 +2902,32 @@ mod approval_card_tests {
 
     fn rendered_text(app: &mut App) -> String {
         rendered_text_at(app, 60, VIEWPORT_ROWS)
+    }
+
+    /// #609: the strip shows what the running tool printed last, after its own figures, and
+    /// stops with the tool.
+    #[test]
+    fn strip_shows_the_last_line_of_the_running_tool() {
+        let mut app = app_with_pending("x");
+        app.live.pending_approval = None;
+        for event in [
+            r#"{"type":"tool_call","id":"c1","name":"bash"}"#,
+            r#"{"type":"tool_progress","id":"c1","chunk":"compiling a\nlast-line-seen"}"#,
+        ] {
+            events::apply(event, &mut app.live, 80);
+        }
+        let text = rendered_text_at(&mut app, 80, VIEWPORT_ROWS);
+        let (figures, tail) = (text.find("events 2"), text.find("last-line-seen"));
+        assert!(
+            figures.is_some() && figures < tail && tail < Some(90),
+            "{text}"
+        );
+        let narrow = rendered_text_at(&mut app, 45, VIEWPORT_ROWS);
+        assert!(narrow.contains("events 2"), "{narrow}");
+        let end = r#"{"type":"tool_result","id":"c1","output":"done"}"#;
+        events::apply(end, &mut app.live, 80);
+        let text = rendered_text_at(&mut app, 80, VIEWPORT_ROWS);
+        assert!(!text.contains("last-line-seen"), "{text}");
     }
 
     /// Regression for the review round-5 Important finding: `input_area` was

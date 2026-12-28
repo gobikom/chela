@@ -546,6 +546,164 @@ fn p240_supervisor_run_inproc_child_honours_grant_once() {
     assert_eq!(blocked_requests, 1);
 }
 
+/// chela#651: the same check on the `agent/` path, where the external `claude` (a stub here)
+/// calls chela's tools through the bridge. Both command tools are refused and the request
+/// reaches the ledger; one approval runs the exact `bash` call once, and a second
+/// identical call in the same run is held again.
+#[test]
+fn p94_agent_model_child_is_held_then_honours_grant_once() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().canonicalize().unwrap();
+    for name in ["home", "chela-home", "tmp", "cwd/.claude/agents"] {
+        std::fs::create_dir_all(base.join(name)).unwrap();
+    }
+    private_dir(&base.join("tmp"));
+    let cwd = base.join("cwd");
+    std::fs::write(
+        cwd.join(".claude/agents/writer.md"),
+        "---\nname: writer\ndescription: Writer fixture\ntools: Bash, monitor_start, done\n---\nUse the fixture tool only.\n",
+    )
+    .unwrap();
+    // A private stub is the only executable named in the calls.
+    exec_support::write_executable_mode(
+        &cwd.join("git"),
+        "#!/bin/sh\nprintf 'ran\\n' >> ran.txt\n",
+        0o700,
+    );
+    std::fs::write(
+        base.join("chela-home/config.json"),
+        r#"{"sandbox":{"preset":"workspace-write"}}"#,
+    )
+    .unwrap();
+    // Answers the handshake, makes the calls listed in `calls` (tool, tab, input) one at a
+    // time and records each answer.
+    let claude = base.join("claude");
+    exec_support::write_executable(
+        &claude,
+        r#"#!/bin/sh
+d=${0%/*}
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"control_request"'*) echo '{"type":"control_response","success":true}' ;;
+    *'"type":"user"'*)
+      while IFS="$(printf '\t')" read -r name input <&3; do
+        printf '{"type":"control_request","request_id":"%s","request":{"subtype":"mcp_message","server_name":"chela","message":{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"%s","arguments":%s}}}}\n' "$name" "$name" "$input"
+        IFS= read -r answer
+        printf '%s\n' "$answer" >> "$d/answers"
+      done 3< "$d/calls"
+      echo '{"type":"assistant","message":{"id":"a1","model":"claude-sonnet-5-5","content":[{"type":"text","text":"done"}]}}'
+      echo '{"type":"result","session_id":"s","num_turns":1}' ;;
+  esac
+done
+"#,
+    );
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_chela"))
+            .args(args)
+            .current_dir(&cwd)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", base.join("home"))
+            .env("CHELA_HOME", base.join("chela-home"))
+            .env("TMPDIR", base.join("tmp"))
+            .env("CHELA_MODEL", "agent/claude-sonnet-5-5")
+            .env("CLAUDE_BIN", &claude)
+            .env("CLAUDE_CONFIG_HOME", base.join("no-claude-store"))
+            .env("GIT_CEILING_DIRECTORIES", &cwd)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let db_path = base.join("chela-home/sessions.db");
+    chela_context::store::ensure_schema(&rusqlite::Connection::open(&db_path).unwrap()).unwrap();
+    let submit = || {
+        let mut db = rusqlite::Connection::open(&db_path).unwrap();
+        chela_context::ledger::Ledger::new(&mut db, &chela_context::ledger::SystemClock)
+            .submit(
+                &chela_context::ledger::NewTask {
+                    cwd: cwd.to_str().unwrap().to_owned(),
+                    queue: "default".to_owned(),
+                    dedupe_key: None,
+                    batch_id: None,
+                    spec_json: json!({"agent": {"subagent_type": "writer",
+                        "description": "fixture", "prompt": "Use the fixture tool"}})
+                    .to_string(),
+                    max_attempts: 3,
+                },
+                "tester",
+            )
+            .unwrap()
+            .id
+    };
+    let row = |id| {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        chela_context::ledger::get(&db, id).unwrap().unwrap()
+    };
+    let command = "./git push local-fixture topic";
+    let done = format!("done\t{}\n", json!({"summary": "fixture complete"}));
+    let push = |tool: &str| match tool {
+        "bash" => format!("bash\t{}\n", json!({ "command": command })),
+        _ => format!(
+            "{tool}\t{}\n",
+            json!({"command": command, "description": "d"})
+        ),
+    };
+    // One supervisor pass over `calls`; returns each call's answer.
+    let pass = |calls: String| {
+        std::fs::write(base.join("calls"), calls).unwrap();
+        let _ = std::fs::remove_file(base.join("answers"));
+        let (code, out, err) = run(&["supervisor", "run", "--once"]);
+        assert_eq!(code, Some(0), "{out}\n{err}");
+        let answers = std::fs::read_to_string(base.join("answers")).unwrap();
+        (answers.lines().map(str::to_owned).collect::<Vec<_>>(), err)
+    };
+    let held = "irreversible_requires_human:git_push";
+    let assert_held = |id, tool: &str, err: &str| {
+        let task = row(id);
+        let reason = task.reason.unwrap_or_default();
+        assert_eq!(
+            task.status,
+            chela_context::ledger::TaskStatus::Blocked,
+            "{tool}: {reason} {err}"
+        );
+        assert!(
+            reason.starts_with("awaiting_approval:gate:irreversible:"),
+            "{tool}: {reason}"
+        );
+        let (code, out, err) = run(&["tasks", "show", &id.to_string()]);
+        assert_eq!(code, Some(0), "{err}");
+        assert!(
+            out.contains(&format!("irreversible request: git_push {command}")),
+            "{tool}: {out}"
+        );
+    };
+
+    let ran = || std::fs::read_to_string(cwd.join("ran.txt")).unwrap_or_default();
+    let mut last = 0;
+    for tool in ["monitor_start", "bash"] {
+        last = submit();
+        let (answers, err) = pass(push(tool) + &done);
+        assert_eq!(answers.len(), 2, "{answers:?}");
+        assert!(answers[0].contains(held), "{tool}: {}", answers[0]);
+        assert_eq!(ran(), "", "{tool} ran before approval");
+        assert_held(last, tool, &err);
+    }
+
+    let (code, out, err) = run(&["tasks", "approve", &last.to_string()]);
+    assert_eq!(code, Some(0), "{out}\n{err}");
+    let (answers, err) = pass(push("bash") + &push("bash") + &done);
+    assert_eq!(answers.len(), 3, "{answers:?}");
+    assert!(!answers[0].contains(held), "granted: {}", answers[0]);
+    assert!(answers[1].contains(held), "second use: {}", answers[1]);
+    assert_eq!(ran(), "ran\n", "the granted command must run exactly once");
+    assert_held(last, "bash", &err);
+}
+
 /// The mock with `first` as the reply to a request without a tool_result; every
 /// request body is kept in `bodies`. `first` may script several replies joined by
 /// `\u{1e}`: request n (n tool_results so far) gets reply n, later ones text.
