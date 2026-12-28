@@ -3,8 +3,7 @@
 //! Wire format: POST {base_url}/chat/completions with SSE streaming.
 //! Tool calls use the function-calling envelope.
 
-use std::collections::{BTreeMap, HashSet};
-use std::hash::{Hash, Hasher};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use chela_kernel::{AssistantEvent, TokenUsage};
@@ -37,8 +36,6 @@ pub struct OpenAIClient {
     provider_label: &'static str,
     /// Stable for this client's conversation; sent as `x-opencode-session` to OpenCode only.
     session_id: String,
-    /// chela#10: hashes of (model, image) from refused requests, left out for that model.
-    refused_images: std::sync::Mutex<HashSet<u64>>,
 }
 
 /// A process-unique id: wall-clock nanos, pid and a counter, hex (no RNG dependency).
@@ -99,7 +96,6 @@ impl OpenAIClient {
             paid_guard: None,
             provider_label: "openai",
             session_id: new_session_id(),
-            refused_images: std::sync::Mutex::default(),
         }
     }
 
@@ -146,42 +142,7 @@ impl OpenAIClient {
     /// parsed (chela#1192 K1). The returned events are the same either way. A chat stream is
     /// never retried inside this call, so an error leaves nothing for `sink.discard()` here:
     /// the caller's retraction (the fallback layer, or the kernel on a failed call) covers it.
-    ///
-    /// chela#10: a refused image would be in every later request too, so an image rejection is
-    /// retried once without the images, and those images are not sent again.
     pub async fn stream_chat_with(
-        &self,
-        request: &OpenAIChatRequest,
-        sink: &mut dyn chela_kernel::LiveSink,
-    ) -> Result<(Vec<AssistantEvent>, bool), ApiError> {
-        let known = self.refused_images.lock().expect("refused images").clone();
-        let filtered = without_images(request, |url| {
-            known.contains(&image_key(&request.model, url))
-        });
-        let request = filtered.as_ref().map_or(request, |(request, _)| request);
-        let error = match self.send_chat(request, sink).await {
-            Err(error) if is_image_rejection(&error) => error,
-            other => return other,
-        };
-        let Some((retry, dropped)) = without_images(request, |_| true) else {
-            return Err(error);
-        };
-        let mut result = self.send_chat(&retry, sink).await?;
-        self.refused_images
-            .lock()
-            .expect("refused images")
-            .extend(dropped);
-        result.0.insert(
-            0,
-            AssistantEvent::ProviderWarning(format!(
-                "{}: the provider refused the request's images; they are no longer sent",
-                self.provider_label
-            )),
-        );
-        Ok(result)
-    }
-
-    async fn send_chat(
         &self,
         request: &OpenAIChatRequest,
         sink: &mut dyn chela_kernel::LiveSink,
@@ -396,66 +357,6 @@ impl OpenAIClient {
         }
         Ok(result)
     }
-}
-
-/// Stands for an image the provider refused.
-const IMAGE_REFUSED: &str = "[image not shown: the provider refused it]";
-
-/// A request error that names the image input. Other 400s (length, schema) do not.
-fn is_image_rejection(error: &ApiError) -> bool {
-    matches!(error, ApiError::Api { status, body, .. }
-        if matches!(status.as_u16(), 400 | 413 | 422) && body.to_ascii_lowercase().contains("image"))
-}
-
-fn image_key(model: &str, url: &str) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (model, url).hash(&mut hasher);
-    hasher.finish()
-}
-
-fn parts(message: &OpenAIMessage) -> Option<&Vec<Value>> {
-    message.content.as_ref()?.as_array()
-}
-
-/// `request` without the images `refused` names, plus their keys; `None` when it names none.
-fn without_images(
-    request: &OpenAIChatRequest,
-    refused: impl Fn(&str) -> bool,
-) -> Option<(OpenAIChatRequest, Vec<u64>)> {
-    let url_of = |part: &Value| part["image_url"]["url"].as_str().map(str::to_string);
-    let is_refused = |part: &Value| url_of(part).is_some_and(|url| refused(&url));
-    if !request
-        .messages
-        .iter()
-        .any(|message| parts(message).is_some_and(|parts| parts.iter().any(is_refused)))
-    {
-        return None;
-    }
-    let mut request = request.clone();
-    let mut keys = Vec::new();
-    for message in &mut request.messages {
-        let Some(mut content) = parts(message).cloned() else {
-            continue;
-        };
-        let before = keys.len();
-        content.retain(|part| {
-            let drop = is_refused(part);
-            if drop {
-                keys.extend(url_of(part).map(|url| image_key(&request.model, &url)));
-            }
-            !drop
-        });
-        if keys.len() == before {
-            continue;
-        }
-        message.content = Some(if content.iter().any(|part| url_of(part).is_some()) {
-            content.push(serde_json::json!({ "type": "text", "text": IMAGE_REFUSED }));
-            Value::Array(content)
-        } else {
-            Value::String(IMAGE_REFUSED.to_string())
-        });
-    }
-    Some((request, keys))
 }
 
 /// chela#1003: the stream's events, with the call recorded at the model the response's
