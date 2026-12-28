@@ -1,3 +1,3 @@
-# chela#52 (a key right after a terminal colour code was shown, loc_bump): the scrub of chela-tui takes the end of a colour code as the start of a word. Measured with scripts/loc-gate.sh on origin/main 923ba845 plus this change: chela-tui 6915 to 6921.
+# chela#52 (a key right after a terminal colour code was shown, loc_bump): the scrub of chela-tui takes the end of a colour code as the start of a word. Measured with scripts/loc-gate.sh on origin/main 10c373b6 plus this change: chela-tui 6938 to 6944.
 [budgets]
 chela-tui = 6
