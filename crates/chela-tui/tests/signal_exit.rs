@@ -485,16 +485,17 @@ fn may_hold_a_key(tag: &str) -> PathBuf {
     signed_copy(tag, &mut Command::new(script))
 }
 
-/// A copy of chela-tui that `sign`, given its path, has signed. One file per `tag`, replaced by
-/// the next run: a new file each time, as macOS remembers the signature of a file it ran.
+/// A copy of chela-tui that `sign`, given its path, has signed. It is signed under a name of this
+/// process and renamed into place: one file per `tag` stays, and two runs at once do not meet.
 #[cfg(target_os = "macos")]
 fn signed_copy(tag: &str, sign: &mut Command) -> PathBuf {
     let copy = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("chela-tui-{tag}"));
-    let _ = std::fs::remove_file(&copy);
-    std::fs::copy(env!("CARGO_BIN_EXE_chela-tui"), &copy).unwrap();
+    let staged = copy.with_extension(std::process::id().to_string());
+    std::fs::copy(env!("CARGO_BIN_EXE_chela-tui"), &staged).unwrap();
     let _one = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
-    let signed = sign.arg(&copy).output().unwrap();
+    let signed = sign.arg(&staged).output().unwrap();
     assert!(signed.status.success(), "{signed:?}");
+    std::fs::rename(&staged, &copy).unwrap();
     copy
 }
 
@@ -502,13 +503,15 @@ fn signed_copy(tag: &str, sign: &mut Command) -> PathBuf {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_chela_tui_signed_with_an_entitlement_starts_without_the_approval_channel() {
-    let plist = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("entitled.plist");
+    let plist =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{}.plist", std::process::id()));
     let key = "com.apple.security.cs.allow-dyld-environment-variables";
     let text = format!("<plist version=\"1.0\"><dict><key>{key}</key><true/></dict></plist>");
     std::fs::write(&plist, text).unwrap();
     let mut sign = Command::new("/usr/bin/codesign");
     sign.args(["--force", "--sign", "-", "--options", "runtime"]);
     let program = signed_copy("entitled", sign.arg("--entitlements").arg(&plist));
+    std::fs::remove_file(&plist).unwrap();
     let mut tui = Tui::start_program(program, "entitled", false, &["--answer-approvals"]);
     let pid = tui.pid("session");
     until("the reason", || tui.wrote("entitlements"));
