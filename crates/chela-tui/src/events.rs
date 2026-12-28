@@ -199,6 +199,8 @@ pub struct Live {
     pub progress: String,
     /// #609: the last row drawn for a `plan` snapshot, so an unchanged count is not drawn again.
     plan_row: String,
+    /// #609: the latest `plan` snapshot drew a row.
+    plan_drawn: bool,
     pub turn: u64,
     /// The sum of the session's logged turn costs; see [`Live::session_cost`].
     pub cost: f64,
@@ -424,9 +426,16 @@ fn bound_to(line: &str, max: usize) -> String {
     format!("{head}{}", if chars.next().is_some() { "…" } else { "" })
 }
 
-/// #609: [`row_of`] for a text inside a notice: at most 200 characters.
+/// #609: a field inside a notice: its first line with text, at most 200 characters, and `…`
+/// when there is more.
 fn short(v: &Value, key: &str) -> String {
-    bound_to(&row_of(v, key), 200)
+    let text = str_of(v, key);
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let mut row = bound_to(lines.next().unwrap_or(""), 200);
+    if lines.next().is_some() && !row.ends_with('…') {
+        row.push('…');
+    }
+    row
 }
 
 /// #609: one notice row. Only chela-tui's own words (`label`) get the colour and the own tag;
@@ -448,7 +457,10 @@ fn keep_output(live: &mut Live, lines: &[String], tail: usize, style: Style) -> 
 
 /// #609: a `plan` snapshot as one line: the counts, then the step in progress.
 fn plan_line(v: &Value) -> Option<String> {
-    let steps = v["steps"].as_array().filter(|steps| !steps.is_empty())?;
+    let steps = v["steps"].as_array()?;
+    if steps.is_empty() {
+        return Some("cleared".to_string());
+    }
     let count = |status: &str| steps.iter().filter(|x| x["status"] == status).count();
     let more = if v["truncated"] == true { "+" } else { "" };
     let mut row = format!("{}/{}{more} done", count("done"), steps.len());
@@ -876,11 +888,18 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             live.task_tools = 0;
             live.last_stop_reason.clear();
             live.plan_row.clear();
-            vec![]
+            // #609: a turn nobody typed says what started it.
+            match short(&v, "wake_source") {
+                by if by.is_empty() => vec![],
+                by => {
+                    let by = by.replace('_', " ").replace('+', " + ");
+                    notice(glyph("◇", "*"), Color::Cyan, "started by a wake", by)
+                }
+            }
         }
         // #609, silent on purpose: `message_delta` is a preview of the `message` that follows;
-        // a `budget_charge` is bookkeeping, the plain chat prints none either; and the `plan`
-        // snapshot sent just before a `plan_step_status` has drawn that change.
+        // a `budget_charge` is bookkeeping, the plain chat prints none either; and a
+        // `plan_step_status` stands between the `plan` and the `plan_progress` that draw it.
         "heartbeat"
         | "policy_evaluated"
         | "message_delta"
@@ -894,7 +913,9 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             let shown = live.tool_names.last().is_some_and(|(open, _)| *open == id);
             let last = chunk.lines().rfind(|l| !l.trim().is_empty());
             if let Some(last) = last.filter(|_| shown && live.tool.is_some()) {
-                live.progress = crate::thai_words::field_display(&bound_to(last.trim(), 200));
+                // The transcript's form, not the card's: this is read, never answered.
+                let last = bound_to(last.trim(), 200);
+                live.progress = crate::thai_words::paint_safe(&last).into_owned();
             }
             vec![]
         }
@@ -1514,19 +1535,24 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             }
             notice(glyph("◇", "*"), Color::Cyan, "phase", rest)
         }
-        "plan" => match plan_line(&v) {
-            Some(row) if row != live.plan_row => {
+        "plan" => {
+            let row = plan_line(&v).filter(|row| *row != live.plan_row);
+            live.plan_drawn = row.is_some();
+            row.map_or(vec![], |row| {
                 live.plan_row.clone_from(&row);
                 notice(glyph("◇", "*"), Color::Cyan, "plan", row)
-            }
-            _ => vec![],
-        },
+            })
+        }
         "plan_progress" => match (short(&v, "step_id"), short(&v, "status")) {
             (step, status) if step.is_empty() => {
                 notice(glyph("◇", "*"), Color::Cyan, "plan ended", status)
             }
-            // The snapshot and the step status that came with this one drew it.
-            _ if prev_kind == "plan_step_status" => vec![],
+            // The snapshot that came with this one drew it. A failure always says which step.
+            (_, status)
+                if prev_kind == "plan_step_status" && live.plan_drawn && status != "failed" =>
+            {
+                vec![]
+            }
             (step, status) => {
                 let rest = format!("{step} {status}");
                 notice(glyph("◇", "*"), Color::Cyan, "plan step", rest)
@@ -1544,7 +1570,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             notice(glyph("▲", "!"), Color::Yellow, "wakes held", why)
         }
         "killed_by_switch" => {
-            let hard = v["hard"] == true;
+            let hard = v["hard"] != false;
             let rest = match short(&v, "path") {
                 path if path.is_empty() && hard => {
                     "still in force: wakes held; /proactive resume releases it".to_string()
@@ -1591,24 +1617,40 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 true => ("shell", "blocked", "output", "output"),
                 false => (read.as_str(), "refused", "content", "reason"),
             };
-            let rule = short(&v, refused);
-            let bad = !rule.is_empty() || (shell && v["exit_code"] != 0);
+            let is_refused = !v[refused].is_null();
+            let bad = is_refused || (shell && v["exit_code"] != 0);
             let style = if bad { fg(Color::Red) } else { dim() };
-            let rest = if rule.is_empty() {
+            let rest = if !is_refused {
                 let lines: Vec<String> = str_of(&v, body).lines().map(bound).collect();
                 let more = keep_output(live, &lines, 0, style);
-                let first = lines.first().map_or("", String::as_str);
+                let first = lines.iter().find(|l| !l.trim().is_empty());
+                let first = first.map_or_else(
+                    || match (shell, lines.is_empty()) {
+                        (true, _) => "(no output)",
+                        (_, true) => "(empty)",
+                        _ => "(blank)",
+                    },
+                    String::as_str,
+                );
                 let cut = if v["truncated"] == true {
                     " · cut"
                 } else {
                     ""
                 };
-                let code = short(&v, "exit_code");
-                let code = Some(code).filter(|c| !c.is_empty() && c != "0");
-                let code = code.map_or(String::new(), |c| format!(" · exit code {c}"));
+                // Null: chela sends no code for a signal, a timeout and a command that never
+                // started, and does not say which.
+                let code = match short(&v, "exit_code").as_str() {
+                    code if !shell || code == "0" => String::new(),
+                    "" => " · no exit code (killed, timed out or did not run)".to_string(),
+                    code => format!(" · exit code {code}"),
+                };
                 format!("{first}{more}{cut}{code}")
             } else {
-                format!("{refused} by {rule}: {}", short(&v, why))
+                let by = match short(&v, refused) {
+                    rule if rule.is_empty() => rule,
+                    rule => format!(" by {rule}"),
+                };
+                format!("{refused}{by}: {}", short(&v, why))
             };
             vec![vec![s(
                 format!("  {}  {what} · {rest}", glyph("⎿", "L")),
@@ -3668,6 +3710,158 @@ mod tests {
         let text = &live.progress;
         assert!(text.contains("xxx") && text.chars().count() < 300, "{text}");
         assert!(!text.contains('\u{1b}') && !text.contains(key), "{text}");
+    }
+
+    /// #609 review: the text of the rows for one JSON event on a fresh session.
+    fn row_text(event: &Value) -> String {
+        plain(&line(&event.to_string(), &mut Live::default()))
+    }
+
+    /// #609 review: with two steps in progress the snapshot line does not change when the
+    /// second starts, so the step's own row says it; a failed step always has its own row.
+    #[test]
+    fn a_plan_step_change_is_never_left_out() {
+        let _guard = display_test_lock();
+        let mut live = Live::default();
+        let mut send = |second: &str, status: &str| {
+            let steps = json!([{"id":"s1","title":"read","status":"in_progress"},
+                {"id":"s2","title":"write","status":second}]);
+            [
+                json!({"type":"plan","steps":steps}),
+                json!({"type":"plan_step_status","id":"s2","status":second}),
+                json!({"type":"plan_progress","plan_id":"p","step_id":"s2","status":status}),
+            ]
+            .map(|e| plain(&line(&e.to_string(), &mut live)))
+        };
+        let first = "◇ plan 0/2 done · now: read";
+        assert_eq!(send("pending", "retry_requested"), [first, "", ""]);
+        let started = "◇ plan step s2 started";
+        assert_eq!(send("in_progress", "started"), ["", "", started]);
+        let failed = "◇ plan 0/2 done, 1 failed · now: read";
+        let step = "◇ plan step s2 failed";
+        assert_eq!(send("failed", "failed"), [failed, "", step]);
+    }
+
+    /// #609 review: a cleared plan is said once, and the same plan is drawn again after it.
+    #[test]
+    fn a_cleared_plan_is_said() {
+        let _guard = display_test_lock();
+        let mut live = Live::default();
+        let mut send = |steps: Value| {
+            let event = json!({"type":"plan","steps":steps}).to_string();
+            plain(&line(&event, &mut live))
+        };
+        let steps = json!([{"id":"s1","title":"read","status":"in_progress"}]);
+        let row = "◇ plan 0/1 done · now: read";
+        assert_eq!(send(steps.clone()), row);
+        assert_eq!(send(json!([])), "◇ plan cleared");
+        assert_eq!(send(json!([])), "");
+        assert_eq!(send(steps), row);
+    }
+
+    /// #609 review: a turn nobody typed says what started it; a typed one draws nothing.
+    #[test]
+    #[cfg(unix)]
+    fn a_turn_started_by_a_wake_says_so() {
+        let _guard = display_test_lock();
+        let task = |wake: Option<&str>| chela_transport::Event::TaskStart {
+            task_number: 2,
+            model: None,
+            prompt: None,
+            prompt_truncated: false,
+            wake_source: wake.map(String::from),
+        };
+        let mut live = Live::default();
+        assert_eq!(shown(&task(None), &mut live), "");
+        assert_eq!(
+            shown(&task(Some("timer+background_done")), &mut live),
+            "◇ started by a wake timer + background done"
+        );
+    }
+
+    /// #609 review: a null exit code is a command that was killed, ran out of time or never ran.
+    #[test]
+    fn a_shell_result_without_an_exit_code_says_so() {
+        let _guard = display_test_lock();
+        let event = |out: &str| json!({"type":"user_shell_result","exit_code":null,"output":out});
+        let none = "no exit code (killed, timed out or did not run)";
+        assert_eq!(
+            row_text(&event("part")),
+            format!("  ⎿  shell · part · {none}")
+        );
+        assert_eq!(
+            row_text(&event("")),
+            format!("  ⎿  shell · (no output) · {none}")
+        );
+    }
+
+    /// #609 review: an answer with nothing to show says so, and blank first lines are skipped.
+    #[test]
+    fn an_empty_answer_is_not_a_dangling_row() {
+        let _guard = display_test_lock();
+        let shell = |out: &str| json!({"type":"user_shell_result","exit_code":0,"output":out});
+        let read = |text: &str| json!({"type":"read_file_result","path":"a","content":text});
+        for (event, want) in [
+            (shell(""), "shell · (no output)"),
+            (read(""), "read a · (empty)"),
+            (read("\n\n"), "read a · (blank)  (+1 lines · ctrl+o)"),
+            (shell("\n\nhi"), "shell · hi  (+2 lines · ctrl+o)"),
+        ] {
+            assert_eq!(row_text(&event), format!("  ⎿  {want}"));
+        }
+    }
+
+    /// #609 review: a refusal is one because the field is there, whatever it holds; its reason
+    /// is the first line with text, and `…` says that there is more.
+    #[test]
+    fn a_refusal_is_never_drawn_as_a_result() {
+        let _guard = display_test_lock();
+        for (event, want) in [
+            (
+                json!({"type":"user_shell_result","exit_code":null,"blocked":"","output":"no"}),
+                "shell · blocked: no",
+            ),
+            (
+                json!({"type":"user_shell_result","blocked":"r1","output":"\n\nwhy\nmore\n"}),
+                "shell · blocked by r1: why…",
+            ),
+            (
+                json!({"type":"read_file_result","path":"a","refused":"","reason":"no\n"}),
+                "read a · refused: no",
+            ),
+        ] {
+            assert_eq!(row_text(&event), format!("  ⎿  {want}"));
+        }
+        let stop = |hard: Value| json!({"type":"killed_by_switch","hard":hard,"path":"/s"});
+        for hard in [json!(true), json!(null), json!("yes")] {
+            let text = row_text(&stop(hard));
+            assert!(text.starts_with("■ hard STOP /s"), "{text}");
+        }
+        assert_eq!(row_text(&stop(json!(false))), "■ STOP /s · wakes held");
+        let bare = row_text(&json!({"type":"killed_by_switch","path":"/s"}));
+        assert!(bare.starts_with("■ hard STOP"), "{bare}");
+    }
+
+    /// #609 review: progress is read, never answered, so it takes the transcript's form: every
+    /// script stays readable, and what could reorder or hide text is still escaped.
+    #[test]
+    fn tool_progress_keeps_every_script_and_escapes_bidi() {
+        let _guard = display_test_lock();
+        let mut live = Live::default();
+        line(r#"{"type":"tool_call","id":"c","name":"bash"}"#, &mut live);
+        let mut send = |chunk: &str| {
+            let event = json!({"type":"tool_progress","id":"c","chunk":chunk});
+            line(&event.to_string(), &mut live);
+            live.progress.clone()
+        };
+        let text = "✓ café │ 日本語 น้ำ";
+        assert_eq!(send(text), text);
+        let bad = "a\u{202E}b\u{200B}c\u{1b}[31md\u{7}\u{85}ok\u{2066}";
+        assert_eq!(send(bad), "ok⟨U+2066⟩");
+        let one = send(&bad.replace('\u{85}', " "));
+        assert!(one.starts_with("a⟨U+202E⟩b⟨U+200B⟩c"), "{one}");
+        assert!(!one.contains(['\u{1b}', '\u{7}']), "{one}");
+        assert!(send(&"é".repeat(5000)).chars().count() <= 201);
     }
 
     /// #609: every event chela can send is drawn, or is on this list. The names come from

@@ -2037,7 +2037,8 @@ fn draw(f: &mut Frame, app: &mut App) {
     ));
     // #609: what the running tool printed last. At the end, so a narrow terminal cuts only it.
     if app.live.tool.is_some() && !app.live.progress.is_empty() {
-        let last = format!("   {} {}", events::glyph("⎿", "L"), app.live.progress);
+        let text = thai::display(&app.live.progress);
+        let last = format!("   {} {text}", events::glyph("⎿", "L"));
         strip_line.push(Span::styled(last, dim));
     }
     f.render_widget(Paragraph::new(Line::from(strip_line)), strip);
