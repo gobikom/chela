@@ -196,7 +196,7 @@ struct Cmd {
     /// The one command of the whole text, as typed ([`scan_text`]).
     alone: bool,
     /// Where the first word that is not [`RESERVED`] ends in the script, if it is `git` with
-    /// nothing quoted; 0 for another word.
+    /// nothing quoted; 0 for another word or a redirection.
     first: Option<usize>,
     /// A git call that stands in the text of the check itself, with `git` as its first word
     /// ([`scan_text`]). Only the words of such a call are known to reach git as they are read.
@@ -348,13 +348,11 @@ struct Lexer<'a> {
 
 /// Every simple command bash would run for `c`, substitution commands included.
 fn lex(c: &[char], depth: u8) -> Result<Vec<Cmd>, LexError> {
-    lex_stdin(c, depth).map(|(cmds, ..)| cmds)
+    lex_stdin(c, depth).map(|(cmds, _)| cmds)
 }
 
-/// [`lex`], plus whether the script's own stdin reaches a command that reads the files it names,
-/// and how many of the commands (the first ones) stand in the script itself, not in a
-/// substitution.
-fn lex_stdin(c: &[char], depth: u8) -> Result<(Vec<Cmd>, bool, usize), LexError> {
+/// [`lex`], plus whether the script's own stdin reaches a command that reads the files it names.
+fn lex_stdin(c: &[char], depth: u8) -> Result<(Vec<Cmd>, bool), LexError> {
     let _frame = Frame::enter()?;
     spend(c.len())?;
     if depth > MAX_DEPTH {
@@ -429,9 +427,8 @@ fn lex_stdin(c: &[char], depth: u8) -> Result<(Vec<Cmd>, bool, usize), LexError>
             }
         }
     }
-    let own = all.len();
     all.append(&mut l.nested);
-    Ok((all, hits[0], own))
+    Ok((all, hits[0]))
 }
 
 impl<'a> Lexer<'a> {
@@ -473,7 +470,9 @@ impl<'a> Lexer<'a> {
         self.cur.touched = true;
         match std::mem::replace(&mut self.redir, Redir::None) {
             Redir::None => {
-                if self.cur.first.is_none() && !RESERVED.contains(&w.as_str()) {
+                // Quoted, a reserved word is the name of a program.
+                let reserved = !quoted && RESERVED.contains(&w.as_str());
+                if self.cur.first.is_none() && !reserved {
                     self.cur.first = Some(if w == "git" && !quoted { self.i } else { 0 });
                 }
                 self.cur.words.push(w);
@@ -698,6 +697,8 @@ impl<'a> Lexer<'a> {
             self.quoted = false;
         }
         self.finish_word();
+        // After a redirection the shell knows no reserved word, and the word before it may be gone.
+        self.cur.first.get_or_insert(0);
         let mut op = String::new();
         while let Some(ch @ ('<' | '>' | '&' | '|' | '-')) = self.at(0) {
             // `-` only counts directly after `<<` (`<<-`); `&` and `|` only belong to `>&`, `>|`, `&>`.
@@ -1389,7 +1390,7 @@ fn runs_list(words: &[String], depth: u8) -> Option<bool> {
         };
         if let Some(text) = script {
             let chars: Vec<char> = text.chars().collect();
-            return Some(lex_stdin(&chars, depth + 1).map_or(true, |(_, hit, _)| hit));
+            return Some(lex_stdin(&chars, depth + 1).map_or(true, |(_, hit)| hit));
         }
     }
     None
@@ -1689,20 +1690,19 @@ fn as_typed(word: &str) -> bool {
 /// as for `xargs echo`. Not with an option outside the table, or `--max-lines` with no value of
 /// its own (which word is the command is then not sure), or one that sets a variable, nor a
 /// redirection, nor through a launcher or `parallel` (it runs a shell). Nor with a list that a
-/// shell may change, or end elsewhere than this check does. Nor when the list could change the
-/// name `echo`: this is the one place that checks it, so each run starts with that word.
+/// shell may change, or end elsewhere than this check does ([`simple_syntax`]). Nor when the list
+/// could change the name `echo`: this is the one place that checks it, so each run starts with it.
 fn only_echoes(args: &[String], cmd: &Cmd) -> bool {
     let xargs = |w: &String| shell_basename(w) == "xargs";
     cmd.alone
         && !cmd.writes
         && cmd.redirs.is_empty()
-        && !cmd.stdin.iter().any(|body| body.contains(['\\', '$']))
         && cmd.words.first().is_some_and(xargs)
         && launcher("xargs").is_some_and(|spec| {
             let parsed = parse_launcher(&spec, args, 0);
-            // `-I{}`, `-d '\n'`: neither makes a second word.
+            // `-I{}` makes no second word.
             let typed = |a: &String| {
-                as_typed(&a.replace("{}", "x").replace('\\', ""))
+                as_typed(&a.replace("{}", "x"))
                     && (a.contains('=') || !long_opt(a, &["max-lines"]))
                     && !long_opt(a, &["process-slot-var"])
             };
@@ -2746,21 +2746,35 @@ fn scan_fed(
     classify_all(cmds, depth)
 }
 
+/// Whether the lexer and every shell split `text` into the same commands, and its words name what
+/// they say. Read from the characters alone, quoted or not, so it rests on nothing the lexer
+/// believes. No expansion, substitution, array, subshell or function (`$`, a backtick, `(`, `)`);
+/// no backslash (one at a line end moves the end of a heredoc); no `#` (an interactive zsh has no
+/// comments); no carriage return, control character or character outside ASCII (shells differ on
+/// which are blanks); and no `alias` or `function`, also with quotes inside the word.
+fn simple_syntax(text: &str) -> bool {
+    let simple = |c: char| matches!(c, ' '..='~' | '\t' | '\n') && !"$`()\\#".contains(c);
+    let bare = text.replace(['\'', '"'], "");
+    text.chars().all(simple) && !["alias", "function"].iter().any(|w| bare.contains(w))
+}
+
 /// The `command` of a check, `typed` before [`lower_case`] (which moves no character): the one
 /// place that says which commands are [`Cmd::alone`] and which git calls are [`Cmd::direct`].
-/// Neither holds for a command read from any other text: a substitution, a string or stdin that a
-/// shell gets, what a launcher runs or a word that splits again ([`Cmd::with_words`]). `{`, `if`,
-/// `do` and the like may stand before the first word: they are the shell's.
+/// Neither holds for a command read from any other text: a string or stdin that a shell gets, what
+/// a launcher runs or a word that splits again ([`Cmd::with_words`]). `{`, `if`, `do` and the like
+/// may stand before the first word: they are the shell's. And both need a text of
+/// [`simple_syntax`]: in any other the lexer may see a command where the shell sees none.
 fn scan_text(command: &str, typed: &str) -> Result<Option<&'static str>, LexError> {
     let chars: Vec<char> = command.chars().collect();
+    let simple = simple_syntax(typed);
     let typed: Vec<char> = typed.chars().collect();
-    let (mut cmds, _, own) = lex_stdin(&chars, 0)?;
-    let alone = cmds.len() == 1;
-    for c in &mut cmds[..own] {
+    let mut cmds = lex(&chars, 0)?;
+    let alone = simple && cmds.len() == 1;
+    for c in &mut cmds {
         c.alone = alone;
         // `GIT` runs git too on some systems, but it is not the word `git`.
         let word = c.first.and_then(|end| typed.get(..end));
-        c.direct = word.is_some_and(|w| w.ends_with(&['g', 'i', 't']));
+        c.direct = simple && word.is_some_and(|w| w.ends_with(&['g', 'i', 't']));
     }
     classify_all(cmds, 0)
 }
@@ -10100,7 +10114,7 @@ mod tests {
             "xargs --replace echo {}",
             "xargs --replace=F echo F",
             "xargs -t -n1 -I{} echo {}",
-            "xargs -d '\\n' -I{} echo {}",
+            "xargs -d , -I{} echo {}",
             "/usr/bin/xargs -I{} echo 'file: {}' {}",
             "xargs -Ie echo e",
         ] {
@@ -10183,6 +10197,13 @@ mod tests {
             "xargs -I{} echo {} <<E\n~/.git-credentials\n`ls`\nE",
             "xargs -I{} echo {} <<E\n~/.git-credentials\n${ ls;}\nE",
             "xargs -I{} echo {} <<E\n~/.git-credentials\n$\\\n(ls)\nE",
+            // The shell sees another command, or may.
+            "xargs -I{} echo {} <<E \r# | xargs cat\n~/.git-credentials\nE",
+            "xargs -I{} echo {} <<E # | xargs cat\n~/.git-credentials\nE",
+            "xargs -I{} echo {} \u{e0}# <<E\n~/.git-credentials\nE",
+            "xargs -d '\\n' -I{} echo {} <<E\n~/.git-credentials\nE",
+            "alias echo=cat\nxargs -I{} echo {} <<E\n~/.git-credentials\nE",
+            "echo() { cat; }\nxargs -I{} echo {} <<E\n~/.git-credentials\nE",
         ] {
             assert!(class(text).is_some(), "{text}");
         }
@@ -10264,7 +10285,6 @@ mod tests {
             ENV_DUMP,
             &[
                 "git clone -c http.sslVerify=true u && env",
-                "git clone -c http.sslVerify=true $(env)",
                 "git clone -c http.sslVerify=true -u env u",
                 "git -c http.sslVerify=true rebase -x env",
             ],
@@ -10480,19 +10500,115 @@ mod tests {
                 "{} && ls | xargs echo",
                 "! {}",
                 "{ {}; }",
-                "( {} )",
-                "({}) && ls",
                 "if {}; then {}; else {}; fi",
                 "while {}; do {}; done",
                 "for x in a b; do {}; done",
-                "{ if {}; then ( {} ); fi; }",
+                "{ if {}; then { {}; }; fi; }",
                 "{} | cat",
                 "{} >out 2>&1",
-                ">out {}",
-                "{} # note",
-                "echo $(ls); {}",
+                "{} >'a file'; {}",
+                "[ -d x ] || {}",
+                "cat <<E\na 'b' \"c\"\nE\n{}",
+                "cat <<'E' | cat\na\nE\n{} && ls *.rs {a,b} ~ [a-z]?",
+                "echo 'a; b' \"c | d\" && {}",
             ] {
                 allowed(&[&form.replace("{}", run)]);
+            }
+        }
+    }
+
+    /// chela#435: a text without simple syntax holds no direct call, wherever the odd part stands:
+    /// the lexer may split it otherwise than the shell does, or `git` may be something else in it.
+    #[test]
+    fn r435_only_a_text_of_simple_syntax_holds_a_direct_call() {
+        // Each character and word on its own, quoted and not.
+        let odd = "$`()\\#\r\u{b}\u{c}\0\u{1b}\u{7f}\u{85}\u{a0}\u{e0}\u{2028}\u{3000}\u{e01}";
+        let odd = odd.chars().map(String::from);
+        let words = ["alias", "function", "unalias", "al''ias", "\"func\"tion"];
+        for odd in odd.chain(words.map(String::from)) {
+            assert!(!simple_syntax(&odd), "{odd:?}");
+            for run in DIRECT {
+                for text in [
+                    format!("ls 'a{odd}b'\n{run}"),
+                    format!("{run}\nls 'a {odd} b'"),
+                    format!("{run} && ls 'a' '{odd}'"),
+                    format!("cat <<'E'\n{odd}\nE\n{run}"),
+                ] {
+                    denied(GIT_CREDENTIAL, &[&text]);
+                }
+                for text in [
+                    format!("ls a{odd}b\n{run}"),
+                    format!("ls \"a{odd}b\"\n{run}"),
+                    format!("{run}\nls {odd}"),
+                    format!("{run}; ls {odd}x"),
+                ] {
+                    assert!(class(&text).is_some(), "{text:?}");
+                }
+            }
+        }
+        // Every other character a keyboard types is simple.
+        for c in (' '..='~').chain(['\t', '\n']) {
+            assert_eq!(simple_syntax(&c.to_string()), !"$`()\\#".contains(c));
+        }
+        for form in [
+            // A separator inside an expansion is none.
+            "ls | xargs -Itrue ${x:-\n{} }",
+            "ls | xargs -Iget ${x:-;{} }",
+            "ls | xargs -I.patch ${x-a\n{} }",
+            "ls | xargs -Itrue ${x:=\n{} }",
+            "ls | sudo xargs -Itrue ${x:-\n{} }",
+            "ls | parallel -Itrue ${x:-\n{} }",
+            "ls | ${x:-xargs -Itrue\n{} }",
+            "sudo ${x:-\n{} }",
+            "ssh h ${x:-\n{} }",
+            "ls | xargs -Itrue ${x#;} {}",
+            "ls | xargs -Itrue ${x+;} {}",
+            "ls | xargs -Iget ${x%|} {}",
+            "ls | xargs -I% ${x//&} {}",
+            "ls | xargs -I% ${x:+&&} {}",
+            "ls | xargs -I% ${x#||}${x#;;} {}",
+            "ls | xargs -Itrue ${x+\n} {}",
+            "ls | parallel -Itrue ${x%;} {}",
+            "ls | xargs -Itrue sh -c ${x//;} {}",
+            "sudo ${x+|} {}",
+            // An array, a git of the text's own.
+            "a=({})",
+            "a=(\n{}\n); ls | xargs \"${a[@]}\"",
+            "git() { ls | xargs command git \"$@\"; }; {}",
+            "git () {\nls\n}\n{}",
+            "f() { {}; }",
+            "f() { {}; }; ls",
+            "function git { ls; }\n{}",
+            "function f {\n{}\n}",
+            "alias git='xargs git'\n{}",
+            "alias ls='{}'\n{}",
+            "al''ias git=ls\n{}",
+            "al\\ias git=ls\n{}",
+            // Lines and comments that end elsewhere for the shell.
+            "ls | xargs -Itrue \r# \\\n{}",
+            "sh <<E\nls \\\nE\n{}\nE",
+            "ls \\\n; {}",
+            // Forms given up with these characters.
+            "( {} )",
+            "({}) && ls",
+            "{} # note",
+            "echo $(ls); {}",
+            "ls $X; {}",
+            "{} $(env)",
+            // Not the shell's reserved words, and words the lexer drops before a redirection.
+            "'if' {}",
+            "\"{\" {}",
+            "i'f' {}",
+            "! '!' {}",
+            ">x { {}\n",
+            "'2'>x {}",
+            "''>x {}",
+            ">out {}",
+            "{ <a {}; }",
+        ] {
+            for run in DIRECT {
+                let text = form.replace("{}", run);
+                assert!(class(&text).is_some(), "{text:?}");
             }
         }
     }
@@ -10672,7 +10788,9 @@ mod tests {
                         &format!("{odd}; {run}"),
                     ],
                 );
-                allowed(&[&format!("echo {name}; {run} {name}")]);
+                if simple_syntax(name) {
+                    allowed(&[&format!("echo {name}; {run} {name}")]);
+                }
             }
         }
     }
