@@ -1169,7 +1169,7 @@ fn show_text(
         Some(p) => {
             let rows = ledger::events_of_kind(db, t.id, EventKind::GateDecision)?;
             let id = p["dispatch_id"].as_str().unwrap_or_default();
-            // `approve` refuses these before it looks at the request.
+            // `approve` refuses a request that already has another verdict.
             if first_human_decision(&rows, "irreversible", id).is_some_and(|v| v != "allow") {
                 p["approvable"] = json!(false);
                 p["unapprovable_reason"] =
