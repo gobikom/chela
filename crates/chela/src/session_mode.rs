@@ -27,6 +27,7 @@ use chela_transport::session_spool::input::{
 use chela_transport::session_spool::plans::{self, Cause, Plans, Resolution};
 use chela_transport::session_spool::reader::{
     spawn_reader, Demux, InputSource, InterruptSink, ReaderContext, ReaderEventSink, ReaderMessage,
+    COMMAND_NAMES,
 };
 use chela_transport::session_spool::session::{
     create_private_file, open_session_file, pid_alive, validate_private_session_dir,
@@ -894,6 +895,7 @@ fn run_framed_loop(
     let session_dir = options.session_dir.clone();
     let human_channel = options.approval_channel;
     let allow_set_model = options.allow_set_model;
+    let orchestrate_restricted = crate::orchestrate_restricted(&options);
     let emitter = match &session_dir {
         None => StreamEmitter::stdout(&agent_id),
         Some(dir) => {
@@ -968,6 +970,10 @@ fn run_framed_loop(
             elog!("chela: a read_file pin was already installed; this session keeps it");
         }
     }
+    let status_policy = bundle.start_facts.policy;
+    if human_channel {
+        bundle.start_facts.commands = COMMAND_NAMES.to_vec();
+    }
     // Emitted through the BUNDLE's emitter — the one the runtime observer
     // holds — so a spool whose first line is this process_start proves the
     // kernel's turn events share the session spool (ci/test-session-dir.sh).
@@ -987,6 +993,14 @@ fn run_framed_loop(
     // chela#758: the observer fills it per response; each turn_end and process_end drains it.
     let usage_ledger = bundle.usage_ledger.clone();
     let runtime = &mut bundle.runtime;
+    let restored = crate::restored_unknown(&runtime.spend());
+    let mut orchestrate_runs = crate::orchestrate_repl::Runs::new(orchestrate_restricted);
+    let show_batches = |notices: Vec<String>| {
+        for notice in notices {
+            let redactor = &bundle.secret_redactor;
+            crate::orchestrate_repl::say(redactor, Some(&emitter), "orchestrate", &notice);
+        }
+    };
     runtime.with_interrupt_token(token.clone());
     // chela#651 P1a-int: the same token, process-wide, so the bash tool and the
     // provider clients can pre-empt their in-flight work (interrupt.rs table).
@@ -1109,6 +1123,7 @@ fn run_framed_loop(
                     );
                     continue 'session;
                 }
+                show_batches(orchestrate_runs.poll());
                 let field = |name: &str| {
                     frame
                         .payload
@@ -1156,6 +1171,39 @@ fn run_framed_loop(
                             emitter.emit_lossy(&audit);
                         }
                         emitter.emit_lossy(&result);
+                    } else if frame.kind == FrameKind::Command {
+                        let (name, args) = (field("name"), field("args").trim());
+                        if name == "model" {
+                            crate::handle_model_command(
+                                (!args.is_empty()).then(|| args.to_string()),
+                                runtime,
+                                &mut bundle.model_for_pricing,
+                                &None,
+                                &emitter,
+                                &bundle.config,
+                                &bundle.allowed_tools,
+                                bundle.use_subscription_auth,
+                                &bundle.secret_redactor,
+                                bundle.registry.as_ref(),
+                            );
+                        } else {
+                            crate::ChatCommands {
+                                runs: &mut orchestrate_runs,
+                                redactor: &bundle.secret_redactor,
+                                emitter: &emitter,
+                                renderer: None,
+                                ledger: &usage_ledger,
+                                restored: &restored,
+                                model: &bundle.model_for_pricing,
+                                subscription: bundle.is_agent_model,
+                                policy: status_policy,
+                                context_gauge: &bundle.context_gauge,
+                                skills: &bundle.skill_summaries,
+                                mcp_servers: bundle.mcp_server_count,
+                                background: &bundle.background_view,
+                            }
+                            .run(format!("/{name} {args}").trim(), false);
+                        }
                     } else if frame.kind == FrameKind::ExternalEdit {
                         // P1c 3b: the user edited it in their own editor; no
                         // identity is recorded (only Edit/Write records one).
@@ -1344,6 +1392,7 @@ fn run_framed_loop(
             Some(RejectReason::NotDelivered),
         );
     }
+    show_batches(orchestrate_runs.exit_notice());
     let code = end_session(
         &emitter,
         &session_dir,
