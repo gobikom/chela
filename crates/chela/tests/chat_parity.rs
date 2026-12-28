@@ -999,6 +999,37 @@ fn a_retry_runs_the_goal_of_the_failed_prompt() {
     chat.finish();
 }
 
+/// When a failing turn replaces a goal, both loops resume the replaced one if it was still open,
+/// and the new one if the earlier goal had ended.
+#[test]
+fn a_retry_after_a_replaced_goal_is_the_same_in_both_loops() {
+    for (first_fails, resumed) in [(false, "parity goal"), (true, "second goal")] {
+        for kind in [Loop::Plain, Loop::Framed] {
+            let sandbox = Sandbox::new();
+            let mock = Mock::start(move |_, n| match n {
+                0 => Reply::goal(),
+                1 if !first_fails => Reply::text("ok"),
+                2 => Reply::tool("set_task_goal", &json!({"goal": "second goal"})),
+                1 | 3 => Reply::error("bad request"),
+                _ => Reply::text("ok"),
+            });
+            let mut chat = Chat::start(kind, &sandbox, &mock, &[]);
+            chat.say("start the task");
+            chat.wait_turns(1);
+            chat.say("another task");
+            chat.wait_turns(2);
+            match kind {
+                Loop::Plain => chat.say("/retry"),
+                Loop::Framed => drop(chat.frame(command_frame("retry", ""))),
+            }
+            chat.wait_turns(3);
+            let sent = last_prompt(&mock.bodies()[4]);
+            assert!(sent.contains(&format!("Goal: {resumed}.")), "{sent}");
+            chat.finish();
+        }
+    }
+}
+
 /// A prompt refused for its skill or attachment never ran: `/retry` says so and does not send
 /// the task that failed before it.
 #[test]

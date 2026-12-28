@@ -297,6 +297,16 @@ mod tests {
         last.ended(&p, &turn(TurnEnd::Done), [Some(&a), None]);
         last.ended(&p, &turn(TurnEnd::Interrupted), [Some(&moved), None]);
         assert_eq!(retry(&mut last), NO_STATE);
+        // The same goal with a new criterion is another task.
+        let mut wider = a.clone();
+        wider.acceptance_criteria = vec![chela_kernel::AcceptanceCriterion {
+            id: "ac1".to_string(),
+            description: "tests pass".to_string(),
+            status: AcStatus::Pending,
+        }];
+        last.ended(&p, &turn(TurnEnd::Interrupted), [Some(&wider), None]);
+        assert!(retry(&mut last).contains("[ac1] tests pass"));
+        last.ended(&p, &turn(TurnEnd::Done), [Some(&a), None]);
         // The rollback of a failed turn brings the finished goal back.
         last.ended(&p, &failed("turn_failed"), [Some(&a), Some(&b)]);
         assert_eq!(last.retry().expect("b").1.as_ref(), Some(&b));
