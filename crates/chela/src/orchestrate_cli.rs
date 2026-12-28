@@ -65,6 +65,7 @@ pub(crate) enum OrchestrateOptions {
         worker: WorkerChoice,
         bin: Option<PathBuf>,
         quiet: bool,
+        no_commands: bool,
         gate_file: Option<PathBuf>,
         /// chela#282: concurrent supervisor slots, 1..=8 (1 = today's single loop).
         max_parallel: u8,
@@ -77,13 +78,16 @@ pub(crate) enum OrchestrateOptions {
     },
 }
 
+const EXTERNAL_WORKER: &str =
+    "--no-commands needs the in-process worker: an external worker's tools cannot be limited";
+
 impl OrchestrateOptions {
     pub(crate) fn parse(args: &[String]) -> Result<Self, String> {
         let mut flags = HashMap::new();
         let mut args = args.iter().map(String::as_str);
         while let Some(flag) = args.next() {
             let value = match flag {
-                "--quiet" | "--json" | "--allow-external-author" => "",
+                "--quiet" | "--json" | "--allow-external-author" | "--no-commands" => "",
                 "--batch" | "--report" | "--worker" | "--claude-bin" | "--gate-file"
                 | "--issues" | "--repo" | "--batch-id" | "--gh-bin" | "--agent"
                 | "--max-parallel" | "--mail-to" => args
@@ -111,6 +115,10 @@ impl OrchestrateOptions {
                     let bin = flags.remove("--claude-bin").map(WorkerChoice::parse_bin);
                     let bin = bin.transpose().map_err(usage)?;
                     worker.validate_bin(bin.is_some()).map_err(usage)?;
+                    let no_commands = flags.remove("--no-commands").is_some();
+                    if no_commands && worker != WorkerChoice::InProcess {
+                        return Err(usage(EXTERNAL_WORKER.into()));
+                    }
                     let source = match mode {
                         (Some(path), ..) => Source::File(path.into()),
                         (_, _, Some(list)) => {
@@ -123,6 +131,7 @@ impl OrchestrateOptions {
                         worker,
                         bin,
                         quiet: flags.remove("--quiet").is_some(),
+                        no_commands,
                         gate_file: flags.remove("--gate-file").map(PathBuf::from),
                         max_parallel: flags
                             .remove("--max-parallel")
@@ -1192,7 +1201,12 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
             gate_file,
             max_parallel,
             mail_to,
+            no_commands,
         } => {
+            // Inherited by every child; this process runs no model tools.
+            if no_commands {
+                std::env::set_var(chela_tools::NO_COMMANDS_ENV, "1");
+            }
             let batch = match &source {
                 Source::File(path) => {
                     load_batch(path, &worker).map_err(|e| format!("{}: {e}", path.display()))
@@ -1666,6 +1680,27 @@ mod tests {
         );
         let mode = "chela orchestrate: flags do not match the selected mode";
         assert_eq!(parse("--report r --mail-to a").unwrap_err(), mode);
+    }
+
+    /// chela#652: `--no-commands` is a batch flag, in-process worker only.
+    #[test]
+    fn no_commands_parses_for_the_in_process_worker_only() {
+        let off = |line: &str| match parse(line) {
+            Ok(OrchestrateOptions::Batch { no_commands, .. }) => no_commands,
+            other => panic!("{line}: {other:?}"),
+        };
+        assert!(!off("--batch f.json"));
+        assert!(off("--batch f.json --no-commands"));
+        assert!(off("--no-commands --batch f.json --worker in-process"));
+        for line in [
+            "--batch f.json --no-commands --worker exec-claude --claude-bin /bin/sh",
+            "--batch f.json --no-commands --worker named",
+        ] {
+            let error = parse(line).unwrap_err();
+            assert!(error.contains("needs the in-process worker"), "{error}");
+        }
+        let mode = "chela orchestrate: flags do not match the selected mode";
+        assert_eq!(parse("--report r --no-commands").unwrap_err(), mode);
     }
 
     /// chela#282 T1: `--max-parallel` is digits only, 1..=8, once, and batch/issues only.

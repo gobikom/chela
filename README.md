@@ -944,8 +944,8 @@ it, the call still runs unconfined, and every such call's tool result carries a
 model-visible note naming the reason (`chela: this command ran WITHOUT filesystem
 confinement: …`) while stderr warns, skipping a warning whose reason is the same as the
 previous one: `chela: WARNING tool call running WITHOUT filesystem confinement: …`. Set
-`CHELA_REQUIRE_CONFINEMENT` to refuse such calls instead — a permission-denied error
-naming the reason, before the requested command is spawned. Parsed strict (chela#917):
+`CHELA_REQUIRE_CONFINEMENT` to refuse such calls, and such `monitor_start` calls, instead — a
+permission-denied error naming the reason, before the requested command is spawned. Parsed strict (chela#917):
 unset, or `0` / `false` / `no` / `off` (any case, surrounding whitespace ignored) proceeds
 unconfined; `1` / `true` / `yes` / `on` refuses; any other value — a typo included —
 also refuses (fail closed), naming the unrecognized value and the accepted spellings.
@@ -1269,6 +1269,19 @@ per task (1–100). The default worker is `in-process`; native agent definitions
 at dispatch. For `--worker exec-claude --claude-bin /absolute/path/to/claude` or
 `--worker NAME`, use specs such as `{"prompt":"Summarise CHANGELOG.md","model":"sonnet"}`.
 Named workers are loaded from `$HOME/.chela/workers.toml`, not `$CHELA_HOME`.
+
+**Jobs that cannot run commands.** `--no-commands` (with `--batch` or `--issues`) offers
+this run's jobs only tools that neither run a command nor drive another process or session:
+file read, search and edit, `http_fetch`, web search, skills and task bookkeeping. `bash`,
+`monitor_*`, `agent_*`, `ping_reply`, `await_reply` and every MCP tool are left out, and a
+call to one is refused. No config, sandbox preset, `tool_tiers` entry or agent definition
+gives one back, and configured `verify_commands` and `test_after_edit` do not run. It needs
+the in-process worker; `exec-claude` and named workers are refused. It is chosen per run and
+not recorded: pass it again when you rerun a batch. What it does not cover: your hooks still
+run, and MCP servers marked `allow_in_children` are still started (their tools are not
+offered); a job can still write files that you or your tools later run, and can still send
+data over the network. A client asks `chela doctor --json` and reads
+`orchestrate_no_commands`; an older chela has no such key and refuses the flag.
 
 Rerun the same file with the same worker to resume a batch. Changing membership,
 attempt limits or even whitespace inside a recorded spec requires a new batch ID.

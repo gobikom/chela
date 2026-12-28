@@ -119,9 +119,13 @@ USAGE:
     chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat] [--expect-request ID [--expect-sha SHA256] [--expect-point POINT]]  # approve a gate-blocked task (re-queues it); --expect-* refuse when the request is not the one named
     chela tasks deny <id> [--reason TEXT] [--actor NAME] [--all-cwd]  # deny a gate-blocked task (re-queues it)
     chela tasks cancel <id> [--reason TEXT] [--actor NAME] [--force] [--all-cwd]  # cancel a stuck task (live lease needs --force)
-    chela orchestrate --batch FILE [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--quiet]
-    chela orchestrate --issues N,N --repo OWNER/NAME --batch-id ID --gh-bin ABS [--agent NAME] [--allow-external-author] [--worker ...] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--quiet]
+    chela orchestrate --batch FILE [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--no-commands] [--quiet]
+    chela orchestrate --issues N,N --repo OWNER/NAME --batch-id ID --gh-bin ABS [--agent NAME] [--allow-external-author] [--worker ...] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--no-commands] [--quiet]
     chela orchestrate --report BATCH_ID [--json]
+        --no-commands: this run's jobs get no tool that runs a command or drives another
+        session (no bash, monitor_*, agent_*, ping_reply or MCP tools) and no configured
+        verify commands. In-process worker only. Per run: pass it again to resume. Your
+        hooks and MCP servers still run.
     chela supervisor run [--cwd DIR] [--queue NAME] [--worker in-process|exec-claude] [--claude-bin <abs path>] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS] [--nudge-after-secs S --nudge-max N]
                           # fail-closed child ceiling: no MCP-discovered tools, no msg_send
                           # exec-claude runs claude -p unconfined with AllowAll, regardless of startup policy; chela gates dispatch and accept only (I6). Refuses foreign budget/run caps and confinement.
@@ -2970,6 +2974,7 @@ fn run_doctor(json: bool) -> i32 {
             "ready": ready,
             "approval_channel": {"available": refused.is_none(), "reason": refused},
             "allow_set_model": cfg!(unix),
+            "orchestrate_no_commands": true,
         }));
         return if written == 0 {
             i32::from(!ready)
@@ -6354,6 +6359,20 @@ fn child_mailbox(
     )))
 }
 
+/// The configured verification, without its commands under `--no-commands`: they would run
+/// what the job has just written.
+fn verify_config(
+    config: &chela_kernel::ChelaConfig,
+    no_commands: bool,
+) -> chela_kernel::config::VerifyConfig {
+    let mut verify = config.verify_config().clone();
+    if no_commands {
+        verify.verify_commands.clear();
+        verify.test_after_edit = None;
+    }
+    verify
+}
+
 /// chela#129 (B14): whether a `tool_tiers` key names no built-in tool. `msg_send` is a
 /// built-in tool registered only for a subagent child, so a parent that offers `agent` (whose
 /// children read the shared config) naming it is not a typo. Any other process without the
@@ -7156,6 +7175,13 @@ fn build_runtime_with_emitter(
         (None, Vec::new())
     };
 
+    // `orchestrate --no-commands`: applied after MCP names, so no --tools list, config or
+    // agent definition can give one back; the executor refuses whatever is not in `allowed`.
+    let no_commands = std::env::var_os(chela_tools::NO_COMMANDS_ENV).is_some();
+    if no_commands {
+        allowed.retain(|name| chela_tools::COMMAND_FREE_TOOLS.contains(&name.as_str()));
+    }
+
     // chela#750: `--tools` only ever narrows, and only after MCP names are in `allowed`
     // (else they would leak into a restricted child). `agent` is never kept.
     if let Some(wanted) = &options.tools {
@@ -7944,7 +7970,7 @@ fn build_runtime_with_emitter(
     ))
     .with_max_iterations(config.loop_config().max_iterations)
     .with_max_retries(config.loop_config().max_retries)
-    .with_verify_config(config.verify_config().clone())
+    .with_verify_config(verify_config(&config, no_commands))
     .with_git_author(config.git_author().cloned())
     // chela#1346: keep the nudge text the session may add so a crossing `/model`
     // switch can rebuild the model-mode guidance sections exactly.

@@ -1482,6 +1482,13 @@ write by `chela sessions`.
 
 ## Orchestrator mode and legacy couplings (I4)
 
+`orchestrate --no-commands` sets `CHELA_NO_COMMANDS` for its process tree. Each child keeps
+only the tools in `chela_tools::COMMAND_FREE_TOOLS`, after MCP names are added, and its
+executor refuses any other name; configured verify commands are dropped. It is an allow-list,
+so a new tool is denied until classified. `agent/` children are covered: `claude` runs with
+`--tools ""` and calls chela's executor. Foreign workers cannot be limited, so the
+combination is refused.
+
 The guarded epic files contain no task-state, soul-orchestra, or ping-reply logic
 of their own. The `i4_no_legacy_coupling` test checks literal strings, including
 comments, in the ledger, mail, supervisor, worker, gate, execution-kind, and
