@@ -1,8 +1,9 @@
 //! chela#651: the one check that holds irreversible commands of a ledger-supervised child for
 //! a human. A model's tool call reaches the executor on two paths, the direct one
 //! (`ConversationRuntime`) and the `agent/` bridge (`chela_tools::PolicyAwareBridge`). Both
-//! call [`IrreversibleGate::check`] on the decision their policy chain made, and in a session
-//! both hold the same gate, so one approval is spent once whichever path uses it.
+//! call [`IrreversibleGate::refuse_delegation`] first and [`IrreversibleGate::check`] on the
+//! decision their policy chain made, and in a session both hold the same gate, so one approval
+//! is spent once whichever path uses it.
 
 use std::ffi::OsStr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -62,10 +63,16 @@ impl IrreversibleGate {
         Self::new(std::env::var_os(PARENT_CALL_ID_ENV).as_deref(), None)
     }
 
-    /// Whether this process is a ledger-supervised child.
+    /// The refusal of a delegation tool in a supervised child: work handed to another agent
+    /// would leave this gate. Ask before any policy or person; `None` means go on.
     #[must_use]
-    pub fn supervised(&self) -> bool {
-        self.supervised
+    pub fn refuse_delegation(&self, tool: &str) -> Option<PolicyDecision> {
+        (self.supervised && matches!(tool, "agent" | "agent_send" | "msg_send")).then(|| {
+            PolicyDecision::Deny {
+                policy_id: "supervised_nested_agent".into(),
+                reason: "nested_agent_supervised".into(),
+            }
+        })
     }
 
     /// The final decision for a call that every policy and approval has already decided.

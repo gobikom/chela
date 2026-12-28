@@ -4331,17 +4331,8 @@ where
     ) -> (PolicyDecision, String, bool) {
         // Model calls converge here; replay of an approved proposal is a separate
         // human-entry path, not an approval route exposed to a supervised child.
-        if self.irreversible.supervised()
-            && matches!(tool_name, "agent" | "agent_send" | "msg_send")
-        {
-            return (
-                PolicyDecision::Deny {
-                    policy_id: "supervised_nested_agent".into(),
-                    reason: "nested_agent_supervised".into(),
-                },
-                input,
-                false,
-            );
+        if let Some(refusal) = self.irreversible.refuse_delegation(tool_name) {
+            return (refusal, input, false);
         }
         let observer = &mut self.observer;
         let mut asked = false;

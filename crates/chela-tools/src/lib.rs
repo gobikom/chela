@@ -4003,7 +4003,15 @@ impl PolicyAwareBridge {
         name: &str,
         input: &str,
     ) -> (chela_kernel::BridgeCallResult, String, String) {
-        let internal_name = match self.resolve_internal_name(name) {
+        let resolved = self.resolve_internal_name(name);
+        // The direct path's first check, also for a tool the bridge does not offer.
+        if let Some(chela_policy::PolicyDecision::Deny { policy_id, reason }) =
+            (self.irreversible).refuse_delegation(resolved.unwrap_or(name))
+        {
+            let refusal = chela_kernel::BridgeCallResult::PolicyDenied { policy_id, reason };
+            return (refusal, name.to_string(), input.to_string());
+        }
+        let internal_name = match resolved {
             Some(n) => n.to_string(),
             None => {
                 return (

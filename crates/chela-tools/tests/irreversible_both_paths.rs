@@ -7,13 +7,13 @@
 //! "not enabled", which is how these tests see that it reached the executor.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError};
 
 use chela_context::redactor::SecretRedactor;
 use chela_context::worker_result::IrreversibleRequest;
 use chela_context::ContentBlock;
+use chela_kernel::config::SandboxPreset;
 use chela_kernel::conversation::TurnObserver;
 use chela_kernel::irreversible::IrreversibleGate;
 use chela_kernel::worker::{IrreversibleGrant, IRREVERSIBLE_GRANT_ENV};
@@ -109,21 +109,34 @@ impl Outcome {
 }
 
 fn executor() -> ChelaToolExecutor {
+    executor_with(&[])
+}
+
+fn executor_with(tools: &[&str]) -> ChelaToolExecutor {
     let secrets = [("TOKEN".to_string(), CANARY.to_string())];
     ChelaToolExecutor::new()
-        .with_allowed_tools(BTreeSet::new())
+        .with_allowed_tools(tools.iter().map(ToString::to_string).collect())
         .with_redactor(SecretRedactor::new(&secrets.into()))
 }
 
 type Direct = ConversationRuntime<OneCall, ChelaToolExecutor>;
 
 fn direct(tool: &str, input: &Value) -> (Direct, Blocks) {
+    direct_with(tool, input, executor(), Box::new(GitSafetyPolicy))
+}
+
+fn direct_with(
+    tool: &str,
+    input: &Value,
+    executor: ChelaToolExecutor,
+    policy: Box<dyn PolicyEngine>,
+) -> (Direct, Blocks) {
     let blocks = Blocks::default();
     let runtime = ConversationRuntime::new(
         Session::new(),
         OneCall(Some((tool.into(), input.to_string()))),
-        executor(),
-        Box::new(GitSafetyPolicy) as Box<dyn PolicyEngine>,
+        executor,
+        policy,
         vec![],
     )
     .with_observer(Box::new(blocks.clone()));
@@ -371,4 +384,111 @@ fn a_bridge_without_the_shared_gate_refuses_a_granted_call() {
     assert!(run_bridge(&mut bridge(), "bash", &push).held());
     let runtime = run_direct(&mut direct("bash", &push));
     assert!(runtime.reached_executor(), "control: {runtime:?}");
+}
+
+/// A policy that must not be asked.
+struct Unasked;
+
+impl PolicyEngine for Unasked {
+    fn check(
+        &self,
+        tool: &str,
+        _: &Value,
+        _: Option<&chela_policy::PolicyContext>,
+    ) -> chela_policy::PolicyDecision {
+        panic!("the policy was asked about {tool}")
+    }
+    fn policy_id(&self) -> &'static str {
+        "unasked"
+    }
+}
+
+/// A supervised child may not hand work to another agent: both paths refuse, in the same
+/// words, before any policy or person is asked, and record no request.
+#[test]
+fn both_paths_refuse_delegation_tools_in_a_supervised_child() {
+    let _parent = Parent::set(Some(CALL_ID));
+    let refused = Outcome {
+        text: "nested_agent_supervised".into(),
+        block: Some((
+            "supervised_nested_agent".into(),
+            "nested_agent_supervised".into(),
+        )),
+    };
+    for tool in ["agent_send", "agent", "msg_send"] {
+        let gate = gate(None);
+        let (runtime, blocks) = direct_with(tool, &json!({}), executor(), Box::new(Unasked));
+        let mut runtime = (runtime.with_irreversible_gate(gate.clone()), blocks);
+        assert_eq!(run_direct(&mut runtime), refused, "direct {tool}");
+        let mut shared = PolicyAwareBridge::new(executor(), Box::new(Unasked), None)
+            .with_irreversible_gate(gate.clone());
+        assert_eq!(
+            run_bridge(&mut shared, tool, &json!({})),
+            refused,
+            "bridge {tool}"
+        );
+        assert!(gate.take_requests().is_empty(), "{tool}");
+        // A bridge that was given no gate refuses too.
+        assert_eq!(run_bridge(&mut bridge(), tool, &json!({})), refused);
+    }
+}
+
+/// Outside a supervised child nothing changes: the policy lets the call through, and a tool
+/// that the bridge does not offer is still unknown there.
+#[test]
+fn delegation_tools_are_not_refused_in_an_ordinary_session() {
+    for parent in [None, Some("call_1")] {
+        let _parent = Parent::set(parent);
+        for tool in ["agent", "agent_send", "msg_send"] {
+            let on_direct = run_direct(&mut direct(tool, &json!({})));
+            assert!(on_direct.reached_executor(), "{tool}: {on_direct:?}");
+            let on_bridge = run_bridge(&mut bridge(), tool, &json!({}));
+            if tool == "agent_send" {
+                assert!(on_bridge.reached_executor(), "{on_bridge:?}");
+            } else {
+                let unknown = format!("unknown bridge tool: {tool}");
+                assert_eq!((on_bridge.text, on_bridge.block), (unknown, None));
+            }
+        }
+    }
+}
+
+/// The hardened shell environment of a supervised child is set up below both paths: the same
+/// command sees it on each, and an ordinary session has it on neither.
+#[cfg(unix)]
+#[test]
+fn both_paths_run_bash_in_the_supervised_environment() {
+    const KEY: &str = "SSH_ASKPASS";
+    struct Restore(Option<std::ffi::OsString>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(old) => std::env::set_var(KEY, old),
+                None => std::env::remove_var(KEY),
+            }
+        }
+    }
+    let call = input("bash", "printf %s \"helper=$SSH_ASKPASS.\"");
+    for (supervised, seen) in [(true, "helper=."), (false, "helper=synthetic-94.")] {
+        let _parent = Parent::set(supervised.then_some(CALL_ID));
+        let _restore = Restore(std::env::var_os(KEY));
+        std::env::set_var(KEY, "synthetic-94");
+        // No sandbox, so the ordinary control does not depend on the host.
+        let bash =
+            || executor_with(&["bash"]).with_sandbox_preset(Some(SandboxPreset::DangerFullAccess));
+        let on_direct = run_direct(&mut direct_with(
+            "bash",
+            &call,
+            bash(),
+            Box::new(GitSafetyPolicy),
+        ));
+        let mut bridge = PolicyAwareBridge::new(bash(), Box::new(GitSafetyPolicy), None);
+        let on_bridge = run_bridge(&mut bridge, "bash", &call);
+        for (path, outcome) in [("direct", on_direct), ("bridge", on_bridge)] {
+            let label = format!("{path} supervised={supervised}: {outcome:?}");
+            assert!(outcome.block.is_none(), "{label}");
+            let output: Value = serde_json::from_str(&outcome.text).expect(&label);
+            assert_eq!(output["stdout"], seen, "{label}");
+        }
+    }
 }

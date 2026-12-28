@@ -38,7 +38,7 @@ fn mail_line(rows: Option<usize>) -> String {
     }
 }
 const FOREIGN_SCOPE: &str = "chela gates dispatch and result acceptance only; tool calls inside the Claude harness are not gated by chela";
-const NATIVE_SCOPE: &str = "chela gates dispatch, result acceptance, and recognized Git/GitHub CLI commands in bash/monitor_start (a command-text check); it checks agent launches lexically in bash, monitor_start, and skill run, and refuses native delegation tools in supervised children on the direct tool path (see README \"Irreversible actions in supervised children\")";
+const NATIVE_SCOPE: &str = "chela gates dispatch, result acceptance, and recognized Git/GitHub CLI commands in bash/monitor_start (a command-text check); it checks agent launches lexically in bash, monitor_start, and skill run, and refuses native delegation tools in supervised children (see README \"Irreversible actions in supervised children\")";
 
 /// Where a batch comes from: a JSON file, or GitHub issues fetched through `--gh-bin` (#253).
 #[derive(Debug, PartialEq)]

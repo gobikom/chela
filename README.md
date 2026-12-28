@@ -1418,7 +1418,7 @@ JSON fields (optional values are `null`):
   command is not an offered action. Raw specs, results, event payloads and lease tokens
   are not part of this report.
 
-**Gate scope.** For `in-process`, chela gates dispatch, result acceptance, and recognized Git/GitHub CLI commands in `bash`/`monitor_start` (a command-text check); it checks agent launches lexically in `bash`, `monitor_start`, and skill `run`, and refuses native delegation tools in supervised children on the direct tool path (see [Irreversible actions in supervised children](#irreversible-actions-in-supervised-children)). For `exec-claude` and named foreign workers, chela gates dispatch and result acceptance only, not tool calls inside Claude.
+**Gate scope.** For `in-process`, chela gates dispatch, result acceptance, and recognized Git/GitHub CLI commands in `bash`/`monitor_start` (a command-text check); it checks agent launches lexically in `bash`, `monitor_start`, and skill `run`, and refuses native delegation tools in supervised children (see [Irreversible actions in supervised children](#irreversible-actions-in-supervised-children)). For `exec-claude` and named foreign workers, chela gates dispatch and result acceptance only, not tool calls inside Claude.
 
 ### From an interactive session
 
@@ -1771,6 +1771,7 @@ like a Git directory (`HEAD`, `objects/`, `refs/`, `config`): Git treats it as a
 and its configuration runs on `git -C <dir> fetch` or `ls-remote`. A follow-up change
 hardens the Git environment of supervised children against some of these configuration paths (#233).
 Ordinary sessions, non-command tools, and foreign workers (`exec-claude`) are not covered.
+Hooks, verify commands and MCP servers that the operator configures run outside this check.
 For an eligible request such as `git push`, the supervisor blocks the task. Inspect the
 exact command with `chela tasks show <id>`, then run `chela tasks approve <id>` or
 `chela tasks deny <id> --reason ...`. `--actor` is recorded, not authenticated. Approval is
@@ -1800,7 +1801,7 @@ scripts, aliases or variables). The single-use guarantee assumes operator-config
 
 #### Agent launches in supervised children
 
-For an otherwise policy-allowed model tool call at the `bash`, `monitor_start` or skill-`run` boundary of a ledger-supervised worker, chela detects the lexical agent-launch shapes listed in R2-2 and turns them into an Irreversible request. Only the single bare direct shape is approvable. Shapes not listed in R2-2 are residuals, even when an agent name is visible: other shell grammar, expansions, interpreter payloads, unmodelled launchers, renamed binaries and worker-written scripts. An approval lets one eligible `bash` invocation run whose command text, tool and action match exactly. It does not bind other JSON fields such as timeout or description, the binary's identity, or the number of processes. On the direct tool path, the native delegation tools `agent`, `agent_send` and `msg_send` are refused for supervised workers.
+For an otherwise policy-allowed model tool call at the `bash`, `monitor_start` or skill-`run` boundary of a ledger-supervised worker, chela detects the lexical agent-launch shapes listed in R2-2 and turns them into an Irreversible request. Only the single bare direct shape is approvable. Shapes not listed in R2-2 are residuals, even when an agent name is visible: other shell grammar, expansions, interpreter payloads, unmodelled launchers, renamed binaries and worker-written scripts. An approval lets one eligible `bash` invocation run whose command text, tool and action match exactly. It does not bind other JSON fields such as timeout or description, the binary's identity, or the number of processes. The native delegation tools `agent`, `agent_send` and `msg_send` are refused for supervised workers.
 
 **Detected shapes (R2-2, as updated by later hardening):**
 
