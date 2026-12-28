@@ -32,14 +32,22 @@ the keys `list --json` gives for the session (at any age) and three more:
   form redacts it and can hold line breaks. `saved_at` is when the message was first saved to
   the store, not when it was typed. `tools` (absent when empty) holds bare tool names.
 - Not given: system prompts, reasoning, chela's injected notes, tool inputs and tool results.
-  Text you sent to steer a running turn is given as `user`. The closing summary of the `done`
+  Text you sent to steer a running turn is given as `user`.
+- A `user` text is what you typed. The plan notes, the note of files you edited and the shared
+  shell output that chela puts in front of a prompt are cut off; a skill turn shows its
+  arguments only; `[continuation]`, the `/retry` prompt and a skill turn without arguments are
+  left out. These are known by their exact stored form, so text you type in that very form is
+  treated the same way.
+- `first_prompt` is the same as in `list --json`: it can hold what is cut off above, and after a
+  compaction the summary or the notice. The closing summary of the `done`
   tool is a tool input, so it is not in `text`: such a message has `"tools":["done"]` and can
   have an empty `text`.
 - Limits: 64 KiB of text in one message (`truncated` is `true` and the end is cut), 1 MiB of
   text in all and 1000 messages. The two totals drop the oldest messages, counted in
   `omitted_messages`. Sizes are of the text before JSON escaping.
 - `compacted` is `true` when compaction has replaced older messages: they are gone from the
-  store, and the summary or notice that stands for them is not given.
+  store, and the summary or notice that stands for them is not given. The store does not mark
+  them, so a message you typed that begins with that exact text is taken for one.
 - Errors are those of the text form: a message on stderr, nothing on stdout, the same exit
   code. A stored message that cannot be parsed is an error too. `--full` cannot be combined
   with `--json`. Reading takes no lease, so it works while the session is open elsewhere.
@@ -99,10 +107,16 @@ chela sessions show <id> [--all-cwd] [--full | --json]
 - ไม่ให้: system prompt, reasoning, หมายเหตุที่ chela แทรกเอง, อินพุตและผลลัพธ์ของเครื่องมือ
   ข้อความที่คุณส่งเพื่อกำกับ turn ที่กำลังทำงานให้เป็น `user` สรุปปิดท้ายของเครื่องมือ `done` เป็นอินพุตของเครื่องมือ
   จึงไม่อยู่ใน `text` ข้อความแบบนั้นมี `"tools":["done"]` และ `text` อาจว่าง
+- `text` ของ `user` คือสิ่งที่คุณพิมพ์ หมายเหตุของ plan, หมายเหตุว่าคุณแก้ไฟล์ใด และผลลัพธ์ shell ที่แชร์
+  ซึ่ง chela ใส่ไว้หน้า prompt จะถูกตัดออก turn ของ skill แสดงเฉพาะอาร์กิวเมนต์ ส่วน `[continuation]`,
+  prompt ของ `/retry` และ turn ของ skill ที่ไม่มีอาร์กิวเมนต์จะไม่แสดง ทั้งหมดนี้จำจากรูปแบบที่บันทึกไว้แบบตรงตัว
+  ข้อความที่คุณพิมพ์ในรูปแบบนั้นพอดีจึงถูกจัดการแบบเดียวกัน
+- `first_prompt` เหมือนใน `list --json` จึงอาจมีส่วนที่ถูกตัดข้างต้น และหลัง compaction อาจเป็นบทสรุปหรือประกาศ
 - ขีดจำกัด: ข้อความละ 64 KiB (`truncated` เป็น `true` และตัดส่วนท้าย) รวม 1 MiB และไม่เกิน 1000 ข้อความ
   ขีดจำกัดรวมตัดข้อความเก่าสุดทิ้งและนับไว้ใน `omitted_messages` ขนาดวัดก่อน escape เป็น JSON
 - `compacted` เป็น `true` เมื่อ compaction แทนที่ข้อความเก่าไปแล้ว ข้อความเหล่านั้นไม่อยู่ในฐานข้อมูล
-  และไม่ให้บทสรุปหรือประกาศที่ใช้แทน
+  และไม่ให้บทสรุปหรือประกาศที่ใช้แทน ฐานข้อมูลไม่ได้ทำเครื่องหมายสองอย่างนี้ไว้ ข้อความที่คุณพิมพ์ซึ่ง
+  ขึ้นต้นด้วยข้อความนั้นพอดีจึงถูกถือว่าเป็นอย่างเดียวกัน
 - ข้อผิดพลาดเหมือนรูปแบบข้อความ: ข้อความทาง stderr, stdout ว่าง, รหัสออกเดียวกัน ข้อความที่บันทึกไว้แต่ parse
   ไม่ได้ก็เป็นข้อผิดพลาด ใช้ `--full` ร่วมกับ `--json` ไม่ได้ การอ่านไม่จับ lease จึงใช้ได้ขณะเซสชันเปิดอยู่ที่อื่น
 

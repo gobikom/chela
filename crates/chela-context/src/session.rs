@@ -677,9 +677,21 @@ impl ConversationMessage {
         JsonValue::Object(object)
     }
 
-    /// One message as the session store keeps it.
+    /// One message as the session store keeps it, for display: a block of a type this version
+    /// does not know (a newer chela wrote it) is left out, not an error.
     pub fn from_stored(json: &str) -> Result<Self, SessionError> {
-        Self::from_json(&JsonValue::parse(json)?)
+        let known = |block: &JsonValue| {
+            let kind = block.as_object().and_then(|b| b.get("type"));
+            kind.and_then(JsonValue::as_str)
+                .is_none_or(|kind| ["text", "reasoning", "tool_use", "tool_result"].contains(&kind))
+        };
+        let mut value = JsonValue::parse(json)?;
+        if let JsonValue::Object(message) = &mut value {
+            if let Some(JsonValue::Array(blocks)) = message.get_mut("blocks") {
+                blocks.retain(known);
+            }
+        }
+        Self::from_json(&value)
     }
 
     pub(crate) fn from_json(value: &JsonValue) -> Result<Self, SessionError> {

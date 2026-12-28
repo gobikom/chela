@@ -13,7 +13,8 @@
 //!
 //! `show <id> --json` prints one object: the `list --json` keys of that session, `messages`
 //! (`role` user or assistant, `text`, `saved_at`, `truncated` and, when the turn called tools,
-//! `tools`: names only), `omitted_messages` and `compacted` (`docs/sessions.md`).
+//! `tools`: names only), `omitted_messages` and `compacted` (`docs/sessions.md`). What chela
+//! put in front of a prompt, or wrote as a whole prompt, is not given as the user's words.
 //!
 //! SEARCH-SCOPE / CLEAN-PARSE / NO-NEW-EXPOSURE: this cwd only unless `--all-cwd`, every
 //! term quoted unless `--raw`, and the store is never created or written.
@@ -33,6 +34,7 @@ use chela_context::{
 };
 use chela_kernel::compact::FALLBACK_NOTICE;
 use chela_kernel::steering::STEERING_PREFIX;
+use chela_kernel::typed_prompt;
 use chela_transport::text::joined_keeps;
 use chela_transport::ExitCode;
 
@@ -688,6 +690,29 @@ fn run_show(
     ExitCode::Clean
 }
 
+// Prompts that chela writes itself, for the writers in `main.rs` and for `typed_words`.
+pub(crate) const CONTINUATION_PROMPT: &str = "[continuation]";
+pub(crate) const RETRY_PROMPT_HEAD: &str = "[RETRY] Resume previous task (failed: ";
+pub(crate) const RETRY_PROMPT_LIST: &str = " ACs pending:\n";
+pub(crate) const SKILL_ARGUMENTS_HEAD: &str = "ARGUMENTS:\n";
+pub(crate) const SKILL_NO_ARGUMENTS: &str = "ARGUMENTS: (none)";
+
+/// What the person typed of a stored prompt: without the blocks chela put in front of it, and
+/// for a skill turn the arguments only. `None` when chela wrote all of it.
+fn typed_words(prompt: &str) -> Option<&str> {
+    let prompt = typed_prompt(prompt);
+    let retry = prompt.strip_prefix(RETRY_PROMPT_HEAD).is_some_and(|rest| {
+        rest.contains("). Goal: ")
+            && rest
+                .rsplit_once(RETRY_PROMPT_LIST)
+                .is_some_and(|(_, list)| list.is_empty() || list.starts_with("  - ["))
+    });
+    if retry || prompt == CONTINUATION_PROMPT || prompt == SKILL_NO_ARGUMENTS {
+        return None;
+    }
+    Some(prompt.strip_prefix(SKILL_ARGUMENTS_HEAD).unwrap_or(prompt))
+}
+
 /// What `show --json` gives of one stored message: its role, the text of its text blocks and the
 /// names of the tools it called. `None` for what is not part of the chat: system and tool rows,
 /// injected notes (a steer is the user's own words and stays) and empty messages. Reasoning,
@@ -711,7 +736,10 @@ fn chat_entry(message: &ConversationMessage) -> Option<(&'static str, String, Ve
             text = steer.to_string();
             "user"
         }
-        MessageRole::User => "user",
+        MessageRole::User => {
+            text = typed_words(&text)?.to_string();
+            "user"
+        }
         MessageRole::Assistant => "assistant",
         MessageRole::System | MessageRole::Tool => return None,
     };
