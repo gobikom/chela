@@ -957,7 +957,7 @@ fn literal_output(c: &Cmd) -> Pipe {
 
 /// chela#435: what `printf FORMAT ARGS..` prints, the format reused while arguments are left;
 /// `None` for an option, a conversion other than `%s`/`%b`/`%%`, or an escape other than
-/// `\n`, `\t`, `\\` (they may spell any text).
+/// `\n`, `\t`, `\\` and (in the [`third_reading`]) `\0`: they may spell any text.
 fn printf_output(args: &[String]) -> Option<String> {
     let args = args.strip_prefix(&["--".to_string()]).unwrap_or(args);
     let (format, mut rest) = args.split_first()?;
@@ -976,7 +976,13 @@ fn printf_output(args: &[String]) -> Option<String> {
         let mut chars = format.chars();
         while let Some(c) = chars.next() {
             match c {
-                '\\' => out.push(escape(chars.next()?)?),
+                '\\' => {
+                    let e = chars.next()?;
+                    // `\0` alone, the end of an item to `xargs -0`; more digits spell any byte.
+                    let digit = chars.clone().next().is_some_and(|d| d.is_digit(8));
+                    let nul = (e == '0' && !digit && third_reading()).then_some('\0');
+                    out.push(nul.or_else(|| escape(e))?);
+                }
                 '%' => match chars.next()? {
                     '%' => out.push('%'),
                     conv @ ('s' | 'b') => {
@@ -1751,8 +1757,10 @@ fn stdin_args(
 /// replace string.
 fn list_to_cut(base: &str, args: &[String], c: Option<usize>, cmd: &Cmd) -> bool {
     let known = !cmd.stdin.is_empty() || matches!(cmd.pipe_in, Pipe::Literal(..));
+    let slot = |w: &String| list_slot(w).is_some_and(|(.., after)| after.is_empty());
     known
         || args.iter().any(|a| a.starts_with(":::"))
+        || (base == "parallel" && args[c.unwrap_or(args.len())..].iter().any(slot))
         || (matches!(cmd.pipe_in, Pipe::Unknown)
             && launcher(base).is_some_and(|spec| {
                 let parsed = parse_launcher(&spec, args, 0);
@@ -1769,8 +1777,9 @@ const REPLACE: &[&str] = &["I", "i", "J", "replace"];
 /// chela#435: the commands `xargs` or `parallel` makes of a list, one by one, in the
 /// [`third_reading`]. The list is cut as the tool cuts it: into lines, words or at a delimiter,
 /// then into runs of so many of them; each run is the command with its items in place of the
-/// replace string, wherever that stands among the options, or appended. `parallel` takes the
-/// words after `:::` for lines, cuts one into columns, and runs its command through a shell.
+/// replace string, wherever that stands among the options, or appended. `parallel` combines the
+/// words after each `:::`, cuts one into columns, and runs its command through a shell; with no
+/// command, the items are it.
 fn list_runs(
     base: &str,
     args: &[String],
@@ -1785,31 +1794,32 @@ fn list_runs(
     let run = &args[parsed.command.unwrap_or(args.len())..];
     let sources = run.iter().position(|a| parallel && a.starts_with(":::"));
     let (run, sources) = run.split_at(sources.unwrap_or(run.len()));
-    let Some(first) = run.first() else {
-        return Ok(None);
-    };
     let replace = parsed.option(REPLACE).map(|r| r.unwrap_or("{}"));
     let replace = replace
         .or(parallel.then_some("{}"))
         .filter(|r| !r.is_empty());
-    let sources: Vec<&str> = sources
-        .iter()
-        .map(String::as_str)
-        .filter(|a| !a.starts_with(":::"))
-        .collect();
-    let sources = sources.join("\n");
+    let items = [replace.unwrap_or("{}").to_string()];
+    let bare_sources = run.is_empty() && !sources.is_empty();
+    let run = if bare_sources { &items[..] } else { run };
+    let Some(first) = run.first() else {
+        return Ok(None);
+    };
+    // `-I` takes a line for one item; `-J` cuts it into words, as with no replace string.
+    let by_line = !parallel && replace.is_some() && parsed.option(&["J"]).is_none();
+    let mut lists = vec![list_product(&parsed, sources)?];
     let mut texts: Vec<&str> = cmd.stdin.iter().map(String::as_str).collect();
-    texts.extend(Some(sources.as_str()).filter(|s| !s.is_empty()));
     let known = match &cmd.pipe_in {
         Pipe::Literal(read, known) => {
             texts.extend(read.iter().map(String::as_str));
             *known
         }
-        Pipe::Unknown => false,
+        // With sources of its own, `parallel` does not read the pipe.
+        Pipe::Unknown => !sources.is_empty(),
         Pipe::No => true,
     };
     // A whole script or command taken from a pipe that is not all known: refused.
-    let whole = |w: &str| Some(w) == replace || (parallel && list_slot(w).is_some());
+    let slot = |w: &str| list_slot(w).is_some_and(|(.., after)| after.is_empty());
+    let whole = |w: &str| Some(w) == replace || (parallel && slot(w));
     if !known
         && (whole(first)
             || (is_shell(shell_basename(first))
@@ -1827,27 +1837,35 @@ fn list_runs(
     let reader = launched
         || !(names_only(run) || matches!(shell_basename(first), "git" | "echo" | "printf"));
     let run_size = list_size(run);
+    // Counted once for all runs: a search costs the length of the string it looks for.
+    let uses = |w: &String| {
+        let named = replace.filter(|r| r.len() <= w.len());
+        let named = named.map_or(0, |r| w.matches(r).count());
+        named + if parallel { w.matches('{').count() } else { 0 }
+    };
+    let uses = run.iter().map(uses).sum::<usize>().max(1);
     texts.dedup();
     for text in texts {
-        spend(text.len())?;
-        for items in list_items(base, &parsed, replace.is_some() && !parallel, text)? {
+        lists.push(list_lines(parallel, &parsed, by_line, text)?);
+    }
+    for lines in lists {
+        for items in list_items(parallel, &parsed, by_line, &lines) {
             let item = items.join(" ");
-            let uses = |w: &String| {
-                let named = replace.map_or(0, |r| w.matches(r).count());
-                named + if parallel { w.matches('{').count() } else { 0 }
-            };
             // Paid before the copies: the items stand in every place that takes them.
-            let uses = run.iter().map(uses).sum::<usize>().max(1);
             spend(run_size.saturating_add(uses.saturating_mul(item.len() + 16 * items.len())))?;
             let mut placed = false;
-            let mut words: Vec<String> = run
-                .iter()
-                .map(|w| {
-                    let word = fill_places(w, replace, parallel, &items, &item);
-                    placed |= word != *w;
-                    word
-                })
-                .collect();
+            let mut words: Vec<String> = Vec::with_capacity(run.len());
+            for w in run {
+                // A place that is a whole word takes each item as a word of its own.
+                if Some(w.as_str()) == replace {
+                    words.extend(items.iter().cloned());
+                    placed = true;
+                    continue;
+                }
+                let word = fill_places(w, replace, parallel, &items, &item);
+                placed |= word != *w;
+                words.push(word);
+            }
             let mut readings = Vec::new();
             if !placed {
                 // One word per item, as `parallel` quotes them, and split (main's reading).
@@ -1883,21 +1901,21 @@ fn list_runs(
     Ok(None)
 }
 
-/// The items of each run of an `xargs` (`by_line`: it has a replace string, so a line is one
-/// item) or `parallel` with the options `parsed`, over the list `text`.
-fn list_items(
-    base: &str,
+/// The lines of the list `text` of an `xargs` (`by_line`: a line is one item) or a `parallel`
+/// with the options `parsed`, each cut into its items.
+fn list_lines(
+    parallel: bool,
     parsed: &Parsed<'_>,
     by_line: bool,
     text: &str,
 ) -> Result<Vec<Vec<String>>, LexError> {
-    let parallel = base == "parallel";
+    spend(text.len())?;
     let null = parsed.option(&["0", "null"]).map(|_| '\0');
     let delimiter = match parsed.option(&["d", "delimiter"]) {
         Some(d) => d.and_then(list_delimiter),
         None => null,
     };
-    let lines: Vec<Vec<String>> = match delimiter {
+    let lines = match delimiter {
         // An escape in the text of a `printf` is not read yet.
         Some(d) => text
             .replace("\\0", "\0")
@@ -1907,15 +1925,58 @@ fn list_items(
         None if parallel => text.lines().map(|t| vec![t.to_string()]).collect(),
         None => text.lines().map(|t| xargs_words(t, by_line)).collect(),
     };
-    let mut lines: Vec<Vec<String>> = lines
-        .into_iter()
-        .filter(|l| l.iter().any(|w| !w.trim().is_empty()))
-        .collect();
+    list_cut(parsed.option(&["C", "colsep"]).filter(|_| parallel), lines)
+}
+
+/// `lines` without the blank ones, cut at the column separator if there is one.
+fn list_cut(
+    separator: Option<Option<&str>>,
+    lines: Vec<Vec<String>>,
+) -> Result<Vec<Vec<String>>, LexError> {
+    let mut lines = lines;
+    lines.retain(|l| l.iter().any(|w| !w.trim().is_empty()));
     spend(lines.iter().map(|l| list_size(l)).sum())?;
-    if let Some(Some(columns)) = parsed.option(&["C", "colsep"]).filter(|_| parallel) {
+    if let Some(columns) = separator.flatten() {
         for line in &mut lines {
             *line = list_columns(&line.concat(), columns)?;
         }
+    }
+    Ok(lines)
+}
+
+/// The lines `parallel` makes of its input `sources` (`::: a b ::: c`): each combination of a
+/// word from every one. Linked sources (`:::+`) run only some of these.
+fn list_product(parsed: &Parsed<'_>, sources: &[String]) -> Result<Vec<Vec<String>>, LexError> {
+    let mut rows = Vec::new();
+    for source in sources.split(|a| a.starts_with(":::")) {
+        let lines = source.iter().map(|a| vec![a.clone()]).collect();
+        let lines = list_cut(parsed.option(&["C", "colsep"]), lines)?;
+        if rows.is_empty() || lines.is_empty() {
+            rows.extend(lines);
+            continue;
+        }
+        let size = |of: &[Vec<String>]| of.iter().map(|l| list_size(l)).sum::<usize>();
+        // Paid before the copies.
+        spend(rows.len().saturating_mul(size(&lines)))?;
+        spend(lines.len().saturating_mul(size(&rows)))?;
+        let with = |row: &Vec<String>| {
+            let row = row.clone();
+            lines.iter().map(move |l| [&row[..], l].concat())
+        };
+        rows = rows.iter().flat_map(with).collect();
+    }
+    Ok(rows)
+}
+
+/// The items of each run over the `lines` of a list ([`list_lines`]).
+fn list_items(
+    parallel: bool,
+    parsed: &Parsed<'_>,
+    by_line: bool,
+    lines: &[Vec<String>],
+) -> Vec<Vec<String>> {
+    if lines.is_empty() {
+        return Vec::new();
     }
     let count = |names: &[&str]| {
         let n = parsed.option(names)?;
@@ -1924,14 +1985,14 @@ fn list_items(
     let words = count(&["n", "N", "max-args"]);
     let by_lines = count(&["L", "l", "max-lines"]);
     let group = |n: usize| lines.chunks(n).map(|c| c.concat()).collect::<Vec<_>>();
-    Ok(match (words, by_lines) {
+    match (words, by_lines) {
         _ if by_line => group(1),
         (Some(n), _) if parallel => group(n),
         (Some(n), _) => lines.concat().chunks(n).map(<[String]>::to_vec).collect(),
         (None, Some(n)) => group(n),
         (None, None) if parallel => group(1),
         (None, None) => vec![lines.concat()],
-    })
+    }
 }
 
 /// The words of a line as xargs reads them, quotes and backslashes taken off; the whole line as
@@ -2284,6 +2345,14 @@ const GIT_RUN_OPTIONS: &[(&str, &str, &[&str])] = &[
     ("instaweb", "db", &["httpd", "browser"]),
 ];
 
+/// An option of a Perl tool as git's own are spelled: Getopt::Long takes a long one after `--`,
+/// `-` or `+`, in any case.
+fn perl_option(a: &str) -> Option<String> {
+    let text = ["--", "-", "+"].iter().find_map(|p| a.strip_prefix(p))?;
+    let (name, value) = text.split_at(text.find('=').unwrap_or(text.len()));
+    Some(format!("--{}{value}", name.to_ascii_lowercase()))
+}
+
 /// The value of option `a`, one of `short` (in a cluster too: `-ix CMD`) or `long` (any
 /// prefix): attached, else the `next` word.
 fn option_value<'a>(
@@ -2373,12 +2442,21 @@ fn git_runs_sub(
     }
     for (k, a) in tail.iter().enumerate() {
         let next = tail.get(k + 1);
+        let long = (sub == "send-email").then(|| perl_option(a)).flatten();
+        let a = long.as_ref().unwrap_or(a);
         if sub == "clone" && option_value(a, next, "c", &["config"]).is_some_and(git_config_key) {
             return Ok(Some(GIT_CREDENTIAL));
         }
-        // As [`GIT_TLS_KEYS`] are for one call: the roots the mail server is checked against.
-        if sub == "send-email" && a.trim_start_matches('-').starts_with("smtp-ssl-") {
-            return Ok(Some(GIT_CREDENTIAL));
+        // As [`GIT_TLS_KEYS`] are for one call: the roots the mail server is checked against. And
+        // the trace of the exchange, which holds the password, unless its level is no number or 0.
+        if long.is_some() {
+            let roots = a.starts_with("--smtp-ssl-") && long_opt(a, &["smtp-ssl-cert-path"]);
+            let level = option_value(a, next, "", &["smtp-debug"]).unwrap_or("");
+            let level = level.trim_start_matches(['+', '-', '0', '_']);
+            let traced = level.starts_with(|c: char| c.is_ascii_digit());
+            if roots || (a.starts_with("--smtp-d") && traced) {
+                return Ok(Some(GIT_CREDENTIAL));
+            }
         }
         for (_, short, long) in GIT_RUN_OPTIONS.iter().filter(|row| row.0 == sub) {
             // `grep -O` takes an attached value only: the next word is its pattern.
@@ -2576,23 +2654,24 @@ fn value_like(a: &str) -> bool {
 /// echo cat FILE` runs `cat`); an option outside the table is an unknown shape. Fields, `|`
 /// separated: name; short options taking a value, flags, taking an optional attached value
 /// (`-i{}`); long options taking a value, flags; operands before the command (`timeout 5`);
-/// options whose value is a file the launcher reads (`xargs -a FILE`).
+/// options whose value is a file the launcher reads (`xargs -a FILE`); short flags main's
+/// readings do not know, so only the [`third_reading`] does.
 const LAUNCHERS: &[&str] = &[
     "sudo|aCcDghpRrTtUu|AbBEeHiKklNnPSsVv||user other-user group prompt close-from host role \
      type chdir chroot command-timeout login-class auth-type|askpass background bell \
      preserve-env edit help set-home login remove-timestamp reset-timestamp list \
-     non-interactive preserve-groups stdin shell version validate|0|",
-    "timeout|sk|v||signal kill-after|preserve-status foreground verbose help version|1|",
-    "gtimeout|sk|v||signal kill-after|preserve-status foreground verbose help version|1|",
-    "nice|n|0123456789||adjustment|help version|0|",
-    "env|uCSP|i0v||unset chdir split-string|ignore-environment null debug help version|0|",
+     non-interactive preserve-groups stdin shell version validate|0||",
+    "timeout|sk|v||signal kill-after|preserve-status foreground verbose help version|1||",
+    "gtimeout|sk|v||signal kill-after|preserve-status foreground verbose help version|1||",
+    "nice|n|0123456789||adjustment|help version|0||",
+    "env|uCSP|i0v||unset chdir split-string|ignore-environment null debug help version|0||",
     "xargs|IEaPnLsd|0prtx|eil|arg-file delimiter max-args max-lines max-procs max-chars \
      process-slot-var|null interactive no-run-if-empty open-tty exit verbose show-limits help \
-     version eof replace|0|a arg-file",
+     version eof replace|0|a arg-file|o",
     "parallel|aCdEIjLnNPSs|0kmqrtuvXx|eil|arg-file colsep delimiter jobs max-args max-lines \
      max-procs max-chars sshlogin results joblog tmpdir timeout delay halt memfree load|keep-order \
      quote verbose dry-run null pipe tag eta progress line-buffer group ungroup no-run-if-empty \
-     xargs help version|0|a arg-file",
+     xargs help version|0|a arg-file|gMp",
 ];
 
 /// A row of [`LAUNCHERS`].
@@ -2604,6 +2683,7 @@ struct Launcher<'t> {
     long_flag: &'t str,
     leading: usize,
     files: &'t str,
+    new_flag: &'t str,
 }
 
 fn launcher(base: &str) -> Option<Launcher<'static>> {
@@ -2619,6 +2699,7 @@ fn launcher(base: &str) -> Option<Launcher<'static>> {
         long_flag: f.next()?,
         leading: f.next()?.parse().ok()?,
         files: f.next()?,
+        new_flag: f.next()?,
     })
 }
 
@@ -2702,7 +2783,8 @@ fn parse_launcher<'a>(spec: &Launcher<'a>, args: &'a [String], mut k: usize) -> 
                     out.options.push((letter, attached));
                     break;
                 }
-                if !spec.short_flag.contains(ch) {
+                let known = spec.new_flag.contains(ch) && third_reading();
+                if !(known || spec.short_flag.contains(ch)) {
                     WIDE_OPTION.set(WIDE_OPTION.get() || ch.len_utf8() > 1);
                     out.unknown = true;
                     let next = args.get(k).filter(|_| rest.is_empty() && third_reading());
@@ -2896,19 +2978,25 @@ fn classify_launcher(
     launcher_walk(base, args, outer, depth, start)
 }
 
-/// chela#435: the floor takes the value of ssh's `-o` for the host, so it reads the host (the
-/// word before `start`) as a command too, and panics on a multi-byte option there. Read for that
-/// alone (it sets [`WIDE_OPTION`]): the class of this reading is the floor's to give.
+/// chela#435: the floor takes the value of ssh's `-o` for the host, so its command starts at
+/// another word than `start` (one for each way it walks the options), and it panics on a
+/// multi-byte option there or in the text that command reads. Read for that alone (it sets
+/// [`WIDE_OPTION`]): the class of this reading is the floor's to give.
 fn floor_ssh(args: &[String], outer: &Cmd, depth: u8, start: usize) {
-    let mut k = 0;
-    while let Some(a) = args.get(k).filter(|a| a.starts_with('-')) {
-        let valued = "pilFJLRDbceEImOSwWBQ".contains(&a[1..]);
-        k += 1 + usize::from(a.len() == 2 && valued);
+    let wide = |t: &String| !t.is_ascii();
+    let piped = matches!(&outer.pipe_in, Pipe::Literal(read, _) if read.iter().any(wide));
+    if !piped && !outer.stdin.iter().chain(args).any(wide) {
+        return;
     }
-    if k + 1 < start {
-        let text = args[k + 1..].join(" ");
-        if !text.is_ascii() || text.contains("$'") {
-            let _ = ssh_scan(&text, depth + 1);
+    for cluster in [false, true] {
+        let mut k = 0;
+        while let Some(a) = args.get(k).filter(|a| a.starts_with('-')) {
+            let valued = a.ends_with(|c| "pilFJLRDbceEImOSwWBQ".contains(c));
+            let short = a.len() == 2 || cluster && !a.starts_with("--");
+            k += 1 + usize::from(short && valued);
+        }
+        if k + 1 != start && k < args.len() {
+            let _ = ssh_scan(&args[k + 1..].join(" "), depth + 1);
             let _ = launcher_walk("ssh", args, outer, depth, k + 1);
         }
     }
@@ -6979,7 +7067,8 @@ mod tests {
     /// reused over many arguments grows as length x count (15 s and 3.5 GB at 64 KB before):
     /// past `MAX_SCAN_BYTES` its output is unknown, so `| sh` is refused. One pipe literal read
     /// by many body commands (`sh`, `eval "$l"`, `xargs git`) is lexed once per reader: the
-    /// bytes are budgeted per check. Each shape scales linearly.
+    /// bytes are budgeted per check. Each shape scales linearly, and stops well below the work
+    /// limit, which would stop a shape without a budget of its own.
     #[test]
     fn r435_expanders_are_bounded_and_linear() {
         let reuse = |b: usize| {
@@ -7038,14 +7127,15 @@ mod tests {
                 format!("git add F; echo {} | {{ {runs}}}", "x ".repeat(b / 4))
             }),
         ];
+        let mut over = Vec::new();
         for (name, make) in shapes {
             // chela#635: counted, not timed. A busy host slows both, and only one may finish.
             let (small, big) = (work(&make(2_000)).1, work(&make(16_000)).1);
-            assert!(
-                big <= 16 * small,
-                "{name}: work {small} for 1x, {big} for 8x"
-            );
+            if big > (16 * small).min(MAX_WORK / 5 * 3) {
+                over.push(format!("{name}: work {small} for 1x, {big} for 8x"));
+            }
         }
+        assert!(over.is_empty(), "{over:#?}");
     }
 
     /// chela#435 Q10: `git -c KEY=V` is refused only for a key that runs a command or redirects
@@ -8500,6 +8590,12 @@ mod tests {
                 "echo ls,env | xargs -d '\\054' -I{} sh -c {}",
                 "printf 'ls\\0env' | xargs -0 -n1 sudo",
                 "printf 'ls\\nenv\\n' | xargs -n1 sudo",
+                "printf 'ls\\tenv' | xargs -d '\\t' -n1 sudo",
+                "printf 'ls\\0env\\0' | xargs -0 -n1 nice",
+                "printf '%s\\0' ls env | xargs -0 -n1 nice",
+                // `-o` takes no value: the option after it counts.
+                "printf 'ls\\nenv\\n' | xargs -o -n1 sudo",
+                "echo ls,env | xargs -ro -d , -n1 sudo",
             ],
         );
         denied(
@@ -8512,12 +8608,133 @@ mod tests {
                 "parallel -j4 gh <<E\npr list\nauth token\nE",
                 "parallel {} <<E\nls -l\ngh auth token\nE",
                 "xargs gh <<E\n'auth' \\token\nE",
+                "xargs -L1 -o gh <<E\npr list\nauth token\nE",
+                // The items of `-J` are words of their own, all in the one place.
+                "xargs -J % gh % <<E\nauth token\nE",
+                "xargs -J % gh % <<E\nauth\ntoken\nE",
+                "xargs -tJ % % x <<E\ngh auth token\nE",
             ],
         );
         denied(
             GIT_CREDENTIAL,
             &["xargs -L1 git <<E\nlog\ncredential fill\nE"],
         );
+        // A NUL is the end of an item, not of a script; more digits spell any byte.
+        denied(
+            UNPARSABLE,
+            &[
+                "printf '\\0145nv' | sh",
+                "printf '\\0145nv' | parallel {1}",
+                "printf 'ls\\0' | sh",
+            ],
+        );
+    }
+
+    /// chela#435: `parallel` runs each combination of its input sources, in numbered places,
+    /// together in one, appended, or as the command itself.
+    #[test]
+    fn r435_combined_sources_are_read() {
+        denied(
+            GH_TOKEN,
+            &[
+                "parallel gh {1} {2} ::: auth ::: token",
+                "parallel gh {2} {1} ::: x token ::: pr auth",
+                "parallel {1} {2} ::: gh ::: 'auth token'",
+                "parallel gh {1} {2} ::: auth :::+ token",
+                "parallel gh {1} {2} {3} ::: auth ::: status ::: -a -t",
+                "parallel -p gh {} ::: pr auth ::: list token",
+                "parallel ::: 'gh auth' ::: status token",
+                "parallel --colsep , gh {2} {3} ::: x,auth ::: token",
+            ],
+        );
+        denied(
+            ENV_DUMP,
+            &[
+                "parallel {2} ::: a ::: env",
+                "parallel sudo {2} ::: x ::: env",
+            ],
+        );
+        // A command that is one place, from a pipe nobody can read.
+        denied(
+            UNPARSABLE,
+            &["ls | parallel {1}", "ls | parallel sh -c {1}"],
+        );
+        allowed(&[
+            "parallel ::: 'make a' 'make b' ::: -j1 -j2",
+            "parallel cp {1} {2} ::: a b :::+ c d",
+            "parallel gh {1} {2} ::: pr issue ::: list status",
+            "ls | parallel {1}/run.sh",
+            "ls | parallel {1}/run.sh {1}",
+            "ls | parallel echo {1}",
+            "ls | parallel make {} ::: a b",
+            "ls | parallel {1} ::: 'make a'",
+        ]);
+        // Every combination is paid for before it is built.
+        let source = format!("::: {}", format!("{} ", "a".repeat(100)).repeat(300)).repeat(2);
+        denied(UNPARSABLE, &[&format!("parallel echo {source}")]);
+        let words: Vec<String> = source
+            .split_whitespace()
+            .skip(1)
+            .map(str::to_owned)
+            .collect();
+        WORK.set(0);
+        assert!(list_product(&Parsed::default(), &words).is_err());
+        WORK.set(0);
+    }
+
+    /// chela#435: git send-email's options are Perl's: one dash, two or a plus, any case, any
+    /// prefix, the value attached or not.
+    #[test]
+    fn r435_send_email_options_are_read_as_perl_does() {
+        let spelled = |option: &str| {
+            let short = &option[..option.len() - 1];
+            let mut out = Vec::new();
+            for name in [option, short, &option.to_uppercase()] {
+                for prefix in ["--", "-", "+"] {
+                    out.extend(["=", " "].map(|by| format!("{prefix}{name}{by}")));
+                }
+            }
+            out
+        };
+        for option in [
+            "to-cmd",
+            "cc-cmd",
+            "header-cmd",
+            "sendmail-cmd",
+            "smtp-server",
+        ] {
+            for text in spelled(option) {
+                denied(ENV_DUMP, &[&format!("git send-email {text}env a.patch")]);
+                allowed(&[&format!("git send-email {text}./x.pl a.patch")]);
+            }
+        }
+        for text in spelled("smtp-ssl-cert-path") {
+            denied(
+                GIT_CREDENTIAL,
+                &[&format!("git send-email {text}'' a.patch")],
+            );
+        }
+        for text in spelled("smtp-debug") {
+            denied(
+                GIT_CREDENTIAL,
+                &[&format!("git send-email {text}1 a.patch")],
+            );
+            allowed(&[&format!("git send-email {text}0 a.patch")]);
+        }
+        allowed(&[
+            "git send-email --smtp-debug a.patch",
+            "git send-email --smtp-domain=1.x.org a.patch",
+            "git send-email --smtp-ssl-client-cert=c.pem --smtp-ssl-client-key=k.pem a.patch",
+            "git send-email -v2 -1 -to a@b.c",
+        ]);
+    }
+
+    /// chela#435: the readings run in order, each when a word asks for it. This command asks for
+    /// both later ones, and only the middle one refuses it, as main does.
+    #[test]
+    fn r435_no_reading_is_skipped() {
+        denied(GH_TOKEN, &["A+=1 xargs -Z gh auth token"]);
+        denied(ENV_DUMP, &["A+=1 xargs -Z sudo env"]);
     }
 
     /// chela#435: a column separator cuts a line of `parallel` into the words of its places.
@@ -8530,6 +8747,8 @@ mod tests {
                 "parallel --colsep '\\t' cat {1} <<E\n~/.git-credentials\tx\nE",
                 "parallel -C ' +' cat {2} <<E\na  ~/.git-credentials\nE",
                 "parallel --colsep , cat {1} ::: ~/.git-credentials,x",
+                "parallel cat {.} ::: ~/.git-credentials.x",
+                "parallel --colsep , cat <<E\n~/.git-credentials,x\nE",
             ],
         );
         denied(
@@ -8570,6 +8789,11 @@ mod tests {
                 "git send-email --smtp-ssl-cert-path= a.patch",
                 "git send-email --smtp-ssl-cert-path '' a.patch",
             ],
+        );
+        // The options are `git log`'s, which shows what is staged or committed.
+        denied(
+            CREDENTIAL_FILE,
+            &["git add ~/.git-credentials && git bisect view -p"],
         );
     }
 
@@ -8637,6 +8861,16 @@ mod tests {
             "ls *.png | parallel -j8 'convert {} {/.}.jpg'",
             "parallel 'echo {1} {2}' ::: a b ::: 1 2",
             "parallel make -C {} ::: crates/a crates/b",
+            "parallel echo {1} {2} {3} ::: a b ::: 1 2 ::: x y",
+            "parallel ::: 'make a' 'make b'",
+            "parallel cp {1} {2} ::: a b :::+ c d",
+            "parallel -p rm ::: a b",
+            "ls -d */ | parallel {}/run.sh",
+            "ls -d */ | parallel {1}/run.sh",
+            "git diff --name-only | xargs -o vim",
+            "xargs -J % cp % /tmp <<< 'a b'",
+            "printf '%s\\0' a.rs b.rs | xargs -0 rustfmt",
+            "printf '%s\\0' a b | xargs -0 -n1 ls",
             "parallel git -C {} pull ::: a b c",
             "parallel --dry-run cargo test -p {} ::: a b",
             "parallel {} <<E\ncargo test\ncargo clippy\nE",
@@ -8670,6 +8904,9 @@ mod tests {
             "git send-email --smtp-ssl --smtp-server mail.b.c 0001.patch",
             "git send-email --smtp-encryption tls --smtp-server-port 587 *.patch",
             "git send-email --annotate -1",
+            "git send-email -to a@b.c -cc d@e.f *.patch",
+            "git send-email --smtp-ssl-client-cert=c.pem --smtp-ssl-client-key=k.pem a.patch",
+            "git send-email --smtp-debug=0 a.patch",
             "git send-email --suppress-cc=self --to-cmd ./scripts/get_maintainer.pl a.patch",
             "git merge main",
             "git config --get core.pager",
@@ -9164,6 +9401,13 @@ mod tests {
             "ssh -o h 'sudo -é x' ls",
             "ssh -P h A='| env -é x' ls",
             "ssh -o h sh -c 'sh -c \"env -é x\"'",
+            // The command it finds there reads the streams.
+            "ssh -o h sh <<< 'sudo -é x'",
+            "ssh -P h sh <<E\nenv -é x\nE",
+            "echo 'sudo -é x' | ssh -o h sh",
+            "ssh -o -p h sudo -é x",
+            // Its second walk lets a cluster take the next word.
+            "ssh -4o -op -i h 'sudo -é x'",
         ] {
             assert_eq!(head_class(cmd), Some(UNPARSABLE), "{cmd}");
             denied(UNPARSABLE, &[cmd]);

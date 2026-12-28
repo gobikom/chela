@@ -185,6 +185,9 @@ OS sandbox is the main barrier, and a credential that must stay unreadable has t
 the session's reach there. Text that reaches a reader or a shell by an indirect route (temporary
 files, functions, aliases, process substitution, earlier commands and the like) is out of scope.
 Such a route is a documented limit, not a defect of this check, and is not closed one at a time.
+Known limits of the direct routes: of `xargs` and `parallel`, a replace string behind another
+launcher, `parallel`'s long or computed replacement strings and its header, table and separator
+options, two counts together, and a list several commands write in a group.
 
 ### 4.4 Display-only invariants (BUX-4, chela#567 #759)
 
