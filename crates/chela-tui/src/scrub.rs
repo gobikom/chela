@@ -38,11 +38,17 @@ fn is_word(b: u8) -> bool {
 }
 
 /// Whether a word may start at `i`: not after a word character, but a JSON-escaped break or
-/// tab (`\n`, `\r`, `\t` as text) before it is a boundary (chela#67).
+/// tab (`\n`, `\r`, `\t` as text) before it is a boundary (chela#67), and so is a colour code,
+/// with its ESC or as the `[31m` that `sanitize` leaves of one (chela#52).
 fn word_start(b: &[u8], i: usize) -> bool {
     i == 0
         || !is_word(b[i - 1])
         || i >= 2 && b[i - 2] == b'\\' && matches!(b[i - 1], b'n' | b'r' | b't')
+        || b[i - 1].is_ascii_alphabetic() && {
+            let params = |c: &&u8| matches!(c, b'0'..=b'?');
+            let n = b[..i - 1].iter().rev().take_while(params).count();
+            b[..i - 1 - n].last() == Some(&b'[')
+        }
 }
 
 /// chela#54: the length of the run of whole `[REDACTED:<label>]` markers at `at`, 0 when none
@@ -109,6 +115,8 @@ impl<F: Fn(u8) -> bool> Memo<F> {
     }
 }
 
+const FINAL_MARKERS: [&[u8]; 2] = [b"[REDACTED:square-token]", b"[REDACTED:docker-token]"];
+
 /// `text` with credential shapes replaced by `[REDACTED:<label>]`, and how many were.
 pub fn scrub_counted(text: &str) -> (String, usize) {
     // The legacy spans and the new ones, both found on the original and merged once, so no
@@ -154,8 +162,11 @@ fn spans_with(text: &str, legacy: bool) -> Vec<(usize, usize, &'static str)> {
                 if b.get(at).is_some_and(|c| matches!(c, b'"' | b'\'')) {
                     at += 1;
                 }
-                let n = bearer.run(b, at);
-                if n >= 16 {
+                let mut n = bearer.run(b, at);
+                while let Some(m) = FINAL_MARKERS.iter().find(|m| b[at + n..].starts_with(m)) {
+                    n += m.len() + bearer.run(b, at + n + m.len());
+                }
+                if n >= 16 && !FINAL_MARKERS.contains(&&b[at..at + n]) {
                     spans.push((at, at + n, "auth"));
                 }
             }
@@ -189,6 +200,10 @@ fn spans_with(text: &str, legacy: bool) -> Vec<(usize, usize, &'static str)> {
             if n >= 10 {
                 spans.push((i, i + 5 + n, "slack-token"));
             }
+        }
+        // chela#545: the last mask of chela-transport can end a key early: hide the rest of it.
+        if !legacy && key_char(b[i]) && FINAL_MARKERS.iter().any(|m| b[..i].ends_with(m)) {
+            spans.push((i, i + bearer.run(b, i), "token"));
         }
     }
     spans
@@ -468,6 +483,88 @@ mod tests {
         }
     }
 
+    /// chela#545: the last mask of chela can end a value early; the rest of it stays hidden,
+    /// and text that only stands next to a marker is left alone.
+    #[test]
+    fn the_rest_of_a_key_after_a_final_marker_is_hidden() {
+        for marker in ["[REDACTED:square-token]", "[REDACTED:docker-token]"] {
+            for rest in [
+                "npm_Zq8Zq8Zq8",
+                "hf_Zq8Zq8",
+                "sk_live_Zq8",
+                "pi-Zq8Zq8.Zq8=",
+                "Zq8",
+                "-Zq8",
+                "_Zq8",
+            ] {
+                for before in ["", "Bearer ", "key=", "x-api-key: ", "a "] {
+                    let input = format!("{before}{marker}{rest} end");
+                    let out = scrub(&input);
+                    assert!(!out.contains("Zq8"), "{input} -> {out}");
+                    assert!(out.ends_with(" end"), "{input} -> {out}");
+                    assert_eq!(scrub(&out), out, "fixed point {input}");
+                }
+            }
+            for (input, want) in [
+                (
+                    format!("{marker}Zq8, x"),
+                    format!("{marker}[REDACTED:token], x"),
+                ),
+                (
+                    format!("{marker}Zq8: x"),
+                    format!("{marker}[REDACTED:token]: x"),
+                ),
+            ] {
+                assert_eq!(scrub(&input), want);
+            }
+            // A `Bearer` value goes on over the marker, whatever byte comes next.
+            for name in [
+                "Bearer ",
+                "bearer  ",
+                "BEARER\t",
+                "Bearer \"",
+                "Bearer \\\"",
+            ] {
+                for sep in [".", "+", "/", "=", "~", "a"] {
+                    for value in [
+                        format!("{marker}{sep}Zq8Zq8"),
+                        format!("Zq8.{marker}"),
+                        format!("Zq8{marker}{sep}Zq8{marker}{marker}{sep}Zq8"),
+                    ] {
+                        let want = format!("{name}[REDACTED:auth] end");
+                        assert_eq!(scrub(&format!("{name}{value} end")), want);
+                        assert_eq!(scrub(&want), want);
+                    }
+                }
+            }
+            for same in [
+                format!("token {marker} was used"),
+                format!("Bearer {marker} was used"),
+                format!("({marker}), {marker}. {marker}: x \"{marker}\""),
+                format!("{marker}{marker}\n{marker}/v1"),
+                "[REDACTED:MY_KEY]_suffix".to_string(),
+                "[REDACTED:gitlab-token]_suffix".to_string(),
+            ] {
+                assert_eq!(scrub(&same), same);
+            }
+        }
+    }
+
+    /// chela#545: `FINAL_MARKERS` here are the markers chela-transport writes.
+    #[cfg(unix)]
+    #[test]
+    fn the_final_markers_are_those_of_the_last_mask() {
+        let square = format!("sq0{}-{}", "atp", "Kv9wPq2RtZ7mXa4LxYz012");
+        let docker = format!("dckr_{}_{}", "pat", "Kv9wPq2RtZ7mXa4LxYz01234567");
+        for (key, marker) in [(square, FINAL_MARKERS[0]), (docker, FINAL_MARKERS[1])] {
+            let masked =
+                chela_transport::scrub::final_mask(&format!("{key}Zq8Zq8 end")).into_owned();
+            let marker = std::str::from_utf8(marker).unwrap();
+            assert_eq!(masked, format!("{marker}Zq8Zq8 end"));
+            assert_eq!(scrub(&masked), format!("{marker}[REDACTED:token] end"));
+        }
+    }
+
     /// chela#54: a marker exempts its own bytes only; bytes glued to it are a value.
     #[test]
     fn a_marker_exempts_only_its_own_bytes() {
@@ -537,6 +634,9 @@ mod tests {
             "\u{b}",
             "\u{2028}",
             "\u{2029}",
+            "\u{1b}[31m",
+            "[0m",
+            "sk-ant-Zq8Zq8Zq8Zq8Zq8Zq8Zq8Zq8",
             "\u{85}",
         ];
         for _ in 0..4000 {
@@ -560,6 +660,32 @@ mod tests {
                     "new shows what legacy hides: {text:?} -> {old:?} / {new:?}"
                 );
             }
+        }
+    }
+
+    /// chela#52: a key or a header right after a colour code is masked, with the ESC and as
+    /// `sanitize` leaves it.
+    #[test]
+    fn a_key_after_a_colour_code_is_masked() {
+        let v = "Zq8".repeat(8);
+        for code in ["[31m", "[m", "[1;38:5:196m", "[?25l", "[2K"] {
+            for esc in ["", "\u{1b}"] {
+                for key in [
+                    format!("sk-ant-{v}"),
+                    format!("x-api-key: {v}"),
+                    format!("Bearer {v}"),
+                ] {
+                    let out = scrub(&format!("see {esc}{code}{key} end"));
+                    assert!(!out.contains(&v), "{esc:?}{code}{key} -> {out}");
+                    assert!(out.starts_with(&format!("see {esc}{code}")), "{out}");
+                    assert!(out.contains("[REDACTED:"), "{out}");
+                }
+            }
+        }
+        // A letter that ends a word, a list or a range is still not a boundary.
+        for glued in ["m", "31m", "a[1]m", "[x1m", "(31m"] {
+            let text = format!("{glued}sk-ant-{v}");
+            assert_eq!(scrub(&text), text);
         }
     }
 

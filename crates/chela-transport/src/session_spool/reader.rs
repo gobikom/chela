@@ -175,6 +175,9 @@ pub struct ReaderContext {
     /// chela#651 P1b: the session started with `--approval-channel`. Without it,
     /// frames that carry the user's authority are refused `no_human_channel`.
     pub human_channel: bool,
+    /// The session started with `--allow-set-model`: `set_model`, and no other
+    /// frame, is accepted without the human channel.
+    pub allow_set_model: bool,
     /// chela#651 P1b: pending approval requests that `approval_answer` frames
     /// are routed to (only reachable with the human channel).
     pub approvals: Arc<super::approvals::Approvals>,
@@ -413,7 +416,9 @@ impl Reader {
             }
             // chela#51: ONE place decides who may switch the model, so the rule is easy
             // to change; a refusal has its own code, not `no_human_channel`.
-            FrameKind::SetModel if !set_model_permitted(self.context.human_channel) => {
+            FrameKind::SetModel
+                if !set_model_permitted(context.human_channel, context.allow_set_model) =>
+            {
                 ack(AckStatus::Rejected, Some(RejectReason::NotPermitted));
             }
             // Work frames (chela#651 P1c adds `user_shell`, `read_file`, `share` and
@@ -510,11 +515,12 @@ impl Reader {
 }
 
 /// chela#51: who may send `set_model`. A switch changes spend and can send the
-/// conversation to another provider, so today it is the user's authority: the
-/// session must have been started with `--approval-channel`. Kept in one function
-/// so the rule can be relaxed or tightened without touching the routing.
-fn set_model_permitted(human_channel: bool) -> bool {
-    human_channel
+/// conversation to another provider, so it is the user's authority: the session
+/// must have been started with `--approval-channel`, or with `--allow-set-model`,
+/// where the frame MAC is the only check (the kernel process is not hardened).
+/// Kept in one function so the rule can be changed without touching the routing.
+fn set_model_permitted(human_channel: bool, allow_set_model: bool) -> bool {
+    human_channel || allow_set_model
 }
 
 /// chela#51: a `set_model` name is 1 to 128 bytes, has no control character
@@ -704,6 +710,7 @@ mod tests {
                 interrupt: interrupt.clone(),
                 demux: demux.clone(),
                 human_channel,
+                allow_set_model: false,
                 approvals: Arc::new(super::super::approvals::Approvals::default()),
                 plans: Arc::new(super::super::plans::Plans::new(
                     super::super::plans::PlanSink::new(
@@ -1292,6 +1299,54 @@ mod tests {
             )]
         );
         assert!(f.demux.close_and_drain().is_empty());
+    }
+
+    /// `--allow-set-model` without the channel: a signed `set_model` is queued, every
+    /// frame that carries the user's authority stays `no_human_channel`, and a bad MAC
+    /// is still dropped. Mutant: fold the flag into `human_channel`.
+    #[test]
+    fn allow_set_model_admits_set_model_and_nothing_else() {
+        let mut f = fixture_with(false);
+        f.reader.context.allow_set_model = true;
+        let refused = [
+            "approval_answer",
+            "user_shell",
+            "read_file",
+            "share",
+            "external_edit",
+            "plan_decision",
+        ];
+        for (n, kind) in (1..).zip(refused) {
+            f.reader.handle(work(kind, kind, n));
+        }
+        f.reader.handle(signed(serde_json::json!({
+            "type": "prompt", "id": "att", "epoch": 0, "n": 7, "text": "hi", "attachments": ["a"]
+        })));
+        let mut expected: Vec<_> = refused
+            .iter()
+            .chain(&["att"])
+            .map(|id| {
+                (
+                    (*id).to_string(),
+                    AckStatus::Rejected,
+                    Some(RejectReason::NoHumanChannel),
+                )
+            })
+            .collect();
+        assert_eq!(acks(&f), expected);
+
+        let frame = serde_json::json!(
+            {"type": "set_model", "id": "m1", "epoch": 0, "n": 8, "model": "codex/example"}
+        );
+        let forged = sign_frame(&SessionKey::new([4u8; 32]), &frame);
+        f.reader.handle(BoundedLine::Line(forged));
+        assert_eq!(acks(&f), expected, "a bad MAC is never acked");
+        f.reader.handle(signed(frame));
+        expected.push(("m1".to_string(), AckStatus::Accepted, None));
+        assert_eq!(acks(&f), expected);
+        let queued = f.demux.close_and_drain();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].kind, FrameKind::SetModel);
     }
 
     #[test]

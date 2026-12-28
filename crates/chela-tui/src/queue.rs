@@ -15,7 +15,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use serde_json::Value;
 
-use crate::events::{dim, glyph, Logical};
+use crate::events::{closing_row, dim, glyph, Logical};
 
 /// One `input_received` / `input_taken` event, parsed by `events::apply`.
 #[derive(Debug, Clone, PartialEq)]
@@ -332,7 +332,7 @@ impl InputQueue {
             .filter(|t| !t.as_deref().is_some_and(is_cancel))
             .map(|t| {
                 let tail = t.map(|t| format!(": {t}")).unwrap_or_default();
-                vec![Span::styled(format!("  not run ({reason}){tail}"), dim())]
+                closing_row(format!("not run ({reason}){tail}"))
             })
             .collect()
     }

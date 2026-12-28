@@ -893,6 +893,7 @@ fn run_framed_loop(
     let (agent_id, _) = chela_kernel::agent_config();
     let session_dir = options.session_dir.clone();
     let human_channel = options.approval_channel;
+    let allow_set_model = options.allow_set_model;
     let emitter = match &session_dir {
         None => StreamEmitter::stdout(&agent_id),
         Some(dir) => {
@@ -1031,6 +1032,7 @@ fn run_framed_loop(
             }),
             demux: demux.clone(),
             human_channel,
+            allow_set_model,
             approvals: approvals.clone(),
             plans: plans.clone(),
         },
