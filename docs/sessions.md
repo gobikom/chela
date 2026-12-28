@@ -7,7 +7,7 @@ or any other file.
 ```bash
 chela sessions list [--all-cwd] [--json]
 chela sessions search <query> [--all-cwd] [--raw] [--limit N]
-chela sessions show <id> [--all-cwd] [--full]
+chela sessions show <id> [--all-cwd] [--full | --json]
 ```
 
 `list` prints at most 50 sessions, newest first, one line each: id, last update, directory and
@@ -15,6 +15,44 @@ the start of the first prompt, at most 240 bytes. `--json` prints one array on s
 there is nothing to list); each object has `id`, `updated_at`, `cwd`, `model`, `status`,
 `dir_missing`, `task_count` and `first_prompt`. Notes go to stderr. After a compaction the first
 prompt can be chela's own summary or notice.
+
+`show <id> --json` prints one object on one line, for a program that displays the chat. It has
+the keys `list --json` gives for the session (at any age) and three more:
+
+```json
+{"compacted":false,"cwd":"/work","dir_missing":false,"first_prompt":"fix the test","id":"<id>",
+ "messages":[
+  {"role":"user","saved_at":"2026-12-28T10:00:00Z","text":"fix the test","truncated":false},
+  {"role":"assistant","saved_at":"2026-12-28T10:00:05Z","text":"Looking.","tools":["bash"],"truncated":false}],
+ "model":"<model>","omitted_messages":0,"status":"completed","task_count":0,
+ "updated_at":"2026-12-28T10:00:05Z"}
+```
+
+- `messages` is oldest first. `role` is `user` or `assistant`; `text` is redacted as the text
+  form redacts it and can hold line breaks. `saved_at` is when the message was first saved to
+  the store, not when it was typed. `tools` (absent when empty) holds bare tool names.
+- Not given: system prompts, reasoning, chela's injected notes, tool inputs and tool results.
+  Text you sent to steer a running turn is given as `user`.
+- A `user` text is what you typed. The plan notes, the note of files you edited and the shared
+  shell output that chela puts in front of a prompt are cut off; a skill turn shows its
+  arguments only; `[continuation]`, the `/retry` prompt and a skill turn without arguments are
+  left out. The placeholder for attachments that are not kept is cut off too, so a prompt that
+  was only attachments is left out. These are known by their exact stored form, so text you type
+  or paste in that very form and place is treated the same way. When a compaction has cut a
+  stored prompt short inside one of those blocks, the message is left out.
+- `first_prompt` is the same as in `list --json`: it can hold what is cut off above, and after a
+  compaction the summary or the notice. The closing summary of the `done`
+  tool is a tool input, so it is not in `text`: such a message has `"tools":["done"]` and can
+  have an empty `text`.
+- Limits: 64 KiB of text in one message (`truncated` is `true` and the end is cut), 1 MiB of
+  text in all and 1000 messages. The two totals drop the oldest messages, counted in
+  `omitted_messages`. Sizes are of the text before JSON escaping.
+- `compacted` is `true` when compaction has replaced older messages: they are gone from the
+  store, and the summary or notice that stands for them is not given. The store does not mark
+  them, so a message you typed that begins with that exact text is taken for one.
+- Errors are those of the text form: a message on stderr, nothing on stdout, the same exit
+  code. A stored message that cannot be parsed is an error too. `--full` cannot be combined
+  with `--json`. Reading takes no lease, so it works while the session is open elsewhere.
 
 By default only sessions whose directory is the one you invoked chela from are
 visible, including `/tmp` and `/private/tmp` for the same directory. `--all-cwd`
@@ -53,13 +91,38 @@ lists it with `(dir missing)` after its id and the last line reads `N hits (M di
 ```bash
 chela sessions list [--all-cwd] [--json]
 chela sessions search <คำค้น> [--all-cwd] [--raw] [--limit N]
-chela sessions show <id> [--all-cwd] [--full]
+chela sessions show <id> [--all-cwd] [--full | --json]
 ```
 
 `list` แสดงเซสชันไม่เกิน 50 รายการ ใหม่สุดก่อน รายการละหนึ่งบรรทัด: id, เวลาที่อัปเดตล่าสุด, ไดเรกทอรี
 และต้นของ prompt แรก ไม่เกิน 240 ไบต์ `--json` พิมพ์อาร์เรย์เดียวทาง stdout (`[]` เมื่อไม่มีรายการ)
 แต่ละออบเจ็กต์มี `id`, `updated_at`, `cwd`, `model`, `status`, `dir_missing`, `task_count` และ
 `first_prompt` หมายเหตุต่าง ๆ ออกทาง stderr หลัง compaction prompt แรกอาจเป็นบทสรุปหรือประกาศของ chela เอง
+
+`show <id> --json` พิมพ์ออบเจ็กต์เดียวในบรรทัดเดียว สำหรับโปรแกรมที่จะแสดงแชต มีคีย์เดียวกับที่
+`list --json` ให้ของเซสชันนั้น (เก่าแค่ไหนก็ได้) และเพิ่มสามคีย์ `messages`, `omitted_messages`, `compacted`
+(ตัวอย่างอยู่ในส่วนภาษาอังกฤษ)
+
+- `messages` เรียงเก่าสุดก่อน `role` เป็น `user` หรือ `assistant` ส่วน `text` ปิดบังความลับแบบเดียวกับรูปแบบข้อความ
+  และมีการขึ้นบรรทัดใหม่ได้ `saved_at` คือเวลาที่บันทึกลงฐานข้อมูลครั้งแรก ไม่ใช่เวลาที่พิมพ์ `tools`
+  (ไม่มีคีย์นี้เมื่อว่าง) มีเฉพาะชื่อเครื่องมือ
+- ไม่ให้: system prompt, reasoning, หมายเหตุที่ chela แทรกเอง, อินพุตและผลลัพธ์ของเครื่องมือ
+  ข้อความที่คุณส่งเพื่อกำกับ turn ที่กำลังทำงานให้เป็น `user` สรุปปิดท้ายของเครื่องมือ `done` เป็นอินพุตของเครื่องมือ
+  จึงไม่อยู่ใน `text` ข้อความแบบนั้นมี `"tools":["done"]` และ `text` อาจว่าง
+- `text` ของ `user` คือสิ่งที่คุณพิมพ์ หมายเหตุของ plan, หมายเหตุว่าคุณแก้ไฟล์ใด และผลลัพธ์ shell ที่แชร์
+  ซึ่ง chela ใส่ไว้หน้า prompt จะถูกตัดออก turn ของ skill แสดงเฉพาะอาร์กิวเมนต์ ส่วน `[continuation]`,
+  prompt ของ `/retry` และ turn ของ skill ที่ไม่มีอาร์กิวเมนต์จะไม่แสดง ทั้งหมดนี้จำจากรูปแบบที่บันทึกไว้แบบตรงตัว
+  ข้อความแทนไฟล์แนบที่ไม่ได้เก็บไว้ก็ถูกตัดออกด้วย prompt ที่มีแต่ไฟล์แนบจึงไม่แสดง
+  ข้อความที่คุณพิมพ์หรือวางในรูปแบบและตำแหน่งนั้นพอดีจะถูกจัดการแบบเดียวกัน ถ้า compaction ตัด prompt
+  ที่บันทึกไว้ให้สั้นลงกลางบล็อกเหล่านั้น ข้อความนั้นจะไม่แสดง
+- `first_prompt` เหมือนใน `list --json` จึงอาจมีส่วนที่ถูกตัดข้างต้น และหลัง compaction อาจเป็นบทสรุปหรือประกาศ
+- ขีดจำกัด: ข้อความละ 64 KiB (`truncated` เป็น `true` และตัดส่วนท้าย) รวม 1 MiB และไม่เกิน 1000 ข้อความ
+  ขีดจำกัดรวมตัดข้อความเก่าสุดทิ้งและนับไว้ใน `omitted_messages` ขนาดวัดก่อน escape เป็น JSON
+- `compacted` เป็น `true` เมื่อ compaction แทนที่ข้อความเก่าไปแล้ว ข้อความเหล่านั้นไม่อยู่ในฐานข้อมูล
+  และไม่ให้บทสรุปหรือประกาศที่ใช้แทน ฐานข้อมูลไม่ได้ทำเครื่องหมายสองอย่างนี้ไว้ ข้อความที่คุณพิมพ์ซึ่ง
+  ขึ้นต้นด้วยข้อความนั้นพอดีจึงถูกถือว่าเป็นอย่างเดียวกัน
+- ข้อผิดพลาดเหมือนรูปแบบข้อความ: ข้อความทาง stderr, stdout ว่าง, รหัสออกเดียวกัน ข้อความที่บันทึกไว้แต่ parse
+  ไม่ได้ก็เป็นข้อผิดพลาด ใช้ `--full` ร่วมกับ `--json` ไม่ได้ การอ่านไม่จับ lease จึงใช้ได้ขณะเซสชันเปิดอยู่ที่อื่น
 
 ค่าเริ่มต้นเห็นเฉพาะเซสชันที่ `cwd` ตรงกับไดเรกทอรีที่เรียก chela `--all-cwd`
 รวมทุกไดเรกทอรีและแสดง cwd ของแต่ละรายการ แต่ละคำถูกใส่เครื่องหมายคำพูดจึงค้นตามตัวอักษร

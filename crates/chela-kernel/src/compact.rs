@@ -361,7 +361,7 @@ call tools.";
 /// The head message a compaction that could not summarise leaves in place of what it
 /// dropped. The model is told the history is gone rather than left to infer it from a
 /// conversation that silently starts mid-task.
-const FALLBACK_NOTICE: &str = "[Compaction ran without a summary. Earlier messages may have \
+pub const FALLBACK_NOTICE: &str = "[Compaction ran without a summary. Earlier messages may have \
 been dropped or truncated — treat anything you cannot see as unknown rather than as done.]";
 
 /// Appended to the summary marker when the history had to be reduced before it would fit

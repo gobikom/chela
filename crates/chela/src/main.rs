@@ -116,7 +116,7 @@ USAGE:
     chela usage budget        # current host paid-API budget (read-only)
     chela sessions list [--all-cwd] [--json]
     chela sessions search <q> [--all-cwd] [--raw] [--limit N]
-    chela sessions show <id> [--all-cwd] [--full]
+    chela sessions show <id> [--all-cwd] [--full | --json]
     chela tasks list [--status S] [--batch B] [--queue Q] [--limit N] [--all-cwd] [--json]
     chela tasks show <id> [--all-cwd] [--json]   # read-only task ledger view
     chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat] [--expect-request ID [--expect-sha SHA256] [--expect-point POINT]]  # approve a gate-blocked task (re-queues it); --expect-* refuse when the request is not the one named
@@ -2184,7 +2184,7 @@ impl Cli {
                     return Err("-p/--prompt or --prompt-file must not be empty".to_string())
                 }
                 Some(text) => text,
-                None => "[continuation]".to_string(),
+                None => sessions::CONTINUATION_PROMPT.to_string(),
             };
             return Ok(Self::OneShot(OneShotOptions {
                 prompt,
@@ -10372,10 +10372,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                             .map(|ac| format!("  - [{}] {}", ac.id, ac.description))
                             .collect();
                         let retry_prompt = format!(
-                            "[RETRY] Resume previous task (failed: {outcome_str}). Goal: {}. \
-                             {} ACs pending:\n{}",
+                            "{}{outcome_str}). Goal: {}. {}{}{}",
+                            sessions::RETRY_PROMPT_HEAD,
                             ts.goal,
                             pending.len(),
+                            sessions::RETRY_PROMPT_LIST,
                             pending.join("\n"),
                         );
                         runtime.restore_task_state(ts);
@@ -12198,9 +12199,9 @@ pub(crate) fn build_skill_turn(
          Follow these instructions:\n\n{content}"
     );
     let user_msg = if args.is_empty() {
-        "ARGUMENTS: (none)".to_string()
+        sessions::SKILL_NO_ARGUMENTS.to_string()
     } else {
-        format!("ARGUMENTS:\n{args}")
+        format!("{}{args}", sessions::SKILL_ARGUMENTS_HEAD)
     };
     (user_msg, skill_context)
 }

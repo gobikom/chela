@@ -1,0 +1,13 @@
+# Refs chela#32 (sessions show --json, loc_bump): the messages of one stored session as JSON, so a desktop client can display a
+# chat started in the terminal before it continues it. The added production lines are the message
+# selection, the limits and the printing in chela, and in chela-context the two stored columns, the
+# one-session metadata read and the message parse. They read the session store through the code of
+# the text form, so they cannot move to an MCP server. The kernel lines take back off a stored prompt
+# the plan notes, edit note and shared shell blocks that chela itself put in front of it, beside the
+# code that writes them, so that they are not shown as the words of the user. Measured with
+# scripts/loc-gate.sh before and after this change: chela 30419 to 30585, chela-context 14313 to
+# 14363, chela-kernel 23171 to 23265.
+[budgets]
+chela = 166
+chela-context = 50
+chela-kernel = 94
