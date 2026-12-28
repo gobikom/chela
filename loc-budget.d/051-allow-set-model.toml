@@ -1,0 +1,8 @@
+# Refs chela#51 (set_model without the approval channel): the opt-in --allow-set-model flag, its
+# parse and usage error, its --help text, the doctor --json key a client reads, and the second
+# input of the reader's one set_model rule. The flag governs this process's own input reader, so
+# it cannot move to an MCP server. Measured with scripts/loc-gate.sh on main 923ba845 plus this
+# change: chela 30121 to 30145, chela-transport 12426 to 12432, total 145488 to 145518.
+[budgets]
+chela = 24
+chela-transport = 6

@@ -3232,7 +3232,7 @@ mod tests {
         ("--session-dir", "moves the session store"),
         ("--detach", "outlives the parent"),
         (
-            "--approval-channel --approval-commands",
+            "--approval-channel --approval-commands --allow-set-model",
             "changes the approval gate",
         ),
         (
