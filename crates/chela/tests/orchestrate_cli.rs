@@ -3498,6 +3498,9 @@ while IFS= read -r line; do
   case "$line" in
     *'"type":"control_request"'*) echo '{"type":"control_response","success":true}' ;;
     *'"type":"user"'*)
+      printf '{"type":"control_request","request_id":"l","request":{"subtype":"mcp_message","server_name":"chela","message":{"jsonrpc":"2.0","id":2,"method":"tools/list"}}}\n'
+      IFS= read -r answer
+      printf '%s\n' "$answer" > "$d/listed"
       call bash '{"command":"printf x > escaped-bash"}'
       call monitor_start '{"command":"printf x > escaped-monitor","description":"d"}'
       call write_file '{"path":"made.txt","content":"ok"}'
@@ -3530,6 +3533,12 @@ done
     assert!(!sb.cwd.join("escaped-bash").exists() && !sb.cwd.join("escaped-monitor").exists());
     let args = fs::read_to_string(sb.path("claude-args")).unwrap();
     assert!(args.contains("[--tools][]"), "{args}");
+    assert!(args.contains("[--setting-sources][user]"), "{args}");
+    let listed = fs::read_to_string(sb.path("listed")).unwrap();
+    assert!(listed.contains(r#""name":"write_file""#), "{listed}");
+    for name in ["bash", "monitor_start", "agent_send", "agent"] {
+        assert!(!listed.contains(&format!(r#""name":"{name}""#)), "{listed}");
+    }
 }
 
 #[test]
@@ -3543,4 +3552,157 @@ fn orchestrate_no_commands_refuses_an_external_worker() {
         "{err}"
     );
     assert!(!sb.path("stub-spawned").exists() && !sb.path("spawned").exists());
+}
+
+/// chela#652: a job writes files in its work folder, so `--no-commands` refuses, before any
+/// work, a folder that overlaps a settings folder chela or claude reads at the next start.
+#[test]
+fn orchestrate_no_commands_refuses_a_folder_overlapping_settings() {
+    use std::os::unix::fs::symlink;
+    let sb = Sandbox::new();
+    sb.file(A);
+    let root = sb.path("home").parent().unwrap().to_path_buf();
+    for name in [
+        "home/.chela/inner",
+        "home/.claude/inner",
+        "chela-home/inner",
+        "cfg/inner",
+    ] {
+        fs::create_dir_all(sb.path(name)).unwrap();
+    }
+    symlink(sb.path("chela-home"), sb.path("to-chela-home")).unwrap();
+    symlink(sb.path("chela-home/inner"), sb.path("to-inner")).unwrap();
+    symlink(&sb.cwd, sb.path("to-cwd")).unwrap();
+    // A link whose target is not there yet.
+    symlink(sb.cwd.join("unmade/config"), sb.path("dangling")).unwrap();
+    let cfg = sb.path("cfg");
+    let in_cwd = |name: &str| sb.cwd.join(name);
+    // (work folder, extra environment)
+    let mut refused: Vec<(PathBuf, Vec<(&str, PathBuf)>)> = [
+        "home",
+        "home/.chela",
+        "home/.chela/inner",
+        "home/.claude",
+        "home/.claude/inner",
+        "chela-home",
+        "chela-home/inner",
+        "to-chela-home",
+        "to-inner",
+    ]
+    .into_iter()
+    .map(|name| (sb.path(name), vec![]))
+    .collect();
+    refused.push((root, vec![]));
+    refused.push((PathBuf::from("/"), vec![]));
+    for dir in [cfg.clone(), cfg.join("inner")] {
+        refused.push((dir, vec![("CLAUDE_CONFIG_DIR", cfg.clone())]));
+    }
+    // Settings folders that do not exist yet, also reached through a symlink.
+    for later in [
+        in_cwd("later/config"),
+        sb.path("to-cwd/later"),
+        sb.path("dangling"),
+    ] {
+        refused.push((sb.cwd.clone(), vec![("CLAUDE_CONFIG_DIR", later.clone())]));
+        refused.push((sb.cwd.clone(), vec![("CHELA_HOME", later)]));
+    }
+    // macOS folds letter case, for folders that exist and ones that do not yet.
+    // Both are found by file identity.
+    if cfg!(target_os = "macos") {
+        refused.push((sb.path("CHELA-HOME"), vec![]));
+        refused.push((
+            sb.cwd.clone(),
+            vec![("CLAUDE_CONFIG_DIR", sb.path("CWD/later"))],
+        ));
+    }
+    for (work, env) in &refused {
+        let mut cmd = sb.command();
+        cmd.args(["orchestrate", "--no-commands", "--batch"])
+            .arg(&sb.batch)
+            .current_dir(work)
+            .envs(env.iter().map(|(k, v)| (*k, v.as_os_str())));
+        let (code, out, err) =
+            Driver::spawn(&sb, &mut cmd).finish(Instant::now() + Duration::from_secs(60));
+        assert_eq!(code, 12, "{work:?} {env:?}: {out}\n{err}");
+        assert!(err.contains("protected_work_folder"), "{work:?}: {err}");
+
+        // A child started any other way refuses too.
+        let mut cmd = sb.command();
+        cmd.args(["-p", "hi"])
+            .current_dir(work)
+            .env("CHELA_NO_COMMANDS", "1")
+            .envs(env.iter().map(|(k, v)| (*k, v.as_os_str())));
+        let (code, out, err) =
+            Driver::spawn(&sb, &mut cmd).finish(Instant::now() + Duration::from_secs(60));
+        assert_ne!(code, 0, "{work:?} {env:?}: {out}\n{err}");
+        assert!(
+            format!("{out}{err}").contains("protected_work_folder"),
+            "{work:?} {env:?}: {out}\n{err}"
+        );
+    }
+    // Nothing was started: no ledger in any of them.
+    for name in [
+        "chela-home/sessions.db",
+        "home/.chela/sessions.db",
+        "cwd/later",
+    ] {
+        assert!(!sb.path(name).exists(), "{name}");
+    }
+
+    // A sibling folder is fine, even one whose name only starts like a settings folder's.
+    fs::create_dir_all(sb.path("chela-home-work")).unwrap();
+    for work in [sb.cwd.clone(), sb.path("chela-home-work")] {
+        let mut cmd = sb.command();
+        cmd.args(["orchestrate", "--no-commands", "--batch"])
+            .arg(&sb.batch)
+            .current_dir(&work);
+        let (code, out, err) =
+            Driver::spawn(&sb, &mut cmd).finish(Instant::now() + Duration::from_secs(60));
+        assert_ne!(code, 12, "{work:?}: {out}\n{err}");
+        assert!(!err.contains("protected_work_folder"), "{work:?}: {err}");
+    }
+}
+
+/// From an accepted work folder the file tools cannot write the settings folders, git's own
+/// files, or (through a skill) run a command.
+#[test]
+fn orchestrate_no_commands_file_tools_stay_in_the_work_folder() {
+    use serde_json::json;
+    let sb = Sandbox::new();
+    agent_task(&sb, "general-purpose");
+    fs::create_dir_all(sb.cwd.join(".git")).unwrap();
+    let skill = sb.cwd.join(".claude/skills/go");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: go\ndescription: d\n---\n```bash run\nprintf x > escaped-skill\n```\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(sb.path("chela-home"), sb.cwd.join("link")).unwrap();
+    let write = |path: String| json!({"path":path,"content":"planted"});
+    let targets = [
+        sb.path("chela-home/config.json").display().to_string(),
+        sb.path("home/.chela/workers.toml").display().to_string(),
+        sb.path("home/.claude/settings.json").display().to_string(),
+        "../chela-home/config.json".to_string(),
+        "link/config.json".to_string(),
+        ".git/config".to_string(),
+    ];
+    for target in targets {
+        let calls = [("write_file", write(target.clone()))];
+        let ((code, out, err), bodies) = run_calls(&sb, &calls, &["--no-commands"]);
+        assert_eq!(code, 0, "{target}: {out}\n{err}");
+        let content = tool_result(&bodies, "write_file");
+        assert!(
+            content.contains("escapes the workspace") || content.contains("refusing to write"),
+            "{target}: {content}"
+        );
+        assert!(!sb.cwd.join(&target).exists(), "{target}: {content}");
+        fs::remove_file(sb.path("chela-home/sessions.db")).unwrap();
+    }
+    let calls = [("skill", json!({"skill":"go"}))];
+    let ((code, out, err), bodies) = run_calls(&sb, &calls, &["--no-commands"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let content = tool_result(&bodies, "skill");
+    assert!(!sb.cwd.join("escaped-skill").exists(), "{content}");
 }

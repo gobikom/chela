@@ -1207,6 +1207,13 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
             if no_commands {
                 std::env::set_var(chela_tools::NO_COMMANDS_ENV, "1");
             }
+            if std::env::var_os(chela_tools::NO_COMMANDS_ENV).is_some() {
+                if let Some(why) = crate::protected_folder::refusal() {
+                    let code = crate::protected_folder::CODE;
+                    let _ = writeln!(err, "chela orchestrate: {code}: {why}");
+                    return SupervisorExit::ProtectedFolder;
+                }
+            }
             let batch = match &source {
                 Source::File(path) => {
                     load_batch(path, &worker).map_err(|e| format!("{}: {e}", path.display()))

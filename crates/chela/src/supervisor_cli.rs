@@ -54,13 +54,13 @@ const BACKOFF_MAX_MS: u64 = 5_000;
 /// terminal signal (process exit 130).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[rustfmt::skip] // compact: chela crate LOC budget
-pub(crate) enum SupervisorExit { Code(ExitCode), Signal }
+pub(crate) enum SupervisorExit { Code(ExitCode), Signal, ProtectedFolder }
 
 #[rustfmt::skip] // compact: chela crate LOC budget
 impl SupervisorExit {
     /// The process exit code (130 after a terminal signal).
     pub(crate) fn process_exit(self) -> std::process::ExitCode {
-        match self { Self::Signal => std::process::ExitCode::from(130u8), Self::Code(code) => crate::exit(code) }
+        match self { Self::ProtectedFolder => crate::protected_folder::EXIT.into(), Self::Signal => std::process::ExitCode::from(130u8), Self::Code(code) => crate::exit(code) }
     }
 }
 

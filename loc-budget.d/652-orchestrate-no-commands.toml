@@ -1,9 +1,11 @@
 # Refs chela#652 (jobs that cannot run commands): the CHELA_REQUIRE_CONFINEMENT gate shared by
-# bash and monitor_start, the command-free tool allow-list, and `orchestrate --no-commands` with
-# its parse, its narrowing of a child's tools and verify commands, its --help text and the
-# doctor --json key. It narrows this process's own tool set, so it cannot move to an MCP server.
-# Measured with scripts/loc-gate.sh on main 43993f6d plus this change: chela 30144 to 30181,
-# chela-tools 28292 to 28317, total 145559 to 145621.
+# bash and monitor_start, the command-free tool allow-list (also applied to what the agent/
+# bridge offers), `orchestrate --no-commands` with its refusal of work folders that overlap a
+# settings folder, and `--setting-sources user` on every claude that chela-providers starts.
+# All of it narrows this process and the ones it starts, so it cannot move to an MCP server.
+# Measured with scripts/loc-gate.sh on main 43993f6d plus this change: chela 30144 to 30280,
+# chela-providers 13621 to 13642, chela-tools 28292 to 28321, total 145559 to 145745.
 [budgets]
-chela = 36
-chela-tools = 21
+chela = 135
+chela-providers = 21
+chela-tools = 25

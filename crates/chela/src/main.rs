@@ -81,6 +81,7 @@ use outcome::{Reply, Terminal};
 mod plain_input;
 mod proactive;
 mod proposals;
+mod protected_folder;
 mod self_test;
 #[cfg(unix)]
 mod session_mode;
@@ -6758,6 +6759,14 @@ fn build_runtime_with_emitter(
             "bad_cwd",
             &format!("--cwd {dir}: {error}"),
         ));
+    }
+
+    // Before anything is loaded or started from the settings or the work folder.
+    if std::env::var_os(chela_tools::NO_COMMANDS_ENV).is_some() {
+        if let Some(why) = protected_folder::refusal() {
+            let (code, exit) = (protected_folder::CODE, ExitCode::PolicyBlock);
+            return Err(fail(&emitter, exit, code, &why));
+        }
     }
 
     let config = match ChelaConfig::load() {

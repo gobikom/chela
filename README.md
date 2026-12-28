@@ -365,6 +365,10 @@ chela -p "task" --model chatgpt-codex/gpt-6-astra    # GPT-6 Astra (also: gpt-5.
 chela --prompt-file task.txt --model glm-5.3         # task read from a file, kept out of argv
 ```
 
+`agent/` models run your installed `claude` with `--setting-sources user`: a project's
+`.claude/settings.json` and `settings.local.json` are not loaded. A `claude` too old to know
+that flag fails with a message to update it.
+
 `--prompt-file <path>` replaces `-p` (the two are mutually exclusive). Use it when the prompt
 must not appear in `ps` or `/proc/<pid>/cmdline`, which any local user can read. `chela
 orchestrate` passes its LLM-decision prompt this way (chela#469), in a 0600 file inside the
@@ -1276,11 +1280,16 @@ file read, search and edit, `http_fetch`, web search, skills and task bookkeepin
 `monitor_*`, `agent_*`, `ping_reply`, `await_reply` and every MCP tool are left out, and a
 call to one is refused. No config, sandbox preset, `tool_tiers` entry or agent definition
 gives one back, and configured `verify_commands` and `test_after_edit` do not run. It needs
-the in-process worker; `exec-claude` and named workers are refused. It is chosen per run and
-not recorded: pass it again when you rerun a batch. What it does not cover: your hooks still
+the in-process worker; `exec-claude` and named workers are refused. Because jobs write files,
+it also refuses to start, before any work, when the work folder is, holds or is inside
+`$CHELA_HOME`, `~/.chela`, `$CLAUDE_CONFIG_DIR` or `~/.claude` (so your home folder and its
+parents are refused too): exit `12`, with `protected_work_folder` in the message. It is chosen
+per run and not recorded: pass it again when you rerun a batch. Setting `CHELA_NO_COMMANDS` to
+any value, even `0` or empty, turns the same limit on. What it does not cover: your hooks still
 run, and MCP servers marked `allow_in_children` are still started (their tools are not
 offered); a job can still write files that you or your tools later run, and can still send
-data over the network. A client asks `chela doctor --json` and reads
+data over the network; other folders whose files programs act on (`~/.config`, for example)
+are not refused. A client asks `chela doctor --json` and reads
 `orchestrate_no_commands`; an older chela has no such key and refuses the flag.
 
 Rerun the same file with the same worker to resume a batch. Changing membership,
@@ -1329,6 +1338,7 @@ work. Batch exit codes, in order of precedence where conditions overlap:
 | `130` | Interrupted by a terminal signal. |
 | `2` | Usage/input error, membership/spec/worker mismatch, unknown named worker, or another driver already holds the batch lock. |
 | `1` | Startup failure or foreign-worker preflight refusal (before intake). |
+| `12` | `--no-commands` refused the work folder (`protected_work_folder`), before intake. |
 | `10` | Internal error, including five consecutive status read failures or an empty scope after intake. A report write or render failure after settlement also returns `10`, overriding the settled exit code. |
 | `7` | Settled with a gate waiting for a human, even if another task failed or is stuck. |
 | `1` | Settled with a stuck, failed, or cancelled task and no gate wait. |

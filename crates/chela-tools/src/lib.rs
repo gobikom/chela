@@ -3942,6 +3942,10 @@ impl chela_kernel::BridgeToolHandler for PolicyAwareBridge {
                 });
             }
         }
+        // Offer only what the executor will run.
+        if let Some(allowed) = &self.executor.allowed_tools {
+            tools.retain(|tool| allowed.contains(&tool.internal_name));
+        }
         tools
     }
 

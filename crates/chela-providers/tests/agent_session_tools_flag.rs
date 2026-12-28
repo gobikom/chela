@@ -76,6 +76,60 @@ async fn bridge_spawn_passes_empty_tools_flag() {
         Some(""),
         "--tools must be followed by an empty string (disables all built-in tools): {lines:?}"
     );
+    let sources = lines.iter().position(|a| a == "--setting-sources");
+    let sources = sources.unwrap_or_else(|| panic!("--setting-sources not in argv: {lines:?}"));
+    assert_eq!(
+        lines.get(sources + 1).map(String::as_str),
+        Some("user"),
+        "the work folder's claude settings must never be loaded: {lines:?}"
+    );
+}
+
+struct NoTools;
+impl chela_kernel::BridgeToolHandler for NoTools {
+    fn list_tools(&self) -> Vec<chela_kernel::BridgeTool> {
+        vec![]
+    }
+    fn call_tool(&mut self, _: &str, _: &str) -> chela_kernel::BridgeCallResult {
+        chela_kernel::BridgeCallResult::Ok(String::new())
+    }
+}
+
+/// A `claude` too old for `--setting-sources` fails with a message saying so, and is started
+/// once: there is no retry without the flag.
+#[tokio::test]
+async fn a_claude_without_setting_sources_fails_and_is_not_retried() {
+    let _guard = CLAUDE_BIN_LOCK.lock().await;
+    let dir = std::env::temp_dir().join(format!("chela-652-old-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("tmp dir");
+    let fake = dir.join("claude");
+    exec_support::write_executable(
+        &fake,
+        format!(
+            "#!/bin/sh\necho run >> {}\necho \"error: unknown option '--setting-sources'\" >&2\nexit 1\n",
+            dir.join("runs").display()
+        ),
+    );
+    unsafe { std::env::set_var("CLAUDE_BIN", &fake) };
+    let spawned =
+        chela_providers::agent_sdk::AgentSession::spawn("agent/claude-sonnet-5", None, &[]).await;
+    unsafe { std::env::remove_var("CLAUDE_BIN") };
+    let request = chela_kernel::ApiRequest {
+        system_prompt: vec![],
+        task_state: None,
+        ledger_block: None,
+        turn_skill: None,
+        messages: vec![chela_context::ConversationMessage::user_text("hi")],
+    };
+    let outcome = spawned
+        .expect("spawn")
+        .send_turn(&request, &mut NoTools, None)
+        .await;
+    let error = outcome.map(|_| ()).expect_err("an old claude cannot run");
+    let runs = std::fs::read_to_string(dir.join("runs")).expect("runs");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(error.to_string().contains("update Claude Code"), "{error}");
+    assert_eq!(runs, "run\n", "claude was started again without the flag");
 }
 
 // chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
