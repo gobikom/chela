@@ -649,7 +649,8 @@ ok "patches: $(printf '%s\n' "$modified_dests" | grep -c .) modified files each 
 # Any other entry has to stay: a `removed:<path>`, a path that was gone before, a token that is not a
 # plain path (old rows hold some). Editing the text of a row counts as deleting it: the log is
 # append-only. Limits: a file moved with more than half of it rewritten is not seen as a rename (a
-# MODIFIED destination still needs its own dated entry, above); a deleted file is seen as one if the
+# MODIFIED destination still needs its own dated entry, above), nor is a move onto a path of the base
+# whose old content was small or similar; a deleted file is seen as one if the
 # change adds a similar file; a directory token is not followed through a rename; a row in an HTML
 # comment or a code fence counts; and only dated rows are compared: the verdict table and the
 # MANIFEST have their own checks.
@@ -706,9 +707,12 @@ check_records() {
   base=$(record_entries <<<"$rows" | LC_ALL=C sort)
   [ -n "$base" ] || { fail "records: the base $R_BASE holds no dated row, so nothing can be compared"; return; }
   head=$(record_entries <<<"$PATCHES_LOG"$'\n'"$PATCHES_FRAG_ROWS" | LC_ALL=C sort)
-  renames=$(git diff --no-ext-diff -M -l0 --diff-filter=R --name-status "$R_BASE" --) \
+  # Twice: -B also sees a move onto a path that existed, but may pair a plain rename differently.
+  renames=$(git diff --no-ext-diff -M -l0 --diff-filter=R --name-status "$R_BASE" -- \
+    && git diff --no-ext-diff -B -M -l0 --diff-filter=R --name-status "$R_BASE" --) \
     || { fail "records: git cannot compare this tree with the base $R_BASE"; return; }
-  missing=$(LC_ALL=C comm -23 <(printf '%s\n' "$base") <(printf '%s\n' "$head"))
+  missing=$(LC_ALL=C comm -23 <(printf '%s\n' "$base") <(printf '%s\n' "$head")) \
+    || { fail "records: comm cannot compare the rows with the base $R_BASE"; return; }
   n=$(grep -c . <<<"$base")
   while IFS=$'\t' read -r tok rest; do
     [ -n "$tok" ] || continue

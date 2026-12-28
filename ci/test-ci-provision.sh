@@ -466,6 +466,7 @@ cc_case CC6-dir-symlink 1 120000 "$CC_BLOB" vendor/x/.cargo
 cc_case CC7-dir-submodule 1 160000 "$CC_COMMIT" .Cargo
 cc_case CC8-trailing-dot 1 100644 "$CC_BLOB" crates/.Cargo./config.toml
 cc_case CC9-control-other-names 0 100644 "$CC_BLOB" docs/cargo/config.toml
+cc_case CC15-other-file 1 100644 "$CC_BLOB" tools/.cargo/env
 cc_case CC11-trailing-space 1 100644 "$CC_BLOB" 'crates/.cargo /config.toml'
 cc_case CC12-trailing-space-symlink 1 120000 "$CC_BLOB" 'vendor/x/.CARGO '
 CC_ENV=GIT_LITERAL_PATHSPECS=1 cc_case CC13-literal-pathspecs-env 1 100644 "$CC_BLOB" .cargo/config.toml

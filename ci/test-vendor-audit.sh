@@ -1081,9 +1081,10 @@ cp -r scripts crates vendor NOTICE PATCHES.md "$RB_TREE/"
 pt_seed "$RB_TREE"
 RB_A=docs/rb-a.txt RB_B=docs/rb-b.txt
 mkdir -p "$RB_TREE/docs" "$RB_TREE/patches.d"
-seq 1 60 > "$RB_TREE/$RB_A"; seq 100 160 > "$RB_TREE/$RB_B"
+seq 1 60 > "$RB_TREE/$RB_A"; seq 1000 1200 > "$RB_TREE/$RB_B"
 RB_FRAG="$RB_TREE/patches.d/900001-rb.md"
 RB_ROW="| 2026-01-02 | $RB_A, $RB_B | rb change | rb why |"
+RB_ONLY_B="| 2026-01-02 | $RB_B | rb change | rb why |"
 RB_OLD="| 2026-01-03 | $RB_A | rb legacy | rb why |"
 printf '%s\n' "$RB_ROW" > "$RB_FRAG"
 printf '\n%s\n%s\n%s\n' "$RB_OLD" "| 2026-01-04 | a note, not a path | rb prose | rb why |" \
@@ -1120,7 +1121,7 @@ rb_drop 'rb slash';                                  rb_case "a deleted row whos
 sed_i 's/rb change/rb other/' "$RB_FRAG";            rb_case "an edited row" "$RB_GONE"
 sed_i 's/2026-01-02/2026-01-01/' "$RB_FRAG";         rb_case "a row whose date alone changed" "$RB_GONE"
 sed_i 's/rb why/rb other why/' "$RB_FRAG";           rb_case "a row whose why alone changed" "$RB_GONE"
-printf '%s\n' "| 2026-01-02 | $RB_B | rb change | rb why |" > "$RB_FRAG"
+printf '%s\n' "$RB_ONLY_B" > "$RB_FRAG"
 rb_case "a file dropped from a row that stays" "$RB_GONE"
 rm "$RB_FRAG"; printf '%s\n' "$RB_ROW" >> "$RB_TREE/PATCHES.md"
 rb_case "a row moved from its fragment to PATCHES.md" ok
@@ -1130,16 +1131,18 @@ rm "$RB_FRAG" "$RB_TREE/$RB_A"
 rb_case "a row deleted while one of its two files stays" "$RB_GONE, and this change does not remove its file: $RB_B"
 rm "$RB_TREE/$RB_A"; printf '%s\n' "| 2026-01-02 | removed:$RB_A, $RB_B | rb change | rb why |" > "$RB_FRAG"
 rb_case "a deleted file rewritten as removed:" ok
-rm "$RB_TREE/$RB_A"; ln -s no-such-file "$RB_TREE/$RB_A"; rb_drop 'rb legacy'
-rb_case "a row deleted while its file became a dangling symlink" "$RB_GONE"
+rm "$RB_TREE/$RB_A"; ln -s no-such-file "$RB_TREE/$RB_A"; rb_drop 'rb legacy'; printf '%s\n' "$RB_ONLY_B" > "$RB_FRAG"
+rb_case "a row deleted while its file became a dangling symlink" "$RB_GONE, and this change does not remove its file: $RB_A"
 rb_git mv "$RB_A" docs/rb-c.txt; sed_i 's/^30$/x/' "$RB_TREE/docs/rb-c.txt"
-printf '%s\n' "| 2026-01-02 | $RB_B | rb change | rb why |" > "$RB_FRAG"
+printf '%s\n' "$RB_ONLY_B" > "$RB_FRAG"
 rb_case "a row that drops a file renamed with an edit" "its file was only renamed: $RB_A is now docs/rb-c.txt"
+mv "$RB_TREE/$RB_A" "$RB_TREE/$RB_B"; rb_drop 'rb legacy'; printf '%s\n' "$RB_ONLY_B" > "$RB_FRAG"
+rb_case "a row that drops a file moved onto another one" "its file was only renamed: $RB_A is now $RB_B"
 rb_git mv "$RB_A" docs/rb-c.txt; printf '%s\n' "| 2026-01-02 | docs/rb-c.txt, $RB_B | rb change | rb why |" > "$RB_FRAG"
 rb_case "a row that names the new path of a renamed file" ok
 # A base with rows whose file is not there: only a file that THIS change removes frees its row. The
 # last row names a file whose name git quotes, so a rename of it cannot be looked up.
-RB_Q='docs/rb"q.txt'; seq 200 260 > "$RB_TREE/$RB_Q"
+RB_Q='docs/rb"q.txt'; seq 200 260 > "$RB_TREE/$RB_Q"; cp "$RB_TREE/$RB_A" "$RB_TREE/docs/rb-0.txt"
 printf '%s\n' "| 2026-01-06 | removed:docs/rb-d.txt | rb back | rb why |" "| 2026-01-06 | docs/rb-never.txt | rb never | rb why |" \
   "| 2026-01-06 | rb-word | rb word | rb why |" "| 2026-01-06 | $RB_Q | rb quote | rb why |" >> "$RB_TREE/PATCHES.md"
 rb_git add -f -A; rb_git commit -q -m removed; rb_git update-ref refs/remotes/origin/main HEAD
@@ -1150,11 +1153,16 @@ rb_absent; rb_drop 'rb never';                       rb_case "a deleted row whos
 rb_absent; rb_drop 'rb word';                        rb_case "a deleted row whose root file the base did not have" "$RB_GONE"
 rb_absent; rb_git mv "$RB_Q" docs/rb-e.txt; rb_drop 'rb quote'
 rb_case "a deleted row whose file has a quoted name and was renamed" "$RB_GONE"
+rb_absent; rb_git mv "$RB_A" docs/rb-c.txt; seq 5000 5300 > "$RB_TREE/docs/rb-0.txt"; rb_drop 'rb legacy'; printf '%s\n' "$RB_ONLY_B" > "$RB_FRAG"
+rb_case "a row that drops a renamed file while its copy is rewritten" "its file was only renamed: $RB_A is now docs/rb-c.txt"
 # A `removed:` row may name its path again once the file is back.
 rb_absent
 echo d > "$RB_TREE/docs/rb-d.txt"; sed_i 's/removed:docs\/rb-d/docs\/rb-d/' "$RB_TREE/PATCHES.md"
 rb_case "a removed: row that names its restored file" ok
 rb_git update-ref refs/remotes/origin/main "$RB_BASE"
+# A comparison that cannot run is a failure.
+mk_tmp_dir RB_STUB; printf '#!/bin/sh\nexit 1\n' > "$RB_STUB/comm"; chmod +x "$RB_STUB/comm"
+rm "$RB_FRAG"; rb_run PATH="$RB_STUB:$PATH"; rb_check "a comm that fails" "comm cannot compare the rows"; rb_reset
 # Two equal rows: one of them may not go.
 printf '%s\n' "$RB_OLD" >> "$RB_TREE/PATCHES.md"; rb_git add -f -A; rb_git commit -q -m twice
 rb_git update-ref refs/remotes/origin/main HEAD
@@ -1180,6 +1188,8 @@ printf '%s\n' "| 2026-01-05 | $RB_B | rb later | rb why |" > "$RB_TREE/patches.d
 RB_MAIN=$(rb_git rev-parse HEAD)
 rb_git checkout -q --detach main; rb_git merge -q --no-ff -m m pr; RB_BAD_MERGE=$(rb_git rev-parse HEAD)
 rb_git checkout -q --detach main; rb_git merge -q --no-ff -m m good; RB_GOOD_MERGE=$(rb_git rev-parse HEAD)
+rb_git update-ref refs/remotes/origin/main "$RB_MAIN"; rb_git checkout -q good
+rb_run; rb_check "a local branch behind origin/main" ok
 RB_FULL=$RB_TREE
 rb_shallow() { # $1 = commit: RB_TREE becomes a depth-1 checkout of it
   mk_tmp_dir RB_TREE

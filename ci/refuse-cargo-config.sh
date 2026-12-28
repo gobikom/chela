@@ -7,7 +7,8 @@
 # The whole component is refused, not only the two file names, as ci/test-ci-provision.sh B4 already
 # does later in one job: that covers a `.cargo` that is a symlink or a submodule, and any spelling of
 # the file name. Any letter case counts (macOS and Windows fold it), and so does a trailing dot or
-# space (Windows drops it). The git index is read, so an untracked local file is not seen, nor is a
+# space (Windows drops it); the pattern is wider than that, so a name such as `.cargo.md` is refused
+# too. The git index is read, so an untracked local file is not seen, nor is a
 # config above the repo root or in CARGO_HOME: neither can come from a pull request.
 #
 # Run by scripts/ci-provision.sh and ci/provision-toolchain.sh, one of which is the first step after
