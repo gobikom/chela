@@ -2093,7 +2093,7 @@ mod tests {
             ("retried error", ScriptedClient::exhausted_429(), 100_000, 3),
             (
                 "credits exhausted",
-                vec![Err(RuntimeError::credits_exhausted("p", "m", "d"))],
+                vec![Err(RuntimeError::credits_exhausted("p", "m"))],
                 100_000,
                 1,
             ),
@@ -3099,11 +3099,7 @@ mod tests {
 
     #[test]
     fn credits_exhausted_does_not_retry_or_switch_paid_models() {
-        let error = RuntimeError::credits_exhausted(
-            "anthropic",
-            "claude-sonnet-5",
-            "credit balance is too low; service unavailable",
-        );
+        let error = RuntimeError::credits_exhausted("anthropic", "service unavailable");
         assert!(matches!(classify(&error), Class::NonRetryable));
         let active = ScriptedClient::new("claude-sonnet-5", vec![Err(error)]);
         let other = ScriptedClient::new("gpt-5.5", vec![Ok(ok_outcome())]);

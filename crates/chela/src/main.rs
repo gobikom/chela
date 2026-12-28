@@ -12766,16 +12766,6 @@ fn stderr_error_line(error_code: &str, message: &str) -> String {
     chela_transport::scrub::final_mask(&line).into_owned()
 }
 
-/// chela#1378 fix r2 (S3): [`fail_aware`]'s early stderr fallback — registered secret
-/// values redacted first, then the credential-pattern scrub of [`stderr_error_line`].
-fn fail_aware_stderr_line(
-    error_code: &str,
-    message: &str,
-    redactor: &chela_context::redactor::SecretRedactor,
-) -> String {
-    stderr_error_line(error_code, &redactor.redact_for_display(message))
-}
-
 /// chela#1378 fix r2: the interactive transient turn-error message (render and the
 /// non-fatal `Event::Error`), with a provider-echoed registered secret value redacted
 /// for stream-json stdout and the JSONL event log.
@@ -12813,14 +12803,15 @@ type Redactor = chela_context::redactor::SecretRedactor;
 /// shortened ([`masked_message_line`]) else whole, capped, masked again. When either final text
 /// shows a run main's does not ([`shows_no_more_runs`]), both show main's text with each span
 /// main's redaction lacks masked by its text, else (only pieces of that text show) `unaligned`.
-/// The credit sinks and early stderr do not come here: they keep main's own code (PR #618).
+/// A credit refusal does not come here: its text is chela's own (chela#601).
 fn error_texts(raw: &str, code: &str, redactor: Option<&Redactor>) -> [String; 2] {
     use chela_transport::scrub::{final_mask, scrub_one_line as s};
     use chela_transport::scrub::{genuine_marker_len, scrub_one_line_union as union};
     let redact = |t: &str| redactor.map_or_else(|| t.to_string(), |r| r.redact_for_display(t));
     let spans_of = |t: &str| redactor.map_or_else(Vec::new, |r| r.display_json_sink_spans(t));
+    let joined = |t: &str| t.replace(['\u{200C}', '\u{200D}'], "");
     let mask = |t: &str| {
-        let joined = union(t, spans_of(t)).replace(['\u{200C}', '\u{200D}'], "");
+        let joined = joined(&union(t, spans_of(t)));
         union(&joined, spans_of(&joined))
     };
     let full = error_wording(raw);
@@ -12831,9 +12822,12 @@ fn error_texts(raw: &str, code: &str, redactor: Option<&Redactor>) -> [String; 2
     let short = masked_message_line(&masked, &marked);
     let mut texts = [short.as_deref(), Some(&masked)].into_iter().flatten();
     // Main's own text per sink: `error_wording`'s fixed words go in after its masking.
-    let event = error_message_shown(redact(raw), redactor);
-    let line = chela_transport::text::error_line(code, &event, &redact);
-    let old = [event, line];
+    let main_of = |raw: &str| {
+        let event = error_message_shown(redact(raw), redactor);
+        let line = chela_transport::text::error_line(code, &event, &redact);
+        [event, line]
+    };
+    let old = main_of(raw);
     // What each sink writes: the event's message is scrubbed again, both are final-masked.
     let last = |i, t: &str| final_mask(&if i == 0 { s(t) } else { t.into() }).into_owned();
     let fits = |i: usize, t: &String| shows_no_more_runs(&last(i, t), &last(i, &old[i]), &marked);
@@ -12855,8 +12849,16 @@ fn error_texts(raw: &str, code: &str, redactor: Option<&Redactor>) -> [String; 2
             .filter(|s| !main_spans.iter().any(|m| m.range == s.range));
         let values = extra.map(|s| (full.get(s.range.clone()).unwrap_or(&full), s.label.as_str()));
         let place = |t: &String| chela_transport::scrub::mask_verbatim(t, values.clone().collect());
+        // chela#601: nor may it show what main masks when no joiner splits it.
+        let bare = main_of(&joined(raw)).map(|t| joined(&t));
+        let whole =
+            |i, t: &String| shows_no_more_runs(&joined(&last(i, t)), &last(i, &bare[i]), &marked);
         match [place(&old[0]), place(&old[1])] {
-            [Some(event), Some(line)] if fits(0, &event) && fits(1, &line) => [event, line],
+            [Some(event), Some(line)]
+                if fits(0, &event) && fits(1, &line) && whole(0, &event) && whole(1, &line) =>
+            {
+                [event, line]
+            }
             _ => {
                 let mark = "[REDACTED:unaligned]".to_string();
                 [mark.clone(), line_of(&mark)]
@@ -13044,16 +13046,12 @@ fn fail_aware(
     redactor: &chela_context::redactor::SecretRedactor,
 ) -> ExitCode {
     if output_format == OutputFormat::Text {
-        if let Some(renderer) = text_renderer {
-            // chela#541: the text the event carries (see `fail_turn`).
-            let [_, line] = error_texts(message, error_code, Some(redactor));
-            lock_renderer(renderer).render_error_line(&line);
-        } else {
+        // chela#541: the text the event carries (see `fail_turn`).
+        let [_, line] = error_texts(message, error_code, Some(redactor));
+        match text_renderer {
+            Some(renderer) => lock_renderer(renderer).render_error_line(&line),
             // TextRenderer not yet built (early error) — fall back to stderr
-            chela_transport::feprintln!(
-                "{}",
-                fail_aware_stderr_line(error_code, message, redactor)
-            );
+            None => chela_transport::feprintln!("{line}"),
         }
     }
     // Delivery outranks the reported outcome — same check as run_one_shot / run_interactive.
@@ -19893,7 +19891,7 @@ truncated-stream gap"
                 class("turn_failed", true),
             ),
             (
-                RuntimeError::credits_exhausted("p", "p/m", "d"),
+                RuntimeError::credits_exhausted("p", "p/m"),
                 class("credits_exhausted", false),
             ),
             (
@@ -27942,32 +27940,6 @@ mod t1202_tests {
         );
     }
 
-    /// chela#1378 fix r2 (S3): `fail_aware`'s early stderr fallback masks a registered
-    /// secret value (not only credential patterns) and leaves non-secret text unchanged.
-    #[test]
-    fn fail_aware_stderr_line_redacts_a_registered_secret_value() {
-        let redactor =
-            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::from([(
-                "MY_KEY".to_string(),
-                "QaSyntheticBlueCedar7174".to_string(),
-            )]));
-        let line = super::fail_aware_stderr_line(
-            "provider_error",
-            "HTTP 400 echo: QaSyntheticBlueCedar7174",
-            &redactor,
-        );
-        assert!(line.contains("[REDACTED:MY_KEY]"), "{line}");
-        assert!(!line.contains("QaSyntheticBlueCedar7174"), "{line}");
-        assert_eq!(
-            super::fail_aware_stderr_line(
-                "provider_error",
-                "HTTP 400 echo: QaOrdinaryBlueMaple7174",
-                &redactor,
-            ),
-            "❌ [provider_error] HTTP 400 echo: QaOrdinaryBlueMaple7174"
-        );
-    }
-
     /// chela#1378 fix r1 (F3): the final auth-failure hint redacts the provider error text
     /// and leaves a non-secret value unchanged.
     #[test]
@@ -30802,42 +30774,27 @@ mod k8_superset_tests {
     }
 
     /// PR #618 round 2 C1: the fixed words of `error_wording` drop the `:` after `password`, so
-    /// main's credit and early stderr text is masked before (and never takes) them. A key a
-    /// joiner splits stays masked on the credit event too (delta review A).
+    /// that text is masked before they go in.
     #[test]
-    fn p11_the_credit_and_early_stderr_sinks_keep_mains_masking() {
+    fn p11_the_fixed_words_do_not_unmask() {
         let redactor = keyed("unrelated-value-zz");
-        let tail = "q4_CeNwpcJYss9nP6r1LwdF6iDAYBdPfMGbJHB6anJUGH7PV1eGDU8EEHLEW2Z";
-        let split = format!(
-            "codex returned 402: bad github_pat_LdzwZKhu6ffqo05NOpOH\u{200d}{tail} ab\u{200d}cdefghij"
-        );
-        for (message, part) in [
-            (
-                "x returned 402 password: — Zq7vK9mP2xTabcdQQhJ8wRtY5nB",
-                "Zq7vK9",
-            ),
-            (split.as_str(), "q4_CeNwpcJYss9"),
-        ] {
-            let (event, line) = capture(&redactor, |emitter, renderer| {
-                super::report_interactive_billing_error(emitter, Some(renderer), message, None);
-            });
-            assert!(
-                event.contains("[REDACTED:") && !event.contains(part),
-                "{event}"
-            );
-            if part == "Zq7vK9" {
-                let want = "✗ [credits_exhausted] x returned 402 password: [REDACTED:auth-param]";
-                assert!(line.contains(want), "{line}");
-            }
-        }
         let message = "x returned 402 password: — Zq7vK9mP2xTabcdQQhJ8wRtY5nB";
-        let stderr = super::fail_aware_stderr_line("turn_failed", message, &redactor);
-        assert_eq!(
-            stderr,
-            "❌ [turn_failed] x returned 402 password: [REDACTED:auth-param]"
-        );
         for shown in super::error_texts(message, "turn_failed", Some(&redactor)) {
             assert!(!shown.contains("Zq7vK9"), "{shown}");
+        }
+    }
+
+    /// chela#601: a credit refusal shows chela's own text, so no text of a provider gets there.
+    #[test]
+    fn a_credit_refusal_shows_only_fixed_text() {
+        let error = chela_kernel::RuntimeError::credits_exhausted("codex", "gpt-x").to_string();
+        let redactor = keyed("unrelated-value-zz");
+        let (event, line) = capture(&redactor, |emitter, renderer| {
+            super::report_interactive_billing_error(emitter, Some(renderer), &error, None);
+        });
+        for shown in [event, line] {
+            assert!(shown.contains("(credit balance is too low)"), "{shown}");
+            assert!(!shown.contains("[REDACTED"), "{shown}");
         }
     }
 
@@ -30911,6 +30868,42 @@ mod k8_superset_tests {
                 "{shown}"
             );
         }
+    }
+
+    /// chela#601: on a fallback, a key a joiner splits is not shown on the event, where main showed
+    /// both of its parts; a joiner in other text changes nothing.
+    #[test]
+    fn p11_a_fallback_shows_no_key_a_joiner_splits() {
+        let redactor = keyed("unrelated-value-zz");
+        let texts = |tail: &str| {
+            let raw =
+                format!(r#"{HEAD_400}{{"message":"a"}} returned 1: {{"message":"b"}} note {tail}"#);
+            let before = GUARD.with(std::cell::Cell::get);
+            let texts = super::error_texts(&raw, "turn_error", Some(&redactor));
+            assert_eq!(GUARD.with(std::cell::Cell::get).1, before.1 + 1);
+            let old =
+                super::error_message_shown(redactor.redact_for_display(&raw), Some(&redactor));
+            (texts, old)
+        };
+        let tail = "q4_CeNwpcJYss9nP6r1LwdF6iDAYBdPfMGbJHB6anJUGH7PV1eGDU8EEHLEW2Z";
+        let mut main_showed = 0;
+        for joiner in ['\u{200c}', '\u{200d}'] {
+            for head in [
+                "sk-ant-api03-Zq7vK9mP2x",
+                "github_pat_LdzwZKhu6ffqo05NOpOH",
+                "sk-ant-api03",
+                "ghp_",
+            ] {
+                let (texts, old) = texts(&format!("{head}{joiner}{tail}"));
+                main_showed += usize::from(old.contains(tail));
+                for shown in texts {
+                    assert!(!shown.contains(&tail[..12]), "{head}: {shown}");
+                }
+            }
+        }
+        assert!(main_showed > 0, "no case that main showed");
+        let ([event, _], old) = texts("caf\u{200d}e");
+        assert_eq!(event, old);
     }
 
     /// Escaped copies of a registered value after a body that makes every sink fall back.

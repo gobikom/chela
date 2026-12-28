@@ -1414,8 +1414,8 @@ this one showed: when either would show any run of characters the old one did no
 old text, with the JSON-escaped spellings masked on it (the whole text masked as
 `[REDACTED:unaligned]` when a piece would still show); there the two can differ, as they
 did before (for example in invisible characters, or in what is masked next to one). The early
-stderr line (before the terminal is set up) and a credit refusal are not part of this: they show
-what they showed before, so a credential spelled with JSON escapes can still be read there. The text that retry and compaction
+stderr line (before the terminal is set up) shows the same text as the terminal line, and a
+credit refusal shows a fixed sentence of chela's own, with no text of the provider. The text that retry and compaction
 decisions read is the whole body in every case. A line longer than 4,000 characters (a very
 large body) is cut after redaction to its first 3,500 characters, a count of what was left out
 and its last 500 characters, and a provider status with no name (`529`) or an empty body reads
