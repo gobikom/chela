@@ -4,6 +4,9 @@
 //! Its own test binary: the session token is process-wide (`install_session_token`
 //! is first-install-wins), so the tests here serialise on one lock and reset it.
 
+#[cfg(target_os = "linux")]
+mod common;
+
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -224,6 +227,64 @@ fn interrupt_tears_down_a_running_bash_tree_within_6s_and_the_next_prompt_runs()
 #[test]
 fn interrupt_reaches_a_bash_tree_that_closed_its_own_pipes() {
     interrupt_a_bash_tree("exec >/dev/null 2>&1; ", 8000);
+}
+
+/// chela#632: a cancelled command that runs confined ends at once, as an unconfined one does, and
+/// its next step does not run. The first process of a pid namespace takes no SIGTERM without a
+/// handler, so the command itself was that process and outlived the whole grace.
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupt_ends_a_confined_command_at_once_and_its_next_step_does_not_run() {
+    let (_lock, token) = session_token();
+    if common::confined("true", serde_json::json!({})).is_none() {
+        return;
+    }
+    for exec in ["", "exec "] {
+        let next = PathBuf::from(format!("chela632-next-{}", std::process::id()));
+        let marker = format!("sleep {}", 9000 + std::process::id() % 1000);
+        // With `exec` the marker takes the place of the shell, and there is no next step.
+        let command = format!("{exec}{marker}; touch {}", next.display());
+        let canceller = {
+            let (token, marker) = (token.clone(), marker.clone());
+            std::thread::spawn(move || {
+                let start = Instant::now();
+                while !pgrep(&marker) && start.elapsed() < Duration::from_secs(20) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let running = pgrep(&marker).then(Instant::now);
+                token.cancel(); // always, so a failed start cannot hang the run
+                running
+            })
+        };
+        let output = common::confined_output(&command).expect("this host confined the first run");
+        let ended = Instant::now();
+        let running = canceller.join().expect("canceller");
+        token.reset();
+        let ran_next = std::fs::remove_file(&next).is_ok();
+        let waited = ended.duration_since(running.expect("the command never started"));
+        assert!(output.interrupted, "{output:?}");
+        assert!(!pgrep(&marker), "`{marker}` survived the interrupt");
+        assert!(!ran_next, "the step after the cancelled one ran");
+        assert!(waited < Duration::from_secs(4), "ended after {waited:?}");
+    }
+}
+
+/// chela#632: the shell that stays as the first process of the namespace passes the status on.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_confined_command_keeps_its_exit_status() {
+    let (_lock, _token) = session_token();
+    for (command, status) in [
+        ("true", None),
+        ("exit 7", Some("exit_code:7")),
+        ("kill -9 $$", Some("exit_code:137")),
+    ] {
+        let Some(output) = common::confined_output(command) else {
+            return;
+        };
+        let said = output.return_code_interpretation.as_deref();
+        assert_eq!(said, status, "{command}: {output:?}");
+    }
 }
 
 /// A provider that answers the headers and the first event, then goes silent

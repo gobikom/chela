@@ -63,10 +63,13 @@ impl Tui {
         exec_support::write_executable(
             &fake,
             format!(
-                "#!/bin/sh\ntrap '' HUP\nrole=session\n[ \"$1\" = tasks ] && role=panel\n\
+                "#!/bin/sh\ntrap '' HUP\nrole=session\n\
+                 case \"$*\" in *stubborn) trap \"echo term >> '{at}'/terms\" TERM;; esac\n\
+                 [ \"$1\" = tasks ] && role=panel\n\
                  case \"$*\" in *--approval-channel*refuse) exit 10;; *--approval-channel*) role=wired;; esac\n\
                  echo $$ > '{at}'/$role.new\nmv '{at}'/$role.new '{at}'/$role.pid\n\
                  [ \"$2\" = list ] && [ -e '{at}'/tasks ] && exec cat '{at}'/tasks\n\
+                 case \"$*\" in *stubborn) while :; do sleep 0.05; done;; esac\n\
                  exec sleep 60\n"
             ),
         );
@@ -400,6 +403,27 @@ fn an_ignored_hang_up_stays_ignored() {
     tui.signal(libc::SIGTERM);
     assert_eq!(tui.exit().signal(), Some(libc::SIGTERM));
     assert_gone(&[session]);
+}
+
+/// chela#632: a SIGKILL alone would leave the command chela runs without chela. A quit, and the
+/// signal that ends chela-tui, ask chela first: with a TERM, then with the one that means now.
+#[test]
+fn a_quit_and_a_term_ask_chela_twice_before_they_kill_it() {
+    for quit in [true, false] {
+        let mut tui = Tui::start_with("ask", false, &["--model", "stubborn"]);
+        let session = tui.pid("session");
+        if quit {
+            tui.send(b"\x03");
+        } else {
+            tui.signal(libc::SIGTERM);
+        }
+        let signal = (!quit).then_some(libc::SIGTERM);
+        assert_eq!(tui.exit().signal(), signal);
+        assert_gone(&[session]);
+        let terms = std::fs::read_to_string(tui.dir.join("terms")).unwrap();
+        assert_eq!(terms, "term\nterm\n", "quit: {quit}");
+        tui.assert_restored();
+    }
 }
 
 /// chela#471: the chela with the approval channel ends as the other does, and so does the one

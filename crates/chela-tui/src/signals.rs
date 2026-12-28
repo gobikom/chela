@@ -81,6 +81,26 @@ mod unix {
         }
     }
 
+    /// #632: ends the session's child. A SIGKILL alone leaves behind the command it runs, so
+    /// first a TERM, on which chela ends that command, and a second one, on which it does so
+    /// without waiting. `reaped` tries to reap the child, and says whether it is gone.
+    pub fn end(pid: i32, mut reaped: impl FnMut() -> bool) {
+        for signal in [libc::SIGTERM, libc::SIGTERM, libc::SIGKILL] {
+            if reaped() {
+                return; // the number may be another process now
+            }
+            // SAFETY: our child, which is not reaped yet.
+            unsafe { libc::kill(pid, signal) };
+            let limit = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < limit {
+                if reaped() {
+                    return;
+                }
+                std::thread::sleep(TICK);
+            }
+        }
+    }
+
     fn watch() {
         let signal = loop {
             match pending() {
@@ -91,10 +111,9 @@ mod unix {
         std::thread::sleep(GRACE); // the process is gone by now if the main thread got there
         if let Some(pid) = claim_session() {
             // SAFETY: our child, which nobody else reaps once it is claimed.
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-                libc::waitpid(pid, std::ptr::null_mut(), 0);
-            }
+            end(pid, || unsafe {
+                libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) != 0
+            });
         }
         // The panel's threads see the signal and reap their own.
         let end = Instant::now() + Duration::from_secs(1);
@@ -149,6 +168,7 @@ mod other {
     pub fn claim_session() -> Option<i32> {
         Some(0)
     }
+    pub fn end(_: i32, _: impl FnMut() -> bool) {}
     pub struct PanelChild;
     impl PanelChild {
         pub fn new() -> Self {

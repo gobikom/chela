@@ -517,6 +517,11 @@ exec "$__chela_unshare" --user --map-root-user --mount "$__chela_sh" -c "$__chel
 /// happens last. Every step is a builtin, so no other program starts with the model's
 /// `LD_*` set. A bad name or a failed export fails closed. SO#1603: `bash` when the root has
 /// it, else `sh`. No single quote in here: the confinement prelude embeds it as one.
+///
+/// chela#632: the kernel drops a SIGTERM for the first process of a pid namespace unless it
+/// has a handler. So there the shell stays, with one, and runs the command as its child: a
+/// cancelled command ends at once, and not after the grace with its next steps run meanwhile.
+/// Its exit ends every process of the namespace.
 const INNER_SCRIPT: &str = r#"set -euf
 __chela_ws="$1"
 __chela_program="$2"
@@ -547,12 +552,19 @@ unset CHELA_INNER_PATH
 cd "$__chela_ws"
 if [ "$__chela_no_login" = 1 ]; then
     case "$__chela_shell" in
-        */bash) exec "$__chela_shell" --noprofile --norc -c "$__chela_program" ;;
-        */zsh) exec "$__chela_shell" -f -c "$__chela_program" ;;
-        *) exec /bin/sh -c "$__chela_program" ;;
+        */bash) set -- "$__chela_shell" --noprofile --norc -c ;;
+        */zsh) set -- "$__chela_shell" -f -c ;;
+        *) set -- /bin/sh -c ;;
     esac
+else
+    set -- "$__chela_shell" -lc
 fi
-exec "$__chela_shell" -lc "$__chela_program"
+if [ $$ = 1 ]; then
+    trap "exit 143" TERM
+    "$@" "$__chela_program" || exit $?
+    exit 0
+fi
+exec "$@" "$__chela_program"
 "#;
 
 /// The script `sh -c` runs: the helper, then the body.
@@ -3251,7 +3263,7 @@ mod tests {
             .find("echo \"chela: bash is not in the sandbox root; this command runs under sh\" >&2")
             .expect("sh fallback note present");
         let exec_at = inner
-            .find("exec \"$__chela_shell\" -lc \"$__chela_program\"")
+            .find("exec \"$@\" \"$__chela_program\"")
             .expect("shell exec present");
         assert!(note_at < exec_at);
         let body = super::confinement_prelude();
@@ -3289,7 +3301,7 @@ mod tests {
         let resolve = inner.find("command -v bash").expect("resolve");
         let restore = inner.find("export \"$__chela_n=").expect("restore");
         let cd = inner.find("cd \"$__chela_ws\"").expect("cd workspace");
-        let exec = inner.find("exec \"$__chela_shell\"").expect("exec");
+        let exec = inner.find("\"$@\" \"$__chela_program\"").expect("exec");
         assert!(resolve < restore && restore < cd && cd < exec);
     }
 
