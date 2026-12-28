@@ -1179,7 +1179,8 @@ an irreversible request adds `tool`, `action`, `command`, `approvable` and eithe
 fixed list of fields of that one ledger row, each string through the redactor, and nothing
 else of the payload; a field that is missing or not text is `null`. `approvable` is what
 `tasks approve` itself would answer, so a command the redactor would change is shown changed,
-with `approvable: false` and no digest. A store without a
+with `approvable: false` and no digest. A request whose recorded human verdict is not an allow
+(a deny whose re-queue failed) also has `approvable: false` and no digest. A store without a
 ledger prints `no task ledger in <path>` on stderr: exit 0 for `list` (which also prints `no task ledger`
 on stdout in text mode, `[]` with `--json`), 1 for `show`.
 Any other failure (unreadable cwd, half-present ledger, a read or write error) exits non-zero
