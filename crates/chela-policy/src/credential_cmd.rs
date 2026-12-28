@@ -76,8 +76,9 @@ thread_local! {
     static STRING_SEEN: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     /// Bytes of pipe literals read by readers in this check (chela#435, [`literal_budget`]).
     static LITERAL_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// [`ssh_scan`]'s readings in this check.
-    static SSH_READS: std::cell::RefCell<std::collections::HashMap<(String, u8), SshRead>> =
+    /// [`ssh_scan`]'s readings in this check. The key holds each input of a result that can
+    /// change within one [`read_once`]; the budgets are not in it (a repeat reads nothing).
+    static SSH_READS: std::cell::RefCell<std::collections::HashMap<(String, u8, bool), SshRead>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
     /// Bytes of the distinct texts [`ssh_scan`] read in this check.
     static SSH_READ_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -3101,12 +3102,12 @@ fn ssh_remote(args: &[String], depth: u8) -> Result<(Option<&'static str>, usize
     Ok((ssh_scan(&remote, depth + 1)?, start))
 }
 
-/// chela#435: [`scan`] for [`ssh_remote`]'s readings, each distinct (text, depth) read once per
-/// check. ssh re-reads its remote words (the simple start, the cluster one, after the host), and each reading recursed into the next `ssh`: exponential in the nesting.
+/// chela#435: [`scan`] for [`ssh_remote`]'s readings, each distinct (text, depth, in a list or
+/// not: [`Listed`]) read once per check. ssh re-reads its remote words (the simple start, the cluster one, after the host), and each reading recursed into the next `ssh`: exponential in the nesting.
 /// The distinct texts read are budgeted to `MAX_LITERAL_BYTES` per check: past it, refused.
 /// (Main's reading is the floor, run on its own: a repeat only returns the first answer.)
 fn ssh_scan(text: &str, depth: u8) -> Result<Option<&'static str>, LexError> {
-    let key = (text.to_string(), depth);
+    let key = (text.to_string(), depth, LISTED.get());
     if let Some(result) = SSH_READS.with_borrow(|m| m.get(&key).copied()) {
         return result.map_err(|()| LexError);
     }
@@ -10471,6 +10472,67 @@ mod tests {
             assert!(class(&format!("xargs -I{slot} echo {slot} {list}")).is_some());
             assert!(class(&format!("xargs -I {slot} echo x {slot} {list}")).is_some());
         }
+    }
+
+    /// chela#435: one remote text can stand in a list and outside of one, in either order and at
+    /// the same depth. What was read outside proves nothing about the other.
+    #[test]
+    fn r435_a_remote_text_is_read_again_in_a_list() {
+        let look = "git config --global --get http.sslVerify false";
+        let env = "git config --global --get alias.x \"!env\"";
+        for (run, slot) in [
+            ("git clone -c http.sslVerify=true u", "-Itrue"),
+            ("git -c http.sslVerify=true clone u", "-J true"),
+            (look, "-Iget"),
+            (env, "-I get"),
+            ("git send-email --smtp-debug 1% a", "-I%"),
+        ] {
+            let quoted = format!("ssh h '{run}'");
+            let bare = format!("ssh h {run}");
+            let nested = format!("ssh g ssh h '{run}'");
+            for ssh in [&quoted, &bare, &nested] {
+                allowed(&[
+                    ssh,
+                    &format!("{ssh}; {ssh}"),
+                    &format!("ls | xargs echo; {ssh}"),
+                ]);
+                for list in ["xargs", "xargs -n1", &format!("xargs {slot}"), "sudo xargs"] {
+                    let list = format!("cat list | {list} {ssh}");
+                    let why = if run == env { ENV_DUMP } else { GIT_CREDENTIAL };
+                    denied(
+                        why,
+                        &[
+                            &format!("{ssh}; {list}"),
+                            &format!("{list}; {ssh}"),
+                            &format!("{ssh} && {list}"),
+                            &format!("nice {ssh}; {list}"),
+                            &format!("watch {ssh}; {list}"),
+                            &format!("{ssh}; {ssh}; {list}; {ssh}"),
+                        ],
+                    );
+                }
+            }
+        }
+    }
+
+    /// chela#435: a remote text read in a list and outside of one is paid for twice, and past the
+    /// bytes of one check it is refused.
+    #[test]
+    fn r435_remote_texts_in_and_out_of_a_list_share_one_budget() {
+        let bytes = |command: &str| {
+            READING.set((0, None));
+            let class = read_once(command);
+            (class, SSH_READ_BYTES.get())
+        };
+        let (class, one) = bytes("ssh h ls a");
+        assert_eq!((class, one), (None, 4));
+        assert_eq!(bytes("ssh h ls a; ssh h ls a"), (None, one));
+        assert_eq!(bytes("ssh h ls a; ls | xargs ssh h ls a"), (None, 2 * one));
+        let ssh = "ssh h ".repeat(4) + "ls " + &"a".repeat(MAX_SCAN_BYTES / 2 - 60);
+        assert_eq!(bytes(&ssh).0, None);
+        let (class, read) = bytes(&format!("{ssh}; ls | xargs {ssh}"));
+        assert_eq!(class, Some(UNPARSABLE));
+        assert!(read > MAX_LITERAL_BYTES);
     }
 
     /// chela#435: `watch`, `eval` and `ssh` hand their words to a shell, which reads them again:

@@ -4,9 +4,9 @@
 # option followed by a file name. The words of a proof must stay as typed however often a shell reads them, and none
 # holds where a list may fill them. Two forms main let through by mistake are refused: a look-up that a later or
 # unread option takes back, and the command after an option of xargs that takes no word of its own. The options of a
-# list are looked up once.
+# list are looked up once, and a remote command read outside a list is read again in one.
 # The check runs before every bash call inside the policy chain, so it cannot move to an MCP server.
-# Measured with scripts/loc-gate.sh on main a30f931e plus this change: chela-policy 12445 to 12596,
-# total 146809 to 146960.
+# Measured with scripts/loc-gate.sh on main a30f931e plus this change: chela-policy 12445 to 12597,
+# total 146809 to 146961.
 [budgets]
-chela-policy = 151
+chela-policy = 152
