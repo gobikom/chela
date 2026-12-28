@@ -104,6 +104,7 @@ GUARDED_FILES=(
   scripts/ci-test-parts.sh
   ci/test-ci-test-parts.sh
   ci/provision-toolchain.sh
+  ci/refuse-cargo-config.sh
   # B2-P0: the gate that keeps agent skill trees (.claude/, .codex/) out of the repo.
   ci/test-vendored-skills.sh
   # #164 c3.2: the toolchain pin itself, so a bump needs `ci-change`.

@@ -178,6 +178,17 @@ model cannot. The `policy_evaluated` event for such a refusal carries the class 
 agent-devops#1567, not a boundary: interpreter payloads, variable indirection and script files
 are out of scope (output redaction is chela#404, the ping-reply guard is soul-skills#476).
 
+*Purpose and limits of this check (owner decision 2026-12-28, chela#435).* It stops a model from
+printing a stored credential by accident or by the direct routes above, and says what to do
+instead. It reads the text of one command before it runs, so it is not a security boundary: the
+OS sandbox is the main barrier, and a credential that must stay unreadable has to be kept out of
+the session's reach there. Text that reaches a reader or a shell by an indirect route (temporary
+files, functions, aliases, process substitution, earlier commands and the like) is out of scope.
+Such a route is a documented limit, not a defect of this check, and is not closed one at a time.
+Known limits of the direct routes: of `xargs` and `parallel`, a replace string behind another
+launcher, `parallel`'s long or computed replacement strings and its header, table and separator
+options, two counts together, and a list several commands write in a group.
+
 ### 4.4 Display-only invariants (BUX-4, chela#567 #759)
 
 - **MILESTONE-PROVENANCE.** A milestone (`PR`, `test`, `lint`, `CI`) is set only by the
@@ -1079,7 +1090,9 @@ resume(session_id) -> session                           # reattach from SQLite s
     `tool_progress` for an id that already has a `tool_result`. `tool_result` stays the only
     complete output and is unchanged by the flag; the command's timeout, output cap,
     interrupt and process-group kill are the ones it has without the flag. Without the flag
-    no sink exists and the wire is unchanged. A line is shown once it has been seen in two
+    no sink exists and the wire is unchanged. `chela-tui` does not pass the flag itself (an older
+    chela refuses it and would not start); given it (`chela-tui --include-tool-progress`), it
+    shows the last line on its status strip while the tool runs and adds no row (chela#609). A line is shown once it has been seen in two
     snapshots, so the last line of a command that then goes quiet is not shown until more
     output arrives, and a command under about a second shows nothing; progress stops
     after the 256 KiB cap (a rolling window is a follow-up). A command that ends before the
