@@ -4,5 +4,7 @@
 # the running session, so they cannot move to an MCP server. The repository owner approved the
 # chela-tui parity plan on 2026-12-28, with no line limit for that plan. Measured with
 # scripts/loc-gate.sh before and after this change: chela 30351 to 30372.
+# The 21 lines come from unused room of chela-providers (13690 to 13669, 13597 measured; its base row
+# in loc-budget.toml is lowered), so the total cap stays at 147133.
 [budgets]
 chela = 21
