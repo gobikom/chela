@@ -95,16 +95,16 @@ The [review pass](docs/review-pass.md) page describes how to run a read-only rev
 - [docs/git-author.md](docs/git-author.md): Git commit author
 - [docs/mcp.md](docs/mcp.md): MCP servers
 - [docs/skills.md](docs/skills.md): Skills on/off and import
-- [docs/hooks.md](docs/hooks.md): Compaction hooks, state across compactions, goals and drift
-- [docs/sessions.md](docs/sessions.md): Sessions, working state, transcripts and resume
-- [docs/subagents.md](docs/subagents.md): What a subagent may use
-- [docs/tasks.md](docs/tasks.md): Task ledger and `chela tasks`
+- [docs/hooks.md](docs/hooks.md): Hooks, the ledger digest and what survives a compaction
+- [docs/sessions.md](docs/sessions.md): Session search
+- [docs/subagents.md](docs/subagents.md): What a subagent is launched with
+- [docs/tasks.md](docs/tasks.md): Task ledger view and ledger watch
 - [docs/orchestrate.md](docs/orchestrate.md): Orchestrator mode
-- [docs/orchestrate-acceptance.md](docs/orchestrate-acceptance.md): Orchestrator acceptance test
-- [docs/supervisor.md](docs/supervisor.md): Supervisor runs, supervised children, foreign Claude workers
-- [docs/mailbox.md](docs/mailbox.md): Session mailbox
-- [docs/headless.md](docs/headless.md): Worker result and exit codes
-- [docs/events.md](docs/events.md): Stream-JSON events
+- [docs/orchestrate-acceptance.md](docs/orchestrate-acceptance.md): Orchestrator: approved amendments and acceptance evidence
+- [docs/supervisor.md](docs/supervisor.md): Supervisor run and limits on supervised children
+- [docs/mailbox.md](docs/mailbox.md): Operator mailbox and ping-reply mailbox
+- [docs/headless.md](docs/headless.md): Worker result file and exit codes
+- [docs/events.md](docs/events.md): Event log (JSONL)
 - [docs/review-pass.md](docs/review-pass.md): Read-only review pass
 - [docs/development.md](docs/development.md): Repository layout, benchmark, testing
 - [docs/DESIGN.md](docs/DESIGN.md): Architecture and rationale
