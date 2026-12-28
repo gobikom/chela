@@ -3384,8 +3384,6 @@ pub struct ConversationRuntime<C, T> {
     /// step-advance auto-infer that keeps the AC counter moving when the
     /// model reports phases but never calls update_task_ac.
     last_report_step: Option<(String, u32)>,
-    /// The task state that the last rollback replaced by an earlier one.
-    rolled_back_task: Option<TaskState>,
     /// chela#560 (AC2): where the turn-start recall section sits in
     /// `system_prompt`, so a phase-transition recall can replace it in place
     /// instead of stacking sections. `None` until the first recall fires.
@@ -3640,7 +3638,6 @@ where
             plan_notes_held: Vec::new(),
             recent_assistant_prefixes: std::collections::VecDeque::new(),
             last_report_step: None,
-            rolled_back_task: None,
             recall_section_index: None,
             turn_base_len,
             pending_attachment_block: String::new(),
@@ -5071,9 +5068,14 @@ where
         }
     }
 
-    /// chela#609: the task of a failed turn, where the rollback brought back an earlier one.
-    pub fn take_rolled_back_task(&mut self) -> Option<TaskState> {
-        self.rolled_back_task.take()
+    /// chela#609: ends the live task without archiving it: the session keeps the state, but no
+    /// later prompt owns it. Its state, or `None` if it had ended before.
+    pub fn end_task(&mut self) -> Option<TaskState> {
+        let state = self.task_state.as_mut().filter(|state| !state.ended)?;
+        let task = state.clone();
+        state.ended = true;
+        self.sync_task_state_to_session();
+        Some(task)
     }
 
     /// chela#347: read-only view of the runtime task state.
@@ -5108,6 +5110,7 @@ where
             phase: TaskPhase::Executing,
             phase_step: None,
             phase_total: None,
+            ended: false,
         });
         self.delegation_info = Some(delegation.clone());
         // chela#554 review I1 (dev-glm): the delegation-armed task is a NEW
@@ -7232,9 +7235,10 @@ where
         // keep the armed values so archive_completed_task and the delegation
         // callback can still access them. Reverting to None would silently
         // drop the callback — the exact bug chela#346 fixed for the success path.
-        if snapshot.task_state.is_some() {
-            self.rolled_back_task =
-                std::mem::replace(&mut self.task_state, snapshot.task_state.clone());
+        // chela#609: likewise if the snapshot's task had ended.
+        let open = |task: &Option<TaskState>| task.as_ref().is_some_and(|state| !state.ended);
+        if open(&snapshot.task_state) || !open(&self.task_state) {
+            self.task_state = snapshot.task_state.clone();
         }
         if snapshot.delegation_info.is_some() {
             self.delegation_info = snapshot.delegation_info.clone();
@@ -19019,6 +19023,7 @@ for line in sys.stdin:
             phase: crate::TaskPhase::Executing,
             phase_step: None,
             phase_total: None,
+            ended: false,
         });
         // Same phase, step increased past task A's last step: nothing must be
         // inferred — ac3 here belongs to task B and no step of B completed.
@@ -20004,6 +20009,7 @@ for line in sys.stdin:
             phase,
             phase_step: None,
             phase_total: None,
+            ended: false,
         }
     }
 
@@ -22115,6 +22121,7 @@ INSTRUCTIONS:
                 phase: TaskPhase::Executing,
                 phase_step: None,
                 phase_total: None,
+                ended: false,
             };
             let mut observed = ConversationRuntime::new(
                 Session::new(),
@@ -23145,6 +23152,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 phase: TaskPhase::Done,
                 phase_step: Some(1),
                 phase_total: Some(1),
+                ended: false,
             });
             seen.borrow_mut().clear();
             runtime.run_turn("finish").expect("turn");
@@ -23715,6 +23723,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 phase: TaskPhase::Done,
                 phase_step: None,
                 phase_total: None,
+                ended: false,
             };
             session.task_state = Some(state.clone());
 
