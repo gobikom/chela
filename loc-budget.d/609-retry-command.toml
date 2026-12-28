@@ -4,7 +4,7 @@
 # The repository owner approved the chela-tui parity plan on 2026-12-28, with no line limit for that
 # plan. Measured with scripts/loc-gate.sh before and after this change:
 # chela 30481 to 30562, chela-kernel 23171 to 23179, chela-transport 12480 to 12482,
-# chela-tui 7383 to 7387, total 147503 to 147598.
+# chela-tui 7383 to 7387, total 147684 to 147779.
 [budgets]
 chela = 81
 chela-kernel = 8
