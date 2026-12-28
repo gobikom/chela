@@ -1446,7 +1446,6 @@ fn run_framed_loop(
         );
     }
     show_batches(orchestrate_runs.exit_notice());
-    show_batches(orchestrate_runs.poll());
     let code = end_session(
         &emitter,
         &session_dir,

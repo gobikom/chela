@@ -848,6 +848,9 @@ fn batch_notices(rx: &Receiver<Msg>, live: &mut events::Live, wait: Duration) {
                 batch_row(line);
                 live.batch_line(line);
             }
+        } else if event["type"] == "process_end" {
+            // It answered every command it ran.
+            live.batches.retain(|batch| batch != events::ASKED);
         }
     }
 }
@@ -1857,6 +1860,9 @@ fn send_line(app: &mut App, stdin: Option<&mut dyn Write>, line: &str) -> bool {
                 .and_then(|()| w.flush()),
         } {
             Ok(()) => {
+                if line.trim_start().starts_with("/orchestrate --") {
+                    app.live.batches.push(events::ASKED.into());
+                }
                 if app.live.input_events || app.awaiting_start.is_some() {
                     app.queue.sent(line);
                 } else if !app.live.started {

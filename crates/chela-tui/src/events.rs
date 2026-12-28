@@ -71,16 +71,26 @@ fn close_marks_partial(
 impl Live {
     /// Keeps `batches` by what chela answers (`orchestrate_repl.rs`).
     pub fn batch_line(&mut self, line: &str) {
-        if let Some(batch) = line.strip_prefix("[orchestrate] started batch ") {
-            let batch = batch.split(": ").next().unwrap_or(batch);
-            self.batches.push(crate::scrub::scrub(batch));
-        } else if let Some(said) = line.strip_prefix("[orchestrate] batch ") {
+        if let Some(said) = line.strip_prefix("[orchestrate] batch ") {
             let mut words = said.split(' ');
             let id = words.next();
             let ended = matches!(words.next(), Some("exited" | "killed"));
             if ended || said.contains(" is still running;") {
-                self.batches.retain(|batch| batch.split(' ').next() != id);
+                // The id may run again under another pid; an older chela names no pid here.
+                let told = |pid: &str| said.contains(pid) || !said.contains("(pid ");
+                self.batches.retain(|batch| {
+                    let (own, pid) = batch.split_once(' ').unwrap_or_default();
+                    Some(own) != id || !told(pid)
+                });
+                return;
             }
+        }
+        if let Some(asked) = self.batches.iter().position(|batch| batch == ASKED) {
+            self.batches.remove(asked);
+        }
+        if let Some(batch) = line.strip_prefix("[orchestrate] started batch ") {
+            let batch = batch.split(": ").next().unwrap_or(batch);
+            self.batches.push(crate::scrub::scrub(batch));
         }
     }
 
@@ -96,6 +106,9 @@ impl Live {
         cost_label(known.then_some(self.cost), self.cost_partial)
     }
 }
+
+/// In `Live::batches`: an `/orchestrate` that chela has not answered yet.
+pub const ASKED: &str = "of an unanswered /orchestrate";
 
 /// #467, #468: the most skills, or agents, read from a `process_start`.
 const START_LIST: usize = 200;

@@ -454,8 +454,10 @@ fn a_quit_and_a_term_ask_chela_twice_before_they_kill_it() {
 }
 
 /// A chela that started two batches, of which `b0` ended. At the end of its input it says that `b1`
-/// goes on (`runs`), or that `b2` does and nothing of `b1` (`half`), or nothing, or other lines
-/// without end (`flood`). In `ended` `b1` ended before.
+/// goes on (`runs`; `late`: only when it is told to end), or that it ended (`unseen`), or that `b2`
+/// goes on and nothing of `b1` (`half`), or nothing, or other lines without end (`flood`). In
+/// `ended` `b1` ended before, and in `again` a new `b1` was started before chela told of that. In
+/// `asked` a third batch was asked for and not answered; in `never` chela ends without running it.
 const BATCH: &str = r#"
 say() { printf '{"type":"command_reply","command":"orchestrate","lines":["[orchestrate] %s"]}\n' "$1"; }
 say 'started batch b0 (pid 76): 1 task'
@@ -464,8 +466,13 @@ case "$*" in *half) say 'started batch b2 (pid 78): 1 task';; esac
 say 'batch b1 is already stopping'
 say 'batch b0 exited 0 - done'
 case "$*" in *ended) say 'batch b1 killed by signal 9 - done';; esac
+case "$*" in *again) say 'started batch b1 (pid 79): 1 task'; say 'batch b1 exited 0 (pid 77) - done';; esac
+case "$*" in *asked|*never) say 'batch b1 exited 0 (pid 77) - done'; read -r line; echo > asked;; esac
 cat > /dev/null
 case "$*" in
+  *late) trap "say 'batch b1 (pid 77) is still running; late'; exit" TERM; while :; do sleep 0.05; done;;
+  *unseen) say 'batch b1 exited 0 (pid 77) - done';;
+  *never) echo '{"type":"process_end","exit_code":0}';;
   *runs) sleep 0.3; say 'batch b1 (pid 77) is still running; \u001b[31mstop \u202eit';;
   *half) say 'batch b2 (pid 78) is still running; stop it';;
   *flood) exec yes '{"type":"other"}';;
@@ -487,11 +494,33 @@ fn a_quit_tells_of_a_batch_that_goes_on() {
         (&["--model", "batch-mute"], &[mute]),
         (&["--model", "batch-flood"], &[mute]),
         (&["--model", "batch-ended"], &[]),
+        (
+            &["--model", "batch-late"],
+            &["b1 (pid 77) is still running; late"],
+        ),
+        (&["--model", "batch-unseen"], &[]),
+        (
+            &["--model", "batch-again"],
+            &["batch b1 (pid 79) may still be"],
+        ),
+        (
+            &["--model", "batch-asked"],
+            &["batch of an unanswered /orchestrate may still"],
+        ),
+        (&["--model", "batch-never"], &[]),
     ] {
         let program = may_hold_a_key("batch");
         let mut tui = Tui::start_program(program, "batch", false, args);
-        let ready = ["b0 exited", "b1 killed"][usize::from(said.is_empty())];
+        let ready = match args.last().copied().unwrap_or_default() {
+            "batch-ended" => "b1 killed",
+            "batch-again" | "batch-asked" | "batch-never" => "b1 exited",
+            _ => "b0 exited",
+        };
         until("the batch", || tui.wrote(ready));
+        if ready == "b1 exited" && !args.contains(&"batch-again") {
+            tui.send(b"/orchestrate --batch c.json\r");
+            until("the command", || tui.dir.join("work/asked").exists());
+        }
         tui.send(b"\x03");
         assert!(tui.exit().success(), "{args:?}");
         tui.assert_restored();

@@ -776,14 +776,8 @@ fn a_batch_is_told_of_when_it_ends_and_when_it_outlives_the_session() {
         Reply::text("ok")
     });
     let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
-    for id in ["quick", "slow"] {
-        let spec = json!({"agent": {"subagent_type": "rev", "description": id, "prompt": format!("{id} work")}});
-        let batch = json!({"batch_id": id, "tasks": [{"key": "a", "spec": spec}]});
-        let file = sandbox.path(&format!("ws/{id}.json"));
-        std::fs::write(&file, batch.to_string()).expect("batch");
-        let args = format!("--batch {}", file.display());
-        chat.frame(command_frame("orchestrate", &args));
-    }
+    let _quick = Batch::start(&mut chat, &sandbox, "quick");
+    let slow = Batch::start(&mut chat, &sandbox, "slow");
     chat.wait("the slow job", |c| c.has(Evidence::Request("slow work")));
     let ended = Evidence::Reply("orchestrate", "batch quick exited 0");
     let limit = Instant::now() + WAIT;
@@ -800,50 +794,94 @@ fn a_batch_is_told_of_when_it_ends_and_when_it_outlives_the_session() {
         .as_str()
         .is_some_and(|l| l.contains("batch slow (pid ") && l.contains("still running")));
     gate.open();
-    // The batch outlives the session, so the test stops it, with the command the notice gives.
+    // The command that the notice gives stops it.
     let stop = notice["lines"][0].as_str().expect("line");
-    let pid = stop.rsplit("-TERM -").next().expect("pid").trim();
-    let pid: u32 = pid.parse().expect("pid");
-    let kill = |signal: &str| {
-        let mut kill = Command::new("kill");
-        kill.args([signal, "--", &format!("-{pid}")]);
-        kill.stderr(Stdio::null()).status().expect("kill").success()
-    };
-    kill("-TERM");
-    let limit = Instant::now() + WAIT;
-    while kill("-0") {
-        assert!(Instant::now() < limit, "the batch still runs");
-        std::thread::sleep(Duration::from_millis(20));
+    assert!(stop.ends_with(&format!("kill -TERM -{}", slow.0)), "{stop}");
+}
+
+/// A batch of the test: it outlives the session, so it is stopped here, also when the test fails.
+struct Batch(i32);
+
+impl Batch {
+    fn start(chat: &mut Chat, sandbox: &Sandbox, id: &str) -> Self {
+        let spec = json!({"agent": {"subagent_type": "rev", "description": id, "prompt": format!("{id} work")}});
+        let batch = json!({"batch_id": id, "tasks": [{"key": "a", "spec": spec}]});
+        let file = sandbox.path(&format!("ws/{id}.json"));
+        std::fs::write(&file, batch.to_string()).expect("batch");
+        let args = format!("--batch {}", file.display());
+        match chat.kind {
+            Loop::Plain => chat.say(&format!("/orchestrate {args}")),
+            Loop::Framed => drop(chat.frame(command_frame("orchestrate", &args))),
+        }
+        let pid = |c: &Chat| {
+            let report = c.report();
+            let pid = report.split(&format!("started batch {id} (pid ")).nth(1)?;
+            pid.split(')').next()?.parse().ok()
+        };
+        chat.wait("the batch", |c| pid(c).is_some());
+        Self(pid(chat).expect("just seen"))
+    }
+
+    /// Chela may not have looked at it yet: then it stays a zombie.
+    fn ended(&self) -> bool {
+        let mut ps = Command::new("ps");
+        ps.args(["-o", "stat=", "-p", &self.0.to_string()]);
+        let stat = ps.output().expect("ps").stdout;
+        stat.is_empty() || stat.starts_with(b"Z")
     }
 }
 
-/// A batch that ended while nothing was typed is told of when the session ends.
+impl Drop for Batch {
+    fn drop(&mut self) {
+        let limit = Instant::now() + WAIT;
+        if !self.ended() {
+            // SAFETY: the process group of a batch this test started and that still runs.
+            unsafe { libc::kill(-self.0, libc::SIGTERM) };
+        }
+        while !self.ended() && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !self.ended() {
+            // SAFETY: as above.
+            unsafe { libc::kill(-self.0, libc::SIGKILL) };
+        }
+    }
+}
+
+/// The end of a session tells once of a batch that ended while nothing was typed, and of one that
+/// goes on: at the end of the input, and at `/exit`, which looks for ended batches before it runs.
 #[test]
 fn a_batch_that_ended_unseen_is_told_of_at_the_end() {
-    let sandbox = Sandbox::new();
-    write_agent(&sandbox);
-    let mock = Mock::start(|_, _| Reply::text("ok"));
-    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
-    let spec = json!({"agent": {"subagent_type": "rev", "description": "d", "prompt": "work"}});
-    let batch = json!({"batch_id": "quick", "tasks": [{"key": "a", "spec": spec}]});
-    let file = sandbox.path("ws/quick.json");
-    std::fs::write(&file, batch.to_string()).expect("batch");
-    let args = format!("--batch {}", file.display());
-    chat.frame(command_frame("orchestrate", &args));
-    let started = Evidence::Reply("orchestrate", "started batch quick (pid ");
-    chat.wait_evidence(started);
-    let report = chat.report();
-    let pid = report.split("started batch quick (pid ").nth(1);
-    let pid = pid.and_then(|p| p.split(')').next()).expect("pid");
-    // Chela has not looked at it yet, so it stays a zombie.
-    chat.wait("the end of the batch", |_| {
-        let ps = Command::new("ps").args(["-o", "stat=", "-p", pid]).output();
-        ps.expect("ps").stdout.starts_with(b"Z")
-    });
-    let events = chat.events.clone();
-    chat.finish();
-    let events = Value::from(events.lock().expect("events").clone()).to_string();
-    assert!(events.contains("batch quick exited 0"), "{events}");
+    for (kind, exit) in [
+        (Loop::Plain, false),
+        (Loop::Plain, true),
+        (Loop::Framed, false),
+    ] {
+        let sandbox = Sandbox::new();
+        write_agent(&sandbox);
+        let gate = Gate::default();
+        let held = gate.clone();
+        let mock = Mock::start(move |body, _| {
+            if body.contains("slow work") {
+                held.wait();
+            }
+            Reply::text("ok")
+        });
+        let mut chat = Chat::start(kind, &sandbox, &mock, &[]);
+        let _slow = Batch::start(&mut chat, &sandbox, "slow");
+        let quick = Batch::start(&mut chat, &sandbox, "quick");
+        chat.wait("the end of the batch", |_| quick.ended());
+        if exit {
+            chat.say("/exit");
+        }
+        let events = chat.events.clone();
+        chat.finish();
+        let events = Value::from(events.lock().expect("events").clone()).to_string();
+        for said in ["batch quick exited 0", "is still running"] {
+            assert_eq!(events.matches(said).count(), 1, "{kind:?} {said}: {events}");
+        }
+        gate.open();
+    }
 }
 
 /// The `code` of each `command_reply` for `command`, oldest first.
@@ -1198,11 +1236,21 @@ fn a_retry_resets_the_task_budget() {
         chat.wait_event("error", "task_budget_exhausted");
         chat.wait_turns(1);
         assert_eq!(mock.bodies().len(), 1);
+        if kind == Loop::Framed {
+            // One that has nothing to retry gives no budget.
+            chat.frame(json!({"type": "prompt", "text": "x", "skill": "none"}));
+            chat.frame(command_frame("retry", ""));
+            chat.wait_event("error", "refused before it ran");
+            chat.say("go on");
+            chat.wait_turns(2);
+            assert_eq!(mock.bodies().len(), 1, "{}", chat.report());
+        }
+        let turns = 1 + usize::from(kind == Loop::Framed);
         match kind {
             Loop::Plain => chat.say("/retry"),
             Loop::Framed => drop(chat.frame(command_frame("retry", ""))),
         }
-        chat.wait_turns(2);
+        chat.wait_turns(turns + 1);
         assert_eq!(mock.bodies().len(), 2, "{}", chat.report());
         chat.finish();
     }
