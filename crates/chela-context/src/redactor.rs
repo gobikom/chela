@@ -244,6 +244,21 @@ mod counted {
         }
     }
 
+    /// The least of up to five runs' bytes, done at the first under `bound`. The regex crate
+    /// lends its caches between threads, so a test beside this one can make a run build one
+    /// again (8 MB more, seen on CI). That only adds bytes, and not each time; work the
+    /// code itself does is there in every run.
+    pub(super) fn least_until(bound: usize, run: impl Fn() -> usize) -> usize {
+        let mut least = usize::MAX;
+        for _ in 0..5 {
+            least = least.min(run());
+            if least < bound {
+                break;
+            }
+        }
+        least
+    }
+
     pub(super) fn credential_spans(text: &str) -> Vec<Span> {
         MATCHER_PASSES.set(MATCHER_PASSES.get() + 1);
         chela_transport::scrub::credential_spans(text)
@@ -4818,8 +4833,9 @@ mod tests {
             };
             // Once first, so that what is built once per process is not counted.
             one_shot(64 * 1024);
-            let (small, large) = (one_shot(64 * 1024), one_shot(256 * 1024));
+            let small = (0..3).map(|_| one_shot(64 * 1024)).min().unwrap();
             assert!(small >= 64 * 1024, "{unit:?}: {small} bytes");
+            let large = counted::least_until(small * 6, || one_shot(256 * 1024));
             assert!(
                 large < small * 6,
                 "{unit:?}: 4x the text allocated {large} bytes against {small}"
@@ -6555,7 +6571,9 @@ mod p51_opener_tests {
         };
         // Once first, so that what is built once per process is not counted.
         work(1_000);
-        let (small, large) = (work(1_000), work(4_000));
+        let (mut small, mut large) = (work(1_000), work(4_000));
+        small[2] = small[2].min(work(1_000)[2]).min(work(1_000)[2]);
+        large[2] = counted::least_until(small[2] * 6, || work(4_000)[2]).min(large[2]);
         for (i, what) in ["cover ranges sorted or merged", "lookup steps", "bytes"]
             .into_iter()
             .enumerate()

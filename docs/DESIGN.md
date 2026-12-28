@@ -1090,7 +1090,9 @@ resume(session_id) -> session                           # reattach from SQLite s
     `tool_progress` for an id that already has a `tool_result`. `tool_result` stays the only
     complete output and is unchanged by the flag; the command's timeout, output cap,
     interrupt and process-group kill are the ones it has without the flag. Without the flag
-    no sink exists and the wire is unchanged. A line is shown once it has been seen in two
+    no sink exists and the wire is unchanged. `chela-tui` does not pass the flag itself (an older
+    chela refuses it and would not start); given it (`chela-tui --include-tool-progress`), it
+    shows the last line on its status strip while the tool runs and adds no row (chela#609). A line is shown once it has been seen in two
     snapshots, so the last line of a command that then goes quiet is not shown until more
     output arrives, and a command under about a second shows nothing; progress stops
     after the 256 KiB cap (a rolling window is a follow-up). A command that ends before the
