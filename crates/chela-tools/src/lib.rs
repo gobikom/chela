@@ -4312,8 +4312,8 @@ fn offered_name<'a>(kept: &str, offered: &[&'a str]) -> Option<&'a str> {
 
 /// chela#673: give a direct provider the tool calls of earlier `agent/` turns. The session
 /// holds such a turn as text alone ([`ConversationMessage::bridge_tools`] keeps the names),
-/// and a model that reads requests for work answered with text alone copies that, reporting
-/// work it never did. In the request only, each tool `offered` here becomes a call with an
+/// and a model reading requests for work answered with text alone was seen to copy that,
+/// reporting work it never did. In the request only, each tool `offered` here becomes a call with an
 /// empty input, paired with [`BRIDGE_CALL_NOT_RECORDED`], ahead of the turn's answer.
 fn restore_bridge_calls(messages: &mut Vec<ConversationMessage>, offered: &[&str]) {
     if messages.iter().all(|m| m.bridge_tools.is_empty()) {
