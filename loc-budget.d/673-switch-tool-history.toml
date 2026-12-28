@@ -1,0 +1,11 @@
+# Refs chela#673 (a model switched in after an agent/ model could claim tool work it never did):
+# the names of the tools a bridge turn called are kept on the saved message, and each direct
+# provider client states them as call and result pairs under the names it offers. The pairs live
+# in history that chela-context stores and counts, chela-kernel records and chela-tools sends, so
+# no MCP server can add them.
+# Measured with scripts/loc-gate.sh on main 25e2323f plus this change: chela-context 14253 to
+# 14313, chela-kernel 23166 to 23171 (inside its cap), chela-tools 28349 to 28414, total 146809
+# to 146939.
+[budgets]
+chela-context = 60
+chela-tools = 65

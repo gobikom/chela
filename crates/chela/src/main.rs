@@ -20261,6 +20261,7 @@ truncated-stream gap"
         let with = |blocks: Vec<ContentBlock>, ended| {
             let mut s = summary(ended, false);
             s.assistant_messages = vec![ConversationMessage {
+                bridge_tools: Vec::new(),
                 id: 1,
                 origin: chela_context::MessageOrigin::Prompt,
                 mail_ids: Vec::new(),
