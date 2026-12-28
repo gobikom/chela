@@ -19,10 +19,7 @@ pub(crate) fn tasks_arg(trimmed: &str, wake: bool) -> Option<&str> {
 fn word_arg<'a>(trimmed: &'a str, word: &str, wake: bool) -> Option<&'a str> {
     let rest = trimmed.strip_prefix(word)?;
     let word = rest.is_empty() || rest.starts_with(char::is_whitespace);
-    // One typed line: no line break of any kind (\r, \x0b, \x0c, U+0085, U+2028, U+2029).
-    let one_line = !trimmed
-        .chars()
-        .any(|c| c.is_control() && c != '\t' || matches!(c, '\u{2028}' | '\u{2029}'));
+    let one_line = chela_transport::session_spool::reader::one_typed_line(trimmed);
     (!wake && one_line && word).then(|| rest.trim())
 }
 

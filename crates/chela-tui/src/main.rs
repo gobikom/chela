@@ -52,7 +52,7 @@ usage: chela-tui [OPTIONS] [<chela options>]
   --plain              exec `chela --interactive` with the remaining arguments (no TUI);
                        the same happens when stdin or stdout is not a terminal
   --answer-approvals   answer chela's approval requests on this screen (Linux, macOS). In this mode
-                       /steer and the chela commands other than /model, /stop and skills are off, and
+                       /steer, /retry, /compact and /goal are off, and
                        commands run with --sandbox workspace-write unless you chose a sandbox or a policy
   --sara-am on|off     display-only U+0E33 -> U+0E4D U+0E32 (default on; Terminal.app fix)
   <chela options>      anything else goes to chela unchanged (for example --model X); -- also works.
@@ -102,12 +102,29 @@ const WIRED_ROWS: &[&str] = &[
     "  answer on the card: y allow, a allow for the session, e edit, n or d deny",
 ];
 
+/// The commands chela takes on the signed channel; none when it is not on.
+fn taken<'a>(wire: &Option<wire::Wire>, live: &'a events::Live) -> Option<&'a [String]> {
+    wire.is_some().then_some(&live.commands[..])
+}
+
+/// The commands chela announced; `None` while it has not started.
+fn announced(live: &events::Live) -> Option<&[String]> {
+    live.started.then_some(&live.commands[..])
+}
+
 /// What `/help` prints, as rows of at most `width` cells that break at spaces (the key
 /// column hangs), with the approvals row not advising `--sandbox` when one is already on.
-fn help_rows(boxed: bool, wired: bool, width: u16) -> Vec<String> {
+fn help_rows(boxed: bool, wired: Option<&[String]>, width: u16) -> Vec<String> {
     let (keys, rest) = HELP_ROWS.split_at(HELP_ROWS.len() - 5);
+    let (commands, approvals) = if wired.is_some() { WIRED_ROWS } else { rest }.split_at(2);
+    let also = wired.filter(|names| !names.is_empty());
+    let also = also.map(|names| format!("  /{}", names.join("   /")));
+    let wired = wired.is_some();
     keys.iter()
-        .chain(if wired { WIRED_ROWS } else { rest })
+        .chain(commands)
+        .copied()
+        .chain(also.as_deref())
+        .chain(approvals.iter().copied())
         .flat_map(|row| {
             let row = if boxed {
                 row.replace(APPROVALS_OPEN, APPROVALS_BOXED)
@@ -1376,9 +1393,11 @@ fn key_text(k: &KeyEvent) -> Option<String> {
 /// selected row; a plain Enter does only after Up or Down chose one, else it sends the
 /// draft as typed. Nothing is written to chela here.
 fn on_slash_key(k: KeyEvent, app: &mut App) -> bool {
-    let found = app
-        .slash
-        .open(app.input.text(), &app.live.skills, app.wire.is_some());
+    let found = app.slash.open(
+        app.input.text(),
+        &app.live.skills,
+        taken(&app.wire, &app.live),
+    );
     let at = app.slash.selected;
     let Some(item) = found.get(at) else {
         return false;
@@ -1795,7 +1814,7 @@ fn send_line(app: &mut App, stdin: Option<&mut dyn Write>, line: &str) -> bool {
         // #1076 M2: one buffer, newline included, so a failed write never leaves a
         // line without its end for the next line to join.
         Some(w) => match match &mut app.wire {
-            Some(wire) => wire::frame_for(line, &app.live.skills)
+            Some(wire) => wire::frame_for(line, &app.live.skills, announced(&app.live))
                 .and_then(|frame| wire.send(w, frame))
                 .map(|_| ()),
             None => w
@@ -1839,7 +1858,7 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
     }
     if is_local_help(&text) {
         let boxed = app.sandboxed || app.live.sandboxed;
-        let rows = help_rows(boxed, app.wire.is_some(), app.width)
+        let rows = help_rows(boxed, taken(&app.wire, &app.live), app.width)
             .into_iter()
             .map(|r| vec![Span::styled(r, events::dim())]);
         app.pending.extend(rows);
@@ -1880,7 +1899,9 @@ fn submit_framed(app: &mut App, stdin: Option<&mut dyn Write>, text: &str) {
         return; // chela refuses an empty prompt
     }
     if !send_line(app, stdin, text) {
-        if !app.closed && text.trim().strip_prefix('/').is_none_or(wire::offered) {
+        let name = text.trim().strip_prefix('/');
+        let has = |name| wire::offered(name, &app.live.commands);
+        if !app.closed && (!app.live.started || name.is_none_or(has)) {
             app.input.insert(text);
         }
         return;
@@ -1888,7 +1909,7 @@ fn submit_framed(app: &mut App, stdin: Option<&mut dyn Write>, text: &str) {
     for row in [queue::echo_row(text), vec![]] {
         legacy_row(app, row);
     }
-    let frame = wire::frame_for(text, &app.live.skills);
+    let frame = wire::frame_for(text, &app.live.skills, announced(&app.live));
     app.live.busy |= frame.is_ok_and(|frame| frame["type"] == "prompt");
 }
 
@@ -1959,9 +1980,11 @@ fn draw(f: &mut Frame, app: &mut App) {
     app.short_told &= short;
     let work = app.panel.is_some();
     app.slash.hidden = card || short || work;
-    let found = app
-        .slash
-        .open(app.input.text(), &app.live.skills, app.wire.is_some());
+    let found = app.slash.open(
+        app.input.text(),
+        &app.live.skills,
+        taken(&app.wire, &app.live),
+    );
     app.slash.shown = !found.is_empty();
     let (list_height, input_height) = match (card, work, app.slash.shown) {
         (true, ..) => (0, APPROVAL_CARD_HEIGHT),
@@ -11624,7 +11647,7 @@ mod startup_tests {
     #[test]
     fn help_rows_wrap_at_words_and_follow_the_sandbox() {
         for width in [80u16, 100, 120] {
-            let rows = help_rows(false, false, width);
+            let rows = help_rows(false, None, width);
             assert!(
                 rows.iter().all(|r| cells(r) <= usize::from(width)),
                 "{width}"
@@ -11659,10 +11682,10 @@ mod startup_tests {
                 "{width}: {rows:?}"
             );
         }
-        let open = help_rows(false, false, 120).join(" ");
+        let open = help_rows(false, None, 120).join(" ");
         let open: Vec<&str> = open.split_whitespace().collect();
         assert!(open.join(" ").contains("--sandbox workspace-write"));
-        let boxed = help_rows(true, false, 120).join(" ");
+        let boxed = help_rows(true, None, 120).join(" ");
         let boxed = boxed.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             !boxed.contains("--sandbox") && boxed.contains("--policy allow-all"),
@@ -12210,7 +12233,7 @@ mod wire_tests {
             app.input.take();
             app.input.insert("/");
             let skills = &app.live.skills;
-            let listed = app.slash.open("/", skills, app.wire.is_some());
+            let listed = app.slash.open("/", skills, taken(&app.wire, &app.live));
             // #545: a bare `/model` is refused with the channel on, so the list does not offer it.
             let note = ["switch or list models", "switch to the model you name"][usize::from(on)];
             assert_eq!(listed[0].note, note);
@@ -12224,6 +12247,53 @@ mod wire_tests {
             assert_eq!(rows.contains("answer on the card"), on, "{rows}");
             assert!(rows.contains("ctrl+c") && rows.contains("/model"), "{rows}");
         }
+    }
+
+    /// chela#609: with a chela that announces commands, they are sent, listed and named by
+    /// `/help`, and a refusal of chela itself is shown.
+    #[test]
+    fn announced_commands_are_sent_listed_and_shown() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = wired();
+        let names = ["status", "bg", "skills", "model", "tasks", "orchestrate"];
+        let all = [&names[..], &["\u{1b}[31mred", "deploy"]].concat();
+        feed(&mut app, json!({"type": "process_start", "commands": all}));
+        assert_eq!(app.live.commands, names, "only commands of the plain chat");
+        app.pending.clear();
+        for line in ["/status", "/model", "/tasks approve 1"] {
+            type_line(&mut app, line, &mut out);
+            assert!(app.input.is_empty() && !app.live.busy, "{line}");
+        }
+        let sent = frames(&out);
+        assert!(sent.iter().all(|(kind, _)| *kind == FrameKind::Command));
+        let sent: Vec<_> = sent.iter().map(|(_, f)| (&f["name"], &f["args"])).collect();
+        assert_eq!(
+            sent,
+            [
+                (&json!("status"), &json!("")),
+                (&json!("model"), &json!("")),
+                (&json!("tasks"), &json!("approve 1"))
+            ]
+        );
+        let why = "[tasks] this session runs with CLI restrictions";
+        feed(
+            &mut app,
+            json!({"type": "command_reply", "command": "tasks", "lines": [why]}),
+        );
+        assert!(text(&app).contains(why));
+        app.pending.clear();
+        type_line(&mut app, "/help", &mut out);
+        assert!(text(&app).contains("/orchestrate") && !text(&app).contains("/compact"));
+        type_line(&mut app, "/compact", &mut out);
+        assert!(text(&app).contains("/compact is not available"));
+        let listed = app.slash.open("/", &[], taken(&app.wire, &app.live));
+        assert_eq!(listed[0].note, "switch or list models");
+        assert_eq!(listed.len(), names.len() + 4);
+        assert_eq!(frames(&out).len(), 3);
+        // A chela that restarts without them: refused here again.
+        feed(&mut app, json!({"type": "process_start"}));
+        type_line(&mut app, "/status", &mut out);
+        assert_eq!(frames(&out).len(), 3);
     }
 
     /// Only keys write: text of the model that looks like a frame is a row, not an answer.
@@ -12434,6 +12504,19 @@ mod wire_tests {
             assert_eq!(app.input.take(), kept);
             assert!(app.live.busy, "the running turn goes on");
         }
+        // Until `process_start` it is not known what chela takes: said so, and the draft stays.
+        app.live.started = false;
+        for line in ["/status", "/model", "/model --list", "/tasks list"] {
+            app.pending.clear();
+            type_line(&mut app, line, &mut out);
+            assert!(text(&app).contains("chela is still starting"), "{line}");
+            assert_eq!(app.input.take(), line);
+        }
+        app.live.started = true;
+        app.live.commands = vec!["tasks".into()];
+        let long = format!("/tasks {}", "x".repeat(4097));
+        type_line(&mut app, &long, &mut out);
+        assert_eq!(app.input.take(), long);
         app.pending.clear();
         app.input.insert("left");
         key(&mut app, KeyCode::Enter, KeyModifiers::ALT, &mut out);

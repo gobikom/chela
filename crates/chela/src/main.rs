@@ -7434,6 +7434,7 @@ fn build_runtime_with_emitter(
                 options.approval_channel || options.approval_parent_tools.is_some(),
             )
         }),
+        commands: Vec::new(),
     };
     // A duplicate can be present without contributing any text of its own.
     let instructions = if layers

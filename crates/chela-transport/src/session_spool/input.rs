@@ -366,6 +366,8 @@ pub enum FrameKind {
     PlanDecision,
     /// chela#51: switch the active model between turns; answered by `model_switch_result`.
     SetModel,
+    /// chela#609: a chat command (`COMMAND_NAMES`); answered by `command_reply`.
+    Command,
     End,
     AttachHello,
 }
@@ -382,6 +384,7 @@ impl FrameKind {
             "share" => Self::Share,
             "plan_decision" => Self::PlanDecision,
             "set_model" => Self::SetModel,
+            "command" => Self::Command,
             "end" => Self::End,
             "attach_hello" => Self::AttachHello,
             _ => return None,
