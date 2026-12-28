@@ -1,3 +1,3 @@
-# chela#609 (chela-tui shows every kernel event, loc_bump): sixteen events that were drawn only as a bracketed name, and the plan snapshot, get a row, update the strip in place, or are silent by choice. It is the terminal client drawing its own rows, so it cannot move elsewhere. The repository owner approved the extra lines for this plan and this row is only what was measured. Measured with scripts/loc-gate.sh on origin/main 9de25c69 plus this change: chela-tui 6997 to 7187.
+# chela#609 (chela-tui shows every kernel event, loc_bump): sixteen events that were drawn only as a bracketed name, and the plan snapshot, get a row, update the strip in place, or are silent by choice. It is the terminal client drawing its own rows, so it cannot move elsewhere. The repository owner approved the extra lines for this plan and this row is only what was measured. Measured with scripts/loc-gate.sh on origin/main 6ada15a2 plus this change: chela-tui 6997 to 7230.
 [budgets]
-chela-tui = 190
+chela-tui = 233
