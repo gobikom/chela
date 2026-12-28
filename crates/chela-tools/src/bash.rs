@@ -5941,8 +5941,9 @@ mod tests {
     }
 
     /// chela#652: `monitor_start` obeys `CHELA_REQUIRE_CONFINEMENT` as `bash` does; an
-    /// unconfined start is refused before any spawn, so nothing is written.
-    #[cfg(unix)]
+    /// unconfined start is refused before any spawn, so nothing is written. Not on Linux:
+    /// there neither tool is refused unless confinement was requested.
+    #[cfg(all(unix, not(target_os = "linux")))]
     #[test]
     fn require_confinement_refuses_unconfined_monitor_start() {
         let _guard = crate::test_env_lock();

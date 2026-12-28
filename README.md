@@ -957,8 +957,10 @@ it, the call still runs unconfined, and every such call's tool result carries a
 model-visible note naming the reason (`chela: this command ran WITHOUT filesystem
 confinement: …`) while stderr warns, skipping a warning whose reason is the same as the
 previous one: `chela: WARNING tool call running WITHOUT filesystem confinement: …`. Set
-`CHELA_REQUIRE_CONFINEMENT` to refuse such calls, and such `monitor_start` calls, instead — a
-permission-denied error naming the reason, before the requested command is spawned. Parsed strict (chela#917):
+`CHELA_REQUIRE_CONFINEMENT` to refuse such calls instead — a permission-denied error naming
+the reason, before the requested command is spawned. On macOS and Windows it also refuses an
+unconfined `monitor_start`; on Linux, `monitor_start` without an operator preset does not ask
+for confinement, so it still runs. Parsed strict (chela#917):
 unset, or `0` / `false` / `no` / `off` (any case, surrounding whitespace ignored) proceeds
 unconfined; `1` / `true` / `yes` / `on` refuses; any other value — a typo included —
 also refuses (fail closed), naming the unrecognized value and the accepted spellings.
