@@ -10550,6 +10550,14 @@ mod tests {
                 ],
             );
         }
+        // A quote inside a word is gone when a second shell has read it.
+        for run in ["watch", "ssh h", "nice"] {
+            let mail = format!("{run} git send-email --smtp-debug \"1'a.patch'\"");
+            denied(GIT_CREDENTIAL, &[&mail]);
+        }
+        for c in "'\"\\!#$&()*;<>?[]^`{|} \t\n".chars() {
+            assert!(!as_typed(&format!("1{c}a")), "{c:?}");
+        }
     }
 
     /// chela#435: many words after the command a launcher runs are priced as the frozen reader
