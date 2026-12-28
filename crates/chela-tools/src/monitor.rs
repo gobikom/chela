@@ -901,6 +901,7 @@ impl MonitorSupervisor {
         // Same spawn path as `bash`: sandbox launcher (or `sh -lc`) + env hardening.
         let status = preset_sandbox_status(&cwd, preset);
         require_operator_confinement(preset, &status).map_err(|e| e.to_string())?;
+        crate::bash::require_confinement_gate(&status).map_err(|e| e.to_string())?;
         crate::bash::protect_gh_store(&cwd, &status).map_err(|e| e.to_string())?;
         // chela#899 3b.3b: the monitor's confined child gets the same one-socket grant as
         // `bash`, re-validated here (the process may have moved into the target server).

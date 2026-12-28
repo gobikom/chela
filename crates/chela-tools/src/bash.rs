@@ -824,18 +824,7 @@ pub(crate) fn execute_bash_with_gh(
     }
     let sandbox_status = sandbox_status_for_input(&input, &cwd, &config);
     require_operator_confinement(preset, &sandbox_status)?;
-    // chela#1008: nothing confines a command off Linux, so every call is unconfined
-    // whether or not it asked: one stderr warning, and CHELA_REQUIRE_CONFINEMENT refuses.
-    // (A preset that asked for confinement was refused just above.)
-    #[cfg(not(target_os = "linux"))]
-    if !sandbox_status.filesystem_active && off_linux_switch_applies() {
-        // macOS names its own cause (the probe verdict, else "not requested").
-        let reason = crate::sandbox::off_linux_unconfined_reason(
-            cfg!(target_os = "macos"),
-            sandbox_status.fallback_reason.as_deref(),
-        );
-        proceed_unconfined(reason)?;
-    }
+    require_confinement_gate(&sandbox_status)?;
 
     if input.run_in_background.unwrap_or(false) {
         return Err(io::Error::new(
@@ -1530,6 +1519,31 @@ fn off_linux_switch_applies() -> bool {
     return tests::OFF_LINUX_SWITCH.with(std::cell::Cell::get);
     #[cfg(not(test))]
     true
+}
+
+/// The `CHELA_REQUIRE_CONFINEMENT` gate for a model-chosen command, shared by `bash` and
+/// `monitor_start`: `Err` refuses a run that would be unconfined, before any spawn.
+pub(crate) fn require_confinement_gate(status: &SandboxStatus) -> io::Result<()> {
+    if status.filesystem_active {
+        return Ok(());
+    }
+    // chela#1008: nothing confines a command off Linux, so every call is unconfined
+    // whether or not it asked: one stderr warning, and CHELA_REQUIRE_CONFINEMENT refuses.
+    #[cfg(not(target_os = "linux"))]
+    if off_linux_switch_applies() {
+        // macOS names its own cause (the probe verdict, else "not requested").
+        let reason = crate::sandbox::off_linux_unconfined_reason(
+            cfg!(target_os = "macos"),
+            status.fallback_reason.as_deref(),
+        );
+        return proceed_unconfined(reason).map(drop);
+    }
+    if status.requested.enabled && status.requested.filesystem_mode != FilesystemIsolationMode::Off
+    {
+        let reason = status.fallback_reason.as_deref();
+        proceed_unconfined(reason.unwrap_or("filesystem confinement is unavailable"))?;
+    }
+    Ok(())
 }
 
 /// Consult `CHELA_REQUIRE_CONFINEMENT` for a run that will be unconfined: `Ok` with the
@@ -5923,6 +5937,32 @@ mod tests {
                 "{output:?}"
             );
         }
+        OFF_LINUX_SWITCH.with(|on| on.set(false));
+    }
+
+    /// chela#652: `monitor_start` obeys `CHELA_REQUIRE_CONFINEMENT` as `bash` does; an
+    /// unconfined start is refused before any spawn, so nothing is written. Not on Linux:
+    /// there neither tool is refused unless confinement was requested.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn require_confinement_refuses_unconfined_monitor_start() {
+        let _guard = crate::test_env_lock();
+        OFF_LINUX_SWITCH.with(|on| on.set(true));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("escaped");
+        let call: crate::monitor::MonitorStartInput = serde_json::from_value(serde_json::json!({
+            "command": format!("printf x > {}", file.display()),
+            "description": "test",
+        }))
+        .expect("input");
+        let reason = "chela#652: forced unavailable";
+        let reason = expected_reason(reason);
+        let _restore = RestoreEnvAndProbe::new(Some("1"), Some(reason));
+        let refused = crate::monitor::MonitorSupervisor::new()
+            .start(&call, None)
+            .expect_err("must refuse");
+        assert!(refused.contains("CHELA_REQUIRE_CONFINEMENT"), "{refused}");
+        assert!(!file.exists());
         OFF_LINUX_SWITCH.with(|on| on.set(false));
     }
 

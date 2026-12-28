@@ -1482,6 +1482,23 @@ write by `chela sessions`.
 
 ## Orchestrator mode and legacy couplings (I4)
 
+`orchestrate --no-commands` sets `CHELA_NO_COMMANDS` for its process tree. Each child keeps
+only the tools in `chela_tools::COMMAND_FREE_TOOLS`, after MCP names are added, and its
+executor refuses any other name; configured verify commands are dropped. It is an allow-list,
+so a new tool is denied until classified. `agent/` children are covered: `claude` runs with
+`--tools ""` and calls chela's executor. Foreign workers cannot be limited, so the
+combination is refused. The driver and each child also refuse a work folder that overlaps the
+chela home, `~/.chela`, `$CLAUDE_CONFIG_DIR` or `~/.claude`, or the target of a symlink
+directly in one of them (`protected_folder.rs`; driver exit 12, code
+`protected_work_folder`), because a job's files there would change what a later start
+runs. Any value of `CHELA_NO_COMMANDS`, even empty, means on.
+
+Every `claude` that chela's `agent/` provider or login check starts gets
+`--setting-sources user`: the work folder's `.claude/settings.json` and `settings.local.json`
+are never loaded, while the user's own sign-in and proxy settings still apply. A `claude`
+without the flag fails with a message to update it; it is never run without the flag. Foreign
+workers (`exec-claude`, named) are not changed by this.
+
 The guarded epic files contain no task-state, soul-orchestra, or ping-reply logic
 of their own. The `i4_no_legacy_coupling` test checks literal strings, including
 comments, in the ledger, mail, supervisor, worker, gate, execution-kind, and

@@ -60,6 +60,7 @@ pub fn claude_login() -> ClaudeLogin {
 /// stderr, and is killed when the timeout ends the wait.
 pub async fn claude_login_with(bin: &OsStr, timeout: Duration) -> ClaudeLogin {
     let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(crate::agent_sdk::USER_SETTINGS_ONLY);
     cmd.args(["auth", "status", "--json"]);
     for key in crate::agent_sdk::credential_env_keys_to_scrub() {
         cmd.env_remove(key);
@@ -156,10 +157,10 @@ mod tests {
         assert_eq!(ClaudeLogin::SignedOut.row(), (Some(false), "claude_cli"));
     }
 
-    /// The CLI is asked for exactly `auth status --json`.
+    /// The CLI is asked for exactly `auth status --json`, with user settings only.
     #[test]
     fn the_cli_is_asked_for_auth_status_json() {
-        let body = r#"[ "$*" = "auth status --json" ] && echo '{"loggedIn":true}' || echo '{"loggedIn":false}'"#;
+        let body = r#"[ "$*" = "--setting-sources user auth status --json" ] && echo '{"loggedIn":true}' || echo '{"loggedIn":false}'"#;
         assert_eq!(login("args", body), ClaudeLogin::SignedIn);
     }
 

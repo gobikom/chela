@@ -87,6 +87,14 @@ const EOF_EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 /// likely alive, so the full startup budget would only delay the error.
 const FAILED_INIT_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Every `claude` chela starts loads only the user's own settings: the work folder's
+/// `.claude/settings*.json` can name commands (`apiKeyHelper`) that run with no trust prompt.
+pub(crate) const USER_SETTINGS_ONLY: [&str; 2] = ["--setting-sources", "user"];
+
+/// A `claude` without that flag exits at once; chela never retries without it.
+const TOO_OLD: &str = "agent_sdk: this claude does not know --setting-sources, which chela \
+                       needs to keep the work folder's settings out; update Claude Code";
+
 /// chela#450: wait for the leader after its stdout closed, at most [`EOF_EXIT_GRACE`]; a
 /// child that outlives it is killed (its group too, when it has one) and reaped.
 async fn wait_after_eof(
@@ -123,7 +131,11 @@ async fn kill_tree(child: &mut tokio::process::Child, group: Option<&TrackedGrou
 /// lossily, so one invalid UTF-8 line neither ends the drain nor drops the next line —
 /// noting an auth signal and echoing the line through [`StderrLines`] (a multi-line private
 /// key withheld, every other line through [`sanitize_diag`]).
-async fn drain_stderr(stderr: impl tokio::io::AsyncRead + Unpin, flag: Arc<AtomicBool>) {
+async fn drain_stderr(
+    stderr: impl tokio::io::AsyncRead + Unpin,
+    flag: Arc<AtomicBool>,
+    too_old: Arc<AtomicBool>,
+) {
     let mut reader = BufReader::new(stderr);
     let mut buf = Vec::new();
     let mut lines = StderrLines::default();
@@ -135,6 +147,9 @@ async fn drain_stderr(stderr: impl tokio::io::AsyncRead + Unpin, flag: Arc<Atomi
                 let line = String::from_utf8_lossy(&buf);
                 if is_auth_signal(&line) {
                     flag.store(true, Ordering::Release);
+                }
+                if line.contains("unknown option '--setting-sources'") {
+                    too_old.store(true, Ordering::Release);
                 }
                 for out in lines.line(&line) {
                     // A checked write: `eprint!` panics on EPIPE/ENOSPC, which would end this
@@ -588,6 +603,7 @@ pub async fn stream(
         .arg("--input-format")
         .arg("stream-json")
         .arg("--verbose")
+        .args(USER_SETTINGS_ONLY)
         // bypassPermissions: let the subprocess execute tools without prompting.
         // Tools are enabled so claude can read/edit/bash autonomously — chela
         // delegates both LLM inference AND tool execution to the subprocess in
@@ -668,7 +684,7 @@ pub async fn stream(
         let stderr_had_auth = Arc::new(AtomicBool::new(false));
         let mut stderr_task = if let Some(stderr) = child.stderr.take() {
             let flag = Arc::clone(&stderr_had_auth);
-            Some(tokio::spawn(drain_stderr(stderr, flag)))
+            Some(tokio::spawn(drain_stderr(stderr, flag, Arc::default())))
         } else {
             None
         };
@@ -1018,6 +1034,7 @@ pub struct AgentSession {
     reader: BufReader<tokio::process::ChildStdout>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
     stderr_had_auth: Arc<AtomicBool>,
+    stderr_too_old: Arc<AtomicBool>,
     session_id: String,
     initialized: bool,
     /// chela#446: one budget for the whole init handshake (reads, writes, EOF drain).
@@ -1291,6 +1308,7 @@ impl AgentSession {
             .arg("stream-json")
             .arg("--verbose")
             .arg("--safe-mode")
+            .args(USER_SETTINGS_ONLY)
             .arg("--permission-mode")
             .arg("bypassPermissions")
             .arg("--strict-mcp-config")
@@ -1355,9 +1373,10 @@ impl AgentSession {
             .ok_or_else(|| RuntimeError::new("agent_sdk: no stdout handle"))?;
 
         let stderr_had_auth = Arc::new(AtomicBool::new(false));
+        let stderr_too_old = Arc::new(AtomicBool::new(false));
         let stderr_task = child.stderr.take().map(|stderr| {
-            let flag = Arc::clone(&stderr_had_auth);
-            tokio::spawn(drain_stderr(stderr, flag))
+            let flags = (Arc::clone(&stderr_had_auth), Arc::clone(&stderr_too_old));
+            tokio::spawn(drain_stderr(stderr, flags.0, flags.1))
         });
 
         Ok(Self {
@@ -1367,6 +1386,7 @@ impl AgentSession {
             reader: BufReader::new(stdout),
             stderr_task,
             stderr_had_auth,
+            stderr_too_old,
             session_id: String::new(),
             initialized: false,
             startup_deadline: STARTUP_DEADLINE,
@@ -1700,7 +1720,9 @@ impl AgentSession {
                 Ok(Ok(())) => {}
             }
         }
-        if err.is_auth_failure() || !self.stderr_had_auth.load(Ordering::Acquire) {
+        if self.stderr_too_old.load(Ordering::Acquire) {
+            RuntimeError::new(TOO_OLD)
+        } else if err.is_auth_failure() || !self.stderr_had_auth.load(Ordering::Acquire) {
             err
         } else {
             RuntimeError::auth(err.to_string())
@@ -2563,7 +2585,7 @@ mod tests {
     async fn sdk_stderr_drain_survives_invalid_utf8() {
         let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let input: &[u8] = b"bad \xc2\x9b \xed\xa0\x80 line\nNot logged in \xc2\xb7 run /login\n";
-        super::drain_stderr(input, flag.clone()).await;
+        super::drain_stderr(input, flag.clone(), std::sync::Arc::default()).await;
         assert!(flag.load(std::sync::atomic::Ordering::Acquire));
     }
 

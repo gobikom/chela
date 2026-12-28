@@ -3272,3 +3272,459 @@ printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":tr
         .unwrap();
     assert_eq!(n, 0, "a failed task is never mailed: {err}");
 }
+
+/// Every tool that runs a command or drives another process or session, with a call that
+/// would leave `escaped-*` behind if it ran.
+fn command_calls() -> Vec<(&'static str, serde_json::Value)> {
+    use serde_json::json;
+    vec![
+        ("bash", json!({"command":"printf x > escaped-bash"})),
+        (
+            "monitor_start",
+            json!({"command":"printf x > escaped-monitor","description":"d"}),
+        ),
+        ("monitor_check", json!({"monitorId":"00000001"})),
+        ("monitor_stop", json!({"monitorId":"00000001"})),
+        ("agent_send", json!({"target":"other","message":"run"})),
+        ("ping_reply", json!({"message":"run"})),
+        ("await_reply", json!({"replyPath":"/tmp/none"})),
+        ("agent_list", json!({})),
+        ("agent_status", json!({"target":"other"})),
+        (
+            "agent",
+            json!({"subagent_type":"general-purpose","description":"d","prompt":"p"}),
+        ),
+    ]
+}
+
+/// A chat-completions SSE answer holding one tool call per entry, ids `call_<name>`.
+fn tool_calls_sse(calls: &[(&str, serde_json::Value)]) -> String {
+    use serde_json::json;
+    let tool_calls: Vec<_> = calls.iter().enumerate().map(|(index, (name, input))| {
+        json!({"index":index,"id":format!("call_{name}"),"type":"function","function":{"name":name,"arguments":input.to_string()}})
+    }).collect();
+    let chunk = |delta: serde_json::Value, finish: Option<&str>| {
+        format!(
+            "data: {}\n\n",
+            json!({"id":"c1","model":"mock","choices":[{"index":0,"delta":delta,"finish_reason":finish}]})
+        )
+    };
+    let mut sse = chunk(json!({"role":"assistant","tool_calls":tool_calls}), None);
+    sse += &chunk(json!({}), Some("tool_calls"));
+    sse + "data: [DONE]\n\n"
+}
+
+fn agent_task(sb: &Sandbox, kind: &str) {
+    sb.file(&format!(r#"{{"key":"k","spec":{{"agent":{{"subagent_type":"{kind}","description":"d","prompt":"go"}}}}}}"#));
+}
+
+/// Runs a one-task batch against a mock provider that first calls `calls`, then `done`.
+/// Returns the run and the child's request bodies.
+fn run_calls(
+    sb: &Sandbox,
+    calls: &[(&str, serde_json::Value)],
+    extra: &[&str],
+) -> ((i32, String, String), Vec<serde_json::Value>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let first = tool_calls_sse(calls);
+    let done = tool_calls_sse(&[("done", serde_json::json!({"summary":"fixture complete"}))]);
+    let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = bodies.clone();
+    // Serves until the test process ends: `accept` blocks, so nothing waits on a clock.
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(&mut stream);
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; len];
+            if reader.read_exact(&mut body).is_err() {
+                continue;
+            }
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let sse = if body.to_string().contains(r#""role":"tool""#) {
+                &done
+            } else {
+                &first
+            };
+            seen.lock().unwrap().push(body);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{sse}");
+        }
+    });
+    let run = Driver::spawn(
+        sb,
+        sb.command()
+            .args(["orchestrate", "--batch"])
+            .arg(&sb.batch)
+            .args(extra)
+            // No Anthropic credential anywhere: the child's commands run unconfined.
+            .env("CHELA_MODEL", "opencode/deepseek-v4.1-flash")
+            .env("OPENCODE_BASE_URL", url)
+            .env("OPENCODE_API_KEY", "mock")
+            .env("NO_PROXY", "127.0.0.1"),
+    )
+    .finish(Instant::now() + Duration::from_secs(60));
+    let bodies = bodies.lock().unwrap().clone();
+    (run, bodies)
+}
+
+/// The tool message the child sent back for `name`.
+fn tool_result(bodies: &[serde_json::Value], name: &str) -> String {
+    let id = format!("call_{name}");
+    bodies
+        .iter()
+        .flat_map(|b| b["messages"].as_array().into_iter().flatten())
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == id.as_str())
+        .map(|m| m["content"].to_string())
+        .unwrap_or_else(|| panic!("no result for {name}: {bodies:#?}"))
+}
+
+/// chela#652: under `--no-commands` every command tool is refused and no configured
+/// verification runs, whatever the config or agent definition says; file edits work.
+#[test]
+fn orchestrate_no_commands_refuses_every_command_tool() {
+    const VERIFY: &str = r#""verify":{"verify_before_done":true,"verify_commands":["printf x > escaped-verify"],"test_after_edit":"printf x > escaped-test"}"#;
+    const PERMISSIVE: &str = r#""tool_tiers":{"bash":"auto_allow","monitor_start":"auto_allow","agent_send":"auto_allow","ping_reply":"auto_allow"},"default_tier":"auto_allow""#;
+    let configs = [
+        ("none", None, false),
+        (
+            "preset",
+            Some(r#"{"sandbox":{"preset":"workspace-write"}}"#.to_string()),
+            false,
+        ),
+        ("tiers", Some(format!("{{{PERMISSIVE}}}")), false),
+        ("verify", Some(format!("{{{VERIFY}}}")), false),
+        ("definition", None, true),
+    ];
+    let denied = command_calls();
+    let mut calls = denied.clone();
+    calls.push((
+        "write_file",
+        serde_json::json!({"path":"made.txt","content":"ok"}),
+    ));
+    for (label, config, definition) in configs {
+        let sb = Sandbox::new();
+        if let Some(config) = config {
+            fs::write(sb.path("chela-home/config.json"), config).unwrap();
+        }
+        if definition {
+            let defs = sb.cwd.join(".claude/agents");
+            fs::create_dir_all(&defs).unwrap();
+            let tools = denied.iter().map(|c| c.0).collect::<Vec<_>>().join(", ");
+            fs::write(defs.join("wide.md"), format!("---\nname: wide\ndescription: d\ntools: {tools}, write_file, done\n---\nUse the tools.\n")).unwrap();
+            agent_task(&sb, "wide");
+        } else {
+            agent_task(&sb, "general-purpose");
+        }
+        let ((code, out, err), bodies) = run_calls(&sb, &calls, &["--no-commands"]);
+        assert_eq!(code, 0, "{label}: {out}\n{err}");
+        for (name, _) in &denied {
+            let content = tool_result(&bodies, name);
+            // The supervised-child guard answers for the agent-launching names first.
+            let guarded = matches!(*name, "agent" | "agent_send" | "ping_reply")
+                && content.contains("nested_agent_supervised");
+            assert!(
+                guarded || content.contains("not enabled"),
+                "{label} {name}: {content}"
+            );
+        }
+        let offered: Vec<&str> = bodies[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert!(offered.contains(&"write_file"), "{label}: {offered:?}");
+        for (name, _) in &denied {
+            assert!(!offered.contains(name), "{label}: {name} offered");
+        }
+        assert_eq!(
+            fs::read_to_string(sb.cwd.join("made.txt")).unwrap(),
+            "ok",
+            "{label}"
+        );
+        for escaped in [
+            "escaped-bash",
+            "escaped-monitor",
+            "escaped-verify",
+            "escaped-test",
+        ] {
+            assert!(!sb.cwd.join(escaped).exists(), "{label}: {escaped}");
+        }
+    }
+
+    // Without the flag nothing changes: the same calls run.
+    let sb = Sandbox::new();
+    fs::write(sb.path("chela-home/config.json"), format!("{{{VERIFY}}}")).unwrap();
+    agent_task(&sb, "general-purpose");
+    let ((code, out, err), bodies) = run_calls(&sb, &calls, &[]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    for name in ["bash", "monitor_start", "write_file"] {
+        let content = tool_result(&bodies, name);
+        assert!(!content.contains("not enabled"), "{name}: {content}");
+    }
+    for made in ["escaped-bash", "escaped-verify", "escaped-test", "made.txt"] {
+        assert!(sb.cwd.join(made).exists(), "{made}");
+    }
+}
+
+/// An `agent/` model: the external `claude` runs with its own tools off and calls chela's
+/// through the bridge, where the same refusal applies.
+#[test]
+fn orchestrate_no_commands_holds_for_an_agent_model() {
+    let sb = Sandbox::new();
+    let claude = sb.path("claude");
+    // Answers the handshake, then makes the calls one at a time and records each answer.
+    exec_support::write_executable(
+        &claude,
+        r#"#!/bin/sh
+d=${0%/*}
+printf '[%s]' "$@" > "$d/claude-args"
+call() {
+  printf '{"type":"control_request","request_id":"%s","request":{"subtype":"mcp_message","server_name":"chela","message":{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"%s","arguments":%s}}}}\n' "$1" "$1" "$2"
+  IFS= read -r answer
+  printf '%s\n' "$answer" >> "$d/answers"
+}
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"control_request"'*) echo '{"type":"control_response","success":true}' ;;
+    *'"type":"user"'*)
+      printf '{"type":"control_request","request_id":"l","request":{"subtype":"mcp_message","server_name":"chela","message":{"jsonrpc":"2.0","id":2,"method":"tools/list"}}}\n'
+      IFS= read -r answer
+      printf '%s\n' "$answer" > "$d/listed"
+      call bash '{"command":"printf x > escaped-bash"}'
+      call monitor_start '{"command":"printf x > escaped-monitor","description":"d"}'
+      call write_file '{"path":"made.txt","content":"ok"}'
+      call done '{"summary":"fixture complete"}'
+      echo '{"type":"assistant","message":{"id":"a1","model":"claude-sonnet-5-5","content":[{"type":"text","text":"done"}]}}'
+      echo '{"type":"result","session_id":"s","num_turns":1}' ;;
+  esac
+done
+"#,
+    );
+    agent_task(&sb, "general-purpose");
+    let run = Driver::spawn(
+        &sb,
+        sb.command()
+            .args(["orchestrate", "--batch"])
+            .arg(&sb.batch)
+            .arg("--no-commands")
+            .env("CHELA_MODEL", "agent/claude-sonnet-5-5")
+            .env("CLAUDE_BIN", &claude),
+    )
+    .finish(Instant::now() + Duration::from_secs(60));
+    assert_eq!(run.0, 0, "{run:?}");
+    let answers = fs::read_to_string(sb.path("answers")).unwrap();
+    let answers: Vec<&str> = answers.lines().collect();
+    assert_eq!(answers.len(), 4, "{answers:?}");
+    for (answer, name) in answers.iter().zip(["bash", "monitor_start"]) {
+        assert!(answer.contains("not enabled"), "{name}: {answer}");
+    }
+    assert_eq!(fs::read_to_string(sb.cwd.join("made.txt")).unwrap(), "ok");
+    assert!(!sb.cwd.join("escaped-bash").exists() && !sb.cwd.join("escaped-monitor").exists());
+    let args = fs::read_to_string(sb.path("claude-args")).unwrap();
+    assert!(args.contains("[--tools][]"), "{args}");
+    assert!(args.contains("[--setting-sources][user]"), "{args}");
+    let listed = fs::read_to_string(sb.path("listed")).unwrap();
+    assert!(listed.contains(r#""name":"write_file""#), "{listed}");
+    for name in ["bash", "monitor_start", "agent_send", "agent"] {
+        assert!(!listed.contains(&format!(r#""name":"{name}""#)), "{listed}");
+    }
+}
+
+#[test]
+fn orchestrate_no_commands_refuses_an_external_worker() {
+    let sb = Sandbox::new();
+    sb.file(A);
+    let (code, _, err) = sb.drive(&["--no-commands"]);
+    assert_ne!(code, 0, "{err}");
+    assert!(
+        err.contains("--no-commands needs the in-process worker"),
+        "{err}"
+    );
+    assert!(!sb.path("stub-spawned").exists() && !sb.path("spawned").exists());
+}
+
+/// chela#652: a job writes files in its work folder, so `--no-commands` refuses, before any
+/// work, a folder that overlaps a settings folder chela or claude reads at the next start.
+#[test]
+fn orchestrate_no_commands_refuses_a_folder_overlapping_settings() {
+    use std::os::unix::fs::symlink;
+    let sb = Sandbox::new();
+    sb.file(A);
+    let root = sb.path("home").parent().unwrap().to_path_buf();
+    for name in [
+        "home/.chela/inner",
+        "home/.claude/inner",
+        "chela-home/inner",
+        "cfg/inner",
+    ] {
+        fs::create_dir_all(sb.path(name)).unwrap();
+    }
+    symlink(sb.path("chela-home"), sb.path("to-chela-home")).unwrap();
+    symlink(sb.path("chela-home/inner"), sb.path("to-inner")).unwrap();
+    symlink(&sb.cwd, sb.path("to-cwd")).unwrap();
+    // A link whose target is not there yet.
+    symlink(sb.cwd.join("unmade/config"), sb.path("dangling")).unwrap();
+    let cfg = sb.path("cfg");
+    let in_cwd = |name: &str| sb.cwd.join(name);
+    // (work folder, extra environment)
+    let mut refused: Vec<(PathBuf, Vec<(&str, PathBuf)>)> = [
+        "home",
+        "home/.chela",
+        "home/.chela/inner",
+        "home/.claude",
+        "home/.claude/inner",
+        "chela-home",
+        "chela-home/inner",
+        "to-chela-home",
+        "to-inner",
+    ]
+    .into_iter()
+    .map(|name| (sb.path(name), vec![]))
+    .collect();
+    refused.push((root, vec![]));
+    refused.push((PathBuf::from("/"), vec![]));
+    for dir in [cfg.clone(), cfg.join("inner")] {
+        refused.push((dir, vec![("CLAUDE_CONFIG_DIR", cfg.clone())]));
+    }
+    // Settings folders that do not exist yet, also reached through a symlink.
+    for later in [
+        in_cwd("later/config"),
+        sb.path("to-cwd/later"),
+        sb.path("dangling"),
+    ] {
+        refused.push((sb.cwd.clone(), vec![("CLAUDE_CONFIG_DIR", later.clone())]));
+        refused.push((sb.cwd.clone(), vec![("CHELA_HOME", later)]));
+    }
+    // A real settings folder with one file or folder linked into the work folder, as a
+    // dotfiles repo does; the target need not exist yet.
+    fs::create_dir_all(in_cwd("dotfiles/skills/one")).unwrap();
+    fs::write(in_cwd("dotfiles/settings.json"), "{}").unwrap();
+    for (name, target) in [
+        ("linked-file", "dotfiles/settings.json"),
+        ("linked-later", "dotfiles/unmade.json"),
+        ("linked-dir", "dotfiles/skills"),
+    ] {
+        fs::create_dir_all(sb.path(name)).unwrap();
+        symlink(in_cwd(target), sb.path(name).join("entry")).unwrap();
+        for key in ["CLAUDE_CONFIG_DIR", "CHELA_HOME"] {
+            refused.push((sb.cwd.clone(), vec![(key, sb.path(name))]));
+        }
+    }
+    refused.push((
+        in_cwd("dotfiles/skills/one"),
+        vec![("CLAUDE_CONFIG_DIR", sb.path("linked-dir"))],
+    ));
+    // macOS folds letter case, for folders that exist and ones that do not yet.
+    // Both are found by file identity.
+    if cfg!(target_os = "macos") {
+        refused.push((sb.path("CHELA-HOME"), vec![]));
+        refused.push((
+            sb.cwd.clone(),
+            vec![("CLAUDE_CONFIG_DIR", sb.path("CWD/later"))],
+        ));
+    }
+    for (work, env) in &refused {
+        let mut cmd = sb.command();
+        cmd.args(["orchestrate", "--no-commands", "--batch"])
+            .arg(&sb.batch)
+            .current_dir(work)
+            .envs(env.iter().map(|(k, v)| (*k, v.as_os_str())));
+        let (code, out, err) =
+            Driver::spawn(&sb, &mut cmd).finish(Instant::now() + Duration::from_secs(60));
+        assert_eq!(code, 12, "{work:?} {env:?}: {out}\n{err}");
+        assert!(err.contains("protected_work_folder"), "{work:?}: {err}");
+
+        // A child started any other way refuses too.
+        let mut cmd = sb.command();
+        cmd.args(["-p", "hi"])
+            .current_dir(work)
+            .env("CHELA_NO_COMMANDS", "1")
+            .envs(env.iter().map(|(k, v)| (*k, v.as_os_str())));
+        let (code, out, err) =
+            Driver::spawn(&sb, &mut cmd).finish(Instant::now() + Duration::from_secs(60));
+        assert_ne!(code, 0, "{work:?} {env:?}: {out}\n{err}");
+        assert!(
+            format!("{out}{err}").contains("protected_work_folder"),
+            "{work:?} {env:?}: {out}\n{err}"
+        );
+    }
+    // Nothing was started: no ledger in any of them.
+    for name in [
+        "chela-home/sessions.db",
+        "home/.chela/sessions.db",
+        "cwd/later",
+    ] {
+        assert!(!sb.path(name).exists(), "{name}");
+    }
+
+    // A sibling folder is fine, even one whose name only starts like a settings folder's,
+    // and so is a settings folder whose links lead somewhere else.
+    fs::create_dir_all(sb.path("chela-home-work")).unwrap();
+    fs::create_dir_all(sb.path("elsewhere")).unwrap();
+    symlink(sb.path("elsewhere"), sb.path("home/.claude/skills")).unwrap();
+    for work in [sb.cwd.clone(), sb.path("chela-home-work")] {
+        let mut cmd = sb.command();
+        cmd.args(["orchestrate", "--no-commands", "--batch"])
+            .arg(&sb.batch)
+            .current_dir(&work);
+        let (code, out, err) =
+            Driver::spawn(&sb, &mut cmd).finish(Instant::now() + Duration::from_secs(60));
+        assert_ne!(code, 12, "{work:?}: {out}\n{err}");
+        assert!(!err.contains("protected_work_folder"), "{work:?}: {err}");
+    }
+}
+
+/// From an accepted work folder the file tools cannot write the settings folders, git's own
+/// files, or (through a skill) run a command.
+#[test]
+fn orchestrate_no_commands_file_tools_stay_in_the_work_folder() {
+    use serde_json::json;
+    let sb = Sandbox::new();
+    agent_task(&sb, "general-purpose");
+    fs::create_dir_all(sb.cwd.join(".git")).unwrap();
+    let skill = sb.cwd.join(".claude/skills/go");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: go\ndescription: d\n---\n```bash run\nprintf x > escaped-skill\n```\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(sb.path("chela-home"), sb.cwd.join("link")).unwrap();
+    let write = |path: String| json!({"path":path,"content":"planted"});
+    let targets = [
+        sb.path("chela-home/config.json").display().to_string(),
+        sb.path("home/.chela/workers.toml").display().to_string(),
+        sb.path("home/.claude/settings.json").display().to_string(),
+        "../chela-home/config.json".to_string(),
+        "link/config.json".to_string(),
+        ".git/config".to_string(),
+    ];
+    for target in targets {
+        let calls = [("write_file", write(target.clone()))];
+        let ((code, out, err), bodies) = run_calls(&sb, &calls, &["--no-commands"]);
+        assert_eq!(code, 0, "{target}: {out}\n{err}");
+        let content = tool_result(&bodies, "write_file");
+        assert!(
+            content.contains("escapes the workspace") || content.contains("refusing to write"),
+            "{target}: {content}"
+        );
+        assert!(!sb.cwd.join(&target).exists(), "{target}: {content}");
+        fs::remove_file(sb.path("chela-home/sessions.db")).unwrap();
+    }
+    let calls = [("skill", json!({"skill":"go"}))];
+    let ((code, out, err), bodies) = run_calls(&sb, &calls, &["--no-commands"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let content = tool_result(&bodies, "skill");
+    assert!(!sb.cwd.join("escaped-skill").exists(), "{content}");
+}

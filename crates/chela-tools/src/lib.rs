@@ -107,6 +107,52 @@ pub struct ToolSpec {
     pub required_permission: PermissionMode,
 }
 
+/// Set by `chela orchestrate --no-commands` for its whole process tree; it only narrows.
+pub const NO_COMMANDS_ENV: &str = "CHELA_NO_COMMANDS";
+
+/// The only tools offered under [`NO_COMMANDS_ENV`]: none runs a command or drives another
+/// process or session. An allow-list, so a new tool and every `mcp__*` tool are denied.
+#[rustfmt::skip] // compact: LOC budget
+pub const COMMAND_FREE_TOOLS: &[&str] = &[
+    "read_file", "read_files", "edit_file", "write_file", "grep_search", "glob_search",
+    "http_fetch", "web_search", "x_search", "skill", "msg_send", "report_phase",
+    "set_task_goal", "update_task_ac", "task_phase", "get_goal", "set_goal",
+    "content_store", "content_peek", "content_load", "done",
+];
+#[cfg(test)]
+mod no_commands_tests {
+    /// chela#652: every tool is classified, so a new one is denied until someone decides.
+    #[test]
+    fn every_tool_is_command_free_or_listed_as_a_command_tool() {
+        const COMMAND: [&str; 9] = [
+            "bash",
+            "monitor_start",
+            "monitor_check",
+            "monitor_stop",
+            "agent_send",
+            "ping_reply",
+            "await_reply",
+            "agent_list",
+            "agent_status",
+        ];
+        for spec in super::chela_tool_specs() {
+            let free = super::COMMAND_FREE_TOOLS.contains(&spec.name.as_str());
+            let command = COMMAND.contains(&spec.name.as_str());
+            assert!(
+                free != command,
+                "classify `{}` for --no-commands",
+                spec.name
+            );
+        }
+        for name in COMMAND.iter().chain(&["agent", "wake_after"]) {
+            assert!(!super::COMMAND_FREE_TOOLS.contains(name), "{name}");
+        }
+        assert!(!super::COMMAND_FREE_TOOLS
+            .iter()
+            .any(|n| n.starts_with("mcp__")));
+    }
+}
+
 /// The v0 tools: five originals plus the chela#290 additions (`write_file`,
 /// `glob_search`, `http_fetch`).
 #[must_use]
@@ -3895,6 +3941,10 @@ impl chela_kernel::BridgeToolHandler for PolicyAwareBridge {
                     input_schema: def.input_schema.clone(),
                 });
             }
+        }
+        // Offer only what the executor will run.
+        if let Some(allowed) = &self.executor.allowed_tools {
+            tools.retain(|tool| allowed.contains(&tool.internal_name));
         }
         tools
     }
