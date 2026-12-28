@@ -2,7 +2,7 @@
 
 Benchmark harness (Plan A T4, design §8.1). Caps and isolation are enforced in code: required
 flags, no retries, disposable cred-scrubbed workdirs inside a bwrap sandbox (the OS-sandbox
-issue #3 is closed), a verify_cmd allowlist and 600 s stall detection. Tasks live in tasks/.
+issue #3 is closed), a verify_cmd allowlist and 600 s stall detection. No task files are shipped in this repository (see "Retired tasks"); `--tasks` names a directory of your own.
 
 **Verifiers.** `run.py` grades s3, b4 and f1 with the AST verifiers (tree-sitter, `verify_ast/`, design in
 `DESIGN-ast-verifiers.md`) and the other tasks with the regex verifiers in `verify/`.
@@ -112,6 +112,8 @@ and chela arms as equal on tool access. `test_fair_arm_tail_flags_are_pinned_per
 both flags, so a change shows up in review.
 
 ## Campaign
+
+The `bench/tasks/batch1` path below is an example: supply your own task directory.
 
 ```
 python3 bench/run.py --tasks bench/tasks/batch1 --harness claude-code,chela-native,chela-glm \

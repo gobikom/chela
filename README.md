@@ -25,7 +25,11 @@ A release carries one tarball per platform, `SHA256SUMS`, and a Sigstore bundle 
 
 1. **Download** the tarball for your platform and `SHA256SUMS` into one directory.
 2. **Check the checksum:** `shasum -a 256 -c --ignore-missing SHA256SUMS`.
-3. **Optionally verify the build provenance** (needs the [GitHub CLI](https://cli.github.com)): `gh attestation verify <tarball> -R gobikom/chela --signer-workflow gobikom/chela/.github/workflows/release.yml --source-ref refs/tags/v<version> --source-digest <tag-commit-sha> --deny-self-hosted-runners`.
+3. **Optionally verify the build provenance** (needs the [GitHub CLI](https://cli.github.com)):
+
+   ```sh
+   gh attestation verify <tarball> -R gobikom/chela --signer-workflow gobikom/chela/.github/workflows/release.yml --source-ref refs/tags/v<version> --source-digest <tag-commit-sha> --deny-self-hosted-runners
+   ```
 
    It proves the tarball was built by this repository's `release.yml` workflow, on a GitHub-hosted runner, from that tag and that exact commit.
 
@@ -55,30 +59,37 @@ The default model is `gpt-5.5`, which needs `OPENAI_API_KEY`. To use another pro
 
 ```sh
 chela doctor             # what is signed in, which model, what to do next
-chela                    # start a chat in this folder
-chela -p "<task>"        # run one task and exit
+chela --sandbox workspace-write               # start a chat, commands confined
+chela -p "<task>" --sandbox workspace-write   # run one task and exit, commands confined
 chela help               # short help; chela help <topic> for one section
 ```
 
-In a terminal, `chela` opens the terminal UI when `chela-tui` is installed next to it, and a plain prompt otherwise. A chat that finds a credential runs commands in a `workspace-write` sandbox, unless you set a sandbox, policy, GitHub token file or tmux socket yourself, or the sandbox cannot start. It says so when it starts. Details: [Starting a chat](docs/interactive.md#starting-a-chat).
+A terminal chat does not need the flag when chela finds a sign-in or an Anthropic key: the sandbox is then on by default.
+
+**Which keys turn the default sandbox on.** Only these: a sign-in file from `chela login`, Claude Code or Codex CLI, or `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN`. With only another provider's key, such as `OPENAI_API_KEY` for the default model, chela runs as `--policy allow-all`: **commands run unasked and unconfined.**
+
+In a terminal, `chela` opens the terminal UI when `chela-tui` is installed next to it, and a plain prompt otherwise. The default sandbox is also left off when you set a sandbox, policy, GitHub token file or tmux socket yourself, or when it cannot start. Details: [Starting a chat](docs/interactive.md#starting-a-chat).
 
 ## Security limits
 
 Read these before you give chela access to anything you care about. The linked page states each limit in full.
 
 - **Sandbox** ([sandbox](docs/sandbox.md)):
+  - With only a key such as `OPENAI_API_KEY` and no sandbox or policy set, commands run unasked and unconfined.
   - The default sandbox is for terminal chats only, not `-p`, `orchestrate` or the supervisor.
+  - With a sign-in or Anthropic key, `-p` refuses commands unless you pass `--sandbox workspace-write` or `read-only`. With only another provider's key it runs them unconfined.
+  - On Linux, commands under the sandbox presets keep network access.
   - Operator verify commands run outside the sandbox.
   - On Windows nothing confines commands.
   - With `--policy allow-all` commands are unconfined unless you ask for a sandbox.
-  - If confinement is unavailable and no `--sandbox` preset asked for it, a command runs unconfined.
+  - A preset is `--sandbox` or `sandbox.preset` set to `read-only` or `workspace-write`. With no preset, a command that cannot be confined runs unconfined.
   - In a linked git worktree, confined commands can read the repository's whole common git dir.
   - The agent can read a GitHub token you grant it.
   - The refusal of pushes to `main`/`master` reads command text and can be missed. Protect branches on the server.
 - **tmux** ([tmux access](docs/sandbox.md#tmux-access-in-confined-bash-opt-in-high-risk)): a tmux socket you grant with `--allow-tmux` or `sandbox.tmux` is a full escape hatch. Commands run on the host, outside the sandbox.
 - **Approvals** ([approvals](docs/approvals.md)): hooks, MCP servers and verification commands run outside the sandbox, as your user. Under `--policy allow-all` the approval channel is not a security boundary.
-- **MCP servers** ([MCP](docs/mcp.md)): child processes get no server unless it is marked `allow_in_children`; your own session starts every server it selects. Images returned by MCP tools are not redacted.
-- **Supervised children** ([supervisor](docs/supervisor.md#irreversible-actions-in-supervised-children)): the gate on irreversible actions checks command text. It is not a shell sandbox, has known gaps, and does not cover `exec-claude` workers, which run unconfined with every tool allowed.
+- **MCP servers** ([MCP](docs/mcp.md)): chela's child processes get a chela-configured server only if it is marked `allow_in_children`; your own session starts every server it selects. chela does not limit the servers an `exec-claude` worker loads from Claude's own settings. Images returned by MCP tools are not redacted.
+- **Supervised children** ([supervisor](docs/supervisor.md#irreversible-actions-in-supervised-children)): the gate on irreversible actions covers only supervised children's commands: not ordinary sessions, non-command tools or foreign workers. `exec-claude` workers run unconfined with every tool allowed. The gate checks command text, is not a shell sandbox, and has more gaps than these: read the linked list.
 - **Orchestrator** ([orchestrate](docs/orchestrate.md)): `--no-commands` does not stop your hooks or `allow_in_children` MCP servers, or `--mail-to`. A job can still write files that you or your tools later run, and send data over the network.
 - **Hooks** ([hooks](docs/hooks.md)): what a `PostCompact` hook prints becomes part of the conversation, is sent to the model and is saved. Do not print secrets.
 

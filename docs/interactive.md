@@ -4,6 +4,10 @@
 
 In a terminal, `chela` with no arguments opens the terminal UI when `chela-tui` is installed next to it, and the plain prompt (the same as `chela --interactive`) otherwise. `chela --model <name>` (or `--cwd`, `--sandbox`, `--policy`, each with a value) with no task starts the same chat. Run `chela doctor` first if you are not sure you are signed in.
 
+Here a credential means one of these: a sign-in file from `chela login` (any provider), Claude Code or Codex CLI, or a non-empty `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`. No other key counts, `OPENAI_API_KEY` included (see [Sandbox configuration](sandbox.md#sandbox-configuration) for the files).
+
+With no credential, a run that is given no `--policy` uses `allow-all`: **commands run unasked and, without `--sandbox`, unconfined.** That is the case for a reader who has only set `OPENAI_API_KEY` for the default model. Start with `chela --sandbox workspace-write` to confine them.
+
 A chat that finds a credential and is given no `--sandbox`, `--policy`, `sandbox.preset` or other sandbox grant runs its commands under `--sandbox workspace-write` by default and says so once when it starts (see [Sandbox configuration](sandbox.md#sandbox-configuration)).
 
 When a credential is present and no sandbox is active, the policy refuses commands (`bash`) for the whole session. A chat says so once when it starts and names the option that turns them on (`--sandbox workspace-write`), or, when the default sandbox could not start, the reason.
