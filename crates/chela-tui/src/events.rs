@@ -69,6 +69,17 @@ fn close_marks_partial(
 }
 
 impl Live {
+    /// Keeps `batches` by what chela answers (`orchestrate_repl.rs`).
+    fn batch_line(&mut self, line: &str) {
+        if let Some(batch) = line.strip_prefix("[orchestrate] started batch ") {
+            let batch = batch.split(": ").next().unwrap_or(batch);
+            self.batches.push(crate::scrub::scrub(batch));
+        } else if let Some(ended) = line.strip_prefix("[orchestrate] batch ") {
+            self.batches
+                .retain(|batch| ended.split(' ').next() != batch.split(' ').next());
+        }
+    }
+
     /// Busy goes back to what chela still does.
     fn settle(&mut self) {
         self.busy = self.turn_open || !self.compacts.is_empty();
@@ -235,6 +246,8 @@ pub struct Live {
     turn_open: bool,
     /// The ids of the `/compact` frames chela has not answered yet: it works until it has.
     pub compacts: Vec<String>,
+    /// The batches `/orchestrate` started that chela has not said the end of: `ID (pid N)`.
+    pub batches: Vec<String>,
     /// A diff `tool_result` collapsed below 100 cols (AC-649-J): the full styled
     /// lines, ready to append via ctrl+o. Inline-viewport rows are write-once —
     /// `insert_before` cannot edit an already-flushed row — so "expand" means
@@ -1100,8 +1113,11 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 live.settle();
             }
             let lines = v["lines"].as_array().into_iter().flatten();
+            let lines = lines.filter_map(|l| l.as_str());
+            if v["command"] == "orchestrate" {
+                lines.clone().for_each(|line| live.batch_line(line));
+            }
             lines
-                .filter_map(|l| l.as_str())
                 .map(|l| vec![s(crate::scrub::scrub(&sanitize(l.to_string())), dim())])
                 .collect()
         }

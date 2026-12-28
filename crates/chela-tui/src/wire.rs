@@ -17,8 +17,10 @@ const NOT_HERE: &str =
     "is not available while approvals are answered here; restart without --answer-approvals";
 
 #[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
-use chela_transport::session_spool::reader::command_args_ok;
+use chela_transport::session_spool::reader::{command_args_ok, COMMAND_NAMES};
 /// No session has the channel on another system.
+#[cfg(not(any(target_os = "linux", target_os = "macos", all(test, unix))))]
+const COMMAND_NAMES: [&str; 0] = [];
 #[cfg(not(any(target_os = "linux", target_os = "macos", all(test, unix))))]
 fn command_args_ok(_: &str) -> bool {
     false
@@ -174,6 +176,11 @@ pub fn offered(name: &str, commands: &[String]) -> bool {
         || !MORE.contains(&&*lower) && !slash::COMMANDS.iter().any(|(command, _)| *command == lower)
 }
 
+/// Whether a chela of this version takes `/name`: before `process_start` it may still announce it.
+pub fn may_come(name: &str) -> bool {
+    COMMAND_NAMES.contains(&name)
+}
+
 /// The frame for one line the user sent, or why there is none. `STOP` and `/stop` cancel, as in
 /// the plain chat; another chela command has a frame when chela announced it (`commands`,
 /// chela#609; `None` before `process_start`). A draft of several lines is a prompt.
@@ -187,13 +194,18 @@ pub fn frame_for(text: &str, skills: &[Listed], commands: Option<&[String]>) -> 
         word.split_once(char::is_whitespace).unwrap_or((word, ""))
     });
     let rest = rest.trim();
-    let named = !rest.is_empty() && !rest.starts_with('-') && rest.len() <= 128;
-    if name == "model" && named && !rest.contains(char::is_control) {
+    // The part before `rest` too: a pasted line break there is no typed command either.
+    let one_line = command_args_ok(rest) && command_args_ok(&line[..line.len() - rest.len()]);
+    if name == "model" && !rest.is_empty() && !rest.starts_with('-') {
+        if !one_line || rest.len() > 128 || rest.contains('\t') {
+            let why = "/model takes one name of at most 128 bytes, without control characters";
+            return Err(Error::other(why));
+        }
         return Ok(json!({"type": "set_model", "model": rest}));
     }
     let starting = commands.is_none();
     let commands = commands.unwrap_or_default();
-    if word.is_some() && starting && (name == "model" || !offered(name, commands)) {
+    if starting && may_come(name) {
         let why = format!("chela is still starting; send /{name} again when it has started");
         return Err(Error::other(why));
     }
@@ -211,8 +223,7 @@ pub fn frame_for(text: &str, skills: &[Listed], commands: Option<&[String]>) -> 
         return Err(Error::other(format!("/{name} takes no argument")));
     }
     if word.is_some() && announced {
-        // The part before `rest` too: a pasted line break there is no typed command either.
-        if !command_args_ok(rest) || !command_args_ok(&line[..line.len() - rest.len()]) {
+        if !one_line {
             let why = "takes one line of at most 4096 bytes, without control characters";
             return Err(Error::other(format!("/{name} {why}")));
         }
@@ -309,16 +320,49 @@ mod tests {
         for line in ["/", "/ x", "/queue", "/Proactive on", "/proposals"] {
             assert!(frame(line).unwrap_err().ends_with(NOT_HERE), "{line}");
         }
-        let long = format!("/model {}", "m".repeat(129));
-        for bad in [
-            "/model",
-            "/model --list",
-            "/model -x",
-            "/model a\u{7}b",
-            &long,
-        ] {
+        for bad in ["/model", "/model --list", "/model -x"] {
             assert!(frame(bad).unwrap_err().contains("model name"), "{bad:?}");
         }
+        let long = format!("/model {}", "m".repeat(129));
+        let breaks = ['\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'];
+        let pasted = breaks.map(|c| [format!("/model{c}opus"), format!("/model a{c}b")]);
+        let other = ["/model a\u{7}b".into(), "/model a\tb".into(), long];
+        for bad in pasted.iter().flatten().chain(&other) {
+            let why = frame(bad).unwrap_err();
+            assert!(
+                why.contains("one name of at most 128 bytes"),
+                "{bad:?}: {why}"
+            );
+        }
+    }
+
+    /// Before `process_start` only a command chela may announce is worth sending again.
+    #[test]
+    fn before_the_start_only_what_may_come_is_put_off() {
+        let frame = |line: &str| frame_for(line, &[], None).map_err(|e| e.to_string());
+        for line in [
+            "/status",
+            "/model",
+            "/model --list",
+            "/tasks list",
+            "/compact",
+        ] {
+            assert!(
+                frame(line).unwrap_err().contains("still starting"),
+                "{line}"
+            );
+        }
+        for line in [
+            "/steer x",
+            "/queue",
+            "/proactive on",
+            "/proposals",
+            "/",
+            "/Status",
+        ] {
+            assert!(frame(line).unwrap_err().ends_with(NOT_HERE), "{line}");
+        }
+        assert!(frame("/model opus").is_ok() && frame("/nope").is_ok());
     }
 
     /// chela#609: a command chela announced has a frame; one it did not stays refused, and a model

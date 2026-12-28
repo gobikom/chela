@@ -471,6 +471,25 @@ fn write_agent(sandbox: &Sandbox) {
     .expect("agent file");
 }
 
+/// One of each: a skill, and an MCP server without tools.
+fn write_skill_and_mcp_server(sandbox: &Sandbox) {
+    let skill = sandbox.path("ws/.claude/skills/tidy");
+    std::fs::create_dir_all(&skill).expect("skill");
+    let text = "---\nname: tidy\ndescription: tidies up\n---\nTidy up.";
+    std::fs::write(skill.join("SKILL.md"), text).expect("SKILL.md");
+    let script = r#"while IFS= read -r line; do
+  id=${line#*'"id":'}; id=${id%%[!0-9]*}
+  case $line in
+    *'"initialize"'*) result='{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"f","version":"1"}}' ;;
+    *'"tools/list"'*) result='{"tools":[]}' ;;
+    *) continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done"#;
+    let config = json!({"mcp_servers": {"one": {"command": "sh", "args": ["-c", script]}}});
+    std::fs::write(sandbox.path("chela-home/config.json"), config.to_string()).expect("config");
+}
+
 fn start_reviewer() -> Reply {
     Reply::tool(
         "agent",
@@ -679,12 +698,13 @@ fn a_restricted_session_says_so_and_a_reply_is_redacted() {
     chat.finish();
 }
 
-/// `/status` has the current model and counts the calls of unknown cost of a resumed session, and
-/// `/bg` lists an agent that still runs.
+/// `/status` has the current model and what the session really has, and counts the calls of unknown
+/// cost of a resumed session; `/bg` lists an agent that still runs, and `/skills` the skill.
 #[test]
 fn status_and_bg_show_the_session_as_it_is_now() {
     let sandbox = Sandbox::new();
     write_agent(&sandbox);
+    write_skill_and_mcp_server(&sandbox);
     let gate = Gate::default();
     let held = gate.clone();
     let mock = Mock::start(move |body, n| {
@@ -701,6 +721,7 @@ fn status_and_bg_show_the_session_as_it_is_now() {
         if n > 0 {
             reply.body = reply.body.replace("\"mock\"", "\"claude-opus-5\"");
             reply.body = reply.body.replace("tokens\":2", "tokens\":20000");
+            reply.body = reply.body.replace("tokens\":5", "tokens\":100000");
         }
         reply
     });
@@ -721,6 +742,21 @@ fn status_and_bg_show_the_session_as_it_is_now() {
             && c.has(Evidence::Reply("status", " + n/a"))
     };
     assert!(cost(&chat), "{}", chat.report());
+    for row in [
+        "Auth       API",
+        "Policy     headless",
+        "Context    10% used",
+        "Skills     1 discovered",
+        "MCP        1 servers",
+    ] {
+        assert!(
+            chat.has(Evidence::Reply("status", row)),
+            "{row}: {}",
+            chat.report()
+        );
+    }
+    chat.frame(command_frame("skills", ""));
+    chat.wait_evidence(Evidence::Reply("skills", "tidy"));
     gate.open();
     chat.finish();
 }
@@ -865,6 +901,44 @@ fn a_compact_reports_its_outcome_and_its_spend() {
     chat.frame(json!({"type": "end"}));
     chat.wait_event("process_end", "\"calls\":8");
     chat.finish();
+}
+
+/// chela#673: the answers of an `agent/` model carry the names of the tools it used, and another
+/// model gets them as calls. `/compact` keeps that for the answers it keeps.
+#[test]
+fn a_compact_keeps_the_tool_calls_of_an_agent_model() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, _| Reply::text("ok"));
+    let mut chat = agent_session(&sandbox, &mock);
+    chat.frame(command_frame("compact", ""));
+    chat.wait_evidence(Evidence::Reply("compact", "est. tokens"));
+    let before = mock.bodies().len();
+    chat.say("go on");
+    chat.wait_turns(1);
+    let next = &mock.bodies()[before];
+    assert!(
+        !next.contains("seed 1") && next.contains("chela_bridge_"),
+        "{next}"
+    );
+    chat.finish();
+}
+
+/// A resumed session of three turns, saved as an `agent/` model that used `bash` saves them.
+fn agent_session<'a>(sandbox: &Sandbox, mock: &'a Mock) -> Chat<'a> {
+    let mut seed = Chat::start(Loop::Framed, sandbox, mock, &[]);
+    for n in 1..=3 {
+        seed.say(&format!("seed {n}"));
+        seed.wait_turns(n);
+    }
+    seed.finish();
+    let rows = rusqlite::Connection::open(sandbox.path("chela-home/sessions.db"))
+        .expect("sessions.db")
+        .execute(
+            "UPDATE messages SET message_json = json_set(message_json, '$.bridge_tools', json('[\"bash\"]')) WHERE message_json ->> '$.role' = 'assistant'",
+            [],
+        );
+    assert_eq!(rows.expect("update"), 3);
+    Chat::start(Loop::Framed, sandbox, mock, &["--continue"])
 }
 
 // ---- harness ----

@@ -804,9 +804,16 @@ fn run(mode: Mode, answers: bool) -> std::io::Result<()> {
                 ));
             }
         }
+        let batches = &app.live.batches;
+        let mut told = !batches.is_empty() && batch_notices(&rx, BATCH_WAIT);
         signals::end(c.id() as i32, || !matches!(c.try_wait(), Ok(None)));
         let _ = c.kill();
         let _ = c.wait();
+        // The rest of what it wrote: with the channel on, a TERM lets it end in order.
+        told |= !batches.is_empty() && batch_notices(&rx, Duration::from_millis(500));
+        for batch in batches.iter().filter(|_| !told) {
+            batch_row(&format!("[orchestrate] batch {batch} may still be running"));
+        }
         if std::fs::metadata(&log)
             .map(|m| m.len() == 0)
             .unwrap_or(false)
@@ -820,6 +827,33 @@ fn run(mode: Mode, answers: bool) -> std::io::Result<()> {
         signals::die(signal); // `terminal` is not dropped: it prints, and may have hung up
     }
     exit_error(result, died)
+}
+
+/// How long a quit waits for chela to say that a batch of `/orchestrate` goes on without it; the
+/// watchdog gives the main thread four seconds from a signal, and `signals::end` takes 1.5.
+const BATCH_WAIT: Duration = Duration::from_millis(1500);
+
+/// Prints what chela still says about its batches until its output ends; whether it said any.
+/// The terminal is restored by now.
+fn batch_notices(rx: &Receiver<Msg>, wait: Duration) -> bool {
+    let end = Instant::now() + wait;
+    let mut told = false;
+    while let Ok(Msg::Line(line)) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        let event: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+        if event["type"] == "command_reply" && event["command"] == "orchestrate" {
+            let lines = event["lines"].as_array().into_iter().flatten();
+            for line in lines.filter_map(|l| l.as_str()) {
+                batch_row(line);
+                told = true;
+            }
+        }
+    }
+    told
+}
+
+fn batch_row(line: &str) {
+    let line = scrub::scrub(&events::sanitize(line.to_string()));
+    let _ = writeln!(std::io::stderr(), "{}", stderr_safe(&line));
 }
 
 /// #1076 M1: the TUI's error and chela's death are both reported; neither hides the other.
@@ -1862,6 +1896,10 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
             .into_iter()
             .map(|r| vec![Span::styled(r, events::dim())]);
         app.pending.extend(rows);
+        if app.wire.is_some() && !app.live.started {
+            let more = "  chela is still starting; it may take more commands once it has started";
+            app.pending.push(vec![Span::styled(more, events::dim())]);
+        }
         return Ok(());
     }
     if app.wire.is_some() {
@@ -1901,8 +1939,9 @@ fn submit_framed(app: &mut App, stdin: Option<&mut dyn Write>, text: &str) {
     }
     if !send_line(app, stdin, text) {
         let name = text.trim().strip_prefix('/');
-        let has = |name| wire::offered(name, &app.live.commands);
-        if !app.closed && (!app.live.started || name.is_none_or(has)) {
+        let later = |name| !app.live.started && wire::may_come(name);
+        let has = |name| later(name) || wire::offered(name, &app.live.commands);
+        if !app.closed && name.is_none_or(has) {
             app.input.insert(text);
         }
         return;
@@ -12566,6 +12605,11 @@ mod wire_tests {
             assert!(text(&app).contains("chela is still starting"), "{line}");
             assert_eq!(app.input.take(), line);
         }
+        app.pending.clear();
+        type_line(&mut app, "/steer", &mut out);
+        assert!(text(&app).contains("/steer is not available") && app.input.is_empty());
+        type_line(&mut app, "/help", &mut out);
+        assert!(text(&app).contains("it may take more commands once"));
         app.live.started = true;
         app.live.commands = vec!["tasks".into()];
         let long = format!("/tasks {}", "x".repeat(4097));

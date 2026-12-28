@@ -163,7 +163,7 @@ child, so the session is never blocked and nothing runs in-process.
 The child runs in its own session, with this session's environment minus the same startup and
 grant keys every supervised child loses, and no `CHELA_INPUT_EVENTS`; nothing is added. Its
 stdout and stderr go to `orchestrate-runs/` next to `sessions.db` (directory `0700`, files
-`0600`). It outlives `/exit`: `/exit` lists the running batches and `kill -TERM -PID` stops one.
+`0600`). It outlives `/exit`: `/exit` lists the running batches (`chela-tui` too, on every quit) and `kill -TERM -PID` stops one.
 A session started with `--sandbox`, `--policy`, `--profile`, `--mcp`, `--no-gh`,
 `--no-user-instructions`, `--proactive` or under an attended parent refuses `/orchestrate`, because the batch builds its worker context from
 configuration defaults and would be wider than the session; run `chela orchestrate` from a
