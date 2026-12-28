@@ -153,13 +153,13 @@ pub fn closing_row(text: String) -> Logical {
 }
 
 /// Chars that may pass for the closing mark, by Unicode range, in the current mode. Unicode:
-/// box drawing, block elements (but the full block `█` of a progress bar), geometric
-/// shapes, the dingbat bars and legacy-computing blocks. ASCII: `^` and its lookalikes.
+/// box drawing to geometric shapes (but the full block `█` of a progress bar), the dingbat,
+/// technical and wide bars, legacy-computing blocks. ASCII: `^` and its lookalikes.
 fn mark_like(c: char) -> bool {
     if ascii() {
-        matches!(c, '^' | 'ˆ' | '＾' | '‸')
+        matches!(c, '^' | 'ˆ' | '＾' | '‸' | '˄' | '⌃')
     } else {
-        matches!(c, '\u{2500}'..='\u{25FF}' | '\u{2758}'..='\u{275A}' | '\u{1FB00}'..='\u{1FBFF}')
+        matches!(c, '─'..='◿' | '❘'..='❚' | '⎸' | '⏐' | '｜' | '￨' | '\u{1FB00}'..='\u{1FBFF}')
             && c != '█'
     }
 }

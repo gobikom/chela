@@ -82,6 +82,8 @@ Under `--policy allow-all` commands run on your account without the sandbox unle
 
 `--approval-commands auto` (with `--approval-channel`, default `ask`) runs command tools without asking where only chela's default would have asked. A `tool_tiers` entry, git safety, the credential-command rule, hooks and every other refusal still apply. Sub-agents of such a session still cannot run commands, as under `ask`.
 
+**Switching the model without the channel.** A framed client (`--interactive --input-format stream-json`) can start chela with `--allow-set-model` to have signed `set_model` frames accepted without `--approval-channel`, for example under `--policy allow-all`, or on a Mac whose chela cannot offer the channel. It opens that one frame: shell lines, file reads, sharing, plan decisions, approval answers and attachments stay refused, and policy, sandbox and sub-agents are unchanged. Know what it does not protect. The frame's signature is the only check, and chela's memory, which holds the key, is not hardened as with the channel. Commands confined by `--sandbox` cannot forge a switch. Hooks, MCP servers, verification commands and unconfined commands (no `--sandbox`, or `--allow-tmux`) run as your user, and where the machine lets such a process read another's memory it can forge one, which changes spend and can send the conversation to another provider you have a credential for. Use a new key for every session. A client asks `chela doctor --json` and reads `allow_set_model`; an older chela has no such key and refuses the flag.
+
 **First run.** In a terminal, `chela` with no arguments opens the terminal UI when `chela-tui` is installed next to it, and the plain prompt (the same as `chela --interactive`) otherwise. `chela --model <name>` (or `--cwd`, `--sandbox`, `--policy`, each with a value) with no task starts the same chat. Run `chela doctor` first if you are not sure you are signed in. `chela-tui` takes chela's own options directly (for example `chela-tui --model <name>`), and typing `/help` in it lists its keys and commands. Typing `/` there lists the commands and the skills of the session, and ctrl+t opens a work panel in place of the input box: the sub-agents of the session with the agent definitions on one tab, the skills on another (Enter on a skill puts `/name ` in the draft, Esc closes the panel), the tasks of the work folder on a third and the configured MCP servers on a fourth. The last two are read-only snapshots that `chela-tui` reads itself with `chela tasks list --json` and `chela mcp list --json` (at most 5 seconds and 1 MiB each), so they also work in a session where `/tasks` is off and after chela exited: choosing the tab reads it, `r` reads it again, and the row above the list says how old it is. Up, Down, Home, End, PageUp and PageDown move the mark, which stays on its task or server when a read changes the rows. In these two tabs a key asks for an action on the selected row: `a` approves, `d` denies and `c` cancels a task; `e` enables, `x` disables and `t` tests a server. The panel then shows the whole command (`run chela mcp enable docs --json?`), and only a plain `y` pressed after that row is on screen runs it; any other key, a paste, an approval request, a read that no longer lists the row or lists it changed in any column as shown (for a task also in its whole reason, which names the request it waits on, though the row shows only its first 64 characters), or 30 seconds since the action key was pressed end it with nothing run. In a terminal too narrow to show the whole command, or the whole footer sentence that says where it runs (under 59 columns), the panel says so and `y` runs nothing; the 30 seconds go on meanwhile, and a terminal made wide enough within them shows the command again, with `y` counting from 300 ms after that. `a` differs in one way: it first reads the request the task waits on, with `chela tasks show <id> --json` (the limits of the other reads, one such read at a time); until the answer is there the row says `reading the request of #4` and `y` runs nothing. The question then shows that request above the command: which point asks (dispatch, accept or irreversible), the gate that asked and the reason of its rule, and for an irreversible request the action and the command. Each character of these texts is drawn or named (`⟨U+202E⟩`), and a long text goes on in the next row, set in by four cells: nothing is cut, and no row begins with a text of the request (runs of blanks in who asked and the reason are shown as one blank). Only the first row, which begins with the panel's own `approve #4?`, and the rows of the command begin at the edge. Every other row of the request (what goes on from a row, and the row of the action and its command) is plain too, and only the command that `y` runs is bold. The command under it names the request that was read, `--expect-request` with its dispatch id and, for an irreversible request, `--expect-sha` with the whole digest of its command, so chela approves only the request that was on screen and refuses when the task waits on another one by then. `y` counts only when every row of the request, every row of the command and the footer sentence are on screen whole; the panel has 6 rows, of which the question gets 5, also in a session that shows the red `⚠` row: a question that needs that row too is asked with the red text, whole, on the panel's top border in place of the tab names (a question that fits under the red row leaves it there, and so does a terminal too narrow to hold it whole on the border). A request and its command that do not fit in those rows are not asked about (`too long to show here: read it with chela tasks show 4`). There is no question either, and one row says why, when the request could not be read, when the task is not blocked on a gate request, when chela would not approve the request (`not approvable: <reason>`), and when it is a repeat (`repeat request: approve it from a shell with --repeat`): the panel never passes `--repeat` or `--all-cwd`. For `a` the 30 seconds count from the answer of that read, since the key started a read and not a question. The command is `chela tasks approve <id> --expect-request <dispatch id> [--expect-sha <digest>]`, `chela tasks deny|cancel <id> --reason "<text>"` with a fixed text (`denied from the terminal UI`, `cancelled from the terminal UI`), or `chela mcp enable|disable|test <name> --json`, started by `chela-tui` itself with the same chela program as the reads: it runs as you, outside the session's sandbox and policy, exactly as the same line typed in a shell would (`t` starts the server's configured command). `t` alone runs in `/` and not in the work folder, so that a relative path in that command does not start a file the session wrote there (an entry that sets its own `cwd`, or names a file in the work folder by its full path, still can); a server that needs the work folder may therefore fail its test here. One action runs at a time; `chela-tui` stops a chela that has not ended after 30 seconds, and after 45 seconds for `chela mcp test`, which gives a server up to 31 seconds itself (the limit is on chela: a server that `t` started can outlive a chela that was stopped at the limit or by quitting `chela-tui`). Its first line of output, or why it failed, is written to the transcript, and the tab is read again. When you quit before it ended, a row names the command and says that its result is unknown. A failure is followed by why, in chela's own words: the first line with text of what chela printed, else of its error output (of which the first 4 KiB are kept), cleaned like every other text of chela and cut to 200 characters, also on the row above a list that could not be read (`not read · r reads again · as of 3s ago · chela exit status: 1: …`, the reason last so a narrow terminal cuts it and not the way to read again; the transcript gets the whole reason, once for each new failure). A failed approve still ends in `press a to read the request again`, because the task may wait on another request by then, or chela may have recorded the approval of a task that had already moved on (`chela tasks show <id>` says which). A row whose id is not a plain word (letters, digits, `.`, `_`, `-`; at most 64; a letter or digit first) cannot be acted on from the panel. The two tabs are unavailable (`could not start chela`) when the chela program itself lives inside the work folder. The panel needs 10 terminal rows and closes when an approval request arrives. A chat that finds a credential and is given no `--sandbox`, `--policy`, `sandbox.preset` or other sandbox grant runs its commands under `--sandbox workspace-write` by default and says so once when it starts (see [Sandbox configuration](#sandbox-configuration)). When a credential is present and no sandbox is active, the policy refuses commands (`bash`) for the whole session; a chat says so once when it starts and names the option that turns them on (`--sandbox workspace-write`), or, when the default sandbox could not start, the reason. A script or a pipe is unaffected: `chela` with no arguments, or with only those options, there still prints the usage error and exits 10.
 
 **Answering approval requests in the terminal UI (Linux).** When the policy asks before a command, `chela-tui` shows the request but cannot answer it by default. Start it with `chela-tui --answer-approvals` to answer there: `y` allows, `a` allows for the session, `e` edits the command, `n` or `d` denies. Everything you type then goes to chela in messages signed with a key made for that session, so text printed by the model or by a tool can never count as your answer. The limits:
@@ -873,6 +875,14 @@ image: text drawn inside a screenshot (a token on a page, for example) reaches a
 it is. Images are kept in memory for the session only: the session file and the session store
 keep the placeholder, so a resumed session has no images. Errored results keep no images.
 
+A session holds at most 15 MB of image bytes. Past that the oldest images are dropped, and their
+result says so.
+
+When a provider refuses a request because of its images, chela sends the request once more
+without them and warns with the provider's text. After the retry succeeds, those images are not
+sent to that model again in this session. A request without images, or one whose answer had
+already started to show, is not retried.
+
 ## Skills on/off (`chela skills`, chela#45)
 
 `chela skills list [--json]` lists the skills found from the current directory (`.claude/commands` and
@@ -1071,9 +1081,16 @@ milestone ใต้ header `✓ PR  ✓ test  ○ lint  ○ CI` ซึ่งต�
 or any other file.
 
 ```bash
+chela sessions list [--all-cwd] [--json]
 chela sessions search <query> [--all-cwd] [--raw] [--limit N]
 chela sessions show <id> [--all-cwd] [--full]
 ```
+
+`list` prints at most 50 sessions, newest first, one line each: id, last update, directory and
+the start of the first prompt, at most 240 bytes. `--json` prints one array on stdout (`[]` when
+there is nothing to list); each object has `id`, `updated_at`, `cwd`, `model`, `status`,
+`dir_missing`, `task_count` and `first_prompt`. Notes go to stderr. After a compaction the first
+prompt can be chela's own summary or notice.
 
 By default only sessions whose directory is the one you invoked chela from are
 visible, including `/tmp` and `/private/tmp` for the same directory. `--all-cwd`
@@ -1088,7 +1105,7 @@ credential shapes, registered secrets). Continue with the printed
 resumes the latest session interactively).
 
 The directory you invoke chela from is read once, at the start. If it cannot be read or
-resolved (deleted, not a directory, a parent without permission), `search` and `show` exit 1
+resolved (deleted, not a directory, a parent without permission), `list`, `search` and `show` exit 1
 with `cannot read the current directory: <kind>` or `cannot resolve the current directory:
 <kind>` before any hit is examined; `--all-cwd` does not use it. A hit whose stored directory
 cannot be read is skipped: stderr gets one line with the count and the error kinds (never a
@@ -1110,9 +1127,15 @@ lists it with `(dir missing)` after its id and the last line reads `N hits (M di
 หรือไฟล์อื่นใด
 
 ```bash
+chela sessions list [--all-cwd] [--json]
 chela sessions search <คำค้น> [--all-cwd] [--raw] [--limit N]
 chela sessions show <id> [--all-cwd] [--full]
 ```
+
+`list` แสดงเซสชันไม่เกิน 50 รายการ ใหม่สุดก่อน รายการละหนึ่งบรรทัด: id, เวลาที่อัปเดตล่าสุด, ไดเรกทอรี
+และต้นของ prompt แรก ไม่เกิน 240 ไบต์ `--json` พิมพ์อาร์เรย์เดียวทาง stdout (`[]` เมื่อไม่มีรายการ)
+แต่ละออบเจ็กต์มี `id`, `updated_at`, `cwd`, `model`, `status`, `dir_missing`, `task_count` และ
+`first_prompt` หมายเหตุต่าง ๆ ออกทาง stderr หลัง compaction prompt แรกอาจเป็นบทสรุปหรือประกาศของ chela เอง
 
 ค่าเริ่มต้นเห็นเฉพาะเซสชันที่ `cwd` ตรงกับไดเรกทอรีที่เรียก chela `--all-cwd`
 รวมทุกไดเรกทอรีและแสดง cwd ของแต่ละรายการ แต่ละคำถูกใส่เครื่องหมายคำพูดจึงค้นตามตัวอักษร
@@ -1122,7 +1145,7 @@ chela sessions show <id> [--all-cwd] [--full]
 ผ่านตัวกรองแสดงผล (อักขระควบคุม, bidi, รูปแบบรหัสลับ และความลับที่ลงทะเบียนไว้)
 ทำต่อด้วย `chela --continue <id> --result chela-continue-<id>.json` ที่พิมพ์ไว้ (ใช้ path ที่เขียนได้ก็ได้) (`chela --continue` เฉยๆ จะต่อเซสชันล่าสุดแบบ interactive)
 ไดเรกทอรีที่เรียก chela ถูกอ่านครั้งเดียวตอนเริ่ม ถ้าอ่านหรือ resolve ไม่ได้ (ถูกลบ, ไม่ใช่ไดเรกทอรี,
-ไม่มีสิทธิ์ในไดเรกทอรีแม่) `search` และ `show` จบด้วยรหัส 1 พร้อม `cannot read the current directory: <kind>`
+ไม่มีสิทธิ์ในไดเรกทอรีแม่) `list`, `search` และ `show` จบด้วยรหัส 1 พร้อม `cannot read the current directory: <kind>`
 หรือ `cannot resolve the current directory: <kind>` ก่อนตรวจผลใด ๆ (`--all-cwd` ไม่ใช้ค่านี้) ผลที่อ่าน
 ไดเรกทอรีที่บันทึกไว้ไม่ได้จะถูกข้ามและนับ: stderr หนึ่งบรรทัดบอกจำนวนและชนิดข้อผิดพลาด (ไม่พิมพ์ path)
 และบรรทัดสุดท้ายของ stdout เป็น `N hits (M skipped)` ถ้าทุกผลถูกข้าม `search` จบด้วยรหัส 1
@@ -1157,7 +1180,8 @@ an irreversible request adds `tool`, `action`, `command`, `approvable` and eithe
 fixed list of fields of that one ledger row, each string through the redactor, and nothing
 else of the payload; a field that is missing or not text is `null`. `approvable` is what
 `tasks approve` itself would answer, so a command the redactor would change is shown changed,
-with `approvable: false` and no digest. A store without a
+with `approvable: false` and no digest. A request whose recorded human verdict is not an allow
+(a deny whose re-queue failed) also has `approvable: false` and no digest. A store without a
 ledger prints `no task ledger in <path>` on stderr: exit 0 for `list` (which also prints `no task ledger`
 on stdout in text mode, `[]` with `--json`), 1 for `show`.
 Any other failure (unreadable cwd, half-present ledger, a read or write error) exits non-zero
@@ -1281,6 +1305,13 @@ process and released by the OS on exit or crash, so no lock goes stale. It assum
 filesystem; other batches and `--report` are not affected. Exactly-once evidence concerns terminal **ledger transitions**, not external
 effects: reclaiming an expired lease can run the worker again.
 
+`--mail-to SESSION_ID` (with `--batch` or `--issues`) mails each accepted (`done`) result that
+this run finishes to that session. The session must exist in the run's directory; this is checked
+before any task is submitted, and a bad id exits 2. The mail is labelled and fenced as untrusted
+data. A worker summary is already cut to at most 500 characters, before the 2048-byte cap of the
+mail applies. Each result is mailed at most once. A mail that cannot be sent prints `[chela]
+orchestrate ID: task N output not mailed (TOKEN)`, is not retried and does not fail the batch.
+
 `--max-parallel N` (with `--batch` or `--issues`; an integer 1–8, default `1`) runs up to N
 tasks of one batch at once. Batches have no task dependencies, so any queued task is
 runnable and tasks are leased in ledger order. Each slot is a full supervisor with its own
@@ -1396,7 +1427,7 @@ Replies go to stderr in the plain REPL. In `--output-format stream-json` (how `c
 the session) each reply is one `command_reply` event (`command`, redacted `lines`), which
 `chela-tui` shows as dim transcript lines. `/status`, `/bg`, `/skills [prefix]` and `/model`
 reply the same way there (`command` is `status`, `bg`, `skills` or `model`), so every stdout
-line of such a session is JSON; in the plain REPL they are drawn as before. In the `chela-tui` transcript, a row of model text that starts with a box-drawing or block character (or `●` `■` `▶` `○`) is shown with a leading backslash, so it cannot pass for chela-tui's own rows (in ASCII mode only `^` and its lookalikes are treated so). The `status` reply
+line of such a session is JSON; in the plain REPL they are drawn as before. In the `chela-tui` transcript, a row of model text that starts with a box-drawing or block character, another vertical bar, or `●` `■` `▶` `○` is shown with a leading backslash, so it cannot pass for chela-tui's own rows (in ASCII mode only `^` and its lookalikes are treated so). The `status` reply
 has the model, auth, policy, cost, context, skill and MCP rows (the turn count and the elapsed
 time are in the turn events), a `skills` reply lists at most 200 skills and then counts the
 rest, and a `/model <name>` switch is still its own `model_switch` event, followed by the one
@@ -1519,7 +1550,7 @@ applies the default gate to new dispatches` (the default gate then applies to ne
 Items 1–5 and 7–11 are **amended (approved 2026-12-20, see [#219](https://github.com/gobikom/chela/issues/219))**. Approval records the revised scope; it does not close the linked follow-ups.
 
 1. `--issues` intake is built as team-only by default ([Issue intake](#issue-intake)); there is no other tracker intake. Tracked in [#253](https://github.com/gobikom/chela/issues/253).
-2. Restart is verified by a fresh-process report that joins task, dispatch, budget observation and mail rows by dispatch id (`orchestrate_report_restart_x7_contract`, `orchestrate_report_mail_absent_on_old_store`). The mail join reads the `mail_dispatch` side table, written in the same transaction as the mail row; bodies and dedupe keys are never read. **The one producer is the supervisor nudge, and no `chela orchestrate` or `supervisor run` path reaches it today** (batch runs leave the nudge off), so a real batch reports `mail: 0 rows joined` until a producer is wired. The inbound X6 adapter bridge (an adapter's message arriving as dispatch-correlated mail) is not built. Bridge follow-up: [#266](https://github.com/gobikom/chela/issues/266); join scope: [#254](https://github.com/gobikom/chela/issues/254).
+2. Restart is verified by a fresh-process report that joins task, dispatch, budget observation and mail rows by dispatch id (`orchestrate_report_restart_x7_contract`, `orchestrate_report_mail_absent_on_old_store`). The mail join reads the `mail_dispatch` side table, written in the same transaction as the mail row; bodies and dedupe keys are never read. Producers are the supervisor nudge and `--mail-to` on `chela orchestrate` and `chela supervisor run`; without them a batch reports `mail: 0 rows joined`. Bridge: [#266](https://github.com/gobikom/chela/issues/266); join scope: [#254](https://github.com/gobikom/chela/issues/254).
 3. The worker catalog is under `$HOME/.chela`, not `$CHELA_HOME`.
 4. Compaction belongs to P6 conversation tests; the orchestrate loop has no conversation to compact.
 5. Path tracing is Linux/`strace` only. Inherited exceptions include a native child's `models.lastgood.yaml`, the default `agents_dir`, and the foreign child's non-isolated HOME. Linux evidence was captured on 2026-12-21 (see [Acceptance index](#acceptance-index)); history in [#250](https://github.com/gobikom/chela/issues/250).
@@ -1595,8 +1626,17 @@ Relevant merges on that base: P2 `d589b12` (dedupe), `a22708c` (drain/compaction
 ## Supervisor run
 
 ```bash
-chela supervisor run [--cwd DIR] [--queue NAME] [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS] [--nudge-after-secs S --nudge-max N]
+chela supervisor run [--cwd DIR] [--queue NAME] [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS] [--nudge-after-secs S --nudge-max N] [--mail-to SESSION_ID]
 ```
+
+`--mail-to SESSION_ID` mails each accepted (`done`) result to that session, as `chela orchestrate
+--mail-to` does. The session must exist in the supervised cwd; this is checked before any task is
+leased, and a bad id exits 2. The mail is labelled and fenced as untrusted data. A worker summary
+is already cut to at most 500 characters, before the 2048-byte cap of the mail applies. Each
+result is mailed at most once, also across restarts. A mail that cannot be sent prints `[chela]
+supervisor: task N output not mailed (TOKEN)` and is not retried; the result stays in the ledger
+and the supervisor goes on. Results finished by another supervisor that runs without the flag are
+never mailed.
 
 The `orchestrate:` queue prefix is reserved for `chela orchestrate`; `supervisor run` rejects it.
 The default worker is `in-process`; `--claude-bin` is required for the built-in `exec-claude`
