@@ -186,6 +186,15 @@ fn replaced_at(text: &str, mut spans: Vec<Span>) -> (String, Vec<usize>) {
     (out, at)
 }
 
+// chela#545: work counts, so a test of cost does not compare timings (per test thread).
+#[cfg(test)]
+thread_local! {
+    /// Matcher passes [`open_credential_start`] ran (a memo miss).
+    static OPENER_PASSES: Cell<usize> = const { Cell::new(0) };
+    /// Cover ranges [`SecretRedactor::opener_hid`] looked at to place its kept spans.
+    static COVER_STEPS: Cell<usize> = const { Cell::new(0) };
+}
+
 /// chela#436: a line break, CR, TAB, VT, FF, NEL or U+2028/9: deleted from the folded form
 /// only while the text before it ends in an incomplete credential ([`open_credential_start`]).
 fn is_break(c: char) -> bool {
@@ -225,6 +234,8 @@ fn open_credential_start(text: &str) -> Option<usize> {
         LAST_OPENER.set(Some((last, found)));
         return found.map(|k| from + k);
     }
+    #[cfg(test)]
+    OPENER_PASSES.set(OPENER_PASSES.get() + 1);
     // A suffix that holds a whole match is not incomplete: start one past the last match.
     let past = credential_spans(&text[first..])
         .iter()
@@ -1029,7 +1040,11 @@ impl SecretRedactor {
             }
         }
         kept.iter().any(|k| {
-            let i = merged.partition_point(|m| m.start <= k.range.start);
+            let i = merged.partition_point(|m| {
+                #[cfg(test)]
+                COVER_STEPS.set(COVER_STEPS.get() + 1);
+                m.start <= k.range.start
+            });
             k.range.start < k.range.end && (i == 0 || merged[i - 1].end < k.range.end)
         })
     }
@@ -4705,43 +4720,34 @@ mod tests {
     }
 
     /// I2 (round 3): a line break after a credential opener costs a lookup, not a matcher
-    /// pass: one-shot openers a line and streamed `xoxb-` lines cost about what main's
-    /// rules cost (5a1d5208: 20x to 36x one-shot, 19x streamed).
+    /// pass: one-shot openers a line and streamed `xoxb-` lines (5a1d5208: 20x to 36x main
+    /// one-shot, 19x streamed). chela#545: the passes are counted, not timed.
     #[test]
-    fn opener_breaks_cost_what_main_s_rules_do() {
+    fn opener_breaks_cost_a_lookup_not_a_matcher_pass() {
         let r = SecretRedactor::new(&HashMap::new());
-        let mut failed = Vec::new();
+        // Each distinct token run costs one pass in each rule scope, however many lines end
+        // in it: 7 or 8 today, against one a line (tens of thousands) without the memo.
+        const PASSES: usize = 16;
+        let passes = |f: &dyn Fn()| {
+            // A cold memo, so each case is counted by itself.
+            OPENER_MEMO.with(|m| m.borrow_mut().clear());
+            LAST_OPENER.set(None);
+            OPENER_PASSES.set(0);
+            f();
+            OPENER_PASSES.get()
+        };
         for unit in ["ghp_\n", "xoxb-\n", "ghp_\u{1b}Px\n"] {
             let text = unit.repeat(256 * 1024 / unit.len());
-            let verdict = within_ratio(
-                || {
-                    std::hint::black_box(r.redact_for_display(&text));
-                },
-                // Main's display sink: one pass of every rule over the text.
-                || {
-                    std::hint::black_box(pattern_spans(&text));
-                },
-                3.0,
-                std::time::Duration::from_secs(30),
-            );
-            if let Err(why) = verdict {
-                failed.push(format!("{unit:?}: {why}"));
-            }
+            let n = passes(&|| {
+                std::hint::black_box(r.redact_for_display(&text));
+            });
+            assert!((1..=PASSES).contains(&n), "{unit:?}: {n} matcher passes");
         }
         let text = "xoxb-\n".repeat(8 * 1024 / 6);
-        let verdict = within_ratio(
-            || {
-                std::hint::black_box(stream(&r, &text, 1));
-            },
-            // Main streams every line; its rules alone redact each.
-            || only_rules(Only::Main, || stream_reference(&r, &text, 1)),
-            3.0,
-            std::time::Duration::from_secs(30),
-        );
-        if let Err(why) = verdict {
-            failed.push(format!("stream xoxb-/1: {why}"));
-        }
-        assert!(failed.is_empty(), "{failed:#?}");
+        let n = passes(&|| {
+            std::hint::black_box(stream(&r, &text, 1));
+        });
+        assert!((1..=PASSES).contains(&n), "stream: {n} matcher passes");
     }
 
     /// M1 (round 3): a cut never falls inside a terminal sequence whose end came on a later
@@ -6442,12 +6448,13 @@ mod p51_opener_tests {
     }
 
     /// chela#485 (r592b I1): one opener join and one ESC make every later credential a kept
-    /// span; checking them against the cover must stay linear. Quadratic work grows 16x from
-    /// N to 4N credentials; linear work about 4x (6x is the bound).
+    /// span; checking them against the cover must stay linear. chela#545: the cover ranges
+    /// looked at are counted, not timed. Quadratic work grows 16x from N to 4N credentials;
+    /// a binary search per kept span about 4.7x (6x is the bound).
     #[test]
     fn p51_opener_kept_spans_scale_linearly() {
         let r = SecretRedactor::new(&HashMap::new());
-        let text = |n: usize| {
+        let steps = |n: usize| {
             let mut t = String::from("log gh\nX \x1b[0m ");
             for i in 0..n {
                 t.push_str(&format!(
@@ -6455,24 +6462,17 @@ mod p51_opener_tests {
                     (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 4
                 ));
             }
-            t
+            COVER_STEPS.set(0);
+            let out = r.redact_for_display(&t);
+            assert!(!out.contains("AKIA"), "every key is masked");
+            COVER_STEPS.get()
         };
-        let best = |t: &str| {
-            (0..3)
-                .map(|_| {
-                    let start = std::time::Instant::now();
-                    let out = r.redact_for_display(t);
-                    assert!(!out.contains("AKIA"), "every key is masked");
-                    start.elapsed()
-                })
-                .min()
-                .expect("timed")
-        };
-        let (small, large) = (text(4_000), text(16_000));
-        let (t1, t4) = (best(&small), best(&large));
+        let (small, large) = (steps(1_000), steps(4_000));
+        // At least one look per credential: the check ran and is counted.
+        assert!(small >= 1_000, "{small}");
         assert!(
-            t4 < t1 * 6 + std::time::Duration::from_millis(50),
-            "4x the credentials took {t4:?} against {t1:?}"
+            large < small * 6,
+            "4x the credentials took {large} steps against {small}"
         );
     }
 
