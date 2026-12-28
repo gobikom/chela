@@ -52,7 +52,7 @@ usage: chela-tui [OPTIONS] [<chela options>]
   --plain              exec `chela --interactive` with the remaining arguments (no TUI);
                        the same happens when stdin or stdout is not a terminal
   --answer-approvals   answer chela's approval requests on this screen (Linux, macOS). In this mode
-                       /steer, /retry, /compact and /goal are off, and
+                       /steer is off, and
                        commands run with --sandbox workspace-write unless you chose a sandbox or a policy
   --sara-am on|off     display-only U+0E33 -> U+0E4D U+0E32 (default on; Terminal.app fix)
   <chela options>      anything else goes to chela unchanged (for example --model X); -- also works.
