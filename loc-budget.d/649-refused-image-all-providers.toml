@@ -1,0 +1,5 @@
+# chela#10, one handling of a refused image for every provider. The kernel retries once without the images, remembers them per model and warns with the refusal text. The retry in the OpenAI chat client is removed, so chela-providers shrinks by 93 and needs no row. The chela row is the added USAGE line. It is turn loop behaviour and cannot move to an MCP server.
+# Measured with scripts/loc-gate.sh on main 923ba845 plus this change: chela-kernel 22773 to 22940, chela 30121 to 30122.
+[budgets]
+chela-kernel = 167
+chela = 1

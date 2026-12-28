@@ -872,6 +872,14 @@ image: text drawn inside a screenshot (a token on a page, for example) reaches a
 it is. Images are kept in memory for the session only: the session file and the session store
 keep the placeholder, so a resumed session has no images. Errored results keep no images.
 
+A session holds at most 15 MB of image bytes. Past that the oldest images are dropped, and their
+result says so.
+
+When a provider refuses a request because of its images, chela sends the request once more
+without them and warns with the provider's text. After the retry succeeds, those images are not
+sent to that model again in this session. A request without images, or one whose answer had
+already started to show, is not retried.
+
 ## Skills on/off (`chela skills`, chela#45)
 
 `chela skills list [--json]` lists the skills found from the current directory (`.claude/commands` and
@@ -1070,9 +1078,16 @@ milestone ใต้ header `✓ PR  ✓ test  ○ lint  ○ CI` ซึ่งต�
 or any other file.
 
 ```bash
+chela sessions list [--all-cwd] [--json]
 chela sessions search <query> [--all-cwd] [--raw] [--limit N]
 chela sessions show <id> [--all-cwd] [--full]
 ```
+
+`list` prints at most 50 sessions, newest first, one line each: id, last update, directory and
+the start of the first prompt, at most 240 bytes. `--json` prints one array on stdout (`[]` when
+there is nothing to list); each object has `id`, `updated_at`, `cwd`, `model`, `status`,
+`dir_missing`, `task_count` and `first_prompt`. Notes go to stderr. After a compaction the first
+prompt can be chela's own summary or notice.
 
 By default only sessions whose directory is the one you invoked chela from are
 visible, including `/tmp` and `/private/tmp` for the same directory. `--all-cwd`
@@ -1087,7 +1102,7 @@ credential shapes, registered secrets). Continue with the printed
 resumes the latest session interactively).
 
 The directory you invoke chela from is read once, at the start. If it cannot be read or
-resolved (deleted, not a directory, a parent without permission), `search` and `show` exit 1
+resolved (deleted, not a directory, a parent without permission), `list`, `search` and `show` exit 1
 with `cannot read the current directory: <kind>` or `cannot resolve the current directory:
 <kind>` before any hit is examined; `--all-cwd` does not use it. A hit whose stored directory
 cannot be read is skipped: stderr gets one line with the count and the error kinds (never a
@@ -1109,9 +1124,15 @@ lists it with `(dir missing)` after its id and the last line reads `N hits (M di
 หรือไฟล์อื่นใด
 
 ```bash
+chela sessions list [--all-cwd] [--json]
 chela sessions search <คำค้น> [--all-cwd] [--raw] [--limit N]
 chela sessions show <id> [--all-cwd] [--full]
 ```
+
+`list` แสดงเซสชันไม่เกิน 50 รายการ ใหม่สุดก่อน รายการละหนึ่งบรรทัด: id, เวลาที่อัปเดตล่าสุด, ไดเรกทอรี
+และต้นของ prompt แรก ไม่เกิน 240 ไบต์ `--json` พิมพ์อาร์เรย์เดียวทาง stdout (`[]` เมื่อไม่มีรายการ)
+แต่ละออบเจ็กต์มี `id`, `updated_at`, `cwd`, `model`, `status`, `dir_missing`, `task_count` และ
+`first_prompt` หมายเหตุต่าง ๆ ออกทาง stderr หลัง compaction prompt แรกอาจเป็นบทสรุปหรือประกาศของ chela เอง
 
 ค่าเริ่มต้นเห็นเฉพาะเซสชันที่ `cwd` ตรงกับไดเรกทอรีที่เรียก chela `--all-cwd`
 รวมทุกไดเรกทอรีและแสดง cwd ของแต่ละรายการ แต่ละคำถูกใส่เครื่องหมายคำพูดจึงค้นตามตัวอักษร
@@ -1121,7 +1142,7 @@ chela sessions show <id> [--all-cwd] [--full]
 ผ่านตัวกรองแสดงผล (อักขระควบคุม, bidi, รูปแบบรหัสลับ และความลับที่ลงทะเบียนไว้)
 ทำต่อด้วย `chela --continue <id> --result chela-continue-<id>.json` ที่พิมพ์ไว้ (ใช้ path ที่เขียนได้ก็ได้) (`chela --continue` เฉยๆ จะต่อเซสชันล่าสุดแบบ interactive)
 ไดเรกทอรีที่เรียก chela ถูกอ่านครั้งเดียวตอนเริ่ม ถ้าอ่านหรือ resolve ไม่ได้ (ถูกลบ, ไม่ใช่ไดเรกทอรี,
-ไม่มีสิทธิ์ในไดเรกทอรีแม่) `search` และ `show` จบด้วยรหัส 1 พร้อม `cannot read the current directory: <kind>`
+ไม่มีสิทธิ์ในไดเรกทอรีแม่) `list`, `search` และ `show` จบด้วยรหัส 1 พร้อม `cannot read the current directory: <kind>`
 หรือ `cannot resolve the current directory: <kind>` ก่อนตรวจผลใด ๆ (`--all-cwd` ไม่ใช้ค่านี้) ผลที่อ่าน
 ไดเรกทอรีที่บันทึกไว้ไม่ได้จะถูกข้ามและนับ: stderr หนึ่งบรรทัดบอกจำนวนและชนิดข้อผิดพลาด (ไม่พิมพ์ path)
 และบรรทัดสุดท้ายของ stdout เป็น `N hits (M skipped)` ถ้าทุกผลถูกข้าม `search` จบด้วยรหัส 1
@@ -1273,6 +1294,13 @@ advisory `flock` on `orchestrate-locks/` next to `sessions.db`, held for the lif
 process and released by the OS on exit or crash, so no lock goes stale. It assumes a local
 filesystem; other batches and `--report` are not affected. Exactly-once evidence concerns terminal **ledger transitions**, not external
 effects: reclaiming an expired lease can run the worker again.
+
+`--mail-to SESSION_ID` (with `--batch` or `--issues`) mails each accepted (`done`) result that
+this run finishes to that session. The session must exist in the run's directory; this is checked
+before any task is submitted, and a bad id exits 2. The mail is labelled and fenced as untrusted
+data. A worker summary is already cut to at most 500 characters, before the 2048-byte cap of the
+mail applies. Each result is mailed at most once. A mail that cannot be sent prints `[chela]
+orchestrate ID: task N output not mailed (TOKEN)`, is not retried and does not fail the batch.
 
 `--max-parallel N` (with `--batch` or `--issues`; an integer 1–8, default `1`) runs up to N
 tasks of one batch at once. Batches have no task dependencies, so any queued task is
@@ -1512,7 +1540,7 @@ applies the default gate to new dispatches` (the default gate then applies to ne
 Items 1–5 and 7–11 are **amended (approved 2026-12-20, see [#219](https://github.com/gobikom/chela/issues/219))**. Approval records the revised scope; it does not close the linked follow-ups.
 
 1. `--issues` intake is built as team-only by default ([Issue intake](#issue-intake)); there is no other tracker intake. Tracked in [#253](https://github.com/gobikom/chela/issues/253).
-2. Restart is verified by a fresh-process report that joins task, dispatch, budget observation and mail rows by dispatch id (`orchestrate_report_restart_x7_contract`, `orchestrate_report_mail_absent_on_old_store`). The mail join reads the `mail_dispatch` side table, written in the same transaction as the mail row; bodies and dedupe keys are never read. **The one producer is the supervisor nudge, and no `chela orchestrate` or `supervisor run` path reaches it today** (batch runs leave the nudge off), so a real batch reports `mail: 0 rows joined` until a producer is wired. The inbound X6 adapter bridge (an adapter's message arriving as dispatch-correlated mail) is not built. Bridge follow-up: [#266](https://github.com/gobikom/chela/issues/266); join scope: [#254](https://github.com/gobikom/chela/issues/254).
+2. Restart is verified by a fresh-process report that joins task, dispatch, budget observation and mail rows by dispatch id (`orchestrate_report_restart_x7_contract`, `orchestrate_report_mail_absent_on_old_store`). The mail join reads the `mail_dispatch` side table, written in the same transaction as the mail row; bodies and dedupe keys are never read. Producers are the supervisor nudge and `--mail-to` on `chela orchestrate` and `chela supervisor run`; without them a batch reports `mail: 0 rows joined`. Bridge: [#266](https://github.com/gobikom/chela/issues/266); join scope: [#254](https://github.com/gobikom/chela/issues/254).
 3. The worker catalog is under `$HOME/.chela`, not `$CHELA_HOME`.
 4. Compaction belongs to P6 conversation tests; the orchestrate loop has no conversation to compact.
 5. Path tracing is Linux/`strace` only. Inherited exceptions include a native child's `models.lastgood.yaml`, the default `agents_dir`, and the foreign child's non-isolated HOME. Linux evidence was captured on 2026-12-21 (see [Acceptance index](#acceptance-index)); history in [#250](https://github.com/gobikom/chela/issues/250).
@@ -1588,8 +1616,17 @@ Relevant merges on that base: P2 `d589b12` (dedupe), `a22708c` (drain/compaction
 ## Supervisor run
 
 ```bash
-chela supervisor run [--cwd DIR] [--queue NAME] [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS] [--nudge-after-secs S --nudge-max N]
+chela supervisor run [--cwd DIR] [--queue NAME] [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS] [--nudge-after-secs S --nudge-max N] [--mail-to SESSION_ID]
 ```
+
+`--mail-to SESSION_ID` mails each accepted (`done`) result to that session, as `chela orchestrate
+--mail-to` does. The session must exist in the supervised cwd; this is checked before any task is
+leased, and a bad id exits 2. The mail is labelled and fenced as untrusted data. A worker summary
+is already cut to at most 500 characters, before the 2048-byte cap of the mail applies. Each
+result is mailed at most once, also across restarts. A mail that cannot be sent prints `[chela]
+supervisor: task N output not mailed (TOKEN)` and is not retried; the result stays in the ledger
+and the supervisor goes on. Results finished by another supervisor that runs without the flag are
+never mailed.
 
 The `orchestrate:` queue prefix is reserved for `chela orchestrate`; `supervisor run` rejects it.
 The default worker is `in-process`; `--claude-bin` is required for the built-in `exec-claude`
