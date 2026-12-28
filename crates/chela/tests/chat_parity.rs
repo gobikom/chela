@@ -799,6 +799,50 @@ fn a_batch_is_told_of_when_it_ends_and_when_it_outlives_the_session() {
         .as_str()
         .is_some_and(|l| l.contains("batch slow (pid ") && l.contains("still running")));
     gate.open();
+    // The batch outlives the session, so the test stops it, with the command the notice gives.
+    let stop = notice["lines"][0].as_str().expect("line");
+    let pid = stop.rsplit("-TERM -").next().expect("pid").trim();
+    let pid: u32 = pid.parse().expect("pid");
+    let kill = |signal: &str| {
+        let mut kill = Command::new("kill");
+        kill.args([signal, "--", &format!("-{pid}")]);
+        kill.stderr(Stdio::null()).status().expect("kill").success()
+    };
+    kill("-TERM");
+    let limit = Instant::now() + WAIT;
+    while kill("-0") {
+        assert!(Instant::now() < limit, "the batch still runs");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A batch that ended while nothing was typed is told of when the session ends.
+#[test]
+fn a_batch_that_ended_unseen_is_told_of_at_the_end() {
+    let sandbox = Sandbox::new();
+    write_agent(&sandbox);
+    let mock = Mock::start(|_, _| Reply::text("ok"));
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+    let spec = json!({"agent": {"subagent_type": "rev", "description": "d", "prompt": "work"}});
+    let batch = json!({"batch_id": "quick", "tasks": [{"key": "a", "spec": spec}]});
+    let file = sandbox.path("ws/quick.json");
+    std::fs::write(&file, batch.to_string()).expect("batch");
+    let args = format!("--batch {}", file.display());
+    chat.frame(command_frame("orchestrate", &args));
+    let started = Evidence::Reply("orchestrate", "started batch quick (pid ");
+    chat.wait_evidence(started);
+    let report = chat.report();
+    let pid = report.split("started batch quick (pid ").nth(1);
+    let pid = pid.and_then(|p| p.split(')').next()).expect("pid");
+    // Chela has not looked at it yet, so it stays a zombie.
+    chat.wait("the end of the batch", |_| {
+        let ps = Command::new("ps").args(["-o", "stat=", "-p", pid]).output();
+        ps.expect("ps").stdout.starts_with(b"Z")
+    });
+    let events = chat.events.clone();
+    chat.finish();
+    let events = Value::from(events.lock().expect("events").clone()).to_string();
+    assert!(events.contains("batch quick exited 0"), "{events}");
 }
 
 /// The `code` of each `command_reply` for `command`, oldest first.
@@ -1056,6 +1100,39 @@ fn a_retry_after_a_refused_prompt_sends_no_older_one() {
     }
     assert!(chat.has(Evidence::Event("error", "refused before it ran")));
     chat.finish();
+}
+
+/// `/retry` gives the task its budget back, as the plain chat does when a task ends.
+#[test]
+fn a_retry_resets_the_task_budget() {
+    for kind in [Loop::Plain, Loop::Framed] {
+        let sandbox = Sandbox::new();
+        let caps = r#"{"paid_budget_usd_per_period":1000,"task_budget_usd":5}"#;
+        std::fs::write(sandbox.path("chela-home/config.json"), caps).expect("config");
+        let mock = Mock::start(|_, n| match n {
+            0 => {
+                let mut goal = Reply::goal();
+                let billed = "\"output_tokens\":400000";
+                goal.body = goal.body.replace("\"output_tokens\":2", billed);
+                // Only a model with a price is billed by its usage.
+                goal.body = goal.body.replace("\"mock\"", "\"claude-opus-5\"");
+                goal
+            }
+            _ => Reply::text("ok"),
+        });
+        let mut chat = Chat::start(kind, &sandbox, &mock, &[]);
+        chat.say("start the task");
+        chat.wait_event("error", "task_budget_exhausted");
+        chat.wait_turns(1);
+        assert_eq!(mock.bodies().len(), 1);
+        match kind {
+            Loop::Plain => chat.say("/retry"),
+            Loop::Framed => drop(chat.frame(command_frame("retry", ""))),
+        }
+        chat.wait_turns(2);
+        assert_eq!(mock.bodies().len(), 2, "{}", chat.report());
+        chat.finish();
+    }
 }
 
 /// chela#673: the answers of an `agent/` model carry the names of the tools it used, and another

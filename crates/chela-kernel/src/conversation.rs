@@ -5076,6 +5076,25 @@ where
         self.rolled_back_task.take()
     }
 
+    /// chela#47.1 (chela#149 A2): the reset is immediate; live subagents keep their carves
+    /// reserved until each is confirmed reaped, and the observer sees that at task end.
+    pub fn reset_task_budget(&mut self) {
+        match self.api_client.reset_task_budget() {
+            TaskBudgetReset::KeptLiveReserve => self.observer.on_kernel_note(
+                "budget_reset_kept_live_reserve",
+                "task budget reset: subagents still starting or running keep their carves \
+                 reserved until each is confirmed reaped",
+            ),
+            TaskBudgetReset::KeptLeakedReserve => self.observer.on_kernel_note(
+                "budget_reset_kept_live_reserve",
+                "task budget reset: a subagent was not confirmed reaped, so its reserve leaked \
+                 and stays held until the process exits; any other subagent still starting or \
+                 running keeps its carve reserved until it is confirmed reaped",
+            ),
+            TaskBudgetReset::NoBudget | TaskBudgetReset::Applied => {}
+        }
+    }
+
     /// chela#347: read-only view of the runtime task state.
     #[must_use]
     pub fn task_state(&self) -> Option<&TaskState> {
@@ -5803,22 +5822,7 @@ where
             delegation_info: self.delegation_info.take(),
         };
         self.completed_tasks.push(completed.clone());
-        // chela#47.1 (chela#149 A2): the reset is immediate; live subagents keep their carves
-        // reserved until each is confirmed reaped, and the observer sees that at task end.
-        match self.api_client.reset_task_budget() {
-            TaskBudgetReset::KeptLiveReserve => self.observer.on_kernel_note(
-                "budget_reset_kept_live_reserve",
-                "task budget reset: subagents still starting or running keep their carves \
-                 reserved until each is confirmed reaped",
-            ),
-            TaskBudgetReset::KeptLeakedReserve => self.observer.on_kernel_note(
-                "budget_reset_kept_live_reserve",
-                "task budget reset: a subagent was not confirmed reaped, so its reserve leaked \
-                 and stays held until the process exits; any other subagent still starting or \
-                 running keeps its carve reserved until it is confirmed reaped",
-            ),
-            TaskBudgetReset::NoBudget | TaskBudgetReset::Applied => {}
-        }
+        self.reset_task_budget();
 
         // chela#554 review I1: the archived task's step tracking must not
         // survive into the NEXT task — a delegation-born or restored task

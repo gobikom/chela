@@ -1133,6 +1133,8 @@ fn run_framed_loop(
                 if retry {
                     match last_prompt.retry() {
                         Ok((payload, state)) => {
+                            // The plain chat did it when it archived the failed task.
+                            runtime.reset_task_budget();
                             if let Some(state) = state {
                                 runtime.restore_task_state(state);
                             }
@@ -1446,6 +1448,7 @@ fn run_framed_loop(
         );
     }
     show_batches(orchestrate_runs.exit_notice());
+    show_batches(orchestrate_runs.poll());
     let code = end_session(
         &emitter,
         &session_dir,

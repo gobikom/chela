@@ -1,0 +1,11 @@
+# Refs chela#609 (typed commands in the framed loop, loc_bump): a framed session tells at its end
+# of a batch that ended unseen, /retry resets the task budget as in the plain chat, and an interrupt
+# cannot reach the turn after its own. All three belong to the loop, the kernel and the reader that
+# hold that state. The repository owner approved the chela-tui parity plan on 2026-12-28, with no
+# line limit for that plan. Measured with scripts/loc-gate.sh before and after this change:
+# chela 30562 to 30565, chela-kernel 23179 to 23182, chela-transport 12482 to 12489,
+# total 147598 to 147611.
+[budgets]
+chela = 3
+chela-kernel = 3
+chela-transport = 7
