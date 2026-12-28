@@ -11,7 +11,7 @@
 # later step of the job uses it without changing rustup's default (goko's default stays stable).
 # A failed install or a failed `rustc --version` fails the script before anything is exported.
 #
-# Outside GitHub Actions (GITHUB_ACTIONS != true) it is a no-op, so tools/local-gates.sh runs
+# Outside GitHub Actions (GITHUB_ACTIONS != true) it only refuses a tracked .cargo, so tools/local-gates.sh runs
 # it without touching the developer's rustup. Local tooling pins the same version itself when
 # RUSTUP_TOOLCHAIN is unset: tools/local-gates.sh, tools/prepush-fast.sh and
 # .githooks/pre-commit all export it from ci/rust-toolchain.version (after the same semver
@@ -29,6 +29,9 @@ set -euo pipefail
 # CDPATH sends `cd scripts/..` elsewhere); unset it first (chela#164).
 unset CDPATH
 cd "$(dirname "$0")/.."
+
+# No tracked .cargo, before any cargo call; every run, local ones included (#164).
+bash ci/refuse-cargo-config.sh
 
 if [ "${GITHUB_ACTIONS:-}" != "true" ]; then
   echo "provision-toolchain: not in GitHub Actions; nothing to provision"
