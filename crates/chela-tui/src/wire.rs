@@ -187,7 +187,8 @@ pub fn frame_for(text: &str, skills: &[Listed], commands: &[String]) -> Result<V
     if name == "model" && !(announced && matches!(rest, "" | "--list")) {
         return Err(Error::other("/model needs a model name here"));
     }
-    if !rest.is_empty() && matches!(name, "stop" | "help" | "exit" | "quit") {
+    let bare = matches!(name, "stop" | "help" | "exit" | "quit") || announced && name == "retry";
+    if !rest.is_empty() && bare {
         return Err(Error::other(format!("/{name} takes no argument")));
     }
     if word.is_some() && announced {

@@ -224,7 +224,7 @@ const ROWS: &[Row] = &[
         || command_frame("orchestrate", "status"),
         Evidence::Reply("orchestrate", "no batch was started by this session"),
     ),
-    gap(
+    both(
         "/retry",
         Setup::FailedTask,
         "/retry",
@@ -773,6 +773,133 @@ fn a_compact_reports_its_outcome_and_its_spend() {
     chat.finish();
 }
 
+/// What the retried turns of a session sent, and how many `/retry` were refused.
+fn retried(chat: &Chat) -> (usize, usize) {
+    let bodies = chat.mock.bodies();
+    let sent = |body: &&String| last_prompt(body).contains("[RETRY] Resume previous task");
+    let events = chat.events();
+    let refused = events.iter().filter(|e| e["code"] == "retry_failed");
+    (bodies.iter().filter(sent).count(), refused.count())
+}
+
+/// `/retry` runs the failed task as a new turn, in queue order and also after a model switch;
+/// again after it failed again; never before a failure or after a success.
+#[test]
+fn a_retry_runs_only_after_a_failed_turn() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, n| match n {
+        0 => Reply::goal(),
+        1 | 2 => Reply::out_of_credits(),
+        _ => Reply::text("ok"),
+    });
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+    let id = chat.frame(command_frame("retry", "now"));
+    assert_eq!(chat.wait_ack(&id)["reason"], "malformed");
+    chat.frame(command_frame("retry", ""));
+    chat.wait_event("error", "no retryable failed task found");
+    chat.say("start the task");
+    chat.wait_turns(1);
+    chat.frame(json!({"type": "set_model", "model": "claude-sonnet-5"}));
+    for _ in 0..3 {
+        chat.frame(command_frame("retry", ""));
+    }
+    chat.say("go on");
+    chat.wait_turns(4);
+    assert_eq!(retried(&chat), (2, 2), "{}", chat.report());
+    assert!(chat.has(Evidence::Event("error", "last task was not a failure")));
+    let bodies = mock.bodies();
+    assert!(last_prompt(&bodies[2]).contains("Goal: parity goal. 1 ACs pending:"));
+    assert!(bodies[2].contains("claude-sonnet-5") && last_prompt(&bodies[4]).contains("go on"));
+    let ends = chat.events();
+    let ends = ends.iter().filter(|e| e["type"] == "turn_end");
+    let ends: Vec<_> = ends.map(|e| e["stop_reason"].clone()).collect();
+    assert_eq!(
+        ends,
+        ["error", "error", "assistant_stopped", "assistant_stopped"]
+    );
+    let starts = chat.events();
+    assert_eq!(
+        starts.iter().filter(|e| e["type"] == "task_start").count(),
+        4
+    );
+    chat.finish();
+}
+
+/// A prompt that billing refused before it saved a task is sent again whole: its skill and its
+/// attachment too, though an earlier task is finished.
+#[test]
+fn a_retry_sends_a_prompt_without_a_task_again() {
+    let sandbox = Sandbox::new();
+    std::fs::create_dir_all(sandbox.path("ws/.claude/skills/tidy")).expect("skills");
+    let skill = "---\nname: tidy\ndescription: tidies\n---\nSKILL-BODY";
+    std::fs::write(sandbox.path("ws/.claude/skills/tidy/SKILL.md"), skill).expect("skill");
+    std::fs::write(sandbox.path("ws/notes.md"), "NOTES-BODY").expect("notes");
+    // The read gate serves only a committed file.
+    for args in ["init -q", "add notes.md", "commit -qm notes"] {
+        let mut git = Command::new("git");
+        git.args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]);
+        git.args(args.split(' ')).current_dir(sandbox.path("ws"));
+        assert!(git.status().expect("git").success());
+    }
+    let mock = Mock::start(|_, n| match n {
+        0 => Reply::goal(),
+        1 => Reply::tool("update_task_ac", &json!({"id": "ac1", "status": "passed"})),
+        2..=4 => {
+            let phase = ["executing", "verifying", "done"][n - 2];
+            Reply::tool("task_phase", &json!({"phase": phase}))
+        }
+        5 => Reply::tool("done", &json!({"summary": "did it"})),
+        6 => Reply::out_of_credits(),
+        _ => Reply::text("ok"),
+    });
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+    chat.say("start the task");
+    chat.wait_turns(1);
+    chat.frame(json!({
+        "type": "prompt", "text": "the hall", "skill": "tidy", "attachments": ["notes.md"]
+    }));
+    chat.wait_turns(2);
+    chat.frame(command_frame("retry", ""));
+    chat.wait_turns(3);
+    assert_eq!(retried(&chat), (0, 0), "{}", chat.report());
+    for body in &mock.bodies()[6..8] {
+        for part in ["the hall", "SKILL-BODY", "NOTES-BODY"] {
+            assert!(body.contains(part), "{part}: {body}");
+        }
+    }
+    chat.frame(command_frame("retry", ""));
+    chat.wait_event("error", "last task was not a failure");
+    chat.finish();
+}
+
+/// A retried turn asks before a command and stops at an interrupt, as a prompt does. A resumed
+/// session remembers no failure, as in the plain chat.
+#[test]
+fn a_retried_turn_asks_and_can_be_interrupted() {
+    let sandbox = Sandbox::new();
+    let asks = r#"{"tool_tiers":{"bash":"require_approval"}}"#;
+    std::fs::write(sandbox.path("chela-home/config.json"), asks).expect("config");
+    let mock = Mock::start(|_, n| match n {
+        0 => Reply::goal(),
+        1 => Reply::tool("task_phase", &json!({"phase": "executing"})),
+        2 => Reply::out_of_credits(),
+        _ => Reply::tool("bash", &json!({"command": "echo hi"})),
+    });
+    let args = &["--sandbox", "workspace-write"];
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, args);
+    chat.say("start the task");
+    chat.wait_turns(1);
+    chat.frame(command_frame("retry", ""));
+    chat.wait_event("approval_request", "echo hi");
+    chat.frame(json!({"type": "interrupt"}));
+    chat.wait_event("turn_end", "interrupted");
+    chat.finish();
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &["--continue"]);
+    chat.frame(command_frame("retry", ""));
+    chat.wait_event("error", "no retryable failed task found");
+    chat.finish();
+}
+
 // ---- harness ----
 
 /// A backstop for an expected event, not a pacing (see `EVENT_WAIT` in approval_e2e.rs).
@@ -1079,6 +1206,15 @@ impl Drop for Chat<'_> {
             let _ = self.child.wait();
         }
     }
+}
+
+/// The text of the last user message with text in a request.
+fn last_prompt(body: &str) -> String {
+    let body: Value = serde_json::from_str(body).expect("json");
+    let messages = body["messages"].as_array().expect("messages");
+    let texts = messages.iter().rev().filter(|m| m["role"] == "user");
+    let mut texts = texts.map(|m| m["content"].to_string());
+    texts.next().unwrap_or_default()
 }
 
 /// The parent offers the `agent` tool; the agent it starts does not.

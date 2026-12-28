@@ -1136,8 +1136,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     with `--allow-set-model` too): `command {name, args}` is a work frame, acked at once and run
     between turns in arrival order with prompts, as the plain REPL runs a typed line. `name` is
     one of `process_start.commands` (`status`, `bg`, `skills`, `model`, `tasks`, `orchestrate`,
-    `goal`, `compact`) and `args` a string of at most 4096 bytes in one line (no line
-    break and no control character but a tab); for `model` it is empty or `--list` (a name goes through `set_model`). Any other
+    `goal`, `compact`, `retry`) and `args` a string of at most 4096 bytes in one line (no line
+    break and no control character but a tab); for `model` it is empty or `--list` (a name goes through `set_model`), for `retry` empty. Any other
     shape is `malformed`. Both loops call the same functions, so the refusals are the same
     (`tasks` and `orchestrate` in a session with CLI restrictions, such as `--sandbox` or
     `--policy`; a sandbox set only as `sandbox.preset` in `config.json` is not one, as in the
@@ -1150,7 +1150,15 @@ resume(session_id) -> session                           # reattach from SQLite s
     hook or an unreadable goal); no other reply has one. A turn counts as running while `compact`
     works, so an `interrupt` cancels it and leaves the history; one that comes later is refused
     `no_turn_running`. A provider or billing error is the plain REPL's `credits_exhausted` `error`
-    event, then the reply with `failed` and no lines.
+    event, then the reply with `failed` and no lines. `retry` becomes a prompt before any check of a
+    prompt runs, so it skips none. This loop never archives a task; it remembers how the last prompt
+    ended instead. A failed or interrupted prompt with a task state gives the plain REPL's
+    `[RETRY]` text; one that billing refused before it set a task is sent again whole, with its skill
+    and attachments; after a success there is nothing to retry (the plain REPL would still look
+    further back). A transient error and a skipped duplicate change nothing, and a resumed session
+    remembers no prompt. With nothing to retry the answer is the `error` event `retry_failed`
+    alone. When a failing turn replaced an earlier goal, the kernel rolls that goal back, so
+    `retry` cannot resume the new one.
     **`--allow-set-model`** (framed interactive input only, else a usage error): accepts
     `set_model` without the approval channel, and no other frame that needs the channel. It
     changes no policy, sandbox or approval tier and is not passed to sub-agents. The frame MAC
