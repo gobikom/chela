@@ -131,6 +131,9 @@ EXTERNAL_TOOLS="jq yq"
 #                                ci/rust-toolchain.version and exports RUSTUP_TOOLCHAIN; a
 #                                no-arg run outside GitHub Actions is its no-op arm — no
 #                                third-party module (chela#146).
+#   refuse-cargo-config.sh       bash + git (ls-files) + head: refuses a tracked .cargo (#164). A
+#                                clean tree passes; no python, no jq/yq, no network. A failing
+#                                git is a refusal, tested by CC10 in ci/test-ci-provision.sh.
 #   test-release-publish.sh     bash + coreutils over a fake `gh` in a scratch dir; no python, no
 #                                network (chela#272). (ci/test-release-workflow.sh needs PyYAML
 #                                and hard-fails without it, so it is not listed.)
@@ -168,6 +171,7 @@ ci/test-ci-selftest-scope.sh
 scripts/ci-provision.sh
 ci/test-ci-provision.sh
 ci/provision-toolchain.sh
+ci/refuse-cargo-config.sh
 ci/test-release-publish.sh
 ci/test-ci-test-parts.sh
 "
