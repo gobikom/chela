@@ -195,6 +195,8 @@ for a replace string in a shell script, or a command with hundreds of options be
 another launcher, sooner when a word holds `IFS`), or a launcher has more than 64 options of its
 own. So does a command with a word right before a redirection that shells read differently (two or
 more digits, a digit before `&>`, `{name}`): only `exec` and the end of a group or loop may have one.
+And so does a command where a backslash at a line end splits a redirection operator or the start of a
+substitution.
 
 ### 4.4 Display-only invariants (BUX-4, chela#567 #759)
 
