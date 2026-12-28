@@ -327,8 +327,8 @@ mod tests {
             Err(RuntimeError::transient("later")),
             turn(TurnEnd::DuplicateSkipped),
         ] {
-            assert_eq!(last.retry(), Ok((payload("p"), None)));
             last.ended(&payload("q"), &result, [None; 2]);
+            assert_eq!(last.retry(), Ok((payload("p"), None)));
         }
         last.refused = true;
         assert!(retry(&mut last).contains("refused before it ran"));
