@@ -3721,6 +3721,9 @@ pub struct PolicyAwareBridge {
     /// chela#651 P1b: the runtime's approval channel, so an `agent/` model's tool
     /// calls are asked like the direct path's (empty channel: `check`, never wait).
     approvals: Option<std::sync::Arc<chela_kernel::approval::ApprovalChannel>>,
+    /// The supervised child's irreversible-action check, shared with the runtime. Until one
+    /// is shared, a gate without a grant: it refuses, and spends nothing.
+    irreversible: std::sync::Arc<chela_kernel::irreversible::IrreversibleGate>,
     /// chela#859: the run's hook engine, so PostToolUse fires for bridge calls
     /// exactly as it does on the direct path (`conversation.rs`). PreToolUse
     /// already runs through the `HookPolicyEngine` wrap of `policy_engine`.
@@ -3745,6 +3748,17 @@ impl PolicyAwareBridge {
         self
     }
 
+    /// Share the runtime's irreversible-action check, so its one-time grant works here too
+    /// and requests refused here reach the result file.
+    #[must_use]
+    pub fn with_irreversible_gate(
+        mut self,
+        gate: std::sync::Arc<chela_kernel::irreversible::IrreversibleGate>,
+    ) -> Self {
+        self.irreversible = gate;
+        self
+    }
+
     pub fn new(
         executor: ChelaToolExecutor,
         policy_engine: Box<dyn chela_policy::PolicyEngine>,
@@ -3761,6 +3775,9 @@ impl PolicyAwareBridge {
             budget_spent: 0,
             name_map,
             approvals: None,
+            irreversible: std::sync::Arc::new(
+                chela_kernel::irreversible::IrreversibleGate::from_env_without_grant(),
+            ),
             hook_engine: None,
         }
     }
@@ -3986,7 +4003,15 @@ impl PolicyAwareBridge {
         name: &str,
         input: &str,
     ) -> (chela_kernel::BridgeCallResult, String, String) {
-        let internal_name = match self.resolve_internal_name(name) {
+        let resolved = self.resolve_internal_name(name);
+        // The direct path's first check, also for a tool the bridge does not offer.
+        if let Some(chela_policy::PolicyDecision::Deny { policy_id, reason }) =
+            (self.irreversible).refuse_delegation(resolved.unwrap_or(name))
+        {
+            let refusal = chela_kernel::BridgeCallResult::PolicyDenied { policy_id, reason };
+            return (refusal, name.to_string(), input.to_string());
+        }
+        let internal_name = match resolved {
             Some(n) => n.to_string(),
             None => {
                 return (
@@ -4040,6 +4065,10 @@ impl PolicyAwareBridge {
                 info.tool_name, info.original_policy_id, info.override_source, info.override_reason
             ));
         }
+        // The direct path's last check, on the effective input after every other decision.
+        let redactor = &self.executor.redactor;
+        let decision =
+            (self.irreversible).check(&internal_name, input, decision, || redactor.clone());
         let result = match decision {
             chela_policy::PolicyDecision::Allow if is_task_tool => {
                 let mut state = self

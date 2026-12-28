@@ -1702,7 +1702,8 @@ MCP-discovered tool names and `msg_send` are not included.
 ### Irreversible actions in supervised children
 
 In ledger-supervised sessions, `bash` and `monitor_start` check the entire command line
-for Git or GitHub CLI names, including quote-split names and globs that could match them.
+(the same check and one-time grant on the direct tool path and the `agent/` model bridge) for
+Git or GitHub CLI names, including quote-split names and globs that could match them.
 Glob matching over-approximates: any bracket expression (POSIX classes included) counts as
 one arbitrary character that may close at any later `]`, an extglob group such as `@(...)`
 counts as any text, and an unclosed bracket or group counts as a mention. When the line
@@ -1770,6 +1771,7 @@ like a Git directory (`HEAD`, `objects/`, `refs/`, `config`): Git treats it as a
 and its configuration runs on `git -C <dir> fetch` or `ls-remote`. A follow-up change
 hardens the Git environment of supervised children against some of these configuration paths (#233).
 Ordinary sessions, non-command tools, and foreign workers (`exec-claude`) are not covered.
+Hooks, verify commands and MCP servers that the operator configures run outside this check.
 For an eligible request such as `git push`, the supervisor blocks the task. Inspect the
 exact command with `chela tasks show <id>`, then run `chela tasks approve <id>` or
 `chela tasks deny <id> --reason ...`. `--actor` is recorded, not authenticated. Approval is
