@@ -4140,10 +4140,11 @@ impl VerboseObserver {
     /// The `[tool:NAME] ` prefix and body of a tool-call line.
     fn tool_line(&self, name: &str, input: &str) -> (String, String) {
         let prefix = format!("[tool:{}] ", label_safe(&self.redactor, name));
-        let summary = display_safe(
-            &self.redactor,
-            &summarize_tool_input(&redact_tool_input(&self.redactor, input)),
-        );
+        // chela#601: this text is masked twice, and a new mask in the first pass may take along
+        // the key the second one needs, so only the last pass reads what something hidden splits.
+        let input =
+            chela_transport::scrub::without_hidden(|| redact_tool_input(&self.redactor, input));
+        let summary = display_safe(&self.redactor, &summarize_tool_input(&input));
         let body = self.truncate(&summary, prefix.len()).into_owned();
         (prefix, body)
     }
@@ -18225,6 +18226,10 @@ mod tests {
             assert!(!leaks(&body), "{what}: {body}");
             assert!(body.contains("[REDACTED:"), "{what}: {body}");
         }
+        // chela#601: a mask the first pass adds may not take along the key the second reads.
+        let twice = "(\"x-api-key\",\"V\\x17\u{85})\\1muAkP";
+        let (_, tool) = observer.tool_line("bash", twice);
+        assert!(!tool.contains("muAkP"), "{tool:?}");
     }
 
     /// chela#1075: a tool name, policy id and verdict are one-line, control/bidi-free and

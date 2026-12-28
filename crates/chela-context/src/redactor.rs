@@ -1798,7 +1798,9 @@ pub const PROBE_LINES: usize = 8;
 
 /// chela#1192 K1: line-granular display redaction of a text stream. Raw provider deltas go
 /// in; only text that is a prefix of `redact_for_display(<everything pushed>)` comes out, so a
-/// preview can never show a byte the final `message` redacts. Emission stops at the last `\n`,
+/// preview does not show a byte the final `message` redacts, with one exception: a credential
+/// that a written escape splits across lines (chela#601) can show its first line, as it did
+/// before the final text masked it; the stream then latches. Emission stops at the last `\n`,
 /// before any unclosed `-----BEGIN`, and before a tail that could still become a known value.
 /// If a later chunk changes an already-emitted span, it latches and stops emitting until
 /// [`Self::finish`] or [`Self::reset`].

@@ -3648,9 +3648,20 @@ pub fn scrub_one_line(text: &str) -> String {
         // line, never before a rule reads it: the nested-YAML and same-indent-list block rule,
         // and the credentials read on the text without what shows nothing (joiners, terminal
         // sequences: [`HIDDEN`]). Each is placed on its own: alignment reads the ends of the spans it
-        // places, so one set never moves where another lands.
-        let split = extras().then(|| hidden_split_spans(&hidden_views(text)));
-        for extra in [block_extra_spans(text), split.unwrap_or_default()] {
+        // places, so one set never moves where another lands. chela#601: the joiner-free view is
+        // main's own reading, so its spans are placed apart from those of the other views.
+        let views = if extras() {
+            hidden_views(text)
+        } else {
+            Vec::new()
+        };
+        let joiners = usize::from(text.contains(is_joiner)).min(views.len());
+        let (joined, hidden) = views.split_at(joiners);
+        for extra in [
+            block_extra_spans(text),
+            hidden_split_spans(joined),
+            hidden_split_spans(hidden),
+        ] {
             spans.extend(place_by_alignment(text, &floor, extra));
         }
         return replace_spans(&floor, spans);
@@ -3866,7 +3877,7 @@ fn error_message_parts(line: &str) -> Option<(usize, usize, String)> {
 
 /// Whether every char `new` shows outside a marker (a cut's `…` and a joiner aside) is, in
 /// order, a char `old` shows outside one.
-fn shows_no_more(new: &str, old: &str) -> bool {
+pub(crate) fn shows_no_more(new: &str, old: &str) -> bool {
     let bare = |text: &str| {
         let (mut out, mut rest) = (String::with_capacity(text.len()), text);
         while let Some(at) = rest.find("[REDACTED:") {

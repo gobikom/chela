@@ -98,6 +98,27 @@ fn a_key_split_by_a_hidden_gap_is_masked_in_every_sink() {
     );
 }
 
+/// The spans of the joiner-free view land where they did before the other views were read:
+/// placed in one set, the last mask moved and the token after it showed.
+#[test]
+fn a_new_mask_never_moves_a_joiner_mask() {
+    let text = "Authorization\u{7}: Bearer TOK{Authorization: \u{1b}[12Bearer TOK\u{200d} z";
+    let out = scrub::scrub_one_line(text);
+    assert!(!out.contains("TOK"), "{out:?}");
+}
+
+/// An error line is masked more than once: a mask the first pass adds may not take along the
+/// key the next one reads.
+#[test]
+fn an_error_line_shows_no_more_than_without_the_hidden_reading() {
+    let r = redactor();
+    let text = "\u{200d}passwd=\"\nAIzaCOZOBprxNiOhtzL8veAi0hGyvDBG75N3shy&efresh\"passwd:(\\u001b]\n\\007&";
+    let line = || text::error_line("c", text, &|t: &str| r.redact_for_display(t));
+    let old = scrub::without_hidden(line);
+    assert!(!old.contains("efresh"), "{old:?}");
+    assert_eq!(line(), old);
+}
+
 #[test]
 fn hidden_gaps_in_text_without_a_key_change_no_mask() {
     let r = redactor();
