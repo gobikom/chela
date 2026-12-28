@@ -115,6 +115,9 @@ impl<F: Fn(u8) -> bool> Memo<F> {
     }
 }
 
+/// The markers of chela's last mask (`FINAL_MARKERS` in chela-transport), of one length.
+const FINAL_MARKERS: [&[u8]; 2] = [b"[REDACTED:square-token]", b"[REDACTED:docker-token]"];
+
 /// `text` with credential shapes replaced by `[REDACTED:<label>]`, and how many were.
 pub fn scrub_counted(text: &str) -> (String, usize) {
     // The legacy spans and the new ones, both found on the original and merged once, so no
@@ -195,6 +198,12 @@ fn spans_with(text: &str, legacy: bool) -> Vec<(usize, usize, &'static str)> {
             if n >= 10 {
                 spans.push((i, i + 5 + n, "slack-token"));
             }
+        }
+        // chela#545: chela's last mask can cut a key in two; what is glued to its marker is key.
+        let at = i + FINAL_MARKERS[0].len();
+        let marker = &b[i..at.min(b.len())];
+        if FINAL_MARKERS.contains(&marker) && b.get(at).is_some_and(|&c| key_char(c)) {
+            spans.push((at, at + bearer.run(b, at), "token"));
         }
     }
     spans
@@ -470,6 +479,37 @@ mod tests {
                         "{name} before {n:?} kept: {before}"
                     );
                 }
+            }
+        }
+    }
+
+    /// chela#545: the last mask of chela can end a value early; the rest of it stays hidden,
+    /// and text that only stands next to a marker is left alone.
+    #[test]
+    fn the_rest_of_a_key_after_a_final_marker_is_hidden() {
+        for marker in ["[REDACTED:square-token]", "[REDACTED:docker-token]"] {
+            for rest in [
+                "npm_Zq8Zq8Zq8",
+                "hf_Zq8Zq8",
+                "sk_live_Zq8",
+                "pi-Zq8Zq8.Zq8=",
+                "Zq8",
+            ] {
+                for before in ["", "Bearer ", "key=", "x-api-key: ", "a "] {
+                    let input = format!("{before}{marker}{rest} end");
+                    let out = scrub(&input);
+                    assert!(!out.contains("Zq8"), "{input} -> {out}");
+                    assert!(out.ends_with(" end"), "{input} -> {out}");
+                    assert_eq!(scrub(&out), out, "fixed point {input}");
+                }
+            }
+            for same in [
+                format!("token {marker} was used"),
+                format!("({marker}), {marker}. {marker}: x \"{marker}\""),
+                format!("{marker}{marker}\n{marker}/v1"),
+                "[REDACTED:MY_KEY]_suffix".to_string(),
+            ] {
+                assert_eq!(scrub(&same), same);
             }
         }
     }

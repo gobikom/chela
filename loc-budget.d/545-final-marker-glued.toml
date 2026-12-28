@@ -1,0 +1,3 @@
+# chela#545 row 512-1 (the rest of a key after a marker of the last mask was shown, loc_bump): the scrub of chela-tui hides what is glued to such a marker. Measured with scripts/loc-gate.sh on fix/52-tui-colour-before-key e8d6d95c plus this change: chela-tui 6944 to 6952.
+[budgets]
+chela-tui = 8
