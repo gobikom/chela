@@ -1114,7 +1114,7 @@ fn orchestrate_report_native_scope() {
             "test",
         )
         .unwrap();
-    let scope = "chela gates dispatch, result acceptance, and recognized Git/GitHub CLI commands in bash/monitor_start (a command-text check); it checks agent launches lexically in bash, monitor_start, and skill run, and refuses native delegation tools in supervised children (see README \"Irreversible actions in supervised children\")";
+    let scope = "chela gates dispatch, result acceptance, and recognized Git/GitHub CLI commands in bash/monitor_start (a command-text check); it checks agent launches lexically in bash, monitor_start, and skill run, and refuses native delegation tools in supervised children on the direct tool path (see README \"Irreversible actions in supervised children\")";
     let (code, out, err) = sb.run(&["orchestrate", "--report", "rel"]);
     assert_eq!(code, 0, "{err}");
     line(&out, &format!("gate scope (in-process): {scope}"));

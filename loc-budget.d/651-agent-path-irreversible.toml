@@ -1,0 +1,10 @@
+# Refs chela#651 (irreversible commands on the agent/ path): one IrreversibleGate in
+# chela-kernel holds the check, the one-time grant and the refused requests. The runtime and
+# the agent/ bridge share it, and a held agent/ worker reports Blocked so its task waits for a
+# person. It decides in-process tool calls, so it cannot move to an MCP server.
+# Measured with scripts/loc-gate.sh on main 0f782274 plus this change: chela-kernel 23080 to
+# 23168, chela-tools 28321 to 28341, chela 30323 to 30351, total 146103 to 146239.
+[budgets]
+chela = 28
+chela-kernel = 88
+chela-tools = 20
