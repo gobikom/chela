@@ -14,7 +14,8 @@
 # and vendor-audit gates CI runs from the PR checkout, their self-tests and baseline updaters,
 # and the patch log the audit reads (`PATCHES.md`, `patches.d/`) (#164 c3.3, c4.1), and every
 # other script a ci.yml `run:` names (#164 chela#391: G16 in ci/test-runs-on-split.sh keeps the
-# list complete). An unlabelled PR can edit any of these in the same diff they
+# list complete), and every local action (`action.yml` / `action.yaml` at any depth, and
+# `.github/actions/`) (#164). An unlabelled PR can edit any of these in the same diff they
 # gate, silently weakening CI without visible acknowledgement. This guard
 # fails any PR that touches those paths — or the guard itself (see GUARDED_FILES) — unless the
 # PR carries the `ci-change` label.
@@ -66,14 +67,17 @@ HEAD=$2
 CI_PREFIX='.github/workflows/'
 # Directory prefixes: anything at any depth below, and the bare directory itself (a symlink
 # swap of the whole directory shows up as the bare path).
-GUARDED_DIRS=("$CI_PREFIX" patches.d/)
+# .github/actions/ (#164): local actions, whatever a workflow step there runs (action file, script, Dockerfile).
+GUARDED_DIRS=("$CI_PREFIX" .github/actions/ patches.d/)
 # #164 r550 I1: what cargo and rustup read as configuration, at any depth (cargo reads
 # `.cargo/config` and `.cargo/config.toml` in the cwd and every parent; rustup reads
 # rust-toolchain / rust-toolchain.toml the same way). A PR-added `[alias] fmt = ["run", ...]`
 # makes `cargo fmt` build and run PR code; a `build.rustc-wrapper` does the same for builds.
 # Any path with a `.cargo` component, or whose last component is one of GUARDED_BASENAMES.
 GUARDED_COMPONENTS=(.cargo)
-GUARDED_BASENAMES=(rust-toolchain rust-toolchain.toml)
+# action.yml / action.yaml (#164): a composite action at any depth runs in the job of the workflow that
+# uses it; ci/test-runs-on-split.sh pins it (RUN_PINS) and this makes its edit need the label.
+GUARDED_BASENAMES=(rust-toolchain rust-toolchain.toml action.yml action.yaml)
 LABEL='ci-change'
 GUARDED_FILES=(
   ci/test-gates-wired.sh

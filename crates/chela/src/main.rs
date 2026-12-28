@@ -113,6 +113,7 @@ USAGE:
     chela usage --json         # Usage status across providers
     chela usage grok [--json]  # Grok subscription credit usage (no account identity)
     chela usage budget        # current host paid-API budget (read-only)
+    chela sessions list [--all-cwd] [--json]
     chela sessions search <q> [--all-cwd] [--raw] [--limit N]
     chela sessions show <id> [--all-cwd] [--full]
     chela tasks list [--status S] [--batch B] [--queue Q] [--limit N] [--all-cwd] [--json]
@@ -120,14 +121,14 @@ USAGE:
     chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat] [--expect-request ID [--expect-sha SHA256] [--expect-point POINT]]  # approve a gate-blocked task (re-queues it); --expect-* refuse when the request is not the one named
     chela tasks deny <id> [--reason TEXT] [--actor NAME] [--all-cwd]  # deny a gate-blocked task (re-queues it)
     chela tasks cancel <id> [--reason TEXT] [--actor NAME] [--force] [--all-cwd]  # cancel a stuck task (live lease needs --force)
-    chela orchestrate --batch FILE [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--no-commands] [--quiet]
-    chela orchestrate --issues N,N --repo OWNER/NAME --batch-id ID --gh-bin ABS [--agent NAME] [--allow-external-author] [--worker ...] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--no-commands] [--quiet]
+    chela orchestrate --batch FILE [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--no-commands] [--mail-to SESSION_ID] [--quiet]
+    chela orchestrate --issues N,N --repo OWNER/NAME --batch-id ID --gh-bin ABS [--agent NAME] [--allow-external-author] [--worker ...] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--no-commands] [--mail-to SESSION_ID] [--quiet]
     chela orchestrate --report BATCH_ID [--json]
         --no-commands: this run's jobs get no tool that runs a command or drives another
         session (no bash, monitor_*, agent_*, ping_reply or MCP tools) and no configured
         verify commands. In-process worker only. Per run: pass it again to resume. Your
         hooks and MCP servers still run.
-    chela supervisor run [--cwd DIR] [--queue NAME] [--worker in-process|exec-claude] [--claude-bin <abs path>] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS] [--nudge-after-secs S --nudge-max N]
+    chela supervisor run [--cwd DIR] [--queue NAME] [--worker in-process|exec-claude] [--claude-bin <abs path>] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS] [--nudge-after-secs S --nudge-max N] [--mail-to SESSION_ID]
                           # fail-closed child ceiling: no MCP-discovered tools, no msg_send
                           # exec-claude runs claude -p unconfined with AllowAll, regardless of startup policy; chela gates dispatch and accept only (I6). Refuses foreign budget/run caps and confinement.
                           # In-process only (ignored by exec-claude): max_iterations, max_output_tokens, provider_call_budget_secs, CHELA_MAX_ITERATIONS, CHELA_MAX_OUTPUT_TOKENS.
@@ -21444,7 +21445,10 @@ truncated-stream gap"
         ));
         assert!(Cli::parse(&args(&["sessions", "show", "abc", "--all-cwd"])).is_ok());
         assert!(Cli::parse(&args(&["sessions"])).is_err());
+        assert!(super::USAGE.contains("chela sessions list [--all-cwd] [--json]"));
         assert!(super::USAGE.contains("chela sessions search"));
+        // Both `orchestrate` lines and `supervisor run`.
+        assert_eq!(super::USAGE.matches("[--mail-to SESSION_ID]").count(), 3);
         assert!(super::USAGE.contains("chela sessions show"));
     }
 

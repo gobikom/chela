@@ -265,6 +265,18 @@ seen_refs = set()
 unresolved = []   # `uses: ./...` pointing at nothing this gate can scan
 
 
+class NoAliasLoader(yaml.SafeLoader):
+    """#164: refuses an alias as it is parsed. No workflow or action here uses one, and a few lines
+    of nested aliases expand to millions of nodes in the walks below."""
+
+    def compose_node(self, parent, index):
+        if self.check_event(yaml.events.AliasEvent):
+            event = self.peek_event()
+            raise yaml.composer.ComposerError(
+                None, None, f"an alias (*{event.anchor}) is refused: write the value out", event.start_mark)
+        return super().compose_node(parent, index)
+
+
 def load_yaml(path):
     """Parse `path`, or record WHY it could not be parsed. Never silently skips.
 
@@ -274,7 +286,7 @@ def load_yaml(path):
     """
     try:
         with open(path) as handle:
-            return yaml.safe_load(handle)
+            return yaml.load(handle, Loader=NoAliasLoader)
     except (OSError, yaml.YAMLError) as error:
         unreadable.append((path, f"{type(error).__name__}: {error}"))
         return None

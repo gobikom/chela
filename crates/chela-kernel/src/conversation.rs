@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::{Display, Formatter};
+use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -145,11 +146,12 @@ impl LiveSink for NoLiveSink {
     fn discard(&mut self) {}
 }
 
-/// Routes a live call into the turn observer.
-struct ObserverSink<'a>(&'a mut dyn TurnObserver);
+/// Routes a live call into the turn observer; the flag says whether any text was shown.
+struct ObserverSink<'a>(&'a mut dyn TurnObserver, bool);
 
 impl LiveSink for ObserverSink<'_> {
     fn delta(&mut self, text: &str) {
+        self.1 = true;
         self.0.on_text_delta(text);
     }
     fn warn(&mut self, message: &str) {
@@ -161,6 +163,120 @@ impl LiveSink for ObserverSink<'_> {
     fn boundary(&mut self) {
         self.0.on_text_block_end();
     }
+}
+
+/// chela#10: stands in for an image the provider refused.
+const IMAGE_REFUSED: &str = "[image not shown: the provider refused it]";
+/// Characters of the refusal shown in the warning, cut after redaction.
+const REFUSAL_SHOWN_CHARS: usize = 512;
+/// A longer error body is not parsed.
+const REFUSAL_BODY_CAP: usize = 64 * 1024;
+/// How the providers' image refusals open, lower case.
+const IMAGE_REFUSALS: [&str; 10] = [
+    "invalid image.",
+    "invalid image data",
+    "could not process image",
+    "image does not match",
+    "image exceeds",
+    "image_url is only supported",
+    "invalid content type. image_url",
+    "the image data you provided",
+    "at least one of the image dimensions",
+    "you uploaded an unsupported image",
+];
+
+fn image_key(model: &str, image: &chela_context::session::ToolImage) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    (model, image.media_type().mime(), image.base64()).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Leaves out of `messages` every image `refused` picks, saying so in its tool result.
+fn strip_images(
+    messages: &mut [ConversationMessage],
+    mut refused: impl FnMut(&chela_context::session::ToolImage) -> bool,
+) {
+    for message in messages {
+        let before = message.blocks.len();
+        message
+            .blocks
+            .retain(|block| !matches!(block, ContentBlock::Image(image) if refused(image)));
+        if message.blocks.len() < before {
+            if let Some(ContentBlock::ToolResult { output, .. }) = message.blocks.first_mut() {
+                output.push('\n');
+                output.push_str(IMAGE_REFUSED);
+            }
+        }
+    }
+}
+
+/// Whether a provider error refuses an image of the request. The kernel sees the error as text:
+/// `LABEL returned STATUS[ (KIND)]: DETAIL`, DETAIL being the message or the raw body. A word
+/// "image" alone is not enough: the status and the provider's error fields decide.
+fn is_image_refusal(error: &str) -> bool {
+    let Some((_, rest)) = error.split_once(" returned ") else {
+        return false;
+    };
+    let Some((head, detail)) = rest.split_once(": ") else {
+        return false;
+    };
+    let status = head.split(' ').next().unwrap_or_default();
+    let kind = head
+        .split_once(" (")
+        .and_then(|(_, kind)| kind.strip_suffix(')'));
+    match (status, kind) {
+        // A Responses stream error: `EVENT (CODE): REASON`.
+        ("502", Some("responses_stream_error")) => {
+            detail.split_once("): ").is_some_and(|(event, reason)| {
+                let code = event.split_once(" (").map_or("", |(_, code)| code);
+                code.contains("image") || refuses_image(reason)
+            })
+        }
+        ("400" | "413" | "422", Some(kind)) => {
+            kind == "invalid_request_error" && refuses_image(detail)
+        }
+        ("400" | "413" | "422", None) => body_refuses_image(detail),
+        _ => false,
+    }
+}
+
+fn refuses_image(message: &str) -> bool {
+    // Anthropic names the block: `messages.1.content.0. … .image.source.base64: …`.
+    let block = message.split_once(": ").is_some_and(|(path, _)| {
+        path.starts_with("messages.") && !path.contains(' ') && path.contains(".image")
+    });
+    let message = message.to_ascii_lowercase();
+    block || IMAGE_REFUSALS.iter().any(|open| message.starts_with(open))
+}
+
+fn body_refuses_image(body: &str) -> bool {
+    if body.len() > REFUSAL_BODY_CAP {
+        return false;
+    }
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let text = |pointer| {
+        body.pointer(pointer)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+    };
+    let param = text("/error/param");
+    let in_input = param.starts_with("messages") || param.starts_with("input");
+    text("/error/code").contains("image")
+        || (in_input && param.contains(".image"))
+        || refuses_image(text("/error/message"))
+        || refuses_image(text("/detail"))
+}
+
+/// The warning of a retried refusal: the provider's text, masked before it is cut.
+fn refusal_warning(error: &str, redactor: &chela_context::redactor::SecretRedactor) -> String {
+    let safe = redactor.one_line_safe(error);
+    let (shown, _) = chela_context::truncate_at_char_boundary(&safe, REFUSAL_SHOWN_CHARS);
+    format!(
+        "the provider refused the request's images; they are no longer sent to this model. \
+         Refusal: {shown}"
+    )
 }
 
 /// What a task-end budget reset did (chela#47.1). The reset is always immediate (chela#149
@@ -2817,8 +2933,13 @@ fn strip_mcp_prefix(name: &str) -> &str {
 /// chela#1378: the stderr line for a skill that failed to prepare, redacted with the
 /// executor's registered-secret display redactor. The skill name is model-supplied and
 /// can carry a registered value; this line goes to the terminal/log, so it must not.
+/// chela#541: one clean line too, since the name and the skill's path can hold escape codes.
 fn skill_prepare_failed_line(executor: &dyn ToolExecutor, error: &str) -> String {
-    executor.redact_display(&format!("[chela] skill prepare failed: {error}"))
+    let line = executor.redact_display(&format!("[chela] skill prepare failed: {error}"));
+    let redactor = executor.display_redactor();
+    redactor
+        .unwrap_or_else(|| chela_context::redactor::SecretRedactor::new(&Default::default()))
+        .one_line_safe(&line)
 }
 
 /// Map a skill tool invocation to a canonical phase name (chela#311).
@@ -3180,6 +3301,8 @@ pub struct ConversationRuntime<C, T> {
     /// `Declined` check means something for dense content (chela#844 W3-1). Reset to
     /// 1.0 by [`Self::reset`] and whenever the context window changes (model switch).
     estimate_ratio: f64,
+    /// chela#10: images a provider refused, by model. They are not sent to it again.
+    refused_images: HashSet<u64>,
     observer: Box<dyn TurnObserver>,
     turn_number: u32,
     /// Runtime copy of the structured task state. Mirrored to
@@ -3488,6 +3611,7 @@ where
             spend,
             compaction_config: CompactionConfig::default(),
             estimate_ratio: 1.0,
+            refused_images: HashSet::new(),
             observer: Box::new(NoopObserver),
             turn_number: 0,
             task_state,
@@ -7002,6 +7126,61 @@ where
         self.plan_notes_held = held;
     }
 
+    /// One provider call of the turn. chela#10: a request refused for its images is sent once
+    /// more without them, unless text was already shown or the turn is being interrupted.
+    fn stream_retrying_refused_images(
+        &mut self,
+        request: ApiRequest,
+        model: &str,
+        iterations: usize,
+    ) -> Result<StreamOutcome, RuntimeError> {
+        let has_images = request.messages.iter().any(|message| {
+            let mut blocks = message.blocks.iter();
+            blocks.any(|block| matches!(block, ContentBlock::Image(_)))
+        });
+        let spare = has_images.then(|| request.clone());
+        let iteration = u32::try_from(iterations).ok();
+        // chela#1192 K1: `observer` and `api_client` are disjoint fields, so the live sink
+        // borrows only the observer while the client streams.
+        let mut sink = ObserverSink(&mut *self.observer, false);
+        let streamed = self.api_client.stream_live(request, &mut sink);
+        let shown = sink.1;
+        self.observer.on_text_stream_end(streamed.is_ok());
+        self.report_failed_calls(iteration, false);
+        let (Err(error), Some(mut retry)) = (&streamed, spare) else {
+            return streamed;
+        };
+        let refusal = error.to_string();
+        if shown
+            || !is_image_refusal(&refusal)
+            || self.interrupt_ends_turn(error.policy_id().is_some())
+        {
+            return streamed;
+        }
+        if let Some(stop) = self.tool_executor.take_credit_stop() {
+            return Err(stop);
+        }
+        let mut left_out = Vec::new();
+        strip_images(&mut retry.messages, |image| {
+            left_out.push(image_key(model, image));
+            true
+        });
+        let retried = self
+            .api_client
+            .stream_live(retry, &mut ObserverSink(&mut *self.observer, false));
+        self.observer.on_text_stream_end(retried.is_ok());
+        self.report_failed_calls(iteration, false);
+        if retried.is_ok() {
+            self.refused_images.extend(left_out);
+            let redactor = self.tool_executor.display_redactor().unwrap_or_else(|| {
+                chela_context::redactor::SecretRedactor::new(&Default::default())
+            });
+            let warning = refusal_warning(&refusal, &redactor);
+            self.observer.on_provider_warning(&warning);
+        }
+        retried
+    }
+
     /// chela#869 R1: count every call the client sent that failed before a response, at the
     /// model it went to, with whatever usage the provider reported before failing.
     fn report_failed_calls(&mut self, iteration: Option<u32>, side_call: bool) {
@@ -7381,13 +7560,19 @@ where
             self.api_client.set_turn_sections(
                 system_prompt[self.turn_base_len.min(system_prompt.len())..].to_vec(),
             );
-            let request = ApiRequest {
+            let mut request = ApiRequest {
                 system_prompt,
                 task_state: self.request_tail(),
                 ledger_block: self.ledger_block.clone(),
                 turn_skill,
                 messages: self.request_messages(),
             };
+            let model = self.api_client.active_model().unwrap_or_default();
+            let model = model.to_string();
+            let refused = &self.refused_images;
+            strip_images(&mut request.messages, |image| {
+                refused.contains(&image_key(&model, image))
+            });
             self.api_client
                 .set_task_state_context(self.task_state.clone());
             // chela#844 W3-1: measured from the session the request above was just
@@ -7399,13 +7584,7 @@ where
             if let Some(stop) = self.tool_executor.take_credit_stop() {
                 return Err(stop);
             }
-            // chela#1192 K1: `observer` and `api_client` are disjoint fields, so the live sink
-            // borrows only the observer while the client streams.
-            let streamed = self
-                .api_client
-                .stream_live(request, &mut ObserverSink(&mut *self.observer));
-            self.observer.on_text_stream_end(streamed.is_ok());
-            self.report_failed_calls(u32::try_from(iterations).ok(), false);
+            let streamed = self.stream_retrying_refused_images(request, &model, iterations);
             let outcome = match streamed {
                 Ok(outcome) => outcome,
                 // chela#651 P1a-int: an interrupt drops the in-flight provider
@@ -26469,6 +26648,55 @@ mod subagent_batch_tests {
             "[chela] skill prepare failed: unknown skill: not-a-secret"
         );
     }
+
+    /// chela#541: the line is one line without terminal codes or hidden characters, with a
+    /// redactor and without one, and a value the codes split is still masked.
+    #[test]
+    fn skill_prepare_failed_line_is_one_clean_line() {
+        struct Plain;
+        impl ToolExecutor for Plain {
+            fn execute(&mut self, _tool: &str, _input: &str) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+        }
+        struct WithRedactor;
+        impl ToolExecutor for WithRedactor {
+            fn execute(&mut self, _tool: &str, _input: &str) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+            fn redact_display(&self, text: &str) -> String {
+                self.display_redactor()
+                    .expect("redactor")
+                    .redact_for_display(text)
+            }
+            fn display_redactor(&self) -> Option<chela_context::redactor::SecretRedactor> {
+                Some(chela_context::redactor::SecretRedactor::new(
+                    &std::collections::HashMap::from([(
+                        "MY_KEY".to_string(),
+                        "QaSyntheticBlueCedar7174".to_string(),
+                    )]),
+                ))
+            }
+        }
+        let error = "unknown skill: a\u{1b}]0;title\u{7}b\r\nc\u{9b}2Jd\u{202e}e\u{200b}f";
+        for executor in [&Plain as &dyn ToolExecutor, &WithRedactor] {
+            let line = super::skill_prepare_failed_line(executor, error);
+            assert!(
+                line.starts_with("[chela] skill prepare failed: unknown skill: a"),
+                "{line:?}"
+            );
+            assert!(
+                !line
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{200b}')),
+                "{line:?}"
+            );
+        }
+        let split = "unknown skill: QaSynthetic\u{200b}BlueCedar7174";
+        let line = super::skill_prepare_failed_line(&WithRedactor, split);
+        assert!(line.contains("[REDACTED:MY_KEY]"), "{line:?}");
+        assert!(!line.contains("BlueCedar"), "{line:?}");
+    }
 }
 
 /// chela#1432: every `policy_evaluated.input_summary` is redacted on the whole input
@@ -26811,5 +27039,228 @@ mod policy_summary_tests {
                 assert_eq!(summary, site.input(arg), "{site:?}");
             }
         }
+    }
+}
+
+/// chela#10: which errors refuse an image, and when the retry is skipped.
+#[cfg(test)]
+mod image_refusal_tests {
+    use super::*;
+    use chela_context::session::{ImageMediaType, ToolImage};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    const REFUSAL: &str = "anthropic returned 400 Bad Request (invalid_request_error): \
+                           messages.0.content.0.image.source.base64: unusable";
+
+    #[test]
+    fn refusal_shapes_of_the_providers() {
+        for yes in [
+            REFUSAL,
+            "anthropic returned 400 Bad Request (invalid_request_error): Could not process image",
+            "openai returned 400 Bad Request: {\"error\":{\"code\":\"image_parse_error\"}}",
+            "openai returned 400 Bad Request: {\"error\":{\"param\":\"messages[1].content[0].image_url\"}}",
+            "openai returned 413 Payload Too Large: {\"error\":{\"message\":\"Image exceeds the size limit\"}}",
+            "codex returned 422 Unprocessable Entity: {\"detail\":\"Invalid image data\"}",
+            "codex returned 502 Bad Gateway (responses_stream_error): error (error): Invalid image.",
+        ] {
+            assert!(is_image_refusal(yes), "{yes}");
+        }
+        let long = format!(
+            "openai returned 400 Bad Request: {{\"error\":{{\"code\":\"image_parse_error\"}},\"pad\":\"{}\"}}",
+            "p".repeat(REFUSAL_BODY_CAP)
+        );
+        for no in [
+            long.as_str(),
+            "",
+            "image",
+            "openai returned 400 Bad Request: {\"error\":{\"param\":\"tools[0].image\"}}",
+            "openai returned 500 Internal Server Error: {\"error\":{\"code\":\"image_parse_error\"}}",
+            "anthropic returned 413 Payload Too Large (request_too_large): Image exceeds",
+            "anthropic returned 400 Bad Request (invalid_request_error): messages.0: image too long",
+            "codex returned 502 Bad Gateway (responses_stream_error): response.failed (server_error): busy",
+            "request returned nothing: Invalid image.",
+        ] {
+            assert!(!is_image_refusal(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn the_warning_masks_a_secret_before_it_cuts() {
+        let secret = "QaSyntheticBlueCedar7174";
+        let known = std::collections::HashMap::from([("MY_KEY".to_string(), secret.to_string())]);
+        let redactor = chela_context::redactor::SecretRedactor::new(&known);
+        // The value straddles the cut.
+        let head = format!("{REFUSAL} ");
+        let pad = "z ".repeat((REFUSAL_SHOWN_CHARS - 10 - head.len()) / 2);
+        let warning = refusal_warning(&format!("{head}{pad}{secret} tail"), &redactor);
+        assert!(!warning.contains(&secret[..6]), "{warning}");
+        assert!(warning.contains("Refusal: anthropic returned 400"));
+        assert!(
+            warning.len() < REFUSAL_SHOWN_CHARS + 200,
+            "{}",
+            warning.len()
+        );
+    }
+
+    #[test]
+    fn the_classifier_never_panics_on_a_small_stack() {
+        let run = || {
+            let heads = [
+                "",
+                "openai returned 400 Bad Request: ",
+                "anthropic returned 400 Bad Request (invalid_request_error): ",
+                "codex returned 502 Bad Gateway (responses_stream_error): ",
+                "é returned 4é (: ",
+            ];
+            let pieces = [
+                "{", "[", "\"", ":", "}", "(", ")", " ", ".", "é", "🦀", "image", "\\",
+            ];
+            let mut seed = 0x9e37_79b9_u32;
+            for head in heads {
+                for open in ["[", "{\"a\":", "(", "messages."] {
+                    let _ = is_image_refusal(&format!("{head}{}", open.repeat(20_000)));
+                }
+                for round in 0..400 {
+                    let mut text = head.to_string();
+                    for _ in 0..round % 60 {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        text.push_str(pieces[seed as usize % pieces.len()]);
+                    }
+                    let _ = is_image_refusal(&text);
+                }
+            }
+        };
+        let thread = std::thread::Builder::new().stack_size(256 * 1024);
+        thread.spawn(run).unwrap().join().unwrap();
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Also {
+        Nothing,
+        ShowsTextAndTakesItBack,
+        Interrupts,
+        StopsForCredit,
+    }
+
+    /// Refuses the first call; `also` happens during it.
+    struct Refuses {
+        also: Also,
+        calls: Rc<Cell<u32>>,
+        token: crate::interrupt::CancellationToken,
+    }
+
+    impl ApiClient for Refuses {
+        fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            unreachable!("the run loop streams live")
+        }
+
+        fn stream_live(
+            &mut self,
+            _: ApiRequest,
+            sink: &mut dyn LiveSink,
+        ) -> Result<StreamOutcome, RuntimeError> {
+            self.calls.set(self.calls.get() + 1);
+            if self.calls.get() > 1 {
+                return Ok(StreamOutcome {
+                    events: vec![
+                        AssistantEvent::TextDelta("ok".into()),
+                        AssistantEvent::MessageStop,
+                    ],
+                    provider_finished: true,
+                });
+            }
+            match self.also {
+                Also::ShowsTextAndTakesItBack => {
+                    sink.delta("par");
+                    sink.discard();
+                }
+                Also::Interrupts => self.token.cancel(),
+                Also::Nothing | Also::StopsForCredit => {}
+            }
+            Err(RuntimeError::new(REFUSAL))
+        }
+    }
+
+    /// Reports a background child's credit refusal once the first call was made.
+    struct Credit(Option<Rc<Cell<u32>>>);
+
+    impl ToolExecutor for Credit {
+        fn execute(&mut self, _: &str, _: &str) -> Result<String, ToolError> {
+            unreachable!("no tool is called")
+        }
+
+        fn take_credit_stop(&mut self) -> Option<RuntimeError> {
+            let calls = self.0.as_ref()?;
+            (calls.get() > 0).then(|| RuntimeError::new("out of credit"))
+        }
+    }
+
+    impl SkillPreparer for Credit {
+        fn prepare_skill(&self, _: &str) -> Result<SkillExecution, ToolError> {
+            Err(ToolError::new("no skills"))
+        }
+    }
+
+    /// The turn's result and the number of provider calls.
+    fn turn(also: Also) -> (Result<TurnSummary, RuntimeError>, u32) {
+        let mut session = Session::new();
+        session.push(ConversationMessage::assistant(vec![
+            ContentBlock::ToolUse {
+                id: "c".into(),
+                name: "shot".into(),
+                input: "{}".into(),
+            },
+        ]));
+        let mut result = ConversationMessage::tool_result("c", "shot", "x", false);
+        let image = ToolImage::new(ImageMediaType::Png, "AAAA".into(), 3).unwrap();
+        result.attach_tool_images(vec![image]);
+        session.push(result);
+        let calls = Rc::new(Cell::new(0));
+        let token = crate::interrupt::CancellationToken::new();
+        let client = Refuses {
+            also,
+            calls: Rc::clone(&calls),
+            token: token.clone(),
+        };
+        let credit = Credit((also == Also::StopsForCredit).then(|| Rc::clone(&calls)));
+        let mut runtime = ConversationRuntime::new(
+            session,
+            client,
+            credit,
+            crate::PermissionPolicy::allow_all(),
+            vec!["test".to_string()],
+        );
+        runtime.with_interrupt_token(token);
+        let ended = runtime.run_turn("go");
+        (ended, calls.get())
+    }
+
+    #[test]
+    fn a_refusal_is_retried_once() {
+        let (ended, calls) = turn(Also::Nothing);
+        assert!(ended.is_ok() && calls == 2, "{ended:?} {calls}");
+    }
+
+    #[test]
+    fn text_shown_then_retracted_is_not_retried() {
+        let (ended, calls) = turn(Also::ShowsTextAndTakesItBack);
+        assert!(ended.is_err() && calls == 1, "{ended:?} {calls}");
+    }
+
+    #[test]
+    fn an_interrupted_turn_is_not_retried() {
+        let (ended, calls) = turn(Also::Interrupts);
+        assert_eq!(calls, 1);
+        assert_eq!(ended.unwrap().ended, TurnEnd::Interrupted);
+    }
+
+    #[test]
+    fn a_credit_stop_wins_over_the_retry() {
+        let (ended, calls) = turn(Also::StopsForCredit);
+        assert_eq!(calls, 1);
+        assert!(ended.unwrap_err().to_string().contains("out of credit"));
     }
 }
