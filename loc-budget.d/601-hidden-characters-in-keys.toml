@@ -1,6 +1,6 @@
 # chela#601 (a key with hidden characters inside, loc_bump): the redactor, the scrubber and the
 # session preview also read text with its hidden characters taken out, and mask what either
-# reading finds. Error text uses the same reading. The repository owner approved the raise; these
+# reading finds. Error text uses the same reading. The repository owner delegated the decision on this raise; these
 # are the exact measured numbers, with no slack.
 # Measured with scripts/loc-gate.sh on main 66da7a35 plus this change: chela-context 14253 to
 # 14307, chela-transport 12432 to 12498, chela 30351 to 30381, total 146809 to 146959.
