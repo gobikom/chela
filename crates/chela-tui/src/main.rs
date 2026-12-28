@@ -107,6 +107,11 @@ fn taken<'a>(wire: &Option<wire::Wire>, live: &'a events::Live) -> Option<&'a [S
     wire.is_some().then_some(&live.commands[..])
 }
 
+/// The commands chela announced; `None` while it has not started.
+fn announced(live: &events::Live) -> Option<&[String]> {
+    live.started.then_some(&live.commands[..])
+}
+
 /// What `/help` prints, as rows of at most `width` cells that break at spaces (the key
 /// column hangs), with the approvals row not advising `--sandbox` when one is already on.
 fn help_rows(boxed: bool, wired: Option<&[String]>, width: u16) -> Vec<String> {
@@ -1809,7 +1814,7 @@ fn send_line(app: &mut App, stdin: Option<&mut dyn Write>, line: &str) -> bool {
         // #1076 M2: one buffer, newline included, so a failed write never leaves a
         // line without its end for the next line to join.
         Some(w) => match match &mut app.wire {
-            Some(wire) => wire::frame_for(line, &app.live.skills, &app.live.commands)
+            Some(wire) => wire::frame_for(line, &app.live.skills, announced(&app.live))
                 .and_then(|frame| wire.send(w, frame))
                 .map(|_| ()),
             None => w
@@ -1895,7 +1900,8 @@ fn submit_framed(app: &mut App, stdin: Option<&mut dyn Write>, text: &str) {
     }
     if !send_line(app, stdin, text) {
         let name = text.trim().strip_prefix('/');
-        if !app.closed && name.is_none_or(|name| wire::offered(name, &app.live.commands)) {
+        let has = |name| wire::offered(name, &app.live.commands);
+        if !app.closed && (!app.live.started || name.is_none_or(has)) {
             app.input.insert(text);
         }
         return;
@@ -1903,7 +1909,7 @@ fn submit_framed(app: &mut App, stdin: Option<&mut dyn Write>, text: &str) {
     for row in [queue::echo_row(text), vec![]] {
         legacy_row(app, row);
     }
-    let frame = wire::frame_for(text, &app.live.skills, &app.live.commands);
+    let frame = wire::frame_for(text, &app.live.skills, announced(&app.live));
     app.live.busy |= frame.is_ok_and(|frame| frame["type"] == "prompt");
 }
 
@@ -12498,6 +12504,19 @@ mod wire_tests {
             assert_eq!(app.input.take(), kept);
             assert!(app.live.busy, "the running turn goes on");
         }
+        // Until `process_start` it is not known what chela takes: said so, and the draft stays.
+        app.live.started = false;
+        for line in ["/status", "/model", "/model --list", "/tasks list"] {
+            app.pending.clear();
+            type_line(&mut app, line, &mut out);
+            assert!(text(&app).contains("chela is still starting"), "{line}");
+            assert_eq!(app.input.take(), line);
+        }
+        app.live.started = true;
+        app.live.commands = vec!["tasks".into()];
+        let long = format!("/tasks {}", "x".repeat(4097));
+        type_line(&mut app, &long, &mut out);
+        assert_eq!(app.input.take(), long);
         app.pending.clear();
         app.input.insert("left");
         key(&mut app, KeyCode::Enter, KeyModifiers::ALT, &mut out);

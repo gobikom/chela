@@ -167,7 +167,9 @@ stdout and stderr go to `orchestrate-runs/` next to `sessions.db` (directory `07
 A session started with `--sandbox`, `--policy`, `--profile`, `--mcp`, `--no-gh`,
 `--no-user-instructions`, `--proactive` or under an attended parent refuses `/orchestrate`, because the batch builds its worker context from
 configuration defaults and would be wider than the session; run `chela orchestrate` from a
-shell instead. A `--batch` path must be a regular file. A wake turn or a pasted text with any line break is never read as this command.
+shell instead. A sandbox set only as `sandbox.preset` in `config.json` refuses nothing here.
+The workers of a batch that `/orchestrate` starts run their commands **without asking through the
+approvals of this session**, also when the session itself asks before every command. A `--batch` path must be a regular file. A wake turn or a pasted text with any line break is never read as this command.
 
 Replies go to stderr in the plain REPL. In `--output-format stream-json` (how `chela-tui` runs
 the session) each reply is one `command_reply` event (`command`, redacted `lines`), which

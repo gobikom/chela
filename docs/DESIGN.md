@@ -1151,11 +1151,13 @@ resume(session_id) -> session                           # reattach from SQLite s
     one of `process_start.commands` (`status`, `bg`, `skills`, `model`, `tasks`, `orchestrate`)
     and `args` a string of at most 4096 bytes in one line (no line
     break and no control character but a tab); for `model` it is empty or `--list` (a name goes through `set_model`). Any other
-    shape is `malformed`. Both loops call the same functions, so the refusals are the same
+    `name` or `args` is `malformed`; other extra keys are ignored. Both loops call the same functions, so the refusals are the same
     (`tasks` and `orchestrate` in a session with CLI restrictions, such as `--sandbox` or
     `--policy`; a sandbox set only as `sandbox.preset` in `config.json` is not one, as in the
-    plain REPL), and the answer is redacted `command_reply` events. They go to the client and never into the conversation. Only the
-    reader makes a frame, from a stdin line whose MAC it verified: model text and tool output
+    plain REPL: the workers of a batch that `orchestrate` starts then run commands without asking through this session's
+    approvals, also when the session itself asks before every command), and the answer is redacted `command_reply` events. They go to the client and never into the conversation. Only the
+    reader makes a frame, from a line of stdin, or of the input spool with `--session-dir`, whose
+    MAC it verified: model text and tool output
     cannot run a command. A `tasks` command holds the next turn for up to about 34 s, while the
     reader goes on. A client sends the frame only when `commands` lists the name.
     **`--allow-set-model`** (framed interactive input only, else a usage error): accepts
