@@ -88,7 +88,7 @@ Under `--policy allow-all` commands run on your account without the sandbox unle
 
 - It works only on Linux. Elsewhere, or when chela does not accept the signed channel, one line says why and the session starts as it does without the option.
 - `/model <name>`, `/stop`, `/help`, `/exit` and your skills work. `/steer` and the other commands of chela (`/status`, `/compact`, `/bg` and so on) are not available, and a line says so.
-- Commands run under `--sandbox workspace-write` unless you pass `--sandbox` or `--policy` yourself or set `sandbox.preset` in `config.json`. Under that sandbox, Esc and ctrl+c do not stop a command that is already running, and quitting leaves it running.
+- Commands run under `--sandbox workspace-write` unless you pass `--sandbox` or `--policy` yourself or set `sandbox.preset` in `config.json`. Esc and ctrl+c stop a command that is already running, and so does quitting. Two things go on: a command whose chela was killed with SIGKILL, and, outside the sandbox, a process that the command moved to its own session (`setsid`).
 - A request takes a key only after a short pause in typing (under a second), so a line you were typing when it appeared never answers it.
 - `e` opens only the command, and chela gets exactly what you leave in the box. It is offered for shell commands that the box can show as they are; for any other action, allow it or deny it.
 - A plan that waits for your answer is shown the same way: `y` accepts all its steps, `n` or `d` rejects it. You cannot edit a plan here.
@@ -1205,13 +1205,19 @@ command, or found already recorded) but the task is not re-queued, and the comma
 `approved the named request, but the task had already moved on; nothing was re-queued — read
 it again with chela tasks show <id>` and exits 1: the exit code is the same as the refusal's,
 the line tells them apart. A ledger error at the re-queue (`could not unblock the task: …`, for
-example a live lease) leaves the recorded allow in place as well. A `dispatch` block and an
+example a live lease) leaves the recorded verdict in place as well, and the line says so. An
+error before that, while the verdict is written (`could not record the human verdict: …`), writes
+nothing and exits 1. A `dispatch` block and an
 `accept` block can have the same dispatch id: `--expect-point <point>` (`dispatch`, `accept` or
 `irreversible`, the `point` of `gate_request`; only with `--expect-request`) names the point too,
 and a task blocked at another point by then is the same refusal (`the request changed`). The flags
 are refused on `deny` and `cancel`, and a value of another shape is a usage error. Repeating them after the same request was approved answers
 `already re-queued`; there `--expect-sha` is also compared with the digest of the recorded
-allow, and another digest is the refusal.
+allow, and another digest is the refusal. The answer to a repeated approve with `--expect-request`
+depends on when it runs: `already re-queued` (exit 0) while the task waits in the queue after the
+approval, also when another command queued it at the same moment, and a line with exit 1 while a
+worker has the task, after it finished, or when it is blocked on another request. Without the
+flags, a task blocked on another request has that new request approved.
 
 `chela tasks cancel <id>` recovers a task stuck in a non-terminal state. It records one
 `X -> cancelled` ledger transition with its event (actor `human:<actor>`, defaulting as for
@@ -1415,8 +1421,8 @@ this one showed: when either would show any run of characters the old one did no
 old text, with the JSON-escaped spellings masked on it (the whole text masked as
 `[REDACTED:unaligned]` when a piece would still show); there the two can differ, as they
 did before (for example in invisible characters, or in what is masked next to one). The early
-stderr line (before the terminal is set up) and a credit refusal are not part of this: they show
-what they showed before, so a credential spelled with JSON escapes can still be read there. The text that retry and compaction
+stderr line (before the terminal is set up) shows the same text as the terminal line, and a
+credit refusal shows a fixed sentence of chela's own, with no text of the provider. The text that retry and compaction
 decisions read is the whole body in every case. A line longer than 4,000 characters (a very
 large body) is cut after redaction to its first 3,500 characters, a count of what was left out
 and its last 500 characters, and a provider status with no name (`529`) or an empty body reads

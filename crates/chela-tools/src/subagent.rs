@@ -4615,11 +4615,7 @@ pub(crate) mod tests {
         );
         bg.finish(
             "second".into(),
-            Err(RuntimeError::credits_exhausted(
-                "fixture",
-                "model",
-                "no credits",
-            )),
+            Err(RuntimeError::credits_exhausted("fixture", "model")),
         );
         assert_eq!(bg.lock().credit_stop.as_ref().unwrap().0, "first");
         assert_eq!(

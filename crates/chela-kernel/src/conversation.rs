@@ -1789,16 +1789,17 @@ impl RuntimeError {
         self.known_kind == Some("provider_budget_exhausted")
     }
 
-    /// Billing refused the request; resuming requires operator action.
+    /// Billing refused the request; resuming requires operator action. chela#601: the text is
+    /// chela's own, never the provider's, so no error sink has a body to mask here.
     #[must_use]
-    pub fn credits_exhausted(provider: &str, model: &str, detail: &str) -> Self {
+    pub fn credits_exhausted(provider: &str, model: &str) -> Self {
         // `opencode/<id>` models already carry the provider prefix; do not double it.
         let model = model
             .strip_prefix(provider)
             .and_then(|rest| rest.strip_prefix('/'))
             .unwrap_or(model);
         Self::of_known_kind(
-            format!("credits_exhausted: {provider}/{model} reports the account has no credit left ({detail}). Nothing was retried. Top up or re-enable billing for this account, then rerun (interactive: /retry)."),
+            format!("credits_exhausted: {provider}/{model} reports the account has no credit left (credit balance is too low). Nothing was retried. Top up or re-enable billing for this account, then rerun (interactive: /retry)."),
             "credits_exhausted",
         )
     }
@@ -9436,7 +9437,7 @@ mod tests {
 
     #[test]
     fn credits_exhausted_does_not_double_provider_prefix() {
-        let msg = |p, m| RuntimeError::credits_exhausted(p, m, "d").to_string();
+        let msg = |p, m| RuntimeError::credits_exhausted(p, m).to_string();
         assert!(msg("opencode", "opencode/deepseek-v4.1-flash")
             .starts_with("credits_exhausted: opencode/deepseek-v4.1-flash reports"));
         assert!(msg("anthropic", "claude-opus-5")
@@ -13104,7 +13105,6 @@ mod tests {
                     return Err(RuntimeError::credits_exhausted(
                         "anthropic",
                         "claude-sonnet-5",
-                        "credit balance is too low",
                     ));
                 }
                 self.main += 1;
@@ -22508,11 +22508,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             let client = FlakyClient {
                 fail_on: 2,
                 call: 0,
-                error: RuntimeError::credits_exhausted(
-                    "anthropic",
-                    "claude-sonnet-5",
-                    "credit balance is too low; context_length_exceeded",
-                ),
+                error: RuntimeError::credits_exhausted("anthropic", "context_length_exceeded"),
                 seen_message_counts: seen.clone(),
                 rollbacks: Arc::new(Mutex::new(0)),
             };

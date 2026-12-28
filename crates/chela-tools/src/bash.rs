@@ -963,7 +963,7 @@ async fn run_capped_if(
         .stderr(Stdio::piped());
     // Its own session and process group, so the deadline and the byte cap can kill the whole tree.
     // Killing just the direct child is not enough once the sandbox is on: `unshare
-    // --fork --pid` makes the real command PID 1 of a new PID namespace, so killing the
+    // --fork --pid` puts the real command in a new PID namespace, so killing the
     // `unshare` wrapper left `sleep infinity` running forever while the tool call
     // returned `timed_out: true` — the hang this issue exists to close, moved one
     // process along. chela#1307: a new SESSION (which also makes a new group, pgid ==
@@ -1399,7 +1399,7 @@ pub(crate) fn detach_session() -> io::Result<()> {
 /// SIGKILL the child's process group, best effort.
 ///
 /// `Child::start_kill` signals one PID. With the sandbox on, that PID is the `unshare`
-/// wrapper and the command itself is init of a new PID namespace — killing the wrapper
+/// wrapper and the command itself is in a new PID namespace — killing the wrapper
 /// tears down that namespace only if the signal reaches it, and the orphan survived in
 /// review. The group kill covers both shapes; the direct kill stays as a fallback for the
 /// case where the group is somehow unavailable.

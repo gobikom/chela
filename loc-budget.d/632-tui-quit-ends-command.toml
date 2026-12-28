@@ -1,0 +1,3 @@
+# chela#632 (a quit leaves the running command behind, loc_bump): chela-tui asks chela to end with a TERM, then a second one, before the SIGKILL, so chela ends the command it runs. The sandbox part fits the chela-tools cap. Measured with scripts/loc-gate.sh on origin/main 923ba845 plus this change: chela-tui 6915 to 6938.
+[budgets]
+chela-tui = 23

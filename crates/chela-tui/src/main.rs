@@ -712,7 +712,7 @@ fn sessions(
         if result.is_err() || !app.unwire || signals::pending().is_some() {
             return result;
         }
-        claim_child();
+        let _counted = claim_child();
         // Once: the new state has no wire, so nothing sets `unwire` again.
         let why = child.take().map(refusal).unwrap_or_default();
         unwire(app, mode, &why);
@@ -722,13 +722,16 @@ fn sessions(
     }
 }
 
-/// #619: from here the child is this thread's to reap.
-fn claim_child() {
+/// #619: from here the child is this thread's to reap; the watchdog waits while the count is held.
+fn claim_child() -> signals::PanelChild {
+    let counted = signals::PanelChild::new(); // before the claim: no gap
     if signals::claim_session().is_none() {
+        drop(counted);
         loop {
             std::thread::park(); // the watchdog has the child, and ends the process
         }
     }
+    counted
 }
 
 fn run(mode: Mode, answers: bool) -> std::io::Result<()> {
@@ -775,7 +778,7 @@ fn run(mode: Mode, answers: bool) -> std::io::Result<()> {
     let mut died = None;
     if let Some((mut c, stdin, log)) = child {
         drop(stdin);
-        claim_child();
+        let _counted = claim_child();
         if let Ok(Some(status)) = c.try_wait() {
             if !status.success() {
                 died = Some(format!(
@@ -784,6 +787,7 @@ fn run(mode: Mode, answers: bool) -> std::io::Result<()> {
                 ));
             }
         }
+        signals::end(c.id() as i32, || !matches!(c.try_wait(), Ok(None)));
         let _ = c.kill();
         let _ = c.wait();
         if std::fs::metadata(&log)

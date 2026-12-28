@@ -825,7 +825,7 @@ fn run_decision(
         Err(e) => {
             say(
                 err,
-                &format!("chela tasks: could not unblock the task: {e}"),
+                &format!("chela tasks: could not unblock the task: {e}; the verdict is saved"),
             );
             return ExitCode::TaskFailed;
         }
@@ -4454,7 +4454,7 @@ mod tests {
                 .unwrap();
             let (code, out, err) = run_args(&db, &a(), &format!("approve {id}{flags}"));
             assert_eq!((code, out.as_str()), (ExitCode::TaskFailed, ""), "{flags}");
-            let old = "chela tasks: could not unblock the task: ledger: cannot move a task from leased to queued\n";
+            let old = "chela tasks: could not unblock the task: ledger: cannot move a task from leased to queued; the verdict is saved\n";
             if flags.is_empty() {
                 assert_eq!(err, old);
             } else {
