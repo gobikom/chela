@@ -143,13 +143,12 @@ fn planted_library_loads_only_in_the_command_shell(tag: &str, var: &'static str)
     let _library_path = EnvGuard::set("LD_LIBRARY_PATH", format!(":{}", ws.display()));
     // chela#515: the command also reports, from INSIDE the shell, what a later reader needs to
     // tell the outcomes apart. Builtins only (`echo`, `[`), so nothing new is spawned and the
-    // load count below is unchanged.
+    // load count below is unchanged. `loads.log` is `log`: the workspace is the shell's cwd.
     let command = format!(
         "echo ran:$PWD; echo \"var:${{{var}-<unset>}}\"; \
          if [ -r \"${{{var}-}}\" ]; then echo lib:readable; else echo lib:unreadable; fi; \
          if [ -w . ]; then echo ws:writable; else echo ws:read-only; fi; \
-         if [ -e \"{}\" ]; then echo log:present; else echo log:absent; fi",
-        log.display()
+         if [ -e loads.log ]; then echo log:present; else echo log:absent; fi"
     );
     let Some(out) = confined_output(&command) else {
         return;
@@ -177,14 +176,11 @@ fn planted_library_loads_only_in_the_command_shell(tag: &str, var: &'static str)
         ),
     };
     println!("chela#910 measured loads ({tag}, {var}): {loads:?}");
-    let mut entries: Vec<String> = std::fs::read_dir(&ws)
-        .map(|dir| {
-            dir.flatten()
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    entries.sort();
+    let entries = std::fs::read_dir(&ws).map(|dir| {
+        let mut names: Vec<_> = dir.flatten().map(|entry| entry.file_name()).collect();
+        names.sort();
+        names
+    });
     let evidence = format!(
         "load log on the host: {log_state}\n\
          {var} restored in the shell: {}\n\
