@@ -69,6 +69,11 @@ fn close_marks_partial(
 }
 
 impl Live {
+    /// Busy goes back to what chela still does.
+    fn settle(&mut self) {
+        self.busy = self.turn_open || !self.compacts.is_empty();
+    }
+
     /// chela#871: the session's running cost — `n/a` while no turn could be priced, and
     /// `+ n/a` once a turn's spend is missing from it.
     pub fn session_cost(&self) -> String {
@@ -222,6 +227,8 @@ pub struct Live {
     pub answered: Option<(String, PendingApproval)>,
     /// A turn is running, by chela's own `turn_start` and `turn_end`.
     turn_open: bool,
+    /// The ids of the `/compact` frames chela has not answered yet: it works until it has.
+    pub compacts: Vec<String>,
     /// A diff `tool_result` collapsed below 100 cols (AC-649-J): the full styled
     /// lines, ready to append via ctrl+o. Inline-viewport rows are write-once —
     /// `insert_before` cannot edit an already-flushed row — so "expand" means
@@ -786,6 +793,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 .collect();
             live.agent_defs = start_list(&v, "agents");
             live.agent_runs.clear();
+            live.compacts.clear();
             (live.runs_dropped, live.called_skill, live.sandbox_failed) = (0, None, false);
             live.sandboxed = matches!(v["sandbox"].as_str(), Some("read-only" | "workspace-write"));
             live.policy_allow_all = v["policy"].as_str().map(|p| p == "allow-all");
@@ -1005,13 +1013,17 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
         )]],
         // chela#281 PR-281b: a REPL command's reply (the plain REPL prints it to stderr, which
         // this client never shows); the child redacts each line, and this consumer scrubs again.
-        "command_reply" => v["lines"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|l| l.as_str())
-            .map(|l| vec![s(crate::scrub::scrub(&sanitize(l.to_string())), dim())])
-            .collect(),
+        "command_reply" => {
+            if v["command"] == "compact" && !live.compacts.is_empty() {
+                live.compacts.remove(0); // answered in the order they were sent
+                live.settle();
+            }
+            let lines = v["lines"].as_array().into_iter().flatten();
+            lines
+                .filter_map(|l| l.as_str())
+                .map(|l| vec![s(crate::scrub::scrub(&sanitize(l.to_string())), dim())])
+                .collect()
+        }
         "input_received" if live.input_events && InputFact::parse(&v).is_none() => {
             live.input_facts.push(InputFact::Unpaired);
             let g = glyph("·", "-");
@@ -1036,7 +1048,8 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 .answered
                 .take_if(|(id, _)| v["input_id"] == id.as_str());
             if str_of(&v, "status") == "rejected" {
-                live.busy = live.turn_open; // a refused prompt starts no turn
+                live.compacts.retain(|id| v["input_id"] != id.as_str());
+                live.settle(); // a refused prompt starts no turn
                 if let Some((_, card)) = answered {
                     return vec![answer_refused(live, card, &str_of(&v, "reason"))];
                 }
@@ -1211,7 +1224,8 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             ]]
         }
         "turn_end" => {
-            (live.busy, live.turn_open, live.answered) = (false, false, None);
+            (live.turn_open, live.answered) = (false, None);
+            live.settle();
             live.tool = None;
             match v.get("cost_usd").and_then(Value::as_f64) {
                 Some(c) => {
@@ -1332,7 +1346,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
         }
         // The answer to `/model X` on the signed channel (chela#471): a switch has its row above.
         "model_switch_result" => {
-            live.busy = live.turn_open;
+            live.settle();
             match str_of(&v, "code") {
                 code if code == "switched" => vec![],
                 code => vec![vec![s(format!("  model not switched: {code}"), dim())]],
@@ -1394,9 +1408,9 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 (glyph("✗", "X"), Color::Red)
             };
             live.last_error_code = str_of(&v, "code");
-            let (code, text) = (&live.last_error_code, str_of(&v, "message"));
+            let (code, text) = (live.last_error_code.clone(), str_of(&v, "message"));
             if matches!(code.as_str(), "unknown_skill" | "skill_unreadable") {
-                live.busy = live.turn_open; // that prompt starts no turn
+                live.settle(); // that prompt starts no turn
             }
             live.sandbox_failed |=
                 code == "bash_unavailable" && text.contains("Could not start the sandbox");
@@ -3131,6 +3145,7 @@ mod tests {
             .emit(&chela_transport::Event::CommandReply {
                 command: "tasks".to_string(),
                 lines: vec!["[tasks] one".to_string(), "[tasks] two".to_string()],
+                code: None,
             })
             .expect("emit");
         let wire = String::from_utf8(recorder.0.lock().expect("lock").clone()).expect("utf8");

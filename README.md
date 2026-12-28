@@ -89,7 +89,7 @@ Under `--policy allow-all` commands run on your account without the sandbox unle
 **Answering approval requests in the terminal UI (Linux, macOS).** When the policy asks before a command, `chela-tui` shows the request but cannot answer it by default. Start it with `chela-tui --answer-approvals` to answer there: `y` allows, `a` allows for the session, `e` edits the command, `n` or `d` denies. Everything you type then goes to chela in messages signed with a key made for that session, so text printed by the model or by a tool can never count as your answer. The limits:
 
 - It works only on Linux and macOS. On macOS both programs must be signed with hardened runtime (`tools/sign-macos.sh <path>`, once for `chela` and once for `chela-tui`, and again after every update), and System Integrity Protection must be fully on. Elsewhere, or when `chela-tui` or chela cannot keep the key safe, one line says why and the session starts as it does without the option.
-- `/model`, `/status`, `/bg`, `/skills [prefix]`, `/tasks`, `/orchestrate`, `/stop`, `/help`, `/exit` and your skills work; a command you type during a turn runs after it. `/steer`, `/retry`, `/compact` and `/goal` are not available, and a line says so. `/tasks` and `/orchestrate` are refused by chela in a session started with `--sandbox` or `--policy`, and this option adds `--sandbox` itself (see the next point), so there they answer with that refusal; run `chela tasks` or `chela orchestrate` from a shell. A sandbox set only as `sandbox.preset` in `config.json` does not count as such a restriction, as in the plain chat: the option then adds no `--sandbox` and both commands run. With an older chela `/status`, `/bg`, `/skills`, `/tasks`, `/orchestrate` and `/model` without a name are not available either.
+- `/model`, `/status`, `/bg`, `/skills [prefix]`, `/tasks`, `/orchestrate`, `/goal`, `/compact`, `/stop`, `/help`, `/exit` and your skills work; a command you type during a turn runs after it. Esc and ctrl+c cancel a `/compact` too. `/steer` and `/retry` are not available, and a line says so. `/tasks` and `/orchestrate` are refused by chela in a session started with `--sandbox` or `--policy`, and this option adds `--sandbox` itself (see the next point), so there they answer with that refusal; run `chela tasks` or `chela orchestrate` from a shell. A sandbox set only as `sandbox.preset` in `config.json` does not count as such a restriction, as in the plain chat: the option then adds no `--sandbox` and both commands run. With an older chela `/status`, `/bg`, `/skills`, `/tasks`, `/orchestrate`, `/goal`, `/compact` and `/model` without a name are not available either.
 - Commands run under `--sandbox workspace-write` unless you pass `--sandbox` or `--policy` yourself or set `sandbox.preset` in `config.json`. Esc and ctrl+c stop a command that is already running, and so does quitting. Two things go on: a command whose chela was killed with SIGKILL, and, outside the sandbox, a process that the command moved to its own session (`setsid`). A stop that comes in the short moment while the sandbox is still being set up (Linux) can be missed by the command, which then starts and can run for up to 5 seconds, until the kill that follows.
 - A request takes a key only after a short pause in typing (under a second), so a line you were typing when it appeared never answers it.
 - `e` opens only the command, and chela gets exactly what you leave in the box. It is offered for shell commands that the box can show as they are; for any other action, allow it or deny it.
@@ -745,8 +745,8 @@ about how commands are treated:
   expiry date of an override file entry (`CHELA_POLICY_OVERRIDE` has no expiry). With `confinement_active:
   true` commands are confined regardless; with `policy: allow-all` there is no rule to lift.
 - `commands` (chela#609): the slash commands this session takes as signed `command` frames
-  (`status`, `bg`, `skills`, `model`, `tasks`, `orchestrate`). Left out without
-  `--approval-channel`.
+  (`status`, `bg`, `skills`, `model`, `tasks`, `orchestrate`, `goal`, `compact`).
+  Left out without `--approval-channel`.
 
 A key is left out when there is nothing to report or the value is not known. The path and
 the body of a definition file are never sent. A name is listed only when it has a plain
@@ -1459,7 +1459,9 @@ the session) each reply is one `command_reply` event (`command`, redacted `lines
 reply the same way there (`command` is `status`, `bg`, `skills` or `model`), so every stdout
 line of such a session is JSON; in the plain REPL they are drawn as before. With framed input
 (`--input-format stream-json`) and `--approval-channel` the same commands come as signed
-`command` frames, with the same rules and replies. In the `chela-tui` transcript, a row of model text that starts with a box-drawing or block character, another vertical bar, or `●` `■` `▶` `○` is shown with a leading backslash, so it cannot pass for chela-tui's own rows (in ASCII mode only `^` and its lookalikes are treated so). The `status` reply
+`command` frames, with the same rules and replies. There `/goal` and `/compact` answer with a
+`command_reply` too, which has a `code` (`ok`, `refused`, `failed`, `nothing_to_compact`,
+`interrupted` or `blocked`). In the `chela-tui` transcript, a row of model text that starts with a box-drawing or block character, another vertical bar, or `●` `■` `▶` `○` is shown with a leading backslash, so it cannot pass for chela-tui's own rows (in ASCII mode only `^` and its lookalikes are treated so). The `status` reply
 has the model, auth, policy, cost, context, skill and MCP rows (the turn count and the elapsed
 time are in the turn events), a `skills` reply lists at most 200 skills and then counts the
 rest, and a `/model <name>` switch is still its own `model_switch` event, followed by the one

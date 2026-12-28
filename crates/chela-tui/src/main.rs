@@ -1885,7 +1885,8 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
     Ok(())
 }
 
-/// chela#471: a line on the signed channel is echoed once written; only a prompt makes it busy.
+/// chela#471: a line on the signed channel is echoed once written; a prompt and
+/// `/compact` make it busy.
 /// An unwritten one goes back to the box, but not a command this mode does not have (chela#545).
 fn submit_framed(app: &mut App, stdin: Option<&mut dyn Write>, text: &str) {
     if text.trim().is_empty() {
@@ -1902,7 +1903,12 @@ fn submit_framed(app: &mut App, stdin: Option<&mut dyn Write>, text: &str) {
         legacy_row(app, row);
     }
     let frame = wire::frame_for(text, &app.live.skills, &app.live.commands);
-    app.live.busy |= frame.is_ok_and(|frame| frame["type"] == "prompt");
+    let Ok(frame) = frame else { return };
+    let compact = frame["name"] == "compact";
+    if let Some(wire) = app.wire.as_ref().filter(|_| compact) {
+        app.live.compacts.push(wire.last_id());
+    }
+    app.live.busy |= frame["type"] == "prompt" || compact;
 }
 
 /// An older chela's row for a sent line: shown now, or with the echo it waits for.
@@ -12254,6 +12260,54 @@ mod wire_tests {
         feed(&mut app, json!({"type": "process_start"}));
         type_line(&mut app, "/status", &mut out);
         assert_eq!(frames(&out).len(), 3);
+    }
+
+    /// chela#609: `/compact` shows as work until chela answers it, also
+    /// past the end of the turn it waited for, and esc cancels it. `/goal` is only a question.
+    #[test]
+    fn a_compact_is_busy_until_answered() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = wired();
+        let start = json!({"type": "process_start", "commands": ["goal", "compact"]});
+        let answered =
+            json!({"type": "command_reply", "command": "compact", "lines": [], "code": "failed"});
+        feed(&mut app, start.clone());
+        type_line(&mut app, "/goal ship it", &mut out);
+        assert!(!app.live.busy);
+        type_line(&mut app, "/compact", &mut out);
+        assert!(app.live.busy);
+        key(&mut app, KeyCode::Esc, KeyModifiers::NONE, &mut out);
+        assert_eq!(
+            frames(&out).last().expect("a frame").0,
+            FrameKind::Interrupt
+        );
+        feed(
+            &mut app,
+            json!({"type": "command_reply", "command": "goal", "lines": []}),
+        );
+        assert!(app.live.busy, "another command's answer");
+        feed(&mut app, answered.clone());
+        assert!(!app.live.busy);
+
+        type_line(&mut app, "go on", &mut out);
+        feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+        type_line(&mut app, "/compact", &mut out);
+        let id = app.live.compacts[0].clone();
+        assert_eq!(frames(&out).last().expect("a frame").1["id"], json!(id));
+        feed(&mut app, json!({"type": "turn_end", "stop_reason": "done"}));
+        assert!(app.live.busy, "the compact runs now");
+        feed(
+            &mut app,
+            json!({"type": "input_ack", "input_id": id, "status": "rejected", "reason": "overflow"}),
+        );
+        assert!(!app.live.busy);
+
+        type_line(&mut app, "/compact", &mut out);
+        feed(&mut app, start);
+        assert!(
+            app.live.compacts.is_empty(),
+            "a new chela has no old compact"
+        );
     }
 
     /// Only keys write: text of the model that looks like a frame is a row, not an answer.

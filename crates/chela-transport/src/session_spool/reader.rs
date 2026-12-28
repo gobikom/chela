@@ -538,7 +538,16 @@ fn model_shape_ok(model: &str) -> bool {
 }
 
 /// chela#609: the commands a `command` frame may name; `process_start.commands` lists them.
-pub const COMMAND_NAMES: [&str; 6] = ["status", "bg", "skills", "model", "tasks", "orchestrate"];
+pub const COMMAND_NAMES: [&str; 8] = [
+    "status",
+    "bg",
+    "skills",
+    "model",
+    "tasks",
+    "orchestrate",
+    "goal",
+    "compact",
+];
 
 /// chela#609: `args` is one typed line of at most 4096 bytes. `model` takes nothing or `--list`:
 /// a switch is a `set_model` frame, with its own checks and result.
@@ -1398,15 +1407,15 @@ mod tests {
         for (n, name) in (2..).zip(COMMAND_NAMES) {
             f.reader.handle(command(name, n, name, ""));
         }
-        f.reader.handle(command("list", 8, "model", " --list "));
+        f.reader.handle(command("list", 10, "model", " --list "));
         f.reader
-            .handle(command("long", 9, "tasks", &"x".repeat(4096)));
+            .handle(command("long", 11, "tasks", &"x".repeat(4096)));
         assert!(acks(&f).iter().all(|(_, s, _)| *s == AckStatus::Accepted));
         let queued = f.demux.close_and_drain();
         let ids: Vec<_> = queued.iter().filter_map(|w| w.id()).collect();
         assert_eq!(ids[0], "p1");
-        assert_eq!(ids[1..7], COMMAND_NAMES);
-        assert_eq!(ids[7..], ["list", "long"]);
+        assert_eq!(ids[1..9], COMMAND_NAMES);
+        assert_eq!(ids[9..], ["list", "long"]);
         assert!(queued[1..].iter().all(|w| w.kind == FrameKind::Command));
         assert_eq!(f.interrupt.0.load(Ordering::SeqCst), 0);
     }
@@ -1423,8 +1432,9 @@ mod tests {
             ("/status", ""),
             ("stat\u{200b}us", ""),
             ("st\u{430}tus", ""),
-            ("compact", ""),
+            ("steer", ""),
             ("exit", ""),
+            ("retry", ""),
             ("model", "codex/example"),
             ("model", "--list x"),
             ("model", "\u{200b}"),

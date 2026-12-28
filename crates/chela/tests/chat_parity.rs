@@ -231,20 +231,25 @@ const ROWS: &[Row] = &[
         || command_frame("retry", ""),
         Evidence::Request("[RETRY]"),
     ),
-    gap(
+    both(
         "/compact",
         Setup::ThreeTurns,
         "/compact keep the notes",
         || command_frame("compact", "keep the notes"),
         Evidence::Event("compact", ""),
     ),
-    gap(
-        "/goal <text>",
-        Setup::Idle,
-        "/goal ship it",
-        || command_frame("goal", "ship it"),
-        Evidence::Stderr("[chela] goal set"),
-    ),
+    Row {
+        name: "/goal <text>",
+        probe: Probe::Command {
+            setup: Setup::Idle,
+            line: "/goal ship it",
+            frame: || command_frame("goal", "ship it"),
+            plain: Evidence::Stderr("[chela] goal set"),
+            framed: Evidence::Reply("goal", "[chela] goal set"),
+        },
+        plain: Seen::Works,
+        framed: Seen::Works,
+    },
     gap(
         "/steer mid-turn",
         Setup::TurnRunning,
@@ -390,22 +395,14 @@ fn command(kind: Loop, setup: Setup, line: &str, frame: fn() -> Value, evidence:
     let sandbox = Sandbox::new();
     let gate = Gate::default();
     let held = gate.clone();
-    let mock = Mock::start(move |_, n| {
-        let goal = || {
-            Reply::tool(
-                "set_task_goal",
-                &json!({"goal": "parity goal", "acceptance_criteria": [{"id": "ac1", "description": "pending"}]}),
-            )
-        };
-        match (setup, n) {
-            (Setup::FailedTask, 0) => goal(),
-            (Setup::FailedTask, 1) => Reply::out_of_credits(),
-            (Setup::TurnRunning, 0) => {
-                held.wait();
-                goal()
-            }
-            _ => Reply::text("ok"),
+    let mock = Mock::start(move |_, n| match (setup, n) {
+        (Setup::FailedTask, 0) => Reply::goal(),
+        (Setup::FailedTask, 1) => Reply::out_of_credits(),
+        (Setup::TurnRunning, 0) => {
+            held.wait();
+            Reply::goal()
         }
+        _ => Reply::text("ok"),
     });
     let mut chat = Chat::start(kind, &sandbox, &mock, &[]);
     chat.wait_event("process_start", "");
@@ -671,6 +668,108 @@ fn a_restricted_session_says_so_and_a_reply_is_redacted() {
     chat.frame(command_frame("skills", key));
     chat.wait_evidence(Evidence::Reply("skills", "No skills matching"));
     assert!(!chat.report().contains(key), "{}", chat.report());
+    chat.finish();
+}
+
+/// The `code` of each `command_reply` for `command`, oldest first.
+fn codes(chat: &Chat, command: &str) -> Vec<String> {
+    let replies = chat.events().into_iter();
+    replies
+        .filter(|e| e["type"] == "command_reply" && e["command"] == command)
+        .map(|e| e["code"].as_str().unwrap_or("none").to_string())
+        .collect()
+}
+
+/// `/goal` answers in one redacted reply, and the goal it sets is in the next request.
+#[test]
+fn a_goal_answer_is_redacted_and_the_goal_reaches_the_model() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, _| Reply::text("ok"));
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+    let key = "sk-ant-0123456789abcdefghijklmnopqrstuvwxyz";
+    chat.frame(command_frame("goal", &format!("ship it with {key}")));
+    chat.frame(command_frame("goal", ""));
+    chat.frame(command_frame("goal", "a\u{200d}b"));
+    chat.frame(command_frame("goal", "clear"));
+    chat.frame(command_frame("goal", "tidy up"));
+    chat.say("go on");
+    chat.wait_turns(1);
+    assert_eq!(codes(&chat, "goal"), ["ok", "ok", "refused", "ok", "ok"]);
+    assert!(chat.has(Evidence::Reply("goal", "[chela] goal: ship it with ")));
+    assert!(!chat.report().contains(key), "{}", chat.report());
+    let request = &mock.bodies()[0];
+    assert!(request.contains("tidy up") && !request.contains("ship it"));
+    chat.finish();
+}
+
+/// An interrupt stops the summariser and leaves the history; one that comes after `/compact` is
+/// refused and does not touch the next prompt.
+#[test]
+fn an_interrupt_stops_a_compact_and_nothing_after_it() {
+    let sandbox = Sandbox::new();
+    let gate = Gate::default();
+    let held = gate.clone();
+    let mock = Mock::start(move |_, n| {
+        if n == 3 {
+            held.wait();
+        }
+        Reply::text("ok")
+    });
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+    for n in 1..=3 {
+        chat.say(&format!("seed {n}"));
+        chat.wait_turns(n);
+    }
+    chat.frame(command_frame("compact", ""));
+    chat.wait("the summariser's request", |c| c.mock.bodies().len() == 4);
+    let id = chat.frame(json!({"type": "interrupt"}));
+    assert_eq!(chat.wait_ack(&id)["status"], "accepted");
+    chat.wait_evidence(Evidence::Reply("compact", "history untouched"));
+    gate.open();
+    let id = chat.frame(json!({"type": "interrupt"}));
+    assert_eq!(chat.wait_ack(&id)["reason"], "no_turn_running");
+    chat.say("go on");
+    chat.wait_turns(4);
+    assert_eq!(codes(&chat, "compact"), ["interrupted"]);
+    assert!(!chat.has(Evidence::Event("turn_end", "interrupted")));
+    let next = mock.bodies().pop().expect("a request");
+    assert!(next.contains("seed 1") && next.contains("go on"), "{next}");
+    chat.finish();
+}
+
+/// `/compact` with nothing to do, one that works and one that billing refuses each say so, and
+/// the summariser's call is in the session's total.
+#[test]
+fn a_compact_reports_its_outcome_and_its_spend() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, n| match n {
+        8 => Reply::out_of_credits(),
+        _ => Reply::text("ok"),
+    });
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+    chat.frame(command_frame("compact", ""));
+    chat.wait_evidence(Evidence::Reply("compact", "nothing to compact yet"));
+    for n in 1..=3 {
+        chat.say(&format!("seed {n}"));
+        chat.wait_turns(n);
+    }
+    chat.frame(command_frame("compact", ""));
+    chat.wait_evidence(Evidence::Reply("compact", "est. tokens"));
+    for n in 4..=7 {
+        chat.say(&format!("seed {n}"));
+        chat.wait_turns(n);
+    }
+    let refused = Evidence::Event("error", "\"code\":\"credits_exhausted\"");
+    assert!(!chat.has(refused), "{}", chat.report());
+    chat.frame(command_frame("compact", ""));
+    chat.wait("the third answer", |c| codes(c, "compact").len() == 3);
+    assert_eq!(
+        codes(&chat, "compact"),
+        ["nothing_to_compact", "ok", "failed"]
+    );
+    assert!(chat.has(refused));
+    chat.frame(json!({"type": "end"}));
+    chat.wait_event("process_end", "\"calls\":8");
     chat.finish();
 }
 
@@ -1024,6 +1123,14 @@ impl Reply {
             &json!({"type": "tool_use", "id": format!("toolu_{name}"), "name": name, "input": {}}),
             &json!({"type": "input_json_delta", "partial_json": input.to_string()}),
             "tool_use",
+        )
+    }
+
+    /// The task of the tests: a goal with one open criterion.
+    fn goal() -> Self {
+        Self::tool(
+            "set_task_goal",
+            &json!({"goal": "parity goal", "acceptance_criteria": [{"id": "ac1", "description": "pending"}]}),
         )
     }
 

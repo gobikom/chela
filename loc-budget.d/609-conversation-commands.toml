@@ -1,0 +1,11 @@
+# Refs chela#609 (typed commands in the framed loop, loc_bump): a signed `command` frame also runs
+# /goal and /compact, with a short outcome code in the reply, and chela-tui shows a running /compact
+# as busy. Both change the conversation of the running session, so neither can move to an MCP server.
+# The repository owner approved the chela-tui parity plan on 2026-12-28, with no line limit for that
+# plan. Measured with scripts/loc-gate.sh before and after this change:
+# chela 30391 to 30451, chela-transport 12465 to 12476, chela-tui 7038 to 7061,
+# total 146317 to 146411.
+[budgets]
+chela = 60
+chela-transport = 11
+chela-tui = 23
