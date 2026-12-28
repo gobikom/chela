@@ -1253,6 +1253,11 @@ impl SpoolSession {
 
     /// A spool session whose mock answers the first request with `first(root)`.
     fn start_with(tag: &str, first: impl Fn(&Path) -> String) -> Self {
+        Self::start_flags(tag, first, &["--approval-channel"])
+    }
+
+    /// [`Self::start_with`] with `flags` in place of `--approval-channel`.
+    fn start_flags(tag: &str, first: impl Fn(&Path) -> String, flags: &[&str]) -> Self {
         let root =
             std::env::temp_dir().join(format!("chela-651-spool-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1280,7 +1285,8 @@ impl SpoolSession {
                 "--policy",
                 "allow-all",
             ])
-            .args(["--approval-channel", "--session-dir"])
+            .args(flags)
+            .arg("--session-dir")
             .arg(&dir)
             .current_dir(&root)
             .env_clear()
@@ -3196,13 +3202,10 @@ fn allow_set_model_switches_without_the_channel() {
     }
 }
 
-/// The flag opens `set_model` only: every frame with the user's authority is still refused.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[test]
-fn allow_set_model_keeps_the_other_human_frames_refused() {
-    let mut session =
-        allow_set_model_session("asm-rest", |_| text_sse(), &["--policy", "allow-all"]);
-    let frames = [
+/// One frame of each kind that needs the channel; all but the last are not work frames
+/// without it, and the last is a prompt that reads a file.
+fn frames_with_user_authority() -> [Value; 7] {
+    [
         json!({"type": "user_shell", "id": "f1", "command": "touch ran.marker"}),
         json!({"type": "read_file", "id": "f2", "path": "notes.md"}),
         json!({"type": "share", "id": "f3", "shell_id": "u1"}),
@@ -3211,7 +3214,16 @@ fn allow_set_model_keeps_the_other_human_frames_refused() {
         json!({"type": "approval_answer", "id": "f6", "request_id": "x",
                "action_hash": "0", "decision": "allow"}),
         json!({"type": "prompt", "id": "f7", "text": "read", "attachments": ["notes.md"]}),
-    ];
+    ]
+}
+
+/// The flag opens `set_model` only: every frame with the user's authority is still refused.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn allow_set_model_keeps_the_other_human_frames_refused() {
+    let mut session =
+        allow_set_model_session("asm-rest", |_| text_sse(), &["--policy", "allow-all"]);
+    let frames = frames_with_user_authority();
     for frame in frames {
         let id = frame["id"].as_str().expect("id").to_string();
         session.send(frame);
@@ -3225,6 +3237,94 @@ fn allow_set_model_keeps_the_other_human_frames_refused() {
         "{events:#?}"
     );
     assert!(!root.join("ran.marker").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The same through the `--session-dir` input spool: `set_model` is admitted and no
+/// other frame with the user's authority is.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn allow_set_model_keeps_the_other_human_frames_refused_in_a_session_dir() {
+    let mut session =
+        SpoolSession::start_flags("asm-spool", |_| text_sse(), &["--allow-set-model"]);
+    let mut n = 0;
+    for mut frame in frames_with_user_authority() {
+        n += 1;
+        frame["epoch"] = json!(0);
+        frame["n"] = json!(n);
+        session.append(&frame);
+        let id = frame["id"].clone();
+        let ack = session.wait_for("input_ack", |e| {
+            e["type"] == "input_ack" && e["input_id"] == id
+        });
+        assert_eq!(ack["status"], "rejected", "{ack}");
+        assert_eq!(ack["reason"], "no_human_channel", "{ack}");
+    }
+    n += 1;
+    session.append(
+        &json!({"type": "set_model", "id": "s1", "model": "claude-sonnet-5",
+                           "epoch": 0, "n": n}),
+    );
+    let result = session.wait_for("model_switch_result", |e| {
+        e["type"] == "model_switch_result"
+    });
+    assert_eq!(result["code"], "switched", "{result}");
+    let (events, _, root) = session.finish(0, n + 1);
+    assert!(
+        !events.iter().any(|e| e["type"] == "turn_end"),
+        "{events:#?}"
+    );
+    assert!(!root.join("ran.marker").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Without the channel too, a `set_model` sent while a turn runs waits for that turn to
+/// end, and the prompt queued behind it runs on the new model. The turn is held by a
+/// command reading a FIFO: it runs until the test closes the write end.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn allow_set_model_queued_during_a_running_turn_applies_between_turns() {
+    let mut session = allow_set_model_session(
+        "asm-queued",
+        |root| {
+            let made = Command::new("mkfifo").arg(root.join("hold")).status();
+            assert!(made.expect("mkfifo").success());
+            bash_call_sse(&format!("cat {}/hold", root.display()))
+        },
+        &["--policy", "allow-all"],
+    );
+    session.send(json!({"type": "prompt", "id": "p1", "text": "run it"}));
+    // Opening the write end returns once the command has opened the read end.
+    let (opened, running) = mpsc::channel();
+    let hold = session.root.join("hold");
+    std::thread::spawn(move || opened.send(std::fs::OpenOptions::new().write(true).open(hold)));
+    let release = running
+        .recv_timeout(EVENT_WAIT)
+        .expect("the turn's command never ran")
+        .expect("open the FIFO");
+    set_model(&mut session, "s1", "claude-sonnet-5");
+    session.send(json!({"type": "prompt", "id": "p2", "text": "after the switch"}));
+    assert_eq!(session.ack("s1")["status"], "accepted");
+    assert_eq!(session.ack("p2")["status"], "accepted");
+    drop(release);
+    session.wait_for("turn_end 1", |e| e["type"] == "turn_end");
+    assert_eq!(switch_result(&mut session, "s1")["code"], "switched");
+    session.wait_for("turn_end 2", |e| e["type"] == "turn_end");
+    assert_eq!(
+        request_models(&session),
+        ["claude-opus-5", "claude-opus-5", "claude-sonnet-5"]
+    );
+    let (events, _, root) = session.finish();
+    let turn_ends: Vec<u64> = events
+        .iter()
+        .filter(|e| e["type"] == "turn_end")
+        .filter_map(|e| e["seq"].as_u64())
+        .collect();
+    let result_seq = seq_of(&events, "model_switch_result", None);
+    assert!(
+        turn_ends.len() == 2 && turn_ends[0] < result_seq && result_seq < turn_ends[1],
+        "{events:#?}"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 
