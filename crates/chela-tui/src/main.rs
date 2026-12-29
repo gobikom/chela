@@ -2239,9 +2239,9 @@ fn draw(f: &mut Frame, app: &mut App) {
     if app.live.policy_allow_all.unwrap_or(app.allow_all) {
         strip_line.push(Span::styled(" · policy allow-all", events::fg(Color::Red)));
     }
-    // BUX-3 #1351: while chela has not started, lines sent so far are said to wait.
-    let n = app.queue.unanswered();
-    let waiting = (app.awaiting_start.is_some() && n > 0).then(|| {
+    // Count buffered channel lines as well as plain lines sent before process_start.
+    let n = app.queue.unanswered() + app.startup_lines.iter().flatten().count();
+    let waiting = (!app.live.started && n > 0).then(|| {
         let (sand, dots) = (events::glyph("⧗", "~"), events::glyph("…", "..."));
         format!("{sand} waiting for chela to start{dots} ({n})")
     });
@@ -13049,6 +13049,30 @@ mod wire_tests {
         );
     }
 
+    #[test]
+    fn buffered_channel_lines_are_counted_in_the_startup_strip() {
+        let _g = events::display_test_lock();
+        let mode = Mode::Live(Vec::new());
+        let mut app =
+            setup(&mode, Some(true), || Ok(wired().0.wire.unwrap())).app(Default::default());
+        let mut out = Vec::new();
+        for line in ["first", "second"] {
+            type_line(&mut app, line, &mut out);
+        }
+        let strip = |app: &mut App| {
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 10)).unwrap();
+            terminal.draw(|f| draw(f, app)).unwrap();
+            terminal.backend().to_string()
+        };
+        assert!(strip(&mut app).contains("waiting for chela to start"));
+        assert!(strip(&mut app).contains(" (2)"));
+        check_start_wait(&mut app, Instant::now() + START_WAIT);
+        assert!(strip(&mut app).contains("waiting for chela to start"));
+        feed(&mut app, json!({"type": "process_start"}));
+        send_startup_lines(&mut app, Some(&mut out)).unwrap();
+        assert!(!strip(&mut app).contains("waiting for chela to start"));
+    }
+
     /// A real child: its first stdin line is the key, which is in neither its arguments nor its
     /// environment; its refusal is read back and its log removed, so the next one can start.
     /// It runs in a child of its own, for its own `CHELA_HOME`.
@@ -13160,8 +13184,8 @@ case "$*" in *--approval-channel*)
     echo '{"type":"error","code":"usage","fatal":true,"message":"unrecognised argument: --approval-commands"}'
     echo '{"type":"turn_end","stop_reason":"error"}'; exit 2;;
 esac
-echo '{"type":"process_start"}'
-read -r line
+echo '{"type":"error","code":"usage","fatal":true,"message":"unrecognised argument: --approval-channel"}'
+exit 2
 "#;
         exec_support::write_executable(&bin, script);
         let bin = bin.to_str().unwrap();
@@ -13181,7 +13205,11 @@ read -r line
             |app, rx, stdin| {
                 assert!(stdin.is_some());
                 wired.push(app.wire.is_some());
-                while app.unwire.is_none() && !app.live.started {
+                // Bound the fixture even if the replacement incorrectly requests a restart.
+                if wired.len() > 2 {
+                    return Err(std::io::Error::other("unexpected third child"));
+                }
+                while app.unwire.is_none() && !app.closed {
                     let msg = rx.recv_timeout(Duration::from_secs(30)).unwrap();
                     apply_msg(app, msg, 80);
                 }
@@ -13190,7 +13218,8 @@ read -r line
         )
         .unwrap();
         assert_eq!(wired, [true, false]);
-        assert!(app.wire.is_none() && app.live.started);
+        assert!(app.wire.is_none() && app.closed && app.unwire.is_none());
+        assert!(text(&app).contains("unrecognised argument: --approval-channel"));
         let why = "Approvals cannot be answered here: unrecognised argument: --approval-commands";
         assert_eq!(text(&app).matches(why).count(), 1);
         assert!(!text(&app).contains("turn end"));
@@ -13305,8 +13334,12 @@ read -r line
             );
             if argv.first().is_some_and(|a| a.starts_with("--policy")) {
                 assert!(
-                    matches!(mode, Mode::Live(extra) if extra == v(&["--policy", "allow-all"]))
+                    matches!(&mode, Mode::Live(extra) if *extra == v(&["--policy", "allow-all"]))
                 );
+                let first = setup(&mode, expected, || Ok(wired().0.wire.unwrap()));
+                assert!(matches!(first.mode, Mode::Live(extra)
+                    if extra == v(&["--approval-channel", "--input-format", "stream-json",
+                        "--approval-commands", "auto", "--policy", "allow-all"])));
             }
         }
         assert!(plain::wants_help(&v(&[off, "--help"])));
