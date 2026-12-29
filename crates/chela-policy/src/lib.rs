@@ -1284,6 +1284,7 @@ pub mod process_registry {
             );
             let pgid = child.id() as i32;
             let group = TrackedGroup::new(child.id()).expect("registered");
+            let started = Instant::now();
             let failures = terminate_all(Duration::from_millis(300));
             assert!(failures.is_empty(), "{failures:?}");
             assert!(shutting_down());
@@ -1305,6 +1306,8 @@ pub mod process_registry {
                 group_gone_within(pgid, Duration::from_secs(5)),
                 "the tree survived"
             );
+            assert!(started.elapsed() < Duration::from_secs(10));
+            assert!(recorded_signals_for_tests(pgid).contains(&libc::SIGKILL));
             drop(group);
             let _ = std::fs::remove_file(ready);
         }
@@ -1333,6 +1336,16 @@ pub mod process_registry {
             drop(group);
             let _ = child.wait();
             let _ = std::fs::remove_file(ready);
+        }
+
+        #[test]
+        fn kill_all_failures_reports_and_drains_refused_groups() {
+            let _serial = serial();
+            let _reset = ShutdownReset;
+            let failure = "group 42: test SIGKILL failure".to_owned();
+            live().refused.push(Err(failure.clone()));
+            assert_eq!(kill_all_failures(), [failure]);
+            assert!(live().refused.is_empty());
         }
 
         /// B17: a registration after the sweep began is refused and that group is killed.

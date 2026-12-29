@@ -6502,6 +6502,45 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
         assert!(desc_gone, "same-group descendant {} survived", desc.trim());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn wait_kills_live_group_members_before_reaping_the_leader() {
+        use chela_policy::process_registry::{
+            group_state, recorded_signals_for_tests, set_seam_for_tests, GroupState,
+        };
+
+        let f = Fixture::new("wait-live-group", "exit 0");
+        let _lock = crate::SEAM_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (owner, _guard, _input) = reap::tests::exited_leader_with_live_member();
+        let pgid = owner.pid() as i32;
+        let group = TrackedGroup::with_owner(owner.pid(), ReapOwner::sweep_handle(&owner)).unwrap();
+        let observed = Arc::new(Mutex::new(None));
+        let capture = Arc::clone(&observed);
+        let thread = std::thread::current().id();
+        set_seam_for_tests(Some(Box::new(move |point| {
+            if point == "subagent-reaped" && std::thread::current().id() == thread {
+                // Inspect before the post-reap orphan fallback can mask an early reap.
+                *capture.lock().unwrap() = Some(group_state(pgid));
+            }
+        })));
+        let _hook = SeamPanicHook;
+        let outcome = f.ctx().wait(
+            "live-group",
+            &owner,
+            Some(Duration::from_secs(5)),
+            group,
+            "fixture",
+            SystemTime::now(),
+            None,
+            None,
+        );
+        assert!(matches!(outcome, Wait::Exited(status) if status.code() == Some(7)));
+        assert_eq!(*observed.lock().unwrap(), Some(GroupState::Gone));
+        assert_eq!(recorded_signals_for_tests(pgid), [libc::SIGKILL]);
+    }
+
     /// A panic after reaping must not signal a group whose number can be reused.
     #[test]
     fn a_panic_after_the_reap_sends_no_signal() {
@@ -7131,14 +7170,13 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
             .run_blocking("toolu_8", CALL)
             .expect_err("no spawn")
             .to_string();
-        assert!(
-            error.contains(if shutdown {
-                "task budget carve 0.000050 refunded"
-            } else {
-                "cannot start"
-            }),
-            "{error}"
-        );
+        assert!(error.contains("cannot start"), "{error}");
+        if shutdown {
+            assert!(
+                error.contains("task budget carve 0.000050 refunded"),
+                "{error}"
+            );
+        }
         let notes = seen.lock().expect("lock");
         assert!(
             matches!(notes.as_slice(), [SubagentNote::Decision { attempt_id, .. }, SubagentNote::Start { call_id: start, .. }, SubagentNote::End { call_id: end, status: "error", .. }] if attempt_id == "toolu_8" && start == attempt_id && end == attempt_id),

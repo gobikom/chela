@@ -109,9 +109,13 @@ pub fn preview(text: &str) -> String {
         .chars()
         .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
         .collect();
-    match flat.char_indices().nth(80) {
-        Some((at, _)) => format!("{}…", &flat[..at]),
-        None => flat,
+    shorten(flat)
+}
+
+pub(crate) fn shorten(text: String) -> String {
+    match text.char_indices().nth(80) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text,
     }
 }
 

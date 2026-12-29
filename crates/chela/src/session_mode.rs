@@ -2084,11 +2084,15 @@ mod tests {
         let source = include_str!("session_mode.rs");
         let body = source.split_once("\nfn run_framed_loop(").unwrap().1;
         let body = body.split_once("\n}\n").unwrap().0;
+        let bundle = body
+            .lines()
+            .position(|line| line.starts_with("    let mut bundle = "));
+        let guard = body.lines().position(|line| {
+            line == "    let _exit_guard = crate::interactive_signals::ExitGuard;"
+        });
         assert!(
-            body.find("let mut bundle = ").unwrap()
-                < body
-                    .find("let _exit_guard = crate::interactive_signals::ExitGuard;")
-                    .unwrap()
+            matches!((bundle, guard), (Some(bundle), Some(guard)) if bundle < guard),
+            "the guard must be bound in the function scope after the runtime bundle"
         );
     }
 

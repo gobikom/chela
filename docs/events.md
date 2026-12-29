@@ -63,6 +63,14 @@ they typed, can appear. Example (shortened):
 {"type":"process_start","model":"claude-sonnet-5","provider":"anthropic","interactive":true,"skill_count":1,"skills":[{"name":"recap","source":"project_commands","description":"Summarise the session"}],"mcp_server_count":0,"agents":[{"name":"Explore","description":"Search agent, intended read-only","source":"built-in"}],"policy":"headless","confinement_active":true}
 ```
 
+Other startup notices:
+
+- `secrets_config_failed` (chela#609): a non-fatal `error` event (`fatal: false`) sent
+  after `bash_unavailable` when an approval chat keeps its default `workspace-write`
+  preset, the sandbox could not start, and the secrets config failed to load. It is not
+  sent when the sandbox starts but cannot protect secret files. The fixed `message` is
+  `The secrets config failed to load.`; it does not include a path or the underlying error.
+
 Tail a log human-readably with `jq`:
 
 ```bash

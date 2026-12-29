@@ -843,6 +843,21 @@ fn report_watchdog_outcome(
 
 #[cfg(test)]
 mod tests {
+    /// Whoever ends the process second waits until the first one has finished its sweep.
+    #[test]
+    fn one_shot_exit_lets_one_ending_through_at_a_time() {
+        let first = one_shot_exit();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            let _exit = one_shot_exit();
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(first);
+        rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        second.join().unwrap();
+    }
+
     #[test]
     fn one_shot_signal_set_excludes_inherited_ignore() {
         // SAFETY: restore both dispositions before asserting.
@@ -1343,9 +1358,10 @@ mod tests {
     /// with any numbered boundary test.
     #[test]
     fn exit_guard_drop_kills_a_tracked_group() {
-        use std::os::unix::process::CommandExt as _;
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+        let started = Instant::now();
         let mut child = std::process::Command::new("sleep")
-            .arg("5")
+            .arg("30")
             .process_group(0) // own process group, so pgid == pid like TrackedGroup assumes
             .spawn()
             .expect("spawn sleep");
@@ -1357,7 +1373,26 @@ mod tests {
         // not refused (chela#1010).
         chela_policy::process_registry::reset_shutdown_for_tests();
         let group = group.expect("registered before the sweep");
-        let _ = child.wait();
+        let bound = Duration::from_secs(10);
+        let outcome = loop {
+            match child.try_wait() {
+                Ok(None) if started.elapsed() < bound => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                outcome => break outcome,
+            }
+        };
+        let elapsed = started.elapsed();
+        match outcome {
+            Ok(Some(status)) => assert!(status.signal().is_some(), "child exited: {status}"),
+            Err(error) => assert_eq!(error.raw_os_error(), Some(libc::ECHILD), "{error}"),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("child survived the sweep for {elapsed:?}");
+            }
+        }
+        assert!(elapsed < bound, "sweep took {elapsed:?}");
         assert!(
             chela_policy::process_registry::recorded_signals_for_tests(group.pgid())
                 .contains(&libc::SIGTERM)
