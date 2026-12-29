@@ -880,8 +880,12 @@ impl LoopHooks for Observer {
         // If we crash during submission, a resume must keep this level.
         let appended = batch_lock::record_level(lock, sandbox)
             .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
+        let before = appended.and_then(|_| scope.rows(writer).ok());
         if let Err(mut e) = scope.submit(writer, &self.batch, label) {
-            if let Some(len) = appended {
+            // Submit can refuse after commit. Keep the stricter level unless both reads agree.
+            if let Some(len) = appended.filter(|_| {
+                before.is_some_and(|before| scope.rows(writer).is_ok_and(|after| before == after))
+            }) {
                 if let Err(restore) = batch_lock::restore_record(lock, len) {
                     e.push_str(&format!(
                         "; could not restore the batch's sandbox record: {restore}"
@@ -1932,6 +1936,110 @@ mod tests {
             assert!(err.contains("refused with the sandbox recorded"), "{err}");
             assert_eq!(std::fs::read_to_string(path).unwrap(), older);
         }
+    }
+
+    #[test]
+    fn equal_sandbox_leaves_lock_record_unchanged_on_repeated_start() {
+        let fx = Fixture::new();
+        let (lock, path) = batch_lock::acquire(fx.dir.path(), &fx.cwd, "batch").unwrap();
+        let recorded = b"workspace-write\nread-only\n";
+        std::fs::write(&path, recorded).unwrap();
+        let mut observer = fx.observer();
+        observer.lock = Some(lock);
+        let mut writer = fx.db();
+        let r = observer.redactor.clone();
+        for call in 1..=2 {
+            observer
+                .before_loop(
+                    &mut writer,
+                    &fx.cwd,
+                    "in-process",
+                    &r,
+                    &mut Vec::new(),
+                    Some(SandboxPreset::ReadOnly),
+                )
+                .unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), recorded, "call {call}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_restore_failure_reaches_the_refusal_diagnostic() {
+        use std::os::fd::FromRawFd;
+
+        let fx = Fixture::new();
+        let mut observer = fx.observer();
+        // SAFETY: the name is NUL-terminated, and a successful call returns an owned fd.
+        let fd = unsafe { libc::memfd_create(c"sandbox-record".as_ptr(), libc::MFD_ALLOW_SEALING) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: fd was just created and has not been transferred.
+        observer.lock = Some(unsafe { File::from_raw_fd(fd) });
+        // SAFETY: fd is open and F_ADD_SEALS takes an integer. This allows appending but not rollback.
+        let sealed = unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) };
+        assert_eq!(sealed, 0, "{}", std::io::Error::last_os_error());
+        let mut writer = fx.db();
+        writer
+            .execute_batch(
+                "CREATE TEMP TRIGGER refuse BEFORE INSERT ON ledger_tasks BEGIN
+                   SELECT RAISE(ABORT, 'submission refused');
+                 END;",
+            )
+            .unwrap();
+        let r = observer.redactor.clone();
+        let mut err = Vec::new();
+        let exit = observer.before_loop(
+            &mut writer,
+            &fx.cwd,
+            "in-process",
+            &r,
+            &mut err,
+            Some(SandboxPreset::ReadOnly),
+        );
+        assert_eq!(exit, Err(SupervisorExit::Code(ExitCode::PolicyBlock)));
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("submission refused"), "{err}");
+        assert!(
+            err.contains("; could not restore the batch's sandbox record: "),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn sandbox_stays_recorded_when_submit_refuses_after_commit() {
+        let fx = Fixture::new();
+        let mut writer = fx.db();
+        writer
+            .execute_batch(
+                "CREATE TEMP TRIGGER add_foreign_task AFTER INSERT ON ledger_tasks
+                 WHEN NEW.batch_id = 'batch' BEGIN
+                   INSERT INTO ledger_tasks (cwd, queue, batch_id, dedupe_key, spec_json,
+                                             status, created_ms, updated_ms)
+                   VALUES (NEW.cwd, NEW.queue, 'other', 'foreign', '{}', 'queued', 1, 1);
+                 END;",
+            )
+            .unwrap();
+        let start = |writer: &mut Connection, sandbox| {
+            let mut observer = fx.observer();
+            let r = observer.redactor.clone();
+            let mut err = Vec::new();
+            let exit = observer.before_loop(writer, &fx.cwd, "in-process", &r, &mut err, sandbox);
+            (exit, String::from_utf8(err).unwrap())
+        };
+        let (exit, err) = start(&mut writer, Some(SandboxPreset::ReadOnly));
+        assert_eq!(exit, Err(SupervisorExit::Code(ExitCode::PolicyBlock)));
+        assert!(err.contains("was modified concurrently"), "{err}");
+        let rows = fx.scope().rows(&fx.db()).unwrap();
+        let batches: Vec<_> = rows.iter().map(|row| row.batch_id.as_deref()).collect();
+        assert_eq!(batches, [Some("batch"), Some("other")]);
+        assert_eq!(
+            batch_lock::peek_level(fx.dir.path(), &fx.cwd, "batch").unwrap(),
+            Some(SandboxPreset::ReadOnly)
+        );
+
+        let (exit, err) = start(&mut fx.db(), Some(SandboxPreset::WorkspaceWrite));
+        assert_eq!(exit, Err(SupervisorExit::Code(ExitCode::TaskFailed)));
+        assert!(err.contains("stricter sandbox level"), "{err}");
     }
 
     /// chela#652: a stricter level recorded after this run chose its own refuses the run before

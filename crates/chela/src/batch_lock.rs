@@ -3,7 +3,7 @@
 //! held for the life of the process, so a crashed driver never leaves a stale lock.
 //! The std `File` opens close-on-exec, so a worker child never inherits it.
 //! The file also holds the batch's sandbox level (chela#652), so a resume keeps it: one preset
-//! name per line, appended before submission and removed if submission is refused.
+//! name per line, appended before submission and removed on refusal only if the ledger rows are unchanged.
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
