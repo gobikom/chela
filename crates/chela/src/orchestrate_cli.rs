@@ -1971,7 +1971,12 @@ mod tests {
         let fx = Fixture::new();
         let mut observer = fx.observer();
         // SAFETY: the name is NUL-terminated, and a successful call returns an owned fd.
-        let fd = unsafe { libc::memfd_create(c"sandbox-record".as_ptr(), libc::MFD_ALLOW_SEALING) };
+        let fd = unsafe {
+            libc::memfd_create(
+                c"sandbox-record".as_ptr(),
+                libc::MFD_ALLOW_SEALING | libc::MFD_CLOEXEC,
+            )
+        };
         assert!(fd >= 0, "{}", std::io::Error::last_os_error());
         // SAFETY: fd was just created and has not been transferred.
         observer.lock = Some(unsafe { File::from_raw_fd(fd) });
@@ -2003,6 +2008,127 @@ mod tests {
             err.contains("; could not restore the batch's sandbox record: "),
             "{err}"
         );
+    }
+
+    // One scoped row makes this non-deterministic SQLite function run once per scope read.
+    // The TEMP view is private to the writer; other connections see the real ledger.
+    fn probe_ledger_reads(
+        writer: &Connection,
+        mut probe: impl FnMut(usize) -> rusqlite::Result<()> + Send + 'static,
+    ) {
+        let mut read = 0;
+        writer
+            .create_scalar_function(
+                "probe_ledger_read",
+                1,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                move |_| {
+                    read += 1;
+                    probe(read)?;
+                    Ok(true)
+                },
+            )
+            .unwrap();
+        writer
+            .execute_batch(
+                "CREATE TEMP VIEW ledger_tasks AS
+                 SELECT * FROM main.ledger_tasks WHERE probe_ledger_read(id);",
+            )
+            .unwrap();
+    }
+
+    fn refuse_changed_membership(fx: &Fixture, writer: &mut Connection) {
+        let mut observer = fx.observer();
+        observer.batch.tasks[0].key = "different".into();
+        let mut err = Vec::new();
+        assert_eq!(
+            observer.before_loop(
+                writer,
+                &fx.cwd,
+                "in-process",
+                &observer.redactor.clone(),
+                &mut err,
+                Some(SandboxPreset::ReadOnly),
+            ),
+            Err(SupervisorExit::Code(ExitCode::PolicyBlock))
+        );
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("membership changed"), "{err}");
+    }
+
+    #[test]
+    fn sandbox_stays_recorded_when_refused_submit_changes_only_status() {
+        let fx = Fixture::new();
+        let mut writer = fx.db();
+        let scope = fx.scope();
+        scope
+            .submit(&mut writer, &fx.observer().batch, "in-process")
+            .unwrap();
+        let mut expected = scope.rows(&writer).unwrap();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0].status, TaskStatus::Queued);
+        let id = expected[0].id;
+        let other = fx.db();
+        probe_ledger_reads(&writer, move |read| {
+            // Let a peer update the row during submit's own read, before its refusal.
+            if read == 2 {
+                assert_eq!(
+                    other.execute(
+                        "UPDATE ledger_tasks SET status='cancelled' WHERE id=?1",
+                        [id]
+                    )?,
+                    1
+                );
+            }
+            Ok(())
+        });
+        refuse_changed_membership(&fx, &mut writer);
+        expected[0].status = TaskStatus::Cancelled;
+        assert_eq!(scope.rows(&fx.db()).unwrap(), expected);
+        assert_eq!(
+            batch_lock::peek_level(fx.dir.path(), &fx.cwd, "batch").unwrap(),
+            Some(SandboxPreset::ReadOnly)
+        );
+    }
+
+    fn sandbox_stays_recorded_when_ledger_read_fails(fail_on: usize) {
+        let fx = Fixture::new();
+        let mut writer = fx.db();
+        let scope = fx.scope();
+        scope
+            .submit(&mut writer, &fx.observer().batch, "in-process")
+            .unwrap();
+        let before = scope.rows(&writer).unwrap();
+        assert_eq!(before.len(), 1);
+        let failed = std::sync::Arc::new(AtomicBool::new(false));
+        let probe_failed = failed.clone();
+        probe_ledger_reads(&writer, move |read| {
+            if read == fail_on {
+                probe_failed.store(true, SeqCst);
+                return Err(rusqlite::Error::UserFunctionError(Box::new(
+                    std::io::Error::other("injected ledger read failure"),
+                )));
+            }
+            Ok(())
+        });
+        refuse_changed_membership(&fx, &mut writer);
+        assert!(failed.load(SeqCst), "did not fail ledger read {fail_on}");
+        assert_eq!(scope.rows(&fx.db()).unwrap(), before);
+        assert_eq!(
+            batch_lock::peek_level(fx.dir.path(), &fx.cwd, "batch").unwrap(),
+            Some(SandboxPreset::ReadOnly)
+        );
+    }
+
+    #[test]
+    fn sandbox_stays_recorded_when_pre_submit_ledger_read_fails() {
+        sandbox_stays_recorded_when_ledger_read_fails(1);
+    }
+
+    #[test]
+    fn sandbox_stays_recorded_when_post_refusal_ledger_read_fails() {
+        // The middle read is the successful membership check inside submit.
+        sandbox_stays_recorded_when_ledger_read_fails(3);
     }
 
     #[test]
