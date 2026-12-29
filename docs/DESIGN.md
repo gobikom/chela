@@ -1018,7 +1018,11 @@ resume(session_id) -> session                           # reattach from SQLite s
     the flag nothing changes. `--approval-commands auto` (chela#609; default `ask`, refused
     without the channel) leaves out this default tier only: explicit tiers and every deny stay,
     and the set frozen for sub-agents still names the command tools, so a child is refused them
-    as under `ask`. This only adds an Ask: when credentials are on disk and no
+    as under `ask`. One exception (chela#678): with a typed `--policy allow-all` as well, that
+    set names a command tool only when a tier or the `--profile` does, so a child runs commands
+    on the account with no question, as under allow-all without the channel; it cannot spawn
+    further children, and git-safety, the credential-command rule, hooks and the parent's
+    sandbox hold in it. The default tier only adds an Ask: when credentials are on disk and no
     `--sandbox` confinement is active, headless denies `bash` terminally (chela#24) and that
     deny is never turned into a request. chela says so once at startup as
     `error {code: "bash_unavailable", fatal: false}` (held after `process_start` like
