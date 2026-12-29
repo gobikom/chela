@@ -5156,7 +5156,6 @@ where
         let state = self.task_state.as_mut().filter(|state| !state.ended)?;
         let task = state.clone();
         state.ended = true;
-        self.sync_task_state_to_session();
         Some(task)
     }
 

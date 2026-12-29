@@ -3,11 +3,11 @@
 # busy until it is answered. It changes the running session, so it cannot move to an MCP server.
 # The repository owner approved the chela-tui parity plan on 2026-12-28, with no line limit for that
 # plan. Measured with scripts/loc-gate.sh before and after this change:
-# chela 30647 to 30693, chela-context 14363 to 14367, chela-kernel 23265 to 23277,
+# chela 30647 to 30694, chela-context 14363 to 14367, chela-kernel 23265 to 23276,
 # chela-transport 12480 to 12482, chela-tui 7383 to 7387, total 148113 to 148181.
 [budgets]
-chela = 46
+chela = 47
 chela-context = 4
-chela-kernel = 12
+chela-kernel = 11
 chela-transport = 2
 chela-tui = 4
