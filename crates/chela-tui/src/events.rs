@@ -3065,6 +3065,22 @@ mod tests {
         assert!(live.last_collapsed_diff.is_none());
     }
 
+    #[test]
+    fn the_transcript_ignores_previews_and_renders_the_final_marker() {
+        let _guard = display_test_lock();
+        let mut live = Live::default();
+        assert!(line(
+            r#"{"type":"message_delta","text":"earlier preview"}"#,
+            &mut live
+        )
+        .is_empty());
+        let rows = line(
+            r#"{"type":"message","text":"[REDACTED:unaligned]"}"#,
+            &mut live,
+        );
+        assert_eq!(plain(&rows).trim_end(), "[REDACTED:unaligned]");
+    }
+
     /// The shapes belong to one tool each: another tool's result, or one with no known
     /// call, is drawn as sent.
     #[test]
