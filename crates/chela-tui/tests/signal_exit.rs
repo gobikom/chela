@@ -135,6 +135,20 @@ impl Tui {
         String::from_utf8_lossy(&seen.0).contains(text)
     }
 
+    /// `wrote`, also for a word that a row ended in: the escape codes between are left out.
+    fn wrote_wrapped(&self, text: &str) -> bool {
+        let seen = self.seen.lock().unwrap();
+        let all = String::from_utf8_lossy(&seen.0).into_owned();
+        let mut plain = String::new();
+        for (i, part) in all.split("\x1b[").enumerate() {
+            let end = part
+                .find(|c: char| c.is_ascii_alphabetic())
+                .map_or(0, |at| at + 1);
+            plain.push_str(if i == 0 { part } else { &part[end..] });
+        }
+        plain.replace(['\r', '\n'], "").contains(text)
+    }
+
     fn send(&self, bytes: &[u8]) {
         let fd = self.master.as_ref().unwrap().as_raw_fd();
         let mut at = 0;
@@ -612,7 +626,7 @@ fn a_chela_tui_signed_with_an_entitlement_starts_without_the_approval_channel() 
     std::fs::remove_file(&plist).unwrap();
     let mut tui = Tui::start_program(program, "entitled", false, &["--answer-approvals"]);
     let pid = tui.pid("session");
-    until("the reason", || tui.wrote("entitlements"));
+    until("the reason", || tui.wrote_wrapped("entitlements"));
     assert!(!tui.dir.join("wired.pid").exists());
     tui.signal(libc::SIGTERM);
     assert_eq!(tui.exit().signal(), Some(libc::SIGTERM));
@@ -632,7 +646,7 @@ fn an_unsigned_chela_tui_starts_without_the_approval_channel() {
         &[],
     );
     let pid = tui.pid("session");
-    until("the reason", || tui.wrote("hardened"));
+    until("the reason", || tui.wrote_wrapped("hardened"));
     assert!(!tui.dir.join("wired.pid").exists());
     tui.signal(libc::SIGTERM);
     assert_eq!(tui.exit().signal(), Some(libc::SIGTERM));
