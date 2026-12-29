@@ -3325,11 +3325,52 @@ fn run_calls(
     calls: &[(&str, serde_json::Value)],
     extra: &[&str],
 ) -> ((i32, String, String), Vec<serde_json::Value>) {
+    let done = tool_calls_sse(&[("done", serde_json::json!({"summary":"fixture complete"}))]);
+    run_calls_then(sb, calls, done, extra)
+}
+
+/// [`run_calls`] with the answer that follows every tool result.
+fn run_calls_then(
+    sb: &Sandbox,
+    calls: &[(&str, serde_json::Value)],
+    then: String,
+    extra: &[&str],
+) -> ((i32, String, String), Vec<serde_json::Value>) {
+    let (url, bodies) = provider(calls, then);
+    let run = Driver::spawn(
+        sb,
+        with_provider(&mut sb.command(), url)
+            .args(["orchestrate", "--batch"])
+            .arg(&sb.batch)
+            .args(extra),
+    )
+    .finish(Instant::now() + Duration::from_secs(60));
+    let bodies = bodies.lock().unwrap().clone();
+    (run, bodies)
+}
+
+/// Points `cmd` at the stand-in provider. No Anthropic credential anywhere: without a sandbox
+/// preset the child's commands run unconfined.
+fn with_provider(cmd: &mut Command, url: String) -> &mut Command {
+    cmd.env("CHELA_MODEL", "opencode/deepseek-v4.1-flash")
+        .env("OPENCODE_BASE_URL", url)
+        .env("OPENCODE_API_KEY", "mock")
+        .env("NO_PROXY", "127.0.0.1")
+}
+
+/// A stand-in provider on this host: it answers `calls`, then `then` after a tool result (an
+/// SSE body, or a whole HTTP response). Returns its address and the request bodies it saw.
+fn provider(
+    calls: &[(&str, serde_json::Value)],
+    then: String,
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+) {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let first = tool_calls_sse(calls);
-    let done = tool_calls_sse(&[("done", serde_json::json!({"summary":"fixture complete"}))]);
     let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = bodies.clone();
     // Serves until the test process ends: `accept` blocks, so nothing waits on a clock.
@@ -3352,29 +3393,19 @@ fn run_calls(
             }
             let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
             let sse = if body.to_string().contains(r#""role":"tool""#) {
-                &done
+                &then
             } else {
                 &first
             };
             seen.lock().unwrap().push(body);
+            if sse.starts_with("HTTP/1.1 ") {
+                let _ = write!(stream, "{sse}");
+                continue;
+            }
             let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{sse}");
         }
     });
-    let run = Driver::spawn(
-        sb,
-        sb.command()
-            .args(["orchestrate", "--batch"])
-            .arg(&sb.batch)
-            .args(extra)
-            // No Anthropic credential anywhere: the child's commands run unconfined.
-            .env("CHELA_MODEL", "opencode/deepseek-v4.1-flash")
-            .env("OPENCODE_BASE_URL", url)
-            .env("OPENCODE_API_KEY", "mock")
-            .env("NO_PROXY", "127.0.0.1"),
-    )
-    .finish(Instant::now() + Duration::from_secs(60));
-    let bodies = bodies.lock().unwrap().clone();
-    (run, bodies)
+    (url, bodies)
 }
 
 /// The tool message the child sent back for `name`.
@@ -3727,4 +3758,556 @@ fn orchestrate_no_commands_file_tools_stay_in_the_work_folder() {
     assert_eq!(code, 0, "{out}\n{err}");
     let content = tool_result(&bodies, "skill");
     assert!(!sb.cwd.join("escaped-skill").exists(), "{content}");
+}
+
+/// A chat-completions SSE answer that ends the turn with `text` and no tool call.
+fn text_sse(text: &str) -> String {
+    use serde_json::json;
+    let chunk = |delta: serde_json::Value, finish: Option<&str>| {
+        format!(
+            "data: {}\n\n",
+            json!({"id":"c1","model":"mock","choices":[{"index":0,"delta":delta,"finish_reason":finish}]})
+        )
+    };
+    chunk(json!({"role":"assistant","content":text}), None)
+        + &chunk(json!({}), Some("stop"))
+        + "data: [DONE]\n\n"
+}
+
+/// A batch whose worker asks for one human-gated command; the only `git` it names is a
+/// private stub that counts its runs.
+fn held_fixture() -> (Sandbox, Vec<(&'static str, serde_json::Value)>) {
+    let sb = Sandbox::new();
+    exec_support::write_executable_mode(
+        &sb.cwd.join("git"),
+        "#!/bin/sh\nprintf 'ran\\n' >> ran.txt\n",
+        0o700,
+    );
+    fs::write(
+        sb.path("chela-home/config.json"),
+        r#"{"sandbox":{"preset":"workspace-write"}}"#,
+    )
+    .unwrap();
+    agent_task(&sb, "general-purpose");
+    let push = serde_json::json!({"command":"./git push local-fixture topic"});
+    (sb, vec![("bash", push)])
+}
+
+/// A worker that says it failed.
+fn failed_done() -> String {
+    let done = serde_json::json!({"summary":"gave up: push refused","success":false});
+    tool_calls_sse(&[("done", done)])
+}
+
+/// The ways a worker can end its turn after the refusal.
+fn endings() -> [(&'static str, String); 5] {
+    let done = serde_json::json!({"summary":"fixture complete"});
+    [
+        ("done", tool_calls_sse(&[("done", done)])),
+        (
+            "done without words",
+            tool_calls_sse(&[("done", serde_json::json!({"summary":" "}))]),
+        ),
+        ("failed done", failed_done()),
+        ("text", text_sse("The push was refused, so I stopped here.")),
+        ("blank", text_sse(" \n")),
+    ]
+}
+
+fn runs(sb: &Sandbox) -> usize {
+    fs::read_to_string(sb.cwd.join("ran.txt")).map_or(0, |s| s.lines().count())
+}
+
+/// chela#652: after an `irreversible_requires_human` refusal the task waits, however the
+/// worker ends its turn; one approval runs the command once and the next refusal asks again.
+#[test]
+fn orchestrate_held_task_waits_however_the_worker_ends() {
+    let mut wrong = Vec::new();
+    for (ending, answer) in endings() {
+        let (sb, calls) = held_fixture();
+        let ((code, out, err), bodies) = run_calls_then(&sb, &calls, answer.clone(), &[]);
+        let refusal = tool_result(&bodies, "bash");
+        assert!(
+            refusal.contains("irreversible_requires_human"),
+            "{ending}: {refusal}"
+        );
+        let task = sb.rows().remove(0);
+        let reason = task.reason.clone().unwrap_or_default();
+        if code != 7
+            || task.status != TaskStatus::Blocked
+            || !reason.starts_with("awaiting_approval:gate:irreversible:")
+        {
+            wrong.push(format!(
+                "{ending}: exit {code}, {:?}, {reason}\n{out}{err}",
+                task.status
+            ));
+            continue;
+        }
+        assert_eq!(runs(&sb), 0, "{ending}");
+        if ending == "failed done" {
+            // The person who decides sees what the worker said.
+            let result = task.result_json.unwrap_or_default();
+            assert!(result.contains("gave up: push refused"), "{result}");
+        }
+        let id = task.id.to_string();
+        let (code, _, err) = sb.run(&["tasks", "approve", &id]);
+        assert_eq!(code, 0, "{ending}: {err}");
+        let ((code, out, err), _) = run_calls_then(&sb, &calls, answer, &[]);
+        assert_eq!(runs(&sb), 1, "{ending}: {out}{err}");
+        // The approval is spent, so nothing waits: a failed end is the failure it always was.
+        let (want, status) = match ending {
+            "blank" | "failed done" | "done without words" => (1, TaskStatus::Failed),
+            _ => (0, TaskStatus::Done),
+        };
+        assert_eq!(code, want, "{ending}: {out}{err}");
+        assert_eq!(sb.rows()[0].status, status, "{ending}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n---\n"));
+}
+
+/// chela#652: the same for an `agent/` model, whose turn never ends in `done`: its external
+/// program (a local stand-in here) fails on an empty answer, even after calling `done`.
+#[test]
+fn orchestrate_held_agent_model_requires_a_normal_end() {
+    let push = "./git push local-fixture topic";
+    for (command, done, said, want) in [
+        (push, "", "stopped", 7),
+        (push, "", "", 1),
+        (push, "", " ", 7),
+        (
+            push,
+            r#"{"summary":"gave up","success":false}"#,
+            "gave up",
+            7,
+        ),
+        (push, r#"{"summary":"gave up","success":false}"#, "", 1),
+        (push, r#"{"summary":"finished"}"#, "", 1),
+        (
+            "printf x > plain.txt",
+            r#"{"summary":"gave up","success":false}"#,
+            "gave up",
+            0,
+        ),
+        ("printf x > plain.txt", "", "", 1),
+    ] {
+        let (sb, _) = held_fixture();
+        let claude = sb.path("claude");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"control_request"'*) echo '{"type":"control_response","success":true}' ;;
+    *'"type":"user"'*)
+      printf '%s\n' '{"type":"control_request","request_id":"b","request":{"subtype":"mcp_message","server_name":"chela","message":{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bash","arguments":{"command":"COMMAND"}}}}}'
+      IFS= read -r answer
+      printf '%s\n' "$answer" > "${0%/*}/answer"
+      if [ -n 'DONE' ]; then
+        printf '%s\n' '{"type":"control_request","request_id":"d","request":{"subtype":"mcp_message","server_name":"chela","message":{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"done","arguments":DONE}}}}'
+        IFS= read -r answer
+      fi
+      echo '{"type":"assistant","message":{"id":"a1","model":"claude-sonnet-5-5","content":[{"type":"text","text":"SAID"}]}}'
+      echo '{"type":"result","session_id":"s","num_turns":1}' ;;
+  esac
+done
+"#;
+        exec_support::write_executable(
+            &claude,
+            script
+                .replace("COMMAND", command)
+                .replace("SAID", said)
+                .replace("DONE", done),
+        );
+        let (code, out, err) = Driver::spawn(
+            &sb,
+            sb.command()
+                .args(["orchestrate", "--batch"])
+                .arg(&sb.batch)
+                .env("CHELA_MODEL", "agent/claude-sonnet-5-5")
+                .env("CLAUDE_BIN", &claude),
+        )
+        .finish(Instant::now() + Duration::from_secs(60));
+        let answer = fs::read_to_string(sb.path("answer")).unwrap();
+        let refused = answer.contains("irreversible_requires_human");
+        assert_eq!(refused, command == push, "{answer}");
+        assert_eq!(code, want, "{command} {said:?}: {out}{err}");
+        let task = sb.rows().remove(0);
+        match want {
+            1 => {
+                assert_eq!(task.status, TaskStatus::Failed);
+                assert_eq!(task.reason.as_deref(), Some("turn_failed"));
+            }
+            7 => assert_eq!(task.status, TaskStatus::Blocked),
+            _ => assert_eq!(task.status, TaskStatus::Done),
+        }
+        let result = task.result_json.unwrap_or_default();
+        let told = said.trim().is_empty() || result.contains(said);
+        assert!(told, "{said:?}: {result}");
+        if want == 7 {
+            // chela#651: a held `agent/` stop does not report `stopped`.
+            assert!(!result.contains(r#""status":"stopped""#), "{result}");
+        }
+        assert_eq!(runs(&sb), 0);
+    }
+}
+
+/// Runs the held fixture once and approves the request it leaves.
+fn hold_and_approve(sb: &Sandbox, calls: &[(&str, serde_json::Value)], extra: &[&str]) {
+    let ((code, out, err), _) = run_calls_then(sb, calls, text_sse("stopped"), extra);
+    assert_eq!(code, 7, "{out}{err}");
+    let id = sb.rows()[0].id.to_string();
+    let (code, _, err) = sb.run(&["tasks", "approve", &id]);
+    assert_eq!(code, 0, "{err}");
+}
+
+/// chela#652: only a waiting request holds a task. Another failure, an empty end with no
+/// request, and a failed `done` with none still fail, whatever text the worker or provider sends.
+#[test]
+fn orchestrate_task_that_fails_for_another_reason_still_fails() {
+    let (sb, push) = held_fixture();
+    let plain = vec![(
+        "bash",
+        serde_json::json!({"command":"printf x > plain.txt"}),
+    )];
+    let message = "assistant stream produced no content irreversible_requires_human:git_push";
+    let error = serde_json::json!({"error":{"message":message,"type":"invalid_request_error"}});
+    let error = error.to_string();
+    let error = format!(
+        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{error}",
+        error.len()
+    );
+    for (label, calls, answer) in [
+        ("empty end, nothing asked", &plain, text_sse("")),
+        ("blank end, nothing asked", &plain, text_sse(" \n")),
+        ("provider error after a refusal", &push, error),
+        ("failed done, nothing asked", &plain, failed_done()),
+    ] {
+        let ((code, out, err), bodies) = run_calls_then(&sb, calls, answer, &[]);
+        assert!(bodies.len() >= 2, "{label}: {err}");
+        assert_eq!(code, 1, "{label}: {out}{err}");
+        assert_eq!(sb.rows()[0].status, TaskStatus::Failed, "{label}: {err}");
+        assert_eq!(runs(&sb), 0, "{label}");
+        if label.starts_with("blank") {
+            assert!(out.contains("empty result"), "{out}");
+        }
+        fs::remove_file(sb.path("chela-home/sessions.db")).unwrap();
+    }
+}
+
+#[test]
+fn orchestrate_no_content_fails_even_with_a_waiting_request() {
+    for (label, answer) in [
+        ("empty answer", text_sse("")),
+        ("connection cut", String::new()),
+        (
+            "length limit",
+            text_sse("").replace(r#""finish_reason":"stop""#, r#""finish_reason":"length""#),
+        ),
+    ] {
+        let (sb, calls) = held_fixture();
+        let ((code, out, err), bodies) = run_calls_then(&sb, &calls, answer, &[]);
+        assert!(tool_result(&bodies, "bash").contains("irreversible_requires_human"));
+        let task = sb.rows().remove(0);
+        assert_eq!(code, 1, "{label}: {out}{err}");
+        assert_eq!(task.status, TaskStatus::Failed, "{label}");
+        assert_eq!(task.reason.as_deref(), Some("turn_failed"), "{label}");
+        assert_eq!(runs(&sb), 0, "{label}");
+    }
+}
+
+/// chela#652: a held ending makes no new wait loop. A denied request fails the task
+/// without another turn, a spent approval starts nothing again, and the block limit holds.
+#[test]
+fn orchestrate_held_task_does_not_loop() {
+    for (ending, answer) in endings() {
+        let (sb, calls) = held_fixture();
+        let ((code, _, err), _) = run_calls_then(&sb, &calls, answer.clone(), &[]);
+        assert_eq!(code, 7, "{ending}: {err}");
+        let id = sb.rows()[0].id.to_string();
+        let (code, _, err) = sb.run(&["tasks", "deny", &id]);
+        assert_eq!(code, 0, "{ending}: {err}");
+        for pass in 0..2 {
+            let ((code, _, err), bodies) = run_calls_then(&sb, &calls, answer.clone(), &[]);
+            assert_eq!(code, 1, "{ending} {pass}: {err}");
+            assert_eq!(sb.rows()[0].status, TaskStatus::Failed, "{ending} {pass}");
+            assert!(bodies.is_empty(), "{ending} {pass}: a denied task ran");
+        }
+        assert_eq!(runs(&sb), 0, "{ending}");
+    }
+
+    let (sb, calls) = held_fixture();
+    hold_and_approve(&sb, &calls, &[]);
+    for sent in [2, 0] {
+        let ((code, _, err), bodies) = run_calls_then(&sb, &calls, text_sse("pushed"), &[]);
+        assert_eq!((code, bodies.len(), runs(&sb)), (0, sent, 1), "{err}");
+    }
+
+    // A worker that asks for something new after each approval is stopped by the limit.
+    let (sb, _) = held_fixture();
+    let ask = |n: usize| {
+        let command = format!("./git push local-fixture topic{n}");
+        vec![("bash", serde_json::json!({ "command": command }))]
+    };
+    for n in 0..3 {
+        hold_and_approve(&sb, &ask(n), &[]);
+    }
+    let ((code, _, err), _) = run_calls_then(&sb, &ask(3), text_sse("stopped"), &[]);
+    assert_eq!(code, 1, "{err}");
+    let task = sb.rows().remove(0);
+    assert_eq!(task.reason.as_deref(), Some("irreversible_block_limit"));
+    assert_eq!(runs(&sb), 0);
+}
+
+/// A run outside a batch has nobody waiting on a ledger, so its empty end is an error as before,
+/// and a blank end keeps its empty summary.
+#[test]
+fn plain_run_with_an_empty_end_still_exits_1() {
+    for (answer, code, status, reason) in [
+        ("", 1, "error", "turn_failed"),
+        (" \n", 0, "stopped", "assistant_stopped"),
+    ] {
+        plain_run_ends(answer, code, status, reason);
+    }
+}
+
+fn plain_run_ends(answer: &str, want: i32, status: &str, reason: &str) {
+    let (sb, calls) = held_fixture();
+    let (url, bodies) = provider(&calls, text_sse(answer));
+    let result = sb.path("result.json");
+    let (code, _, err) = Driver::spawn(
+        &sb,
+        with_provider(&mut sb.command(), url)
+            .args(["-p", "go", "--result"])
+            .arg(&result),
+    )
+    .finish(Instant::now() + Duration::from_secs(60));
+    assert_eq!(code, want, "{err}");
+    assert_eq!(bodies.lock().unwrap().len(), 2, "{err}");
+    let result: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(result).unwrap()).unwrap();
+    assert_eq!(result["status"], status, "{result}");
+    assert_eq!(result["exit_reason"], reason, "{result}");
+    let asked = result["irreversible_requests"].as_array();
+    assert!(asked.is_none_or(Vec::is_empty), "{result}");
+    if want == 0 {
+        assert_eq!(result["summary"], "", "{result}");
+    }
+}
+
+/// Two calls that show the level a worker runs at: a file made by the file tool, and a command
+/// that writes inside and outside the work folder.
+fn level_calls(sb: &Sandbox) -> Vec<(&'static str, serde_json::Value)> {
+    let outside = sb.path("outside.txt");
+    let command = format!("printf x > shell.txt; printf x > '{}'", outside.display());
+    vec![
+        ("bash", serde_json::json!({ "command": command })),
+        (
+            "write_file",
+            serde_json::json!({"path":"tool.txt","content":"x"}),
+        ),
+    ]
+}
+
+/// Which of the files of [`level_calls`] were made: by the tool, by the command, outside.
+fn made(sb: &Sandbox) -> [bool; 3] {
+    [
+        sb.cwd.join("tool.txt"),
+        sb.cwd.join("shell.txt"),
+        sb.path("outside.txt"),
+    ]
+    .map(|p| p.exists())
+}
+
+fn config_preset(sb: &Sandbox, preset: &str) {
+    let config = format!(r#"{{"sandbox":{{"preset":"{preset}"}}}}"#);
+    fs::write(sb.path("chela-home/config.json"), config).unwrap();
+}
+
+const NOTHING: [bool; 3] = [false; 3];
+const INSIDE: [bool; 3] = [true, true, false];
+const EVERYWHERE: [bool; 3] = [true; 3];
+
+/// chela#652: `--sandbox` sets the level of the workers, and never loosens the config's.
+#[test]
+fn orchestrate_sandbox_sets_the_level_and_never_loosens_the_config() {
+    for (config, flag, want) in [
+        (None, None, EVERYWHERE),
+        (None, Some("read-only"), NOTHING),
+        (None, Some("workspace-write"), INSIDE),
+        (None, Some("danger-full-access"), EVERYWHERE),
+        (Some("read-only"), Some("workspace-write"), NOTHING),
+        (Some("read-only"), Some("danger-full-access"), NOTHING),
+        (Some("workspace-write"), Some("danger-full-access"), INSIDE),
+        (Some("workspace-write"), Some("read-only"), NOTHING),
+        (Some("danger-full-access"), Some("workspace-write"), INSIDE),
+    ] {
+        let sb = Sandbox::new();
+        if let Some(preset) = config {
+            config_preset(&sb, preset);
+        }
+        agent_task(&sb, "general-purpose");
+        let extra: Vec<&str> = flag.iter().flat_map(|f| ["--sandbox", *f]).collect();
+        let ((code, out, err), _) = run_calls(&sb, &level_calls(&sb), &extra);
+        assert_eq!(code, 0, "{config:?} {flag:?}: {out}{err}");
+        assert_eq!(made(&sb), want, "{config:?} {flag:?}: {err}");
+        // Without the flag nothing new is said; with it the level in force is named.
+        assert_eq!(
+            err.contains("every job runs with --sandbox"),
+            flag.is_some(),
+            "{err}"
+        );
+        assert_eq!(
+            err.contains("stricter than the level asked"),
+            matches!((config, flag), (Some(c), Some(f)) if c != f && want != NOTHING && c == "workspace-write")
+                || matches!(config, Some("read-only")),
+            "{config:?} {flag:?}: {err}"
+        );
+    }
+}
+
+/// chela#652: every worker of a parallel batch gets the level.
+#[test]
+fn orchestrate_sandbox_reaches_every_parallel_worker() {
+    let sb = Sandbox::new();
+    let task = |key: &str| {
+        format!(
+            r#"{{"key":"{key}","spec":{{"agent":{{"subagent_type":"general-purpose","description":"d","prompt":"go {key}"}}}}}}"#
+        )
+    };
+    sb.file(&["one", "two", "three"].map(task).join(","));
+    let ((code, out, err), bodies) = run_calls(
+        &sb,
+        &level_calls(&sb),
+        &["--sandbox", "read-only", "--max-parallel", "3"],
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(made(&sb), NOTHING, "{err}");
+    let refused = bodies
+        .iter()
+        .filter(|b| {
+            b.to_string()
+                .contains("sandbox preset read-only set by operator")
+        })
+        .count();
+    assert_eq!(refused, 3, "{bodies:#?}");
+}
+
+/// chela#652: the batch keeps its level: a resume without the flag, or with a looser one, runs
+/// at the recorded level, and an external worker cannot take the batch over.
+#[test]
+fn orchestrate_sandbox_survives_a_resume() {
+    for (extra, looser) in [
+        (&[][..], false),
+        (&["--sandbox", "danger-full-access"][..], true),
+    ] {
+        let (sb, mut calls) = held_fixture();
+        fs::remove_file(sb.path("chela-home/config.json")).unwrap();
+        hold_and_approve(&sb, &calls, &["--sandbox", "read-only"]);
+
+        // An external worker is refused before it can take the batch id over.
+        sb.file(A);
+        let (code, _, err) = sb.drive(&[]);
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains("cannot be confined"), "{err}");
+        assert!(!sb.path("spawned").exists());
+        agent_task(&sb, "general-purpose");
+
+        calls.push((
+            "write_file",
+            serde_json::json!({"path":"tool.txt","content":"x"}),
+        ));
+        let ((_, _, err), bodies) = run_calls(&sb, &calls, extra);
+        let content = tool_result(&bodies, "write_file");
+        assert!(content.contains("read-only"), "{extra:?}: {content}");
+        assert!(!sb.cwd.join("tool.txt").exists() && runs(&sb) == 0);
+        assert!(
+            err.contains("every job runs with --sandbox read-only"),
+            "{err}"
+        );
+        assert_eq!(err.contains("does not loosen it"), looser, "{err}");
+    }
+}
+
+#[test]
+fn orchestrate_sandbox_keeps_the_stricter_config_level_on_resume() {
+    for (flag, want) in [
+        (&["--sandbox", "workspace-write"][..], NOTHING),
+        (&[][..], EVERYWHERE),
+    ] {
+        let (sb, calls) = held_fixture();
+        config_preset(&sb, "read-only");
+        hold_and_approve(&sb, &calls, flag);
+        fs::remove_file(sb.path("chela-home/config.json")).unwrap();
+        let ((code, out, err), bodies) = run_calls(&sb, &level_calls(&sb), &[]);
+        assert_eq!(code, 0, "{flag:?}: {out}{err}");
+        assert!(!bodies.is_empty(), "{flag:?}: worker did not rerun");
+        assert_eq!(made(&sb), want, "{flag:?}: {err}");
+    }
+}
+
+/// chela#652: a batch whose sandbox cannot start, or whose record cannot be read, starts
+/// nothing and records nothing; without a level the same folder works as before.
+#[test]
+fn orchestrate_sandbox_that_cannot_start_refuses_the_batch() {
+    let sb = Sandbox::new();
+    agent_task(&sb, "general-purpose");
+    // The chela home sits inside this work folder, so a command could read what it holds.
+    let work = sb.path("home").parent().unwrap().to_path_buf();
+    let run = |extra: &[&str]| {
+        let calls = [("bash", serde_json::json!({"command":"printf x > ran-here"}))];
+        let done = tool_calls_sse(&[("done", serde_json::json!({"summary":"ok"}))]);
+        let (url, bodies) = provider(&calls, done);
+        let run = Driver::spawn(
+            &sb,
+            with_provider(&mut sb.command(), url)
+                .args(["orchestrate", "--batch"])
+                .arg(&sb.batch)
+                .args(extra)
+                .current_dir(&work),
+        )
+        .finish(Instant::now() + Duration::from_secs(60));
+        let sent = bodies.lock().unwrap().len();
+        (run, sent)
+    };
+    for preset in ["read-only", "workspace-write"] {
+        let ((code, _, err), sent) = run(&["--sandbox", preset]);
+        assert_eq!((code, sent), (1, 0), "{preset}: {err}");
+        line(
+            &err,
+            &format!("chela supervisor: the {preset} sandbox cannot start: a credential or secret path is inside the workspace; move it out or start chela from another folder; nothing was started"),
+        );
+        assert!(!sb.db_path().exists(), "{preset}");
+    }
+    let ((code, _, err), sent) = run(&[]);
+    assert_eq!((code, sent), (0, 2), "{err}");
+    assert!(work.join("ran-here").exists());
+
+    // A damaged record is not read as "no level".
+    let locks = sb.path("chela-home/orchestrate-locks");
+    let lock = fs::read_dir(&locks)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(
+        fs::read_to_string(&lock).unwrap(),
+        "",
+        "no level, no record"
+    );
+    fs::write(&lock, "read-on").unwrap();
+    let ((code, _, err), sent) = run(&[]);
+    assert_eq!((code, sent), (1, 0), "{err}");
+    assert!(err.contains("sandbox record is not readable"), "{err}");
+}
+
+#[test]
+fn orchestrate_sandbox_refuses_an_external_worker() {
+    let sb = Sandbox::new();
+    sb.file(A);
+    let (code, _, err) = sb.drive(&["--sandbox", "read-only"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err.contains("--sandbox needs the in-process worker"),
+        "{err}"
+    );
+    assert!(!sb.path("spawned").exists() && !sb.db_path().exists());
 }
