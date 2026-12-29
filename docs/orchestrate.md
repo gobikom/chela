@@ -43,7 +43,7 @@ are not refused, and symlinks deeper inside a settings folder are not checked. A
 `--sandbox`. The strictest of the flag, the level the batch already kept, and `sandbox.preset`
 in `config.json` is in force. A rerun or resume needs no flag, a stricter level tightens the
 record from then on, and a looser one changes nothing. If only the config sets a level, nothing
-is recorded. Deleting or emptying the batch's lock file under `orchestrate-locks/` forgets the
+is recorded. Deleting or emptying the batch's lock records under `orchestrate-locks/` forgets the
 level; an unreadable record refuses the run. A chela without this feature ignores the kept level.
 If the sandbox cannot start, the batch exits `1` with the reason in fixed words before recording
 any tasks, though `--issues` fetches the issues first. This sandbox option needs the
@@ -59,9 +59,14 @@ Dispatch is one at a time per process unless you pass `--max-parallel` (below). 
 batch (canonical directory and `batch_id`) is refused before intake with exit `2` and
 `another chela orchestrate is driving batch ID (lock PATH); not driving`. The guard is an
 advisory `flock` on `orchestrate-locks/` next to `sessions.db`, held for the life of the
-process and released by the OS on exit or crash, so no lock goes stale. It assumes a local
-filesystem; other batches and `--report` are not affected. Exactly-once evidence concerns terminal **ledger transitions**, not external
-effects: reclaiming an expired lease can run the worker again.
+process and released by the OS on exit or crash. The filename is `<cwd-hash>-<batch_id>.lock`,
+where hashes are the first 16 hex digits of SHA-256. An ID containing uppercase letters instead uses
+`<cwd-hash>-<lowercase batch_id>+<id-hash>.lock`. If its old path exists, the driver also locks it
+and honors the stricter of the two records, without writing to the old file. On a case-folding
+filesystem the old path can still alias a lowercase batch's lock, so it can make the uppercase
+batch busy. The guard assumes a local filesystem and does not affect `--report`. Exactly-once
+evidence concerns terminal **ledger transitions**, not external effects: reclaiming an expired
+lease can run the worker again.
 
 `--mail-to SESSION_ID` (with `--batch` or `--issues`) mails each accepted (`done`) result that
 this run finishes to that session. The session must exist in the run's directory; this is checked
@@ -140,8 +145,11 @@ JSON fields (optional values are `null`):
   `totals` (`done`, `failed`, `cancelled`, `waiting`, `stuck`, `active`, `queued`,
   `reported_usd`, `cost_partial`).
 - `tasks`: `id`, `key`, `status`, `attempt`, `max_attempts`, `dispatches`, `approval`,
-  `latest_reason`, `latest_detail` (the stored one-line summary of the latest result, redacted; only for a task that failed with it, else `null`),
-  `latest_reported_cost`, `cost_partial`. Cost contains `usd`,
+  `title` (issue title, then agent description, then first non-blank prompt line, otherwise null), `answer` (stored summary, only for `done`),
+  `created_ms`, `started_ms` (first lease), `ended_ms` (terminal transition),
+  `latest_reason` (`null` for `done`), `latest_detail` (stored summary, only for a task that failed with it),
+  `latest_reported_cost`, `cost_partial`. Title, answer, reason and detail are redacted,
+  made single-line and cut to 200 bytes at a UTF-8 character boundary. Cost contains `usd`,
   `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens`,
   `unpriced_calls`, and `usage_missing_calls`. Zero-valued cache and call counters
   are omitted.
@@ -156,6 +164,14 @@ JSON fields (optional values are `null`):
 - `approval`: `review`, `approve`, `deny`, `not_approvable`, and `verdict`. A missing
   command is not an offered action. Raw specs, results, event payloads and lease tokens
   are not part of this report.
+
+Read-only `chela orchestrate --list [--json]` shows batches in the current canonical
+working directory, newest by creation time first. It succeeds with an empty list if
+there is no store, ledger, or batch. Only tasks with a batch ID are counted. JSON has a
+`batches` array and a `truncated` boolean; both forms indicate when the 200-batch limit
+leaves entries out. Each entry has `batch_id`, `tasks` (count), the seven state counts
+under `counts` (same as report totals), `created_ms` (earliest task creation), and
+`updated_ms` (latest task update). An unreadable batch has only `batch_id` and `error`.
 
 **Gate scope.** For `in-process`, chela gates dispatch, result acceptance, and recognized Git/GitHub CLI commands in `bash`/`monitor_start` (a command-text check); it checks agent launches lexically in `bash`, `monitor_start`, and skill `run`, and refuses native delegation tools in supervised children (see [Irreversible actions in supervised children](supervisor.md#irreversible-actions-in-supervised-children)). For `exec-claude` and named foreign workers, chela gates dispatch and result acceptance only, not tool calls inside Claude.
 

@@ -1,0 +1,7 @@
+# Refs #652: read-only batch discovery and report fields, plus the shared current-reason accessor.
+# Reuses the report snapshot and reason sanitizer; CLI and ledger changes belong at these boundaries.
+# Initial measurement from 860a3611: chela +124, chela-context +9.
+# Read-time title derivation adds 47 production LOC to chela at ab8c202f.
+[budgets]
+chela = 171
+chela-context = 9

@@ -975,6 +975,10 @@ pub fn run_with(
     err: &mut dyn Write,
 ) -> ExitCode {
     let say = |err: &mut dyn Write, msg: &str| say(redactor, err, msg);
+    if let Some(refused) = chela_context::store::refused_home(db_path) {
+        say(err, &format!("chela tasks: {refused}"));
+        return ExitCode::TaskFailed;
+    }
     match std::fs::metadata(db_path) {
         Ok(m) if m.is_file() => {}
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -1222,7 +1226,11 @@ fn show_text(
         format!("batch: {}", opt(r, &t.batch_id)),
         format!("dedupe_key: {}", opt(r, &t.dedupe_key)),
         format!("lease_owner: {}", opt(r, &t.lease_owner)),
-        format!("reason: {}", opt(r, &t.reason)),
+        format!(
+            "reason: {}",
+            t.current_reason()
+                .map_or_else(|| "-".into(), |s| r.one_line_safe(s))
+        ),
         format!(
             "created: {} ago  updated: {} ago",
             age(now, t.created_ms),
@@ -1320,7 +1328,7 @@ fn task_json(t: &TaskRow, r: &SecretRedactor, detail: bool) -> Value {
         "dedupe_key": o(&t.dedupe_key),
         "lease_owner": o(&t.lease_owner),
         "lease_expires_ms": t.lease_expires_ms,
-        "reason": o(&t.reason),
+        "reason": t.current_reason().map(|s| r.one_line_safe(s)),
         "created_ms": t.created_ms,
         "updated_ms": t.updated_ms,
         "terminal_ms": t.terminal_ms,

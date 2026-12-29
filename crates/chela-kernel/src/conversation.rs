@@ -422,6 +422,11 @@ pub trait ApiClient {
         false
     }
 
+    /// The next request's per-image cost, or the cost of its replacement note.
+    fn image_estimate(&self) -> chela_context::compaction::ImageEstimate {
+        chela_context::compaction::DEFAULT_IMAGE_ESTIMATE
+    }
+
     /// Whether the live endpoint is a flat subscription (OpenCode Go), so its calls report
     /// cost 0 rather than a per-token estimate from the model id. Default `false`.
     fn flat_rate(&self) -> bool {
@@ -567,6 +572,10 @@ impl ApiClient for Box<dyn ApiClient> {
 
     fn echoes_reasoning(&self) -> bool {
         (**self).echoes_reasoning()
+    }
+
+    fn image_estimate(&self) -> chela_context::compaction::ImageEstimate {
+        (**self).image_estimate()
     }
 
     fn flat_rate(&self) -> bool {
@@ -6023,14 +6032,21 @@ where
     /// chela#73: plus the turn's expanded attachment text, which the provider gets
     /// but the stored placeholder does not carry.
     fn session_estimate(&self) -> usize {
-        crate::compact::estimate_session_tokens(&self.session, self.api_client.echoes_reasoning())
-            + self.attachment_extra_tokens()
+        let (text, images) = self.session_estimate_parts();
+        text + images
+    }
+
+    fn session_estimate_parts(&self) -> (usize, usize) {
+        let (text, images) =
+            crate::compact::estimate_options(&self.api_client).parts(&self.session.messages);
+        (text + self.attachment_extra_tokens(), images)
     }
 
     fn session_exhausted(&self) -> bool {
+        let (text, images) = self.session_estimate_parts();
         crate::compact::is_estimate_exhausted(
-            self.session_estimate(),
-            self.compaction_target_tokens(),
+            text + images,
+            self.compaction_target_tokens().for_images(images),
         )
     }
 
@@ -6087,7 +6103,7 @@ where
     /// session's own `chars/4` estimate units — scaled by [`Self::estimate_ratio`] so
     /// that a provider reading >= 80% of the window on dense content also reads over
     /// this target, rather than declining every step (chela#844 W3-1).
-    fn compaction_target_tokens(&self) -> usize {
+    fn compaction_target_tokens(&self) -> chela_context::compaction::CompactionTarget {
         crate::compact::calibrated_target(
             self.compaction_config
                 .target_tokens(self.usage_tracker.context_window_size()),
@@ -7645,7 +7661,10 @@ where
             // chela#844 W3-1: measured from the session the request above was just
             // built from (`self.session.messages.clone()`), not recomputed after the
             // response lands — by then the assistant message may already be pushed.
-            let request_estimate = self.session_estimate();
+            let image_estimate = self.api_client.image_estimate();
+            let images = image_estimate.estimate(&request.messages);
+            let request_estimate = (self.session_estimate_parts().0, images);
+            let refused_before = self.refused_images.len();
             let iter_model_t0 = Instant::now();
             // A background child may finish while we build the request; check at send time.
             if let Some(stop) = self.tool_executor.take_credit_stop() {
@@ -7877,8 +7896,14 @@ where
                     // old window does not apply to the new one.
                     self.estimate_ratio = 1.0;
                 }
+                let image_sample_changed = self.refused_images.len() != refused_before
+                    || self.api_client.image_estimate() != image_estimate;
+                let mut provider_tokens = self.usage_tracker.input_tokens_used();
+                if images > 0 && image_sample_changed {
+                    provider_tokens = 0;
+                }
                 if let Some(ratio) = crate::compact::observe_estimate_ratio(
-                    self.usage_tracker.input_tokens_used(),
+                    provider_tokens,
                     request_estimate,
                     self.usage_tracker.context_window_size(),
                 ) {

@@ -1,0 +1,4 @@
+# Refs #166, rows 6–7: report refused store homes and count unreadable cwd rows in the built-in mail view. The count shares the visibility filter and stderr formatter rather than changing routing or duplicating display logic. Measured on 860a3611: chela-context 14381 to 14442, chela 31009 to 31025.
+[budgets]
+chela-context = 61
+chela = 16

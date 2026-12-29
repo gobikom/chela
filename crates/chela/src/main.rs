@@ -126,6 +126,7 @@ USAGE:
     chela orchestrate --batch FILE [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--no-commands] [--sandbox PRESET] [--mail-to SESSION_ID] [--quiet]
     chela orchestrate --issues N,N --repo OWNER/NAME --batch-id ID --gh-bin ABS [--agent NAME] [--allow-external-author] [--worker ...] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--no-commands] [--sandbox PRESET] [--mail-to SESSION_ID] [--quiet]
     chela orchestrate --report BATCH_ID [--json]
+    chela orchestrate --list [--json]
         --no-commands: this run's jobs get no tool that runs a command or drives another
         session (no bash, monitor_*, agent_*, ping_reply or MCP tools) and no configured
         verify commands. In-process worker only. Per run: pass it again to resume. Your
@@ -1329,6 +1330,11 @@ impl Cli {
         }
         if args[0] == "skills" {
             return Ok(Self::Skills(args[1..].to_vec()));
+        }
+        if args[0] == "orchestrate" && args[1..].iter().any(|a| a == "--list") {
+            return Ok(Self::OrchestrateBatch(
+                orchestrate_cli::OrchestrateOptions::parse(&args[1..])?,
+            ));
         }
         if args.iter().any(|a| a == "-h" || a == "--help") {
             if args[0] == "doctor" && args.len() == 2 {
