@@ -352,6 +352,15 @@ impl Frame {
             FrameHeader::Hello { .. } => None,
         }
     }
+
+    /// The client's frame number (0 on `attach_hello`).
+    #[must_use]
+    pub fn n(&self) -> u64 {
+        match &self.header {
+            FrameHeader::Work { n, .. } => *n,
+            FrameHeader::Hello { .. } => 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,6 +377,9 @@ pub enum FrameKind {
     SetModel,
     /// chela#609: a chat command (`COMMAND_NAMES`); answered by `command_reply`.
     Command,
+    /// chela#609: text for the running turn, or a prompt when none runs. In the work queue: the
+    /// steers a turn left over.
+    Steer,
     End,
     AttachHello,
 }
@@ -385,6 +397,7 @@ impl FrameKind {
             "plan_decision" => Self::PlanDecision,
             "set_model" => Self::SetModel,
             "command" => Self::Command,
+            "steer" => Self::Steer,
             "end" => Self::End,
             "attach_hello" => Self::AttachHello,
             _ => return None,

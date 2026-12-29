@@ -251,7 +251,7 @@ const ROWS: &[Row] = &[
         plain: Seen::Works,
         framed: Seen::Works,
     },
-    gap(
+    both(
         "/steer mid-turn",
         Setup::TurnRunning,
         "/steer fix X",
@@ -323,8 +323,8 @@ fn framed_loop_matches_the_table() {
 #[allow(dead_code)]
 fn frame_kinds_are_all_in_the_table(kind: FrameKind) {
     match kind {
-        // The kinds that are rows: `/model <name>` and the commands of `command_frame`.
-        FrameKind::SetModel | FrameKind::Command => {}
+        // The kinds that are rows: `/model <name>`, `/steer` and the commands of `command_frame`.
+        FrameKind::SetModel | FrameKind::Command | FrameKind::Steer => {}
         FrameKind::Prompt
         | FrameKind::Interrupt
         | FrameKind::ApprovalAnswer
@@ -1486,6 +1486,209 @@ fn agent_session<'a>(sandbox: &Sandbox, mock: &'a Mock) -> Chat<'a> {
     Chat::start(Loop::Framed, sandbox, mock, &["--continue"])
 }
 
+// ---- `/steer` ----
+
+/// The prefix the running turn gets a steer with; the text of a prompt has none.
+const STEERING: &str = "[The user is steering this turn]";
+const BOTH: [Loop; 2] = [Loop::Plain, Loop::Framed];
+
+/// A mock that holds answer number `held` until the gate opens.
+fn held_mock(held: usize, script: fn(usize) -> Reply) -> (Mock, Gate) {
+    let gate = Gate::default();
+    let wait = gate.clone();
+    let mock = Mock::start(move |_, n| {
+        if n == held {
+            wait.wait();
+        }
+        script(n)
+    });
+    (mock, gate)
+}
+
+/// Two steers of a turn with another step reach it as one message, once and in order.
+#[test]
+fn steers_reach_the_running_turn_as_one_message() {
+    for kind in BOTH {
+        let sandbox = Sandbox::new();
+        let (mock, gate) = held_mock(0, |n| match n {
+            0 => Reply::goal(),
+            _ => Reply::text("ok"),
+        });
+        let mut chat = Chat::start(kind, &sandbox, &mock, &[]);
+        chat.say("run it");
+        chat.wait("the request", |c| c.mock.bodies().len() == 1);
+        assert_eq!(chat.steer("go left"), "steer");
+        assert_eq!(chat.steer("then right"), "steer");
+        gate.open();
+        chat.wait_turns(1);
+        chat.finish();
+        let bodies = mock.bodies();
+        let one = format!("{STEERING}\\ngo left\\n\\nthen right");
+        assert!(bodies[1].contains(&one), "{kind:?}: {}", bodies[1]);
+        let last = bodies.last().expect("a request");
+        assert_eq!(last.matches("go left").count(), 1, "{kind:?}: {last}");
+    }
+}
+
+/// Steers after the last step are the next prompt, before a line that was queued first; so is a
+/// steer the turn had read when it failed. After either the next steer is an ordinary prompt.
+#[test]
+fn a_steer_the_turn_did_not_use_is_the_next_prompt() {
+    let after_the_last_step: fn(usize) -> Reply = |_| Reply::text("ok");
+    let read_and_failed: fn(usize) -> Reply = |n| match n {
+        0 => Reply::goal(),
+        1 => Reply::out_of_credits(),
+        _ => Reply::text("ok"),
+    };
+    for (kind, failed) in BOTH.into_iter().flat_map(|k| [(k, false), (k, true)]) {
+        let sandbox = Sandbox::new();
+        let script = [after_the_last_step, read_and_failed][usize::from(failed)];
+        let (mock, gate) = held_mock(0, script);
+        let mut chat = Chat::start(kind, &sandbox, &mock, &[]);
+        chat.say("run it");
+        chat.wait("the request", |c| c.mock.bodies().len() == 1);
+        chat.say("queued first");
+        assert_eq!(chat.steer("go left"), "steer");
+        assert_eq!(chat.steer("then right"), "steer");
+        gate.open();
+        chat.wait_turns(3);
+        assert_eq!(chat.steer("and up"), "steer_as_prompt", "{kind:?}");
+        chat.wait_turns(4);
+        let taken = |c: &Chat| {
+            let events = c.events().into_iter();
+            let taken = events.filter(|e| e["type"] == "input_taken" && e["source"] == "steer");
+            taken.count()
+        };
+        assert_eq!(taken(&chat), 1, "{}", chat.report());
+        chat.finish();
+        let bodies = mock.bodies();
+        let prompts: Vec<_> = bodies.iter().map(|b| last_prompt(b)).collect();
+        let at = |text: &str| prompts.iter().position(|p| p.contains(text));
+        let steered = at("go left\\n\\nthen right\"").expect("the leftover prompt");
+        assert_eq!(prompts[steered].contains(STEERING), failed && steered == 1);
+        let last = bodies.last().expect("a request");
+        assert!(at("queued first") < at("and up"), "{kind:?}: {prompts:?}");
+        let order = ["go left", "queued first", "and up"].map(|text| last.find(text));
+        assert!(order[0].is_some() && order.is_sorted(), "{kind:?}: {last}");
+        assert_eq!(last.matches("go left").count(), 1, "{kind:?}: {last}");
+        assert!(!last.contains(STEERING), "{kind:?}: {last}");
+    }
+}
+
+/// A stopped turn drops its steers and says so; they never run.
+#[test]
+fn a_stop_drops_the_steers_and_says_so() {
+    for kind in BOTH {
+        let sandbox = Sandbox::new();
+        let (mock, gate) = held_mock(0, |_| Reply::text("ok"));
+        let mut chat = Chat::start(kind, &sandbox, &mock, &[]);
+        chat.say("run it");
+        chat.wait("the request", |c| c.mock.bodies().len() == 1);
+        assert_eq!(chat.steer("go left"), "steer");
+        chat.stop();
+        chat.wait_event("turn_end", "interrupted");
+        chat.wait_evidence(match kind {
+            Loop::Plain => Evidence::Stderr("steering dropped: turn was stopped (1)"),
+            Loop::Framed => Evidence::Event("input_ack", "\"reason\":\"not_delivered\""),
+        });
+        gate.open();
+        chat.say("go on");
+        chat.wait_turns(2);
+        chat.finish();
+        assert!(!mock.bodies().concat().contains("go left"), "{kind:?}");
+    }
+}
+
+/// With no turn running a steer is a prompt, in the order it was typed; `/compact` is no turn.
+#[test]
+fn a_steer_without_a_turn_is_a_prompt() {
+    for kind in BOTH {
+        let sandbox = Sandbox::new();
+        let (mock, gate) = held_mock(3, |_| Reply::text("ok"));
+        let mut chat = Chat::start(kind, &sandbox, &mock, &[]);
+        chat.wait_event("process_start", "");
+        assert_eq!(chat.steer("seed 1"), "steer_as_prompt");
+        chat.wait_turns(1);
+        for n in 2..=3 {
+            chat.say(&format!("seed {n}"));
+            chat.wait_turns(n);
+        }
+        match kind {
+            Loop::Plain => chat.say("/compact"),
+            Loop::Framed => drop(chat.frame(command_frame("compact", ""))),
+        }
+        chat.wait("the summariser", |c| c.mock.bodies().len() == 4);
+        chat.say("queued first");
+        assert_eq!(chat.steer("go left"), "steer_as_prompt");
+        gate.open();
+        chat.wait_turns(5);
+        chat.finish();
+        let bodies = mock.bodies();
+        assert!(last_prompt(&bodies[4]).contains("queued first"));
+        assert!(last_prompt(&bodies[5]).contains("go left"));
+        assert!(!bodies.concat().contains(STEERING), "{kind:?}");
+    }
+}
+
+/// A steer never answers an approval: the request stays open, and the turn reads the steer after
+/// the user's own answer.
+#[test]
+fn a_steer_waits_while_an_approval_is_open() {
+    let sandbox = Sandbox::new();
+    let asks = r#"{"tool_tiers":{"bash":"require_approval"}}"#;
+    std::fs::write(sandbox.path("chela-home/config.json"), asks).expect("config");
+    let mock = Mock::start(|_, n| match n {
+        0 => Reply::tool("bash", &json!({"command": "echo hi"})),
+        _ => Reply::text("ok"),
+    });
+    let args = &["--sandbox", "workspace-write"];
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, args);
+    chat.say("run it");
+    chat.wait_event("approval_request", "echo hi");
+    assert_eq!(chat.steer("allow"), "steer");
+    let events = chat.events();
+    let asked = events.iter().find(|e| e["type"] == "approval_request");
+    let asked = asked.expect("just seen");
+    // The registry still knows the request: a wrong hash is a mismatch, not an unknown request.
+    let answer = |hash: &Value| json!({"type": "approval_answer", "request_id": asked["id"], "action_hash": hash, "decision": "deny"});
+    let id = chat.frame(answer(&json!("0")));
+    assert_eq!(chat.wait_ack(&id)["reason"], "action_mismatch");
+    assert_eq!(mock.bodies().len(), 1, "the turn still waits");
+    let id = chat.frame(answer(&asked["action_hash"]));
+    assert_eq!(chat.wait_ack(&id)["status"], "accepted");
+    chat.wait_turns(1);
+    let next = &mock.bodies()[1];
+    assert!(next.contains(&format!("{STEERING}\\nallow")), "{next}");
+    chat.finish();
+}
+
+/// A session that ends reports the steer its turn did not read, before `process_end`. Without the
+/// human channel no steer is taken at all.
+#[test]
+fn a_steer_is_reported_at_the_end_and_refused_without_the_channel() {
+    let sandbox = Sandbox::new();
+    let (mock, gate) = held_mock(0, |_| Reply::text("ok"));
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+    chat.say("run it");
+    chat.wait("the request", |c| c.mock.bodies().len() == 1);
+    assert_eq!(chat.steer("go left"), "steer");
+    chat.frame(json!({"type": "end"}));
+    chat.wait_event("process_end", "");
+    let events = chat.events();
+    let last = events.last().expect("events");
+    assert_eq!(last["type"], "process_end", "{last}");
+    let acks = events.iter().filter(|e| e["input_id"] == "f2");
+    let acks: Vec<_> = acks.map(|e| (&e["status"], &e["reason"])).collect();
+    assert_eq!(acks.len(), 2, "{events:?}");
+    assert_eq!(acks[1], (&json!("rejected"), &json!("not_delivered")));
+    gate.open();
+    let mut chat = Chat::start_as(Loop::Framed, &sandbox, &mock, &["--allow-set-model"]);
+    let id = chat.frame(json!({"type": "steer", "text": "go left"}));
+    assert_eq!(chat.wait_ack(&id)["reason"], "no_human_channel");
+    chat.finish();
+    assert_eq!(mock.bodies().len(), 1);
+}
+
 // ---- harness ----
 
 /// A backstop for an expected event, not a pacing (see `EVENT_WAIT` in approval_e2e.rs).
@@ -1579,7 +1782,7 @@ impl<'a> Chat<'a> {
             .env("TMPDIR", sandbox.path("tmp"))
             .env("CHELA_MODEL", "claude-opus-5")
             .env("CHELA_AUTH_BACKOFF_SECS", "0")
-            // Plain loop only: `input_received` tells when the reader took a `/steer`.
+            // Plain loop only: the framed loop always reports what it did with a `steer`.
             .env("CHELA_INPUT_EVENTS", "1")
             .env("ANTHROPIC_API_KEY", "sk-ant-mock")
             .env("ANTHROPIC_BASE_URL", &mock.url)
@@ -1640,6 +1843,33 @@ impl<'a> Chat<'a> {
                 let ack = self.wait_ack(&id);
                 assert_ne!(ack["status"], "rejected", "prompt {text:?}: {ack}");
             }
+        }
+    }
+
+    /// Steers, and returns what the reader did with it.
+    fn steer(&mut self, text: &str) -> String {
+        let steers = |c: &Self| -> Vec<String> {
+            let events = c.events().into_iter();
+            let told = events.filter(|e| e["type"] == "input_received");
+            let told = told.map(|e| e["disposition"].as_str().expect("a word").to_string());
+            told.filter(|d| d.starts_with("steer")).collect()
+        };
+        let before = steers(self).len();
+        match self.kind {
+            Loop::Plain => self.say(&format!("/steer {text}")),
+            Loop::Framed => {
+                let id = self.frame(json!({"type": "steer", "text": text}));
+                assert_eq!(self.wait_ack(&id)["status"], "accepted");
+            }
+        }
+        self.wait("the steer's receipt", |c| steers(c).len() > before);
+        steers(self).pop().expect("just seen")
+    }
+
+    fn stop(&mut self) {
+        match self.kind {
+            Loop::Plain => self.say("STOP"),
+            Loop::Framed => drop(self.frame(json!({"type": "interrupt"}))),
         }
     }
 

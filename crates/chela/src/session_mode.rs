@@ -19,15 +19,16 @@ use chela_kernel::approval::{
     StepStatus,
 };
 use chela_kernel::interrupt::CancellationToken;
-use chela_kernel::{UserShellLedger, UserShellOutcome};
+use chela_kernel::steering::SteeringInbox;
+use chela_kernel::{TurnEnd, UserShellLedger, UserShellOutcome};
 use chela_transport::session_spool::approvals::{action_hash, Approvals, Decision};
 use chela_transport::session_spool::input::{
     read_auth_init, wait_readable, FrameKind, FrameVerifier, RejectReason, SessionKey,
 };
 use chela_transport::session_spool::plans::{self, Cause, Plans, Resolution};
 use chela_transport::session_spool::reader::{
-    spawn_reader, Demux, InputSource, InterruptSink, ReaderContext, ReaderEventSink, ReaderMessage,
-    COMMAND_NAMES,
+    not_delivered, spawn_reader, Demux, InputSource, InterruptSink, ReaderContext, ReaderEventSink,
+    ReaderMessage, SteerInbox, COMMAND_NAMES,
 };
 use chela_transport::session_spool::session::{
     create_private_file, open_session_file, pid_alive, validate_private_session_dir,
@@ -35,7 +36,9 @@ use chela_transport::session_spool::session::{
     EVENTS_SPOOL, INPUT_SPOOL, KERNEL_LOG, PID_FILE,
 };
 use chela_transport::session_spool::INPUT_SPOOL_MAX_BYTES;
-use chela_transport::{AckStatus, EndReason, Event, ExitCode, StreamEmitter};
+use chela_transport::{
+    AckStatus, EndReason, Event, ExitCode, InputDisposition, InputKind, StreamEmitter,
+};
 
 use crate::conversation_commands::{compact_reply, goal_code, Retry};
 use crate::orchestrate_repl::say_coded;
@@ -85,6 +88,28 @@ impl ReaderEventSink for EmitterSink {
         });
         // chela#34: a client that attaches or reconnects gets the latest plan again.
         self.emitter.replay_plan();
+    }
+    fn steer_received(&self, n: u64, disposition: InputDisposition, waiting: usize) {
+        self.emitter.emit_lossy(&Event::InputReceived {
+            input_seq: n,
+            disposition,
+            waiting,
+        });
+    }
+}
+
+/// The kernel's inbox behind the reader's `SteerInbox`.
+struct KernelInbox(Arc<SteeringInbox>);
+
+impl SteerInbox for KernelInbox {
+    fn open(&self) {
+        self.0.open();
+    }
+    fn offer(&self, text: &str) -> bool {
+        self.0.offer(text.to_string()).is_ok()
+    }
+    fn close(&self) -> usize {
+        self.0.close().len()
     }
 }
 
@@ -1014,7 +1039,9 @@ fn run_framed_loop(
     }
 
     let verifier = Arc::new(Mutex::new(FrameVerifier::new(key)));
-    let demux = Arc::new(Demux::default());
+    let steering = Arc::new(SteeringInbox::default());
+    runtime.with_steering_inbox(steering.clone());
+    let demux = Arc::new(Demux::with_steering(Arc::new(KernelInbox(steering))));
     let approvals = Arc::new(Approvals::default());
     let plans = Arc::new(Plans::new(emitter.plan_event_sink(Box::new(|line| {
         let _ = writeln!(
@@ -1119,12 +1146,17 @@ fn run_framed_loop(
             // before the reset still stops the session before this turn runs.
             while let Some(mut frame) = demux.pop() {
                 if !begin_turn(&token, &demux, &emitter, signals, &session_dir, last_work) {
-                    sink.input_ack(
-                        frame.id().unwrap_or(""),
-                        AckStatus::Rejected,
-                        Some(RejectReason::NotDelivered),
-                    );
+                    not_delivered(&*sink, [&frame]);
                     continue 'session;
+                }
+                if frame.kind == FrameKind::Steer {
+                    emitter.emit_lossy(&Event::InputTaken {
+                        input_seq: frame.n(),
+                        source: chela_transport::InputSource::Steer,
+                        kind: InputKind::Turn,
+                        waiting: demux.waiting(),
+                    });
+                    frame.kind = FrameKind::Prompt;
                 }
                 show_batches(orchestrate_runs.poll());
                 // chela#609: `/retry` runs as a prompt, with every check a prompt goes through.
@@ -1400,12 +1432,18 @@ fn run_framed_loop(
                     &bundle.model_for_pricing,
                     &bundle.secret_redactor,
                 ));
+                demux.open_steering();
                 let result = match skill {
                     Some(skill_context) => runtime.run_turn_with_skill(&input, &skill_context),
                     None => runtime.run_turn(input),
                 };
                 emitter.discard_deferred_task_start();
-                demux.set_turn_running(false);
+                // The token too: a stop that came after the turn's last look at it still drops them.
+                let dropped = demux.end_turn(|| {
+                    token.is_cancelled()
+                        || matches!(&result, Ok(turn) if turn.ended == TurnEnd::Interrupted)
+                });
+                not_delivered(&*sink, &dropped);
                 tasks_completed += 1;
                 last_work = Instant::now();
                 // P1c 3b: what Edit/Write wrote but could not record, so the
@@ -1440,13 +1478,7 @@ fn run_framed_loop(
     if discarded > 0 {
         elog!("chela: {discarded} plan note(s) discarded at teardown");
     }
-    for frame in undelivered {
-        sink.input_ack(
-            frame.id().unwrap_or(""),
-            AckStatus::Rejected,
-            Some(RejectReason::NotDelivered),
-        );
-    }
+    not_delivered(&*sink, &undelivered);
     show_batches(orchestrate_runs.exit_notice());
     let code = end_session(
         &emitter,

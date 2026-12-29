@@ -715,7 +715,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     dropped because the turn was stopped, are never taken. `kind: command` can still start a
     task (`/retry`). A `--proactive` wake turn is not an input line: it emits no `input_taken`
     and does not change `waiting`; it is identified by `task_start.wake_source`. Plain
-    `--interactive` only (framed sessions use `input_ack`). Off by
+    `--interactive` only (framed sessions use `input_ack`, and these events for a `steer` frame
+    alone). Off by
     default: without both conditions stdout is unchanged and text mode never emits them.
     A steer applied mid-turn gets `input_received` and never `input_taken`; that is not a
     leak. These events are written under the stdin reader's lock, so a client must keep draining
@@ -980,7 +981,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     frame, with `reason` one of `malformed`, `replay`, `duplicate`, `stale_attach`,
     `queue_full`, `not_delivered`, `no_turn_running`, `unsupported_in_this_phase`,
     `no_human_channel` (P1b: `user_shell`, `plan_decision` and `approval_answer`, and with P1c
-    `read_file`, `share` and `external_edit`, and `command` (chela#609), carry the user's authority and are refused unless the kernel started with `--approval-channel`,
+    `read_file`, `share` and `external_edit`, `command` and `steer` (chela#609), carry the user's authority and are refused unless the kernel started with `--approval-channel`,
     which requires framed input and a protected kernel process, or refuses to start: on Linux it
     makes the kernel non-dumpable and needs `kernel.yama.ptrace_scope` ≥ 1; on macOS (chela#609)
     the running chela must be signed with hardened runtime and no entitlements, with a valid,
@@ -1187,6 +1188,20 @@ resume(session_id) -> session                           # reattach from SQLite s
     `max_retries` 0, a transient error. After a prompt that was refused for its skill or an attachment
     there is nothing to retry until another prompt runs. A skill that cannot be read leaves an open
     goal open. With nothing to retry the answer is the `error` event `retry_failed` alone.
+    **steer** (chela#609, `--approval-channel` only, refused `no_human_channel` otherwise):
+    `steer {text}` is what `/steer <text>` is in the plain REPL. The reader decides once, under the
+    lock that also ends the turn, and acks after that: while a prompt's turn runs the text goes into
+    the turn, which reads it at its next step; otherwise (idle, `compact`, or more than 64 steers in
+    one turn) it is queued as a prompt. `input_received {input_seq, disposition, waiting}` says which
+    (`steer` | `steer_as_prompt`), with the frame's `n` as `input_seq`; `process_start.input_events`
+    stays absent. The steers a turn ended without reading, or read in a turn that failed, run
+    together as the next prompt, before queued work: `input_taken` with `source: steer` and the `n` of the first.
+    When the turn was interrupted, or the session ends, each of them gets a second `input_ack`,
+    `rejected` with `not_delivered`. A steer never answers an approval. `text` that is not a string, or a
+    `skill` or `attachments` key, is `malformed`, as is every `steer` for an older chela. Unlike in the
+    plain REPL, a steer that becomes a prompt is never run as a command (`/exit`), an interrupt
+    accepted after the turn's last look at it still drops the steers left over, and after a failed
+    turn they keep the order they came in.
     **`--allow-set-model`** (framed interactive input only, else a usage error): accepts
     `set_model` without the approval channel, and no other frame that needs the channel. It
     changes no policy, sandbox or approval tier and is not passed to sub-agents. The frame MAC
@@ -1295,7 +1310,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     an add-on client per §5, on P1b–P1d plumbing.
     With `chela-tui --answer-approvals` (chela#471, opt-in, Linux and macOS) it writes the framed input
     itself (`crates/chela-tui/src/wire.rs`): the `auth_init` line first, then one signed frame per
-    user input, with ids `t<n>`. It sends `prompt`, `set_model`, `interrupt`, `approval_answer`,
+    user input, with ids `t<n>`. It sends `prompt`, `steer`, `set_model`, `interrupt`, `approval_answer`,
     `plan_decision` (a plan whole: every step approved, or `cancel`) and, for the names in
     `process_start.commands`, `command`, and refuses the other slash commands locally. A card takes a key only 750 ms after both its first draw and the last key or
     paste, and never a ctrl or alt chord. An edit starts from the `command` of the action, and the
