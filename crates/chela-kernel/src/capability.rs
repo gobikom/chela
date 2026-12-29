@@ -131,7 +131,7 @@ const DENIED_CHILD_ENV: [&str; 7] = [
     "CHELA_BIN",
     PARENT_PID_ENV,
 ];
-/// The pid a macOS child watches to die with its parent (chela-tools `watch_parent_from_env`).
+/// The pid a macOS child watches to die with its parent (chela-tools `watch_parent`).
 const PARENT_PID_ENV: &str = "CHELA_SUBAGENT_PARENT_PID";
 const DENIED_CHILD_ENV_PREFIX: &str = "CHELA_INNER_";
 
@@ -2075,6 +2075,7 @@ impl PreparedSpawn {
         let cwd = req.cwd.as_deref().map(|c| self.check_cwd(c)).transpose()?;
 
         let mut cmd = Command::new(program);
+        chela_policy::child_env::reset_signal_mask_on_exec(&mut cmd);
         cmd.args(&req.args).args(&self.argv);
         cmd.env_remove(crate::worker::IRREVERSIBLE_GRANT_ENV);
         cmd.envs(req.env);
@@ -2271,7 +2272,7 @@ fn still_parent(ppid: libc::pid_t, parent: libc::pid_t) -> std::io::Result<()> {
 }
 
 /// macOS has no `PR_SET_PDEATHSIG`: the child watches this pid itself (chela-tools
-/// `watch_parent_from_env`, chela#1008). Only the kernel sets the key, and a foreign child
+/// `watch_parent`, chela#1008). Only the kernel sets the key, and a foreign child
 /// gets none (chela#43 P4-c3, #196 M2: it never sees a chela capability env).
 #[cfg(target_os = "macos")]
 fn die_with_parent(cmd: &mut Command, foreign: bool) -> Result<(), SpawnError> {
@@ -3277,7 +3278,7 @@ mod tests {
         CHELA_SPOOL_FAIL_DIR CHELA_SUPERSET_DUMP CHELA_SUPERSET_RUNS CHELA_SUPERSET_SEEDS CHELA_T8_BIN \
         CHELA_T8_WRITE CHELA_TEST_CLOSED_STDERR_FINISH \
         CHELA_TEST_CONTEXT_WINDOW CHELA_TEST_ENV_GUARD_PROBE CHELA_TEST_F227_CHILD CHELA_TEST_F227_WAIT \
-        CHELA_TEST_FORCE_EXHAUST \
+        CHELA_TEST_FORCE_EXHAUST CHELA_TEST_SHUTDOWN_PROBE \
         CHELA_TEST_HOST_MODE_PROFILE CHELA_TEST_HOST_MODE_TOML CHELA_TEST_MISSING_STOP_HOME \
         CHELA_TEST_PANIC_TURN CHELA_TEST_POISON_902 CHELA_TEST_SECRET CHELA_TRACE_DUMP \
         CHELA_TEST_SPINNER_DROP_CHILD CHELA_TEST_SPINNER_UNWIND CHELA_UPDATE_GOLDEN \

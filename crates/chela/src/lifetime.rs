@@ -20,11 +20,12 @@ const SWEEP_NOTE_WAIT: Duration = Duration::from_millis(50);
 /// The forced-exit sweep the watchdog runs at Stage 2, before `force_exit` (chela#1156).
 /// Its failure lines are best effort: lost if stderr is stuck, never holding the exit.
 fn forced_sweep() {
-    let failures = chela_policy::process_registry::terminate_all(SWEEP_GRACE);
+    let (failures, spawn_gate) = chela_rpc::sweep_for_exit(SWEEP_GRACE);
     let lines = failures
         .into_iter()
         .map(|f| format!("[chela] exit sweep, {f}"));
     report_detached(lines.collect(), write_lines, SWEEP_NOTE_WAIT);
+    std::mem::forget(spawn_gate);
 }
 
 /// Writes `lines` to stderr in one write; a failed write is dropped (never a panic).
@@ -137,6 +138,8 @@ impl Lifetime {
                 );
                 thread::sleep(forced.saturating_duration_since(Instant::now()));
                 // Decide at Stage 2, before permitting diagnostic I/O.
+                #[cfg(unix)]
+                let _exit = crate::interactive_signals::one_shot_exit();
                 force_exit(stage_two(
                     &watchdog.outcome,
                     || {
@@ -470,7 +473,8 @@ mod stage_two_tests {
     fn watchdog_calls_the_sweep() {
         let prod = include_str!("lifetime.rs");
         let prod = prod.split("#[cfg(test)]").next().unwrap();
-        assert_eq!(prod.matches("terminate_all(SWEEP_GRACE)").count(), 1);
+        assert!(prod.contains("let _exit = crate::interactive_signals::one_shot_exit();\n                force_exit(stage_two("));
+        assert_eq!(prod.matches("sweep_for_exit(SWEEP_GRACE)").count(), 1);
         assert_eq!(prod.matches("forced_sweep,").count(), 1);
         assert_eq!(
             prod.matches("report_detached(vec![line], write_lines, SWEEP_NOTE_WAIT)")
@@ -478,7 +482,7 @@ mod stage_two_tests {
             1
         );
         assert_eq!(
-            prod.matches("fn forced_sweep() {\n    let failures = chela_policy::process_registry::terminate_all(SWEEP_GRACE);\n").count(),
+            prod.matches("fn forced_sweep() {\n    let (failures, spawn_gate) = chela_rpc::sweep_for_exit(SWEEP_GRACE);\n").count(),
             1
         );
         assert_eq!(
@@ -486,6 +490,7 @@ mod stage_two_tests {
                 .count(),
             1
         );
+        assert!(prod.contains("std::mem::forget(spawn_gate);"));
         assert_eq!(prod.matches("force_exit(stage_two(").count(), 1);
         assert_eq!(prod.matches("let _ = watcher.observe(").count(), 0);
         assert_eq!(prod.matches("let _ = watchdog.observe(").count(), 0);

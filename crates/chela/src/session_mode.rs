@@ -980,6 +980,7 @@ fn run_framed_loop(
             return code;
         }
     };
+    let _exit_guard = crate::interactive_signals::ExitGuard;
     // chela#651 P1c (N2 = B): read_file's branch (i) admits against the repo as
     // the session was CREATED: after the runtime build (so `--cwd` is applied)
     // and before process_start (so before any agent tool); a resume reads it back.
@@ -2031,6 +2032,23 @@ fn session_failure(exit_code: i64, reason: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn framed_exit_guard_drops_before_runtime_bundle() {
+        let source = include_str!("session_mode.rs");
+        let body = source.split_once("\nfn run_framed_loop(").unwrap().1;
+        let body = body.split_once("\n}\n").unwrap().0;
+        let bundle = body
+            .lines()
+            .position(|line| line.starts_with("    let mut bundle = "));
+        let guard = body.lines().position(|line| {
+            line == "    let _exit_guard = crate::interactive_signals::ExitGuard;"
+        });
+        assert!(
+            matches!((bundle, guard), (Some(bundle), Some(guard)) if bundle < guard),
+            "the guard must be bound in the function scope after the runtime bundle"
+        );
+    }
+
     /// chela#34: an accepted attach re-emits the latest plan snapshot, same revision, flagged
     /// `replay`, right after `attach_changed`; with no plan yet only `attach_changed` goes out.
     #[test]
