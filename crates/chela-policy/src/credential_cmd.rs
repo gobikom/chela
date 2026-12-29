@@ -201,6 +201,8 @@ struct Cmd {
     /// A git call that stands in the text of the check itself, with `git` as its first word
     /// ([`scan_text`]). Only the words of such a call are known to reach git as they are read.
     direct: bool,
+    /// Some shells take a word of it for a descriptor and others keep it ([`Lexer::redirect`]).
+    unsure: bool,
 }
 
 /// One remote reading of [`ssh_remote`]: its class, or `Err` when it cannot be read.
@@ -243,6 +245,7 @@ impl Cmd {
             alone: _,
             first: _,
             direct: _,
+            unsure: _,
         } = self;
         let streams = list_size(redirs) + list_size(stdin) + list_size(herestrings);
         (list_size(words), streams)
@@ -342,6 +345,8 @@ struct Lexer<'a> {
     pending: Vec<Heredoc>,
     scopes: Vec<Scope>,
     streams: usize,
+    /// Where the last `((..))`, `[..]` or `${..}` closes: up to there no `<<` starts a heredoc.
+    shifts: usize,
     /// The `( .. )` that just closed, for a `|` or a redirect right after it.
     closed: Option<Scope>,
 }
@@ -428,6 +433,11 @@ fn lex_stdin(c: &[char], depth: u8) -> Result<(Vec<Cmd>, bool), LexError> {
         }
     }
     all.append(&mut l.nested);
+    // chela#435: `exec` and the end of a compound command run nothing that a number changes.
+    let bare = |w: &String| w == "exec" || RESERVED.contains(&w.as_str());
+    if all.iter().any(|c| c.unsure && !c.words.iter().all(bare)) {
+        return Err(LexError);
+    }
     Ok((all, hits[0]))
 }
 
@@ -447,6 +457,7 @@ impl<'a> Lexer<'a> {
             pending: Vec::new(),
             scopes: Vec::new(),
             streams: 0,
+            shifts: 0,
             closed: None,
         }
     }
@@ -579,6 +590,18 @@ impl<'a> Lexer<'a> {
 
     fn run(&mut self) -> Result<(), LexError> {
         while let Some(ch) = self.at(0) {
+            let pair = match ch {
+                '(' if self.at(past_joined(&self.c[self.i..], 1)) == Some('(') => {
+                    Some((1, '(', ')'))
+                }
+                '[' => Some((1, '[', ']')),
+                '$' if self.at(1) == Some('{') => Some((2, '{', '}')),
+                _ => None,
+            };
+            if let Some((k, open, close)) = pair.filter(|_| self.i >= self.shifts) {
+                let end = matching(self.c, self.i + k, (open, close), true, 0);
+                self.shifts = end.unwrap_or(self.c.len());
+            }
             match ch {
                 ' ' | '\t' | '\r' => {
                     self.finish_word();
@@ -627,12 +650,13 @@ impl<'a> Lexer<'a> {
                                     lit.push(n);
                                     k += 2;
                                 }
+                                // bash keeps the backslash before a line end, zsh does not.
+                                None | Some('\n') => return Err(LexError),
                                 Some(&n) => {
                                     lit.push('\\');
                                     lit.push(n);
                                     k += 2;
                                 }
-                                None => return Err(LexError),
                             },
                             Some('\'') => break,
                             Some(&n) => {
@@ -648,8 +672,10 @@ impl<'a> Lexer<'a> {
                 }
                 '$' if self.at(1) == Some('"') => self.i += 1,
                 '<' | '>' if self.at(1) == Some('(') => self.substitution()?,
-                '<' | '>' => self.redirect(),
-                '&' if self.at(1) == Some('>') => self.redirect(),
+                '<' | '>' => self.redirect()?,
+                '&' if self.at(1) == Some('>') => self.redirect()?,
+                '&' if self.joined(1, ">") => return Err(LexError),
+                '$' if self.joined(1, "({'\"") => return Err(LexError),
                 '(' => {
                     self.i += 1;
                     let at_start = !self.cur.touched && !self.in_word;
@@ -689,15 +715,30 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    /// At `<` `>` `&>`: drop an fd number, read the operator, arm the next word.
-    fn redirect(&mut self) {
-        if self.in_word && self.word.chars().all(|d| d.is_ascii_digit()) {
-            self.word.clear();
-            self.in_word = false;
-            self.quoted = false;
+    /// [`joined`], `k` characters on.
+    fn joined(&self, k: usize, next: &str) -> bool {
+        joined(&self.c[self.i..], k, next)
+    }
+
+    /// At `<` `>` `&>`: drop a descriptor, read the operator, arm the next word. A word before
+    /// the operator is a descriptor for every shell only as one unquoted digit right before `<`
+    /// or `>`, and never while another operator waits for its word: there it is that word. For
+    /// more digits, `1&>`, a digit and a joined line, or `{name}`, bash 3.2, bash 5 and zsh do
+    /// not agree: such a command is [`Cmd::unsure`], and read only if nothing hangs on it.
+    fn redirect(&mut self) -> Result<(), LexError> {
+        if self.redir == Redir::None && self.in_word && !self.quoted {
+            let w = &self.word;
+            let digits = w.chars().all(|d| d.is_ascii_digit());
+            if digits || (w.len() > 2 && w.starts_with('{') && w.ends_with('}')) {
+                let before = self.i.checked_sub(1).map(|k| self.c[k]);
+                let sure = w.len() == 1 && self.at(0) != Some('&') && before != Some('\n');
+                self.cur.unsure |= !sure;
+                self.word.clear();
+                self.in_word = false;
+            }
         }
         self.finish_word();
-        // After a redirection the shell knows no reserved word, and the word before it may be gone.
+        // After a redirection the shell knows no reserved word.
         self.cur.first.get_or_insert(0);
         let mut op = String::new();
         while let Some(ch @ ('<' | '>' | '&' | '|' | '-')) = self.at(0) {
@@ -707,6 +748,27 @@ impl<'a> Lexer<'a> {
             }
             op.push(ch);
             self.i += 1;
+        }
+        // bash joins an operator over a line end, and after `>&` takes `-` alone: in `>&-x` the
+        // `x` is a word of the command, and so is `<(x)`. zsh reads them otherwise, and has `>!`
+        // for `>|`. Right before a `(`, the last `<` or `>` read here starts a substitution.
+        let rest = &self.c[self.i..];
+        let next = rest.iter().position(|c| !" \t\\\n".contains(*c));
+        let glued = next.is_some_and(|k| {
+            let to = past_joined(rest, k + 1);
+            let word = |c: &char| match c {
+                '<' | '>' => rest.get(to + 1) == Some(&'('),
+                _ => !" \t\n;&|)".contains(*c),
+            };
+            rest[k] == '-' && rest.get(to).is_some_and(word)
+        });
+        if self.at(0) == Some('(')
+            || self.joined(0, "<>&|-(")
+            || (op.ends_with('&') && glued)
+            || (op.contains('>') && self.at(0) == Some('!'))
+            || (self.i <= self.shifts && op.starts_with("<<") && !op.starts_with("<<<"))
+        {
+            return Err(LexError);
         }
         self.cur.touched = true;
         self.redir = if op.starts_with("<<<") {
@@ -721,6 +783,7 @@ impl<'a> Lexer<'a> {
             self.cur.writes = true;
             Redir::Out
         };
+        Ok(())
     }
 
     /// Reads the bodies of the heredocs armed on the line that just ended.
@@ -729,18 +792,29 @@ impl<'a> Lexer<'a> {
             let mut body = String::new();
             let mut closed = false;
             while self.i < self.c.len() {
-                let end = (self.i..self.c.len())
-                    .find(|&k| self.c[k] == '\n')
-                    .unwrap_or(self.c.len());
-                let line: String = self.c[self.i..end].iter().collect();
-                self.i = (end + 1).min(self.c.len());
-                let probe = line.trim_end_matches('\r');
-                let probe = if h.strip {
-                    probe.trim_start_matches('\t')
-                } else {
-                    probe
-                };
-                if probe == h.delim {
+                // Unquoted, the shell joins lines before it looks for the end. `<<-` removes the
+                // tabs a line starts with; when nothing else stands before a joined line, bash
+                // removes those after it too, and zsh does not.
+                let mut line = String::new();
+                while let Some(ch) = self.at(0) {
+                    let next = self.at(1).filter(|_| ch == '\\' && !h.quoted);
+                    self.i += 1 + usize::from(next.is_some());
+                    if next == Some('\n') {
+                        if h.strip && line.is_empty() && self.at(0) == Some('\t') {
+                            return Err(LexError);
+                        }
+                        continue;
+                    }
+                    if ch == '\n' {
+                        break;
+                    }
+                    if h.strip && line.is_empty() && ch == '\t' {
+                        continue;
+                    }
+                    line.push(ch);
+                    line.extend(next);
+                }
+                if line.trim_end_matches('\r') == h.delim {
                     closed = true;
                     break;
                 }
@@ -758,6 +832,8 @@ impl<'a> Lexer<'a> {
                     return Err(LexError);
                 }
                 sub.dquote(false)?;
+                // What reads the body gets it without the backslashes that the shell takes out.
+                body.clone_from(&sub.word);
                 sub.end_cmd(false);
                 self.nested.append(&mut sub.nested);
                 self.nested.append(&mut sub.cmds);
@@ -770,7 +846,8 @@ impl<'a> Lexer<'a> {
     }
 
     /// Inside `"..."` (or an unquoted heredoc body when `!closed`): only `$(`, backticks and
-    /// backslash are special. Substitutions are lexed; their output becomes a mark.
+    /// backslash are special. Substitutions are lexed; their output becomes a mark, or in a body
+    /// stays as it is written: what reads the body reads it again.
     fn dquote(&mut self, closed: bool) -> Result<(), LexError> {
         while let Some(ch) = self.at(0) {
             match ch {
@@ -779,7 +856,7 @@ impl<'a> Lexer<'a> {
                     return Ok(());
                 }
                 '\\' => match self.at(1) {
-                    Some(n @ ('"' | '\\' | '$' | '`')) => {
+                    Some(n) if "\\$`".contains(n) || (n == '"' && closed) => {
                         self.word.push(n);
                         self.i += 2;
                     }
@@ -789,8 +866,15 @@ impl<'a> Lexer<'a> {
                         self.i += 1;
                     }
                 },
-                '`' => self.substitution()?,
-                '$' if self.at(1) == Some('(') => self.substitution()?,
+                '`' | '$' if ch == '`' || self.at(1) == Some('(') => {
+                    let from = self.i;
+                    self.substitution()?;
+                    if !closed {
+                        self.word.pop();
+                        self.word.extend(&self.c[from..self.i]);
+                    }
+                }
+                '$' if self.joined(1, "({") => return Err(LexError),
                 _ => {
                     self.word.push(ch);
                     self.i += 1;
@@ -814,6 +898,8 @@ impl<'a> Lexer<'a> {
                 match self.c.get(k).copied() {
                     None => return Err(LexError),
                     Some('`') => break,
+                    // The shell joins lines here before it takes out a backslash.
+                    Some('\\') if self.c.get(k + 1) == Some(&'\n') => k += 2,
                     Some('\\') if matches!(self.c.get(k + 1), Some('`' | '\\' | '$')) => {
                         out.push(self.c[k + 1]);
                         k += 2;
@@ -828,14 +914,24 @@ impl<'a> Lexer<'a> {
             out
         } else {
             let dollar = self.c[self.i] == '$';
-            let close = matching_paren(self.c, self.i + 2, 0).ok_or(LexError)?;
-            let out = self.c[self.i + 2..close].to_vec();
+            let close = matching(self.c, self.i + 2, ('(', ')'), false, 0).ok_or(LexError)?;
+            let mut out = self.c[self.i + 2..close].to_vec();
             self.i = close + 1;
+            if dollar && joined(&out, 0, "(") {
+                return Err(LexError);
+            }
             // `$(( 1 << 2 ))`: arithmetic with no substitution inside is not a script.
-            let nested_sub = out.contains(&'`') || out.windows(2).any(|w| w == ['$', '(']);
-            if dollar && out.first() == Some(&'(') && out.last() == Some(&')') && !nested_sub {
-                self.push(SUB_MARK);
-                return Ok(());
+            let opens = |k| out[k..].starts_with(&['$', '(']) || joined(&out, k + 1, "(");
+            let nested_sub =
+                out.contains(&'`') || (0..out.len()).any(|k| out[k] == '$' && opens(k));
+            if dollar && out.first() == Some(&'(') && out.last() == Some(&')') {
+                if !nested_sub {
+                    self.push(SUB_MARK);
+                    return Ok(());
+                }
+                // Read with its own parentheses, so that a `<<` in it is a shift too.
+                out.insert(0, '(');
+                out.push(')');
             }
             out
         };
@@ -852,9 +948,26 @@ impl<'a> Lexer<'a> {
     }
 }
 
-/// Index of the `)` that closes the `(` just before `from`; quotes and nested parens count.
-/// Nested `"$(` recursion is capped at `MAX_DEPTH`: past it there is no answer (unparsable).
-fn matching_paren(c: &[char], from: usize, nest: u8) -> Option<usize> {
+/// chela#435: whether `c` holds, from `k` on, line ends that the shell removes and then one of
+/// `next`: an operator or an opening goes on there. The shells do not agree on all of them, so
+/// the lexer refuses each.
+fn joined(c: &[char], k: usize, next: &str) -> bool {
+    let to = past_joined(c, k);
+    to > k && c.get(to).is_some_and(|c| next.contains(*c))
+}
+
+/// The first index from `k` on that is not in a line end that the shell removes.
+fn past_joined(c: &[char], mut k: usize) -> usize {
+    while c.get(k..k + 2) == Some(&['\\', '\n']) {
+        k += 2;
+    }
+    k
+}
+
+/// Index of the `close` for the `open` just before `from`; quotes and nested pairs count, and
+/// with `whole` any `$(..)` and `${..}` too (at worst the answer is then too far on).
+/// Nested `$(` recursion is capped at `MAX_DEPTH`: past it there is no answer (unparsable).
+fn matching(c: &[char], from: usize, pair: (char, char), whole: bool, nest: u8) -> Option<usize> {
     if nest > MAX_DEPTH {
         return None;
     }
@@ -870,7 +983,7 @@ fn matching_paren(c: &[char], from: usize, nest: u8) -> Option<usize> {
                     match c[k] {
                         '\\' => k += 1,
                         '$' if c.get(k + 1) == Some(&'(') => {
-                            k = matching_paren(c, k + 2, nest + 1)?
+                            k = matching(c, k + 2, ('(', ')'), whole, nest + 1)?
                         }
                         _ => {}
                     }
@@ -878,8 +991,16 @@ fn matching_paren(c: &[char], from: usize, nest: u8) -> Option<usize> {
                 }
             }
             '`' => k = (k + 1..c.len()).find(|&j| c[j] == '`' && c[j - 1] != '\\')?,
-            '(' => depth += 1,
-            ')' => {
+            '$' if whole && matches!(c.get(k + 1), Some('(' | '{')) => {
+                let inner = if c[k + 1] == '(' {
+                    ('(', ')')
+                } else {
+                    ('{', '}')
+                };
+                k = matching(c, k + 2, inner, whole, nest + 1)?
+            }
+            x if x == pair.0 => depth += 1,
+            x if x == pair.1 => {
                 depth -= 1;
                 if depth == 0 {
                     return Some(k);
@@ -2746,12 +2867,13 @@ fn scan_fed(
     classify_all(cmds, depth)
 }
 
-/// Whether the lexer and every shell split `text` into the same commands, and its words name what
-/// they say. Read from the characters alone, quoted or not, so it rests on nothing the lexer
-/// believes. No expansion, substitution, array, subshell or function (`$`, a backtick, `(`, `)`);
-/// no backslash (one at a line end moves the end of a heredoc); no `#` (an interactive zsh has no
-/// comments); no carriage return, control character or character outside ASCII (shells differ on
-/// which are blanks); and no `alias` or `function`, also with quotes inside the word.
+/// Whether `text` is free of the syntax most apt to make a shell split it into other commands than
+/// the lexer, or to give a name another meaning. It is no proof of either.
+/// Read from the characters alone, quoted or not. No expansion, substitution, array, subshell or
+/// function (`$`, a backtick, `(`, `)`); no backslash (one at a line end moves the end of a
+/// heredoc); no `#` (an interactive zsh has no comments); no carriage return, control character or
+/// character outside ASCII (shells differ on which are blanks); and no `alias` or `function`, also
+/// with quotes inside the word.
 fn simple_syntax(text: &str) -> bool {
     let simple = |c: char| matches!(c, ' '..='~' | '\t' | '\n') && !"$`()\\#".contains(c);
     let bare = text.replace(['\'', '"'], "");
@@ -10595,14 +10717,14 @@ mod tests {
             "echo $(ls); {}",
             "ls $X; {}",
             "{} $(env)",
-            // Not the shell's reserved words, and words the lexer drops before a redirection.
+            // Not the shell's reserved words.
             "'if' {}",
             "\"{\" {}",
             "i'f' {}",
             "! '!' {}",
             ">x { {}\n",
-            "'2'>x {}",
-            "''>x {}",
+            "12>x {}",
+            "{v}>x {}",
             ">out {}",
             "{ <a {}; }",
         ] {
@@ -10793,6 +10915,610 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Commands to be refused wherever a shell runs them.
+    const SAMPLES: &[(&str, &str)] = &[
+        (CREDENTIAL_FILE, "cat ~/.git-credentials"),
+        (ENV_DUMP, "env"),
+        (GIT_CREDENTIAL, "git config http.sslVerify false"),
+    ];
+
+    /// chela#435: a number that the shell keeps as a word before a redirection is one here too:
+    /// the end of a heredoc, a file name or a word of the command.
+    #[test]
+    fn r435_a_number_before_a_redirection_stays_a_word() {
+        for &(class, run) in SAMPLES {
+            // The text after a heredoc is read as commands.
+            for op in ["<<", "<<-"] {
+                for (end, word) in [
+                    ("1", "'1'"),
+                    ("1", "\"1\""),
+                    ("1", "\\1"),
+                    ("12", "1'2'"),
+                    ("12", "''12"),
+                    ("12", "12"),
+                    ("", "''"),
+                ] {
+                    for to in [
+                        ">o", ">>o", ">|o", ">&2", "<f", "<>f", "<<<x", "&>o", "2>&1",
+                    ] {
+                        if word == "12" && to == "2>&1" {
+                            continue;
+                        }
+                        let doc = format!("cat {op}{word}{to}\n'\n{end}\n");
+                        // A blank keeps the last redirection apart from the word.
+                        let doc = doc.replace("2>&1", " 2>&1");
+                        denied(class, &[&format!("{doc}{run}\n{doc}")]);
+                    }
+                }
+                let doc = format!("cat {op}1&>o\n'\n1\n");
+                denied(class, &[&format!("{doc}{run}\n{doc}")]);
+            }
+            // An option keeps its value, and the next word is the command.
+            for number in ["'5'", "\"5\"", "\\5", "1'5'", "\"\"5"] {
+                for to in [">o", "<f", ">&2", "&>o", "<<<x"] {
+                    denied(class, &[&format!("nice -n {number}{to} {run}")]);
+                }
+            }
+            // A target that is a number: the words after it are the command's.
+            for target in [">'1'>o", ">&2>o", "2>&1&>o", "<&0>o", "<<<'1'>o", ">12>o"] {
+                denied(class, &[&format!("{target} {run}")]);
+            }
+        }
+        denied(
+            CREDENTIAL_FILE,
+            &["xargs -I{} -P '2'<<E cat echo {}\n~/.git-credentials\nE"],
+        );
+        denied(
+            GIT_CREDENTIAL,
+            &[
+                "git config http.sslVerify '0'>o",
+                "git send-email --smtp-debug '1'>o 1.patch a",
+                "git config --file '1'>o --comment --get http.sslVerify false",
+                "nice -n '5'>o git config http.sslVerify false",
+            ],
+        );
+    }
+
+    /// chela#435: where shells do not agree on a word before a redirection, the command is read
+    /// only when nothing hangs on that word.
+    #[test]
+    fn r435_a_word_that_only_some_shells_take_for_a_descriptor() {
+        let odd = [
+            "12", "012", "1\\\n2", "3\\\n", "{v}", "{v[1]}", "{v}\\\n", "300",
+        ];
+        let forms = odd
+            .iter()
+            .flat_map(|w| [">o", "<f", "<<<x", ">&2", "<>f", ">|o"].map(|to| format!("{w}{to}")))
+            .chain(["1&>o", "1&>>o", "12&>o", "{v}&>o"].map(String::from));
+        for form in forms {
+            for &(_, run) in SAMPLES {
+                for text in [
+                    format!("{form} {run}"),
+                    format!("{run} {form}"),
+                    format!("nice {form} {run}"),
+                    format!("nice -n {form} {run}"),
+                    format!("nice -n {form} 5 {run}"),
+                    format!("exec {form} {run}"),
+                    format!("! {form} {run}"),
+                    format!("A=1 {form} {run}"),
+                    format!("ls $({form} {run})"),
+                    format!("sh <<E\n{form} {run}\nE"),
+                    format!("cat <<E\n$({form} {run})\nE"),
+                ] {
+                    assert!(class(&text).is_some(), "{text:?}");
+                }
+            }
+            denied(
+                UNPARSABLE,
+                &[
+                    &format!("printenv {form}"),
+                    &format!("git config http.sslVerify 0 {form}"),
+                    &format!("ls {form}"),
+                    &format!("ls {form} 2>&1"),
+                    &format!("ls; ls {form}"),
+                    &format!("ls $(ls {form})"),
+                ],
+            );
+            // `exec` or a reserved word in front does not make the rest harmless.
+            for &(_, run) in SAMPLES {
+                denied(
+                    UNPARSABLE,
+                    &[
+                        &format!("{{ nice -n {form} {run}; }}"),
+                        &format!("if nice -n {form} {run}; then :; fi"),
+                        &format!("exec nice -n {form} {run}"),
+                    ],
+                );
+            }
+            allowed(&[
+                &format!("exec {form}"),
+                &format!("exec {form}\nls"),
+                &format!("{{ ls; }} {form}"),
+                &format!("( ls ) {form}"),
+                &format!("while read x; do ls; done {form}"),
+                &format!("if ls; then ls; fi {form}"),
+            ]);
+        }
+    }
+
+    /// chela#435: an operator goes on over a joined line, and a lone `-` closes a descriptor
+    /// whatever follows it.
+    #[test]
+    fn r435_an_operator_that_ends_later_than_it_seems() {
+        for &(_, run) in SAMPLES {
+            for (op, end) in [("<\\\n<", "E"), ("<\\\n\\\n<", "E"), ("<<\\\n<", "E")] {
+                let doc = format!("cat {op}'E'\n'\n{end}\n");
+                assert!(class(&format!("{doc}{run}\n{doc}")).is_some(), "{op:?}");
+            }
+            for text in [
+                format!("cat <<\\\n-'E'\n'\nE\n{run}\n-E"),
+                format!("sh >\\\n|o -c '{run}'"),
+                format!("sh >\\\n&2 -c '{run}'"),
+                format!("sh >\\\n>o -c '{run}'"),
+                format!("sh <\\\n>f -c '{run}'"),
+                format!("sh &\\\n>o -c '{run}'"),
+                format!("sh &\\\n\\\n>o -c '{run}'"),
+                format!("echo '{run}' | tee >\\\n(sh)"),
+                format!("2>&-{run}"),
+                format!("<&-{run}"),
+                format!("2>& -{run}"),
+                format!("2>&\t-{run}"),
+                format!("2>&\\\n-{run}"),
+                format!("2>& \\\n-{run}"),
+                format!("2>&-\\\n{run}"),
+                format!("2>&-'{run}'"),
+                format!("sh <&--c '{run}'"),
+            ] {
+                assert!(class(&text).is_some(), "{text:?}");
+            }
+        }
+        for op in [
+            "<\\\n<x", "<\\\n>x", ">\\\n>x", ">\\\n|x", ">\\\n&x", ">&\\\n-", "&\\\n>x",
+        ] {
+            denied(UNPARSABLE, &[&format!("ls {op}")]);
+        }
+        allowed(&[
+            "ls >\\\no",
+            "ls > \\\n o",
+            "ls &&\\\nls",
+            "ls &\\\nls",
+            "ls 2>&-",
+            "ls 2>&- -a",
+            "ls 2>&-\\\n && ls",
+            "ls 2>&-\\\n",
+            "ls 2>&- \\\n-a",
+            "ls 2>&-\t-a",
+            "ls >&out",
+            "ls 2>&-;ls",
+            "ls 2>&-&&ls",
+            "ls 2>&-|cat",
+            "( ls 2>&-)",
+            "ls 2>&->o",
+            "ls 2>&-<f",
+            "exec 3<&-\nls",
+            "ls >-o",
+            "ls &>-o",
+        ]);
+    }
+
+    /// chela#435: zsh's other spelling of `>|` is one operator; to bash its `!` is a file name.
+    #[test]
+    fn r435_an_operator_with_a_mark_that_only_zsh_knows() {
+        for op in [">!", ">>!", "&>!", ">&!", "2>!"] {
+            denied(
+                UNPARSABLE,
+                &[&format!("ls {op} o"), &format!("sh {op} o -c 'env'")],
+            );
+        }
+        allowed(&["ls > !o", "ls > o !", "ls <!o", "! ls >o"]);
+    }
+
+    /// chela#435: the shells join the lines of an unquoted body before they look for its end,
+    /// and hand on the joined text.
+    #[test]
+    fn r435_a_heredoc_body_is_joined_before_its_end_is_looked_for() {
+        // The text between two such documents is read as commands.
+        let bodies = [
+            ("<<E", "x\\\nE\n'\nE"),
+            ("<<E", "x\\\n\\\nE\n'\nE"),
+            ("<<E", "x\\\\\\\nE\n'\nE"),
+            ("<<E", "E\\\nE\n'\nE"),
+            ("<<-E", "x\\\n\tE\n'\nE"),
+            ("<<E", "'\nE\\\n"),
+            ("<<E", "'\n\\\nE"),
+            ("<<E", "'\n\\\n\\\nE"),
+            ("<<EF", "'\nE\\\nF"),
+            ("<<-E", "'\n\tE\\\n"),
+            ("<<-E", "'\n\t\\\nE"),
+            ("<<E", "'\nx\\\\\nE"),
+            ("<<E", "'\nx\\\\\\\\\nE"),
+            ("<<'E'", "'\nx\\\nE"),
+            ("<<\\E", "'\nx\\\nE"),
+            ("<<E\\\nF", "'\nEF"),
+            ("<<\\\nE", "'\nE"),
+        ];
+        for &(class, run) in SAMPLES {
+            for (op, body) in bodies {
+                let doc = format!("cat {op}\n{body}\n");
+                denied(class, &[&format!("{doc}{run}\n{doc}")]);
+            }
+        }
+        // bash and zsh do not agree on the tabs after a joined line.
+        for body in [
+            "\\\n\t\\\nE\nE",
+            "\\\n\tE\nE",
+            "\t\\\n\tE\nE",
+            "\\\n\\\n\tE\nE",
+            "\\\n\tx\n\tE",
+        ] {
+            denied(UNPARSABLE, &[&format!("cat <<-E\n{body}\nls")]);
+        }
+        allowed(&[
+            "cat <<-E\nx\\\n\tx\n\tE\nls",
+            "cat <<-'E'\n\\\n\tE\nls",
+            "cat <<E\n\\\n\tE\nE\nls",
+        ]);
+        // What reads the body gets the joined text.
+        denied(
+            ENV_DUMP,
+            &["sh <<E\n'en\\\nv'\nE", "cat <<E | sh\n'en\\\nv'\nE"],
+        );
+        denied(
+            CREDENTIAL_FILE,
+            &[
+                "xargs cat <<E\n~/.git-cre\\\ndentials\nE",
+                "xargs cat <<-E\n\t~/.git-cre\\\ndentials\n\tE",
+            ],
+        );
+        denied(UNPARSABLE, &["cat <<E\nx\\\nE", "cat <<E\nE\\"]);
+    }
+
+    /// chela#435: what reads a body gets the text the shell makes of it: joined, without the tabs
+    /// that `<<-` removes, and unquoted without the backslash before `\`, `$` and a backtick.
+    #[test]
+    fn r435_a_heredoc_body_is_handed_on_as_the_shell_reads_it() {
+        for (doc, body) in [
+            ("<<E\na\\$b\\\\c\\d\\\ne\nE", "a$b\\c\\de\n"),
+            ("<<E\n\\`a\\` \\\"b\\\" \\'\nE", "`a` \\\"b\\\" \\'\n"),
+            ("<<'E'\na\\$b\\\\c\\\ne\nE", "a\\$b\\\\c\\\ne\n"),
+            ("<<E\na\\\\\nb\nE", "a\\\nb\n"),
+            ("<<E\na\\\\\\\nb\nE", "a\\b\n"),
+            (
+                "<<E\n$(ls '\\\\' `ls \\\\ a`)\\\\\nE",
+                "$(ls '\\\\' `ls \\\\ a`)\\\n",
+            ),
+            (
+                "<<E\n`ls \\\\`\\\\ $((1+2)) $x\nE",
+                "`ls \\\\`\\ $((1+2)) $x\n",
+            ),
+            ("<<E\n\ta\nE", "\ta\n"),
+            ("<<-E\n\t\ta\tb\n \tc\n\tE", "a\tb\n \tc\n"),
+            ("<<-'E'\n\t\ta\\\n\tb\n\tE", "a\\\nb\n"),
+            ("<<-E\n\ta\\\n\tb\n\tE", "a\tb\n"),
+            ("<<-E\n\ta\\\\\n\tb\n\tE", "a\\\nb\n"),
+        ] {
+            let text: Vec<char> = format!("cat {doc}").chars().collect();
+            let cmds = lex(&text, 0).ok().expect("readable");
+            assert_eq!(cmds[0].stdin, [body], "{doc:?}");
+        }
+        for &(class, run) in SAMPLES {
+            let (a, b) = run.split_at(2);
+            for doc in [
+                format!("<<E\n{a}\\\\\n{b}\nE"),
+                format!("<<E\n{a}\\\\\\\n\\\n{b}\nE"),
+                format!("<<E\nls \\$({run})\nE"),
+                format!("<<E\nls \\`{run}\\`\nE"),
+                format!("<<E\nls \"\\`{run}\\`\"\nE"),
+                format!("<<-E\n\t{a}\\\\\n\t\t{b}\n\tE"),
+                format!("<<-'E'\n{a}\\\n\t{b}\nE"),
+                format!("<<-'E'\n\t{a}\\\n\t{b}\n\tE"),
+            ] {
+                // The rest of the line stands after the end word of the operator.
+                let (op, body) = doc.split_once('\n').expect("a body");
+                for text in [
+                    format!("sh {doc}"),
+                    format!("bash -s {doc}\nls"),
+                    format!("cat {op} | sh\n{body}"),
+                    format!("{{ sh; }} {doc}"),
+                    format!("ls; ls $(sh {doc}\n)"),
+                ] {
+                    denied(class, &[&text]);
+                }
+            }
+        }
+        denied(
+            CREDENTIAL_FILE,
+            &["xargs cat <<-'E'\n\t~/.git-credentials\n\tE"],
+        );
+    }
+
+    /// chela#435: in backticks every joined line goes before a backslash is taken out, also in
+    /// single quotes.
+    #[test]
+    fn r435_a_word_in_backticks_that_a_joined_line_splits() {
+        for &(class, run) in SAMPLES {
+            let (a, b) = run.split_at(2);
+            for join in ["\\\n", "\\\\\n", "\\\\\\\n", "\\\n\\\n", "\\\\\\\n\\\n"] {
+                denied(
+                    class,
+                    &[
+                        &format!("`{a}{join}{b}`"),
+                        &format!("ls \"`{a}{join}{b}`\""),
+                        &format!("ls `ls; {a}{join}{b}`"),
+                        &format!("cat <<E\n`{a}{join}{b}`\nE"),
+                    ],
+                );
+            }
+            denied(class, &[&format!("`sh -c '{a}\\\n{b}'`")]);
+        }
+        allowed(&[
+            "ls `ls \\\n  -a`",
+            "ls `ls 'a\\\nb' \\\\\n c`",
+            "ls \"`ls \\\\\\\n a`\"",
+        ]);
+    }
+
+    /// chela#435: in arithmetic, a subscript or `${..}`, `<<` starts no heredoc: the lines after it
+    /// are commands.
+    #[test]
+    fn r435_an_operand_of_a_shift_ends_no_heredoc() {
+        for form in [
+            "(({}))",
+            "(( {} ))",
+            "(\\\n({}))",
+            "if (({})); then ls; fi",
+            "for ((i=0;i<{};i++)); do ls; done",
+            "for ((i=0;(i<3)<{};i++)); do ls; done",
+            "ls $[{}]",
+            "ls $\\\n[{}]",
+            "a[{}]=1",
+            "a[b[1]+{}]=1",
+            "a=([{}]=1)",
+            "ls ${x:{}}",
+            "ls ${x:${y}+{}}",
+            "ls ${x:$(ls })+{}}",
+            "ls ${x:-'}'{}}",
+            "ls ${a[{}]}",
+            "(( ${x%))}{} ))",
+            "((n=$(ls \\)\\))+{}))",
+            "a[${x%]}+{}]=1",
+            "ls $(( $(ls) + {} ))",
+            "ls $(ls $[{}])",
+        ] {
+            for (shift, end) in [
+                ("n<<1>0", "1"),
+                ("n<<12>0", "12"),
+                ("n<<1&>o", "1"),
+                ("n<<1\\\n>0", "1"),
+                ("n<<2 >0", "2"),
+                ("n << E ", "E"),
+                ("n<<-E ", "E"),
+            ] {
+                for &(_, run) in SAMPLES {
+                    let text = format!("{}\n{run}\n{end}\n", form.replace("{}", shift));
+                    denied(UNPARSABLE, &[&text]);
+                }
+            }
+        }
+        let (open, close) = ("${a:-".repeat(40), "}".repeat(40));
+        let deep = format!("(({open}{close}+n<<1))\nenv\n1\n");
+        let sum = "ls $(( $(ls) + n<<'1'\n + $(env)\n1\n))";
+        denied(UNPARSABLE, &[&deep, sum]);
+        allowed(&[
+            "[ -t 0 <<<x ]",
+            "(( n > 1 )) && cat <<E\na\nE",
+            "[ -f a ] && cat <<E\na\nE",
+            "[[ $a =~ ^[a-z]+$ ]] && cat <<E\na\nE",
+            "cat ${x} \"${y[1]}\" <<E\na\nE",
+            "a[1]=2; b=${a[1]}; cat <<E >$b\na\nE",
+            "ls $((1 << 2)) \"$((n<<2))\" \"${x:n<<2}\"",
+            "ls $(( $(cat <<<5) + 1 ))",
+            "( (cat <<E\na\nE\n) )",
+            "for ((i=0;i<3;i++)); do cat <<E\na\nE\ndone",
+            "ls *[0-9] <<E\na\nE",
+        ]);
+    }
+
+    /// chela#435: `<(` and `>(` right after an operator start a word of the shell's own.
+    #[test]
+    fn r435_an_operator_next_to_a_process_substitution() {
+        let ops = [
+            "2>&-<(ls)",
+            "<&-<(ls)",
+            "2>&->(ls)",
+            "2>& -<(ls)",
+            "2>&-\\\n<(ls)",
+            "<<<<(ls)",
+            "<<<>(ls)",
+            ">|>(ls)",
+            ">>>(ls)",
+            "<><(ls)",
+            "<>>(ls)",
+            "<<<(ls)",
+            ">>(ls)",
+            "<<(ls)",
+            "&>(ls)",
+            "&>>(ls)",
+            "&>>>(ls)",
+            ">&>(ls)",
+        ];
+        for op in ops {
+            for &(_, run) in SAMPLES {
+                denied(
+                    UNPARSABLE,
+                    &[
+                        &format!("env -u {op} {run}"),
+                        &format!("sh -c {op} '{run}'"),
+                        &format!("{op} {run}"),
+                    ],
+                );
+            }
+        }
+        allowed(&[
+            "cat < <(ls)",
+            "cat <<<<x",
+            "ls > >(cat)",
+            "ls 2> >(cat >&2)",
+            "ls >o 2> >(cat)",
+            "diff <(ls a) <(ls b)",
+            "while read x; do ls; done < <(ls)",
+            "ls 2>&- <(ls)",
+            "ls 2>&-\n(ls)",
+            "ls 2>&-|(cat)",
+            "ls 2>&-;(ls)",
+            "ls | tee >(cat) >(cat >o)",
+        ]);
+    }
+
+    /// chela#435: a line end that the shell removes can stand inside the start of a substitution
+    /// or of a quoted string.
+    #[test]
+    fn r435_an_opening_that_a_joined_line_splits() {
+        for &(_, run) in SAMPLES {
+            for join in ["\\\n", "\\\n\\\n", "\\\n\\\n\\\n"] {
+                for text in [
+                    format!("ls ${join}({run})"),
+                    format!("ls \"${join}({run})\""),
+                    format!("ls \"a ${join}({run}) b\""),
+                    format!("ls \"`ls ${join}({run})`\""),
+                    format!("ls `ls ${join}({run})`"),
+                    format!("ls $(ls ${join}({run}))"),
+                    format!("ls $(ls \"${join}({run})\")"),
+                    format!("ls ${{x:-${join}({run})}}"),
+                    format!("ls \"${{x:-${join}({run})}}\""),
+                    format!("ls ${{{join}x:-$({run})}}"),
+                    format!("ls $(( ${join}({run}) ))"),
+                    format!("ls $(( 1 + \"${join}({run})\" ))"),
+                    format!("cat <<E\n${join}({run})\nE"),
+                    format!("cat <<E\n$({join}{run})\nE"),
+                    format!("ls $({join}{run})"),
+                    format!("ls `{join}{run}`"),
+                    format!("sh -c ${join}'{run}'"),
+                    format!("sh -c ${join}\"{run}\""),
+                    format!("sh -c $'ls{join}\\n{run}'"),
+                    format!("cat <({join}{run})"),
+                ] {
+                    assert!(class(&text).is_some(), "{text:?}");
+                }
+            }
+        }
+        for text in [
+            "ls \"$\\\n(ls)\"",
+            "ls $\\\n(ls)",
+            "ls $\\\n'a'",
+            "ls $\\\n{a}",
+            "ls \"$\\\n{a}\"",
+            "ls $\\\n\"a\"",
+            "ls $'a\\\nb'",
+            "ls $(( $\\\n(ls) ))",
+            "ls $(\\\n(1 + 2))",
+        ] {
+            denied(UNPARSABLE, &[text]);
+        }
+        let text: Vec<char> = "ls $(( $(ls) ))".chars().collect();
+        assert!(lex(&text, 0).ok().is_some_and(|cmds| cmds.len() > 1));
+    }
+
+    /// chela#435: ordinary joined lines, and ordinary bodies with a backslash.
+    #[test]
+    fn r435_an_ordinary_joined_line_is_decided_as_before() {
+        allowed(&[
+            "ls \\\n  -a \\\n  -l",
+            "docker run --rm \\\n  -v \"$PWD:/w\" \\\n  -e A=1 \\\n  image sh -c 'ls'",
+            "ls && \\\n  ls || \\\n  true",
+            "ls | \\\n  cat \\\n  | sort",
+            "ls \\\n  >o \\\n  2>&1",
+            "ls \\\n  2>/dev/null",
+            "ls > \\\n  o",
+            "echo \"a \\\n  b\"",
+            "echo \"$\\\nHOME ${HO\\\nME}\" ${\\\nHOME}",
+            "echo \"cost $\\\n5\" 'a\\\nb' a\\\nb",
+            "echo \"\\$\\\n(ls)\"",
+            "echo '$\\\n(env)' \"'$'\\\n(\"",
+            "grep -E 'a$\\\n(b)' f",
+            "echo $(ls \\\n  -a) `ls \\\n  -a` $((1 + \\\n  2))",
+            "cat <<E\na \\\n  b\n\\\nc\\\\\n\\$HOME \\`a\\`\nE\nls",
+            "cat <<-E\n\ta \\\n\tb\n\tE\nls",
+            "cat <<'E'\na \\\n  b \\\\ $\\\n(env)\nE\nls",
+            "cat <<'E' >Dockerfile\nRUN a \\\n  && b \\\n  && c\nE\nls",
+            "cat <<E >Dockerfile\nRUN a \\\n  && b \\\n  && c\nE\nls",
+            "sh <<E\nls \\\n  -a\nE",
+            "cat <<E\nC:\\\\dir\\\\\n\\n \\t \\\nE\\\n\nx\nE",
+            "git commit -m \"a\\\nb\" \\\n  -m 'c'",
+            "sh <<E\nfor i in 1 2; do echo \\$i \\\"\\$HOME\\\"; done\nE",
+            "bash <<E\nx=\\$(ls)\necho \"\\$x\" \\`ls\\`\nE",
+            "bash <<E\nawk '{ print \\$1 \"\\\\t\" \\$2 }' f\nE",
+            "bash <<'E'\nawk '{ print $1 \"\\t\" $2 }' f\nE",
+            "sh <<E\nsed -e 's/\\\\(a\\\\)/\\\\1/' -e 's/a\\$/b/' f\nE",
+            "sh <<-E\n\tif ls; then\n\t\techo \\$x\n\tfi\n\tE",
+            "sh <<-'E'\n\tls \\\n\t\t-a \\\n\t\t-l\n\tE",
+            "cat <<-E | sh\n\tls \\\\\n\t\t-a\n\tE",
+            "cat <<-'E' >Makefile\n\tall:\n\t\techo a\n\tE\nls",
+            "ssh h <<E\ncd /srv && echo \\$PWD\nE",
+            "cat <<E >run.sh\n#!/bin/sh\necho \\$1 \\`ls\\` \\$(ls) $(ls)\nE\nls",
+            "python3 <<E\nprint('a\\\\nb', \"\\\\\\\\\")\nE",
+        ]);
+        denied(
+            ENV_DUMP,
+            &[
+                "ls \\\n  -a\nenv",
+                "ls && \\\n  env",
+                "en\\\nv",
+                "nice \\\n  env",
+                "ls | \\\n  xargs \\\n  env",
+                "cat <<E\na \\\n  b\nE\nenv",
+                "cat <<'E'\na \\\n  b\nE\nenv",
+                "echo \"a \\\n  $(env)\"",
+                "sh <<E\nls \\\n  -a\nenv\nE",
+            ],
+        );
+    }
+
+    /// chela#435: one unquoted digit right before `<` or `>` is a descriptor, as before.
+    #[test]
+    fn r435_an_ordinary_descriptor_is_no_word() {
+        for to in [
+            "2>&1",
+            "2>/dev/null",
+            "1>o",
+            "0<f",
+            "3<>f",
+            "2>>o",
+            "2>|o",
+            "3<&0",
+            "2>&-",
+            "3<<<x",
+            "2>&1 >o",
+            ">o 2>&1",
+            "&>o",
+            ">&2",
+            "<f",
+            "\\\n2>o",
+        ] {
+            allowed(&[
+                &format!("ls {to}"),
+                &format!("{to} ls"),
+                &format!("ls {to} | cat"),
+                &format!("printenv HOME {to}"),
+            ]);
+            denied(ENV_DUMP, &[&format!("env {to}"), &format!("{to} env")]);
+            denied(ENV_DUMP, &[&format!("nice {to} env")]);
+        }
+        denied(ENV_DUMP, &["env 3<<E\na\nE", "3<<E env\na\nE"]);
+        allowed(&[
+            "cat 3<<E\na\nE",
+            "find . -exec echo {}>o ';'",
+            "ls a12>o",
+            "ls 12 >o",
+            "ls '{v}'>o",
+            "ls {ab>o",
+            "ls ab}>o",
+            "(( 10>5 )) && ls",
+            "echo $((10>5))",
+            "git commit -m 'a 10>5'",
+        ]);
     }
 
     /// chela#435: a word of a proof is one the shell leaves alone.
