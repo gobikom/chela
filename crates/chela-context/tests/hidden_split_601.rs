@@ -1,5 +1,5 @@
 //! chela#601: the same sinks, with and without an explicit final-display scope.
-use chela_context::redactor::SecretRedactor;
+use chela_context::redactor::{SecretRedactor, StreamingRedactor};
 use chela_transport::scrub::{scrub_one_line, whole_text};
 
 #[test]
@@ -59,6 +59,66 @@ fn whole_text_checks_bracketed_prose() {
         })
     });
     assert_eq!(shown, [["[REDACTED:unaligned]"; 2]; 3]);
+}
+
+fn check_bracketed_output(text: &str, expected: &str) {
+    let r = SecretRedactor::new(
+        &[
+            ("ZERO_WIDTH".into(), "zerowidth-Kj55".into()),
+            (
+                "TABBED".into(),
+                "tabbedvalueQw83zZghp_OCq5X2a9ts38xx97fGQn".into(),
+            ),
+        ]
+        .into(),
+    );
+    for sink in [
+        SecretRedactor::redact_for_display,
+        SecretRedactor::redact_for_display_json,
+        SecretRedactor::display_safe,
+        SecretRedactor::one_line_safe,
+        SecretRedactor::redact_separated,
+    ] {
+        assert_eq!(whole_text(|| sink(&r, text)), expected);
+    }
+    let mut stream = StreamingRedactor::new(r);
+    let mut shown = String::new();
+    for (i, c) in text.char_indices() {
+        shown.extend(whole_text(|| stream.push(&text[i..i + c.len_utf8()])));
+    }
+    shown.extend(whole_text(|| stream.finish()));
+    assert_eq!(shown, expected);
+}
+
+#[test]
+fn unknown_bracket_before_split_vendor_value() {
+    let text = "[REDACTED:e]sk-j-7D3sOoe8TJP8AAjp6\u{200d}W";
+    let expected = "[REDACTED:unaligned]";
+    check_bracketed_output(text, expected);
+    assert_eq!(whole_text(|| scrub_one_line(text)), expected);
+}
+
+#[test]
+fn unknown_bracket_contains_split_registered_value() {
+    check_bracketed_output(
+        r"[REDACTED:zerow\x1bidth-Kj55]github_pat_KnDaBOYW12ZmktChot7N",
+        "[REDACTED:unaligned]",
+    );
+}
+
+#[test]
+fn unknown_bracket_before_split_registered_value() {
+    check_bracketed_output(
+        "[REDACTED:e]tabbedvalueQw83zZghp_\u{200c}OCq5X2a9ts38xx97fGQn",
+        "[REDACTED:unaligned]",
+    );
+}
+
+#[test]
+fn unknown_bracket_without_split_value_is_unchanged() {
+    let text = "[REDACTED:e] ordinary [31m text";
+    check_bracketed_output(text, text);
+    assert_eq!(whole_text(|| scrub_one_line(text)), text);
 }
 
 #[test]

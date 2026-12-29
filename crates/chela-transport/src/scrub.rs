@@ -3871,19 +3871,23 @@ fn split_shows(
         *end = furthest;
     }
     let (origin, markers) = align_origin(text, out, |end| ends[end as usize]);
+    // A bracket we did not write may have shifted the alignment of the surrounding text.
+    if markers
+        .iter()
+        .any(|m| genuine_marker_len(&out[m.clone()], known_label).is_none())
+    {
+        return true;
+    }
     let visible = |part: Range<usize>| {
         let (shown, at) = bare(&out[part.clone()], Some(hidden));
         shown.char_indices().any(|(i, c)| {
             let (start, end) = origin[part.start + at[i]];
-            c.is_alphanumeric() && covered[(end as usize).min(text.len()) - 1] > start as usize
+            c.is_alphanumeric()
+                && (end == 0 || covered[(end as usize).min(text.len()) - 1] > start as usize)
         })
     };
     let mut from = 0;
-    // Alignment treats bracketed prose as a marker too; only skip labels we write.
-    for mark in markers
-        .into_iter()
-        .filter(|m| genuine_marker_len(&out[m.clone()], known_label).is_some())
-    {
+    for mark in markers {
         if visible(from..mark.start) {
             return true;
         }
