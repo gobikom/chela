@@ -2,9 +2,9 @@
 # say what a failed one leaves, and keep the terminal client's markers out of every child.
 # The repository owner approved the chela-tui parity plan on 2026-12-28, with no line limit for that
 # plan. Measured with scripts/loc-count.py before and after this change:
-# chela 31109 to 31271, chela-kernel 23305 to 23307, chela-policy 13430 to 13433,
-# total 149736 to 149903.
+# chela 31131 to 31292, chela-kernel 23305 to 23307, chela-policy 13430 to 13433,
+# total 149758 to 149924.
 [budgets]
-chela = 162
+chela = 161
 chela-kernel = 2
 chela-policy = 3
