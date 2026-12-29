@@ -1090,7 +1090,14 @@ resume(session_id) -> session                           # reattach from SQLite s
     (known values + credential shapes + private-key blocks) at line granularity — text is held
     back until a newline, before an unclosed `-----BEGIN`, and before a tail that could still become a known
     value — so the deltas since the last `message_delta_reset` (or the call start), concatenated, are
-    a prefix of the display-redacted `message` text of a call that has one text block. A tool call
+    a prefix of the display-redacted `message` text of a call that has one text block, unless that
+    `message` is withheld: it is then only `[REDACTED:unaligned]` (chela#601). A run of token
+    characters and hidden forms beside a recognized marker also withholds the text if it has
+    at least eight token characters and one hidden form before the end farther from the
+    marker. Whole-text withholding applies
+    only to final message text, tool result output, the paired error message
+    and line, and session approval display text. It is off when `CHELA_SUBAGENT` is set.
+    Other output, including streaming previews, keeps its ordinary redaction. A tool call
     ends a text block: the held tail is released and the next block is redacted on its own, as its
     `message` is, so a call with several text blocks streams the blocks back to back (no separator). The Responses
     stream flushes tool calls after all text, so a Codex call is one block; Anthropic ends a block
@@ -1113,8 +1120,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     (joined by `\n`) a running call wrote to stdout or stderr since its previous
     `tool_progress`, at most 1024 bytes (cut on a char boundary after redaction), at most one
     event per call per second, lossy. `id` is the call's `tool_call` id. A partial trailing line
-    is never sent. The chunk is read back from the same pipeline as the final `tool_result`:
-    at each drain a worker builds the `bash` output document a clean exit would produce from
+    is never sent. Progress keeps ordinary redaction even when the final result is withheld.
+    At each drain a worker builds the `bash` output document a clean exit would produce from
     both streams so far, redacts it as the call and the wire do (the one serialisation, the
     JSON display redaction), and takes the redacted `stdout` and `stderr` strings out of it,
     so a mask that reads the pretty-printed document (a quote or `key: |` block over several

@@ -159,7 +159,8 @@ impl SessionGate {
 
     /// The masked copy of `text` and how many parts it hides; `None` when nothing was masked.
     fn display_copy(&self, text: &str) -> (Option<String>, u32) {
-        let shown = self.redactor.redact_for_display_json(text);
+        let shown =
+            chela_transport::scrub::whole_text(|| self.redactor.redact_for_display_json(text));
         if shown == text {
             return (None, 0);
         }
@@ -3341,6 +3342,31 @@ mod tests {
                     "{reason}"
                 );
             }
+        }
+
+        #[test]
+        fn a_split_credential_denies_an_action_and_withholds_a_reason() {
+            let split = format!("ghp_{}[1;31m{}", "K7".repeat(4), "q9".repeat(14));
+            let (mut gate, sink) = gate(Duration::ZERO, None);
+            let mut req = request(&format!("echo {split}"));
+            assert_eq!(
+                gate.redactor.redact_for_display_json(&req.action),
+                req.action
+            );
+            assert_eq!(
+                gate.ask(&req),
+                ApprovalAnswer::Deny(DenyCause::Uninspectable)
+            );
+            assert!(sink.events().is_empty());
+            assert!(!gate.approvals.withdraw(&req.id));
+
+            req = request("ls");
+            req.reason = format!("reason includes {split}");
+            let _ = gate.ask(&req);
+            let event = &sink.events()[0];
+            assert_eq!(event["type"], "approval_request");
+            assert_eq!(event["reason_display"], "[REDACTED:unaligned]");
+            assert_eq!(event["hidden_parts"], 1);
         }
 
         /// A clean command carries no display fields; a secret in the reason alone is masked.

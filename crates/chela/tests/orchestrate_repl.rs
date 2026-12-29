@@ -363,6 +363,87 @@ fn t7_tasks_gate_round_trip() {
     repl.wait_for("done");
 }
 
+#[test]
+fn irreversible_tasks_approval_matches_the_standalone_cli() {
+    use chela_context::ledger::{self, EventKind, Ledger, NewTask, SystemClock};
+    use sha2::{Digest, Sha256};
+
+    let mut repl = Repl::new(&[]);
+    let mut db = rusqlite::Connection::open(repl.p("chela-home/sessions.db")).unwrap();
+    chela_context::store::ensure_schema(&db).unwrap();
+    let cwd = repl.p("cwd");
+    let cwd = cwd.to_str().unwrap();
+    let mut ledger = Ledger::new(&mut db, &SystemClock);
+    let id = ledger
+        .submit(
+            &NewTask {
+                cwd: cwd.into(),
+                queue: "q".into(),
+                batch_id: None,
+                dedupe_key: None,
+                spec_json: r#"{"prompt":"test"}"#.into(),
+                max_attempts: 3,
+            },
+            "test",
+        )
+        .unwrap()
+        .id;
+    let lease = ledger
+        .lease_next(cwd, "q", "test", 60_000)
+        .unwrap()
+        .unwrap()
+        .lease;
+    ledger
+        .block(&lease, "awaiting_approval:gate:irreversible:d1")
+        .unwrap();
+    let command = format!(
+        "git push origin ghp_{}[1;31m{}",
+        "K7".repeat(4),
+        "q9".repeat(14)
+    );
+    let payload = serde_json::json!({
+        "point":"irreversible", "decision":"need_human", "dispatch_id":"d1",
+        "tool":"bash", "action":"git_push", "command":command, "approvable":true,
+        "command_sha256":format!("{:x}", Sha256::digest(command.as_bytes())),
+    });
+    ledger
+        .append_event(
+            id,
+            EventKind::GateDecision,
+            &payload.to_string(),
+            Some("d1"),
+            "gate:irreversible:d1",
+            "supervisor",
+        )
+        .unwrap();
+
+    // Only ledger decisions are recorded; neither path executes the fixture's command.
+    repl.say(&format!("/tasks approve {id}"));
+    let expected = format!("approved task {id} (irreversible) — re-queued");
+    assert!(repl.wait_for(&expected).contains(&expected));
+    let out = Command::new(env!("CARGO_BIN_EXE_chela"))
+        .args(["tasks", "approve", &id.to_string()])
+        .current_dir(cwd)
+        .env_clear()
+        .env("HOME", repl.p("home"))
+        .env("CHELA_HOME", repl.p("chela-home"))
+        .env("TMPDIR", repl.p("tmp"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout)
+        .contains(&format!("approved task {id} (irreversible)")));
+    assert_eq!(
+        ledger::get(&db, id).unwrap().unwrap().status,
+        ledger::TaskStatus::Queued
+    );
+    repl.quit();
+}
+
 /// 6C: an unknown subcommand is passed through; the CLI's own error and its exit code show up.
 #[test]
 fn tasks_unknown_subcommand_shows_the_cli_error_and_exit_code() {

@@ -2,7 +2,7 @@ use chela_transport::main_compat;
 pub use chela_transport::scrub::pattern_scrub;
 use chela_transport::scrub::{
     credential_prefix_tail, current_only, flat_block_spans, is_marker_label, is_pattern_label,
-    only_rules, replace_spans, spans_by_alignment, Only, Span,
+    only_rules, replace_spans, spans_by_alignment, withhold_split, Only, Span,
 };
 #[cfg(not(test))]
 use chela_transport::scrub::{credential_spans, pattern_spans};
@@ -873,7 +873,30 @@ impl SecretRedactor {
     ///
     /// Inside an [`only_rules`] scope the sink is just what step 1 or 2 asks for.
     fn run(&self, sink: Sink, text: &str) -> String {
-        self.run_with(sink, text, true)
+        self.withhold(text, &|t| self.run_with(sink, t, true))
+    }
+
+    /// chela#601: `sink(text)`, or one marker for all of it when a value of this redactor or a
+    /// vendor token that something hidden splits still shows there ([`withhold_split`]).
+    #[must_use]
+    pub fn withhold(&self, text: &str, sink: &dyn Fn(&str) -> String) -> String {
+        withhold_split(
+            text,
+            sink,
+            &|view, at| {
+                let mut found = self.known_on_fold(view, at, chela_transport::text::shown_or_break);
+                // A value with hidden or combining chars of its own that stands there as it is, is
+                // not split: the sink masks it (chela#601).
+                found.retain(|s| {
+                    let rest = &text[s.range.start..];
+                    let whole =
+                        |v: &String| v.len() >= s.range.len() && rest.starts_with(v.as_str());
+                    !self.entries.iter().any(|(_, v)| whole(v))
+                });
+                found
+            },
+            &|label| self.entries.iter().any(|(name, _)| name == label),
+        )
     }
 
     /// [`Self::run`]; `fold` off is the sink as it was before chela#436 (no [`folded_form`]).
