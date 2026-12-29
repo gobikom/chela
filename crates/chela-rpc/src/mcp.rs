@@ -2483,7 +2483,6 @@ for line in sys.stdin:
 
     /// Spawn `bash -c <script>` (bash, not sh: dash clears the mask itself) through the MCP stdio path on a thread whose mask blocks
     /// SIGTERM (as chela's own threads do), and return what the script wrote to `out`.
-    #[cfg(target_os = "linux")]
     fn spawn_mcp_probe(script: &str, env: HashMap<String, String>) -> String {
         let dir = write_script("").parent().expect("dir").to_path_buf();
         let out = dir.join("probe.out");
@@ -2576,15 +2575,12 @@ for line in sys.stdin:
 
     /// Held by every test here that sets or removes process environment variables, so one
     /// test's planted keys never reach another test's MCP child.
-    #[cfg(target_os = "linux")]
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Sets `vars` in the process environment and removes them again on drop, even when
     /// the test panics, so a failure never leaves planted keys behind for the next test.
-    #[cfg(target_os = "linux")]
     struct PlantedEnv(Vec<&'static str>);
 
-    #[cfg(target_os = "linux")]
     impl PlantedEnv {
         fn set(vars: &[(&'static str, &str)]) -> Self {
             for (key, value) in vars {
@@ -2594,7 +2590,6 @@ for line in sys.stdin:
         }
     }
 
-    #[cfg(target_os = "linux")]
     impl Drop for PlantedEnv {
         fn drop(&mut self) {
             for key in &self.0 {
@@ -2605,7 +2600,6 @@ for line in sys.stdin:
 
     /// chela#893 AC3 + A-3: inherited startup-injection variables are scrubbed from an MCP
     /// stdio child, while a `BASH_ENV` the operator set in the server's own `env` survives.
-    #[cfg(target_os = "linux")]
     #[test]
     fn ac3_env_scrubbed_mcp() {
         let planted = [
@@ -2616,6 +2610,8 @@ for line in sys.stdin:
             "BASHOPTS",
             "PS4",
             "CHELA_IRREVERSIBLE_GRANT",
+            "CHELA_TERMINAL_CHAT",
+            "CHELA_INPUT_EVENTS",
         ];
         let env_out = {
             let _env = ENV_LOCK

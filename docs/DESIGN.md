@@ -671,18 +671,15 @@ resume(session_id) -> session                           # reattach from SQLite s
     unconfined; it is not a statement that a write outside the work folder will succeed.
     `sandbox` (chela#465, omitted when none) is the preset the executor runs commands under:
     `--sandbox`, else `sandbox.preset`, else the terminal-chat default; `sandbox_default: true`
-    (omitted when false) marks the default, which applies only to a plain REPL on a terminal
-    (text output) or a chela-tui child (`CHELA_TERMINAL_CHAT=1`), never `--unattended`, with
-    credentials and no `--sandbox`, `--policy`, config preset, gh token file or tmux socket
-    (`--allow-tmux` / `sandbox.tmux`: a granted socket runs host commands, so it counts as the
-    operator's sandbox choice), and only when confinement is active (otherwise it is dropped
-    and neither key is written). One helper resolves the preset for the executor, `resolve_sandbox` and the
-    sub-agent ceiling; `/orchestrate` treats the default like a config preset (not restricted).
-    `bash` (chela#510: `off` | `confined` | `unconfined`, omitted when not known) is the
-    policy engine's own answer to whether commands can run and whether they run confined,
-    computed where the policy is chosen from the same decision the startup notice uses: `off`
-    when the engine refuses commands and no override names the rule, else `confined` or
-    `unconfined` by `confinement_active`; a hook, a tier or an approval prompt can still
+    (omitted when false) marks the default: a plain terminal chat or marked terminal client
+    with credentials, or a framed approval chat with `CHELA_TERMINAL_CHAT=1` even without them.
+    An explicit preset, policy, gh token file, tmux socket or unattended mode suppresses it.
+    A plain chat drops a failed or downgraded default; an approval chat keeps it.
+    Sub-agents inherit the effective preset; `/orchestrate` passes the default to in-process
+    workers unless the line chooses a sandbox or disables commands.
+    `bash` (chela#510: `off` | `confined` | `unconfined`, omitted when not known) reports
+    `off` for a failed preset or a policy refusal, and otherwise reports OS confinement;
+    a hook, a tier or an approval prompt can still
     refuse or ask. `commands` (chela#609, omitted when empty) lists the names a `command` frame
     may carry in this session; only a framed session with `--approval-channel` sends it.
     `bash_override: true` (omitted when false) says a policy override, the

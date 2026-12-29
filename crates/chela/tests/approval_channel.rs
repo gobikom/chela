@@ -6,9 +6,10 @@
 //! process's `/proc/<pid>` entries as owned by root, which is what this test checks.
 #![cfg(unix)]
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// 32 zero bytes, base64: a fixed session key; no frame is signed with it here.
 const AUTH_INIT: &str =
@@ -24,6 +25,7 @@ fn channel_chat(
     marker: Option<&str>,
     credentials: bool,
     probe: bool,
+    downgrade: bool,
     args: &[&str],
     frames: &[serde_json::Value],
 ) -> Vec<serde_json::Value> {
@@ -34,6 +36,9 @@ fn channel_chat(
     let path = |name| root.path().join(name);
     for dir in ["home", "chela-home", "ws", "tmp"] {
         std::fs::create_dir(path(dir)).expect("fixture directory");
+    }
+    if downgrade {
+        std::fs::create_dir_all(path("home/.config/chela/secrets.json")).unwrap();
     }
     let mut command = Command::new(common::chela_bin(true));
     command
@@ -67,6 +72,12 @@ fn channel_chat(
             .env("OPENAI_API_KEY", "sk-mock");
     }
     let mut child = command.spawn().expect("spawn chela");
+    let mut stderr = child.stderr.take().expect("stderr");
+    let drain = std::thread::spawn(move || {
+        let mut text = String::new();
+        stderr.read_to_string(&mut text).expect("stderr");
+        text
+    });
     let mut stdin = child.stdin.take().expect("stdin");
     let stdout = child.stdout.take().expect("stdout");
     let (tx, rx) = std::sync::mpsc::channel();
@@ -99,10 +110,10 @@ fn channel_chat(
                 Ok(event) => event,
                 Err(error) => {
                     let _ = child.kill();
-                    let out = child.wait_with_output().expect("reap chela");
+                    child.wait().expect("reap chela");
                     panic!(
                         "waiting for {kind}: {error}; {events:#?}\n{}",
-                        String::from_utf8_lossy(&out.stderr)
+                        drain.join().unwrap()
                     );
                 }
             };
@@ -120,11 +131,25 @@ fn channel_chat(
         frames.len() + 1,
     );
     drop(stdin);
-    let out = child.wait_with_output().expect("wait chela");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll chela") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait().expect("reap chela");
+            panic!("chela did not exit; {events:#?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
     reader.join().expect("event reader");
+    let stderr = drain.join().expect("stderr reader");
     events.extend(rx);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{events:#?}\nstderr:\n{stderr}");
+    assert!(status.success(), "{events:#?}\nstderr:\n{stderr}");
+    if downgrade {
+        assert!(!stderr.contains("secrets.json"), "{stderr}");
+    }
     assert!(!path("ws/ran.marker").exists(), "command ran: {events:#?}");
     events
 }
@@ -138,14 +163,17 @@ fn terminal_channel_defaults_without_restricting_slash_commands() {
         json!({"type": "command", "id": "t1", "name": "tasks", "args": "list"}),
         json!({"type": "command", "id": "o1", "name": "orchestrate", "args": "status"}),
     ];
-    for (marker, args, default, sandbox, restricted) in [
-        (Some("1"), &[][..], true, "workspace-write", false),
-        (None, &[][..], false, "", false),
+    let supported = sandbox_supported();
+    for (marker, args, default, sandbox, restricted, credentials) in [
+        (Some("1"), &[][..], true, "workspace-write", false, true),
+        (Some("1"), &[][..], true, "workspace-write", false, false),
+        (None, &[][..], false, "", false, true),
         (
             Some("1"),
             &["--sandbox", "workspace-write"],
             false,
             "workspace-write",
+            true,
             true,
         ),
         (
@@ -154,10 +182,11 @@ fn terminal_channel_defaults_without_restricting_slash_commands() {
             false,
             "danger-full-access",
             true,
+            true,
         ),
-        (Some("1"), &["--policy", "allow-all"], false, "", true),
+        (Some("1"), &["--policy", "allow-all"], false, "", true, true),
     ] {
-        let events = channel_chat(marker, true, true, args, &frames);
+        let events = channel_chat(marker, credentials, true, false, args, &frames);
         let start = &events[0];
         assert_eq!(start["type"], "process_start", "{events:#?}");
         assert_eq!(
@@ -167,11 +196,11 @@ fn terminal_channel_defaults_without_restricting_slash_commands() {
         );
         assert_eq!(start["sandbox"].as_str().unwrap_or(""), sandbox, "{start}");
         let notice = events.iter().find(|e| e["code"] == "sandbox_default");
-        assert_eq!(
-            notice.is_some(),
-            default && start["confinement_active"] == true,
-            "{events:#?}"
-        );
+        if default && supported {
+            assert_eq!(start["confinement_active"], true, "{start}");
+            assert_eq!(start["bash"], "confined", "{start}");
+        }
+        assert_eq!(notice.is_some(), default && supported, "{events:#?}");
         if let Some(notice) = notice {
             assert!(notice["message"].as_str().unwrap().contains(
                 "To opt out, start with --sandbox danger-full-access or --policy allow-all."
@@ -200,59 +229,82 @@ fn terminal_channel_defaults_without_restricting_slash_commands() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn terminal_channel_refuses_shell_when_the_default_cannot_start() {
-    use serde_json::json;
-
-    let shell = json!({"type": "user_shell", "id": "s1", "command": "echo ran > ran.marker"});
-    for mode in ["ask", "auto"] {
+fn terminal_channel_reports_unavailable_or_downgraded_sandbox() {
+    for (probe, downgrade) in [(false, false), (false, true), (true, true)] {
+        if probe && !sandbox_supported() {
+            continue;
+        }
         for credentials in [false, true] {
-            let events = channel_chat(
-                Some("1"),
-                credentials,
-                false,
-                &["--approval-commands", mode],
-                std::slice::from_ref(&shell),
-            );
-            let start = &events[0];
-            assert_eq!(
-                start["confinement_active"], false,
-                "{mode} / {credentials}: {start}"
-            );
-            assert_eq!(
-                start["sandbox"], "workspace-write",
-                "{mode} / {credentials}: {start}"
-            );
-            assert_eq!(start["sandbox_default"], true, "{start}");
-            assert!(
-                events.iter().any(|e| e["code"] == "sandbox_unavailable"),
-                "{events:#?}"
-            );
-            assert!(
-                !events
-                    .iter()
-                    .any(|e| e["code"] == "sandbox_default" || e["code"] == "commands_unconfined"),
-                "{events:#?}"
-            );
-            let result = events
-                .iter()
-                .find(|e| e["type"] == "user_shell_result")
-                .expect("shell result");
-            assert!(result["exit_code"].is_null(), "{result}");
-            if credentials {
-                assert_eq!(result["blocked"], "headless.bash-capability", "{result}");
-                assert!(events.iter().any(|e| e["code"] == "bash_unavailable"
-                    && e["message"].as_str().unwrap().contains("Could not start the sandbox: filesystem confinement is not available here")), "{events:#?}");
+            let frame = serde_json::json!({"type":"user_shell","id":"s1","command":"echo ran > ran.marker"});
+            let frames = if downgrade {
+                &[][..]
             } else {
-                assert!(
-                    result["output"]
-                        .as_str()
-                        .unwrap()
-                        .contains("requires filesystem confinement"),
-                    "{result}"
-                );
-            }
+                std::slice::from_ref(&frame)
+            };
+            let events = channel_chat(Some("1"), credentials, probe, downgrade, &[], frames);
+            let start = &events[0];
+            assert_eq!(start["sandbox_default"], true, "{start}");
+            assert_eq!(start["sandbox"], "workspace-write", "{start}");
+            assert_eq!(start["confinement_active"], false, "{start}");
+            let off = "Commands are off. To opt out, start with --policy allow-all.";
+            let (bash, code, message) = if probe {
+                let (bash, effect) = if credentials {
+                    ("off", off)
+                } else {
+                    (
+                        "confined",
+                        "Commands still run inside the sandbox but can read those files.",
+                    )
+                };
+                (bash, "sandbox_confinement_downgraded", format!("The sandbox cannot protect credential and secret files: the secrets config failed to load. {effect}"))
+            } else {
+                ("off", "bash_unavailable", format!("Could not start the sandbox: filesystem confinement is not available here. {off}"))
+            };
+            assert_eq!(start["bash"], bash, "{start}");
+            let notices: Vec<_> = events
+                .iter()
+                .filter(|e| {
+                    let code = e["code"].as_str().unwrap_or_default();
+                    code.starts_with("sandbox_")
+                        || matches!(code, "bash_unavailable" | "commands_unconfined")
+                })
+                .collect();
+            assert_eq!(notices.len(), 1, "{events:#?}");
+            assert_eq!(notices[0]["code"], code);
+            assert_eq!(notices[0]["message"], message);
         }
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn sandbox_supported() -> bool {
+    chela_tools::bash::preset_sandbox_status(
+        &std::env::current_dir().unwrap(),
+        Some(chela_kernel::config::SandboxPreset::WorkspaceWrite),
+    )
+    .filesystem_active
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn failed_preset_reports_off_and_allow_all_opts_out() {
+    for (args, want) in [
+        (&["--sandbox", "workspace-write"][..], "off"),
+        (&["--sandbox", "danger-full-access"][..], "off"),
+        (&["--policy", "allow-all"][..], "unconfined"),
+    ] {
+        let events = channel_chat(Some("1"), true, false, false, args, &[]);
+        assert_eq!(events[0]["bash"], want, "{events:#?}");
+    }
+    let events = channel_chat(
+        Some("1"),
+        false,
+        false,
+        false,
+        &["--sandbox", "workspace-write"],
+        &[],
+    );
+    assert_eq!(events[0]["bash"], "off", "{events:#?}");
 }
 
 /// Start a framed session, wait for `process_start`, and return the owner uid of

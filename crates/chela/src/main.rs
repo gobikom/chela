@@ -171,7 +171,7 @@ OPTIONS:
                           (e.g. grok-sub/grok-4.7) — see AUTH
         --sandbox <preset>    Operator sandbox: read-only | workspace-write | danger-full-access
                           Operator verify commands run outside the sandbox.
-                          A terminal chat with credentials defaults to workspace-write.
+                          Terminal chats with credentials and marked approval chats default to workspace-write.
         --allow-tmux <socket> Grant confined Bash one named tmux socket (Linux only, off by
                           default). WARNING: a granted socket lets the model run UNCONFINED
                           commands on the host (tmux run-shell/new-window/send-keys) and
@@ -2983,6 +2983,7 @@ fn run_doctor(json: bool) -> i32 {
             "allow_set_model": cfg!(unix),
             "orchestrate_no_commands": true,
             "orchestrate_sandbox": true,
+            "approval_chat_default_sandbox": true,
         }));
         return if written == 0 {
             i32::from(!ready)
@@ -5791,20 +5792,41 @@ fn sandbox_preset(o: &CommonOptions, config: &chela_kernel::ChelaConfig) -> Opti
 /// `workspace-write` for a terminal chat with credentials, or a framed approval chat with the
 /// terminal marker (even without credentials). A preset, policy, gh token file or tmux socket
 /// wins over the default. Like a config preset, this leaves `/orchestrate` on.
-#[rustfmt::skip] // compact: chela crate LOC budget
-fn default_sandbox(o: &CommonOptions, interactive: bool, ttys: bool, marker: Option<&str>, has_credentials: bool, config: Option<SandboxPreset>, grants: (&SandboxGh, &SandboxTmux)) -> Option<SandboxPreset> {
+fn default_sandbox(
+    o: &CommonOptions,
+    interactive: bool,
+    ttys: bool,
+    marker: Option<&str>,
+    has_credentials: bool,
+    config: Option<SandboxPreset>,
+    grants: (&SandboxGh, &SandboxTmux),
+) -> Option<SandboxPreset> {
     let terminal = ttys && o.output_format == OutputFormat::Text;
     let framed_chat = o.approval_channel && o.input_format.is_some() && marker == Some("1");
-    let chat = interactive && o.unattended_idle_min.is_none()
-        && (framed_chat || (has_credentials && o.input_format.is_none() && (terminal || marker == Some("1"))));
-    let chosen = o.sandbox_preset.or(config).is_some() || o.policy.is_some() || grants.0.token_file.is_some() || grants.1.socket.is_some();
+    let chat = interactive
+        && o.unattended_idle_min.is_none()
+        && (framed_chat
+            || (has_credentials && o.input_format.is_none() && (terminal || marker == Some("1"))));
+    let chosen = o.sandbox_preset.or(config).is_some()
+        || o.policy.is_some()
+        || grants.0.token_file.is_some()
+        || grants.1.socket.is_some();
     (chat && !chosen).then_some(SandboxPreset::WorkspaceWrite)
 }
 
 /// chela#545: a chat that goes without the default sandbox only for want of a credential.
-#[rustfmt::skip] // compact: chela crate LOC budget
-fn unconfined_chat(o: &CommonOptions, interactive: bool, ttys: bool, marker: Option<&str>, has_credentials: bool, config: Option<SandboxPreset>, grants: (&SandboxGh, &SandboxTmux)) -> bool {
-    !o.approval_channel && !has_credentials && default_sandbox(o, interactive, ttys, marker, true, config, grants).is_some()
+fn unconfined_chat(
+    o: &CommonOptions,
+    interactive: bool,
+    ttys: bool,
+    marker: Option<&str>,
+    has_credentials: bool,
+    config: Option<SandboxPreset>,
+    grants: (&SandboxGh, &SandboxTmux),
+) -> bool {
+    !o.approval_channel
+        && !has_credentials
+        && default_sandbox(o, interactive, ttys, marker, true, config, grants).is_some()
 }
 
 /// chela#545: that chat's start-up line; `can_start` is whether `workspace-write` confines here.
@@ -5933,12 +5955,12 @@ fn bash_remedy(approval_channel: bool, lifted: bool, asked: bool, note: Option<&
     let note = note.filter(|note| !note.is_empty());
     match (approval_channel, asked, note.and_then(sandbox_reason_words)) {
         (true, true, _) => (inactive, note.map(str::to_string)),
-        // A chat default that could not confine already has a reason.
-        (_, false, Some(words)) => ("Could not start the sandbox".into(), Some(words.to_string())),
-        (true, false, None) => ("Start with --sandbox <preset> to make bash approvable".into(), None),
+        // A sandbox that already has a warning should not be recommended again.
+        (_, false, words) if note.is_some() => ("Could not start the sandbox".into(), words.or(Some("the reason is not known")).map(str::to_string)),
+        (true, false, _) => ("Start with --sandbox <preset> to make bash approvable".into(), None),
         (false, true, None) if note.is_none() => (format!("{inactive}: use {ww} or read-only to {to}"), None),
         (false, true, words) => (inactive, words.map(str::to_string)),
-        (false, false, None) => (format!("Start with {ww} to {on}"), None),
+        (false, false, _) => (format!("Start with {ww} to {on}"), None),
     }
 }
 
@@ -7286,6 +7308,10 @@ fn build_runtime_with_emitter(
             allowed.iter().cloned().collect::<Vec<_>>().join(", ")
         );
     }
+    #[rustfmt::skip] // chela crate LOC budget
+    let (ttys, marker) = (std::io::stdin().is_terminal() && std::io::stdout().is_terminal(), std::env::var("CHELA_TERMINAL_CHAT").ok());
+    #[rustfmt::skip] // chela crate LOC budget
+    let default = default_sandbox(&options, interactive, ttys, marker.as_deref(), has_credentials, config.sandbox_preset(), (&sandbox_gh, &sandbox_tmux));
     let loaded_secrets = match loaded_secrets_result {
         Ok(loaded) => {
             for warning in &loaded.warnings {
@@ -7301,14 +7327,12 @@ fn build_runtime_with_emitter(
             Some(loaded)
         }
         Err(e) => {
-            chela_transport::feprintln!("{}", secret_config_warning(&e));
+            if default.is_none() || !options.approval_channel {
+                chela_transport::feprintln!("{}", secret_config_warning(&e));
+            }
             None
         }
     };
-    #[rustfmt::skip] // compact: chela crate LOC budget
-    let (ttys, marker) = (std::io::stdin().is_terminal() && std::io::stdout().is_terminal(), std::env::var("CHELA_TERMINAL_CHAT").ok());
-    #[rustfmt::skip] // compact: chela crate LOC budget
-    let default = default_sandbox(&options, interactive, ttys, marker.as_deref(), has_credentials, config.sandbox_preset(), (&sandbox_gh, &sandbox_tmux));
     options.sandbox_default.set(default);
     let mut sandbox_preset = sandbox_preset(&options, &config);
     let mut policy_context = build_policy_context(
@@ -7391,7 +7415,31 @@ fn build_runtime_with_emitter(
             class: None,
         });
     }
-    if let Some(warning) = warning {
+    let preset_failed = matches!(
+        sandbox_preset,
+        Some(SandboxPreset::ReadOnly | SandboxPreset::WorkspaceWrite)
+    ) && !sandbox_status.filesystem_active;
+    let default_warning = options.sandbox_default.get().is_some() && warning.is_some();
+    if let Some(mut warning) = warning {
+        if default_warning {
+            if let Event::Error { code, message, .. } = &mut warning {
+                let why = sandbox_reason_words(message).unwrap_or("the reason is not known");
+                let off = "Commands are off. To opt out, start with --policy allow-all.";
+                *message = if preset_failed {
+                    *code = "bash_unavailable".into();
+                    format!("Could not start the sandbox: {why}. {off}")
+                } else {
+                    let effect = if bash_refused(policy_choice, &policy_context) {
+                        off
+                    } else {
+                        "Commands still run inside the sandbox but can read those files."
+                    };
+                    format!(
+                        "The sandbox cannot protect credential and secret files: {why}. {effect}"
+                    )
+                };
+            }
+        }
         emitter.emit_lossy(&warning);
     }
     // On the approval path no override lifts the refusal (see `bash_fact`).
@@ -7407,7 +7455,9 @@ fn build_runtime_with_emitter(
         &policy_context,
         asked,
         sandbox_note.as_deref(),
-    ) {
+    )
+    .filter(|_| !default_warning)
+    {
         // chela#462: a text session's emitter writes to the event log only.
         if options.output_format == OutputFormat::Text && !options.approval_channel {
             elog!("chela: {message}");
@@ -7535,12 +7585,20 @@ fn build_runtime_with_emitter(
         sandbox_default: options.sandbox_default.get().is_some(),
         bash_override: override_named,
         bash: options.hermetic.is_none().then(|| {
-            bash_fact(
+            if preset_failed {
+                return "off";
+            }
+            let bash = bash_fact(
                 policy_choice,
                 &policy_context,
                 override_named,
                 options.approval_channel || options.approval_parent_tools.is_some(),
-            )
+            );
+            if bash == "unconfined" && sandbox_status.filesystem_active {
+                "confined"
+            } else {
+                bash
+            }
         }),
         commands: Vec::new(),
     };
@@ -10174,6 +10232,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // Process-level lifecycle (chela#280): once per chela process.
     let process_start = std::time::Instant::now();
     let mut tasks_completed: u32 = 0;
+    let sandbox_default = start_facts.sandbox_default;
     let status_policy = start_facts.policy;
     // chela#639 review: the last task failed auth and nothing succeeded since —
     // reported as exit 3 when the session ends, so drivers still see it. Only a
@@ -10252,7 +10311,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // chela#1349: lines the REPL received but never dispatched because `/exit` was typed
     // during the turn; reported once after the loop.
     let mut not_run: Vec<String> = Vec::new();
-    let mut orchestrate_runs = orchestrate_repl::Runs::new(orchestrate_restricted);
+    let mut orchestrate_runs = orchestrate_repl::Runs::new(orchestrate_restricted, sandbox_default);
     // chela#281 PR-281b: stream-json mode (no text renderer) shows command replies as events.
     let reply_json = text_renderer.is_none();
     loop {
@@ -14971,6 +15030,7 @@ mod tests {
                 (false, Some(false), true, Some(raw), inactive.into()),
                 (true, None, true, Some(raw), inactive.into()),
                 (true, None, false, Some(raw), "Could not start the sandbox".into()),
+                (true, None, false, Some("unknown warning"), "Could not start the sandbox".into()),
                 (false, Some(false), true, None, format!("{inactive}: use --sandbox workspace-write or read-only")),
                 (false, Some(false), false, Some(raw), "Could not start the sandbox".into()),
                 (false, Some(true), false, None, format!("{ww} run them confined")),
@@ -28217,7 +28277,7 @@ mod sandbox_default_465 {
         ("stream-json without the marker", true, false, None, false),
         ("marker with another value", true, false, Some("0"), false),
         (
-            "framed session (approval channel, attach)",
+            "framed session without approval-channel (attach)",
             true,
             true,
             Some("1"),
@@ -28344,43 +28404,65 @@ mod sandbox_default_465 {
 
     /// Pinned framed rows: channel, marker, then the expected default with and without credentials.
     #[test]
-    #[rustfmt::skip]
     fn framed_channel_default_table() {
         let ww = Some(SandboxPreset::WorkspaceWrite);
-        let tmux = SandboxTmux { socket: Some("/run/tmux/s".into()) };
-        for (channel, marker, bare) in [
-            (false, None, [None, None]),
-            (false, Some("0"), [None, None]),
-            (false, Some("1"), [None, None]),
-            (true, None, [None, None]),
-            (true, Some("0"), [None, None]),
-            (true, Some("1"), [ww, ww]),
+        let tmux = SandboxTmux {
+            socket: Some("/run/tmux/s".into()),
+        };
+        let no = [None, None];
+        for (channel, marker, ttys, bare) in [
+            (false, None, false, no),
+            (false, Some("0"), false, no),
+            (false, Some("1"), false, no),
+            (true, None, false, no),
+            (true, None, true, no),
+            (true, Some("0"), false, no),
+            (true, Some(""), false, no),
+            (true, Some("true"), false, no),
+            (true, Some("false"), false, no),
+            (true, Some("1 "), false, no),
+            (true, Some("1"), false, [ww, ww]),
         ] {
             for (flags, config, grants, expected) in [
                 (&[][..], None, NONE, bare),
-                (&["--sandbox", "workspace-write"], None, NONE, [None, None]),
-                (&["--sandbox", "danger-full-access"], None, NONE, [None, None]),
-                (&["--policy", "allow-all"], None, NONE, [None, None]),
-                (&["--policy", "headless"], None, NONE, [None, None]),
-                (&[], ww, NONE, [None, None]),
-                (&[], None, (&GH, &NO_TMUX), [None, None]),
-                (&[], None, (&NO_GH, &tmux), [None, None]),
+                (&["--sandbox", "workspace-write"], None, NONE, no),
+                (&["--sandbox", "read-only"], None, NONE, no),
+                (&["--sandbox", "danger-full-access"], None, NONE, no),
+                (&["--policy", "allow-all"], None, NONE, no),
+                (&["--policy", "headless"], None, NONE, no),
+                (&[], ww, NONE, no),
+                (&[], Some(SandboxPreset::ReadOnly), NONE, no),
+                (&[], Some(SandboxPreset::DangerFullAccess), NONE, no),
+                (&[], None, (&GH, &NO_TMUX), no),
+                (&[], None, (&NO_GH, &tmux), no),
             ] {
                 let mut o = opts(flags);
                 o.input_format = Some(InputFormat::StreamJson);
                 o.approval_channel = channel;
                 for (creds, want) in [true, false].into_iter().zip(expected) {
-                    assert_eq!(default_sandbox(&o, true, false, marker, creds, config, grants), want,
-                        "channel {channel} / {marker:?} / credentials {creds} / {flags:?} {config:?} {grants:?}");
+                    assert_eq!(
+                        default_sandbox(&o, true, ttys, marker, creds, config, grants),
+                        want,
+                        "{channel} / {ttys} / {marker:?} / {creds} / {flags:?} {config:?} {grants:?}"
+                    );
                 }
             }
         }
         let mut o = opts(&["--input-format", "stream-json", "--allow-set-model"]);
-        assert_eq!(default_sandbox(&o, true, false, Some("1"), true, None, NONE), None);
-        o.approval_channel = true;
-        assert_eq!(default_sandbox(&o, false, false, Some("1"), true, None, NONE), None);
-        o.unattended_idle_min = Some(10);
-        assert_eq!(default_sandbox(&o, true, false, Some("1"), true, None, NONE), None);
+        for (channel, framed, interactive, idle) in [
+            (false, true, true, None),
+            (true, false, true, None),
+            (true, true, false, None),
+            (true, true, true, Some(10)),
+        ] {
+            o.approval_channel = channel;
+            o.input_format = framed.then_some(InputFormat::StreamJson);
+            o.unattended_idle_min = idle;
+            assert_eq!(
+                default_sandbox(&o, interactive, false, Some("1"), false, None, NONE),
+                None
+            );
+        }
     }
 
     #[test]

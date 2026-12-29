@@ -704,6 +704,28 @@ done
     assert_held(last, "bash", &err);
 }
 
+fn openai_bash_sse(command: &str) -> String {
+    let arguments = json!({"command": command}).to_string();
+    let call = json!({"index":0,"id":"call_1","type":"function",
+        "function":{"name":"bash","arguments":arguments}});
+    format!(
+        "\u{1c}{}",
+        openai_sse(json!({"tool_calls":[call]}), "tool_calls")
+    )
+}
+
+fn openai_sse(delta: Value, stop: &str) -> String {
+    let chunk = |delta, stop| {
+        json!({"id":"c","object":"chat.completion.chunk",
+        "model":"mock","choices":[{"index":0,"delta":delta,"finish_reason":stop}]})
+    };
+    format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        chunk(delta, Value::Null),
+        chunk(json!({}), json!(stop))
+    )
+}
+
 /// The mock with `first` as the reply to a request without a tool_result; every
 /// request body is kept in `bodies`. `first` may script several replies joined by
 /// `\u{1e}`: request n (n tool_results so far) gets reply n, later ones text.
@@ -729,7 +751,13 @@ fn mock_provider_with(first: String, bodies: Arc<Mutex<Vec<String>>>) -> String 
                 let results = body.matches(r#""type":"tool_result""#).count();
                 // chela#1202: `\u{1f}<parent first>\u{1f}<child first>` serves a parent (it
                 // offers the `agent` tool) and its spawned child (it does not) apart.
-                let reply = if let Some(roles) = first.strip_prefix('\u{1f}') {
+                let reply = if let Some(openai) = first.strip_prefix('\u{1c}') {
+                    if body.contains(r#""role":"tool""#) {
+                        openai_sse(json!({"content":"done"}), "stop")
+                    } else {
+                        openai.to_string()
+                    }
+                } else if let Some(roles) = first.strip_prefix('\u{1f}') {
                     let (parent_first, child_first) = roles.split_once('\u{1f}').expect("roles");
                     let mine = if body.contains(r#""name":"agent""#) {
                         parent_first
@@ -890,8 +918,9 @@ impl Session {
             .env("TMPDIR", root.join("tmp"))
             .env("CHELA_MODEL", "claude-opus-5")
             .env("ANTHROPIC_API_KEY", "sk-ant-mock")
-            .env("ANTHROPIC_BASE_URL", url)
-            .envs(env.iter().copied())
+            .env("ANTHROPIC_BASE_URL", &url)
+            .env("OPENAI_BASE_URL", url)
+            .envs(env.iter().map(|(k, v)| (k, v.replace("{root}", root_str))))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -3196,6 +3225,88 @@ fn commands_run(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn asked(events: &[Value]) -> bool {
     events.iter().any(|e| e["type"] == "approval_request")
+}
+
+/// Exercise the model's command executor, not the signed user-shell path.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn model_bash_uses_the_approval_chat_default() {
+    use chela_kernel::config::SandboxPreset::WorkspaceWrite;
+    let supported = chela_tools::bash::preset_sandbox_status(
+        &std::env::current_dir().unwrap(),
+        Some(WorkspaceWrite),
+    )
+    .filesystem_active;
+    for (probe, downgraded, credentials, mode) in [
+        (true, false, true, "ask"),
+        (true, false, false, "auto"),
+        (true, true, false, "auto"),
+        (false, false, true, "ask"),
+        (false, false, true, "auto"),
+        (false, false, false, "ask"),
+        (false, false, false, "auto"),
+    ] {
+        if probe && !supported {
+            continue;
+        }
+        let mut env = vec![("CHELA_TERMINAL_CHAT", "1")];
+        if !probe {
+            env.push(("TMPDIR", "{root}/missing"));
+        }
+        if downgraded {
+            env.push(("HOME", "{root}/ws"));
+        }
+        if !credentials {
+            env.extend([
+                ("ANTHROPIC_API_KEY", ""),
+                ("CHELA_MODEL", "gpt-4o"),
+                ("OPENAI_API_KEY", "sk-mock"),
+            ]);
+        }
+        let mut s = Session::start_full(
+            "c609-model-default",
+            |root| {
+                std::fs::write(root.join("ws/readable.txt"), "inside").unwrap();
+                let command = format!(
+                    "cat readable.txt > ran.log; echo escape > '{}'",
+                    root.join("outside").display()
+                );
+                if credentials {
+                    bash_call_sse(&command)
+                } else {
+                    openai_bash_sse(&command)
+                }
+            },
+            true,
+            &env,
+            &["--approval-commands", mode, "--cwd", "{root}/ws"],
+            "{}",
+        );
+        let start = &s.seen[0];
+        assert_eq!(start["sandbox_default"], true, "{start}");
+        assert_eq!(start["sandbox"], "workspace-write", "{start}");
+        assert_eq!(start["confinement_active"], probe && !downgraded, "{start}");
+        assert_eq!(
+            start["bash"],
+            if probe { "confined" } else { "off" },
+            "{start}"
+        );
+        s.send(json!({"type":"prompt","id":"p1","text":"run it"}));
+        let next = s.wait_for("approval or result", |e| {
+            e["type"] == "approval_request" || e["type"] == "tool_result"
+        });
+        if next["type"] == "approval_request" {
+            s.send(answer(&next, "a1", "allow"));
+            s.wait_for("tool_result", |e| e["type"] == "tool_result");
+        }
+        s.wait_for("turn_end", |e| e["type"] == "turn_end");
+        let (events, _, root) = s.finish();
+        let ran = std::fs::read_to_string(root.join("ws/ran.log")).ok();
+        let escaped = root.join("outside").exists();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(ran.as_deref(), probe.then_some("inside"), "{events:#?}");
+        assert!(!escaped, "command escaped: {events:#?}");
+    }
 }
 
 /// `ask` (the default) asks; `auto` runs the same command unasked; an explicit
