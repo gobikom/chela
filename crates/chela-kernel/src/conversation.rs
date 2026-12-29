@@ -2593,7 +2593,11 @@ fn spawn_verify_command(
     }
     #[cfg(test)]
     VERIFY_SPAWNS.with(|n| n.set(n.get() + 1));
-    let mut child = match cmd.spawn() {
+    let mut start = || -> std::io::Result<_> {
+        let gate = chela_policy::process_registry::begin_group_spawn()?;
+        cmd.spawn().map(|child| (child, gate))
+    };
+    let (mut child, spawn) = match start() {
         Ok(child) => child,
         Err(e) => {
             return VerifyCommandResult {
@@ -2601,7 +2605,7 @@ fn spawn_verify_command(
                 stderr: e.to_string(),
                 return_code: Some(-1),
                 timed_out: false,
-                cancelled: false,
+                cancelled: chela_policy::process_registry::shutting_down(),
                 refused: false,
                 notes: String::new(),
             };
@@ -2611,7 +2615,7 @@ fn spawn_verify_command(
     // is reported as `cancelled`, so the caller stops at the first refused command like it
     // does for an interrupt. The registration is dropped as soon as the leader is reaped
     // (`group` below), so a sweep cannot hit a recycled pgid while the pipes are collected.
-    let group = match chela_policy::process_registry::track_std_child(&mut child) {
+    let group = match chela_policy::process_registry::track_std_child(&mut child, spawn) {
         Ok(group) => std::cell::Cell::new(Some(group)),
         Err(e) => {
             return VerifyCommandResult {
