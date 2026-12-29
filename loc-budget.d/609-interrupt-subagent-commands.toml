@@ -1,0 +1,13 @@
+# Refs chela#609 (a stopped sub-agent stops its commands, loc_bump): one-shot chela collects its
+# signals and sweeps its command groups; one gate covers every group spawn and the exit sweep.
+# The repository owner approved the chela-tui parity plan on 2026-12-28, with no line limit for that
+# plan. Measured with scripts/loc-gate.sh on main and after this change:
+# chela 31009 to 31109, chela-context 14381 to 14390, chela-kernel 23299 to 23305,
+# chela-policy 13315 to 13430, chela-tools 28497 to 28574; chela-providers and chela-rpc get
+# smaller. Sum of caps 149341 to 149648, measured 149627.
+[budgets]
+chela = 100
+chela-context = 9
+chela-kernel = 6
+chela-policy = 115
+chela-tools = 77

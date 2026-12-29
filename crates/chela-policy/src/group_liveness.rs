@@ -32,14 +32,25 @@ use std::io;
 pub enum GroupState {
     /// No member, or only exited (zombie) members: nothing is left to signal.
     Gone,
-    /// A member runs, or its absence cannot be proven.
+    /// A member is still alive.
     Live,
+    /// A member list was needed but could not be read.
+    Unknown,
 }
 
 /// [`GroupState`] of `pgid`: `kill(-pgid, 0)`, then the member list when that answer is
 /// ambiguous (success or EPERM). A pgid of 1 or less is never probed and is never gone.
 #[must_use]
 pub fn group_state(pgid: i32) -> GroupState {
+    match inspect_group(pgid) {
+        GroupState::Unknown => GroupState::Live,
+        state => state,
+    }
+}
+
+/// Like [`group_state`], but distinguishes an unreadable member list from live members.
+#[must_use]
+pub fn inspect_group(pgid: i32) -> GroupState {
     if pgid <= 1 {
         return GroupState::Live;
     }
@@ -56,20 +67,27 @@ pub fn group_state(pgid: i32) -> GroupState {
 /// success means a running member.
 const KILL_FINDS_ZOMBIES: bool = !cfg!(target_os = "macos");
 
-/// The decision: ESRCH is gone; EPERM, or a success that `finds_zombies`, is gone only when
-/// `all_exited` proves it twice in a row; every other answer is live.
+/// Ambiguous results need two scans to prove the group gone; an unreadable list is unknown.
 fn classify(
     errno: i32,
     finds_zombies: bool,
     mut all_exited: impl FnMut() -> Option<bool>,
 ) -> GroupState {
     let ambiguous = errno == libc::EPERM || (errno == 0 && finds_zombies);
-    let mut proven = || all_exited() == Some(true);
-    if errno == libc::ESRCH || (ambiguous && proven() && proven()) {
-        GroupState::Gone
-    } else {
-        GroupState::Live
+    if errno == libc::ESRCH {
+        return GroupState::Gone;
     }
+    if ambiguous {
+        for _ in 0..2 {
+            match all_exited() {
+                Some(true) => {}
+                Some(false) => return GroupState::Live,
+                None => return GroupState::Unknown,
+            }
+        }
+        return GroupState::Gone;
+    }
+    GroupState::Live
 }
 
 /// The one bound on the `/proc` scan: directory entries visited.
@@ -252,14 +270,14 @@ mod tests {
                 GroupState::Live,
                 "{errno}"
             );
-            // Stated limit: an unknown member list keeps the group live.
-            assert_eq!(state([Some(true), None]), GroupState::Live, "{errno}");
+            // Only callers that can fall back distinguish an unreadable list.
+            assert_eq!(state([Some(true), None]), GroupState::Unknown, "{errno}");
             assert_eq!(
                 state([Some(false), Some(true)]),
                 GroupState::Live,
                 "{errno}"
             );
-            assert_eq!(state([None, Some(true)]), GroupState::Live, "{errno}");
+            assert_eq!(state([None, Some(true)]), GroupState::Unknown, "{errno}");
         }
         assert_eq!(group_state(1), GroupState::Live);
         assert_eq!(group_state(0), GroupState::Live);
