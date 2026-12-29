@@ -983,6 +983,16 @@ fn run(mode: Mode, answers: Option<bool>) -> std::io::Result<()> {
             }
         }
         batch_notices(&rx, &mut app.live, BATCH_WAIT);
+        // Idle, chela ends by itself once its input ends, and only then is its session free
+        // for `--continue`: a TERM would keep it taken for two minutes.
+        let limit = Instant::now() + Duration::from_secs(1);
+        while !app.live.busy
+            && signals::pending().is_none()
+            && Instant::now() < limit
+            && matches!(c.try_wait(), Ok(None))
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         signals::end(c.id() as i32, || !matches!(c.try_wait(), Ok(None)));
         let _ = c.kill();
         let _ = c.wait();
