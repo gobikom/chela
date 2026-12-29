@@ -1020,7 +1020,7 @@ fn framed_proposal_approval_runs_once_and_accepts_interrupt() {
     chat.finish();
 }
 
-/// Plain chat keeps its cancelled token, so under a hard STOP no approved action runs to its end.
+/// Under a hard STOP no approved action runs to its end, also not after another turn.
 #[test]
 fn framed_hard_stop_cancels_every_approved_proposal() {
     let sandbox = Sandbox::new();
