@@ -189,8 +189,9 @@ A session started with `--sandbox`, `--policy`, `--profile`, `--mcp`, `--no-gh`,
 configuration defaults and would be wider than the session; run `chela orchestrate` from a
 shell instead. A sandbox set only as `sandbox.preset` in `config.json` refuses nothing here.
 The chat's sandbox default applies to in-process batches without a recorded level unless the line sets
-`--sandbox` or `--no-commands`. In an approval chat with the default, external workers are refused because
-they cannot be confined; run `chela orchestrate` from a shell instead.
+`--sandbox` or `--no-commands`. In an approval chat with the default, every external worker is
+refused regardless of `--sandbox`, because external workers cannot be confined. Run
+`chela orchestrate` from a shell instead.
 Commands in a batch using the chat default run inside the sandbox without asking, even when credentials are present.
 The workers of a batch that `/orchestrate` starts run their commands **without asking through the
 approvals of this session**, also when the session itself asks before every command. The one

@@ -4897,7 +4897,8 @@ fn build_subagent_context(
     legacy: LegacyRoots,
     gh: &SandboxGh,
     tmux: &SandboxTmux,
-    approval_tools: BTreeSet<String>,
+    policy_chain: &PolicyChain,
+    startup_denial: Option<&str>,
     session: Option<&SessionStore>,
     subagent_budget: Option<&std::sync::Arc<chela_context::paid_budget::TaskGuard>>,
     chela_bin: Result<std::path::PathBuf, std::io::Error>,
@@ -4911,10 +4912,16 @@ fn build_subagent_context(
     background: Arc<chela_tools::subagent::Background>,
     budget: Option<Arc<chela_tools::budget::ProactiveBudget>>,
 ) -> Result<chela_tools::subagent::SubagentContext, SubagentContextError> {
+    // A child must not retry a sandbox that failed in the parent.
+    let mut allowed = allowed.clone();
+    if startup_denial.is_some() {
+        allowed.retain(|tool| !chela_policy::COMMAND_TOOLS.contains(&tool.as_str()));
+    }
+    let approval_tools = spawn_approval_tools(&allowed, policy_chain);
     let ceiling = subagent_ceiling(
         options,
         config,
-        allowed,
+        &allowed,
         policy,
         confinement,
         legacy,
@@ -5161,7 +5168,6 @@ fn supervisor_subagent_context(
     let ResolvedTools { agent_registry, allowed, .. } = resolve_tools(&options, cwd, is_agent_model, secret_redactor, &BTreeSet::new());
     let approval_tiers = approval_tiers_for(options.approval_parent_tools.as_ref(), options.approval_channel, config.tool_tiers());
     let chain = base_policy_chain(&options, &config, approval_tiers, selected_policy(policy_choice));
-    let approval_tools = spawn_approval_tools(&allowed, &chain);
     let store = SessionStore::open_or_create(&SessionStore::default_path(), &model, &cwd.to_string_lossy()).map_err(|error| format!("session store: {error}"))?;
     let paid_budget = config.paid_budget_ledger().map_err(|error| format!("paid budget: {error}"))?;
     let subagent_budget = paid_budget.map(|ledger| Arc::new(chela_context::paid_budget::TaskGuard::new(ledger, None, config.paid_budget().task_cap_micros)));
@@ -5170,7 +5176,7 @@ fn supervisor_subagent_context(
     let (max, queue) = chela_tools::subagent::background_limits(std::env::var_os("CHELA_AGENT_MAX_BACKGROUND").as_deref(), std::env::var_os("CHELA_AGENT_BACKGROUND_QUEUE").as_deref());
     let background = Arc::new(chela_tools::subagent::Background::with_limits(max, queue));
     let (parent_agent_id, _) = chela_kernel::agent_config();
-    let ctx = build_subagent_context(&options, &config, &allowed, policy_choice, &confinement, legacy, &sandbox_gh, &sandbox_tmux, approval_tools, Some(&store), subagent_budget.as_ref(), std::env::current_exe(), model, parent_agent_id, agent_registry, &emitter, None, secret_redactor, None, background, None).map_err(|error| error.to_string())?;
+    let ctx = build_subagent_context(&options, &config, &allowed, policy_choice, &confinement, legacy, &sandbox_gh, &sandbox_tmux, &chain, None, Some(&store), subagent_budget.as_ref(), std::env::current_exe(), model, parent_agent_id, agent_registry, &emitter, None, secret_redactor, None, background, None).map_err(|error| error.to_string())?;
     Ok((ctx, store, options.sandbox_preset))
 }
 
@@ -7434,14 +7440,11 @@ fn build_runtime_with_emitter(
     let mut startup_denial = None;
     if let Some(mut warning) = warning {
         if let Event::Error { code, message, .. } = &mut warning {
+            let why = sandbox_reason_words(message).unwrap_or("the reason is not known");
             if default_warning {
-                let why = sandbox_reason_words(message).unwrap_or("the reason is not known");
                 let off = "Commands are off. To opt out, start with --policy allow-all.";
                 *message = if preset_failed {
                     *code = "bash_unavailable".into();
-                    if loaded_secrets.is_none() {
-                        eprintln!("[chela] WARNING: the secrets config failed to load");
-                    }
                     format!("Could not start the sandbox: {why}. {off}")
                 } else {
                     let effect = if bash_refused(policy_choice, &policy_context) {
@@ -7455,10 +7458,23 @@ fn build_runtime_with_emitter(
                 };
             }
             if options.approval_channel && preset_failed {
-                startup_denial = Some(message.clone());
+                startup_denial = Some(if default_warning {
+                    message.clone()
+                } else {
+                    format!("Could not start the sandbox: {why}. Commands are off.")
+                });
             }
         }
         emitter.emit_lossy(&warning);
+    }
+    if default_warning && preset_failed && loaded_secrets.is_none() {
+        chela_transport::feprintln!("[chela] WARNING: the secrets config failed to load");
+        emitter.emit_lossy(&Event::Error {
+            code: "secrets_config_failed".into(),
+            fatal: false,
+            message: "The secrets config failed to load.".into(),
+            class: None,
+        });
     }
     // On the approval path no override lifts the refusal (see `bash_fact`).
     let lifted =
@@ -8099,26 +8115,17 @@ fn build_runtime_with_emitter(
             if session_store.is_none() {
                 eprintln!("[agents] note: this session has no session store (--no-persist or it could not open), so sub-agents get no mailbox to send to");
             }
-            // chela#1202: computed once; the spawn gate and the child's argv carry the same set.
-            // A child must not retry a sandbox that failed in the parent.
-            let mut child_tools = allowed.clone();
-            if startup_denial.is_some() {
-                child_tools.retain(|tool| !chela_policy::COMMAND_TOOLS.contains(&tool.as_str()));
-            }
-            let approval_tools = spawn_approval_tools(
-                &child_tools,
-                &base_chain_for(selected_policy(policy_choice)),
-            );
             match build_subagent_context(
                 &options,
                 &config,
-                &child_tools,
+                &allowed,
                 policy_choice,
                 &confinement,
                 legacy,
                 &sandbox_gh,
                 &sandbox_tmux,
-                approval_tools,
+                &base_chain_for(selected_policy(policy_choice)),
+                startup_denial.as_deref(),
                 session_store.as_ref(),
                 subagent_budget.as_ref(),
                 std::env::current_exe(),
@@ -13947,6 +13954,15 @@ mod tests {
     /// `Ceiling` caps as the direct `subagent_ceiling` call for the same inputs.
     #[test]
     fn build_subagent_context_parity_with_subagent_ceiling() {
+        check_subagent_ceiling(None);
+    }
+
+    #[test]
+    fn subagent_ceiling_omits_command_tools_after_a_failed_sandbox_start() {
+        check_subagent_ceiling(Some("sandbox could not start"));
+    }
+
+    fn check_subagent_ceiling(startup_denial: Option<&str>) {
         use super::{
             build_emitter, build_subagent_context, subagent_ceiling, EmitterConfig, OutputFormat,
             SandboxGh, SandboxTmux,
@@ -13958,7 +13974,7 @@ mod tests {
         let base = dir.path().canonicalize().unwrap();
         let ts = base.join("ts");
         std::fs::create_dir_all(&ts).unwrap();
-        let allowed: BTreeSet<String> = ["bash", "read_file"]
+        let allowed: BTreeSet<String> = ["bash", "monitor_start", "read_file"]
             .iter()
             .map(|t| (*t).to_owned())
             .collect();
@@ -13996,7 +14012,8 @@ mod tests {
             crate::LegacyRoots::Include,
             &gh,
             &tmux,
-            approval,
+            &chela_policy::PolicyChain::new().push(chela_policy::AllowAllPolicy),
+            startup_denial,
             None,
             None,
             std::env::current_exe(),
@@ -14012,6 +14029,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ctx.parent_model, "model-parity");
+        if startup_denial.is_some() {
+            let granted = ctx.ceiling.admit(&Request::default()).unwrap();
+            assert_eq!(granted.tools(), &BTreeSet::from(["read_file".into()]));
+            return;
+        }
         assert_eq!(ctx.ceiling.tools(), direct.tools());
         assert_eq!(ctx.ceiling.dropped_tools(), direct.dropped_tools());
         assert_eq!(ctx.ceiling.approval_tools(), direct.approval_tools());

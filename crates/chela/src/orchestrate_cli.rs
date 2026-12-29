@@ -832,7 +832,6 @@ struct Observer {
     report: Option<BatchReport>,
     /// The batch driver lock (chela#256), held until the process ends.
     lock: Option<File>,
-    sandbox_default: bool,
     /// #266: the `--mail-to` bridge, when the operator asked for one.
     bridge: Option<MailBridge>,
 }
@@ -870,21 +869,26 @@ impl LoopHooks for Observer {
             (bridge.check(writer, cwd))
                 .map_err(|e| diagnostic(err, r, ExitCode::PolicyBlock, &e))?;
         }
-        if let Some(lock) = &mut self.lock {
-            // Read again under the lock: another run may have asked for more since.
-            let recorded = batch_lock::read_level(lock)
-                .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
-            if batch_lock::strictest(sandbox, recorded) != sandbox {
-                let msg = "another run asked for a stricter sandbox level; run this again";
-                return Err(diagnostic(err, r, ExitCode::TaskFailed, msg));
+        let lock = self.lock.as_mut().expect("driver lock acquired above");
+        // Another run may have tightened the record since we chose a level.
+        let recorded = batch_lock::read_level(lock)
+            .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
+        if batch_lock::strictest(sandbox, recorded) != sandbox {
+            let msg = "another run asked for a stricter sandbox level; run this again";
+            return Err(diagnostic(err, r, ExitCode::TaskFailed, msg));
+        }
+        // If we crash during submission, a resume must keep this level.
+        let appended = batch_lock::record_level(lock, sandbox)
+            .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
+        if let Err(mut e) = scope.submit(writer, &self.batch, label) {
+            if let Some(len) = appended {
+                if let Err(restore) = batch_lock::restore_record(lock, len) {
+                    e.push_str(&format!(
+                        "; could not restore the batch's sandbox record: {restore}"
+                    ));
+                }
             }
-            scope
-                .submit(writer, &self.batch, label)
-                .map_err(|e| diagnostic(err, r, ExitCode::PolicyBlock, &e))?;
-            if recorded != sandbox && !(self.sandbox_default && recorded.is_some()) {
-                batch_lock::record_level(lock, sandbox)
-                    .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
-            }
+            return Err(diagnostic(err, r, ExitCode::PolicyBlock, &e));
         }
         self.redactor = r.clone();
         self.cwd = cwd.into();
@@ -1343,7 +1347,6 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
                 failures: 0,
                 report: None,
                 lock,
-                sandbox_default,
                 bridge: mail_to.map(MailBridge::new),
             };
             let exit = supervisor_cli::run_hooked(options, &mut hooks);
@@ -1490,7 +1493,6 @@ mod tests {
                 failures: 0,
                 report: None,
                 lock: None,
-                sandbox_default: false,
                 bridge: None,
             }
         }
@@ -1819,6 +1821,10 @@ mod tests {
                 "conflicts with --sandbox",
             ),
             (
+                "--batch f.json --worker exec-claude --claude-bin /bin/sh --sandbox-default",
+                "needs the in-process worker",
+            ),
+            (
                 "--batch f.json --sandbox read-only --sandbox read-only",
                 "duplicate flag --sandbox",
             ),
@@ -1842,6 +1848,89 @@ mod tests {
             assert_eq!(level, record.or(Some(SandboxPreset::WorkspaceWrite)));
             assert!(err.is_empty() && lock.is_some());
             assert_eq!(std::fs::read_to_string(path).unwrap(), record.map_or_else(String::new, |level| format!("{}\n", level.as_str())));
+        }
+    }
+
+    #[test]
+    fn no_commands_leaves_the_sandbox_record_empty() {
+        let mut fx = Fixture::new();
+        fx.cwd = ledger::canonical_cwd(&std::env::current_dir().unwrap())
+            .unwrap()
+            .as_str()
+            .to_owned();
+        let mut observer = fx.observer();
+        let r = observer.redactor.clone();
+        let mut err = Vec::new();
+        let OrchestrateOptions::Batch {
+            sandbox,
+            sandbox_default,
+            worker,
+            ..
+        } = parse("--batch f.json --no-commands --sandbox-default").unwrap()
+        else {
+            panic!("expected a batch");
+        };
+        let (sandbox, lock) = asked_level(
+            &fx.path(),
+            "batch",
+            sandbox,
+            sandbox_default,
+            &worker,
+            &mut err,
+            &r,
+        )
+        .unwrap();
+        observer.lock = lock;
+        observer
+            .before_loop(&mut fx.db(), &fx.cwd, "in-process", &r, &mut err, sandbox)
+            .unwrap();
+        assert_eq!(
+            batch_lock::peek_level(fx.dir.path(), &fx.cwd, "batch").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn sandbox_is_on_disk_during_submit_and_refusal_restores_the_record() {
+        for older in ["", "danger-full-access\nworkspace-write\n"] {
+            let fx = Fixture::new();
+            let (lock, path) = batch_lock::acquire(fx.dir.path(), &fx.cwd, "batch").unwrap();
+            std::fs::write(&path, older).unwrap();
+            let mut observer = fx.observer();
+            observer.lock = Some(lock);
+            let mut writer = fx.db();
+            let record_path = path.clone();
+            writer
+                .create_scalar_function(
+                    "sandbox_record",
+                    0,
+                    rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                    move |_| Ok(std::fs::read_to_string(&record_path).unwrap()),
+                )
+                .unwrap();
+            writer
+                .execute_batch(&format!(
+                    "CREATE TEMP TRIGGER refuse BEFORE INSERT ON ledger_tasks BEGIN
+                   SELECT CASE WHEN sandbox_record() = '{older}read-only\n'
+                     THEN RAISE(ABORT, 'refused with the sandbox recorded')
+                     ELSE RAISE(ABORT, 'sandbox was not recorded') END;
+                 END;"
+                ))
+                .unwrap();
+            let r = observer.redactor.clone();
+            let mut err = Vec::new();
+            let exit = observer.before_loop(
+                &mut writer,
+                &fx.cwd,
+                "in-process",
+                &r,
+                &mut err,
+                Some(SandboxPreset::ReadOnly),
+            );
+            assert_eq!(exit, Err(SupervisorExit::Code(ExitCode::PolicyBlock)));
+            let err = String::from_utf8(err).unwrap();
+            assert!(err.contains("refused with the sandbox recorded"), "{err}");
+            assert_eq!(std::fs::read_to_string(path).unwrap(), older);
         }
     }
 

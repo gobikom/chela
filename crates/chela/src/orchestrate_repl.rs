@@ -565,6 +565,7 @@ mod imp {
                 (false, "", false),
                 (true, "--sandbox read-only", false),
                 (true, "--no-commands", false),
+                (true, "--sandbox-default", false),
                 (true, "--worker other", false),
             ] {
                 let words = argv(&format!("--batch file.json {flags}"));
@@ -577,6 +578,22 @@ mod imp {
                 }
                 assert_eq!(cmd.get_args().collect::<Vec<_>>(), want, "{flags}");
             }
+        }
+
+        #[test]
+        fn plain_chat_checks_the_batch_for_an_external_worker() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("missing.json");
+            let words = vec![
+                "--batch".into(),
+                path.display().to_string(),
+                "--worker".into(),
+                "exec-claude".into(),
+                "--claude-bin".into(),
+                "/bin/sh".into(),
+            ];
+            let error = Runs::new(false, true, false).start(&words).unwrap_err();
+            assert_eq!(error, format!("{}: not a regular file", path.display()));
         }
 
         /// T4: the child leads a new session of its own (pid == sid != the REPL's sid).

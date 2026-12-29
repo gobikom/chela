@@ -31,6 +31,7 @@ time = "0.3"
 libc = { workspace = true }
 
 [dev-dependencies]
+rusqlite = { workspace = true, features = ["functions"] }
 chela-policy = { workspace = true, features = ["test-support"] }
 # chela#43 P4-w: supervisor_cli tests inject `chela_kernel::worker::FakeWorker` (the kernel's
 # `test-hooks` fake, the same pattern chela-kernel's own dev-dependency uses for TaskGuard).

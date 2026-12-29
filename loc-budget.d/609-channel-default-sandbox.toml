@@ -2,9 +2,9 @@
 # say what a failed one leaves, and keep the terminal client's markers out of every child.
 # The repository owner approved the chela-tui parity plan on 2026-12-28, with no line limit for that
 # plan. Measured with scripts/loc-gate.sh before and after this change:
-# chela 31009 to 31145, chela-kernel 23299 to 23301, chela-policy 13315 to 13318,
-# total 149341 to 149482.
+# chela 31009 to 31166, chela-kernel 23299 to 23301, chela-policy 13315 to 13318,
+# total 149341 to 149503.
 [budgets]
-chela = 136
+chela = 157
 chela-kernel = 2
 chela-policy = 3

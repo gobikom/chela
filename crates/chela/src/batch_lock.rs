@@ -3,9 +3,9 @@
 //! held for the life of the process, so a crashed driver never leaves a stale lock.
 //! The std `File` opens close-on-exec, so a worker child never inherits it.
 //! The file also holds the batch's sandbox level (chela#652), so a resume keeps it: one preset
-//! name per line, each stricter than the one before, written only by the lock's holder.
+//! name per line, appended before submission and removed if submission is refused.
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use chela_kernel::config::SandboxPreset;
@@ -66,6 +66,8 @@ fn parse_record(bytes: &[u8]) -> Result<Option<SandboxPreset>, &'static str> {
 /// The level recorded in an open lock file; leaves the position at the end of the record.
 pub(crate) fn read_level(file: &mut File) -> Result<Option<SandboxPreset>, String> {
     let mut bytes = Vec::new();
+    file.rewind()
+        .map_err(|e| format!("seek the batch's sandbox record: {e}"))?;
     // One byte over the cap is enough to refuse.
     let read = file.take(RECORD_MAX + 1).read_to_end(&mut bytes);
     read.map_err(|e| format!("read the batch's sandbox record: {e}"))?;
@@ -88,18 +90,28 @@ pub(crate) fn peek_level(
     }
 }
 
-/// Make `level` the least a later run of this batch gets. Call it on the held lock file;
-/// lines are only added, so a crash cannot loosen the record.
-pub(crate) fn record_level(file: &mut File, level: Option<SandboxPreset>) -> Result<(), String> {
+/// Make `level` the least a later run of this batch gets. Return the old length if
+/// a line was appended, so it can be removed without rewriting the older levels.
+pub(crate) fn record_level(
+    file: &mut File,
+    level: Option<SandboxPreset>,
+) -> Result<Option<u64>, String> {
     let recorded = read_level(file)?;
     if strictest(recorded, level) == recorded {
-        return Ok(());
+        return Ok(None);
     }
+    let len = file
+        .stream_position()
+        .map_err(|e| format!("locate the batch's sandbox record: {e}"))?;
     let line = format!("{}\n", level.map_or("", SandboxPreset::as_str));
-    (file
-        .write_all(line.as_bytes())
-        .and_then(|()| file.sync_all()))
-    .map_err(|e| format!("write the batch's sandbox record: {e}"))
+    file.write_all(line.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("write the batch's sandbox record: {e}"))?;
+    Ok(Some(len))
+}
+
+pub(crate) fn restore_record(file: &File, len: u64) -> io::Result<()> {
+    file.set_len(len).and_then(|()| file.sync_all())
 }
 
 fn open(path: &Path, create: bool) -> io::Result<File> {
