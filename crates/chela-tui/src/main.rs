@@ -12973,6 +12973,44 @@ mod wire_tests {
     }
 
     #[test]
+    fn wire_steer_with_controls_after_the_name_keeps_the_draft() {
+        let (mut app, mut out) = wired();
+        let hello_len = out.len();
+        for c in [
+            '\x1b', '\0', '\x01', '\x1c', '\x1d', '\x1e', '\x1f', '\x7f', '\u{9b}', '\x08', '\x07',
+        ] {
+            for tail in ["x", "x\ny"] {
+                let draft = format!("/steer{c}{tail}");
+                app.input.set(&draft);
+                app.pending.clear();
+                key(&mut app, KeyCode::Enter, KeyModifiers::NONE, &mut out);
+                assert_eq!(out.len(), hello_len, "{draft:?} was sent");
+                assert_eq!(app.input.text(), draft);
+                assert!(text(&app).contains("/steer takes one line, without control characters"));
+            }
+        }
+        let prompts = [
+            "/steering\x1bx",
+            "/model\x1bx",
+            "/goal\x1bx",
+            "/unknown\x1bx",
+        ];
+        for draft in prompts.into_iter().chain(["/steer\tx"]) {
+            app.input.set(draft);
+            key(&mut app, KeyCode::Enter, KeyModifiers::NONE, &mut out);
+            assert!(app.input.is_empty(), "{draft:?} was kept");
+        }
+        let sent = frames(&out);
+        assert_eq!(sent.len(), prompts.len() + 1);
+        for ((kind, frame), draft) in sent.iter().zip(prompts) {
+            assert_eq!(*kind, FrameKind::Prompt);
+            assert_eq!(frame["text"], draft);
+        }
+        assert_eq!(sent.last().unwrap().0, FrameKind::Steer);
+        assert_eq!(sent.last().unwrap().1["text"], "x");
+    }
+
+    #[test]
     fn alt_enter_keeps_a_draft_with_any_line_break() {
         let (mut app, mut out) = wired();
         app.live.busy = true;
