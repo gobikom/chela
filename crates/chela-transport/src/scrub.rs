@@ -18,6 +18,7 @@ thread_local! {
     static MAIN_FLOOR: std::cell::RefCell<Option<(Vec<Span>, Vec<Span>)>> =
         const { std::cell::RefCell::new(None) };
     static EXTRAS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static WITHHOLDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The last staged New passes with the PR 567 producers, each keyed by the spans the same
     /// pass gave without them (what the sink got, and hands [`spans_by_alignment`]).
     static EXTRA_PASS: std::cell::RefCell<Vec<ExtraPass>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -363,6 +364,27 @@ pub fn without_extras<R>(f: impl FnOnce() -> R) -> R {
         }
     }
     let _restore = Restore(EXTRAS.with(|c| c.replace(false)));
+    f()
+}
+
+/// Opt in to whole-text withholding for final display fields on this thread. This scope
+/// stays off when `CHELA_SUBAGENT` is set.
+#[doc(hidden)]
+pub fn whole_text<R>(f: impl FnOnce() -> R) -> R {
+    if std::env::var_os("CHELA_SUBAGENT").is_some() {
+        return f();
+    }
+    with_withholds(true, f)
+}
+
+fn with_withholds<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WITHHOLDS.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(WITHHOLDS.with(|c| c.replace(enabled)));
     f()
 }
 
@@ -3134,14 +3156,35 @@ fn canon_run(text: &str) -> Vec<Option<char>> {
     out
 }
 
+/// Marker-shaped brackets in byte order, without pairing a forged opener with a later one.
+fn marker_ranges(out: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    const MARK: &str = "[REDACTED:";
+    let mut openers = out.match_indices(MARK).map(|(i, _)| i).peekable();
+    let mut closes = out.match_indices(']').map(|(i, _)| i).peekable();
+    std::iter::from_fn(move || {
+        while let Some(start) = openers.next() {
+            let body = start + MARK.len();
+            while closes.next_if(|&end| end < body).is_some() {}
+            let &end = closes.peek()?;
+            if end > body && !openers.peek().is_some_and(|&next| next < end) {
+                return Some(start..end + 1);
+            }
+        }
+        None
+    })
+}
+
 /// chela#66 round 2: the origin of each byte of `out`, a multi-stage sink's output for
 /// `original`, found by alignment: the text between markers is main's text read in order
 /// (dropped and folded chars aside), and a marker covers what lies between two of those
 /// runs. Returns the origins and the marker ranges of `out`. Alignment only places the new
 /// masks; `out` itself is main's, so a wrong guess can never show a byte main hides. Where it
 /// cannot place a byte its origin reads as the whole input (more masking, never less).
-fn align_origin(original: &str, out: &str, ends: &[u32]) -> (Org, Vec<Range<usize>>) {
-    const MARK: &str = "[REDACTED:";
+fn align_origin(
+    original: &str,
+    out: &str,
+    ends_at: impl Fn(u32) -> bool,
+) -> (Org, Vec<Range<usize>>) {
     let src: Vec<(char, u32, u32)> = original
         .char_indices()
         .zip(canon_run(original))
@@ -3157,23 +3200,11 @@ fn align_origin(original: &str, out: &str, ends: &[u32]) -> (Org, Vec<Range<usiz
         });
     let unknown = (0, u32::MAX);
     let mut org: Org = Vec::with_capacity(out.len());
-    let mut markers = Vec::new();
-    // Marker ranges of `out`, in order.
-    let mut at = 0;
-    while let Some(i) = out[at..].find(MARK) {
-        let start = at + i;
-        let body = start + MARK.len();
-        match out[body..].find(']') {
-            Some(n) if is_marker_label(&out[body..body + n]) => {
-                markers.push(start..body + n + 1);
-                at = body + n + 1;
-            }
-            _ => at = body,
-        }
-    }
+    let markers: Vec<_> = marker_ranges(out).collect();
     let (mut cursor, mut work, budget) = (0usize, 0usize, 64 * (out.len() + src.len() + 1));
     let mut pos = 0;
     let mut failed = false;
+    let mut prior = 0..0;
     for m in markers.iter().map(|m| Some(m.clone())).chain([None]) {
         let lit_end = m.as_ref().map_or(out.len(), |m| m.start);
         let lit = &out[pos..lit_end];
@@ -3210,7 +3241,7 @@ fn align_origin(original: &str, out: &str, ends: &[u32]) -> (Org, Vec<Range<usiz
             while start < src.len() && !first_marker {
                 if probe(start) {
                     best.get_or_insert(start);
-                    if ends.binary_search(&src[start].1).is_ok() {
+                    if ends_at(src[start].1) {
                         best = Some(start);
                         break;
                     }
@@ -3241,7 +3272,7 @@ fn align_origin(original: &str, out: &str, ends: &[u32]) -> (Org, Vec<Range<usiz
             let b = src.get(start).map_or(original.len() as u32, |x| x.1);
             (a, b.max(a))
         };
-        org_marker_fill(&mut org, &markers, pos, cover);
+        org[prior.clone()].fill(cover);
         // The literal's bytes.
         let mut idx = start;
         for (c, k) in lit.chars().zip(kinds) {
@@ -3264,6 +3295,7 @@ fn align_origin(original: &str, out: &str, ends: &[u32]) -> (Org, Vec<Range<usiz
         if let Some(m) = m {
             org.extend(std::iter::repeat_n(unknown, m.len()));
             pos = m.end;
+            prior = m;
         }
     }
     // The last marker (if the text ends in one) covers the rest of `src`.
@@ -3281,16 +3313,6 @@ fn align_origin(original: &str, out: &str, ends: &[u32]) -> (Org, Vec<Range<usiz
         }
     }
     (org, markers)
-}
-
-/// Set the bytes of the marker that ends at `pos` (the one before the literal now placed).
-fn org_marker_fill(org: &mut Org, markers: &[Range<usize>], pos: usize, cover: (u32, u32)) {
-    let i = markers.partition_point(|m| m.end < pos);
-    if let Some(m) = markers.get(i).filter(|m| m.end == pos) {
-        for o in &mut org[m.clone()] {
-            *o = cover;
-        }
-    }
 }
 
 /// The new rules' spans (`extra`, ranges of `original`) as ranges of `out`, a multi-stage
@@ -3328,7 +3350,7 @@ pub fn spans_by_alignment(original: &str, out: &str, extra: Vec<Span>) -> (Vec<S
 /// the line by origin: the union of both views. A span that cannot be placed masks the line.
 #[must_use]
 pub fn scrub_one_line_union(text: &str, spans: Vec<Span>) -> String {
-    let line = scrub_one_line(text);
+    let line = scrub_line(text);
     replace_spans(&line, spans_by_alignment(text, &line, spans).0)
 }
 
@@ -3363,7 +3385,7 @@ fn place_by_alignment(original: &str, out: &str, extra: Vec<Span>) -> Vec<Span> 
     }
     let mut ends: Vec<u32> = extra.iter().map(|s| s.range.end as u32).collect();
     ends.sort_unstable();
-    let (org, markers) = align_origin(original, out, &ends);
+    let (org, markers) = align_origin(original, out, |end| ends.binary_search(&end).is_ok());
     spans_from_origin(out, &org, &markers, extra, true)
 }
 
@@ -3618,6 +3640,11 @@ fn password_spans(text: &str, opaque: impl Fn(usize) -> bool) -> (Vec<Span>, usi
 /// the result. Nothing new ever changes the text main's rules read.
 #[must_use]
 pub fn scrub_one_line(text: &str) -> String {
+    withhold_split(text, &scrub_line, &|_, _| Vec::new(), &|_| false)
+}
+
+/// [`scrub_one_line`] before [`withhold_split`].
+fn scrub_line(text: &str) -> String {
     // Inside an `only_rules(Only::Main, ..)` scope this is main's sink alone: the legacy
     // reference every sink is held to.
     if current_only() == Some(Only::Main) {
@@ -3626,7 +3653,7 @@ pub fn scrub_one_line(text: &str) -> String {
     // chela#44 round 3c: main's exact rule set first, then rule A's masks on its finished
     // line, so every byte main masks stays masked.
     if rule_a_mode().is_none() {
-        let floor = without_rule_a(|| scrub_one_line(text));
+        let floor = without_rule_a(|| scrub_line(text));
         let mut spans = rule_a_spans(&floor);
         // r554 round 2: rule A also reads the original, and those spans are placed on the line
         // by alignment. The sanitizer drops an OSC sequence's ESC and BEL but keeps its body, so
@@ -3714,6 +3741,225 @@ fn joiner_split_spans(text: &str) -> Vec<Span> {
             ..s
         })
         .collect()
+}
+
+/// Terminal sequences and invisible forms, including raw C1 controls, terminal tails without
+/// ESC, and HTML entities. A string body stops at the next opener to keep the scan linear.
+const HIDDEN: &str = r"\x1b(?i:[\]PX^_])[^\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c})|(?i:\\+(?:u001b|x1b|033|e)[\]PX^_])[^\\\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c}|(?i:\\+(?:u0007|x07|007|a|(?:u001b|x1b|033|e)\\+)))|(?:\x1b|(?i:\\+(?:u001b|x1b|033|e)))(?:\[[0-?]*[ -/]*[@-~]|[ -/]*[0-~])|\x{9b}[0-?]*[ -/]*[@-~]|[\x{90}\x{98}\x{9d}-\x{9f}][^\x07\x1b\x{90}\x{98}\x{9c}-\x{9f}]*(?:\x07|\x1b\\|\x{9c})|\[(?:[0-9;?]+[A-Za-z]|[mK])|(?i:\\+(?:u00|x)(?:0[0-8bcef]|1[0-9a-f]|7f|ad)|\\+u(?:00[89][0-9a-f]|200[b-f]|202[013-5789a-f]|206[0-9a-f]|03[0-6][0-9a-f]|180[b-f]|115f|1160|3164|ffa0|fe0[0-9a-f]|feff)|&(?:zwn?j|shy);|\\+(?-i:[abfv])|\\+(?:(?-i:r)|x0d|u000d)(?:\\+(?:n|x0a|u000a))?)";
+
+/// Display patterns with a vendor opener; JWTs and generic credential shapes stay out.
+const VENDOR: [usize; 11] = [0, 1, 2, 3, 4, GLUED_SK, 6, AWS_KEY_ID, 13, 14, NEW_SHAPES];
+
+fn vendor_runs(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    VENDOR.into_iter().flat_map(move |i| {
+        patterns()[i].0.find_iter(text).filter_map(move |m| {
+            let token = m.as_str();
+            let opener = match i {
+                3 | 4 | GLUED_SK => ["sk-ant-", "sk-proj-", "sk-svcacct-", "sk-admin-"]
+                    .into_iter()
+                    .find(|o| token.starts_with(o))
+                    .map_or(3, str::len),
+                0 | AWS_KEY_ID | NEW_SHAPES => 4,
+                1 => 11,
+                6 | 13 => 5,
+                _ => 6,
+            };
+            ((i != GLUED_SK || glued_sk_is_key(text, &m))
+                && (i != AWS_KEY_ID || token.len() == 20)
+                && !is_placeholder(token, opener))
+            .then(|| m.range())
+        })
+    })
+}
+
+fn whole_text_hidden(c: char) -> bool {
+    matches!(c, '\r' | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}')
+        || !crate::text::shown_or_break(c)
+}
+
+/// `text` without hidden forms, with escaped CRLF treated as a break, and each byte's origin.
+fn bare(text: &str, hidden: Option<&Regex>) -> (String, Vec<usize>) {
+    let (mut view, mut at, mut from) = (String::new(), Vec::new(), 0);
+    let mut keep = |part: Range<usize>, escaped_break: bool| {
+        for (offset, c) in text[part.clone()].char_indices() {
+            let i = part.start + offset;
+            if !whole_text_hidden(c) || (c == '\r' && text.as_bytes().get(i + 1) == Some(&b'\n')) {
+                view.push(if escaped_break { '\n' } else { c });
+                at.extend(i..i + c.len_utf8());
+            }
+        }
+    };
+    if let Some(hidden) = hidden {
+        for gap in hidden.find_iter(text) {
+            keep(from..gap.start(), false);
+            let form = gap.as_str().trim_start_matches('\\');
+            if form.split_once('\\').is_some_and(|(cr, _)| {
+                cr == "r" || cr.eq_ignore_ascii_case("x0d") || cr.eq_ignore_ascii_case("u000d")
+            }) {
+                // Keep every byte of the pair as a break so neither edge counts its letters.
+                keep(gap.range(), true);
+            }
+            from = gap.end();
+        }
+    }
+    keep(from..text.len(), false);
+    (view, at)
+}
+
+fn withholding_marker(text: &str, known: &dyn Fn(&str) -> bool) -> bool {
+    // Registered names containing `]` are not supported by withholding's marker check.
+    FINAL_MARKERS.contains(&text)
+        || genuine_marker_len(text, &|label| label == PEM_NOTE_LABEL || known(label)).is_some()
+}
+
+fn marker_split_shows(out: &str, known_label: &dyn Fn(&str) -> bool, hidden: &Regex) -> bool {
+    let mut marks = marker_ranges(out)
+        .filter(|m| withholding_marker(&out[m.clone()], known_label))
+        .peekable();
+    if marks.peek().is_none() {
+        return false;
+    }
+    // Scan each gap once; an ESC in a gap must not consume a marker's opening bracket.
+    let token = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    let mut prev_end = 0;
+    for mark in marks.map(Some).chain([None]) {
+        let end = mark.as_ref().map_or(out.len(), |m| m.start);
+        let gap = &out[prev_end..end];
+        if gap.len() > 8 {
+            let (view, at) = bare(gap, Some(hidden));
+            let bytes = view.as_bytes();
+            let head = bytes.iter().take_while(|&&b| token(b)).count();
+            let tail = bytes.iter().rev().take_while(|&&b| token(b)).count();
+            // From the marker to the far end of the run, hidden bytes make the original extent
+            // exceed the visible length. A form past that end (a color reset) splits nothing.
+            if prev_end != 0 && head >= 8 && at[head - 1] + 1 > head
+                || mark.is_some() && tail >= 8 && gap.len() - at[at.len() - tail] > tail
+            {
+                return true;
+            }
+        }
+        if let Some(mark) = mark {
+            prev_end = mark.end;
+        }
+    }
+    false
+}
+
+/// The known values a caller finds on a view of a text (its bytes' places in the text are the
+/// second argument), as ranges of the text.
+pub type FindKnown<'a> = &'a dyn Fn(&str, &[usize]) -> Vec<Span>;
+
+/// chela#601: Return `sink(text)` or withhold all of it if a split registered value or vendor
+/// token still shows, if a run beside a recognized mask has at least eight token characters and
+/// a hidden form before its far end, or if a text with a split value holds a mask we did not write.
+#[must_use]
+pub fn withhold_split(
+    text: &str,
+    sink: &dyn Fn(&str) -> String,
+    known: FindKnown<'_>,
+    known_label: &dyn Fn(&str) -> bool,
+) -> String {
+    if !WITHHOLDS.with(std::cell::Cell::get) {
+        return sink(text);
+    }
+    // Intermediate sinks must produce their ordinary text for the whole-text decision.
+    let out = with_withholds(false, || sink(text));
+    if current_only().is_some() {
+        return out;
+    }
+    let has_hidden = text.contains(|c| matches!(c, '\\' | '[' | '&') || whole_text_hidden(c));
+    if !has_hidden && !out.contains("[REDACTED:") {
+        return out;
+    }
+    static HIDDEN_RE: OnceLock<Regex> = OnceLock::new();
+    static BARE_ESC_RE: OnceLock<Regex> = OnceLock::new();
+    let hidden = HIDDEN_RE.get_or_init(|| Regex::new(HIDDEN).expect("hidden forms compile"));
+    if marker_split_shows(&out, known_label, hidden) {
+        return "[REDACTED:unaligned]".into();
+    }
+    if !has_hidden {
+        return out;
+    }
+    // An escaped ESC can stand alone or be followed by a terminal sequence.
+    let esc = BARE_ESC_RE.get_or_init(|| Regex::new(r"\\+(?i:u001b|x1b)").unwrap());
+    let mut views = vec![
+        bare(text, None),
+        bare(text, Some(hidden)),
+        bare(text, Some(esc)),
+    ];
+    views.retain(|(view, _)| view.len() < text.len());
+    views.dedup();
+    if split_shows(text, &out, &views, known, known_label, hidden) {
+        "[REDACTED:unaligned]".into()
+    } else {
+        out
+    }
+}
+
+fn split_shows(
+    text: &str,
+    out: &str,
+    views: &[(String, Vec<usize>)],
+    known: FindKnown<'_>,
+    known_label: &dyn Fn(&str) -> bool,
+    hidden: &Regex,
+) -> bool {
+    let mut values: Vec<Span> = views.iter().flat_map(|(v, at)| known(v, at)).collect();
+    // HIDDEN's escaped C0 range also matches both bare ESC spellings.
+    values.retain(|s| {
+        s.range.end <= text.len()
+            && bare(&text[s.range.clone()], Some(hidden)).0.len() < s.range.len()
+    });
+    for (view, at) in views {
+        values.extend(vendor_runs(view).filter_map(|r| {
+            let range = at[r.start]..at[r.end - 1] + 1;
+            (range.len() > r.len()).then_some(Span {
+                range,
+                label: String::new(),
+                known: false,
+            })
+        }));
+    }
+    if values.is_empty() {
+        return false;
+    }
+    // A byte map makes both the end hints and the overlap checks constant time.
+    let mut ends = vec![false; text.len() + 1];
+    let mut covered = vec![0; text.len()];
+    for s in values {
+        ends[s.range.end] = true;
+        covered[s.range.start] = covered[s.range.start].max(s.range.end);
+    }
+    let mut furthest = 0;
+    for end in &mut covered {
+        furthest = furthest.max(*end);
+        *end = furthest;
+    }
+    let (origin, markers) = align_origin(text, out, |end| ends[end as usize]);
+    // A bracket we did not write may have shifted the alignment of the surrounding text.
+    if markers
+        .iter()
+        .any(|m| !withholding_marker(&out[m.clone()], known_label))
+    {
+        return true;
+    }
+    let visible = |part: Range<usize>| {
+        let (shown, at) = bare(&out[part.clone()], Some(hidden));
+        shown.char_indices().any(|(i, c)| {
+            let (start, end) = origin[part.start + at[i]];
+            // A literal origin's u32 end can wrap to zero for a sufficiently large input.
+            c.is_alphanumeric()
+                && (end == 0 || covered[(end as usize).min(text.len()) - 1] > start as usize)
+        })
+    };
+    let mut from = 0;
+    for mark in markers {
+        if visible(from..mark.start) {
+            return true;
+        }
+        from = mark.end;
+    }
+    visible(from..out.len())
 }
 
 /// The spans of the [`PATTERNS`] only [`Rules::New`] reads (a Google API key, a glued JWT), on
@@ -6330,6 +6576,256 @@ mod tests {
             }
         }
         assert_eq!(slow, Vec::new());
+    }
+
+    #[test]
+    fn whole_text_keeps_visible_spelling() {
+        let hidden = Regex::new(HIDDEN).unwrap();
+        for s in ["[Mword", "[kword", r"\u2026", r"\u2022"] {
+            assert!(!hidden.is_match(s), "{s}");
+        }
+        for s in [
+            "[m ",
+            "[K]",
+            "[31mword",
+            "[2Kword",
+            r"\X1B[31m",
+            r"\U202E",
+            "&ZWJ;",
+        ] {
+            assert!(hidden.is_match(s), "{s}");
+        }
+        for s in [r"\x1b", r"\u001b"] {
+            assert_eq!(hidden.find(s).unwrap().as_str(), s);
+        }
+    }
+
+    #[test]
+    fn whole_text_respects_vendor_placeholders_and_boundaries() {
+        let apply = |source: &str, shown: &str| {
+            whole_text(|| withhold_split(source, &|_| shown.into(), &|_, _| vec![], &|_| false))
+        };
+        for source in [
+            format!("{}[31m{}", "ghp_", "x".repeat(24)),
+            format!("{}[31m{}", "AKIAIOS", "FODNN7EXAMPLE"),
+            format!("{}[31m{}Z", "AKIABC12", "DE34FG56HI78"),
+        ] {
+            assert_eq!(apply(&source, &source), source);
+        }
+        for opener in ["sk-ant-", "sk-proj-", "sk-svcacct-", "sk-admin-"] {
+            let source = format!("{opener}xx[31m{}", "X".repeat(24));
+            assert_eq!(apply(&source, &source), source);
+        }
+        for opener in ["ghp_", "glpat-", "xoxb-", "AIza", "sk-proj-"] {
+            let source = format!("word{opener}K7[31m{}", "q9".repeat(20));
+            assert_eq!(apply(&source, &source), "[REDACTED:unaligned]");
+        }
+        for opener in ["xoxc-", "xoxd-", "xoxe-", "eyJ"] {
+            let source = format!(
+                "{opener}K7[31m{}.eyJ{}.tail",
+                "q9".repeat(10),
+                "B8".repeat(8)
+            );
+            assert_eq!(apply(&source, &source), source);
+        }
+        let source = format!("{}[31m{}", "AKIABC12", "DE34FG56HI78");
+        assert_eq!(apply(&source, &source), "[REDACTED:unaligned]");
+        let source = format!("{}[31m{}", "ghp_K7", "q9".repeat(20));
+        assert_eq!(apply(&source, "ghp_K7[REDACTED:K]"), "[REDACTED:unaligned]");
+        assert_eq!(
+            apply(&source, "[REDACTED:github-token]"),
+            "[REDACTED:github-token]"
+        );
+        let prose = "task-abcd[31mefghijklmnopqrstuv";
+        assert_eq!(apply(prose, prose), prose);
+        let source = format!("{source}_");
+        let shown = "[REDACTED:github-token]_";
+        assert_eq!(apply(&source, shown), shown);
+    }
+
+    #[test]
+    fn whole_text_checks_marks_even_when_the_source_has_no_hidden_forms() {
+        let shown = "[REDACTED:github-token]\rSynthetic";
+        assert_eq!(
+            whole_text(|| withhold_split("plain", &|_| shown.into(), &|_, _| vec![], &|_| false)),
+            "[REDACTED:unaligned]"
+        );
+    }
+
+    #[test]
+    fn whole_text_keeps_raw_crlf_in_bare_view() {
+        let text = "left\r\nright";
+        let (view, at) = super::bare(text, Some(&Regex::new(HIDDEN).unwrap()));
+        assert_eq!(view, text);
+        assert_eq!(at, (0..text.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn whole_text_counts_escaped_hidden_forms_but_not_crlf() {
+        let hidden = Regex::new(HIDDEN).unwrap();
+        let marker = "[REDACTED:github-token]";
+        let token = ["Mint", "Birch", "93"].concat();
+        for form in [
+            r"\u115f", r"\u1160", r"\u3164", r"\uFFA0", r"\x0d", r"\\U000D", r"\r", r"\\r", r"\b",
+            r"\f", r"\v", r"\a",
+        ] {
+            let text = format!("{marker}{}{form}{}", &token[..4], &token[4..]);
+            assert!(marker_split_shows(&text, &|_| false, &hidden), "{form:?}");
+        }
+        for cr in [r"\x0d", r"\\U000D", r"\r", r"\\r"] {
+            for lf in [r"\n", r"\x0A", r"\\u000a"] {
+                for text in [
+                    format!("{marker}{token}{cr}{lf}{token}\u{200b}"),
+                    format!("\u{200b}{token}{cr}{lf}{token}{marker}"),
+                ] {
+                    assert!(!marker_split_shows(&text, &|_| false, &hidden), "{text:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn whole_text_counts_only_token_runs_with_hidden_forms() {
+        let hidden = Regex::new(HIDDEN).unwrap();
+        let marker = "[REDACTED:github-token]";
+        let token = ["Cobalt", "Orchid"].concat();
+        for separator in [" ", "\t", ".", "\n", "\r\n", "é"] {
+            for text in [
+                format!("{marker}{token}{separator}\u{200b}{token}"),
+                format!("{token}\u{200b}{separator}{token}{marker}"),
+            ] {
+                assert!(!marker_split_shows(&text, &|_| false, &hidden), "{text:?}");
+            }
+        }
+        assert!(!marker_split_shows(
+            &format!("{marker}{token}"),
+            &|_| false,
+            &hidden
+        ));
+        assert!(!marker_split_shows(
+            &format!("{token}{marker}"),
+            &|_| false,
+            &hidden
+        ));
+        for text in [
+            format!("{marker}A7-_\u{200b}b2-X"),
+            format!("A7-_\u{200b}b2-X{marker}"),
+        ] {
+            assert!(marker_split_shows(&text, &|_| false, &hidden));
+        }
+    }
+
+    #[test]
+    fn whole_text_ignores_hidden_forms_past_the_far_end_of_a_run() {
+        let hidden = Regex::new(HIDDEN).unwrap();
+        let marker = "[REDACTED:github-token]";
+        for form in ["\x1b[0m", "\\x1b[0m", "\u{200b}", "\\u200b"] {
+            for (lead, rest) in [("", ""), ("done ", " done")] {
+                let after = format!("{marker}CobaltOrchid{form}{rest}");
+                let before = format!("{lead}{form}CobaltOrchid{marker}");
+                for text in [after, before] {
+                    assert!(!marker_split_shows(&text, &|_| false, &hidden), "{text:?}");
+                }
+                let after = format!("{marker}{form}CobaltOrchid{rest}");
+                let before = format!("{lead}CobaltOrchid{form}{marker}");
+                let inside = format!("{marker}CobaltOrchi{form}d{form}{rest}");
+                let within = format!("{lead}{form}C{form}obaltOrchid{marker}");
+                for text in [after, before, inside, within] {
+                    assert!(marker_split_shows(&text, &|_| false, &hidden), "{text:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn whole_text_keeps_a_masked_split_value_beside_a_final_or_pem_label() {
+        let text = format!("ghp_K7\u{200b}{} done", "q9".repeat(17));
+        for (marker, kept) in [
+            ("[REDACTED:square-token]", true),
+            (PEM_NO_END_MARKER, true),
+            ("[REDACTED:never-written]", false),
+        ] {
+            let shown = format!("{marker} done");
+            let out = whole_text(|| {
+                withhold_split(&text, &|_| shown.clone(), &|_, _| vec![], &|_| false)
+            });
+            let want = if kept {
+                &*shown
+            } else {
+                "[REDACTED:unaligned]"
+            };
+            assert_eq!(out, want, "{marker}");
+        }
+    }
+
+    #[test]
+    fn whole_text_hidden_gate_checks_raw_fillers() {
+        let text = format!("ghp_K7\u{115f}{}", "q9".repeat(14));
+        assert_eq!(
+            whole_text(|| withhold_split(&text, &str::to_owned, &|_, _| vec![], &|_| false)),
+            "[REDACTED:unaligned]"
+        );
+    }
+
+    #[test]
+    fn whole_text_recognizes_chelas_final_and_pem_labels() {
+        let hidden = Regex::new(HIDDEN).unwrap();
+        for marker in [
+            "[REDACTED:square-token]",
+            "[REDACTED:docker-token]",
+            PEM_NO_END_MARKER,
+        ] {
+            let shown = format!("{marker}Mint\u{200b}Birch93");
+            assert!(marker_split_shows(&shown, &|_| false, &hidden), "{marker}");
+            assert_eq!(genuine_marker_len(marker, &|_| false), None, "{marker}");
+        }
+    }
+
+    #[test]
+    fn whole_text_scans_many_markers_and_a_long_hidden_run() {
+        let hidden = Regex::new(HIDDEN).unwrap();
+        let many = "[REDACTED:github-token]\x1b[0mshort\u{200b}";
+        for (part, prefix, expected) in [
+            (many, "", false),
+            ("Cedar73\u{200b}", "[REDACTED:github-token]", true),
+        ] {
+            let time = |n| {
+                let shown = format!("{prefix}{}", part.repeat(n));
+                let start = std::time::Instant::now();
+                assert_eq!(marker_split_shows(&shown, &|_| false, &hidden), expected);
+                start.elapsed()
+            };
+            let best = |n| best_of_bounded(|| time(n), 3, HANG_BOUND);
+            let (small, big) = (best(2_000), best(16_000));
+            assert!(
+                big <= HANG_BOUND && big < small * 16 + Duration::from_millis(60),
+                "{small:?} -> {big:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn whole_text_vendor_search_scales_with_a_repeated_prefix() {
+        use std::time::Instant;
+        let time = |n: usize| {
+            let prefix = "ghp_".repeat(n / 4);
+            let source = format!("{prefix}[31mZ8w9");
+            let shown = format!("{prefix}[REDACTED:K]");
+            let start = Instant::now();
+            assert_eq!(
+                whole_text(
+                    || withhold_split(&source, &|_| shown.clone(), &|_, _| vec![], &|_| false)
+                ),
+                "[REDACTED:unaligned]"
+            );
+            start.elapsed()
+        };
+        let best = |n| best_of_bounded(|| time(n), 3, HANG_BOUND);
+        let (small, big) = (best(64 * 1024), best(512 * 1024));
+        assert!(
+            big <= HANG_BOUND && big < small * 16 + Duration::from_millis(60),
+            "{small:?} -> {big:?}"
+        );
     }
 
     /// Visible text of a scrub result: its markers dropped.

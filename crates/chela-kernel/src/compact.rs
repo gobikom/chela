@@ -14,6 +14,7 @@
 use chela_context::redactor::SecretRedactor;
 use chela_context::{compaction, ConversationMessage, Session, TokenUsage};
 use chela_transport::scrub::{final_mask, replace_spans, Span};
+use compaction::{CompactionTarget, EstimateOptions};
 
 use crate::conversation::{ApiClient, ApiRequest, AssistantEvent, RuntimeError};
 
@@ -266,6 +267,13 @@ pub fn estimate_session_tokens(session: &Session, echo_reasoning: bool) -> usize
     compaction::estimate_messages_tokens(&session.messages, echo_reasoning)
 }
 
+pub fn estimate_options(client: &impl ApiClient) -> EstimateOptions {
+    EstimateOptions {
+        echo_reasoning: client.echoes_reasoning(),
+        image: client.image_estimate(),
+    }
+}
+
 /// **The** definition of "the context is exhausted" (chela#108).
 ///
 /// One function, three consumers: `TurnSummary::context_exhausted`,
@@ -304,7 +312,7 @@ pub fn is_estimate_exhausted(estimate: usize, target_tokens: usize) -> bool {
 /// Upper bound for [`observe_estimate_ratio`]'s result. One char per token is the
 /// physical floor of the `chars/4` estimate, so a sample above this is a measurement
 /// mismatch (e.g. a model switch not yet reflected), not real density (chela#844 W3-1).
-pub const MAX_ESTIMATE_RATIO: f64 = 4.0;
+pub use compaction::MAX_ESTIMATE_RATIO;
 
 /// How far the provider's real token count for a request outran the local `chars/4`
 /// estimate of that same request. `None` when the sample is not trustworthy — either
@@ -319,9 +327,10 @@ pub const MAX_ESTIMATE_RATIO: f64 = 4.0;
 #[must_use]
 pub fn observe_estimate_ratio(
     provider_tokens: u32,
-    request_estimate: usize,
+    (request_estimate, images): (usize, usize),
     context_window: u32,
 ) -> Option<f64> {
+    let provider_tokens = provider_tokens.checked_sub(u32::try_from(images).ok()?)?;
     if provider_tokens == 0 || request_estimate == 0 || context_window == 0 {
         return None;
     }
@@ -332,16 +341,8 @@ pub fn observe_estimate_ratio(
     Some(ratio.clamp(1.0, MAX_ESTIMATE_RATIO))
 }
 
-/// Scale a raw `chars/4` target into this session's own estimate units: `target /
-/// ratio`, floored. `target_tokens` of 0 means the window is unknown and stays 0 —
-/// never reinterpreted as exhausted (chela#844 W3-1 AC-2).
-#[must_use]
-pub fn calibrated_target(target_tokens: usize, ratio: f64) -> usize {
-    if target_tokens == 0 {
-        return 0;
-    }
-    let clamped = ratio.clamp(1.0, MAX_ESTIMATE_RATIO);
-    (target_tokens as f64 / clamped).floor() as usize
+pub fn calibrated_target(target_tokens: usize, ratio: f64) -> CompactionTarget {
+    CompactionTarget::new(target_tokens, ratio)
 }
 
 /// System prompt for the summarisation call.
@@ -361,8 +362,7 @@ call tools.";
 /// The head message a compaction that could not summarise leaves in place of what it
 /// dropped. The model is told the history is gone rather than left to infer it from a
 /// conversation that silently starts mid-task.
-pub const FALLBACK_NOTICE: &str = "[Compaction ran without a summary. Earlier messages may have \
-been dropped or truncated — treat anything you cannot see as unknown rather than as done.]";
+pub use compaction::FALLBACK_NOTICE;
 
 /// Appended to the summary marker when the history had to be reduced before it would fit
 /// in a summarisation request. A partial summary labelled partial is fine; a partial
@@ -381,14 +381,15 @@ rather than as done";
 pub fn compact_session<C: ApiClient>(
     session: &Session,
     config: CompactionConfig,
-    target_tokens: usize,
+    target: CompactionTarget,
     client: &mut C,
     trigger: &CompactTrigger,
     redactor: Option<&SecretRedactor>,
 ) -> Result<CompactionResult, RuntimeError> {
-    let echo = client.echoes_reasoning();
-    let before = estimate_session_tokens(session, echo);
-    let over_target = is_context_exhausted(session, target_tokens, echo);
+    let options = estimate_options(client);
+    let (text, images) = options.parts(&session.messages);
+    let before = text + images;
+    let over_target = is_estimate_exhausted(before, target.for_images(images));
 
     // ALREADY SMALL ENOUGH — for the AUTO triggers only (chela#844 W3-2: a
     // manual /compact bypasses this gate by design; the user can see a long
@@ -457,7 +458,7 @@ pub fn compact_session<C: ApiClient>(
     } else {
         summarise(
             &session.messages[..split_at],
-            target_tokens,
+            target,
             client,
             instructions.as_deref(),
             redactor,
@@ -479,7 +480,7 @@ pub fn compact_session<C: ApiClient>(
     let (head, kept) = if !summarised {
         (
             ConversationMessage::user_text(FALLBACK_NOTICE),
-            compaction::compact(&session.messages, target_tokens, keep, echo),
+            compaction::compact_to(&session.messages, target, keep, options),
         )
     } else {
         (
@@ -504,12 +505,12 @@ pub fn compact_session<C: ApiClient>(
     // never drop. That is what is wanted: the head must survive and the preserved window
     // is policy. Stated because a floor equal to the length reads like a mistake.
     let floor = messages.len();
-    let before_rescue = compaction::estimate_messages_tokens(&messages, echo);
-    let mut messages = compaction::compact(&messages, target_tokens, floor, echo);
+    let before_rescue = options.estimate(&messages);
+    let mut messages = compaction::compact_to(&messages, target, floor, options);
     // This pass can only truncate (floor == len), so any reduction here is content
     // mutilated in place rather than messages dropped. Worth its own line: the two are
     // different kinds of loss and the token delta alone cannot tell them apart.
-    let after_rescue = compaction::estimate_messages_tokens(&messages, echo);
+    let after_rescue = options.estimate(&messages);
     if after_rescue < before_rescue {
         chela_transport::feprintln!(
             "[compact] truncated content in place to fit: {before_rescue} -> {after_rescue} \
@@ -534,14 +535,14 @@ pub fn compact_session<C: ApiClient>(
     }
 
     let compacted_session = compaction::rebuild_session(session, messages);
-    let after = estimate_session_tokens(&compacted_session, echo);
+    let (text, images) = options.parts(&compacted_session.messages);
     Ok(CompactionResult {
         // Tokens, not message count: the count is a net figure that reads 0 both when
         // nothing happened and when a message was dropped while the synthetic head was
         // added, and it says nothing about the rescue truncating in place.
         tokens_before: before,
-        tokens_after: after,
-        context_exhausted: is_context_exhausted(&compacted_session, target_tokens, echo),
+        tokens_after: text + images,
+        context_exhausted: is_estimate_exhausted(text + images, target.for_images(images)),
         // Every path that reaches this construction rebuilt the session — the
         // summary and fallback heads, `compaction::compact`'s drops and the
         // in-place rescue. `false` belongs to the `unchanged` early returns alone.
@@ -596,7 +597,7 @@ type Summary = (CompactionOutcome, String, Option<SummariserCall>);
 /// `usage` is `None`).
 fn summarise<C: ApiClient>(
     messages: &[ConversationMessage],
-    target_tokens: usize,
+    target: CompactionTarget,
     client: &mut C,
     instructions: Option<&str>,
     redactor: Option<&SecretRedactor>,
@@ -606,8 +607,8 @@ fn summarise<C: ApiClient>(
     // provider is likely to reject for length, at exactly the moment summarising is worth
     // most. Reduce to the target first: a summary of the recent-most part of the history
     // beats a 400 and a silent fallback.
-    let echo = client.echoes_reasoning();
-    let bounded = compaction::compact(messages, target_tokens, 1, echo);
+    let options = estimate_options(client);
+    let bounded = compaction::compact_to(messages, target, 1, options);
     // ...and SAY SO when that dropped something. A summary built from part of the history
     // is fine; one presented as covering all of it is a claim the model will act on. The
     // mechanical path already discloses its loss through FALLBACK_NOTICE; this is the same
@@ -617,14 +618,14 @@ fn summarise<C: ApiClient>(
     // moves the count. Comparing counts therefore labelled a summary built from truncated
     // history as complete, which is the same over-claim the PARTIAL clause exists to stop,
     // through the door the first version of this check left open.
-    let bounded_tokens = compaction::estimate_messages_tokens(&bounded, echo);
-    let covered_everything = bounded_tokens == compaction::estimate_messages_tokens(messages, echo);
+    let bounded_tokens = options.estimate(&bounded);
+    let covered_everything = bounded_tokens == options.estimate(messages);
     if !covered_everything {
         chela_transport::feprintln!(
             "[compact] history reduced from {} messages / {} est. tokens to {} / {} before \
              summarising — the summary covers only part of it",
             messages.len(),
-            compaction::estimate_messages_tokens(messages, echo),
+            options.estimate(messages),
             bounded.len(),
             bounded_tokens
         );
@@ -1184,6 +1185,7 @@ mod tests {
         client: &mut C,
         trigger: &CompactTrigger,
     ) -> CompactionResult {
+        let target = super::calibrated_target(target, 1.0);
         super::compact_session(session, config, target, client, trigger, None)
             .expect("compaction succeeds or falls back")
     }
@@ -2496,7 +2498,7 @@ mod tests {
         // B2: est ~20 of a 1000 window (< window/8 = 125), provider reads 900. The
         // provider count is mostly system prompt and tool specs here, not messages.
         use super::observe_estimate_ratio;
-        assert_eq!(observe_estimate_ratio(900, 20, 1_000), None);
+        assert_eq!(observe_estimate_ratio(900, (20, 0), 1_000), None);
     }
 
     #[test]
@@ -2504,7 +2506,7 @@ mod tests {
         // B3: chars/4 OVER-reads (plain Latin prose) — provider reads less than the
         // local estimate. Clamped up to 1.0, never below: behaviour stays as today.
         use super::observe_estimate_ratio;
-        assert_eq!(observe_estimate_ratio(100, 500, 1_000), Some(1.0));
+        assert_eq!(observe_estimate_ratio(100, (500, 0), 1_000), Some(1.0));
     }
 
     #[test]
@@ -2514,7 +2516,7 @@ mod tests {
         // ratio 900/200=4.5 is clamped down to MAX_ESTIMATE_RATIO.
         use super::{observe_estimate_ratio, MAX_ESTIMATE_RATIO};
         assert_eq!(
-            observe_estimate_ratio(900, 200, 1_000),
+            observe_estimate_ratio(900, (200, 0), 1_000),
             Some(MAX_ESTIMATE_RATIO)
         );
     }
@@ -2524,9 +2526,9 @@ mod tests {
         // B8: zero provider tokens, zero estimate, or zero window are each untrustworthy
         // on their own and must not perturb the calibration.
         use super::observe_estimate_ratio;
-        assert_eq!(observe_estimate_ratio(0, 500, 1_000), None);
-        assert_eq!(observe_estimate_ratio(900, 0, 1_000), None);
-        assert_eq!(observe_estimate_ratio(900, 500, 0), None);
+        assert_eq!(observe_estimate_ratio(0, (500, 0), 1_000), None);
+        assert_eq!(observe_estimate_ratio(900, (0, 0), 1_000), None);
+        assert_eq!(observe_estimate_ratio(900, (500, 0), 0), None);
     }
 
     #[test]
@@ -2534,18 +2536,50 @@ mod tests {
         // B8: an unknown window (target 0) must stay 0, not be reinterpreted as a real
         // target under any ratio.
         use super::calibrated_target;
-        assert_eq!(calibrated_target(0, 2.0), 0);
-        assert_eq!(calibrated_target(0, 1.0), 0);
+        assert_eq!(calibrated_target(0, 2.0).for_images(0), 0);
+        assert_eq!(calibrated_target(0, 1.0).for_images(0), 0);
     }
 
     #[test]
     fn calibrated_target_scales_down_by_the_ratio() {
         use super::calibrated_target;
-        assert_eq!(calibrated_target(1_000, 2.0), 500);
+        assert_eq!(calibrated_target(1_000, 2.0).for_images(0), 500);
         // Clamped before dividing: a ratio outside [1.0, 4.0] never reaches the division
         // unclamped.
-        assert_eq!(calibrated_target(1_000, 0.5), 1_000);
-        assert_eq!(calibrated_target(1_000, 10.0), 250);
+        assert_eq!(calibrated_target(1_000, 0.5).for_images(0), 1_000);
+        assert_eq!(calibrated_target(1_000, 10.0).for_images(0), 250);
+    }
+
+    #[test]
+    fn dense_text_with_five_images_does_not_compact_too_early() {
+        use super::{calibrated_target, observe_estimate_ratio};
+        use chela_context::session::{ImageMediaType, ToolImage};
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("x".repeat(48_000)));
+        let mut shot = ConversationMessage::tool_result("t", "shot", "", false);
+        let image = ToolImage::new(ImageMediaType::Png, "AAAA".into(), 3).unwrap();
+        shot.attach_tool_images(vec![image; 5]);
+        session.push(shot);
+        let mut client = ScriptedClient::failing();
+        let (text, images) = super::estimate_options(&client).parts(&session.messages);
+        assert_eq!(images, 23_920);
+        let window = 60_000;
+        let provider = (text * 2 + images) as u32;
+        let ratio = observe_estimate_ratio(provider, (text, images), window).unwrap();
+        let plain = observe_estimate_ratio(provider - 23_920, (text, 0), window);
+        assert_eq!(plain, Some(2.0));
+        assert_eq!(ratio, 2.0);
+        let target = calibrated_target(50_000, ratio);
+        assert!(text + images > target.for_images(0));
+        assert_eq!(target.for_images(images), 36_960);
+        let auto = &CompactTrigger::Auto;
+        let cfg = CompactionConfig::default();
+        let result =
+            super::compact_session(&session, cfg, target, &mut client, auto, None).unwrap();
+        assert_eq!(result.outcome, CompactionOutcome::Declined);
+        assert_eq!(observe_estimate_ratio(23_920, (text, images), window), None);
+        assert_eq!(observe_estimate_ratio(provider, (20, images), window), None);
+        assert_eq!(calibrated_target(0, ratio).for_images(images), 0);
     }
 
     // ── chela#844 W3-2: manual /compact at the compaction seam (B1, B3, B4, B5) ──
