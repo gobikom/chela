@@ -83,12 +83,12 @@ fn stream_json_startup_failure_is_an_event_not_stderr() {
 fn a_tasks_line_another_chela_reads_keeps_its_old_text() {
     let root = std::env::temp_dir().join(format!("chela-601-part-{}", std::process::id()));
     let home = format!("/none/ghp_{}[1;31m{}", "K7".repeat(4), "q9".repeat(14));
-    for part in ["CHELA_OUTPUT_PART", "CHELA_SUBAGENT", "CHELA_OTHER"] {
+    for part in ["CHELA_OUTPUT_PART", "CHELA_SUBAGENT", "OTHER_PART"] {
         let env = [("CHELA_HOME", home.as_str()), (part, "1")];
         let out = chela_with(&root, &["tasks", "list"], &env);
         let err = String::from_utf8_lossy(&out.stderr);
         let old = err.contains(&home) && !err.contains("[REDACTED:");
-        assert_eq!(old, part != "CHELA_OTHER", "{part}: {err}");
+        assert_eq!(old, part != "OTHER_PART", "{part}: {err}");
     }
 }
 
