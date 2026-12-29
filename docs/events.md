@@ -62,12 +62,13 @@ they typed, can appear. Example (shortened):
 {"type":"process_start","model":"claude-sonnet-5","provider":"anthropic","interactive":true,"skill_count":1,"skills":[{"name":"recap","source":"project_commands","description":"Summarise the session"}],"mcp_server_count":0,"agents":[{"name":"Explore","description":"Search agent, intended read-only","source":"built-in"}],"policy":"headless","confinement_active":true}
 ```
 
-If ordinary redaction would still show a credential split by hidden characters, a top-level
-session can replace the final `message.text`, `tool_result.output`, or the paired error text
-with `[REDACTED:unaligned]` (chela#601). A withheld tool result is plain text, not the tool's
-usual JSON. The final `message` supersedes its `message_delta` previews, which keep their
-ordinary redaction. The same rule applies to approval display text: a withheld action is
-refused, while a withheld reason shows a marker in `reason_display`.
+Whole-text withholding is off when `CHELA_SUBAGENT` is set. Otherwise, if ordinary redaction
+may still show a credential split by hidden characters, it can replace the final `message.text`,
+`tool_result.output`, or the paired error text with `[REDACTED:unaligned]` (chela#601). An error
+can be withheld even if shortening removed the credential. A withheld tool result is plain
+text, not the tool's usual JSON. The final `message` supersedes its `message_delta` previews,
+which keep their ordinary redaction. The same rule applies to approval display text: a withheld
+action is refused, while a withheld reason shows a marker in `reason_display`.
 
 Tail a log human-readably with `jq`:
 

@@ -2763,11 +2763,28 @@ fn credential_spans_open(text: &str, note: bool) -> (Vec<Span>, PemCarry) {
     }
     let mut spans = Vec::new();
     if literal {
-        spans.extend(shape_matches(text).map(|(m, label)| Span {
-            range: m.range(),
-            label: label.to_string(),
-            known: false,
-        }));
+        for (shape, re) in SHAPES.iter().zip(shape_regexes()) {
+            for caps in re.captures_iter(text) {
+                let t = caps.name("t").expect("token group");
+                let token = t.as_str();
+                let opener = shape
+                    .openers
+                    .iter()
+                    .find(|o| token.starts_with(**o))
+                    .map_or(0, |o| o.len());
+                if shape.label == "aws-key-id" && token.len() == opener + 17 {
+                    continue;
+                }
+                if is_placeholder(token, opener) {
+                    continue;
+                }
+                spans.push(Span {
+                    range: t.range(),
+                    label: shape.label.to_string(),
+                    known: false,
+                });
+            }
+        }
     }
     let state = if text.contains("-----") {
         pem_spans(text, note, &mut spans)
@@ -3145,7 +3162,11 @@ fn canon_run(text: &str) -> Vec<Option<char>> {
 /// runs. Returns the origins and the marker ranges of `out`. Alignment only places the new
 /// masks; `out` itself is main's, so a wrong guess can never show a byte main hides. Where it
 /// cannot place a byte its origin reads as the whole input (more masking, never less).
-fn align_origin(original: &str, out: &str, ends: &[u32]) -> (Org, Vec<Range<usize>>) {
+fn align_origin(
+    original: &str,
+    out: &str,
+    ends_at: impl Fn(u32) -> bool,
+) -> (Org, Vec<Range<usize>>) {
     const MARK: &str = "[REDACTED:";
     let src: Vec<(char, u32, u32)> = original
         .char_indices()
@@ -3164,21 +3185,20 @@ fn align_origin(original: &str, out: &str, ends: &[u32]) -> (Org, Vec<Range<usiz
     let mut org: Org = Vec::with_capacity(out.len());
     let mut markers = Vec::new();
     // Marker ranges of `out`, in order.
-    let mut at = 0;
-    while let Some(i) = out[at..].find(MARK) {
-        let start = at + i;
+    let mut openers = out.match_indices(MARK).map(|(i, _)| i).peekable();
+    let mut closes = out.match_indices(']').map(|(i, _)| i).peekable();
+    while let Some(start) = openers.next() {
         let body = start + MARK.len();
-        match out[body..].find(']') {
-            Some(n) if is_marker_label(&out[body..body + n]) => {
-                markers.push(start..body + n + 1);
-                at = body + n + 1;
-            }
-            _ => at = body,
+        while closes.next_if(|&end| end < body).is_some() {}
+        let Some(&end) = closes.peek() else { break };
+        if end > body && !openers.peek().is_some_and(|&next| next < end) {
+            markers.push(start..end + 1);
         }
     }
     let (mut cursor, mut work, budget) = (0usize, 0usize, 64 * (out.len() + src.len() + 1));
     let mut pos = 0;
     let mut failed = false;
+    let mut prior = 0..0;
     for m in markers.iter().map(|m| Some(m.clone())).chain([None]) {
         let lit_end = m.as_ref().map_or(out.len(), |m| m.start);
         let lit = &out[pos..lit_end];
@@ -3215,7 +3235,7 @@ fn align_origin(original: &str, out: &str, ends: &[u32]) -> (Org, Vec<Range<usiz
             while start < src.len() && !first_marker {
                 if probe(start) {
                     best.get_or_insert(start);
-                    if ends.binary_search(&src[start].1).is_ok() {
+                    if ends_at(src[start].1) {
                         best = Some(start);
                         break;
                     }
@@ -3246,7 +3266,7 @@ fn align_origin(original: &str, out: &str, ends: &[u32]) -> (Org, Vec<Range<usiz
             let b = src.get(start).map_or(original.len() as u32, |x| x.1);
             (a, b.max(a))
         };
-        org_marker_fill(&mut org, &markers, pos, cover);
+        org[prior.clone()].fill(cover);
         // The literal's bytes.
         let mut idx = start;
         for (c, k) in lit.chars().zip(kinds) {
@@ -3269,6 +3289,7 @@ fn align_origin(original: &str, out: &str, ends: &[u32]) -> (Org, Vec<Range<usiz
         if let Some(m) = m {
             org.extend(std::iter::repeat_n(unknown, m.len()));
             pos = m.end;
+            prior = m;
         }
     }
     // The last marker (if the text ends in one) covers the rest of `src`.
@@ -3286,16 +3307,6 @@ fn align_origin(original: &str, out: &str, ends: &[u32]) -> (Org, Vec<Range<usiz
         }
     }
     (org, markers)
-}
-
-/// Set the bytes of the marker that ends at `pos` (the one before the literal now placed).
-fn org_marker_fill(org: &mut Org, markers: &[Range<usize>], pos: usize, cover: (u32, u32)) {
-    let i = markers.partition_point(|m| m.end < pos);
-    if let Some(m) = markers.get(i).filter(|m| m.end == pos) {
-        for o in &mut org[m.clone()] {
-            *o = cover;
-        }
-    }
 }
 
 /// The new rules' spans (`extra`, ranges of `original`) as ranges of `out`, a multi-stage
@@ -3368,7 +3379,7 @@ fn place_by_alignment(original: &str, out: &str, extra: Vec<Span>) -> Vec<Span> 
     }
     let mut ends: Vec<u32> = extra.iter().map(|s| s.range.end as u32).collect();
     ends.sort_unstable();
-    let (org, markers) = align_origin(original, out, &ends);
+    let (org, markers) = align_origin(original, out, |end| ends.binary_search(&end).is_ok());
     spans_from_origin(out, &org, &markers, extra, true)
 }
 
@@ -3726,52 +3737,38 @@ fn joiner_split_spans(text: &str) -> Vec<Span> {
         .collect()
 }
 
-/// chela#601: what shows nothing: a terminal sequence (its ESC raw, spelled as an escape, or
-/// dropped by an earlier stage: `[31m`), or an invisible char spelled as an escape. A string
-/// body stops at whatever can open the next one, so the scan stays linear.
-const HIDDEN: &str = r"\x1b[\]PX^_][^\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c})|\\+(?:(?i:u001b|x1b)|033|e)[\]PX^_][^\\\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c}|\\+(?:(?i:u0007|x07)|007|a|(?:(?i:u001b|x1b)|033|e)\\+))|(?:\x1b|\\+(?:(?i:u001b|x1b)|033|e))(?:\[[0-?]*[ -/]*[@-~]|[ -/]+[0-~]|[0-o|}~])|\x{9b}[0-?]*[ -/]*[@-~]|[\x{90}\x{98}\x{9d}-\x{9f}][^\x07\x1b\x{90}\x{98}\x{9c}-\x{9f}]*(?:\x07|\x1b\\|\x{9c})|\[[0-9;?]+[a-wy-zA-WY-Z]|\[[mK]\b|(?i:\\+(?:u00|x)(?:0[0-8bcef]|1[0-9ac-f]|7f|ad)|\\+u(?:00[89][0-9a-f]|200[b-f]|202[a-e]|206[0-9a-f]|03[0-6][0-9a-f]|180[b-f]|3164|fe0[0-9a-f]|feff)|&(?:zwn?j|shy);)";
+/// Terminal sequences and invisible characters spelled as escapes. A string body stops at
+/// whatever can open the next one, so the scan stays linear.
+const HIDDEN: &str = r"\x1b(?i:[\]PX^_])[^\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c})|(?i:\\+(?:u001b|x1b|033|e)[\]PX^_])[^\\\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c}|(?i:\\+(?:u0007|x07|007|a|(?:u001b|x1b|033|e)\\+)))|(?:\x1b|(?i:\\+(?:u001b|x1b|033|e)))(?:\[[0-?]*[ -/]*[@-~]|[ -/]*[0-~])|\x{9b}[0-?]*[ -/]*[@-~]|[\x{90}\x{98}\x{9d}-\x{9f}][^\x07\x1b\x{90}\x{98}\x{9c}-\x{9f}]*(?:\x07|\x1b\\|\x{9c})|\[(?:[0-9;?]+[A-Za-z]|[mK])|(?i:\\+(?:u00|x)(?:0[0-8bcef]|1[0-9a-f]|7f|ad)|\\+u(?:00[89][0-9a-f]|200[b-f]|202[013-5789a-f]|206[0-9a-f]|03[0-6][0-9a-f]|180[b-f]|3164|fe0[0-9a-f]|feff)|&(?:zwn?j|shy);)";
 
-/// Vendor shapes also read by the wider display patterns: glued keys and JWTs.
-const OTHER_VENDOR: [usize; 4] = [3, 4, GLUED_SK, NEW_SHAPES + 1];
-
-fn shape_matches(text: &str) -> impl Iterator<Item = (regex::Match<'_>, &'static str)> + '_ {
-    SHAPES
-        .iter()
-        .zip(shape_regexes())
-        .flat_map(move |(shape, re)| {
-            re.captures_iter(text).filter_map(move |c| {
-                let m = c.name("t").expect("token group");
-                let token = m.as_str();
-                let opener = shape
-                    .openers
-                    .iter()
-                    .find(|o| token.starts_with(**o))
-                    .map_or(0, |o| o.len());
-                (!is_placeholder(token, opener)
-                    && (shape.label != "aws-key-id" || token.len() != opener + 17))
-                    .then_some((m, shape.label))
-            })
-        })
-}
+/// Display patterns with a vendor opener; JWTs and generic credential shapes stay out.
+const VENDOR: [usize; 11] = [0, 1, 2, 3, 4, GLUED_SK, 6, AWS_KEY_ID, 13, 14, NEW_SHAPES];
 
 fn vendor_runs(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
-    shape_matches(text)
-        .map(|(m, _)| m.range())
-        .chain(OTHER_VENDOR.into_iter().flat_map(move |i| {
-            patterns()[i]
-                .0
-                .find_iter(text)
-                .filter(move |m| {
-                    (i != GLUED_SK || glued_sk_is_key(text, m)) && !is_placeholder(m.as_str(), 3)
-                })
-                .map(|m| m.range())
-        }))
+    VENDOR.into_iter().flat_map(move |i| {
+        patterns()[i].0.find_iter(text).filter_map(move |m| {
+            let token = m.as_str();
+            let opener = match i {
+                3 | 4 | GLUED_SK => ["sk-ant-", "sk-proj-", "sk-svcacct-", "sk-admin-"]
+                    .into_iter()
+                    .find(|o| token.starts_with(o))
+                    .map_or(3, str::len),
+                0 | AWS_KEY_ID | NEW_SHAPES => 4,
+                1 => 11,
+                6 | 13 => 5,
+                _ => 6,
+            };
+            ((i != GLUED_SK || glued_sk_is_key(text, &m))
+                && (i != AWS_KEY_ID || token.len() == 20)
+                && !is_placeholder(token, opener))
+            .then(|| m.range())
+        })
+    })
 }
 
-/// chela#601: `text` without the chars [`crate::text::shown_or_break`] refuses and, with
-/// `sequences`, without what [`HIDDEN`] reads; and the byte of `text` each byte came from.
-fn bare(text: &str, sequences: bool) -> (String, Vec<usize>) {
-    static RE: OnceLock<Regex> = OnceLock::new();
+/// `text` without the chars [`crate::text::shown_or_break`] refuses and, if given, the
+/// sequences `hidden` reads; and the byte of `text` each byte came from.
+fn bare(text: &str, hidden: Option<&Regex>) -> (String, Vec<usize>) {
     let (mut view, mut at, mut from) = (String::new(), Vec::new(), 0);
     let mut keep = |part: Range<usize>| {
         let chars = text[part.clone()].char_indices();
@@ -3780,8 +3777,7 @@ fn bare(text: &str, sequences: bool) -> (String, Vec<usize>) {
             at.extend((0..c.len_utf8()).map(|k| part.start + i + k));
         }
     };
-    if sequences {
-        let hidden = RE.get_or_init(|| Regex::new(HIDDEN).expect("hidden forms compile"));
+    if let Some(hidden) = hidden {
         for gap in hidden.find_iter(text) {
             keep(from..gap.start());
             from = gap.end();
@@ -3796,8 +3792,8 @@ fn bare(text: &str, sequences: bool) -> (String, Vec<usize>) {
 pub type FindKnown<'a> = &'a dyn Fn(&str, &[usize]) -> Vec<Span>;
 
 /// chela#601: `sink(text)`, or one marker for all of it when a credential that something hidden
-/// splits still shows there: a value `known` finds, shown in part, or a vendor token shown
-/// whole. Never a text changed in part: a later pass, a decode or another reader could read
+/// splits still shows there, even in part, whether `known` finds it or it has a vendor opener.
+/// Never a text changed in part: a later pass, a decode or another reader could read
 /// that differently and show what it hides now. `key=value` and bearer shapes do not count, so
 /// ordinary text is not lost to a guess.
 #[must_use]
@@ -3811,10 +3807,19 @@ pub fn withhold_split(text: &str, sink: &dyn Fn(&str) -> String, known: FindKnow
     if current_only().is_some() || !text.contains(hides) {
         return out;
     }
-    let mut views = vec![bare(text, false), bare(text, true)];
+    static HIDDEN_RE: OnceLock<Regex> = OnceLock::new();
+    static BARE_ESC_RE: OnceLock<Regex> = OnceLock::new();
+    let hidden = HIDDEN_RE.get_or_init(|| Regex::new(HIDDEN).expect("hidden forms compile"));
+    // An escaped ESC can stand alone or be followed by a terminal sequence.
+    let esc = BARE_ESC_RE.get_or_init(|| Regex::new(r"\\+(?i:u001b|x1b)").unwrap());
+    let mut views = vec![
+        bare(text, None),
+        bare(text, Some(hidden)),
+        bare(text, Some(esc)),
+    ];
     views.retain(|(view, _)| view.len() < text.len());
-    views.dedup_by_key(|(view, _)| view.len());
-    if split_shows(text, &out, &views, known) {
+    views.dedup();
+    if split_shows(text, &out, &views, known, hidden) {
         "[REDACTED:unaligned]".into()
     } else {
         out
@@ -3826,32 +3831,54 @@ fn split_shows(
     out: &str,
     views: &[(String, Vec<usize>)],
     known: FindKnown<'_>,
+    hidden: &Regex,
 ) -> bool {
     let mut values: Vec<Span> = views.iter().flat_map(|(v, at)| known(v, at)).collect();
-    values.retain(|s| bare(&text[s.range.clone()], true).0.len() < s.range.len());
-    if without_extras(|| place_by_alignment(text, out, values))
-        .iter()
-        .any(|s| {
-            bare(&out[s.range.clone()], true)
-                .0
-                .contains(char::is_alphanumeric)
-        })
-    {
-        return true;
+    values.retain(|s| {
+        s.range.end <= text.len()
+            && bare(&text[s.range.clone()], Some(hidden)).0.len() < s.range.len()
+    });
+    for (view, at) in views {
+        values.extend(vendor_runs(view).filter_map(|r| {
+            let range = at[r.start]..at[r.end - 1] + 1;
+            (range.len() > r.len()).then_some(Span {
+                range,
+                label: String::new(),
+                known: false,
+            })
+        }));
     }
-    let split: std::collections::HashSet<&str> = views
-        .iter()
-        .flat_map(|(view, at)| {
-            vendor_runs(view)
-                .filter_map(|r| (at[r.end - 1] + 1 - at[r.start] > r.len()).then(|| &view[r]))
-        })
-        .collect();
-    if split.is_empty() {
+    if values.is_empty() {
         return false;
     }
-    let shown = bare(out, true).0;
-    let found = vendor_runs(&shown).any(|r| split.contains(&shown[r]));
-    found
+    // A byte map makes both the end hints and the overlap checks constant time.
+    let mut ends = vec![false; text.len() + 1];
+    let mut covered = vec![0; text.len()];
+    for s in values {
+        ends[s.range.end] = true;
+        covered[s.range.start] = covered[s.range.start].max(s.range.end);
+    }
+    let mut furthest = 0;
+    for end in &mut covered {
+        furthest = furthest.max(*end);
+        *end = furthest;
+    }
+    let (origin, markers) = align_origin(text, out, |end| ends[end as usize]);
+    let visible = |part: Range<usize>| {
+        let (shown, at) = bare(&out[part.clone()], Some(hidden));
+        shown.char_indices().any(|(i, c)| {
+            let (start, end) = origin[part.start + at[i]];
+            c.is_alphanumeric() && covered[(end as usize).min(text.len()) - 1] > start as usize
+        })
+    };
+    let mut from = 0;
+    for mark in markers {
+        if visible(from..mark.start) {
+            return true;
+        }
+        from = mark.end;
+    }
+    visible(from..out.len())
 }
 
 /// The spans of the [`PATTERNS`] only [`Rules::New`] reads (a Google API key, a glued JWT), on
@@ -6473,9 +6500,7 @@ mod tests {
     #[test]
     fn whole_text_keeps_visible_spelling() {
         let hidden = Regex::new(HIDDEN).unwrap();
-        for s in [
-            "[Mword", "[kword", "[0xAB", "[main", r"\Ep", r"\x1bp", r"\u2026", r"\u2022",
-        ] {
+        for s in ["[Mword", "[kword", r"\u2026", r"\u2022"] {
             assert!(!hidden.is_match(s), "{s}");
         }
         for s in [
@@ -6497,19 +6522,33 @@ mod tests {
             whole_text(|| withhold_split(source, &|_| shown.into(), &|_, _| vec![]))
         };
         for source in [
-            "ghp_[31mxxxxxxxxxxxxxxxxxxxxxxxx",
-            "AKIAIOS[31mFODNN7EXAMPLE",
+            format!("{}[31m{}", "ghp_", "x".repeat(24)),
+            format!("{}[31m{}", "AKIAIOS", "FODNN7EXAMPLE"),
+            format!("{}[31m{}Z", "AKIABC12", "DE34FG56HI78"),
         ] {
-            assert_eq!(apply(source, source), source);
+            assert_eq!(apply(&source, &source), source);
         }
-        let source = "AKIABC12[31mDE34FG56HI78";
-        let longer = "AKIABC12DE34FG56HI78Z";
-        assert_eq!(apply(source, longer), longer);
-        assert_eq!(
-            apply(source, "xAKIABC12DE34FG56HI78"),
-            "xAKIABC12DE34FG56HI78"
-        );
-        assert_eq!(apply(source, source), "[REDACTED:unaligned]");
+        for opener in ["sk-ant-", "sk-proj-", "sk-svcacct-", "sk-admin-"] {
+            let source = format!("{opener}xx[31m{}", "X".repeat(24));
+            assert_eq!(apply(&source, &source), source);
+        }
+        for opener in ["ghp_", "glpat-", "xoxb-", "AIza", "sk-proj-"] {
+            let source = format!("word{opener}K7[31m{}", "q9".repeat(20));
+            assert_eq!(apply(&source, &source), "[REDACTED:unaligned]");
+        }
+        for opener in ["xoxc-", "xoxd-", "xoxe-", "eyJ"] {
+            let source = format!(
+                "{opener}K7[31m{}.eyJ{}.tail",
+                "q9".repeat(10),
+                "B8".repeat(8)
+            );
+            assert_eq!(apply(&source, &source), source);
+        }
+        let source = format!("{}[31m{}", "AKIABC12", "DE34FG56HI78");
+        assert_eq!(apply(&source, &source), "[REDACTED:unaligned]");
+        let source = format!("{}[31m{}", "ghp_K7", "q9".repeat(20));
+        assert_eq!(apply(&source, "ghp_K7[REDACTED:K]"), "[REDACTED:unaligned]");
+        assert_eq!(apply(&source, "[REDACTED:K]"), "[REDACTED:K]");
     }
 
     #[test]
@@ -6522,7 +6561,7 @@ mod tests {
             let start = Instant::now();
             assert_eq!(
                 whole_text(|| withhold_split(&source, &|_| shown.clone(), &|_, _| vec![])),
-                shown
+                "[REDACTED:unaligned]"
             );
             start.elapsed()
         };

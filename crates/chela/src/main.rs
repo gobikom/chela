@@ -12910,45 +12910,29 @@ fn error_message_shown(
 type Redactor = chela_context::redactor::SecretRedactor;
 
 /// The ordinary event message and text line, or a marker for both if either
-/// still shows a split credential (chela#601). The code is a fixed name.
+/// may still show a split credential (chela#601).
 fn error_texts(raw: &str, code: &str, redactor: Option<&Redactor>) -> [String; 2] {
     use chela_transport::scrub::{final_mask, scrub_one_line};
-    let texts = error_texts_of(raw, code, redactor);
+    let (texts, prefix_len) = error_texts_of(raw, code, redactor);
     let empty = Redactor::new(&Default::default());
     let redactor = redactor.unwrap_or(&empty);
-    let prefix = format!("✗ [{code}] ");
-    let line = texts[1].strip_prefix(&prefix).unwrap_or_else(|| {
-        let code = scrub_one_line(&redactor.redact_for_display(code));
-        texts[1]
-            .strip_prefix(&format!("✗ [{code}] "))
-            .unwrap_or(&texts[1])
-    });
+    let (prefix, line) = texts[1].split_at(prefix_len);
+    let shown = final_mask(&scrub_one_line(&texts[0])).into_owned();
+    let line = final_mask(line);
     let raw = error_wording(raw);
-    let short = masked_message_line(&raw, &|_| None, usize::MAX);
     whole_text(|| {
         let shows = |shown: &str| {
-            let source = short
-                .as_deref()
-                .filter(|_| !shown.contains(": {"))
-                .unwrap_or(&raw);
-            // A cap omits source bytes just like a redaction marker does.
-            let aligned = shown.split_once("… (").and_then(|(head, rest)| {
-                let (n, tail) = rest.split_once(" characters not shown) …")?;
-                n.parse::<usize>().ok()?;
-                Some(format!("{head}[REDACTED:unaligned]{tail}"))
-            });
-            let shown = aligned.as_deref().unwrap_or(shown);
-            let masked = redactor.withhold(source, &|_| shown.to_string());
+            let masked = redactor.withhold(&raw, &|_| shown.to_string());
             (masked != shown).then_some(masked)
         };
-        let mark =
-            shows(&final_mask(&scrub_one_line(&texts[0]))).or_else(|| shows(&final_mask(line)))?;
+        let mark = shows(&shown).or_else(|| shows(&line))?;
         Some([mark.clone(), format!("{prefix}{mark}")])
     })
     .unwrap_or(texts)
 }
 
-fn error_texts_of(raw: &str, code: &str, redactor: Option<&Redactor>) -> [String; 2] {
+// The line's prefix length travels with it so withholding can keep the exact prefix.
+fn error_texts_of(raw: &str, code: &str, redactor: Option<&Redactor>) -> ([String; 2], usize) {
     use chela_transport::scrub::{final_mask, scrub_one_line as s};
     use chela_transport::scrub::{genuine_marker_len, scrub_one_line_union as union};
     let redact = |t: &str| redactor.map_or_else(|| t.to_string(), |r| r.redact_for_display(t));
@@ -12963,25 +12947,29 @@ fn error_texts_of(raw: &str, code: &str, redactor: Option<&Redactor>) -> [String
     let known = |label: &str| spans.iter().any(|s| s.known && s.label == label);
     let marked = |t: &str| genuine_marker_len(t, &known);
     let masked = mask(&full);
-    let short = masked_message_line(&masked, &marked, 300);
+    let short = masked_message_line(&masked, &marked);
     let mut texts = [short.as_deref(), Some(&masked)].into_iter().flatten();
     // Main's own text per sink: `error_wording`'s fixed words go in after its masking.
+    let prefix_len = |code: &str| "✗ [] ".len() + code.len();
     let main_of = |raw: &str| {
         let event = error_message_shown(redact(raw), redactor);
         let line = chela_transport::text::error_line(code, &event, &redact);
         [event, line]
     };
     let old = main_of(raw);
+    let old_prefix = prefix_len(&s(&redact(code)));
     // What each sink writes: the event's message is scrubbed again, both are final-masked.
     let last = |i, t: &str| final_mask(&if i == 0 { s(t) } else { t.into() }).into_owned();
     let fits = |i: usize, t: &String| shows_no_more_runs(&last(i, t), &last(i, &old[i]), &marked);
-    let line_of = |t: &String| format!("✗ [{}] {t}", s(code));
+    let line_code = s(code);
+    let line_of = |t: &String| format!("✗ [{line_code}] {t}");
+    let main_prefix = prefix_len(&line_code);
     // PR #618 round 2: the first whose both sinks fit main's final text (one decision): the new
     // text (short, then whole), main's, `unaligned`; each is built only when it is reached.
     let new = texts.find_map(|t| {
         let t = mask(&cap_error_text(t, &|t| t.into()));
         let line = line_of(&t);
-        (fits(0, &t) && fits(1, &line)).then_some([t, line])
+        (fits(0, &t) && fits(1, &line)).then_some(([t, line], main_prefix))
     });
     #[cfg(test)]
     k8_superset_tests::GUARD
@@ -13001,11 +12989,11 @@ fn error_texts_of(raw: &str, code: &str, redactor: Option<&Redactor>) -> [String
             [Some(event), Some(line)]
                 if fits(0, &event) && fits(1, &line) && whole(0, &event) && whole(1, &line) =>
             {
-                [event, line]
+                ([event, line], old_prefix)
             }
             _ => {
                 let mark = "[REDACTED:unaligned]".to_string();
-                [mark.clone(), line_of(&mark)]
+                ([mark.clone(), line_of(&mark)], main_prefix)
             }
         }
     })
@@ -13015,11 +13003,7 @@ fn error_texts_of(raw: &str, code: &str, redactor: Option<&Redactor>) -> [String
 /// fields), read from `masked` itself. Item 1: only the message's own token counts (swapped for
 /// `null`, only that value is `null`; eight are tried). Item 3: a cut at 300 characters in a
 /// genuine mark keeps it whole, then ` …`.
-fn masked_message_line(
-    masked: &str,
-    marked: &dyn Fn(&str) -> Option<usize>,
-    max: usize,
-) -> Option<String> {
+fn masked_message_line(masked: &str, marked: &dyn Fn(&str) -> Option<usize>) -> Option<String> {
     let label = masked.find(" returned ")?;
     let open = label + masked[label..].find(": {")? + 2;
     let mut values = serde_json::Deserializer::from_str(&masked[open..]).into_iter();
@@ -13040,7 +13024,7 @@ fn masked_message_line(
     };
     body.match_indices(&token).take(8).find(own)?;
     let message = spelled.trim();
-    let shown = match message.char_indices().nth(max) {
+    let shown = match message.char_indices().nth(300) {
         None => message.to_string(),
         Some((cut, _)) => {
             let kept = message[..cut].trim_end();
@@ -16756,7 +16740,7 @@ mod tests {
     }
 
     #[test]
-    fn error_withholding_preserves_readable_errors() {
+    fn error_withholding_uses_the_whole_error() {
         let (head, tail) = ("Qa7Synthetic", "BlueCedar7174");
         let value = format!("{head}{tail}");
         let (known, _) = redacting_stream_observer(&[("K", &value)], None);
@@ -16764,33 +16748,126 @@ mod tests {
         let masked = format!("password=\"{split}\"");
         let body = serde_json::json!({"error": {"message": "slow down"}, "id": split});
         let mark = "[REDACTED:unaligned]";
-        let failed: Vec<_> = [
-            (format!("readable {masked}"), "readable"),
-            (format!("p returned 429: {body}"), "slow down"),
+        for (raw, expected, withheld) in [
+            (format!("readable {masked}"), "readable", false),
+            (format!("p returned 429: {body}"), "slow down", true),
+            (format!("p returned 429 x-api-key: {body}"), head, true),
             (
                 format!("p returned 529 <unknown status code>: {masked}"),
                 "provider overloaded",
+                false,
             ),
             (
                 format!("{} {split} {}", "a".repeat(3600), "b".repeat(600)),
                 "characters not shown",
+                true,
             ),
-        ]
-        .into_iter()
-        .filter_map(|(raw, expected)| {
-            let ordinary = super::error_texts_of(&raw, "turn_error", Some(&known.redactor));
-            assert!(ordinary[0].contains(expected) && !ordinary[0].contains(head));
-            (super::error_texts(&raw, "turn_error", Some(&known.redactor)) != ordinary)
-                .then_some(expected)
-        })
-        .collect();
-        assert!(failed.is_empty(), "lost readable messages: {failed:?}");
-        let cut = format!("{} {split} {}", "a".repeat(3492), "b".repeat(600));
-        let ordinary = super::error_texts_of(&cut, "turn_error", Some(&known.redactor));
-        assert!(ordinary[0].contains(&head[..6]));
+            (
+                format!("{} {split} {}", "a".repeat(3492), "b".repeat(600)),
+                &head[..6],
+                true,
+            ),
+        ] {
+            let (ordinary, _) = super::error_texts_of(&raw, "turn_error", Some(&known.redactor));
+            assert!(ordinary[0].contains(expected), "{expected}");
+            let texts = super::error_texts(&raw, "turn_error", Some(&known.redactor));
+            if withheld {
+                assert_eq!(texts[0], mark, "{expected}");
+            } else {
+                assert_eq!(texts, ordinary);
+            }
+        }
+    }
+
+    #[test]
+    fn error_withholding_keeps_the_redacted_prefix() {
+        let code = "turn_error";
+        let (known, _) = redacting_stream_observer(&[("K", code)], None);
+        let raw = format!("bad credential {}[31m{}", "ghp_K7", "q9".repeat(14));
         assert_eq!(
-            super::error_texts(&cut, "turn_error", Some(&known.redactor))[0],
-            mark
+            super::error_texts(&raw, code, Some(&known.redactor)),
+            [
+                "[REDACTED:unaligned]",
+                "✗ [[REDACTED:K]] [REDACTED:unaligned]"
+            ]
+        );
+    }
+
+    #[test]
+    fn final_sinks_recognize_hidden_forms() {
+        let (head, tail) = ("Z7Synthetic", "q9Cedar7174BlueFox");
+        let value = format!("{head}{tail}");
+        let (known, _) = redacting_stream_observer(&[("K", &value)], None);
+        let mark = "[REDACTED:unaligned]";
+        let empty = super::Redactor::new(&Default::default());
+        for hidden in [
+            "[m",
+            "[K",
+            "[0x",
+            "[0X",
+            "\x1b[m",
+            "\x1b[K",
+            "\x1b(B",
+            "\x1b]0;t\x07",
+            "\x1bP1\x1b\\",
+            "\x1bp",
+            "\x1b{",
+            "\x1bp[31m",
+            "\x1bpbody\x07",
+            r"\x1b",
+            r"\u001b",
+            r"\x1b[31m",
+            r"\u001b(B",
+            r"\x1bpbody\A",
+            r"\Ep",
+            r"\u2020",
+            r"\u2021",
+            r"\u2023",
+            r"\u2029",
+            r"\u202f",
+            r"\u206f",
+            "&ZWJ;",
+        ] {
+            let registered = format!("{head}{hidden}{tail}");
+            let vendor = format!("ghp_K7{hidden}{tail}B8C4");
+            for (text, r, label) in [
+                (&registered, &known.redactor, "K"),
+                (&vendor, &empty, "github-token"),
+            ] {
+                let shown = super::whole_text(|| r.redact_for_display(text));
+                assert!(
+                    shown == mark || shown == format!("[REDACTED:{label}]"),
+                    "{hidden:?}"
+                );
+            }
+            let [event, line] = super::error_texts(&vendor, "turn_error", None);
+            assert!(
+                event == mark || event == "[REDACTED:github-token]",
+                "{hidden:?}"
+            );
+            assert_eq!(line, format!("✗ [turn_error] {event}"), "{hidden:?}");
+        }
+    }
+
+    #[test]
+    fn error_withholding_scales_with_many_tokens() {
+        use std::time::{Duration, Instant};
+        let time = |n| {
+            let raw: String = (0..n)
+                .map(|i| format!("ghp_{i:08}[31m{} ", "q9".repeat(14)))
+                .collect();
+            let start = Instant::now();
+            assert_eq!(
+                super::error_texts(&raw, "turn_error", None)[0],
+                "[REDACTED:unaligned]"
+            );
+            start.elapsed()
+        };
+        let best = |n| (0..3).map(|_| time(n)).min().unwrap();
+        let (small, big) = (best(512), best(4096));
+        assert!(
+            big < small * 16 + Duration::from_millis(60),
+            "{small:?} -> {big:?}"
         );
     }
 
@@ -31105,8 +31182,7 @@ mod k8_superset_tests {
     #[test]
     fn p11_only_the_messages_own_token_is_read() {
         let marked = |_: &str| None;
-        let short =
-            |body: &str| super::masked_message_line(&format!("{HEAD_400}{body}"), &marked, 300);
+        let short = |body: &str| super::masked_message_line(&format!("{HEAD_400}{body}"), &marked);
         for body in [
             r#"{"a":"x","b":"y","detail":"x\",\"b"}"#,
             r#"{"other":"hello","error":{"message":"hell\u006f"}}"#,
