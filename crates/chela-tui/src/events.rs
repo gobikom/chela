@@ -114,8 +114,15 @@ impl Live {
     }
 
     /// Busy goes back to what chela still does.
-    fn settle(&mut self) {
-        self.busy = self.turn_open || !self.compacts.is_empty() || !self.promoted_steers.is_empty();
+    pub fn settle(&mut self) {
+        self.busy = self.turn_open
+            || self.input_turn
+            || !self.compacts.is_empty()
+            || !self.promoted_steers.is_empty();
+    }
+
+    pub fn input_turn_taken(&mut self) {
+        (self.busy, self.input_turn) = (true, true);
     }
 
     /// chela#871: the session's running cost — `n/a` while no turn could be priced, and
@@ -278,6 +285,8 @@ pub struct Live {
     pub answered: Option<(String, PendingApproval)>,
     /// A turn is running, by chela's own `turn_start` and `turn_end`.
     turn_open: bool,
+    /// A framed prompt or retry was taken, but may not have opened a turn yet.
+    input_turn: bool,
     /// The ids of the `/compact` frames chela has not answered yet: it works until it has.
     pub compacts: Vec<String>,
     /// Frame number, ack id, and text for steer notices.
@@ -859,6 +868,11 @@ pub fn check_stuck(live: &mut Live) -> Option<Logical> {
     ])
 }
 
+fn frame_number(id: &Value) -> Option<u64> {
+    let n = id.as_str()?.strip_prefix('t')?.parse().ok()?;
+    (*id == format!("t{n}")).then_some(n)
+}
+
 pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
     let v: Value = match serde_json::from_str(line) {
         Ok(v) => v,
@@ -911,7 +925,12 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 live.steers.clear();
                 live.promoted_steers.clear();
                 live.compacts.clear();
-                (live.busy, live.turn_open, live.took_leftovers) = (false, false, false);
+                (
+                    live.busy,
+                    live.turn_open,
+                    live.took_leftovers,
+                    live.input_turn,
+                ) = (false, false, false, false);
             }
             live.skills = start_list(&v, "skills");
             let commands = v["commands"].as_array().into_iter().flatten();
@@ -1202,15 +1221,20 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
         }
         "input_received" | "input_taken" => {
             let fact = input.expect("input events were parsed above");
-            if live.input_events {
+            if live.input_events && live.steers.is_empty() {
                 live.input_facts.push(fact);
                 return vec![];
+            }
+            if live.input_events {
+                live.input_facts.push(fact.clone());
             }
             let (seq, why) = match fact {
                 InputFact::Taken {
                     seq, source, kind, ..
                 } if source == "steer" && kind == "turn" => {
-                    live.took_leftovers = !live.turn_open;
+                    if !live.input_events {
+                        live.took_leftovers = !live.turn_open;
+                    }
                     (seq, "the turn ended first: what it did not read of the steers runs as the next prompt")
                 }
                 InputFact::Received {
@@ -1228,10 +1252,12 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             let Some((_, id, _)) = live.steers.iter().find(|(n, ..)| *n == seq) else {
                 return vec![];
             };
-            if kind == "input_received" && !live.promoted_steers.contains(id) {
-                live.promoted_steers.push_back(id.clone());
+            if !live.input_events {
+                if kind == "input_received" && !live.promoted_steers.contains(id) {
+                    live.promoted_steers.push_back(id.clone());
+                }
+                live.busy = true;
             }
-            live.busy = true;
             vec![crate::queue::note(why.into())]
         }
         "input_ack" => {
@@ -1239,6 +1265,14 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 .answered
                 .take_if(|(id, _)| v["input_id"] == id.as_str());
             if str_of(&v, "status") == "rejected" {
+                if live.input_events {
+                    if let Some(seq) = frame_number(&v["input_id"]) {
+                        live.input_facts.push(InputFact::Rejected {
+                            seq,
+                            not_delivered: v["reason"] == "not_delivered",
+                        });
+                    }
+                }
                 let queued = live.promoted_steers.len();
                 live.promoted_steers
                     .retain(|id| v["input_id"] != id.as_str());
@@ -1440,7 +1474,10 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             if !live.turn_open && !std::mem::take(&mut live.took_leftovers) {
                 live.promoted_steers.pop_front();
             }
-            (live.turn_open, live.answered) = (false, None);
+            (live.turn_open, live.answered, live.input_turn) = (false, None, false);
+            if live.input_events {
+                live.input_facts.push(InputFact::TurnBoundary);
+            }
             live.settle();
             live.tool = None;
             match v.get("cost_usd").and_then(Value::as_f64) {
@@ -1562,6 +1599,11 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
         }
         // The answer to `/model X` on the signed channel (chela#471): a switch has its row above.
         "model_switch_result" => {
+            if live.input_events {
+                if let Some(seq) = frame_number(&v["id"]) {
+                    live.input_facts.push(InputFact::ModelDone(seq));
+                }
+            }
             live.settle();
             match str_of(&v, "code") {
                 code if code == "switched" => vec![],
@@ -1628,7 +1670,9 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             if matches!(
                 code.as_str(),
                 "unknown_skill" | "skill_unreadable" | "retry_failed"
-            ) {
+            ) || live.input_events && code == "attachment_refused"
+            {
+                live.input_turn = false;
                 live.settle(); // that prompt starts no turn
             }
             // A sandbox that started can still turn bash off if files are not protected.

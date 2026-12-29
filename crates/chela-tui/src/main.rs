@@ -586,7 +586,7 @@ struct App {
     /// or `START_WAIT` passed). Until then a sent line is kept in the queue pairing and
     /// its old-chela rows wait in `deferred`; the answer decides which one is used.
     awaiting_start: Option<Instant>,
-    deferred: Vec<events::Logical>,
+    deferred: Vec<(bool, events::Logical)>,
     /// #472: `start_flags` at start: the status strip mark, and `--sandbox` was passed.
     allow_all: bool,
     sandboxed: bool,
@@ -1337,18 +1337,26 @@ fn on_line(app: &mut App, line: &str, width: u16) {
     let started = app.live.started;
     let lines = events::apply(line, &mut app.live, width);
     app.pending.extend(lines);
-    // chela#609: a framed line is echoed when it is written, not when chela takes it.
-    app.live.input_events &= app.wire.is_none();
     if !started && app.live.started {
         on_start(app);
     }
     for fact in std::mem::take(&mut app.live.input_facts) {
-        // With input events, a turn starts when chela takes a prompt, not at submit.
-        if matches!(&fact, queue::InputFact::Taken { kind, .. } if kind == "turn") {
-            app.live.busy = true;
+        if app.wire.is_some() {
+            let (rows, starts_turn) = app.queue.apply_frame(fact);
+            if starts_turn {
+                app.live.input_turn_taken();
+            }
+            app.pending.extend(rows);
+        } else {
+            if matches!(&fact, queue::InputFact::Taken { kind, .. } if kind == "turn") {
+                app.live.busy = true;
+            }
+            app.pending.extend(app.queue.apply(fact));
         }
-        let rows = app.queue.apply(fact);
-        app.pending.extend(rows);
+    }
+    if app.wire.is_some() && app.live.input_events && !app.closed {
+        app.live.settle();
+        app.live.busy |= app.queue.frames_busy();
     }
     if app.live.pending_edit_interrupted {
         app.live.pending_edit_interrupted = false;
@@ -1370,7 +1378,12 @@ fn on_start(app: &mut App) {
         settle_legacy(app);
     } else if app.live.input_events {
         app.queue.echoed_before_start();
-        app.deferred.clear();
+        app.pending.extend(
+            app.deferred
+                .drain(..)
+                .filter(|(keep, _)| *keep)
+                .map(|(_, row)| row),
+        );
     }
     if !app.live.input_events {
         app.queue.forget_early();
@@ -1384,7 +1397,8 @@ fn settle_legacy(app: &mut App) {
     if n > 0 && app.wire.is_none() {
         app.live.busy = true; // chela#471: a framed line set it when sent, and `/stop` does not
     }
-    app.pending.append(&mut app.deferred);
+    app.pending
+        .extend(app.deferred.drain(..).map(|(_, row)| row));
 }
 
 /// BUX-2 r1: no `process_start` within `START_WAIT` of the session start: an older chela.
@@ -2029,6 +2043,10 @@ fn start_flags(mode: &Mode) -> (bool, bool) {
 /// it joins the queue pairing only once the write succeeded (B16). The reason it was not sent
 /// is a dim row.
 fn send_line(app: &mut App, stdin: Option<&mut dyn Write>, line: &str) -> bool {
+    send_input(app, stdin, line, false)
+}
+
+fn send_input(app: &mut App, stdin: Option<&mut dyn Write>, line: &str, typed: bool) -> bool {
     let why = match stdin {
         Some(_) if app.closed => "chela is not running; prompt not sent".to_string(),
         // `chela --interactive` reads ONE prompt per line: newlines are flattened.
@@ -2040,7 +2058,34 @@ fn send_line(app: &mut App, stdin: Option<&mut dyn Write>, line: &str) -> bool {
                 wire::frame_for(line, &app.live.skills, announced(&app.live)).and_then(|frame| {
                     let text = (frame["type"] == "steer")
                         .then(|| frame["text"].as_str().unwrap().to_owned());
+                    let starts_turn = frame["type"] == "prompt" || frame["name"] == "retry";
+                    let compact = frame["name"] == "compact";
+                    let model = frame["type"] == "set_model";
+                    let framed_work = starts_turn || text.is_some() || frame["type"] == "command";
                     let id = wire.send(w, frame)?;
+                    let seq = wire.last_number();
+                    // Steers and controls keep their submit-time rows.
+                    let immediate = !framed_work || text.is_some();
+                    if (framed_work || model) && (app.live.input_events || !app.live.started) {
+                        let echoed =
+                            immediate || !app.live.input_events && app.awaiting_start.is_none();
+                        app.queue
+                            .sent_frame(seq, line, echoed, starts_turn, text.is_some(), model);
+                    }
+                    if typed && (!app.live.input_events || immediate) {
+                        let rows = [queue::echo_row(line), vec![]];
+                        if app.awaiting_start.is_some() {
+                            app.deferred.extend(rows.map(|row| (immediate, row)));
+                        } else {
+                            app.pending.extend(rows);
+                        }
+                    }
+                    if compact {
+                        app.live.compacts.push(id.clone());
+                    }
+                    if starts_turn || compact {
+                        app.live.busy = true;
+                    }
                     if let Some(text) = text {
                         // A steer can still be dropped after it was accepted.
                         let steers = &mut app.live.steers;
@@ -2063,12 +2108,13 @@ fn send_line(app: &mut App, stdin: Option<&mut dyn Write>, line: &str) -> bool {
                 {
                     app.live.batches.push(events::ASKED.into());
                 }
-                if app.live.input_events || app.awaiting_start.is_some() {
-                    app.queue.sent(line);
-                } else if !app.live.started {
-                    // BUX-3 #1351: kept for a late start's pairing; a cancel is never
-                    // listed (`queue::closed`).
-                    app.queue.early(line);
+                if app.wire.is_none() {
+                    if app.live.input_events || app.awaiting_start.is_some() {
+                        app.queue.sent(line);
+                    } else if !app.live.started {
+                        // Keep the text for a late start. The queue excludes STOP from close rows.
+                        app.queue.early(line);
+                    }
                 }
                 return true;
             }
@@ -2090,6 +2136,7 @@ fn send_line(app: &mut App, stdin: Option<&mut dyn Write>, line: &str) -> bool {
 
 fn close_startup_lines(app: &mut App, reason: &str) {
     for line in app.startup_lines.take().into_iter().flatten() {
+        let line = scrub::scrub(&events::sanitize(line));
         app.pending
             .push(events::closing_row(format!("not run ({reason}): {line}")));
     }
@@ -2162,45 +2209,31 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
     } else if !sent && !app.closed {
         app.input.insert(&text); // nothing echoed it: keep the draft (B16)
     } else if waiting {
-        app.deferred.extend([queue::echo_row(&text), vec![]]);
+        app.deferred
+            .extend([(false, queue::echo_row(&text)), (false, vec![])]);
     }
     Ok(())
 }
 
-/// chela#471: a line on the signed channel is echoed once written; a prompt, `/retry` and
-/// `/compact` make it busy.
-/// An unwritten one goes back to the box, but not a command this mode does not have (chela#545).
+/// An unwritten line goes back to the box, unless the child does not offer its command.
 fn submit_framed(app: &mut App, stdin: Option<&mut dyn Write>, text: &str) {
     if text.trim().is_empty() {
         return; // chela refuses an empty prompt
     }
-    if !send_line(app, stdin, text) {
+    if !send_input(app, stdin, text, true) {
         let name = text.trim().strip_prefix('/');
         let later = |name| !app.live.started && wire::may_come(name);
         let has = |name| later(name) || wire::offered(name, &app.live.commands);
         if !app.closed && name.is_none_or(has) {
             app.input.insert(text);
         }
-        return;
-    }
-    for row in [queue::echo_row(text), vec![]] {
-        legacy_row(app, row);
-    }
-    let frame = wire::frame_for(text, &app.live.skills, announced(&app.live));
-    let Ok(frame) = frame else { return };
-    let compact = frame["name"] == "compact";
-    if let Some(wire) = app.wire.as_ref().filter(|_| compact) {
-        app.live.compacts.push(wire.last_id());
-    }
-    if frame["type"] == "prompt" || compact || frame["name"] == "retry" {
-        app.live.busy = true;
     }
 }
 
 /// An older chela's row for a sent line: shown now, or with the echo it waits for.
-fn legacy_row(app: &mut App, row: events::Logical) {
+fn legacy_row(app: &mut App, row: events::Logical, keep: bool) {
     if app.awaiting_start.is_some() {
-        app.deferred.push(row);
+        app.deferred.push((keep, row));
     } else {
         app.pending.push(row);
     }
@@ -2209,8 +2242,12 @@ fn legacy_row(app: &mut App, row: events::Logical) {
 /// esc / first ctrl+c while busy: `STOP` cancels the running turn; chela keeps the
 /// queue (B3). An older chela reads `STOP` the same way (#836).
 fn cancel(app: &mut App, stdin: Option<&mut dyn Write>) {
-    if send_line(app, stdin, "STOP") && !app.live.input_events {
-        legacy_row(app, queue::note("cancel requested".into()));
+    if send_line(app, stdin, "STOP") && (!app.live.input_events || app.wire.is_some()) {
+        legacy_row(
+            app,
+            queue::note("cancel requested".into()),
+            app.wire.is_some(),
+        );
     }
 }
 
@@ -2231,13 +2268,14 @@ fn steer(app: &mut App, stdin: Option<&mut dyn Write>) {
     let sent = send_line(app, stdin, &format!("/steer {text}"));
     if !sent {
         app.input.insert(&text);
-    } else if !app.live.input_events {
+    } else if !app.live.input_events || app.wire.is_some() {
         legacy_row(
             app,
             queue::note(format!(
                 "steer: {}",
                 queue::shorten(scrub::scrub(&events::sanitize(text)).trim().to_string())
             )),
+            app.wire.is_some(),
         );
     }
 }
@@ -12561,7 +12599,9 @@ mod wire_tests {
             app.input.take();
             app.input.insert("/");
             let skills = &app.live.skills;
-            let listed = app.slash.open("/", skills, taken(&app.wire, &app.live));
+            let listed = app
+                .slash
+                .open("/", skills, super::taken(&app.wire, &app.live));
             // #545: a bare `/model` is refused with the channel on, so the list does not offer it.
             let note = ["switch or list models", "switch to the model you name"][usize::from(on)];
             assert_eq!(listed[0].note, note);
@@ -12617,7 +12657,7 @@ mod wire_tests {
         assert!(text(&app).contains("/orchestrate") && !text(&app).contains("/compact"));
         type_line(&mut app, "/compact", &mut out);
         assert!(text(&app).contains("/compact is not available"));
-        let listed = app.slash.open("/", &[], taken(&app.wire, &app.live));
+        let listed = app.slash.open("/", &[], super::taken(&app.wire, &app.live));
         assert_eq!(listed[0].note, "switch or list models");
         assert_eq!(listed.len(), names.len() + 5);
         assert_eq!(frames(&out).len(), 3);
@@ -12966,31 +13006,328 @@ mod wire_tests {
         json!({"type": "input_received", "input_seq": n, "disposition": "steer_as_prompt", "waiting": 1})
     }
 
-    /// chela#609: chela reports its work queue to a framed client too. This screen echoes a
-    /// framed line when it is written, so a receipt must not show it again.
+    fn queue_start(app: &mut App) {
+        feed(
+            app,
+            json!({"type": "process_start", "input_events": true,
+            "skills": [{"name": "deploy"}], "commands": ["skills", "compact", "retry"]}),
+        );
+    }
+
+    fn received(n: u64, waiting: usize) -> Value {
+        json!({"type": "input_received", "input_seq": n, "disposition": "queue", "waiting": waiting})
+    }
+
+    fn taken(n: u64, kind: &str, waiting: usize) -> Value {
+        json!({"type": "input_taken", "input_seq": n, "source": "user", "kind": kind, "waiting": waiting})
+    }
+
     #[test]
     fn work_queue_receipts_do_not_echo_a_framed_line_again() {
-        let _g = events::display_test_lock();
         let (mut app, mut out) = starting();
-        feed(
-            &mut app,
-            json!({"type": "process_start", "input_events": true}),
-        );
+        queue_start(&mut app);
         type_line(&mut app, "hello there", &mut out);
-        feed(
-            &mut app,
-            json!({"type": "input_received", "input_seq": 1, "disposition": "queue", "waiting": 1}),
-        );
-        feed(
-            &mut app,
-            json!({"type": "input_taken", "input_seq": 1, "source": "user", "kind": "turn", "waiting": 0}),
-        );
-        assert_eq!(text(&app).matches("hello there").count(), 1);
+        feed(&mut app, received(1, 1));
+        assert!(!text(&app).contains("hello there"));
+        feed(&mut app, taken(1, "turn", 0));
+        feed(&mut app, taken(1, "turn", 0));
+        assert_eq!(text(&app).matches("❯ hello there").count(), 1);
         feed(&mut app, json!({"type": "turn_start", "turn": 1}));
         type_line(&mut app, "/steer go left", &mut out);
-        assert_eq!(text(&app).matches("/steer go left").count(), 1);
+        assert_eq!(text(&app).matches("❯ /steer go left").count(), 1);
         feed(&mut app, rejected("t2", "not_delivered"));
         assert!(text(&app).contains("steer dropped (not_delivered"));
+        assert_eq!(
+            text(&app)
+                .matches("not run (not_delivered): /steer go left")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn framed_queue_pairs_by_number_across_control_frames() {
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        for line in ["first work", "/stop", "/model opus"] {
+            type_line(&mut app, line, &mut out);
+        }
+        let wire = app.wire.as_mut().unwrap();
+        for kind in ["approval_answer", "plan_decision"] {
+            wire.send(&mut out, json!({"type": kind})).unwrap();
+        }
+        type_line(&mut app, "second work", &mut out);
+        feed(&mut app, received(99, 0));
+        feed(&mut app, received(6, 1));
+        feed(&mut app, received(1, 2));
+        // Some children report model switches as queued work; some only send the result.
+        feed(&mut app, received(3, 3));
+        assert_eq!(app.queue.waiting(), 3);
+        feed(&mut app, taken(3, "command", 2));
+        feed(&mut app, received(6, 8));
+        assert_eq!(app.queue.waiting(), 2);
+        feed(&mut app, taken(6, "turn", 1));
+        feed(&mut app, received(6, 8));
+        feed(&mut app, taken(6, "turn", 0));
+        feed(&mut app, taken(99, "turn", 0));
+        assert_eq!(app.queue.waiting(), 1);
+        feed(&mut app, taken(1, "turn", 0));
+        let rows = text(&app);
+        assert_eq!(rows.matches("❯ /model opus").count(), 1);
+        assert!(rows.find("❯ second work").unwrap() < rows.find("❯ first work").unwrap());
+        assert_eq!(rows.matches("❯ second work").count(), 1);
+        assert!(app.queue.closed("quit", false).is_empty());
+        type_line(&mut app, "/model sonnet", &mut out);
+        feed(
+            &mut app,
+            json!({"type": "model_switch_result", "id": "t7", "code": "switched"}),
+        );
+        assert_eq!(app.queue.unanswered(), 0);
+    }
+
+    #[test]
+    fn framed_queue_strip_counts_each_kind_and_follows_waiting() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        for line in [
+            "oldest preview",
+            "/deploy do it",
+            "/skills",
+            "/steer go left",
+        ] {
+            type_line(&mut app, line, &mut out);
+        }
+        for n in 1..=3 {
+            feed(&mut app, received(n, n as usize));
+        }
+        feed(
+            &mut app,
+            json!({"type": "input_received", "input_seq": 4,
+            "disposition": "steer_as_prompt", "waiting": 4}),
+        );
+        let row = approval_card_tests::row_containing(&mut app, 100, "queued (4)");
+        assert!(row.contains(&format!(
+            "{} queued (4): oldest preview",
+            events::glyph("⧗", "~")
+        )));
+        feed(&mut app, taken(1, "turn", 5));
+        assert!(app
+            .queue
+            .strip_text()
+            .unwrap()
+            .contains("queued (5): /deploy do it"));
+        feed(&mut app, taken(2, "turn", 2));
+        feed(&mut app, taken(3, "command", 1));
+        assert!(app
+            .queue
+            .strip_text()
+            .unwrap()
+            .ends_with("queued (1): go left"));
+        feed(&mut app, taken(4, "turn", 0));
+        assert!(app.queue.strip_text().is_none());
+        assert_eq!(text(&app).matches("❯ /steer go left").count(), 1);
+        assert!(text(&app).contains("the steer runs as a prompt"));
+    }
+
+    #[test]
+    fn framed_queue_reports_each_unrun_line_once() {
+        for reason in ["quit", "chela exited", "tui error"] {
+            let (mut app, mut out) = starting();
+            queue_start(&mut app);
+            for line in [
+                "already ran",
+                "refused by chela",
+                "still queued",
+                "no receipt yet",
+            ] {
+                type_line(&mut app, line, &mut out);
+            }
+            feed(&mut app, received(1, 1));
+            feed(&mut app, received(2, 2));
+            feed(&mut app, received(3, 3));
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Msg::Line(taken(1, "turn", 2).to_string())).unwrap();
+            for id in ["t2", "t2", "t1"] {
+                tx.send(Msg::Line(rejected(id, "not_delivered").to_string()))
+                    .unwrap();
+            }
+            let rows = match reason {
+                "quit" => {
+                    exit_drain(&mut app, &rx, 200);
+                    text(&app)
+                }
+                "chela exited" => {
+                    tx.send(Msg::Closed("child gone".into())).unwrap();
+                    drain(&mut app, &rx, 200, None);
+                    text(&app)
+                }
+                _ => error_exit_rows(&mut app, &rx).join("\n"),
+            };
+            assert_eq!(rows.matches("❯ already ran").count(), 1, "{rows}");
+            assert!(!rows
+                .lines()
+                .any(|l| l.contains("not run") && l.contains("already ran")));
+            assert_eq!(
+                rows.matches("not run (not_delivered): refused by chela")
+                    .count(),
+                1
+            );
+            for line in ["still queued", "no receipt yet"] {
+                assert_eq!(
+                    rows.matches(&format!("not run ({reason}): {line}")).count(),
+                    1,
+                    "{rows}"
+                );
+            }
+            assert!(app.queue.closed(reason, true).is_empty());
+        }
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        type_line(&mut app, "refused\tBearer example-secret-token", &mut out);
+        feed(&mut app, rejected("t1", "not_delivered"));
+        let rows = text(&app);
+        assert!(!rows.contains("example-secret-token"), "{rows}");
+        assert!(
+            rows.contains("not run (not_delivered): refused Bearer [REDACTED:auth]"),
+            "{rows}"
+        );
+        let mode = Mode::Live(Vec::new());
+        let mut app =
+            setup(&mode, Some(true), || Ok(wired().0.wire.unwrap())).app(Default::default());
+        type_line(
+            &mut app,
+            "buffered\tBearer example-secret-token",
+            &mut Vec::new(),
+        );
+        on_closed(&mut app, "child gone".into());
+        assert!(!text(&app).contains("example-secret-token"));
+        assert!(text(&app).contains("not run (chela exited): buffered Bearer [REDACTED:auth]"));
+    }
+
+    #[test]
+    fn framed_queue_busy_tracks_pending_taken_and_refused_work() {
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        type_line(&mut app, "first", &mut out);
+        assert!(app.live.busy);
+        feed(&mut app, received(1, 1));
+        feed(&mut app, taken(1, "turn", 0));
+        type_line(&mut app, "next", &mut out);
+        feed(&mut app, received(2, 1));
+        feed(&mut app, rejected("t99", "queue_full"));
+        assert!(app.live.busy);
+        feed(&mut app, json!({"type": "turn_end"}));
+        assert!(app.live.busy);
+        feed(&mut app, rejected("t2", "not_delivered"));
+        assert!(!app.live.busy);
+        type_line(&mut app, "/compact", &mut out);
+        feed(&mut app, received(3, 1));
+        feed(&mut app, taken(3, "command", 0));
+        assert!(app.live.busy);
+        feed(
+            &mut app,
+            json!({"type": "command_reply", "command": "compact"}),
+        );
+        assert!(!app.live.busy);
+        type_line(&mut app, "/retry", &mut out);
+        feed(&mut app, received(4, 1));
+        feed(&mut app, taken(4, "command", 0));
+        assert!(app.live.busy);
+        feed(&mut app, json!({"type": "error", "code": "retry_failed"}));
+        assert!(!app.live.busy);
+        for line in ["/compact", "/retry"] {
+            assert_eq!(text(&app).matches(&format!("❯ {line}")).count(), 1);
+        }
+    }
+
+    #[test]
+    fn framed_queue_merged_steers_leave_the_other_work_queued() {
+        for skipped in [false, true] {
+            let (mut app, mut out) = starting();
+            queue_start(&mut app);
+            feed(&mut app, json!({"type": "turn_start"}));
+            for (n, line) in [
+                (1, "/steer already read"),
+                (2, "/steer leftover one"),
+                (3, "/steer leftover two"),
+            ] {
+                type_line(&mut app, line, &mut out);
+                feed(
+                    &mut app,
+                    json!({"type": "input_received", "input_seq": n, "disposition": "steer", "waiting": 0}),
+                );
+            }
+            type_line(&mut app, "/steer queued separately", &mut out);
+            feed(&mut app, steer_prompt(4));
+            feed(&mut app, json!({"type": "turn_end"}));
+            feed(
+                &mut app,
+                json!({"type": "input_taken", "input_seq": 2, "source": "steer", "kind": "turn", "waiting": 1}),
+            );
+            assert!(app.live.busy && text(&app).contains("the turn ended first"));
+            if skipped {
+                for id in ["t2", "t3"] {
+                    feed(&mut app, rejected(id, "not_delivered"));
+                }
+            }
+            feed(&mut app, json!({"type": "turn_end"}));
+            assert!(app.live.busy && app.queue.waiting() == 1);
+            feed(&mut app, taken(4, "turn", 0));
+            feed(&mut app, json!({"type": "turn_end"}));
+            assert!(!app.live.busy);
+            on_closed(&mut app, "child gone".into());
+            let rows = text(&app);
+            assert_eq!(
+                rows.matches("not run (not_delivered): /steer leftover")
+                    .count(),
+                if skipped { 2 } else { 0 }
+            );
+            assert!(!rows.contains("not run (chela exited)"));
+        }
+    }
+
+    #[test]
+    fn framed_queue_startup_echo_depends_on_the_child() {
+        for after_timeout in [false, true] {
+            let (mut app, mut out) = starting();
+            app.awaiting_start = Some(Instant::now());
+            type_line(&mut app, "before start", &mut out);
+            type_line(&mut app, "/model opus", &mut out);
+            if after_timeout {
+                check_start_wait(&mut app, Instant::now() + START_WAIT);
+            }
+            feed(&mut app, json!({"type": "process_start"}));
+            feed(&mut app, received(1, 1));
+            feed(&mut app, taken(1, "turn", 0));
+            assert!(app.queue.strip_text().is_none());
+            assert_eq!(text(&app).matches("❯ before start").count(), 1);
+            assert_eq!(text(&app).matches("❯ /model opus").count(), 1);
+        }
+        let (mut app, mut out) = starting();
+        app.awaiting_start = Some(Instant::now());
+        type_line(&mut app, "echoed on timeout", &mut out);
+        check_start_wait(&mut app, Instant::now() + START_WAIT);
+        queue_start(&mut app);
+        feed(&mut app, received(1, 1));
+        assert_eq!(app.queue.waiting(), 1);
+        feed(&mut app, taken(1, "turn", 0));
+        assert_eq!(text(&app).matches("❯ echoed on timeout").count(), 1);
+
+        let mode = Mode::Live(Vec::new());
+        let mut app =
+            setup(&mode, Some(true), || Ok(wired().0.wire.unwrap())).app(Default::default());
+        type_line(&mut app, "buffered until start", &mut out);
+        assert!(!text(&app).contains("buffered until start"));
+        queue_start(&mut app);
+        send_startup_lines(&mut app, Some(&mut out)).unwrap();
+        let len = out.len();
+        send_startup_lines(&mut app, Some(&mut out)).unwrap();
+        assert_eq!(out.len(), len);
+        assert!(!text(&app).contains("buffered until start"));
+        feed(&mut app, received(1, 1));
+        feed(&mut app, taken(1, "turn", 0));
+        assert_eq!(text(&app).matches("❯ buffered until start").count(), 1);
     }
 
     #[test]

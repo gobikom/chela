@@ -171,11 +171,6 @@ impl Wire {
     pub fn last_number(&self) -> u64 {
         self.n
     }
-
-    /// The id of the last frame.
-    pub fn last_id(&self) -> String {
-        format!("t{}", self.n)
-    }
 }
 
 /// Whether a line may start with `/name`, and so whether the `/` list offers it: a skill, or a

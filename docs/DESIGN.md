@@ -744,20 +744,23 @@ resume(session_id) -> session                           # reattach from SQLite s
     leak. These events are written under the stdin reader's lock, so a client must keep draining
     stdout: one that stops reading also stops chela reading stdin, a typed `STOP` included
     (SIGINT still works). chela-tui turns them on for its child and reads stdout on its own
-    thread (`crates/chela-tui/src/queue.rs`). There each line is echoed once, when it is
-    taken, and the strip under the input box always holds the latest `waiting`. A desync is
-    resynced to `waiting` and the lines it drops are named. Esc or a first ctrl+c while busy
+    thread (`crates/chela-tui/src/queue.rs`). Queued work is echoed once, when taken;
+    framed steers and controls keep their submit-time rows. The strip follows chela's
+    `waiting`. Plain input names lines dropped by a resync; framed input keeps matching
+    lines by number even if the count differs. Esc or a first ctrl+c while busy
     sends `STOP`, a second ctrl+c within 2 s quits, alt+enter sends a one-line draft as
     `/steer`, and lines still queued when chela exits are listed as not run. Without
     `process_start.input_events` (an older chela) the TUI echoes at submit as before.
-    QUEUE-EXIT: each written line leaves by one exit whose row names it: E1 echo; E2 chela exit,
+    QUEUE-EXIT: in plain input, each written line leaves by one exit whose row names it:
+    E1 echo; E2 chela exit,
     E3 quit, E8 TUI error or panic `not run (<reason>)`, printed escaped on stderr after the
     terminal is restored; E4 `not echoed`; E5 the disposition note (a steer's only exit); E6
     `not run (<kind>)`; E7 malformed receipt `unconfirmed`; E9 drained: lines chela wrote
     before the TUI exited are applied before exit (quit or error), so none is dropped unread.
     BUX-3 #1351: a line echoed the old way while no `process_start` has come (the start wait
     timed out) keeps its text; E2, E3 and E8 list it first as `not run (<reason>)`. A late
-    start with input events pairs those lines by text, never echoing them again; a start
+    start with input events pairs those lines by number in framed chat, or by write order
+    in plain chat, never echoing them again; a start
     without input events forgets them, since which of them ran is unknown. While the start
     wait runs, the strip says `⧗ waiting for chela to start… (N)` for the lines sent so far.
     Rows wait in three places: the reader channel `rx`, the pending list and the queue. Rows
