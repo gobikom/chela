@@ -10250,69 +10250,30 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         }
     };
     let mut held_reported: Option<String> = None;
-    // chela#999 PR-1: --proactive arms the hub unless a STOP file is present.
-    let setup = wake_hub
-        .map(|hub| proactive::setup(hub, config.home().clone(), &agent_id, background, budget));
-    // chela#1041: `/proactive resume` lifts a latched hard STOP, armed or not.
-    let halt_control = setup.as_ref().map(proactive::Setup::control);
-    let (proactive, unarmed) = match setup {
-        Some(proactive::Setup::Armed(p)) => (Some(p), None),
-        Some(proactive::Setup::Unarmed(u)) => (None, Some(u)),
-        None => (None, None),
+    let proactive::Started {
+        proactive,
+        halt_control,
+        _ledger_watch,
+    } = match proactive::start(
+        wake_hub,
+        config.home(),
+        &agent_id,
+        background,
+        budget,
+        &runtime,
+        cwd.as_deref(),
+        ledger_watch_mode,
+        wake_sender,
+        &turn_running,
+        &interrupt_token,
+    ) {
+        Ok(started) => started,
+        Err((code, error)) => return fail_startup(code, error),
     };
-    let _ledger_watch = match &proactive {
-        Some(p) => {
-            // chela#43 P2-c2a: the wake thread also offers mail (its own probe).
-            if let Err(error) = proactive::spawn_wake_thread(
-                p,
-                turn_running.clone(),
-                wake_sender,
-                interrupt_token.clone(),
-                proactive::MailPoll::of(&runtime),
-            ) {
-                return fail_startup("wake_thread_spawn_failed", error);
-            }
-            // chela#43 P6-d d2: the ledger watch runs only in an armed --proactive session
-            // with the switch on (never hermetic) and a session store.
-            let store = runtime.session_store();
-            if ledger_watch_active(ledger_watch_mode) {
-                match (store, cwd.as_deref()) {
-                    (Some(store), Some(dir)) => {
-                        match proactive::spawn_ledger_watch(store, p, dir) {
-                            Ok(guard) => Some(guard),
-                            Err(error) => {
-                                elog!("[proactive] ledger watch off: {error}");
-                                None
-                            }
-                        }
-                    }
-                    (None, _) => {
-                        elog!("[proactive] ledger watch off: no session store");
-                        None
-                    }
-                    (_, None) => {
-                        elog!("[proactive] ledger watch off: cwd unreadable");
-                        None
-                    }
-                }
-            } else {
-                None
-            }
-        }
-        // Only the reader may hold a sender, so a closed channel still means EOF.
-        None => {
-            drop(wake_sender);
-            // chela#1048: a STOP file at start leaves the hub unarmed, but a hard
-            // STOP is still enforced for the whole session.
-            if let Some(u) = unarmed {
-                if let Err(error) =
-                    proactive::spawn_halt_thread(u, turn_running.clone(), interrupt_token.clone())
-                {
-                    return fail_startup("halt_thread_spawn_failed", error);
-                }
-            }
-            None
-        }
+    let mut report_wake = |report: proactive::WakeReport<'_>| match report {
+        proactive::WakeReport::Event(event) => emitter.emit_lossy(event),
+        proactive::WakeReport::Stderr(line) => chela_transport::feprintln!("{line}"),
+        proactive::WakeReport::Diagnostic(line) => elog!("{line}"),
     };
     let mut stop_reported = (chela_kernel::wake::Stop::None, false);
     let mut line = String::new();
@@ -10481,58 +10442,32 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 // chela#999 PR-1 v2: one STOP read per recv, reported before any
                 // input is consumed (enforcement is the wake thread's halt flag).
                 let stop = proactive.as_ref().map(|p| {
-                    // chela#1041: the effective level (a latched hard STOP has no path).
-                    let (stop, path, _) = p.stop_state();
-                    if proactive::stop_changed((stop, path.is_some()), &mut stop_reported)
-                        && stop != chela_kernel::wake::Stop::None
-                    {
-                        let event = proactive::stop_event(stop, path.as_deref(), &interrupt_token);
-                        if let Event::ProactiveStop { hard, path } = &event {
-                            chela_transport::feprintln!("{}", proactive::latched_line(*hard, path));
-                        }
-                        emitter.emit_lossy(&event);
-                    }
-                    stop
+                    proactive::stop_after_recv(
+                        p,
+                        &interrupt_token,
+                        &mut stop_reported,
+                        &mut report_wake,
+                    )
                 });
                 let (Ok(plain_input::PlainInput::Wake), Some(p), Some(stop)) =
                     (&input, proactive.as_ref(), stop)
                 else {
                     break input;
                 };
-                p.nudged.store(false, Ordering::SeqCst);
-                let goal = proactive::goal_gate(
-                    runtime.session_store(),
-                    runtime.goal_state(),
-                    runtime.goal().is_some(),
-                );
-                match proactive::next_after_wake(
+                match proactive::next_wake(
+                    p,
                     &input_rx,
-                    &p.hub,
-                    std::time::Instant::now(),
                     stop,
-                    &goal,
+                    &runtime,
+                    &mut held_reported,
+                    &mut report_wake,
                 ) {
-                    proactive::AfterWake::Input(next) => break Ok(next),
-                    proactive::AfterWake::Stopped => {}
-                    proactive::AfterWake::Held(reason) => {
-                        p.goal_held.store(true, Ordering::SeqCst);
-                        if proactive::held_changed(Some(&reason), &mut held_reported) {
-                            chela_transport::feprintln!("[proactive] wakes held: {reason}");
-                            emitter.emit_lossy(&Event::GoalHeld { reason });
-                        }
+                    proactive::Wake::Input(next) => break Ok(next),
+                    proactive::Wake::Idle => {}
+                    proactive::Wake::Turn { text, source } => {
+                        wake_source = Some(source);
+                        break Ok(plain_input::PlainInput::Line(text));
                     }
-                    proactive::AfterWake::Turn(event) => {
-                        // chela#999 PR-2: charge the wake before its turn.
-                        if !wake_gate(p.budget.as_deref(), &p.hub, &emitter) {
-                            continue;
-                        }
-                        chela_transport::feprintln!("{}", proactive::announce(&event));
-                        wake_source = Some(chela_kernel::wake::source_tag(&event));
-                        break Ok(plain_input::PlainInput::Line(
-                            chela_kernel::wake::render_with(&event, true),
-                        ));
-                    }
-                    proactive::AfterWake::Nothing => {}
                 }
             };
             // chela#1349: the turn ended between the reader's `/exit` and this recv — a
@@ -13862,21 +13797,6 @@ fn agent_done_view(
     }
 }
 
-/// chela#1059 item 9b: the wake arm's one decision — charge, emit the note, and say
-/// whether the turn may run. Extracted from the REPL loop so the refusing path is
-/// testable; behaviour is unchanged.
-fn wake_gate(
-    budget: Option<&chela_tools::budget::ProactiveBudget>,
-    hub: &chela_kernel::wake::WakeHub,
-    emitter: &StreamEmitter,
-) -> bool {
-    let (go, note) = proactive::charge_wake(budget, hub);
-    if let Some(note) = note {
-        emitter.emit_lossy(&note);
-    }
-    go
-}
-
 #[cfg(test)]
 mod tests {
     /// chela#65 item 6 (test 7, REPL regression): `build_skill_turn` yields the exact
@@ -14294,6 +14214,19 @@ mod tests {
     fn wake_gate_refuses_and_notes() {
         use std::sync::{Arc, Mutex};
 
+        fn wake_gate(
+            budget: Option<&chela_tools::budget::ProactiveBudget>,
+            hub: &chela_kernel::wake::WakeHub,
+            emitter: &chela_transport::StreamEmitter,
+        ) -> bool {
+            super::proactive::wake_gate(budget, hub, &mut |report| match report {
+                super::proactive::WakeReport::Event(event) => emitter.emit_lossy(event),
+                super::proactive::WakeReport::Diagnostic(line) => elog!("{line}"),
+                #[cfg(unix)]
+                super::proactive::WakeReport::Stderr(line) => panic!("unexpected stderr: {line}"),
+            })
+        }
+
         struct Sink(Arc<Mutex<Vec<u8>>>);
         impl std::io::Write for Sink {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -14314,7 +14247,7 @@ mod tests {
             max_wakes: 0,
             ..Default::default()
         });
-        assert!(!super::wake_gate(Some(&budget), &hub, &emitter));
+        assert!(!wake_gate(Some(&budget), &hub, &emitter));
         assert!(!hub.armed(), "a refused wake disarms the hub");
         let written = String::from_utf8(out.lock().expect("lock").clone()).expect("utf8");
         assert!(written.contains("budget_exhausted"), "{written}");
@@ -14332,11 +14265,7 @@ mod tests {
         });
         let charged_hub = chela_kernel::wake::WakeHub::new(chela_kernel::wake::MIN_WAKE_GAP);
         charged_hub.arm();
-        assert!(super::wake_gate(
-            Some(&charged),
-            &charged_hub,
-            &charged_emitter
-        ));
+        assert!(wake_gate(Some(&charged), &charged_hub, &charged_emitter));
         let charged_written =
             String::from_utf8(charged_out.lock().expect("lock").clone()).expect("utf8");
         let charges: Vec<serde_json::Value> = charged_written
@@ -14353,7 +14282,7 @@ mod tests {
         let free = Arc::new(Mutex::new(Vec::new()));
         let free_emitter =
             chela_transport::StreamEmitter::new(Box::new(Sink(Arc::clone(&free))), "test-agent");
-        assert!(super::wake_gate(None, &hub, &free_emitter));
+        assert!(wake_gate(None, &hub, &free_emitter));
         assert!(free.lock().expect("lock").is_empty());
     }
 
@@ -20140,10 +20069,16 @@ mod tests {
         assert_eq!(prod.matches("forced exit may leave").count(), 0);
         assert_eq!(prod.matches("proactive::repl_command(").count(), 1);
         assert_eq!(prod.matches("proactive::command(").count(), 0);
-        assert_eq!(prod.matches("proactive::latched_line(").count(), 1);
-        assert_eq!(prod.matches("p.stop_state()").count(), 1);
+        let wake = include_str!("proactive.rs")
+            .split(TESTS_MOD)
+            .next()
+            .expect("proactive test mod exists");
+        assert_eq!(prod.matches("proactive::stop_after_recv(").count(), 1);
+        assert_eq!(wake.matches("&latched_line(*hard, path)").count(), 1);
+        assert_eq!(wake.matches("p.stop_state()").count(), 1);
         assert_eq!(prod.matches("proactive::stop_state(").count(), 0);
-        assert_eq!(prod.matches("proactive::Setup::control").count(), 1);
+        assert_eq!(prod.matches("proactive::start(").count(), 1);
+        assert_eq!(wake.matches(".map(Setup::control)").count(), 1);
     }
 
     /// chela#1078 M4: the hint row is redrawn after `/compact` and at every turn end

@@ -358,6 +358,96 @@ pub(crate) fn setup(
     })
 }
 
+#[cfg(unix)]
+pub(crate) struct Started {
+    pub(crate) proactive: Option<Proactive>,
+    pub(crate) halt_control: Option<HaltControl>,
+    pub(crate) _ledger_watch: Option<LedgerWatch>,
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start<C, T>(
+    wake_hub: Option<Arc<WakeHub>>,
+    home: &Path,
+    agent_id: &str,
+    background: Option<Arc<Background>>,
+    budget: Option<Arc<ProactiveBudget>>,
+    runtime: &ConversationRuntime<C, T>,
+    cwd: Option<&Path>,
+    ledger_watch_mode: chela_kernel::config::LedgerWatchMode,
+    wake_sender: Sender<PlainInput>,
+    turn_running: &Arc<AtomicBool>,
+    interrupt_token: &CancellationToken,
+) -> Result<Started, (&'static str, String)>
+where
+    C: chela_kernel::ApiClient,
+    T: chela_kernel::ToolExecutor + chela_kernel::SkillPreparer,
+{
+    // chela#999 PR-1: --proactive arms the hub unless a STOP file is present.
+    let setup = wake_hub.map(|hub| setup(hub, home.to_path_buf(), agent_id, background, budget));
+    // chela#1041: `/proactive resume` lifts a latched hard STOP, armed or not.
+    let halt_control = setup.as_ref().map(Setup::control);
+    let (proactive, unarmed) = match setup {
+        Some(Setup::Armed(p)) => (Some(p), None),
+        Some(Setup::Unarmed(u)) => (None, Some(u)),
+        None => (None, None),
+    };
+    let _ledger_watch = match &proactive {
+        Some(p) => {
+            // chela#43 P2-c2a: the wake thread also offers mail (its own probe).
+            spawn_wake_thread(
+                p,
+                turn_running.clone(),
+                wake_sender,
+                interrupt_token.clone(),
+                MailPoll::of(runtime),
+            )
+            .map_err(|error| ("wake_thread_spawn_failed", error))?;
+            // chela#43 P6-d d2: the ledger watch runs only in an armed --proactive session
+            // with the switch on (never hermetic) and a session store.
+            let store = runtime.session_store();
+            if crate::ledger_watch_active(ledger_watch_mode) {
+                match (store, cwd) {
+                    (Some(store), Some(dir)) => match spawn_ledger_watch(store, p, dir) {
+                        Ok(guard) => Some(guard),
+                        Err(error) => {
+                            elog!("[proactive] ledger watch off: {error}");
+                            None
+                        }
+                    },
+                    (None, _) => {
+                        elog!("[proactive] ledger watch off: no session store");
+                        None
+                    }
+                    (_, None) => {
+                        elog!("[proactive] ledger watch off: cwd unreadable");
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        }
+        // Only the reader may hold a sender, so a closed channel still means EOF.
+        None => {
+            drop(wake_sender);
+            // chela#1048: a STOP file at start leaves the hub unarmed, but a hard
+            // STOP is still enforced for the whole session.
+            if let Some(u) = unarmed {
+                spawn_halt_thread(u, turn_running.clone(), interrupt_token.clone())
+                    .map_err(|error| ("halt_thread_spawn_failed", error))?;
+            }
+            None
+        }
+    };
+    Ok(Started {
+        proactive,
+        halt_control,
+        _ledger_watch,
+    })
+}
+
 /// chela#1041: the hard STOP latch. Raised by any poll that reads `hard`; lowered ONLY by
 /// [`HaltLatch::resume`] (the operator's `/proactive resume`). Removing or lowering the file,
 /// or a read error, never lowers it (Invariant HARD-STOP-LATCH).
@@ -1092,6 +1182,107 @@ fn halt_tick(
     );
 }
 
+#[cfg(unix)]
+pub(crate) enum Wake {
+    Input(PlainInput),
+    Idle,
+    Turn { text: String, source: String },
+}
+
+#[cfg(any(unix, test))]
+pub(crate) enum WakeReport<'a> {
+    Event(&'a Event),
+    #[cfg(unix)]
+    Stderr(&'a str),
+    /// Unlike ordinary stderr lines, a budget diagnostic is best-effort on write failure.
+    Diagnostic(&'a str),
+}
+
+/// Read and report STOP after each receive, even if that receive was not a wake nudge.
+#[cfg(unix)]
+pub(crate) fn stop_after_recv(
+    p: &Proactive,
+    token: &CancellationToken,
+    reported: &mut (Stop, bool),
+    report: &mut dyn FnMut(WakeReport<'_>),
+) -> Stop {
+    // chela#1041: the effective level (a latched hard STOP has no path).
+    let (stop, path, _) = p.stop_state();
+    if stop_changed((stop, path.is_some()), reported) && stop != Stop::None {
+        let event = stop_event(stop, path.as_deref(), token);
+        if let Event::ProactiveStop { hard, path } = &event {
+            report(WakeReport::Stderr(&latched_line(*hard, path)));
+        }
+        report(WakeReport::Event(&event));
+    }
+    stop
+}
+
+/// Resolve a wake nudge using the effective STOP level sampled by the caller.
+#[cfg(unix)]
+pub(crate) fn next_wake<C, T>(
+    p: &Proactive,
+    input_rx: &Receiver<PlainInput>,
+    stop: Stop,
+    runtime: &ConversationRuntime<C, T>,
+    held_reported: &mut Option<String>,
+    report: &mut dyn FnMut(WakeReport<'_>),
+) -> Wake
+where
+    C: chela_kernel::ApiClient,
+    T: chela_kernel::ToolExecutor + chela_kernel::SkillPreparer,
+{
+    p.nudged.store(false, Ordering::SeqCst);
+    let goal = goal_gate(
+        runtime.session_store(),
+        runtime.goal_state(),
+        runtime.goal().is_some(),
+    );
+    match next_after_wake(input_rx, &p.hub, Instant::now(), stop, &goal) {
+        AfterWake::Input(next) => Wake::Input(next),
+        AfterWake::Stopped | AfterWake::Nothing => Wake::Idle,
+        AfterWake::Held(reason) => {
+            p.goal_held.store(true, Ordering::SeqCst);
+            if held_changed(Some(&reason), held_reported) {
+                report(WakeReport::Stderr(&format!(
+                    "[proactive] wakes held: {reason}"
+                )));
+                report(WakeReport::Event(&Event::GoalHeld { reason }));
+            }
+            Wake::Idle
+        }
+        AfterWake::Turn(event) => {
+            // chela#999 PR-2: charge the wake before its turn.
+            if !wake_gate(p.budget.as_deref(), &p.hub, report) {
+                return Wake::Idle;
+            }
+            report(WakeReport::Stderr(&announce(&event)));
+            let source = wake::source_tag(&event);
+            Wake::Turn {
+                text: wake::render_with(&event, true),
+                source,
+            }
+        }
+    }
+}
+
+/// chela#1059 item 9b: the wake arm's one decision — charge, emit the note, and say
+/// whether the turn may run. Extracted from the REPL loop so the refusing path is
+/// testable; behaviour is unchanged.
+#[cfg(any(unix, test))]
+pub(crate) fn wake_gate(
+    budget: Option<&ProactiveBudget>,
+    hub: &WakeHub,
+    report: &mut dyn FnMut(WakeReport<'_>),
+) -> bool {
+    let (go, note) =
+        charge_wake_with_report(budget, hub, |line| report(WakeReport::Diagnostic(line)));
+    if let Some(note) = note {
+        report(WakeReport::Event(&note));
+    }
+    go
+}
+
 /// What the REPL does with a `Wake` nudge.
 pub(crate) enum AfterWake {
     /// A queued input runs first (B3, B30); the wake stays in the hub.
@@ -1342,8 +1533,14 @@ where
 /// broken pipe loses this stream line but marks delivery failed (the process then exits
 /// Internal); the elog line below and the `proactive_state` row are the durable record.
 pub(crate) fn on_budget_exhausted(reason: &str, hub: Option<&WakeHub>) -> Event {
+    budget_exhausted(reason, hub, |line| elog!("{line}"))
+}
+
+fn budget_exhausted(reason: &str, hub: Option<&WakeHub>, report: impl FnOnce(&str)) -> Event {
     let reason = chela_transport::scrub::scrub_one_line(reason);
-    elog!("[proactive] budget exhausted ({reason}): no new wakes or agents this session");
+    report(&format!(
+        "[proactive] budget exhausted ({reason}): no new wakes or agents this session"
+    ));
     if let Some(hub) = hub {
         hub.disarm();
         hub.clear();
@@ -1355,9 +1552,11 @@ pub(crate) fn on_budget_exhausted(reason: &str, hub: Option<&WakeHub>) -> Event 
 /// `.1` is the event to emit (a charge, or the first exhaustion). No budget: free.
 /// chela#1074: a refusal whose close was already reported (at restore) emits nothing but still
 /// disarms the hub.
-pub(crate) fn charge_wake(
+#[cfg(any(unix, test))]
+fn charge_wake_with_report(
     budget: Option<&ProactiveBudget>,
     hub: &WakeHub,
+    report: impl FnOnce(&str),
 ) -> (bool, Option<Event>) {
     let Some(budget) = budget else {
         return (true, None);
@@ -1372,9 +1571,10 @@ pub(crate) fn charge_wake(
                 max: budget.limits().max_wakes,
             }),
         ),
-        Err(refusal) if refusal.first => {
-            (false, Some(on_budget_exhausted(&refusal.reason, Some(hub))))
-        }
+        Err(refusal) if refusal.first => (
+            false,
+            Some(budget_exhausted(&refusal.reason, Some(hub), report)),
+        ),
         // chela#1074: a close already reported (at restore) still stops further wakes.
         Err(_) => {
             hub.disarm();
@@ -1548,6 +1748,10 @@ mod tests {
     use super::*;
     use chela_context::store::StoreError;
     use std::sync::mpsc;
+
+    fn charge_wake(budget: Option<&ProactiveBudget>, hub: &WakeHub) -> (bool, Option<Event>) {
+        charge_wake_with_report(budget, hub, |line| elog!("{line}"))
+    }
 
     fn proactive(home: &Path, background: Option<Arc<Background>>) -> Proactive {
         let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
@@ -1731,9 +1935,14 @@ mod tests {
         let prod = src.split("#[cfg(test)]").next().unwrap();
         let start = prod.find("pub(crate) fn on_budget_exhausted(").expect("fn");
         let body = &prod[start..start + prod[start..].find("\n}\n").expect("fn end")];
+        assert_eq!(body.matches(r#"|line| elog!("{line}")"#).count(), 1);
+        let start = prod.find("\nfn budget_exhausted(").expect("fn");
+        let body = &prod[start + 1..start + prod[start..].find("\n}\n").expect("fn end")];
         assert_eq!(
-            body.matches(r#"elog!("[proactive] budget exhausted ({reason}): no new wakes or agents this session");"#)
-                .count(),
+            body.matches(
+                r#""[proactive] budget exhausted ({reason}): no new wakes or agents this session""#
+            )
+            .count(),
             1
         );
     }
@@ -3051,6 +3260,216 @@ mod tests {
         hub.arm();
         let _ = hub.offer(WakeSource::BackgroundDone);
         (hub, Instant::now())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_after_recv_reports_changes() {
+        let home = tempfile::tempdir().expect("tmp");
+        let p = proactive(home.path(), None);
+        let token = CancellationToken::new();
+        // Returning to None changes the recorded state but must not report a STOP.
+        let mut reported = (Stop::Soft, true);
+        for (stop, text) in [(Stop::None, ""), (Stop::Soft, "soft"), (Stop::Hard, "hard")] {
+            let hard = stop == Stop::Hard;
+            let expected = if stop == Stop::None {
+                vec![]
+            } else {
+                let path = write_stop(home.path(), "STOP-a", text);
+                vec![
+                    format!(
+                        "stderr: {}",
+                        latched_line(hard, &path.display().to_string())
+                    ),
+                    format!("stop: {hard} {}", path.display()),
+                ]
+            };
+            for expected in [expected, vec![]] {
+                let mut reports = Vec::new();
+                let actual = stop_after_recv(&p, &token, &mut reported, &mut |report| {
+                    reports.push(match report {
+                        WakeReport::Stderr(line) => format!("stderr: {line}"),
+                        WakeReport::Event(Event::ProactiveStop { hard, path }) => {
+                            format!("stop: {hard} {path}")
+                        }
+                        _ => panic!("{stop:?}: unexpected report"),
+                    });
+                });
+                assert_eq!(actual, stop);
+                assert_eq!(reports, expected, "{stop:?}: reports in order");
+                assert_eq!(token.is_cancelled(), hard, "{stop:?}: token cancellation");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn next_wake_table() {
+        let cases = [
+            ("human line waiting", Stop::Soft, None, 0, None),
+            ("soft STOP", Stop::Soft, None, 0, None),
+            ("goal absent", Stop::None, None, 0, Some("no session goal")),
+            (
+                "goal paused",
+                Stop::None,
+                Some("blocked: paused"),
+                0,
+                Some("goal is blocked: paused"),
+            ),
+            (
+                "goal done",
+                Stop::None,
+                Some("done"),
+                0,
+                Some("goal is done"),
+            ),
+            ("budget used up", Stop::None, Some("active"), 0, None),
+            ("wake ready", Stop::None, Some("active"), 2, None),
+        ];
+        for (name, stop, status, max_wakes, hold) in cases {
+            let dir = tempfile::tempdir().expect("tmp");
+            let runtime = ConversationRuntime::new(
+                chela_context::Session::new(),
+                NoApi,
+                chela_kernel::StaticToolExecutor::new(),
+                chela_kernel::PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            )
+            .with_session_store(goal_store(dir.path(), status));
+            let (hub, now) = pending_hub();
+            let mut p = proactive(dir.path(), None);
+            p.hub = Arc::new(hub);
+            p.nudged.store(true, Ordering::SeqCst);
+            p.budget = Some(Arc::new(ProactiveBudget::new(
+                chela_tools::budget::Limits {
+                    max_wakes,
+                    ..Default::default()
+                },
+            )));
+            let (tx, rx) = mpsc::channel();
+            if name == "human line waiting" {
+                tx.send(PlainInput::Line("human".into())).unwrap();
+            }
+            let mut held_reported = None;
+            let mut reports = Vec::new();
+            let result = next_wake(&p, &rx, stop, &runtime, &mut held_reported, &mut |report| {
+                reports.push(match report {
+                    WakeReport::Stderr(line) => format!("stderr: {line}"),
+                    WakeReport::Diagnostic(line) => format!("diagnostic: {line}"),
+                    WakeReport::Event(Event::GoalHeld { reason }) => format!("held: {reason}"),
+                    WakeReport::Event(Event::BudgetExhausted { reason }) => {
+                        format!("exhausted: {reason}")
+                    }
+                    WakeReport::Event(Event::BudgetCharge {
+                        kind, spent, max, ..
+                    }) => {
+                        format!("charge: {kind} {spent}/{max}")
+                    }
+                    WakeReport::Event(_) => panic!("{name}: unexpected event"),
+                });
+            });
+            match (name, result) {
+                ("human line waiting", Wake::Input(PlainInput::Line(text))) => {
+                    assert_eq!(text, "human")
+                }
+                ("wake ready", Wake::Turn { text, source }) => {
+                    assert_eq!(source, "background_done");
+                    assert_eq!(
+                        text,
+                        format!(
+                            "[chela wake] 1 event(s): background agent finished\n{}",
+                            wake::SELF_CHECK
+                        )
+                    );
+                }
+                ("human line waiting" | "wake ready", _) => {
+                    panic!("{name}: expected input or turn, respectively")
+                }
+                (_, Wake::Idle) => {}
+                _ => panic!("{name}: expected idle"),
+            }
+            let expected: Vec<String> = match (name, hold) {
+                (_, Some(reason)) => vec![format!("stderr: [proactive] wakes held: {reason}"), format!("held: {reason}")],
+                ("budget used up", _) => vec![
+                    "diagnostic: [proactive] budget exhausted (max_wakes 0 reached): no new wakes or agents this session".into(),
+                    "exhausted: max_wakes 0 reached".into(),
+                ],
+                ("wake ready", _) => vec!["charge: wake 1/2".into(), "stderr: [wake] background agent finished".into()],
+                _ => vec![],
+            };
+            assert_eq!(reports, expected, "{name}: reports in order");
+            assert_eq!(held_reported.as_deref(), hold, "{name}: hold reason");
+            assert_eq!(
+                p.goal_held.load(Ordering::SeqCst),
+                hold.is_some(),
+                "{name}: hold flag"
+            );
+            assert!(!p.nudged.load(Ordering::SeqCst), "{name}: nudge cleared");
+            assert_eq!(p.hub.armed(), name != "budget used up", "{name}: hub armed");
+            assert_eq!(
+                p.hub.ready(now),
+                !matches!(name, "budget used up" | "wake ready"),
+                "{name}: pending wake"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn next_wake_reports_held_once_per_reason() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let runtime = ConversationRuntime::new(
+            chela_context::Session::new(),
+            NoApi,
+            chela_kernel::StaticToolExecutor::new(),
+            chela_kernel::PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_session_store(goal_store(dir.path(), Some("blocked: paused")));
+        let (hub, now) = pending_hub();
+        let mut p = proactive(dir.path(), None);
+        p.hub = Arc::new(hub);
+        let (_tx, rx) = mpsc::channel();
+        let mut held_reported = None;
+        for (reason, changed) in [
+            ("goal is blocked: paused", true),
+            ("goal is blocked: paused", false),
+            ("goal is done", true),
+        ] {
+            if reason == "goal is done" {
+                // Change the stored reason without replacing the runtime or its report state.
+                rusqlite::Connection::open(dir.path().join("sessions.db"))
+                    .expect("db")
+                    .execute("UPDATE goals SET status = 'done'", [])
+                    .expect("status");
+            }
+            let mut reports = Vec::new();
+            let result = next_wake(
+                &p,
+                &rx,
+                Stop::None,
+                &runtime,
+                &mut held_reported,
+                &mut |report| {
+                    reports.push(match report {
+                        WakeReport::Stderr(line) => format!("stderr: {line}"),
+                        WakeReport::Event(Event::GoalHeld { reason }) => format!("held: {reason}"),
+                        _ => panic!("{reason}: unexpected report"),
+                    });
+                },
+            );
+            let expected = if changed {
+                vec![
+                    format!("stderr: [proactive] wakes held: {reason}"),
+                    format!("held: {reason}"),
+                ]
+            } else {
+                vec![]
+            };
+            assert!(matches!(result, Wake::Idle), "{reason}: expected idle");
+            assert_eq!(reports, expected, "{reason}: reports in order");
+            assert!(p.hub.ready(now), "{reason}: pending wake");
+        }
     }
 
     /// T10 (G1, AC1): an active goal lets the wake run.
