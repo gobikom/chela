@@ -10711,17 +10711,27 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         }
         // chela#999 PR-5: `/proposals` exists only in an --unattended session.
         if let (Some(u), Some(arg)) = (&unattended, proposals::proposals_arg(trimmed)) {
+            // As `/compact`: an earlier stop does not end the approved action, a new one does,
+            // and a dead signal thread ends the chat before a proposal is used up.
+            interrupt_token.reset();
+            let turn_guard = interactive_signals::TurnGuard::begin(&turn_running);
+            let busy_echo = plain_input::BusyEcho::begin();
+            if signal_thread.is_dead() {
+                drop(busy_echo);
+                drop(turn_guard);
+                on_signal_thread_dead(&text_renderer);
+                end_reason = Some(EndReason::SignalThreadDead);
+                final_code = ExitCode::Internal;
+                break;
+            }
             let run = |id, tool: &str, input: &str| {
-                // As a turn: an earlier stop does not end this action, a new one does.
-                interrupt_token.reset();
-                let _running = interactive_signals::TurnGuard::begin(&turn_running);
-                if signal_thread.is_dead() {
-                    interrupt_token.cancel(); // the reset wiped its cancel
-                }
                 proposals::Unattended::replay(&mut runtime, id, tool, input, halt_control.as_ref())
             };
             let redact = |t: &str| secret_redactor.redact(t);
-            chela_transport::feprintln!("{}", proposals::command(arg, u, run, redact));
+            let reply = proposals::command(arg, u, run, redact);
+            drop(busy_echo);
+            drop(turn_guard);
+            chela_transport::feprintln!("{reply}");
             if let Some(ref renderer) = text_renderer {
                 lock_renderer(renderer).render_prompt_block();
             }
