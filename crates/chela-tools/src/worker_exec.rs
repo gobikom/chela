@@ -365,9 +365,8 @@ fn read_session_id(path: &Path) -> Result<String, &'static str> {
     String::from_utf8(buf).map_err(|_| "bad-session-id")
 }
 
-/// One poll of the leader through its owner: a leader that has exited but is unreaped gets the
-/// group SIGKILL first (the zombie still pins the group id), then is reaped, so no signal
-/// follows the reap. `Err` with ECHILD once something else reaped it.
+/// After leader exit, SIGKILL only if members remain or inspection is unavailable. Reap only
+/// once the group is gone or inspection times out; return ECHILD if already reaped elsewhere.
 fn poll_exit(owner: &ReapOwner) -> std::io::Result<Option<ExitStatus>> {
     owner.poll_reap(|| {
         #[cfg(test)]
@@ -903,6 +902,33 @@ mod tests {
     use chela_kernel::worker::{DispatchId, InstantClock};
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn poll_exit_keeps_the_leader_pinned_while_killing_live_members() {
+        use crate::subagent::reap::{tests::exited_leader_with_live_member, LeaderState};
+        use chela_policy::process_registry::{group_state, recorded_signals_for_tests, GroupState};
+
+        let (owner, _guard, _input) = exited_leader_with_live_member();
+        let pgid = owner.pid() as i32;
+        assert!(
+            poll_exit(&owner).unwrap().is_none(),
+            "reaped on the first poll"
+        );
+        assert_eq!(owner.state(), LeaderState::Live);
+        assert_eq!(recorded_signals_for_tests(pgid), [libc::SIGKILL]);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = poll_exit(&owner).unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "the leader was not reaped");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(status.code(), Some(7));
+        assert_eq!(group_state(pgid), GroupState::Gone);
+    }
 
     /// A normal finish keeps the leader pinned until the reap and needs no grace poll.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
