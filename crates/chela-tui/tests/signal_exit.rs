@@ -137,6 +137,7 @@ impl Tui {
     }
 
     /// `wrote`, also for a word that a row ended in: the escape codes between are left out.
+    #[cfg(target_os = "macos")]
     fn wrote_wrapped(&self, text: &str) -> bool {
         let seen = self.seen.lock().unwrap();
         let all = String::from_utf8_lossy(&seen.0).into_owned();
