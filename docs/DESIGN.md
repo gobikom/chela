@@ -1192,16 +1192,21 @@ resume(session_id) -> session                           # reattach from SQLite s
     with `--allow-set-model` too): `command {name, args}` is a work frame, acked at once and run
     between turns in arrival order with prompts, as the plain REPL runs a typed line. `name` is
     one of `process_start.commands` (`status`, `bg`, `skills`, `model`, `tasks`, `orchestrate`,
-    `goal`, `compact`, `retry`) and `args` a string of at most 4096 bytes in one line (no line
-    break and no control character but a tab); for `model` it is empty or `--list` (a name goes through `set_model`), for `retry` empty. Any other
-    `name` or `args` is `malformed`; other extra keys are ignored. Both loops call the same functions, so the refusals are the same
+    `goal`, `compact`, `retry`, plus `proactive` with `--proactive` and `proposals` with
+    `--unattended`) and `args` a string of at most 4096 bytes in one line (no line
+    break and no control character but a tab); for `model` it is empty or `--list` (a name goes through `set_model`), for `retry` empty. Unknown names or invalid
+    `args` are `malformed`. A framed `proactive` or `proposals` command without its flag gets
+    `command_reply` with code `unavailable`; other extra keys are ignored. Both loops call the same functions, so the refusals are the same
     (`tasks` and `orchestrate` in a session with CLI restrictions, such as `--sandbox` or
     `--policy`; a sandbox set only as `sandbox.preset` in `config.json` is not one, as in the
     plain REPL: the workers of a batch that `orchestrate` starts then run commands without asking through this session's
     approvals, also when the session itself asks before every command), and the answer is redacted `command_reply` events. They go to the client and never into the conversation. Only the
     reader makes a frame, from a line of stdin, or of the input spool with `--session-dir`, whose
-    MAC it verified: model text and tool output
-    cannot run a command. A `tasks` command holds the next turn for up to about 34 s, while the
+    MAC it verified: model text, tool output and wake text cannot run a command. In a
+    proactive approval session over stdin, wake turns use the plain loop's wake gate after
+    queued frames have run. A wake opens normal steering but does not update `/retry` or
+    the human idle clock. A signed `proposals approve` runs with interrupts enabled.
+    A `tasks` command holds the next turn for up to about 34 s, while the
     reader goes on. A client sends the frame only when `commands` lists the name.
     `goal` and `compact` answer with one `command_reply` each, which has a `code`: `ok`, `refused`
     (the goal was not changed), `failed` (also a goal that cannot be stored), `nothing_to_compact`, `interrupted` or `blocked` (a PreCompact

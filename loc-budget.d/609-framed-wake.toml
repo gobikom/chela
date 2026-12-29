@@ -1,0 +1,6 @@
+# Refs chela#609 (P6a-2, loc_bump): wake turns, /proactive and /proposals in the framed
+# approval session. Production LOC from scripts/loc-count.py: chela 31451 to 31711,
+# chela-transport 12602 to 12623; sum of caps 150002 to 150282.
+[budgets]
+chela = 259
+chela-transport = 21

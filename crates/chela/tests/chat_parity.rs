@@ -278,7 +278,7 @@ const ROWS: &[Row] = &[
         plain: Seen::WaitsForNextPrompt,
         framed: Seen::WaitsForNextPrompt,
     },
-    // ... only `--proactive` with a goal does, and the framed loop refuses that flag.
+    // ... only `--proactive` with a goal does.
     Row {
         name: "same, --proactive and a goal",
         probe: Probe::Background {
@@ -286,7 +286,7 @@ const ROWS: &[Row] = &[
             proactive: true,
         },
         plain: Seen::Wakes,
-        framed: Seen::ExitsAtStart(10),
+        framed: Seen::Wakes,
     },
     Row {
         name: "--continue",
@@ -524,13 +524,15 @@ fn background(kind: Loop, after_turn: bool, proactive: bool) -> Seen {
     let mut chat = Chat::start(kind, &sandbox, &mock, args);
     if proactive {
         // A wake needs a goal to work on.
-        if let Some(code) = chat.open("/goal ship it", Evidence::Stderr("[chela] goal set")) {
-            assert!(
-                chat.has(Evidence::Stderr("--proactive needs plain --interactive")),
-                "{}",
-                chat.report()
-            );
-            return Seen::ExitsAtStart(code);
+        match kind {
+            Loop::Plain => assert_eq!(
+                chat.open("/goal ship it", Evidence::Stderr("[chela] goal set")),
+                None
+            ),
+            Loop::Framed => {
+                chat.frame(command_frame("goal", "ship it"));
+                chat.wait_evidence(Evidence::Reply("goal", "goal set"));
+            }
         }
     }
     chat.say("start a reviewer");
@@ -576,6 +578,207 @@ fn background(kind: Loop, after_turn: bool, proactive: bool) -> Seen {
     } else {
         Seen::WaitsForNextPrompt
     }
+}
+
+#[test]
+fn framed_proactive_commands_follow_the_start_flags() {
+    for (flags, proactive, proposals) in [
+        (&[][..], false, false),
+        (&["--proactive"][..], true, false),
+        (&["--proactive", "--unattended"][..], true, true),
+    ] {
+        let sandbox = Sandbox::new();
+        if proactive {
+            let path = sandbox.path("chela-home/proactive");
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("STOP"), "hard\n").unwrap();
+        }
+        let mock = Mock {
+            url: "http://127.0.0.1:1".into(),
+            bodies: Arc::default(),
+        };
+        let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, flags);
+        chat.wait_event("process_start", "");
+        let start = chat.events().remove(0);
+        for (name, enabled) in [("proactive", proactive), ("proposals", proposals)] {
+            assert_eq!(
+                start["commands"].as_array().unwrap().contains(&json!(name)),
+                enabled
+            );
+            let id = chat.frame(command_frame(name, "status"));
+            assert_eq!(chat.wait_ack(&id)["status"], "accepted");
+            chat.wait_evidence(Evidence::Reply(
+                name,
+                if !enabled {
+                    "needs --"
+                } else if name == "proactive" {
+                    "not armed"
+                } else {
+                    "usage:"
+                },
+            ));
+            let reply = chat
+                .events()
+                .into_iter()
+                .find(|e| e["type"] == "command_reply" && e["command"] == name)
+                .unwrap();
+            assert_eq!(reply["code"], if enabled { "ok" } else { "unavailable" });
+        }
+        assert!(mock.bodies().is_empty());
+        chat.finish();
+    }
+}
+
+#[test]
+fn framed_exit_stops_a_wake_in_flight() {
+    let sandbox = Sandbox::new();
+    write_agent(&sandbox);
+    let wake = Gate::default();
+    let held = wake.clone();
+    let child = Gate::default();
+    let child_reply = child.clone();
+    let mock = Mock::start(move |body, n| {
+        if !is_parent(body) {
+            child_reply.wait();
+            return Reply::text("child report");
+        }
+        if is_wake(body) {
+            held.wait();
+            return Reply::text("wake must be interrupted");
+        }
+        if n == 0 {
+            start_reviewer()
+        } else {
+            Reply::tool("done", &json!({"summary":"scheduled"}))
+        }
+    });
+    let mut chat = Chat::start(
+        Loop::Framed,
+        &sandbox,
+        &mock,
+        &["--policy", "allow-all", "--proactive"],
+    );
+    chat.frame(command_frame("goal", "ship it"));
+    chat.wait_evidence(Evidence::Reply("goal", "goal set"));
+    chat.say("start a reviewer");
+    chat.wait_turns(1);
+    child.open();
+    chat.wait("wake request", |c| {
+        c.mock.bodies().iter().any(|b| is_wake(b))
+    });
+    let id = chat.frame(json!({"type":"end"})); // the framed client's /exit
+    assert_eq!(chat.wait_ack(&id)["status"], "accepted");
+    chat.wait_event("turn_end", "interrupted");
+    chat.wait_event("process_end", "");
+    wake.open();
+    assert_eq!(
+        chat.events()
+            .iter()
+            .filter(|e| e["wake_source"].is_string())
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn framed_failed_wake_leaves_the_human_retry_target_alone() {
+    let sandbox = Sandbox::new();
+    write_agent(&sandbox);
+    let child = Gate::default();
+    let child_reply = child.clone();
+    let mock = Mock::start(move |body, _| {
+        if !is_parent(body) {
+            child_reply.wait();
+            return Reply::text("child report");
+        }
+        if is_wake(body) || last_prompt(body).contains("keep this prompt") {
+            Reply::out_of_credits()
+        } else if body.contains(r#""type":"tool_result""#) {
+            Reply::tool("done", &json!({"summary":"started"}))
+        } else {
+            start_reviewer()
+        }
+    });
+    let mut chat = Chat::start(
+        Loop::Framed,
+        &sandbox,
+        &mock,
+        &["--policy", "allow-all", "--proactive"],
+    );
+    chat.frame(command_frame("goal", "ship it"));
+    chat.wait_evidence(Evidence::Reply("goal", "goal set"));
+    chat.say("start reviewer");
+    chat.wait_turns(1);
+    chat.say("keep this prompt");
+    chat.wait_turns(2);
+    child.open();
+    chat.wait_turns(3);
+    chat.wait_event("task_start", "background_done");
+    let failed = chat
+        .events()
+        .iter()
+        .rev()
+        .find(|e| e["type"] == "turn_end")
+        .cloned();
+    assert_eq!(
+        failed.unwrap()["stop_reason"],
+        "error",
+        "the wake must fail"
+    );
+    chat.frame(command_frame("retry", ""));
+    chat.wait_turns(4);
+    let bodies = mock.bodies();
+    let replay = last_prompt(bodies.last().unwrap());
+    assert!(
+        replay.contains("keep this prompt") && !replay.contains("[chela wake]"),
+        "{replay}"
+    );
+    chat.finish();
+}
+
+#[test]
+fn framed_proposal_approval_runs_once_and_accepts_interrupt() {
+    let sandbox = Sandbox::new();
+    let mock = Mock {
+        url: "http://127.0.0.1:1".into(),
+        bodies: Arc::default(),
+    };
+    let mut chat = Chat::start(
+        Loop::Framed,
+        &sandbox,
+        &mock,
+        &["--policy", "allow-all", "--proactive", "--unattended"],
+    );
+    chat.wait_event("process_start", "");
+    chat.frame(command_frame("proposals", "list"));
+    chat.wait_evidence(Evidence::Reply("proposals", "none in this session"));
+    // Seed the real store instead of waiting a full idle timeout. The command to
+    // show and approve this proposal still traverses the authenticated reader.
+    let db = rusqlite::Connection::open(sandbox.path("chela-home/sessions.db")).unwrap();
+    let input = json!({"command":"echo ran >> replay-marker; sleep 45"}).to_string();
+    assert_eq!(
+        db.execute(
+            "INSERT INTO proposals (session_id, tool, input, reason, risk, status, created_at)
+         SELECT id, 'bash', ?1, 'test', 'test', 'open', 'test' FROM sessions",
+            [&input],
+        )
+        .unwrap(),
+        1
+    );
+    let id = db.last_insert_rowid();
+    chat.frame(command_frame("proposals", &format!("show {id}")));
+    chat.wait_evidence(Evidence::Reply("proposals", "replay-marker"));
+    chat.frame(command_frame("proposals", &format!("approve {id}")));
+    let marker = sandbox.path("ws/replay-marker");
+    chat.wait("proposal starts", |_| marker.exists());
+    let stop = chat.frame(json!({"type":"interrupt"}));
+    assert_eq!(chat.wait_ack(&stop)["status"], "accepted");
+    chat.wait_evidence(Evidence::Reply("proposals", "interrupted"));
+    chat.frame(command_frame("proposals", &format!("approve {id}")));
+    chat.wait_evidence(Evidence::Reply("proposals", "is executed"));
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "ran\n");
+    assert!(mock.bodies().is_empty());
+    chat.finish();
 }
 
 fn continue_session(kind: Loop, pick: Pick) -> Seen {
@@ -2305,6 +2508,16 @@ fn last_prompt(body: &str) -> String {
     let texts = messages.iter().rev().filter(|m| m["role"] == "user");
     let mut texts = texts.map(|m| m["content"].to_string());
     texts.next().unwrap_or_default()
+}
+
+/// The request belongs to a wake turn. The report of the background agent can follow the
+/// wake text, so every user message after the last answer counts.
+fn is_wake(body: &str) -> bool {
+    let body: Value = serde_json::from_str(body).expect("json");
+    let messages = body["messages"].as_array().expect("messages");
+    let new = messages.iter().rev().take_while(|m| m["role"] == "user");
+    new.into_iter()
+        .any(|m| m["content"].to_string().contains("[chela wake]"))
 }
 
 /// The parent offers the `agent` tool; the agent it starts does not.

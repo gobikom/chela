@@ -42,7 +42,9 @@ use chela_transport::{
 
 use crate::conversation_commands::{compact_reply, goal_code, Retry};
 use crate::orchestrate_repl::say_coded;
-use crate::{build_runtime_with_emitter, AttachOptions, CommonOptions, OutputFormat};
+use crate::{build_runtime_with_emitter, plain_input::PlainInput, proactive, proposals};
+use crate::{AttachOptions, CommonOptions, OutputFormat};
+use chela_kernel::wake::Stop;
 
 /// chela#651 P1a (L2 I2): every diagnostic in session mode is best-effort.
 /// When detached, stderr is `kernel.log` on the session's own disk; on a full
@@ -1009,8 +1011,17 @@ fn run_framed_loop(
     }
     let sandbox_default = bundle.start_facts.sandbox_default;
     let status_policy = bundle.start_facts.policy;
+    let goal_check = human_channel && bundle.wake_hub.is_some();
+    let unattended = bundle.unattended.as_ref().filter(|_| human_channel);
     if human_channel {
-        bundle.start_facts.commands = COMMAND_NAMES.to_vec();
+        bundle.start_facts.commands = COMMAND_NAMES
+            .into_iter()
+            .filter(|name| match *name {
+                "proactive" => goal_check,
+                "proposals" => unattended.is_some(),
+                _ => true,
+            })
+            .collect();
     }
     // Emitted through the BUNDLE's emitter — the one the runtime observer
     // holds — so a spool whose first line is this process_start proves the
@@ -1079,6 +1090,48 @@ fn run_framed_loop(
         Some(dir) => InputSource::Spool(dir.clone()),
         None => InputSource::Stdin,
     };
+    let (wake_sender, wake_rx) = std::sync::mpsc::channel::<PlainInput>();
+    let proactive::Started {
+        proactive,
+        halt_control,
+        _ledger_watch,
+    } = match proactive::start(
+        bundle.wake_hub.take().filter(|_| goal_check),
+        bundle.config.home(),
+        &bundle.agent_id,
+        bundle.background.clone().filter(|_| goal_check),
+        bundle.budget.clone(),
+        runtime,
+        Some(&bundle.start_cwd),
+        bundle.ledger_watch,
+        wake_sender,
+        &demux.turn_flag(),
+        &token,
+    ) {
+        Ok(started) => started,
+        Err((code, message)) => {
+            emitter.emit_lossy(&Event::Error {
+                code: code.into(),
+                fatal: true,
+                message,
+                class: None,
+            });
+            return end_session(
+                &emitter,
+                &session_dir,
+                0,
+                started,
+                FAIL_CLOSED,
+                Some(EndReason::StartupFailed),
+                (None, Some(0.0)),
+            );
+        }
+    };
+    if goal_check {
+        runtime.enable_goal_check();
+    }
+    let mut held_reported = None;
+    let mut stop_reported = (Stop::None, false);
     let reader = spawn_reader(
         source,
         ReaderContext {
@@ -1090,6 +1143,9 @@ fn run_framed_loop(
             }),
             demux: demux.clone(),
             human_channel,
+            on_human_input: unattended
+                .cloned()
+                .map(|u| -> Box<dyn Fn() + Send> { Box::new(move || u.on_line(false)) }),
             input_events,
             allow_set_model,
             approvals: approvals.clone(),
@@ -1165,6 +1221,11 @@ fn run_framed_loop(
                     continue 'session;
                 }
                 report_input_taken(&emitter, &demux, &frame, input_events);
+                if let Some(p) = &proactive {
+                    // A human turn or /goal can change why a pending wake was held.
+                    p.goal_held
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                }
                 show_batches(orchestrate_runs.poll());
                 // chela#609: `/retry` runs as a prompt, with every check a prompt goes through.
                 let retry = frame.kind == FrameKind::Command && frame.payload["name"] == "retry";
@@ -1188,7 +1249,21 @@ fn run_framed_loop(
                 };
                 // chela#651 P1c: user requests run here, between turns, never as a turn.
                 if !matches!(frame.kind, FrameKind::Prompt | FrameKind::Steer) {
-                    // The turn flag stays on for `/compact`: an interrupt stops the summariser.
+                    // Keep the turn flag on while either command is doing cancellable work.
+                    let proposals_reply = unattended
+                        .filter(|_| {
+                            frame.kind == FrameKind::Command && field("name") == "proposals"
+                        })
+                        .map(|u| {
+                            proposals::command(
+                                field("args"),
+                                u,
+                                |id, tool, input| {
+                                    proposals::Unattended::replay(runtime, id, tool, input)
+                                },
+                                |text| bundle.secret_redactor.redact(text),
+                            )
+                        });
                     let compact = (frame.kind == FrameKind::Command && field("name") == "compact")
                         .then(|| {
                             let text = Some(field("args").trim()).filter(|a| !a.is_empty());
@@ -1254,10 +1329,29 @@ fn run_framed_loop(
                                     reply("failed", "");
                                 }
                             }
+                        } else if name == "proposals" {
+                            match proposals_reply {
+                                Some(text) => reply("ok", &text),
+                                None => reply("unavailable", "/proposals needs --unattended"),
+                            }
+                        } else if name == "proactive" {
+                            match proactive::repl_command(
+                                args,
+                                proactive.as_ref(),
+                                halt_control.as_ref(),
+                                Instant::now(),
+                            ) {
+                                Some(text) => reply("ok", &text),
+                                None => reply("unavailable", "/proactive needs --proactive"),
+                            }
                         } else if name == "goal" {
                             let arg = Some(args).filter(|a| !a.is_empty());
                             let text =
                                 crate::handle_goal_command(arg, runtime, &bundle.secret_redactor);
+                            if goal_check {
+                                let head = proactive::head_for_goal(Some(&bundle.start_cwd));
+                                proactive::sync_goal_base(runtime, head.as_deref());
+                            }
                             reply(goal_code(&text, runtime), &text);
                         } else if name == "model" {
                             crate::handle_model_command(
@@ -1434,6 +1528,7 @@ fn run_framed_loop(
                     &bundle.model_for_pricing,
                     &bundle.secret_redactor,
                 ));
+                let goal = goal_check.then(|| TurnGoal::begin(runtime, &bundle.start_cwd, false));
                 demux.open_steering();
                 if retry {
                     runtime.retry_with(retry_state, true);
@@ -1442,19 +1537,11 @@ fn run_framed_loop(
                     Some(skill_context) => runtime.run_turn_with_skill(&input, &skill_context),
                     None => runtime.run_turn(input),
                 };
-                emitter.discard_deferred_task_start();
-                let dropped = demux.end_turn(|| discard_steers(&token, &result));
-                not_delivered(&*sink, &dropped);
+                close_turn(&emitter, &demux, &*sink, &token, &result);
                 ack_skipped_steer(&*sink, &frame, &result);
                 last_work = Instant::now();
-                // P1c 3b: what Edit/Write wrote but could not record, so the
-                // client can explain a later read_file refusal.
-                for note in chela_tools::take_session_notes() {
-                    emitter.emit_lossy(&Event::SessionNote {
-                        kind: note.kind.to_string(),
-                        path: note.path.display().to_string(),
-                        errno: note.errno,
-                    });
+                if let Some(goal) = goal {
+                    goal.finish(runtime, &bundle.start_cwd, &emitter, &result);
                 }
                 if terminal_chat {
                     auth_unresolved = unresolved_auth_after_turn(auth_unresolved, &result);
@@ -1463,6 +1550,51 @@ fn run_framed_loop(
                 tasks_completed += finish_turn(&emitter, &result, usage_ledger.end_turn());
                 if let Some(end) = terminal_condition(&emitter, signals, &session_dir, last_work) {
                     break 'session end;
+                }
+            }
+            let Some(p) = &proactive else { continue };
+            if !turn_may_start(&demux, &emitter, signals, &session_dir, last_work) {
+                continue;
+            }
+            if let Some(proactive::Wake::Turn { text, source }) = demux.when_idle(|| {
+                next_framed_wake(
+                    p,
+                    &wake_rx,
+                    runtime,
+                    &token,
+                    &emitter,
+                    &mut stop_reported,
+                    &mut held_reported,
+                )
+            }) {
+                let mut event = task_start_event(
+                    runtime.current_task_number(),
+                    &text,
+                    bundle.log_prompts,
+                    &bundle.model_for_pricing,
+                    &bundle.secret_redactor,
+                );
+                if let Event::TaskStart { wake_source, .. } = &mut event {
+                    *wake_source = Some(source);
+                }
+                if let Some(result) = run_wake_turn(
+                    runtime,
+                    text,
+                    event,
+                    &bundle.start_cwd,
+                    &*sink,
+                    &token,
+                    &demux,
+                    &emitter,
+                    signals,
+                    &session_dir,
+                    last_work,
+                ) {
+                    last_work = Instant::now();
+                    if terminal_chat {
+                        auth_unresolved = unresolved_auth_after_turn(auth_unresolved, &result);
+                    }
+                    tasks_completed += finish_turn(&emitter, &result, usage_ledger.end_turn());
                 }
             }
         },
@@ -1740,8 +1872,130 @@ fn begin_turn(
     false
 }
 
-/// chela#417: the `task_start` for one framed prompt, as `-p` and the plain REPL emit it
-/// (`wake_source` is `None`: a framed prompt is never a wake). No `task_end` and no
+fn next_framed_wake<
+    C: chela_kernel::ApiClient,
+    T: chela_kernel::ToolExecutor + chela_kernel::SkillPreparer,
+>(
+    proactive: &proactive::Proactive,
+    nudges: &std::sync::mpsc::Receiver<PlainInput>,
+    runtime: &chela_kernel::ConversationRuntime<C, T>,
+    token: &CancellationToken,
+    emitter: &StreamEmitter,
+    stop_reported: &mut (Stop, bool),
+    held_reported: &mut Option<String>,
+) -> proactive::Wake {
+    let nudged = nudges.try_iter().count() != 0;
+    let mut report = |report: proactive::WakeReport<'_>| {
+        if let proactive::WakeReport::Event(event) = report {
+            emitter.emit_lossy(event);
+        }
+    };
+    let stop = proactive::stop_after_recv(proactive, token, stop_reported, &mut report);
+    if !nudged {
+        return proactive::Wake::Idle;
+    }
+    let wake = proactive::next_wake(proactive, nudges, stop, runtime, held_reported, &mut report);
+    if matches!(wake, proactive::Wake::Turn { .. }) {
+        *held_reported = None;
+    }
+    wake
+}
+
+struct TurnGoal {
+    head: Option<String>,
+    was_done: bool,
+}
+
+impl TurnGoal {
+    fn begin<
+        C: chela_kernel::ApiClient,
+        T: chela_kernel::ToolExecutor + chela_kernel::SkillPreparer,
+    >(
+        runtime: &mut chela_kernel::ConversationRuntime<C, T>,
+        cwd: &Path,
+        wake: bool,
+    ) -> Self {
+        Self {
+            head: proactive::head_for_goal(Some(cwd)),
+            was_done: proactive::before_turn(runtime, wake),
+        }
+    }
+
+    fn finish<
+        C: chela_kernel::ApiClient,
+        T: chela_kernel::ToolExecutor + chela_kernel::SkillPreparer,
+    >(
+        self,
+        runtime: &mut chela_kernel::ConversationRuntime<C, T>,
+        cwd: &Path,
+        emitter: &StreamEmitter,
+        result: &Result<TurnSummary, RuntimeError>,
+    ) {
+        let failed = !matches!(result, Ok(summary) if summary.ended != TurnEnd::Interrupted);
+        if let Some(event) = proactive::after_turn(
+            runtime,
+            self.head.as_deref(),
+            self.was_done,
+            failed,
+            Some(cwd),
+        ) {
+            emitter.emit_lossy(&event);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_wake_turn<
+    C: chela_kernel::ApiClient,
+    T: chela_kernel::ToolExecutor + chela_kernel::SkillPreparer,
+>(
+    runtime: &mut chela_kernel::ConversationRuntime<C, T>,
+    text: String,
+    task_start: Event,
+    cwd: &Path,
+    sink: &dyn ReaderEventSink,
+    token: &CancellationToken,
+    demux: &Demux,
+    emitter: &StreamEmitter,
+    signals: &SignalThread,
+    session_dir: &Option<PathBuf>,
+    last_work: Instant,
+) -> Option<Result<TurnSummary, RuntimeError>> {
+    if !begin_turn(token, demux, emitter, signals, session_dir, last_work) {
+        return None;
+    }
+    let goal = TurnGoal::begin(runtime, cwd, true);
+    emitter.defer_task_start(task_start);
+    demux.open_steering();
+    // Wake text is model input only: no command dispatch and no retry bookkeeping.
+    let result = runtime.run_turn(text);
+    close_turn(emitter, demux, sink, token, &result);
+    goal.finish(runtime, cwd, emitter, &result);
+    Some(result)
+}
+
+fn close_turn(
+    emitter: &StreamEmitter,
+    demux: &Demux,
+    sink: &dyn ReaderEventSink,
+    token: &CancellationToken,
+    result: &Result<TurnSummary, RuntimeError>,
+) {
+    emitter.discard_deferred_task_start();
+    let dropped = demux.end_turn(|| discard_steers(token, result));
+    not_delivered(sink, &dropped);
+    // Explain writes that could not record file identity.
+    for note in chela_tools::take_session_notes() {
+        emitter.emit_lossy(&Event::SessionNote {
+            kind: note.kind.to_string(),
+            path: note.path.display().to_string(),
+            errno: note.errno,
+        });
+    }
+}
+
+/// chela#417: the `task_start` for one framed prompt, as `-p` and the plain REPL emit it.
+/// No `task_end` and no
 /// `archive_completed_task` follow in this mode: archiving writes an archive record to the
 /// session file and clears the task state and budget, which a framed session has never done
 /// per prompt, so the task number is per session (the kernel's current task number).
@@ -2974,6 +3228,248 @@ mod tests {
             final_exit_code(&gone, &None, ExitCode::Clean, None),
             ExitCode::Clean
         );
+    }
+
+    struct WakeScript(Arc<Mutex<Vec<chela_kernel::ApiRequest>>>);
+
+    impl chela_kernel::ApiClient for WakeScript {
+        fn stream(
+            &mut self,
+            request: chela_kernel::ApiRequest,
+        ) -> Result<chela_kernel::StreamOutcome, RuntimeError> {
+            self.0.lock().unwrap().push(request);
+            Err(RuntimeError::credits_exhausted("test", "script"))
+        }
+    }
+
+    fn wake_runtime(
+        requests: Arc<Mutex<Vec<chela_kernel::ApiRequest>>>,
+    ) -> chela_kernel::ConversationRuntime<WakeScript, chela_kernel::StaticToolExecutor> {
+        let mut runtime = chela_kernel::ConversationRuntime::new(
+            chela_context::Session::new(),
+            WakeScript(requests),
+            chela_kernel::StaticToolExecutor::new(),
+            chela_kernel::PermissionPolicy::allow_all(),
+            vec![],
+        );
+        runtime.enable_goal_check();
+        runtime.set_goal("ship", "operator").unwrap();
+        runtime
+    }
+
+    #[test]
+    fn framed_wake_gate_reports_once_and_keeps_held_work() {
+        use chela_kernel::wake::{WakeHub, WakeSource};
+        for (status, stop, max, want) in [
+            (Some("active"), true, 1, "killed_by_switch"),
+            (None, false, 1, "goal_wake_held"),
+            (Some("blocked: paused"), false, 1, "goal_wake_held"),
+            (Some("done"), false, 1, "goal_wake_held"),
+            (Some("active"), false, 0, "budget_exhausted"),
+            (Some("active"), false, 1, "turn"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = Arc::new(WakeHub::new(Duration::ZERO));
+            let budget = Arc::new(chela_tools::budget::ProactiveBudget::new(
+                chela_tools::budget::Limits {
+                    max_wakes: max,
+                    ..Default::default()
+                },
+            ));
+            let proactive::Setup::Armed(p) =
+                proactive::setup(hub.clone(), dir.path().into(), "test", None, Some(budget))
+            else {
+                panic!("armed")
+            };
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let mut runtime = wake_runtime(requests.clone());
+            let mut store = chela_context::SessionStore::open_or_create(
+                &dir.path().join("s.db"),
+                "m",
+                dir.path().to_str().unwrap(),
+            )
+            .unwrap();
+            store.set_goal("ship", "operator").unwrap();
+            if let Some(status) = status {
+                store.set_goal_status(status).unwrap();
+            }
+            runtime = runtime.with_session_store(store);
+            assert!(hub.offer(WakeSource::BackgroundDone));
+            if stop {
+                std::fs::create_dir(dir.path().join("proactive")).unwrap();
+                std::fs::write(dir.path().join("proactive/STOP"), "").unwrap();
+            } else if status.is_none() {
+                let redactor = chela_context::redactor::SecretRedactor::new(&Default::default());
+                crate::handle_goal_command(Some("clear"), &mut runtime, &redactor);
+            }
+            #[derive(Clone, Default)]
+            struct Capture(Arc<Mutex<Vec<u8>>>);
+            impl Write for Capture {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.0.lock().unwrap().write(buf)
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let capture = Capture::default();
+            let emitter = StreamEmitter::new(Box::new(capture.clone()), "test");
+            let token = CancellationToken::new();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (mut stop_reported, mut held) = ((Stop::None, false), None);
+            for tick in 0..2 {
+                tx.send(PlainInput::Wake).unwrap();
+                let wake = next_framed_wake(
+                    &p,
+                    &rx,
+                    &runtime,
+                    &token,
+                    &emitter,
+                    &mut stop_reported,
+                    &mut held,
+                );
+                assert_eq!(
+                    matches!(wake, proactive::Wake::Turn { .. }),
+                    want == "turn" && tick == 0,
+                    "{status:?} {want}"
+                );
+            }
+            let logged = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+            if want != "turn" {
+                assert_eq!(
+                    logged.matches(&format!(r#""type":"{want}""#)).count(),
+                    1,
+                    "{status:?} {logged}"
+                );
+            }
+            assert_eq!(
+                hub.ready(Instant::now()),
+                !matches!(want, "turn" | "budget_exhausted")
+            );
+            assert!(requests.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn framed_stop_threads_cancel_using_the_demux_flag_and_hold_the_latch() {
+        use chela_kernel::wake::{WakeHub, WakeSource};
+        for unarmed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let stop_dir = dir.path().join("proactive");
+            std::fs::create_dir(&stop_dir).unwrap();
+            let stop_file = stop_dir.join("STOP");
+            if unarmed {
+                std::fs::write(&stop_file, "").unwrap();
+            }
+            let runtime = wake_runtime(Arc::default());
+            let hub = Arc::new(WakeHub::new(Duration::ZERO));
+            let background = Arc::new(chela_tools::subagent::Background::default());
+            let demux = Demux::default();
+            let token = CancellationToken::new();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let started = proactive::start(
+                Some(hub.clone()),
+                dir.path(),
+                "test",
+                Some(background.clone()),
+                None,
+                &runtime,
+                None,
+                Default::default(),
+                tx,
+                &demux.turn_flag(),
+                &token,
+            )
+            .unwrap();
+            let command = |args| {
+                proactive::repl_command(
+                    args,
+                    started.proactive.as_ref(),
+                    started.halt_control.as_ref(),
+                    Instant::now(),
+                )
+                .unwrap()
+            };
+            assert_eq!(command("status").contains("not armed"), unarmed);
+            assert_eq!(hub.armed(), !unarmed);
+            let emitter = StreamEmitter::new(Box::new(std::io::sink()), "test");
+            assert!(begin_turn(
+                &token,
+                &demux,
+                &emitter,
+                &quiet_signals(),
+                &None,
+                Instant::now()
+            ));
+            std::fs::write(&stop_file, "hard\n").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !token.is_cancelled() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                token.is_cancelled(),
+                "hard STOP must cancel a running turn (unarmed={unarmed})"
+            );
+            assert!(background.halted());
+            assert!(demux.end_turn(|| true).is_none());
+            std::fs::remove_file(&stop_file).unwrap();
+            if let Some(p) = &started.proactive {
+                assert!(hub.offer(WakeSource::BackgroundDone));
+                assert_eq!(p.stop_state().0, Stop::Hard);
+            }
+            assert!(command("resume").contains("hard STOP released"));
+            assert!(!background.halted());
+            drop(rx);
+        }
+    }
+
+    #[test]
+    fn framed_wake_refuses_terminal_race_and_routes_slash_text_only_to_the_model() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let dir = tempfile::tempdir().unwrap();
+        let emitter = StreamEmitter::new(Box::new(std::io::sink()), "test");
+        let sink = EmitterSink {
+            emitter: emitter.clone(),
+        };
+        let token = CancellationToken::new();
+        let mut runtime = wake_runtime(requests.clone());
+        runtime.with_interrupt_token(token.clone());
+        let mut run = |demux: &Demux, signals: &SignalThread, text: &str| {
+            let event = Event::TaskStart {
+                task_number: 1,
+                prompt: None,
+                prompt_truncated: false,
+                model: None,
+                wake_source: Some("timer".into()),
+            };
+            run_wake_turn(
+                &mut runtime,
+                text.into(),
+                event,
+                dir.path(),
+                &sink,
+                &token,
+                demux,
+                &emitter,
+                signals,
+                &None,
+                Instant::now(),
+            )
+        };
+        let ended = Demux::default();
+        ended.halt();
+        assert!(run(&ended, &quiet_signals(), "/proactive off").is_none());
+        let signals = quiet_signals();
+        signals.collected.store(true, Ordering::SeqCst);
+        signals.exited.store(true, Ordering::SeqCst);
+        assert!(run(&Demux::default(), &signals, "/proactive off").is_none());
+        assert!(requests.lock().unwrap().is_empty());
+        for text in ["/proactive off", "/proposals approve 1"] {
+            let result = run(&Demux::default(), &quiet_signals(), text).unwrap();
+            assert!(matches!(result, Err(e) if e.is_credits_exhausted()));
+            let requests = requests.lock().unwrap();
+            assert!(requests.last().unwrap().messages.iter().flat_map(|msg| &msg.blocks).any(|block| matches!(block, chela_context::session::ContentBlock::Text { text: seen } if seen == text)));
+        }
     }
 
     /// begin_turn is EXACTLY what the turn loop calls for each queued frame:
