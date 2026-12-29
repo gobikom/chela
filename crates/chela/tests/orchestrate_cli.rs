@@ -3926,6 +3926,8 @@ done
         let result = sb.rows().remove(0).result_json.unwrap_or_default();
         let told = said.trim().is_empty() || result.contains(said);
         assert!(told, "{said:?}: {result}");
+        // chela#651: a held `agent/` stop does not report `stopped`.
+        assert!(!result.contains(r#""status":"stopped""#), "{result}");
         assert_eq!(runs(&sb), 0);
     }
 }
