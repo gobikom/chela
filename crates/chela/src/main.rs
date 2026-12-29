@@ -7302,13 +7302,13 @@ fn build_runtime_with_emitter(
         #[rustfmt::skip] // compact: chela crate LOC budget
         emitter.emit_lossy(&Event::Error { code: "sandbox_default".into(), fatal: false, message, class: None });
     }
-    // chela#545: only where a command really runs unasked: offered, allowed by the whole policy
-    // stack, and not refused by CHELA_REQUIRE_CONFINEMENT (which Linux ignores without a preset).
+    // chela#545: only where a command runs unasked: offered, allowed by the policy stack without
+    // hooks (none runs unasked-for), and not refused by CHELA_REQUIRE_CONFINEMENT (Linux ignores it).
     #[rustfmt::skip] // compact: chela crate LOC budget
     let unconfined = unconfined_chat(&options, interactive, ttys, marker.as_deref(), has_credentials, config.sandbox_preset(), (&sandbox_gh, &sandbox_tmux))
         && (allowed.contains("bash") || allowed.contains("monitor_start"))
         && (cfg!(target_os = "linux") || !chela_tools::sandbox::confinement_required_by_env())
-        && matches!(policy_engine.check("bash", &serde_json::json!({"command": "true"}), Some(&policy_context)), chela_policy::PolicyDecision::Allow);
+        && matches!(bridge_stack().check("bash", &serde_json::json!({"command": "true"}), Some(&policy_context)), chela_policy::PolicyDecision::Allow);
     if unconfined {
         let can_start =
             chela_tools::bash::preset_sandbox_status(&cwd, Some(SandboxPreset::WorkspaceWrite))

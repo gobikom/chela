@@ -82,7 +82,7 @@ Read these before you give chela access to anything you care about. The linked p
   - Operator verify commands run outside the sandbox.
   - On Windows nothing confines commands.
   - With `--policy allow-all` commands are unconfined unless you ask for a sandbox.
-  - A preset is `--sandbox` or `sandbox.preset` set to `read-only` or `workspace-write`. Only a preset confines commands. Under a preset, a command that cannot be confined is refused. Without one, commands are refused with a sign-in or Anthropic key and run unconfined otherwise.
+  - A preset is `--sandbox` or `sandbox.preset` set to `read-only` or `workspace-write`. Commands are confined only under a preset or a terminal chat's default sandbox, and there a command that cannot be confined is refused. Where neither applies, the headless policy (the default with a sign-in or Anthropic key) refuses commands, and `--policy allow-all` (the default otherwise) runs them unconfined.
   - In a linked git worktree, confined commands can read the repository's whole common git dir.
   - The agent can read a GitHub token you grant it.
   - The refusal of pushes to `main`/`master` reads command text and can be missed. Protect branches on the server.

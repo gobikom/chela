@@ -1367,6 +1367,58 @@ mod bash_notice {
         assert!(unconfined(&events).is_empty(), "{events:#?}");
         s.assert_no_secret(&out);
     }
+
+    /// The start-up question "would a command run unasked?" is not a command: a PreToolUse hook
+    /// is not run for it, and so cannot hide the line either, whether it logs or refuses.
+    #[cfg(unix)]
+    #[test]
+    fn the_unconfined_line_runs_no_hook() {
+        use std::io::Write;
+        for refuse in [true, false] {
+            let s = Sandbox::new();
+            let log = s.path("home/hook.log");
+            let exit = i32::from(refuse);
+            let script = format!(
+                "cat >/dev/null; echo ran >> '{}'; exit {exit}",
+                log.display()
+            );
+            private(&s.path("home/.chela"));
+            let hook = serde_json::json!({"tool": "*", "command": ["/bin/sh", "-c", script]});
+            let config = serde_json::json!({"hooks": {"PreToolUse": [hook]}}).to_string();
+            std::fs::write(s.path("home/.chela/config.json"), config).unwrap();
+            let mut cmd = other_key(&s, &CHAT_JSON, "http://127.0.0.1:9");
+            cmd.stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = cmd.spawn().unwrap();
+            child.stdin.take().unwrap().write_all(b"/exit\n").unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert_eq!(out.status.code(), Some(0), "{out:?}");
+            let events = events(&out);
+            assert_eq!(unconfined(&events).len(), 1, "refuse {refuse}: {events:#?}");
+            assert!(
+                !log.exists(),
+                "refuse {refuse}: the hook ran at start-up: {out:?}"
+            );
+        }
+    }
+
+    /// Where no sandbox can start (here: no directory for the start-up probe), the line does not
+    /// advise the option as a way to turn one on.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_unconfined_line_says_when_no_sandbox_can_start() {
+        let s = Sandbox::new();
+        let mut cmd = other_key(&s, &CHAT_JSON, "http://127.0.0.1:9");
+        cmd.env("TMPDIR", s.path("tmp/no-such-dir"));
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let events = events(&out);
+        let found = unconfined(&events);
+        assert_eq!(found.len(), 1, "{events:#?}");
+        let want = format!("{UNCONFINED} No sandbox can start here, so --sandbox workspace-write would refuse commands.");
+        assert_eq!(found[0]["message"], want);
+    }
 }
 
 // chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
