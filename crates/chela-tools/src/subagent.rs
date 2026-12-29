@@ -2122,11 +2122,12 @@ impl SubagentContext {
                 child_log,
             });
         };
-        // chela#1010 + chela#999 sync: shutdown refuses the start. The one gate decision
-        // stands; this is a run failure with exactly one End note.
-        if chela_providers::process_group::shutting_down() {
+        let shutdown_refusal = || {
             end("error", None, None);
-            return self.refused_logged(format!("{}{charged}{refunded}", self.shutdown_error()));
+            self.refused_logged(format!("{}{charged}{refunded}", self.shutdown_error()))
+        };
+        if chela_providers::process_group::shutting_down() {
+            return shutdown_refusal();
         }
         let cancelled = || {
             self.launch_refusal(per_call).is_some()
@@ -2138,12 +2139,17 @@ impl SubagentContext {
                         .as_ref()
                         .is_some_and(|a| a.attendance.unattended()))
         };
+        chela_policy::process_registry::seam("subagent-before-gate");
+        let spawn = match chela_policy::process_registry::begin_group_spawn() {
+            Ok(spawn) => spawn,
+            Err(_) => return shutdown_refusal(),
+        };
         let spawned = launch.spawn_with(req, |s| spawn_with_retry(s, cancelled));
-        // chela#149 A2 (D1): `child` holds the charged carve until this frame returns, after
-        // the wait, so a task reset while it runs keeps the carve reserved.
+        // chela#149 A2: keep the carve reserved through the wait, even across task resets.
         let child = match spawned {
             Ok(child) => child,
             Err(e) => {
+                drop(spawn);
                 end("error", None, None);
                 let stop = || match chela_providers::process_group::shutting_down() {
                     true => Some(self.shutdown_error().to_string()),
@@ -2180,7 +2186,9 @@ impl SubagentContext {
         // chela#1010: refused once shutdown has begun — the registration killed the
         // group; reap the leader and fail the call. The refusal text is
         // `shutdown_refusal()`, so the message equals `shutdown_error()`'s (chela#1212).
-        let group = match TrackedGroup::with_owner(pid, ReapOwner::sweep_handle(&owner)) {
+        let tracked = TrackedGroup::with_owner(pid, ReapOwner::sweep_handle(&owner));
+        drop(spawn);
+        let group = match tracked {
             Ok(group) => group,
             Err(refused) => {
                 let note = owner.kill_and_reap();
@@ -2732,7 +2740,7 @@ impl SubagentContext {
         let (mut progress, mut last_progress, mut tick) =
             (Progress::new(child_agent_id, spawned_at), began, 0u32);
         loop {
-            match owner.try_reap() {
+            match owner.poll_reap(|| {}) {
                 Ok(Some(status)) => {
                     // chela#1444 I2: reaped — the owner has recorded it, so from here no
                     // path signals the pid.
@@ -2853,20 +2861,12 @@ enum Wait {
 #[cfg(target_os = "macos")]
 pub const PARENT_PID_ENV: &str = "CHELA_SUBAGENT_PARENT_PID";
 
-/// chela#1008: the child half of the kernel's macOS `die_with_parent`. With [`PARENT_PID_ENV`]
-/// set, a kqueue `EVFILT_PROC`/`NOTE_EXIT` watch on that pid SIGKILLs this process's
-/// tracked groups and its own group when the parent exits; a parent already gone (or a
-/// watch that breaks) does the same. Call before any thread exists (it removes the var)
-/// and after the inherited-fd sweep (it keeps a kqueue fd).
-///
-/// # Errors
-/// The watch could not be armed: the caller must not run.
+/// Arm the parent watch before parsing. Call before starting any other thread.
 #[cfg(target_os = "macos")]
 pub fn watch_parent_from_env() -> Result<(), String> {
     let Some(raw) = std::env::var_os(PARENT_PID_ENV) else {
         return Ok(());
     };
-    // A bash command or a nested subagent has a parent of its own.
     std::env::remove_var(PARENT_PID_ENV);
     let parent = raw
         .to_str()
@@ -2896,7 +2896,17 @@ pub fn watch_parent_from_env() -> Result<(), String> {
     if unsafe { libc::getppid() } != parent {
         die_with_group();
     }
-    std::thread::Builder::new()
+    // SAFETY: sets a mask on this thread; its new watcher inherits it.
+    let old = unsafe {
+        let (mut all, mut old) = (std::mem::zeroed(), std::mem::zeroed());
+        libc::sigfillset(&mut all);
+        let rc = libc::pthread_sigmask(libc::SIG_BLOCK, &all, &mut old);
+        if rc != 0 {
+            return Err(std::io::Error::from_raw_os_error(rc).to_string());
+        }
+        old
+    };
+    let watch = std::thread::Builder::new()
         .name("parent-watch".into())
         .spawn(move || loop {
             // SAFETY: as above; one zeroed slot for the event.
@@ -2907,9 +2917,12 @@ pub fn watch_parent_from_env() -> Result<(), String> {
                 continue;
             }
             die_with_group(); // the parent exited, or the watch broke: fail closed
-        })
-        .map_err(|e| format!("parent-watch thread: {e}"))?;
-    Ok(())
+        });
+    // SAFETY: the successful mask change initialized `old`.
+    unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut()) };
+    watch
+        .map(drop)
+        .map_err(|e| format!("parent-watch thread: {e}"))
 }
 
 #[cfg(target_os = "macos")]
@@ -6489,20 +6502,56 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
         assert!(desc_gone, "same-group descendant {} survived", desc.trim());
     }
 
-    /// chela#1444 I2: a panic after the leader was reaped must not signal its (reusable)
-    /// pid or group: the same-group descendant it left behind stays alive.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn wait_kills_live_group_members_before_reaping_the_leader() {
+        use chela_policy::process_registry::{
+            group_state, recorded_signals_for_tests, set_seam_for_tests, GroupState,
+        };
+
+        let f = Fixture::new("wait-live-group", "exit 0");
+        let _lock = crate::SEAM_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (owner, _guard, _input) = reap::tests::exited_leader_with_live_member();
+        let pgid = owner.pid() as i32;
+        let group = TrackedGroup::with_owner(owner.pid(), ReapOwner::sweep_handle(&owner)).unwrap();
+        let observed = Arc::new(Mutex::new(None));
+        let capture = Arc::clone(&observed);
+        let thread = std::thread::current().id();
+        set_seam_for_tests(Some(Box::new(move |point| {
+            if point == "subagent-reaped" && std::thread::current().id() == thread {
+                // Inspect before the post-reap orphan fallback can mask an early reap.
+                *capture.lock().unwrap() = Some(group_state(pgid));
+            }
+        })));
+        let _hook = SeamPanicHook;
+        let outcome = f.ctx().wait(
+            "live-group",
+            &owner,
+            Some(Duration::from_secs(5)),
+            group,
+            "fixture",
+            SystemTime::now(),
+            None,
+            None,
+        );
+        assert!(matches!(outcome, Wait::Exited(status) if status.code() == Some(7)));
+        assert_eq!(*observed.lock().unwrap(), Some(GroupState::Gone));
+        assert_eq!(recorded_signals_for_tests(pgid), [libc::SIGKILL]);
+    }
+
+    /// A panic after reaping must not signal a group whose number can be reused.
     #[test]
     fn a_panic_after_the_reap_sends_no_signal() {
-        let f = Fixture::new(
-            "panic-after-reap",
-            "sleep 30 &\necho $! > \"$(dirname \"$0\")/desc\"\nexit 0",
-        );
-        let result = dispatch_with_seam_panic(&f, "subagent-reaped", "desc");
-        let desc = read_pid(&f, "desc");
-        let survived = alive(&desc);
-        kill_pid(&desc);
+        let f = Fixture::new("panic-after-reap", "echo $$ > \"${0%/*}/pid\"\nexit 0");
+        let result = dispatch_with_seam_panic(&f, "subagent-reaped", "pid");
+        let pid = read_pid(&f, "pid").trim().parse().unwrap();
         assert!(result.is_err(), "the panic surfaces as a tool error");
-        assert!(survived, "the guard signalled a reaped child's group");
+        assert!(
+            chela_policy::process_registry::recorded_signals_for_tests(pid).is_empty(),
+            "the guard signalled a reaped child's group"
+        );
     }
 
     #[test]
@@ -7085,10 +7134,33 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
 
     #[test]
     fn a_failed_spawn_still_closes_the_audit_pair() {
+        isolated("a_failed_spawn_still_closes_the_audit_pair", || {
+            for shutdown in [false, true] {
+                failed_spawn_audit(shutdown);
+            }
+        });
+    }
+
+    fn failed_spawn_audit(shutdown: bool) {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
         let f = Fixture::new("nospawn", "exit 0");
         let seen: Arc<Mutex<Vec<SubagentNote>>> = Arc::default();
         let mut ctx = f.ctx();
-        ctx.chela_bin = f.dir.join("does-not-exist");
+        let guard = Arc::new(TaskGuard::new(
+            BudgetLedger::new(f.dir.join("budget.db"), 100),
+            None,
+            Some(100),
+        ));
+        ctx.ceiling = fixture_ceiling(&f.dir, |_| {}).with_budget(guard, 0.5).0;
+        if shutdown {
+            chela_policy::process_registry::set_seam_for_tests(Some(Box::new(|point| {
+                if point == "subagent-before-gate" {
+                    chela_providers::process_group::kill_all();
+                }
+            })));
+        } else {
+            ctx.chela_bin = f.dir.join("does-not-exist");
+        }
         let sink = Arc::clone(&seen);
         ctx.on_note = Some(Arc::new(move |n| {
             sink.lock().expect("lock").push(n);
@@ -7099,6 +7171,12 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
             .expect_err("no spawn")
             .to_string();
         assert!(error.contains("cannot start"), "{error}");
+        if shutdown {
+            assert!(
+                error.contains("task budget carve 0.000050 refunded"),
+                "{error}"
+            );
+        }
         let notes = seen.lock().expect("lock");
         assert!(
             matches!(notes.as_slice(), [SubagentNote::Decision { attempt_id, .. }, SubagentNote::Start { call_id: start, .. }, SubagentNote::End { call_id: end, status: "error", .. }] if attempt_id == "toolu_8" && start == attempt_id && end == attempt_id),
