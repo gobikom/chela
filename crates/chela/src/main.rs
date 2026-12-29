@@ -10712,7 +10712,13 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // chela#999 PR-5: `/proposals` exists only in an --unattended session.
         if let (Some(u), Some(arg)) = (&unattended, proposals::proposals_arg(trimmed)) {
             let run = |id, tool: &str, input: &str| {
-                proposals::Unattended::replay(&mut runtime, id, tool, input)
+                // As a turn: an earlier stop does not end this action, a new one does.
+                interrupt_token.reset();
+                let _running = interactive_signals::TurnGuard::begin(&turn_running);
+                if signal_thread.is_dead() {
+                    interrupt_token.cancel(); // the reset wiped its cancel
+                }
+                proposals::Unattended::replay(&mut runtime, id, tool, input, halt_control.as_ref())
             };
             let redact = |t: &str| secret_redactor.redact(t);
             chela_transport::feprintln!("{}", proposals::command(arg, u, run, redact));
@@ -16101,7 +16107,7 @@ mod tests {
                             .unwrap();
                         chela_kernel::ApprovedOutcome::Ran { ok: true, output }
                     } else {
-                        super::proposals::Unattended::replay(&mut rt, id, name, input)
+                        super::proposals::Unattended::replay(&mut rt, id, name, input, None)
                     }
                 },
                 str::to_string,
@@ -16383,7 +16389,9 @@ mod tests {
             super::proposals::command(
                 super::proposals::proposals_arg(line).unwrap(),
                 &unattended,
-                |id, name, input| super::proposals::Unattended::replay(&mut rt, id, name, input),
+                |id, name, input| {
+                    super::proposals::Unattended::replay(&mut rt, id, name, input, None)
+                },
                 str::to_string,
             )
         };

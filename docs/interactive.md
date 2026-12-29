@@ -30,7 +30,8 @@ never armed in that session, even after `/proactive resume`.
 For framed input, this works only over stdin with `--approval-channel`, not with
 `--session-dir`, `--detach` or `--attach`. With `--unattended`, calls that need approval
 are saved as proposals while you are idle. Use `/proposals` to list them and
-`/proposals approve <id>` to run one you have reviewed.
+`/proposals approve <id>` to run one you have reviewed. While a hard STOP is in force an approval
+is refused, nothing runs, and that proposal is used up.
 
 ## Commands
 

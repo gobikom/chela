@@ -161,7 +161,8 @@ impl Unattended {
         }
     }
 
-    /// Route stored agent calls through the ID-aware executor; other tools keep their replay path.
+    /// Runs an approved proposal, or refuses it while a hard STOP is in force: not every tool
+    /// obeys a cancelled token. Stored agent calls go through the ID-aware executor.
     pub(crate) fn replay<
         C: chela_kernel::ApiClient,
         T: chela_kernel::ToolExecutor + chela_kernel::SkillPreparer,
@@ -170,7 +171,14 @@ impl Unattended {
         id: i64,
         tool: &str,
         input: &str,
+        halt: Option<&crate::proactive::HaltControl>,
     ) -> ApprovedOutcome {
+        if halt.is_some_and(crate::proactive::HaltControl::held) {
+            return ApprovedOutcome::Refused {
+                policy_id: "proactive.hard_stop".into(),
+                reason: "a hard STOP is in force; remove its file, then `/proactive resume`".into(),
+            };
+        }
         if tool == chela_tools::agent_defs::AGENT_TOOL {
             // Background completions wake the model and enter its history. Refuse
             // rather than changing the input the operator reviewed and approved.
@@ -253,14 +261,6 @@ impl Unattended {
         if !wake {
             self.mark_attended();
         }
-    }
-}
-
-/// The outcome of an approval while a hard STOP is in force: nothing runs.
-pub(crate) fn stopped() -> ApprovedOutcome {
-    ApprovedOutcome::Refused {
-        policy_id: "proactive.hard_stop".into(),
-        reason: "a hard STOP is in force; remove its file, then `/proactive resume`".into(),
     }
 }
 
@@ -839,7 +839,7 @@ mod tests {
             &u,
             |id, tool, input| {
                 assert!(!u.clock.unattended());
-                Unattended::replay(&mut runtime, id, tool, input)
+                Unattended::replay(&mut runtime, id, tool, input, None)
             },
             redact,
         );
