@@ -261,12 +261,11 @@ impl InputQueue {
                     if line.state == Queued {
                         self.framed_waiting = self.framed_waiting.map(|n| n.saturating_sub(1));
                     }
-                    // Steers left at the turn's end wait in chela as one prompt, without a receipt.
-                    if line.state == Steering {
-                        let count = |s| self.frames.values().filter(|l| l.state == s).count();
-                        let most = count(Queued) + count(Steering).min(1);
-                        self.framed_waiting = self.framed_waiting.map(|n| n.min(most));
-                    }
+                    // The rest can still wait: a line without a receipt too, and the steers left at
+                    // the turn's end as one prompt.
+                    let count = |state| self.frames.values().filter(|l| l.state == state).count();
+                    let most = count(Queued) + count(Sent) + count(Steering).min(1);
+                    self.framed_waiting = self.framed_waiting.map(|n| n.min(most));
                     if not_delivered || !line.echoed {
                         rows.push(not_run(
                             if not_delivered {

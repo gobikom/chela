@@ -13313,6 +13313,10 @@ mod wire_tests {
         feed(&mut app, received(2, 2));
         feed(&mut app, rejected("t3", "not_delivered"));
         assert_eq!(app.queue.waiting(), 2);
+        for id in ["t1", "t2"] {
+            feed(&mut app, rejected(id, "not_delivered"));
+        }
+        assert_eq!(app.queue.waiting(), 0);
     }
 
     #[test]
@@ -13327,7 +13331,8 @@ mod wire_tests {
             "sent as typed"
         );
         app.live.commands = vec!["model".into()];
-        for pad in [0, 50] {
+        for pad in [0, 60] {
+            app.input.take();
             let line = format!("/model --{} Bearer {secret}", "a".repeat(pad));
             type_line(&mut app, &line, &mut out);
         }
