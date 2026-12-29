@@ -1218,7 +1218,9 @@ fn run_framed_loop(
                 if handled_frame {
                     refresh_goal_hold(proactive.as_ref(), runtime, &mut held_reported);
                 }
-                let Some(mut frame) = demux.pop() else { break };
+                let Some(mut frame) = demux.pop(input_events) else {
+                    break;
+                };
                 handled_frame = true;
                 // Keep the old interrupt timing when proactive mode is off.
                 if !(if goal_check {
@@ -1226,7 +1228,12 @@ fn run_framed_loop(
                 } else {
                     begin_turn(&token, &demux, &emitter, signals, &session_dir, last_work)
                 }) {
-                    not_delivered(&*sink, [&frame]);
+                    let reject = || not_delivered(&*sink, [&frame]);
+                    if input_events {
+                        demux.with_waiting(|_| reject());
+                    } else {
+                        reject();
+                    }
                     continue 'session;
                 }
                 report_input_taken(&emitter, &demux, &frame, input_events);
@@ -1637,7 +1644,7 @@ fn run_framed_loop(
         &session_dir,
         tasks_completed,
         started,
-        crate::auth_exit_code(code, auth_unresolved),
+        framed_exit_code(code, reason, auth_unresolved),
         reason,
         usage_ledger.process(),
     );
@@ -1812,6 +1819,12 @@ fn report_input_taken(emitter: &StreamEmitter, demux: &Demux, frame: &Frame, inp
             waiting,
         })
     });
+}
+
+/// The framed session's exit status before delivery failures are checked.
+fn framed_exit_code(code: ExitCode, reason: Option<EndReason>, auth_unresolved: bool) -> ExitCode {
+    // A signal keeps the framed session's historical exit status even after an auth error.
+    crate::auth_exit_code(code, auth_unresolved && reason != Some(EndReason::Signal))
 }
 
 fn unresolved_auth_after_turn(
@@ -2401,11 +2414,15 @@ mod tests {
         let source = include_str!("session_mode.rs");
         let body = source.split_once("\nfn run_framed_loop(").unwrap().1;
         let body = body.split_once("\n}\n").unwrap().0;
+        let bundle = body
+            .lines()
+            .position(|line| line.starts_with("    let mut bundle = "));
+        let guard = body.lines().position(|line| {
+            line == "    let _exit_guard = crate::interactive_signals::ExitGuard;"
+        });
         assert!(
-            body.find("let mut bundle = ").unwrap()
-                < body
-                    .find("let _exit_guard = crate::interactive_signals::ExitGuard;")
-                    .unwrap()
+            matches!((bundle, guard), (Some(bundle), Some(guard)) if bundle < guard),
+            "the guard must be bound in the function scope after the runtime bundle"
         );
     }
 
@@ -2935,10 +2952,16 @@ mod tests {
         assert!(unresolved_auth_after_turn(unresolved, &other));
         assert!(!unresolved_auth_after_turn(false, &other));
         let recovered = unresolved_auth_after_turn(unresolved, &ok);
-        for (code, pending, expected) in [
-            (ExitCode::Clean, unresolved, ExitCode::ProviderAuth),
-            (ExitCode::Clean, recovered, ExitCode::Clean),
-            (FAIL_CLOSED, unresolved, FAIL_CLOSED),
+        for (code, pending, reason, expected) in [
+            (ExitCode::Clean, unresolved, None, ExitCode::ProviderAuth),
+            (ExitCode::Clean, recovered, None, ExitCode::Clean),
+            (FAIL_CLOSED, unresolved, None, FAIL_CLOSED),
+            (
+                ExitCode::Clean,
+                unresolved,
+                Some(EndReason::Signal),
+                ExitCode::Clean,
+            ),
         ] {
             let capture = approval_gate::Shared::default();
             let emitter = StreamEmitter::new(Box::new(capture.clone()), "t");
@@ -2947,12 +2970,16 @@ mod tests {
                 &None,
                 0,
                 Instant::now(),
-                crate::auth_exit_code(code, pending),
-                None,
+                framed_exit_code(code, reason, pending),
+                reason,
                 (None, None),
             );
             assert_eq!(status, expected);
-            assert_eq!(capture.events()[0]["exit_code"], expected.code());
+            let events = capture.events();
+            assert_eq!(events[0]["exit_code"], expected.code());
+            if reason == Some(EndReason::Signal) {
+                assert_eq!(events[0]["reason"], "signal");
+            }
         }
     }
 

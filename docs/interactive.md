@@ -14,6 +14,10 @@ When a credential is present and no sandbox is active, the policy refuses comman
 
 A script or a pipe is unaffected: `chela` with no arguments, or with only those options, there still prints the usage error and exits 10.
 
+An otherwise clean end to a marked approval chat exits 3 if a provider authentication failure
+is still unresolved. If a signal ends the framed session, it keeps exit 0 and reports
+`process_end` with `reason: "signal"` and `exit_code: 0` (delivery failures still fail closed).
+
 ## Proactive chat
 
 With `--proactive`, background work, timers and mail can start a turn while the chat is
@@ -91,7 +95,11 @@ already-queued lines. `STOP`/Ctrl-C still win within one step, and a steer
 dropped that way is warned on stderr. `/steering` and `/steerx` are ordinary
 lines. `/steer` is a routing prefix, not an escape: a payload that is itself a
 REPL command (e.g. `/steer /exit`) runs as that command whenever the steer is
-routed as a prompt — while idle, or after the turn's last step.
+routed as a prompt — while idle, or after the turn's last step. With
+`chela-tui --answer-approvals`, dropped steers are shown in the transcript and
+steer text that runs as a prompt is never interpreted as a command. A turn that fails is taken out of
+the conversation with the steers it had read: they are shown as dropped too, although the model may
+have acted on them, so check before you send one again.
 
 Plain `--interactive` input while a turn runs (chela#876): a line typed mid-turn
 is queued — stderr acks it as `chela: queued (N): <first 80 chars>` (the ` (N)`

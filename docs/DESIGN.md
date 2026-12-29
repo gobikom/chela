@@ -1041,14 +1041,15 @@ resume(session_id) -> session                           # reattach from SQLite s
     the flag nothing changes. `--approval-commands auto` (chela#609; default `ask`, refused
     without the channel) leaves out this default tier only: explicit tiers and every deny stay,
     and the set frozen for sub-agents still names the command tools, so a child is refused them
-    as under `ask`. One exception (chela#678): with a typed `--policy allow-all` as well, that
-    set names a command tool only when a tier or the `--profile` does, so a child runs commands
-    on the account with no question, as under allow-all without the channel; it cannot spawn
-    further children, and git-safety, the credential-command rule and the parent's sandbox hold
-    in it. Hooks hold only while `config.json` is unchanged: a child reads them when it starts,
-    the session keeps those it started with, so a hook removed during the session does not bind
-    a later child (`--sandbox workspace-write` keeps commands from writing chela's config, as
-    long as chela's home is outside the workspace and `--allow-tmux` is not used).
+    as under `ask`. With `auto` and a typed `--policy allow-all` (chela#678), or with `auto`
+    and chela's own active default `workspace-write` sandbox, the set instead respects the
+    tiers and `--profile` for command tools. The child can then run allowed commands without
+    asking. It cannot spawn further children, and git-safety, the credential-command rule and
+    the parent's sandbox hold in it. Hooks hold only while `config.json` is unchanged: a child
+    reads them when it starts, and the session keeps those it started with, so a hook removed
+    during the session does not bind a later child (`--sandbox workspace-write` keeps commands
+    from writing chela's config, as long as chela's home is outside the workspace and
+    `--allow-tmux` is not used).
     The default tier only adds an Ask: when credentials are on disk and no
     `--sandbox` confinement is active, headless denies `bash` terminally (chela#24) and that
     deny is never turned into a request. chela says so once at startup as
@@ -1233,9 +1234,11 @@ resume(session_id) -> session                           # reattach from SQLite s
     the same lock. Before running it, the loop emits `input_taken {input_seq, source: user,
     kind, waiting}`. `input_seq` is the frame's `n`; `kind` is `turn` for a prompt,
     `command` for chat commands (including `/retry` and `/compact`), or `skip` for work
-    that starts neither. Both kinds of receipt count the same queue, including steers that
-    became prompts, in `waiting`. Dropped work gets `input_ack` with `not_delivered`,
-    not an `input_taken`. Without either opt-in, ordinary work has no queue receipts and
+    that starts neither. `waiting` counts queued work after the event, including a frame
+    popped but not yet reported taken or `not_delivered`. It counts steers that became
+    prompts (a merged prompt counts once), but not steers in the running turn's inbox.
+    Dropped queued work gets `input_ack` with `not_delivered`, not an `input_taken`.
+    Without either opt-in, ordinary work has no queue receipts and
     `process_start.input_events` is absent. The environment flag is not passed to children.
     **steer** (chela#609, `--approval-channel` only, refused `no_human_channel` otherwise):
     The reader decides and acks under the same lock that ends the turn. A running turn reads the
@@ -1248,7 +1251,9 @@ resume(session_id) -> session                           # reattach from SQLite s
     `max_retries` 0: by default, exhausting the retries is a hard error.
     A stop, session end, hard error, or exhausted context drops the leftovers;
     a duplicate check can skip the merged prompt. In either case every dropped id gets a second
-    `input_ack`, `rejected` with `not_delivered`. Missing, non-string, or blank `text`, and any
+    `input_ack`, `rejected` with `not_delivered`. A hard error takes the whole turn out of the
+    conversation, so this includes the steers which that turn had read: the model may have acted on
+    them, and sending one again may do it twice. Missing, non-string, or blank `text`, and any
     `skill`, `attachments`, or `steer_ids` key are `malformed`. A steer never answers an approval
     or runs as a slash command.
     **`--allow-set-model`** (framed interactive input only, else a usage error): accepts
@@ -1385,7 +1390,8 @@ resume(session_id) -> session                           # reattach from SQLite s
 - **Exit/error codes:** 0 = clean, 1 = task failed, 2 = policy fail-closed block unresolved,
   3 = provider authentication failure (credential resolution failed at startup, or an otherwise
   clean plain chat or framed `--approval-channel` chat with `CHELA_TERMINAL_CHAT=1` ends
-  after an authentication failure with no successful turn since), 4 = context exhausted after compaction,
+  after an authentication failure with no successful turn since; a signal-ended framed
+  session is not upgraded to 3), 4 = context exhausted after compaction,
   10 = internal error (in a framed session also the fail-closed exit: spool write error,
   reader or signal-thread death, input-spool overflow, a failed `auth_init`/detach
   bootstrap — named by `process_end.reason` when the spool is still writable; plain

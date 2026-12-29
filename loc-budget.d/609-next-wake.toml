@@ -1,5 +1,4 @@
 # Refs chela#609 (P6a-1, loc_bump): share plain chat's proactive setup and wake selection
-# with a later framed-loop change. chela production LOC from scripts/loc-count.py: 31338 to 31451;
-# sum of caps 149889 to 150002.
+# with a later framed-loop change. chela production LOC from scripts/loc-count.py: 31362 to 31475.
 [budgets]
 chela = 113

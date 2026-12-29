@@ -2370,6 +2370,31 @@ fn framed_terminal_chat_exit_reports_unresolved_provider_auth() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn framed_terminal_chat_sigterm_keeps_exit_zero_after_provider_auth() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, _| Reply::failed("401 Unauthorized", "expired"));
+    let mut chat = Chat::start_with_env(
+        Loop::Framed,
+        &sandbox,
+        &mock,
+        &["--approval-channel"],
+        Some("1"),
+        Some("1"),
+    );
+    chat.say("expired login");
+    chat.wait_event("error", "provider_auth");
+    chat.wait_turns(1);
+    // SAFETY: this is the PID of the live child owned by `chat`.
+    assert_eq!(
+        unsafe { libc::kill(chat.child.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    // Leave stdin open so EOF cannot race the signal as the cause of shutdown.
+    chat.assert_exit(0, Some("signal"));
+}
+
 // ---- harness ----
 
 /// A backstop for an expected event, not a pacing (see `EVENT_WAIT` in approval_e2e.rs).
@@ -2723,11 +2748,18 @@ impl<'a> Chat<'a> {
             self.frame(json!({"type": "end"}));
         }
         self.stdin.take();
+        self.assert_exit(expected, None);
+    }
+
+    fn assert_exit(&mut self, expected: i32, reason: Option<&str>) {
         self.poll(WAIT, |_| false);
         assert_eq!(self.exit_code(), Some(expected), "{}", self.report());
         let events = self.events();
         let end = events.iter().find(|e| e["type"] == "process_end").unwrap();
         assert_eq!(end["exit_code"], expected);
+        if let Some(reason) = reason {
+            assert_eq!(end["reason"], reason);
+        }
     }
 }
 
