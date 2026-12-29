@@ -656,9 +656,12 @@ ok "patches: $(printf '%s\n' "$modified_dests" | grep -c .) modified files each 
 # plain path (old rows hold some). Editing the text of a row counts as deleting it: the log is
 # append-only. A dated row of PATCHES.md inside a code fence, or an HTML comment that starts its line, is
 # refused: nobody sees it in the rendered log. Limits: a comment that opens later in a line, or in a
-# list or a quote, is not seen (telling it from a code span takes a Markdown parser); a file moved with
-# more than half of it rewritten is not seen as a rename (a MODIFIED destination still needs its own
-# dated entry, above), nor is a move onto a path of the base whose old content was small or similar;
+# list or a quote, is not seen (telling it from a code span takes a Markdown parser); a fence opened
+# inside a list item is taken to run on past the list, and `<!-->` is read as an opened comment
+# (move the row or the fence); a new name that git quotes (a quote or control character in it) is
+# refused as a rename edit (keep the old row); a file moved with more than half of it rewritten is
+# not seen as a rename (a MODIFIED destination still needs its own dated entry, above), nor is a move
+# onto a path of the base whose old content was small or similar;
 # other HTML that hides text is not looked for; and only dated rows are compared: the verdict table and
 # the MANIFEST have their own checks.
 #
@@ -738,6 +741,9 @@ hidden_rows() { # stdin: PATCHES.md; prints the line number of every dated row i
 record_count() { # $1 = entries, $2 = path, $3 = date | change | why |: how many, `removed:` or not
   grep -cxF -e "$2"$'\t'"$3" -e "removed:$2"$'\t'"$3" <<<"$1"
 }
+record_base_dir() { # $1 = exact path, without a trailing slash
+  [ "$(git cat-file -t "$R_BASE:$1" 2>/dev/null)" = tree ]
+}
 check_records() {
   local rows base head renames deleted missing tok rest path file new news n at_base
   rows=$(base_rows 2>/dev/null) || { fail "records: cannot read $PATCHES and $PATCHES_DIR/ at the base $R_BASE"; return; }
@@ -758,7 +764,8 @@ check_records() {
     # The same record with `removed:` taken off. Counted, so one entry cannot stand in for two.
     if [ "$path" != "$tok" ] && [ "$(record_count "$head" "$path" "$rest")" -ge "$(record_count "$base" "$path" "$rest")" ]; then continue; fi
     if [[ "$path" =~ ^[A-Za-z0-9_.][A-Za-z0-9_./-]*$ ]]; then
-      file=${path%/} # a directory may be written with a slash
+      file=$path
+      if [[ "$path" == */ && "$path" != *// ]] && record_base_dir "${path%/}"; then file=${path%/}; fi
       at_base=$(git ls-tree --name-only "$R_BASE" -- "$file") || { fail "records: git cannot look up $path at the base $R_BASE"; continue; }
       # git normalises the path (`..`, `//`); the disk and the rename list below take it as written.
       [ "$at_base" = "$file" ] || at_base=""
@@ -778,7 +785,8 @@ check_records() {
           }' <<<"$renames")
         [ -n "$news" ] || continue
         while IFS= read -r new; do
-          if grep -qxF -e "$new"$'\t'"$rest" -e "$new/"$'\t'"$rest" <<<"$head"; then continue 2; fi
+          if grep -qxF -e "$new"$'\t'"$rest" <<<"$head"; then continue 2; fi
+          if grep -qxF -e "$new/"$'\t'"$rest" <<<"$head" && record_base_dir "$file" && [ -d "$new" ]; then continue 2; fi
         done <<<"$news"
         fail "a dated record is gone, but its file was only renamed: $file is now ${news%%$'\n'*} (keep the row, or name the new path in it): ${rest:0:90}"
         continue

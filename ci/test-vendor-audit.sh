@@ -1140,6 +1140,9 @@ mv "$RB_TREE/$RB_A" "$RB_TREE/$RB_B"; rb_drop 'rb legacy'; printf '%s\n' "$RB_ON
 rb_case "a row that drops a file moved onto another one" "its file was only renamed: $RB_A is now $RB_B"
 rb_git mv "$RB_A" docs/rb-c.txt; printf '%s\n' "| 2026-01-02 | docs/rb-c.txt, $RB_B | rb change | rb why |" > "$RB_FRAG"
 rb_case "a row that names the new path of a renamed file" ok
+rb_git mv "$RB_A" docs/rb-c.txt; sed_i 's|docs/rb-a.txt|docs/rb-c.txt/|' "$RB_TREE/PATCHES.md"
+printf '%s\n' "| 2026-01-02 | docs/rb-c.txt, $RB_B | rb change | rb why |" > "$RB_FRAG"
+rb_case "a row that adds a trailing slash to a renamed regular file" "its file was only renamed: $RB_A is now docs/rb-c.txt"
 # #545 668-2: "gone" is what git says too: a file replaced by a directory, or renamed in letter case only
 # on a disk that folds case (there the old name still opens the file; elsewhere this is a plain rename).
 rm "$RB_FRAG" "$RB_TREE/$RB_A" "$RB_TREE/$RB_B"; rb_drop 'rb legacy'; mkdir "$RB_TREE/$RB_A"; echo d > "$RB_TREE/$RB_A/new.txt"
@@ -1180,6 +1183,8 @@ printf '%s\n' '<!-- a -->' "$RB_OLD" '```' '<!--' '```' "$RB_OLD" '```a``` b' "$
 rb_case "a row after closed comments and fences" ok
 printf '%s\n' '| 2026-01-04 | a note | strips `<!--` | rb why |' "$RB_OLD" >> "$RB_TREE/PATCHES.md"
 rb_case "a row after one that mentions a comment opener" ok
+printf '%s\r\n' '```' '```' >> "$RB_TREE/PATCHES.md"; printf '%s\n' "$RB_OLD" >> "$RB_TREE/PATCHES.md"
+rb_case "a row after a CRLF fence" ok
 # A directory token follows a rename of the directory as a file token follows its file.
 mkdir "$RB_TREE/docs/rb-dir"; seq 7000 7060 > "$RB_TREE/docs/rb-dir/one.txt"; seq 8000 8060 > "$RB_TREE/docs/rb-dir/two.txt"
 RB_TH=$(printf '\340\271\204'); mkdir "$RB_TREE/docs/rb-sl" "$RB_TREE/docs/rb-th"
@@ -1195,6 +1200,8 @@ rb_case "a row that names the new path of a renamed directory" ok
 rb_dir; rb_git mv docs/rb-dir docs/rb-moved;         rb_case "a row that keeps the old path of a renamed directory" ok
 rb_dir; rb_git mv docs/rb-dir/one.txt docs/other-name.txt; rb_git rm -q docs/rb-dir/two.txt; sed_i 's/docs\/rb-dir/docs\/other-name.txt/' "$RB_TREE/PATCHES.md"
 rb_case "a row that names the one file kept from a deleted directory" ok
+rb_dir; rb_git mv docs/rb-dir/one.txt docs/other-name.txt; rb_git rm -q docs/rb-dir/two.txt; sed_i 's/docs\/rb-dir/docs\/other-name.txt\//' "$RB_TREE/PATCHES.md"
+rb_case "a directory row that adds a slash to the one file kept" "its file was only renamed: docs/rb-dir is now docs/other-name.txt"
 rb_dir; rb_git rm -q -r docs/rb-dir; rb_drop 'rb folder'
 rb_case "a row deleted with its directory" ok
 rb_dir; rb_git mv docs/rb-sl docs/rb-moved; rb_drop 'rb slash dir'
@@ -1203,8 +1210,9 @@ rb_dir; rb_git mv docs/rb-sl docs/rb-moved; sed_i 's/docs\/rb-sl/docs\/rb-moved/
 rb_case "a row with a trailing slash that names the new directory" ok
 rb_dir; rb_git rm -q -r docs/rb-sl; rb_drop 'rb slash dir'
 rb_case "a row with a trailing slash deleted with its directory" ok
-rb_dir; rb_git rm -q "docs/rb-th/a\"b.txt"; rb_git mv docs/rb-th docs/rb-moved; rb_drop 'rb quoted dir'
-rb_case "a row that drops a renamed directory of non-ASCII names" "its file was only renamed: docs/rb-th is now docs/rb-moved ("
+# Only the destination's spelling needs high-byte quoting with Git's default core.quotePath.
+rb_dir; rb_git mv docs/rb-dir "docs/rb-$RB_TH"; sed_i "s|docs/rb-dir|docs/rb-$RB_TH|" "$RB_TREE/PATCHES.md"
+rb_case "a row that names the non-ASCII destination of an ASCII directory" ok
 rb_dir; rb_git rm -q "docs/rb-th/$RB_TH.txt"; rb_git mv docs/rb-th docs/rb-moved; rb_drop 'rb quoted dir'
 rb_case "a row that drops a renamed directory of names git quotes" "its file was only renamed: docs/rb-th is now docs/rb-moved ("
 # #545 668-1: two changes crossed. The base names RB_A, which another change deleted: main is red, and
@@ -1234,7 +1242,8 @@ rb_git update-ref refs/remotes/origin/main "$RB_BASE"
 RB_Q='docs/rb"q.txt'; seq 200 260 > "$RB_TREE/$RB_Q"; cp "$RB_TREE/$RB_A" "$RB_TREE/docs/rb-0.txt"
 printf '%s\n' "| 2026-01-06 | removed:docs/rb-d.txt | rb back | rb why |" "| 2026-01-06 | docs/rb-never.txt | rb never | rb why |" \
   "| 2026-01-06 | rb-word | rb word | rb why |" "| 2026-01-06 | $RB_Q | rb quote | rb why |" \
-  "| 2026-01-06 | docs/x/../rb-b.txt | rb dots | rb why |" "| 2026-01-06 | docs//rb-b.txt | rb double | rb why |" >> "$RB_TREE/PATCHES.md"
+  "| 2026-01-06 | docs/x/../rb-b.txt | rb dots | rb why |" "| 2026-01-06 | docs//rb-b.txt | rb double | rb why |" \
+  "| 2026-01-06 | $RB_B/ | rb file slash | rb why |" >> "$RB_TREE/PATCHES.md"
 rb_git add -f -A; rb_git commit -q -m removed; rb_git update-ref refs/remotes/origin/main HEAD
 RB_ABSENT=$(rb_git rev-parse HEAD)
 rb_absent() { rb_git reset -q --hard "$RB_ABSENT"; }
@@ -1245,6 +1254,8 @@ rb_absent; rb_drop 'rb word';                        rb_case "a deleted row whos
 rb_absent; rb_drop 'rb dots';                        rb_case "a deleted row that spells its file with .." "$RB_GONE"
 rb_absent; rb_git mv "$RB_B" docs/rb-e.txt; rb_drop 'rb double'; sed_i 's/docs\/rb-b/docs\/rb-e/' "$RB_FRAG"
 rb_case "a deleted row that spells its renamed file with //" "$RB_GONE, and its file was already gone (the one edit accepted is removed:docs//rb-b.txt with"
+rb_absent; rb_git rm -q "$RB_B"; rb_drop 'rb file slash'; printf '%s\n' "| 2026-01-02 | $RB_A | rb change | rb why |" > "$RB_FRAG"
+rb_case "a row with a trailing slash deleted with a regular file" "$RB_GONE, and its file was already gone (the one edit accepted is removed:$RB_B/ with"
 rb_absent; rb_git mv "$RB_Q" docs/rb-e.txt; rb_drop 'rb quote'
 rb_case "a deleted row whose file has a quoted name and was renamed" "$RB_GONE"
 rb_absent; rb_git mv "$RB_A" docs/rb-c.txt; seq 5000 5300 > "$RB_TREE/docs/rb-0.txt"; rb_drop 'rb legacy'; printf '%s\n' "$RB_ONLY_B" > "$RB_FRAG"
