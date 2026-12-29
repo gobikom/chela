@@ -1,6 +1,6 @@
-# Refs #10, #32: core runtime/store changes. LOC at 860a3611 plus this change: context 14381 to 14477, kernel 23299 to 23321, providers 13597 to 13625, tools 28497 to 28518.
+# Refs #10, #32: core runtime/store changes. LOC at 860a3611 plus this change: context 14381 to 14482, kernel 23299 to 23321, providers 13597 to 13625, tools 28497 to 28518.
 [budgets]
-chela-context = 96
+chela-context = 101
 chela-kernel = 22
 chela-providers = 28
 chela-tools = 21
