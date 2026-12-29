@@ -41,6 +41,7 @@ use chela_providers::model_registry::{self, Lookup, Registry};
 use chela_providers::{classify_auth_failure, resolve_startup_auth};
 use chela_tools::msg_send::MSG_SEND_TOOL;
 use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
+use chela_transport::scrub::whole_text;
 use chela_transport::text::TextRenderer;
 use chela_transport::{EndReason, Event, ExitCode, StreamEmitter, UsageTotals};
 use sha2::{Digest, Sha256};
@@ -122,9 +123,11 @@ USAGE:
     chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat] [--expect-request ID [--expect-sha SHA256] [--expect-point POINT]]  # approve a gate-blocked task (re-queues it); --expect-* refuse when the request is not the one named
     chela tasks deny <id> [--reason TEXT] [--actor NAME] [--all-cwd]  # deny a gate-blocked task (re-queues it)
     chela tasks cancel <id> [--reason TEXT] [--actor NAME] [--force] [--all-cwd]  # cancel a stuck task (live lease needs --force)
+    chela tasks retry <id> [--reason TEXT] [--all-cwd]  # requeue a failed/cancelled task to start from the beginning; work may repeat
     chela orchestrate --batch FILE [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--no-commands] [--sandbox PRESET] [--mail-to SESSION_ID] [--quiet]
     chela orchestrate --issues N,N --repo OWNER/NAME --batch-id ID --gh-bin ABS [--agent NAME] [--allow-external-author] [--worker ...] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--no-commands] [--sandbox PRESET] [--mail-to SESSION_ID] [--quiet]
     chela orchestrate --report BATCH_ID [--json]
+    chela orchestrate --list [--json]
         --no-commands: this run's jobs get no tool that runs a command or drives another
         session (no bash, monitor_*, agent_*, ping_reply or MCP tools) and no configured
         verify commands. In-process worker only. Per run: pass it again to resume. Your
@@ -300,7 +303,7 @@ EXIT CODES:
     reloaded); then -p exits 3, and --interactive keeps the session (/model, then
     /retry) — exiting 3 at an otherwise clean end if that auth failure was never
     resolved. Framed sessions do this only with --approval-channel and
-    CHELA_TERMINAL_CHAT=1.
+    CHELA_TERMINAL_CHAT=1; a signal-ended framed session still exits 0.
 
     With --result: $? is authoritative; file exit_code matches $?. Missing file +
     non-zero $? is the signal. SQLite row is best-effort (may lag on write failure).
@@ -1330,6 +1333,11 @@ impl Cli {
         }
         if args[0] == "skills" {
             return Ok(Self::Skills(args[1..].to_vec()));
+        }
+        if args[0] == "orchestrate" && args[1..].iter().any(|a| a == "--list") {
+            return Ok(Self::OrchestrateBatch(
+                orchestrate_cli::OrchestrateOptions::parse(&args[1..])?,
+            ));
         }
         if args.iter().any(|a| a == "-h" || a == "--help") {
             if args[0] == "doctor" && args.len() == 2 {
@@ -3685,7 +3693,7 @@ impl TurnObserver for StreamObserver {
     fn on_assistant_text(&mut self, text: &str) {
         self.wire_emitted = false; // the final `message` supersedes every preview of the call
         self.emitter.emit_lossy(&Event::Message {
-            text: self.redactor.redact_for_display(text),
+            text: whole_text(|| self.redactor.redact_for_display(text)),
         });
     }
 
@@ -3709,7 +3717,7 @@ impl TurnObserver for StreamObserver {
         // too, as the same placeholder `on_tool_call` used (review r1 S3a).
         self.emitter.emit_lossy(&Event::ToolResult {
             id: wire_id(&self.redactor, id),
-            output: self.redactor.redact_for_display_json(output),
+            output: whole_text(|| self.redactor.redact_for_display_json(output)),
             is_error,
             status: Some(self.tool_status.take(id, is_error)),
         });
@@ -12995,13 +13003,30 @@ fn error_message_shown(
 
 type Redactor = chela_context::redactor::SecretRedactor;
 
-/// chela#541, #601: one error's `[event message, text line]`; `code` is the line's. `raw`
-/// masked once for the scrub, the display redaction and the JSON-escaped view; both share it
-/// shortened ([`masked_message_line`]) else whole, capped, masked again. When either final text
-/// shows a run main's does not ([`shows_no_more_runs`]), both show main's text with each span
-/// main's redaction lacks masked by its text, else (only pieces of that text show) `unaligned`.
-/// A credit refusal does not come here: its text is chela's own (chela#601).
+/// The ordinary event message and text line, or a marker for both if either
+/// may still show a split credential (chela#601).
 fn error_texts(raw: &str, code: &str, redactor: Option<&Redactor>) -> [String; 2] {
+    use chela_transport::scrub::{final_mask, scrub_one_line};
+    let (texts, prefix_len) = error_texts_of(raw, code, redactor);
+    let empty = Redactor::new(&Default::default());
+    let redactor = redactor.unwrap_or(&empty);
+    let (prefix, line) = texts[1].split_at(prefix_len);
+    let shown = final_mask(&scrub_one_line(&texts[0])).into_owned();
+    let line = final_mask(line);
+    let raw = error_wording(raw);
+    whole_text(|| {
+        let shows = |shown: &str| {
+            let masked = redactor.withhold(&raw, &|_| shown.to_string());
+            (masked != shown).then_some(masked)
+        };
+        let mark = shows(&shown).or_else(|| shows(&line))?;
+        Some([mark.clone(), format!("{prefix}{mark}")])
+    })
+    .unwrap_or(texts)
+}
+
+// The line's prefix length travels with it so withholding can keep the exact prefix.
+fn error_texts_of(raw: &str, code: &str, redactor: Option<&Redactor>) -> ([String; 2], usize) {
     use chela_transport::scrub::{final_mask, scrub_one_line as s};
     use chela_transport::scrub::{genuine_marker_len, scrub_one_line_union as union};
     let redact = |t: &str| redactor.map_or_else(|| t.to_string(), |r| r.redact_for_display(t));
@@ -13019,22 +13044,26 @@ fn error_texts(raw: &str, code: &str, redactor: Option<&Redactor>) -> [String; 2
     let short = masked_message_line(&masked, &marked);
     let mut texts = [short.as_deref(), Some(&masked)].into_iter().flatten();
     // Main's own text per sink: `error_wording`'s fixed words go in after its masking.
+    let prefix_len = |code: &str| "✗ [] ".len() + code.len();
     let main_of = |raw: &str| {
         let event = error_message_shown(redact(raw), redactor);
         let line = chela_transport::text::error_line(code, &event, &redact);
         [event, line]
     };
     let old = main_of(raw);
+    let old_prefix = prefix_len(&s(&redact(code)));
     // What each sink writes: the event's message is scrubbed again, both are final-masked.
     let last = |i, t: &str| final_mask(&if i == 0 { s(t) } else { t.into() }).into_owned();
     let fits = |i: usize, t: &String| shows_no_more_runs(&last(i, t), &last(i, &old[i]), &marked);
-    let line_of = |t: &String| format!("✗ [{}] {t}", s(code));
+    let line_code = s(code);
+    let line_of = |t: &String| format!("✗ [{line_code}] {t}");
+    let main_prefix = prefix_len(&line_code);
     // PR #618 round 2: the first whose both sinks fit main's final text (one decision): the new
     // text (short, then whole), main's, `unaligned`; each is built only when it is reached.
     let new = texts.find_map(|t| {
         let t = mask(&cap_error_text(t, &|t| t.into()));
         let line = line_of(&t);
-        (fits(0, &t) && fits(1, &line)).then_some([t, line])
+        (fits(0, &t) && fits(1, &line)).then_some(([t, line], main_prefix))
     });
     #[cfg(test)]
     k8_superset_tests::GUARD
@@ -13054,11 +13083,11 @@ fn error_texts(raw: &str, code: &str, redactor: Option<&Redactor>) -> [String; 2
             [Some(event), Some(line)]
                 if fits(0, &event) && fits(1, &line) && whole(0, &event) && whole(1, &line) =>
             {
-                [event, line]
+                ([event, line], old_prefix)
             }
             _ => {
                 let mark = "[REDACTED:unaligned]".to_string();
-                [mark.clone(), line_of(&mark)]
+                ([mark.clone(), line_of(&mark)], main_prefix)
             }
         }
     })
@@ -16792,6 +16821,286 @@ mod tests {
             tool_status: Default::default(),
         };
         (observer, recorder)
+    }
+
+    #[test]
+    fn final_message_and_tool_result_withhold_whole_but_deltas_do_not() {
+        use chela_kernel::TurnObserver;
+        let (mut stream, recorder) = redacting_stream_observer(&[], None);
+        let split = format!("sample ghp_{}[1;31m{}", "K7".repeat(4), "q9".repeat(14));
+        let mark = "[REDACTED:unaligned]";
+        stream.partial = Some(chela_context::redactor::StreamingRedactor::new(
+            stream.redactor.clone(),
+        ));
+        stream.on_text_delta(&split);
+        stream.on_text_block_end();
+        stream.on_assistant_text(&split);
+        stream.on_tool_result(
+            "id",
+            &serde_json::json!({"stdout": split}).to_string(),
+            false,
+        );
+        let events: Vec<_> = recorder.events().collect();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["type"], "message_delta");
+        assert_eq!(events[0]["text"], split);
+        assert_eq!(events[1]["type"], "message");
+        assert_eq!(events[1]["text"], mark);
+        assert_eq!(events[2]["type"], "tool_result");
+        assert_eq!(events[2]["output"], mark);
+    }
+
+    fn assert_all_secret_splits(hidden_forms: &[&str]) {
+        use chela_kernel::TurnObserver;
+        let body = ["Q7w9C4v8N2", "a5J6s3F7d1", "B8y4K2m9P6", "z3H5t7"].concat();
+        let registered = ["Qa7Synthetic", "BlueCedar7174"].concat();
+        let mut leaks = Vec::new();
+        for (family, value) in [
+            ("github", format!("ghp_{body}")),
+            ("openai", format!("sk-proj-{body}")),
+            ("slack", format!("xoxb-{body}")),
+            ("registered", registered.clone()),
+        ] {
+            for &hidden in hidden_forms {
+                for i in 1..value.len() {
+                    let split = format!("sample {}{hidden}{} end", &value[..i], &value[i..]);
+                    // Generic tool results are known-value masked before the observer. Also
+                    // exercise the already display-masked spelling (including vendor markers).
+                    let secrets = [
+                        ("SECRET", registered.as_str()),
+                        ("PREFIX", &registered[..12]),
+                    ];
+                    // Register the exact first piece in one case so the ordinary tool mask
+                    // can consume it before the final boundary sees the rest.
+                    let known = if family == "registered" && i == 12 {
+                        &secrets[..]
+                    } else {
+                        &secrets[..1]
+                    };
+                    let (mut stream, recorder) = redacting_stream_observer(known, None);
+                    let tool = stream.redactor.redact(&split);
+                    let pre_masked = stream.redactor.redact_for_display_json(&tool);
+                    stream.on_tool_result("raw", &tool, false);
+                    stream.on_tool_result("masked", &pre_masked, false);
+                    stream.on_assistant_text(&split);
+                    let [event, line] =
+                        super::error_texts(&split, "turn_error", Some(&stream.redactor));
+                    let events: Vec<_> = recorder.events().collect();
+                    assert_eq!(events.len(), 3);
+                    for (sink, shown) in [
+                        ("tool", events[0]["output"].as_str().unwrap()),
+                        ("pre-masked tool", events[1]["output"].as_str().unwrap()),
+                        ("message", events[2]["text"].as_str().unwrap()),
+                        ("error event", &event),
+                        ("error line", &line),
+                    ] {
+                        if (0..=value.len() - 8).any(|j| shown.contains(&value[j..j + 8])) {
+                            leaks.push((family, hidden, i, sink));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            leaks.is_empty(),
+            "{} leaks; first cases: {:?}",
+            leaks.len(),
+            &leaks[..leaks.len().min(12)]
+        );
+    }
+
+    #[test]
+    fn final_boundaries_hide_control_split_secrets() {
+        assert_all_secret_splits(&["\x1b[0m", "\u{200b}", "\r"]);
+    }
+
+    #[test]
+    fn final_boundaries_hide_secrets_split_by_a_json_control_escape() {
+        // A tool result is JSON text, so a raw control character reaches the rule as its escape.
+        for raw in ["\r", "\u{8}", "\u{c}"] {
+            let json = serde_json::json!(raw).to_string();
+            assert_all_secret_splits(&[raw, json.trim_matches('"')]);
+        }
+        assert_all_secret_splits(&[r"\v", r"\a"]);
+    }
+
+    #[test]
+    fn final_boundaries_hide_filler_split_secrets() {
+        assert_all_secret_splits(&["\u{115f}", "\u{1160}", "\u{3164}", "\u{ffa0}"]);
+    }
+
+    #[test]
+    fn error_withholding_uses_the_whole_error() {
+        let (head, tail) = ("Qa7Synthetic", "BlueCedar7174");
+        let value = format!("{head}{tail}");
+        let (known, _) = redacting_stream_observer(&[("K", &value)], None);
+        let split = format!("{head}[31m{tail}");
+        let masked = format!("password=\"{split}\"");
+        let body = serde_json::json!({"error": {"message": "slow down"}, "id": split});
+        let mark = "[REDACTED:unaligned]";
+        for (raw, expected, withheld) in [
+            (format!("readable {masked}"), "readable", false),
+            (format!("p returned 429: {body}"), "slow down", true),
+            (format!("p returned 429 x-api-key: {body}"), head, true),
+            (
+                format!("p returned 529 <unknown status code>: {masked}"),
+                "provider overloaded",
+                false,
+            ),
+            (
+                format!("{} {split} {}", "a".repeat(3600), "b".repeat(600)),
+                "characters not shown",
+                true,
+            ),
+            (
+                format!("{} {split} {}", "a".repeat(3492), "b".repeat(600)),
+                &head[..6],
+                true,
+            ),
+        ] {
+            let (ordinary, _) = super::error_texts_of(&raw, "turn_error", Some(&known.redactor));
+            assert!(ordinary[0].contains(expected), "{expected}");
+            let texts = super::error_texts(&raw, "turn_error", Some(&known.redactor));
+            if withheld {
+                assert_eq!(texts[0], mark, "{expected}");
+            } else {
+                assert_eq!(texts, ordinary);
+            }
+        }
+    }
+
+    #[test]
+    fn error_withholding_checks_both_final_texts() {
+        let vendor = format!("ghp_K7[31m{}", "q9".repeat(14));
+        let raw = format!("[REDACTED:note\u{200d} {vendor}]");
+        let mark = "[REDACTED:unaligned]";
+        // Only the event keeps the joiner, so only one sink sees a genuine marker each time.
+        for label in [format!("note {vendor}"), format!("note\u{200d} {vendor}")] {
+            let r = super::Redactor::new(&[(label, "Qa7UnrelatedValue".into())].into());
+            assert_eq!(
+                super::error_texts(&raw, "turn_error", Some(&r)),
+                [mark, "✗ [turn_error] [REDACTED:unaligned]"]
+            );
+        }
+    }
+
+    #[test]
+    fn error_withholding_keeps_the_redacted_prefix() {
+        let code = "turn_error";
+        let (known, _) = redacting_stream_observer(&[("K", code)], None);
+        let raw = format!("bad credential {}[31m{}", "ghp_K7", "q9".repeat(14));
+        assert_eq!(
+            super::error_texts(&raw, code, Some(&known.redactor)),
+            [
+                "[REDACTED:unaligned]",
+                "✗ [[REDACTED:K]] [REDACTED:unaligned]"
+            ]
+        );
+    }
+
+    #[test]
+    fn final_sinks_recognize_hidden_forms() {
+        let (head, tail) = ("Z7Synthetic", "q9Cedar7174BlueFox");
+        let value = format!("{head}{tail}");
+        let (known, _) = redacting_stream_observer(&[("K", &value)], None);
+        let mark = "[REDACTED:unaligned]";
+        let empty = super::Redactor::new(&Default::default());
+        for hidden in [
+            "[m",
+            "[K",
+            "[0x",
+            "[0X",
+            "\x1b[m",
+            "\x1b[K",
+            "\x1b(B",
+            "\x1b]0;t\x07",
+            "\x1bP1\x1b\\",
+            "\x1bp",
+            "\x1b{",
+            "\x1bp[31m",
+            "\x1bpbody\x07",
+            r"\x1b",
+            r"\u001b",
+            r"\x1b[31m",
+            r"\u001b(B",
+            r"\x1bpbody\A",
+            r"\Ep",
+            r"\u2020",
+            r"\u2021",
+            r"\u2023",
+            r"\u2029",
+            r"\u202f",
+            r"\u206f",
+            "&ZWJ;",
+        ] {
+            let registered = format!("{head}{hidden}{tail}");
+            let vendor = format!("ghp_K7{hidden}{tail}B8C4");
+            for (text, r, label) in [
+                (&registered, &known.redactor, "K"),
+                (&vendor, &empty, "github-token"),
+            ] {
+                let shown = super::whole_text(|| r.redact_for_display(text));
+                assert!(
+                    shown == mark || shown == format!("[REDACTED:{label}]"),
+                    "{hidden:?}"
+                );
+            }
+            let [event, line] = super::error_texts(&vendor, "turn_error", None);
+            assert!(
+                event == mark || event == "[REDACTED:github-token]",
+                "{hidden:?}"
+            );
+            assert_eq!(line, format!("✗ [turn_error] {event}"), "{hidden:?}");
+        }
+    }
+
+    #[test]
+    fn error_withholding_scales_with_many_tokens() {
+        use std::time::{Duration, Instant};
+        let time = |n| {
+            let raw: String = (0..n)
+                .map(|i| format!("ghp_{i:08}[31m{} ", "q9".repeat(14)))
+                .collect();
+            let start = Instant::now();
+            assert_eq!(
+                super::error_texts(&raw, "turn_error", None)[0],
+                "[REDACTED:unaligned]"
+            );
+            start.elapsed()
+        };
+        let best = |n| (0..3).map(|_| time(n)).min().unwrap();
+        let (small, big) = (best(512), best(4096));
+        assert!(
+            big < small * 16 + Duration::from_millis(60),
+            "{small:?} -> {big:?}"
+        );
+    }
+
+    #[test]
+    fn error_withholding_pairs_the_event_and_line_and_survives_wire_cleaning() {
+        let (stream, recorder) = redacting_stream_observer(&[], None);
+        let split = format!("ghp_{}[1;31m{}", "K7".repeat(4), "q9".repeat(14));
+        let mark = "[REDACTED:unaligned]";
+        for r in [None, Some(&stream.redactor)] {
+            let raw = format!("bad credential {split} given");
+            let [event, line] = super::error_texts(&raw, "turn_error", r);
+            assert_eq!(event, mark);
+            assert_eq!(line, format!("✗ [turn_error] {mark}"));
+            super::fail_turn(
+                &stream.emitter,
+                super::ExitCode::Internal,
+                "turn_error",
+                &raw,
+                (None, None),
+                None,
+                r,
+            );
+        }
+        let errors: Vec<_> = recorder.events().filter(|e| e["type"] == "error").collect();
+        assert_eq!(errors.len(), 2);
+        assert!(errors
+            .iter()
+            .all(|e| e["message"] == mark && e["code"] == "turn_error"));
     }
 
     /// chela#1192 K4: a kernel note is one non-fatal `error` event (redacted), never tool

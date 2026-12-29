@@ -1086,7 +1086,14 @@ resume(session_id) -> session                           # reattach from SQLite s
     (known values + credential shapes + private-key blocks) at line granularity — text is held
     back until a newline, before an unclosed `-----BEGIN`, and before a tail that could still become a known
     value — so the deltas since the last `message_delta_reset` (or the call start), concatenated, are
-    a prefix of the display-redacted `message` text of a call that has one text block. A tool call
+    a prefix of the display-redacted `message` text of a call that has one text block, unless that
+    `message` is withheld: it is then only `[REDACTED:unaligned]` (chela#601). A run of token
+    characters and hidden forms beside a recognized marker also withholds the text if it has
+    at least eight token characters and one hidden form before the end farther from the
+    marker. Whole-text withholding applies
+    only to final message text, tool result output, the paired error message
+    and line, and session approval display text. It is off when `CHELA_SUBAGENT` is set.
+    Other output, including streaming previews, keeps its ordinary redaction. A tool call
     ends a text block: the held tail is released and the next block is redacted on its own, as its
     `message` is, so a call with several text blocks streams the blocks back to back (no separator). The Responses
     stream flushes tool calls after all text, so a Codex call is one block; Anthropic ends a block
@@ -1109,8 +1116,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     (joined by `\n`) a running call wrote to stdout or stderr since its previous
     `tool_progress`, at most 1024 bytes (cut on a char boundary after redaction), at most one
     event per call per second, lossy. `id` is the call's `tool_call` id. A partial trailing line
-    is never sent. The chunk is read back from the same pipeline as the final `tool_result`:
-    at each drain a worker builds the `bash` output document a clean exit would produce from
+    is never sent. Progress keeps ordinary redaction even when the final result is withheld.
+    At each drain a worker builds the `bash` output document a clean exit would produce from
     both streams so far, redacts it as the call and the wire do (the one serialisation, the
     JSON display redaction), and takes the redacted `stdout` and `stderr` strings out of it,
     so a mask that reads the pretty-printed document (a quote or `key: |` block over several
@@ -1226,9 +1233,11 @@ resume(session_id) -> session                           # reattach from SQLite s
     the same lock. Before running it, the loop emits `input_taken {input_seq, source: user,
     kind, waiting}`. `input_seq` is the frame's `n`; `kind` is `turn` for a prompt,
     `command` for chat commands (including `/retry` and `/compact`), or `skip` for work
-    that starts neither. Both kinds of receipt count the same queue, including steers that
-    became prompts, in `waiting`. Dropped work gets `input_ack` with `not_delivered`,
-    not an `input_taken`. Without either opt-in, ordinary work has no queue receipts and
+    that starts neither. `waiting` counts queued work after the event, including a frame
+    popped but not yet reported taken or `not_delivered`. It counts steers that became
+    prompts (a merged prompt counts once), but not steers in the running turn's inbox.
+    Dropped queued work gets `input_ack` with `not_delivered`, not an `input_taken`.
+    Without either opt-in, ordinary work has no queue receipts and
     `process_start.input_events` is absent. The environment flag is not passed to children.
     **steer** (chela#609, `--approval-channel` only, refused `no_human_channel` otherwise):
     The reader decides and acks under the same lock that ends the turn. A running turn reads the
@@ -1241,7 +1250,9 @@ resume(session_id) -> session                           # reattach from SQLite s
     `max_retries` 0: by default, exhausting the retries is a hard error.
     A stop, session end, hard error, or exhausted context drops the leftovers;
     a duplicate check can skip the merged prompt. In either case every dropped id gets a second
-    `input_ack`, `rejected` with `not_delivered`. Missing, non-string, or blank `text`, and any
+    `input_ack`, `rejected` with `not_delivered`. A hard error takes the whole turn out of the
+    conversation, so this includes the steers which that turn had read: the model may have acted on
+    them, and sending one again may do it twice. Missing, non-string, or blank `text`, and any
     `skill`, `attachments`, or `steer_ids` key are `malformed`. A steer never answers an approval
     or runs as a slash command.
     **`--allow-set-model`** (framed interactive input only, else a usage error): accepts
@@ -1378,7 +1389,8 @@ resume(session_id) -> session                           # reattach from SQLite s
 - **Exit/error codes:** 0 = clean, 1 = task failed, 2 = policy fail-closed block unresolved,
   3 = provider authentication failure (credential resolution failed at startup, or an otherwise
   clean plain chat or framed `--approval-channel` chat with `CHELA_TERMINAL_CHAT=1` ends
-  after an authentication failure with no successful turn since), 4 = context exhausted after compaction,
+  after an authentication failure with no successful turn since; a signal-ended framed
+  session is not upgraded to 3), 4 = context exhausted after compaction,
   10 = internal error (in a framed session also the fail-closed exit: spool write error,
   reader or signal-thread death, input-spool overflow, a failed `auth_init`/detach
   bootstrap — named by `process_end.reason` when the spool is still writable; plain

@@ -433,6 +433,11 @@ impl ReapOwner {
         reap_bounded(&mut OwnerPoll(self), grace)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn reap_still_pinned(state: GroupState, elapsed: Duration) -> bool {
+        state == GroupState::Live || elapsed < REAP_GRACE
+    }
+
     /// Reap after the group is empty, keeping its number pinned until then.
     pub(crate) fn poll_reap(
         &self,
@@ -461,10 +466,7 @@ impl ReapOwner {
                     }
                     inner.group_killed_at = Some(Instant::now());
                 }
-                // Do not wait forever if the member list cannot be read.
-                if state == GroupState::Live
-                    || inner.group_killed_at.unwrap().elapsed() < REAP_GRACE
-                {
+                if Self::reap_still_pinned(state, inner.group_killed_at.unwrap().elapsed()) {
                     return Ok(None);
                 }
             }
@@ -709,7 +711,7 @@ impl Drop for ReapGuard {
 
 #[cfg(test)]
 #[cfg(unix)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use chela_policy::process_registry::{
         is_tracked_for_tests, kill_group_for_tests, recorded_signals_for_tests, set_seam_for_tests,
@@ -746,6 +748,29 @@ mod tests {
             .stderr(std::process::Stdio::null());
         cmd.process_group(0);
         cmd.spawn().expect("spawn leader")
+    }
+
+    // Keep the TERM-ignoring member alive on a pipe, not a timer. Closing the writer
+    // lets it exit even if a regression reaps the leader without killing the group.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn exited_leader_with_live_member(
+    ) -> (Arc<ReapOwner>, ReapGuard, std::process::ChildStdin) {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exec 3<&0; trap '' TERM; (read -r line <&3) & exit 7"])
+            .stdin(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let writer = child.stdin.take().unwrap();
+        let owner = ReapOwner::new(child);
+        let guard = ReapGuard::new(&owner);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(owner.peek_leader(), Peek::Exited) {
+            assert!(Instant::now() < deadline, "leader never exited");
+            std::thread::sleep(POLL);
+        }
+        assert_eq!(group_state(owner.pid() as i32), GroupState::Live);
+        (owner, guard, writer)
     }
 
     /// An owned, registered leader; the group is registered like `run_parsed_if` does it.
@@ -788,6 +813,17 @@ mod tests {
         });
         rx.recv_timeout(Duration::from_secs(2))
             .expect("deadlock: the call did not return within 2 s")
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn unknown_group_unpins_at_reap_grace() {
+        let pinned = |elapsed| ReapOwner::reap_still_pinned(GroupState::Unknown, elapsed);
+        assert!(pinned(REAP_GRACE - Duration::from_nanos(1)));
+        assert!(
+            !pinned(REAP_GRACE),
+            "an unreadable group must not pin forever"
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -1215,7 +1251,7 @@ mod tests {
         let dir = temp_dir();
         let pidfile = dir.path().join("pid");
         let script = format!(
-            "( trap '' TERM; exec sleep 30 ) & echo $! > '{}'; trap 'exit 0' TERM; \
+            "trap '' TERM; sleep 30 & echo $! > '{}'; trap 'exit 0' TERM; \
              touch '{}'; while :; do sleep 0.05; done",
             pidfile.display(),
             dir.path().join("ready").display()
@@ -1228,12 +1264,12 @@ mod tests {
             .parse()
             .unwrap();
         let failures = terminate_group_for_tests(pgid, Duration::from_millis(500));
-        let survived = chela_policy::process_registry::group_state(pgid)
-            == chela_policy::process_registry::GroupState::Live;
+        let survived = group_state(pgid) != GroupState::Gone;
         if survived {
             unsafe { libc::kill(descendant, libc::SIGKILL) };
         }
         assert!(!survived, "a TERM-ignoring descendant survived the sweep");
+        assert!(recorded_signals_for_tests(pgid).contains(&libc::SIGKILL));
         assert!(failures.is_empty(), "{failures:?}");
         assert!(owner.reap_within(Duration::from_secs(2)).expect("reap"));
         assert!(matches!(owner.state(), LeaderState::Reaped(_)));

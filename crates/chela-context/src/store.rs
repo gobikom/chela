@@ -1656,6 +1656,10 @@ pub struct SkippedHits {
 }
 
 impl SkippedHits {
+    pub(crate) fn record(&mut self, kind: std::io::ErrorKind) {
+        self.kinds.push(kind);
+    }
+
     /// Number of hits skipped. A lower bound when [`Self::limit_reached`] is true.
     #[must_use]
     pub fn count(&self) -> usize {
@@ -1942,6 +1946,7 @@ fn list_matching(
          AND CASE WHEN json_valid(message_json) THEN \
            json_extract(message_json, '$.role')='user' \
            AND json_extract(message_json, '$.origin') IS NULL ELSE 0 END \
+         AND instr(plain_text, ?2)<>1 AND instr(plain_text, ?3)<>1 \
          AND trim(plain_text, char(9, 10, 13, 32))<>'' ORDER BY message_id LIMIT 1",
     )?;
     // A display field that is not UTF-8 is shown with replacement characters, never fatal.
@@ -1982,7 +1987,14 @@ fn list_matching(
             Ok(text_start(stored, FIRST_PROMPT_BYTES))
         };
         let first = prompt
-            .query_row([row.get::<_, i64>(0)?], start)
+            .query_row(
+                params![
+                    row.get::<_, i64>(0)?,
+                    crate::compaction::SUMMARY_PREFIX,
+                    crate::compaction::FALLBACK_NOTICE
+                ],
+                start,
+            )
             .optional()?;
         let prompt_cut = first.as_ref().is_some_and(|(_, cut)| *cut);
         let first_prompt = first.map(|(text, _)| text);
@@ -2064,7 +2076,7 @@ fn dir_missing(stored: &str) -> bool {
 
 /// `None` for a cwd that names no directory now, and for a relative one: a stored `.` would
 /// resolve against the reader's own cwd and so match every caller (chela#528 B-L1).
-fn canonical_cwd(path: &str) -> std::io::Result<Option<std::path::PathBuf>> {
+pub(crate) fn canonical_cwd(path: &str) -> std::io::Result<Option<std::path::PathBuf>> {
     use std::io::ErrorKind::{NotADirectory, NotFound};
     if !std::path::Path::new(path).is_absolute() {
         return Ok(None);
@@ -2906,7 +2918,14 @@ pub(crate) const LEDGER_TRIGGERS: [(&str, &str); 9] = [
     (
         "ledger_tasks_terminal_final",
         "CREATE TRIGGER ledger_tasks_terminal_final BEFORE UPDATE ON ledger_tasks
-WHEN OLD.status IN ('done','failed','cancelled')
+WHEN OLD.status IN ('done','failed','cancelled') AND NOT (
+    OLD.status IN ('failed','cancelled') AND NEW.status = 'queued' AND NEW.attempt = 0
+    AND NEW.reason IS NULL AND NEW.result_json IS NULL AND NEW.terminal_ms IS NULL
+    AND NEW.lease_token IS NULL AND NEW.lease_owner IS NULL AND NEW.lease_expires_ms IS NULL
+    AND NEW.id = OLD.id AND NEW.cwd = OLD.cwd AND NEW.queue = OLD.queue
+    AND NEW.dedupe_key IS OLD.dedupe_key AND NEW.batch_id IS OLD.batch_id
+    AND NEW.spec_json = OLD.spec_json AND NEW.max_attempts = OLD.max_attempts
+    AND NEW.created_ms = OLD.created_ms)
 BEGIN SELECT RAISE(ABORT, 'ledger: terminal task is final (update)'); END",
     ),
     (
@@ -3557,6 +3576,35 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("chela-store-{name}-{}", make_token()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("sessions.db")
+    }
+
+    #[test]
+    fn list_preview_skips_compaction_heads() {
+        use crate::compaction::{rebuild_session, FALLBACK_NOTICE, SUMMARY_PREFIX};
+        let path = temp_db("compacted-preview");
+        let mut store = SessionStore::open_or_create(&path, "m", ".").unwrap();
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("old prompt"));
+        store.save_turn(&session, 1, &Spend::default()).unwrap();
+        let stored = list_sessions(&store.db, None).unwrap().0;
+        assert_eq!(stored[0].first_prompt.as_deref(), Some("old prompt"));
+        let later = format!("What does {SUMMARY_PREFIX} mean?");
+        for head in [
+            format!("{SUMMARY_PREFIX}\n\nsummary"),
+            FALLBACK_NOTICE.to_string(),
+        ] {
+            session = rebuild_session(&session, vec![ConversationMessage::user_text(head)]);
+            for expected in [None, Some(later.as_str())] {
+                if let Some(text) = expected {
+                    session.push(ConversationMessage::user_text(text));
+                }
+                store.save_turn(&session, 2, &Spend::default()).unwrap();
+                let rows = list_sessions(&store.db, None).unwrap().0;
+                assert_eq!(rows[0].first_prompt.as_deref(), expected);
+            }
+        }
+        drop(store);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     /// chela#162 item 90: several threads opening one brand-new sessions.db at once must all

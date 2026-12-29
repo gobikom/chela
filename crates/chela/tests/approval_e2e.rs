@@ -732,32 +732,6 @@ done
     assert_held(last, "bash", &err);
 }
 
-fn openai_bash_sse(command: &str) -> String {
-    openai_tool_sse("bash", &json!({"command": command}))
-}
-
-fn openai_tool_sse(tool: &str, input: &Value) -> String {
-    let arguments = input.to_string();
-    let call = json!({"index":0,"id":"call_1","type":"function",
-        "function":{"name":tool,"arguments":arguments}});
-    format!(
-        "\u{1c}{}",
-        openai_sse(json!({"tool_calls":[call]}), "tool_calls")
-    )
-}
-
-fn openai_sse(delta: Value, stop: &str) -> String {
-    let chunk = |delta, stop| {
-        json!({"id":"c","object":"chat.completion.chunk",
-        "model":"mock","choices":[{"index":0,"delta":delta,"finish_reason":stop}]})
-    };
-    format!(
-        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-        chunk(delta, Value::Null),
-        chunk(json!({}), json!(stop))
-    )
-}
-
 /// The mock with `first` as the reply to a request without a tool_result; every
 /// request body is kept in `bodies`. `first` may script several replies joined by
 /// `\u{1e}`: request n (n tool_results so far) gets reply n, later ones text.
@@ -786,13 +760,7 @@ fn mock_provider_with(first: String, bodies: Arc<Mutex<Vec<String>>>) -> String 
                     + body.matches(r#""role":"tool""#).count();
                 // chela#1202: `\u{1f}<parent first>\u{1f}<child first>` serves a parent (it
                 // offers the `agent` tool) and its spawned child (it does not) apart.
-                let reply = if let Some(openai) = first.strip_prefix('\u{1c}') {
-                    if body.contains(r#""role":"tool""#) {
-                        openai_sse(json!({"content":"done"}), "stop")
-                    } else {
-                        openai.to_string()
-                    }
-                } else if let Some(roles) = first.strip_prefix('\u{1f}') {
+                let reply = if let Some(roles) = first.strip_prefix('\u{1f}') {
                     let (parent_first, child_first) = roles.split_once('\u{1f}').expect("roles");
                     let mine = if body.contains(r#""name":"agent""#) {
                         parent_first
@@ -3317,11 +3285,7 @@ fn model_commands_use_the_approval_chat_default() {
                 if tool == "monitor_start" {
                     input["description"] = json!("check sandbox writes");
                 }
-                if credentials {
-                    tool_call_sse(tool, &input)
-                } else {
-                    openai_tool_sse(tool, &input)
-                }
+                tool_call_sse(tool, &input)
             },
             true,
             &env,

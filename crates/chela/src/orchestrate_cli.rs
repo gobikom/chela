@@ -81,6 +81,9 @@ pub(crate) enum OrchestrateOptions {
         id: String,
         json: bool,
     },
+    List {
+        json: bool,
+    },
 }
 
 const EXTERNAL_WORKER: &str =
@@ -95,7 +98,7 @@ impl OrchestrateOptions {
         let mut args = args.iter().map(String::as_str);
         while let Some(flag) = args.next() {
             let value = match flag {
-                "--sandbox-default" | "--quiet" | "--json" | "--no-commands" => "",
+                "--sandbox-default" | "--quiet" | "--json" | "--no-commands" | "--list" => "",
                 "--allow-external-author" => "",
                 "--batch" | "--report" | "--worker" | "--claude-bin" | "--gate-file"
                 | "--issues" | "--repo" | "--batch-id" | "--gh-bin" | "--agent"
@@ -108,6 +111,14 @@ impl OrchestrateOptions {
             if flags.insert(flag, value).is_some() {
                 return Err(format!("chela orchestrate: duplicate flag {flag}"));
             }
+        }
+        if flags.remove("--list").is_some() {
+            let json = flags.remove("--json").is_some();
+            return if flags.is_empty() {
+                Ok(Self::List { json })
+            } else {
+                Err("chela orchestrate: flags do not match the selected mode".into())
+            };
         }
         let usage = |e: String| format!("chela orchestrate: {e}");
         let mode = (
@@ -170,7 +181,7 @@ impl OrchestrateOptions {
                     json: flags.remove("--json").is_some(),
                 },
                 _ => return Err(
-                    "chela orchestrate: specify --batch FILE, --issues N,... or --report BATCH_ID"
+                    "chela orchestrate: specify --batch FILE, --issues N,..., --report BATCH_ID or --list"
                         .into(),
                 ),
             };
@@ -184,7 +195,11 @@ impl OrchestrateOptions {
     /// child will read it. `--report` is not a start.
     pub(crate) fn start_summary(&self) -> Result<(String, String), String> {
         let Self::Batch { source, worker, .. } = self else {
-            return Err("use /orchestrate status ID, not --report".into());
+            return Err(match self {
+                Self::List { .. } => "use chela orchestrate --list outside the REPL",
+                _ => "use /orchestrate status ID, not --report",
+            }
+            .into());
         };
         let name = match worker {
             WorkerChoice::InProcess => "in-process",
@@ -613,7 +628,7 @@ impl Scope<'_> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 struct Counts {
     done: usize,
     failed: usize,
@@ -795,7 +810,7 @@ fn asked_level(
     worker: &WorkerChoice,
     err: &mut dyn Write,
     r: &SecretRedactor,
-) -> Result<(Option<SandboxPreset>, Option<File>), SupervisorExit> {
+) -> Result<(Option<SandboxPreset>, Option<batch_lock::BatchLock>), SupervisorExit> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string()).and_then(|cwd| ledger::canonical_cwd(&cwd).map_err(|e| e.to_string()))
         .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
     let home = path.parent().unwrap_or(Path::new("."));
@@ -831,13 +846,13 @@ struct Observer {
     failures: u8,
     report: Option<BatchReport>,
     /// The batch driver lock (chela#256), held until the process ends.
-    lock: Option<File>,
+    lock: Option<batch_lock::BatchLock>,
     /// #266: the `--mail-to` bridge, when the operator asked for one.
     bridge: Option<MailBridge>,
 }
 
 #[rustfmt::skip] // compact: chela crate LOC budget
-fn driver_lock(home: &Path, cwd: &str, id: &str, err: &mut dyn Write, r: &SecretRedactor) -> Result<File, SupervisorExit> {
+fn driver_lock(home: &Path, cwd: &str, id: &str, err: &mut dyn Write, r: &SecretRedactor) -> Result<batch_lock::BatchLock, SupervisorExit> {
     match batch_lock::acquire(home, cwd, id) {
         Ok((file, _)) => Ok(file),
         Err(batch_lock::LockError::Busy(lock)) => Err(diagnostic(err, r, ExitCode::PolicyBlock, &format!("another chela orchestrate is driving batch {id} (lock {}); not driving", lock.display()))),
@@ -870,19 +885,27 @@ impl LoopHooks for Observer {
                 .map_err(|e| diagnostic(err, r, ExitCode::PolicyBlock, &e))?;
         }
         let lock = self.lock.as_mut().expect("driver lock acquired above");
-        // Another run may have tightened the record since we chose a level.
-        let recorded = batch_lock::read_level(lock)
-            .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
+        // Recheck both records under lock: another run may have tightened them since we chose.
+        let recorded =
+            (lock.read_level()).map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
         if batch_lock::strictest(sandbox, recorded) != sandbox {
             let msg = "another run asked for a stricter sandbox level; run this again";
             return Err(diagnostic(err, r, ExitCode::TaskFailed, msg));
         }
         // If we crash during submission, a resume must keep this level.
-        let appended = batch_lock::record_level(lock, sandbox)
-            .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
+        let appended = if recorded == sandbox {
+            None
+        } else {
+            (lock.record_level(sandbox))
+                .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?
+        };
+        let before = appended.and_then(|_| scope.rows(writer).ok());
         if let Err(mut e) = scope.submit(writer, &self.batch, label) {
-            if let Some(len) = appended {
-                if let Err(restore) = batch_lock::restore_record(lock, len) {
+            // Submit can refuse after commit. Keep the stricter level unless both reads agree.
+            if let Some(len) = appended.filter(|_| {
+                before.is_some_and(|before| scope.rows(writer).is_ok_and(|after| before == after))
+            }) {
+                if let Err(restore) = lock.restore_record(len) {
                     e.push_str(&format!(
                         "; could not restore the batch's sandbox record: {restore}"
                     ));
@@ -993,6 +1016,30 @@ fn safe_reason(r: &SecretRedactor, s: &str) -> String {
     sanitize_reason(&r.one_line_safe(s))
 }
 
+fn report_title(r: &SecretRedactor, spec_json: &str) -> Option<String> {
+    let spec: Value = serde_json::from_str(spec_json).ok()?;
+    let agent = &spec["agent"];
+    // Mask the full source before selecting a line so a cross-line secret is not cut in two.
+    let prompt = spec["prompt"]
+        .as_str()
+        .or_else(|| agent["prompt"].as_str())
+        .map(|s| r.redact_for_display_json(s));
+    let description;
+    let source = if let Some(title) = prompt.as_deref().and_then(orchestrate_issues::prompt_title) {
+        title
+    } else if let Some(s) = agent["description"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        description = r.redact_for_display_json(s);
+        &description
+    } else {
+        prompt.as_deref()?.lines().find(|s| !s.trim().is_empty())?
+    };
+    let title = safe_reason(r, source);
+    (!title.trim().is_empty()).then_some(title)
+}
+
 fn diagnostic(
     err: &mut dyn Write,
     r: &SecretRedactor,
@@ -1054,6 +1101,10 @@ impl BatchReport {
         for (task, status, request) in tasks {
             let pick = |p: &Value, key| r.one_line_safe(p[key].as_str().unwrap_or("unknown"));
             let events = ledger::events(db, task.id)?;
+            let started_ms = events
+                .iter()
+                .find(|e| e.kind.is_none() && e.to_status == TaskStatus::Leased)
+                .map(|e| e.at_ms);
             let payloads_for = |kind| ledger::events_of_kind(db, task.id, kind);
             let starts = payloads(&payloads_for(EventKind::DispatchStarted)?);
             let budgets = payloads(&payloads_for(EventKind::BudgetObservation)?);
@@ -1125,10 +1176,10 @@ impl BatchReport {
             // result in place, and the sweep is the other writer of `failed`.
             let together = task.status == TaskStatus::Failed
                 && task.reason.as_deref() != Some("lease_exhausted");
-            let detail = stored
-                .as_ref()
-                .and_then(|v| v["summary"].as_str())
-                .filter(|s| together && !s.trim().is_empty());
+            let title = report_title(r, &task.spec_json);
+            let summary = stored.as_ref().and_then(|v| v["summary"].as_str());
+            let answer = summary.filter(|_| task.status == TaskStatus::Done);
+            let detail = summary.filter(|s| together && !s.trim().is_empty());
             let cost = stored.as_ref().and_then(|v| {
                 CostSummary::deserialize(v.get("cost").filter(|c| c.is_object())?).ok()
             });
@@ -1158,7 +1209,9 @@ impl BatchReport {
             });
             report.tasks.push(json!({"id": task.id, "key": r.one_line_safe(task.dedupe_key.as_deref().unwrap_or("unknown")), "status": status,
                 "attempt": task.attempt, "max_attempts": task.max_attempts, "dispatches": dispatches, "approval": approval,
-                "latest_reason": task.reason.as_deref().map(|s| safe_reason(r, s)), "latest_detail": detail.map(|s| safe_reason(r, s)), "latest_reported_cost": cost, "cost_partial": partial}));
+                "title": title, "answer": answer.map(|s| safe_reason(r, s)),
+                "created_ms": task.created_ms, "started_ms": started_ms, "ended_ms": task.terminal_ms,
+                "latest_reason": task.current_reason().map(|s| safe_reason(r, s)), "latest_detail": detail.map(|s| safe_reason(r, s)), "latest_reported_cost": cost, "cost_partial": partial}));
         }
         Ok(report)
     }
@@ -1355,6 +1408,17 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
             }
             (hooks.report, exit, hooks.redactor, false)
         }
+        OrchestrateOptions::List { json } => {
+            let r = chela_kernel::secrets::load_secrets(None).map_or(pattern, |s| s.redactor);
+            let list = match list_only(&SessionStore::default_path(), &r) {
+                Ok(list) => list,
+                Err(e) => return diagnostic(&mut err, &r, ExitCode::TaskFailed, &e),
+            };
+            return match list.render(json, &mut out) {
+                Ok(()) => SupervisorExit::Code(ExitCode::Clean),
+                Err(e) => diagnostic(&mut err, &r, ExitCode::Internal, &e.to_string()),
+            };
+        }
         OrchestrateOptions::Report { id, json } => {
             let r = chela_kernel::secrets::load_secrets(None).map_or(pattern, |s| s.redactor);
             match report_only(&SessionStore::default_path(), &id, &r, &mut err) {
@@ -1376,6 +1440,92 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
     exit
 }
 
+const BATCH_LIST_LIMIT: usize = 200;
+
+#[derive(Default, serde::Serialize)]
+struct BatchList {
+    batches: Vec<Value>,
+    truncated: bool,
+}
+
+impl BatchList {
+    #[rustfmt::skip]
+    fn render(&self, json: bool, out: &mut dyn Write) -> std::io::Result<()> {
+        if json {
+            serde_json::to_writer(&mut *out, self)?;
+            return writeln!(out);
+        }
+        for batch in &self.batches {
+            let id = batch["batch_id"].as_str().unwrap_or_default();
+            if let Some(error) = batch["error"].as_str() {
+                writeln!(out, "{id}: error: {error}")?;
+                continue;
+            }
+            let counts = &batch["counts"];
+            writeln!(out, "{id}: {} tasks · {} done · {} failed · {} cancelled · {} waiting · {} stuck · {} active · {} queued · created_ms {} · updated_ms {}",
+                batch["tasks"], counts["done"], counts["failed"], counts["cancelled"], counts["waiting"], counts["stuck"], counts["active"], counts["queued"], batch["created_ms"], batch["updated_ms"])?;
+        }
+        if self.truncated {
+            writeln!(out, "list truncated to {BATCH_LIST_LIMIT} batches")?;
+        }
+        writeln!(out, "{} batches", self.batches.len())
+    }
+}
+
+fn read_cwd() -> Result<ledger::CanonCwd, String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    ledger::canonical_cwd(&cwd).map_err(|e| e.to_string())
+}
+
+fn list_only(path: &Path, r: &SecretRedactor) -> Result<BatchList, String> {
+    let cwd = read_cwd()?;
+    let mut list = BatchList::default();
+    if !path.is_file() {
+        return Ok(list);
+    }
+    let db = open_read_only(path).map_err(|e| e.to_string())?;
+    let txn = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    if !ledger::tables_present(&txn).map_err(|e| e.to_string())? {
+        return Ok(list);
+    }
+    let read = || -> rusqlite::Result<Vec<String>> {
+        let mut stmt = txn.prepare(
+            "SELECT batch_id FROM ledger_tasks WHERE cwd=?1 AND batch_id IS NOT NULL \
+             GROUP BY batch_id ORDER BY MIN(created_ms) DESC, batch_id LIMIT ?2",
+        )?;
+        let rows = stmt.query_map((cwd.as_str(), BATCH_LIST_LIMIT + 1), |row| row.get(0))?;
+        rows.collect()
+    };
+    let ids = read().map_err(|e| e.to_string())?;
+    list.truncated = ids.len() > BATCH_LIST_LIMIT;
+    for id in ids.into_iter().take(BATCH_LIST_LIMIT) {
+        let read_batch = || {
+            let filter = ListFilter {
+                cwd: Some(cwd.as_str().into()),
+                batch_id: Some(id.clone()),
+                limit: 1000,
+                ..ListFilter::default()
+            };
+            let rows = ledger::list(&txn, &filter).map_err(|e| e.to_string())?;
+            if rows.len() == 1000 {
+                return Err("batch exceeds the complete read limit".into());
+            }
+            Snapshot::read(rows, &txn)
+        };
+        let shown = r.one_line_safe(&id);
+        list.batches.push(match read_batch() {
+            Ok(snapshot) => {
+                let tasks = &snapshot.tasks;
+                json!({"batch_id": shown, "tasks": tasks.len(), "counts": snapshot.counts,
+                    "created_ms": tasks.iter().map(|(t, ..)| t.created_ms).min(),
+                    "updated_ms": tasks.iter().map(|(t, ..)| t.updated_ms).max()})
+            }
+            Err(e) => json!({"batch_id": shown, "error": safe_reason(r, &e)}),
+        });
+    }
+    Ok(list)
+}
+
 fn report_only(
     path: &Path,
     id: &str,
@@ -1383,12 +1533,14 @@ fn report_only(
     err: &mut dyn Write,
 ) -> Result<BatchReport, SupervisorExit> {
     let mut fail = |msg: String| diagnostic(err, r, ExitCode::TaskFailed, &msg);
-    let cwd = std::env::current_dir().map_err(|e| fail(e.to_string()))?;
-    let cwd = ledger::canonical_cwd(&cwd).map_err(|e| fail(e.to_string()))?;
+    let cwd = read_cwd().map_err(&mut fail)?;
     let scope = Scope {
         cwd: cwd.as_str(),
         id,
     };
+    if let Some(e) = chela_context::store::refused_home(path) {
+        return Err(fail(e.to_string()));
+    }
     if !path.is_file() {
         let path = path.display();
         return Err(fail(format!("no session store at {path}")));
@@ -1444,6 +1596,59 @@ mod tests {
         sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn report_title_ignores_later_title_lines_in_handwritten_prompts() {
+        let r = SecretRedactor::new(&HashMap::new());
+        let spec = json!({"prompt": "Handwritten prompt\nTitle: x"});
+        assert_eq!(
+            report_title(&r, &spec.to_string()).as_deref(),
+            Some("Handwritten prompt")
+        );
+    }
+
+    #[test]
+    fn report_title_prefers_the_agent_description_to_the_prompt() {
+        let r = SecretRedactor::new(&HashMap::new());
+        let spec = json!({"agent": {"subagent_type": "writer", "description": "Write the docs", "prompt": "Task instructions"}});
+        assert_eq!(
+            report_title(&r, &spec.to_string()).as_deref(),
+            Some("Write the docs")
+        );
+        let mut spec = spec;
+        spec["agent"]["description"] = json!(" \t");
+        assert_eq!(
+            report_title(&r, &spec.to_string()).as_deref(),
+            Some("Task instructions")
+        );
+    }
+
+    #[test]
+    fn report_title_masks_secrets_before_selecting_a_line() {
+        let r = SecretRedactor::new(&HashMap::from([(
+            "test-secret".into(),
+            "secret-prefix\nsecret-suffix".into(),
+        )]));
+        let spec = json!({"prompt": "Work on secret-prefix\nsecret-suffix\nMore instructions"});
+        assert_eq!(
+            report_title(&r, &spec.to_string()).as_deref(),
+            Some("Work on [REDACTED:test-secret]")
+        );
+    }
+
+    #[test]
+    fn report_title_is_none_for_blank_or_malformed_input() {
+        let r = SecretRedactor::new(&HashMap::new());
+        for spec in [
+            "{",
+            "{}",
+            r#"{"prompt":"\n \t","title":"Ignore the legacy key"}"#,
+            r#"{"prompt":"\u0000"}"#,
+            r#"{"agent":{"description":" \t","prompt":"\n"}}"#,
+        ] {
+            assert_eq!(report_title(&r, spec), None, "{spec}");
+        }
+    }
 
     struct Fixture {
         dir: tempfile::TempDir,
@@ -1841,7 +2046,7 @@ mod tests {
         let cwd = ledger::canonical_cwd(&std::env::current_dir().unwrap()).unwrap();
         for (id, record) in [("empty", None), ("open", Some(SandboxPreset::DangerFullAccess)), ("closed", Some(SandboxPreset::ReadOnly))] {
             let (mut file, path) = batch_lock::acquire(fx.dir.path(), cwd.as_str(), id).unwrap();
-            batch_lock::record_level(&mut file, record).unwrap();
+            file.record_level(record).unwrap();
             drop(file);
             let mut err = Vec::new();
             let (level, lock) = asked_level(&fx.path(), id, None, true, &WorkerChoice::InProcess, &mut err, &fx.observer().redactor).unwrap();
@@ -1934,6 +2139,240 @@ mod tests {
         }
     }
 
+    #[test]
+    fn equal_sandbox_leaves_lock_record_unchanged_on_repeated_start() {
+        let fx = Fixture::new();
+        let (lock, path) = batch_lock::acquire(fx.dir.path(), &fx.cwd, "batch").unwrap();
+        let recorded = b"workspace-write\nread-only\n";
+        std::fs::write(&path, recorded).unwrap();
+        let mut observer = fx.observer();
+        observer.lock = Some(lock);
+        let mut writer = fx.db();
+        let r = observer.redactor.clone();
+        for call in 1..=2 {
+            observer
+                .before_loop(
+                    &mut writer,
+                    &fx.cwd,
+                    "in-process",
+                    &r,
+                    &mut Vec::new(),
+                    Some(SandboxPreset::ReadOnly),
+                )
+                .unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), recorded, "call {call}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_restore_failure_reaches_the_refusal_diagnostic() {
+        use std::os::fd::FromRawFd;
+
+        let fx = Fixture::new();
+        let mut observer = fx.observer();
+        // SAFETY: the name is NUL-terminated, and a successful call returns an owned fd.
+        let fd = unsafe {
+            libc::memfd_create(
+                c"sandbox-record".as_ptr(),
+                libc::MFD_ALLOW_SEALING | libc::MFD_CLOEXEC,
+            )
+        };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: fd was just created and has not been transferred.
+        let current = unsafe { File::from_raw_fd(fd) };
+        observer.lock = Some(batch_lock::BatchLock {
+            current,
+            legacy: None,
+        });
+        // SAFETY: fd is open and F_ADD_SEALS takes an integer. This allows appending but not rollback.
+        let sealed = unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) };
+        assert_eq!(sealed, 0, "{}", std::io::Error::last_os_error());
+        let mut writer = fx.db();
+        writer
+            .execute_batch(
+                "CREATE TEMP TRIGGER refuse BEFORE INSERT ON ledger_tasks BEGIN
+                   SELECT RAISE(ABORT, 'submission refused');
+                 END;",
+            )
+            .unwrap();
+        let r = observer.redactor.clone();
+        let mut err = Vec::new();
+        let exit = observer.before_loop(
+            &mut writer,
+            &fx.cwd,
+            "in-process",
+            &r,
+            &mut err,
+            Some(SandboxPreset::ReadOnly),
+        );
+        assert_eq!(exit, Err(SupervisorExit::Code(ExitCode::PolicyBlock)));
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("submission refused"), "{err}");
+        assert!(
+            err.contains("; could not restore the batch's sandbox record: "),
+            "{err}"
+        );
+    }
+
+    // One scoped row makes this non-deterministic SQLite function run once per scope read.
+    // The TEMP view is private to the writer; other connections see the real ledger.
+    fn probe_ledger_reads(
+        writer: &Connection,
+        mut probe: impl FnMut(usize) -> rusqlite::Result<()> + Send + 'static,
+    ) {
+        let mut read = 0;
+        writer
+            .create_scalar_function(
+                "probe_ledger_read",
+                1,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                move |_| {
+                    read += 1;
+                    probe(read)?;
+                    Ok(true)
+                },
+            )
+            .unwrap();
+        writer
+            .execute_batch(
+                "CREATE TEMP VIEW ledger_tasks AS
+                 SELECT * FROM main.ledger_tasks WHERE probe_ledger_read(id);",
+            )
+            .unwrap();
+    }
+
+    fn refuse_changed_membership(fx: &Fixture, writer: &mut Connection) {
+        let mut observer = fx.observer();
+        observer.batch.tasks[0].key = "different".into();
+        let mut err = Vec::new();
+        assert_eq!(
+            observer.before_loop(
+                writer,
+                &fx.cwd,
+                "in-process",
+                &observer.redactor.clone(),
+                &mut err,
+                Some(SandboxPreset::ReadOnly),
+            ),
+            Err(SupervisorExit::Code(ExitCode::PolicyBlock))
+        );
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("membership changed"), "{err}");
+    }
+
+    #[test]
+    fn sandbox_stays_recorded_when_refused_submit_changes_only_status() {
+        let fx = Fixture::new();
+        let mut writer = fx.db();
+        let scope = fx.scope();
+        scope
+            .submit(&mut writer, &fx.observer().batch, "in-process")
+            .unwrap();
+        let mut expected = scope.rows(&writer).unwrap();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0].status, TaskStatus::Queued);
+        let id = expected[0].id;
+        let other = fx.db();
+        probe_ledger_reads(&writer, move |read| {
+            // Let a peer update the row during submit's own read, before its refusal.
+            if read == 2 {
+                assert_eq!(
+                    other.execute(
+                        "UPDATE ledger_tasks SET status='cancelled' WHERE id=?1",
+                        [id]
+                    )?,
+                    1
+                );
+            }
+            Ok(())
+        });
+        refuse_changed_membership(&fx, &mut writer);
+        expected[0].status = TaskStatus::Cancelled;
+        assert_eq!(scope.rows(&fx.db()).unwrap(), expected);
+        assert_eq!(
+            batch_lock::peek_level(fx.dir.path(), &fx.cwd, "batch").unwrap(),
+            Some(SandboxPreset::ReadOnly)
+        );
+    }
+
+    fn sandbox_stays_recorded_when_ledger_read_fails(fail_on: usize) {
+        let fx = Fixture::new();
+        let mut writer = fx.db();
+        let scope = fx.scope();
+        scope
+            .submit(&mut writer, &fx.observer().batch, "in-process")
+            .unwrap();
+        let before = scope.rows(&writer).unwrap();
+        assert_eq!(before.len(), 1);
+        let failed = std::sync::Arc::new(AtomicBool::new(false));
+        let probe_failed = failed.clone();
+        probe_ledger_reads(&writer, move |read| {
+            if read == fail_on {
+                probe_failed.store(true, SeqCst);
+                return Err(rusqlite::Error::UserFunctionError(Box::new(
+                    std::io::Error::other("injected ledger read failure"),
+                )));
+            }
+            Ok(())
+        });
+        refuse_changed_membership(&fx, &mut writer);
+        assert!(failed.load(SeqCst), "did not fail ledger read {fail_on}");
+        assert_eq!(scope.rows(&fx.db()).unwrap(), before);
+        assert_eq!(
+            batch_lock::peek_level(fx.dir.path(), &fx.cwd, "batch").unwrap(),
+            Some(SandboxPreset::ReadOnly)
+        );
+    }
+
+    #[test]
+    fn sandbox_stays_recorded_when_pre_submit_ledger_read_fails() {
+        sandbox_stays_recorded_when_ledger_read_fails(1);
+    }
+
+    #[test]
+    fn sandbox_stays_recorded_when_post_refusal_ledger_read_fails() {
+        // The middle read is the successful membership check inside submit.
+        sandbox_stays_recorded_when_ledger_read_fails(3);
+    }
+
+    #[test]
+    fn sandbox_stays_recorded_when_submit_refuses_after_commit() {
+        let fx = Fixture::new();
+        let mut writer = fx.db();
+        writer
+            .execute_batch(
+                "CREATE TEMP TRIGGER add_foreign_task AFTER INSERT ON ledger_tasks
+                 WHEN NEW.batch_id = 'batch' BEGIN
+                   INSERT INTO ledger_tasks (cwd, queue, batch_id, dedupe_key, spec_json,
+                                             status, created_ms, updated_ms)
+                   VALUES (NEW.cwd, NEW.queue, 'other', 'foreign', '{}', 'queued', 1, 1);
+                 END;",
+            )
+            .unwrap();
+        let start = |writer: &mut Connection, sandbox| {
+            let mut observer = fx.observer();
+            let r = observer.redactor.clone();
+            let mut err = Vec::new();
+            let exit = observer.before_loop(writer, &fx.cwd, "in-process", &r, &mut err, sandbox);
+            (exit, String::from_utf8(err).unwrap())
+        };
+        let (exit, err) = start(&mut writer, Some(SandboxPreset::ReadOnly));
+        assert_eq!(exit, Err(SupervisorExit::Code(ExitCode::PolicyBlock)));
+        assert!(err.contains("was modified concurrently"), "{err}");
+        let rows = fx.scope().rows(&fx.db()).unwrap();
+        let batches: Vec<_> = rows.iter().map(|row| row.batch_id.as_deref()).collect();
+        assert_eq!(batches, [Some("batch"), Some("other")]);
+        assert_eq!(
+            batch_lock::peek_level(fx.dir.path(), &fx.cwd, "batch").unwrap(),
+            Some(SandboxPreset::ReadOnly)
+        );
+
+        let (exit, err) = start(&mut fx.db(), Some(SandboxPreset::WorkspaceWrite));
+        assert_eq!(exit, Err(SupervisorExit::Code(ExitCode::TaskFailed)));
+        assert!(err.contains("stricter sandbox level"), "{err}");
+    }
+
     /// chela#652: a stricter level recorded after this run chose its own refuses the run before
     /// any row; the level a run was built with is recorded for the next one.
     #[test]
@@ -1954,7 +2393,8 @@ mod tests {
         };
         let peek = || batch_lock::peek_level(fx.dir.path(), &fx.cwd, "batch").unwrap();
         let (mut lock, _) = batch_lock::acquire(fx.dir.path(), &fx.cwd, "batch").unwrap();
-        batch_lock::record_level(&mut lock, Some(SandboxPreset::WorkspaceWrite)).unwrap();
+        lock.record_level(Some(SandboxPreset::WorkspaceWrite))
+            .unwrap();
         drop(lock);
         for looser in [None, Some(SandboxPreset::DangerFullAccess)] {
             let (exit, err) = start(looser);
