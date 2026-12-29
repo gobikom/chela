@@ -1048,6 +1048,7 @@ const RETRIES: &[(&str, &str)] = &[
     ("A finishes, B pauses", "nothing"),
     ("A finishes, B pauses, - fails", "B"),
     // A retried goal is open again; only a retry that failed runs once more.
+    ("A talks, - repeats, - fails", "A"),
     ("A fails, retry talks, B fails", "duplicate"),
     ("A fails, retry talks, - fails", "duplicate"),
     ("A finishes, B fails, retry stops", "B"),
@@ -1078,6 +1079,8 @@ fn a_retry_runs_the_same_in_both_loops() {
             assert_eq!(retry_after(kind, steps), want, "{steps}, {kind:?}");
         }
     };
+    let steps = "A fails, retry talks, B talks, retry repeats, - fails";
+    assert_eq!(retry_after(Loop::Framed, steps), "B");
     for rows in RETRIES.chunks(6) {
         std::thread::scope(|s| {
             for row in rows {
@@ -1422,10 +1425,11 @@ fn a_retried_turn_asks_and_can_be_interrupted() {
     let sandbox = Sandbox::new();
     let asks = r#"{"tool_tiers":{"bash":"require_approval"}}"#;
     std::fs::write(sandbox.path("chela-home/config.json"), asks).expect("config");
-    let mock = Mock::start(|_, n| match n {
+    let (mock, gate) = held_mock(3, |n| match n {
         0 => Reply::goal(),
         1 => Reply::tool("task_phase", &json!({"phase": "executing"})),
         2 => Reply::out_of_credits(),
+        3 => Reply::tool("get_goal", &json!({})),
         _ => Reply::tool("bash", &json!({"command": "echo hi"})),
     });
     let args = &["--sandbox", "workspace-write"];
@@ -1433,7 +1437,11 @@ fn a_retried_turn_asks_and_can_be_interrupted() {
     chat.say("start the task");
     chat.wait_turns(1);
     chat.frame(command_frame("retry", ""));
+    chat.wait("the retry request", |c| c.mock.bodies().len() == 4);
+    assert_eq!(chat.steer("keep going"), "steer");
+    gate.open();
     chat.wait_event("approval_request", "echo hi");
+    assert!(mock.bodies()[4].contains(&format!("{STEERING}\\nkeep going")));
     chat.frame(json!({"type": "interrupt"}));
     chat.wait_event("turn_end", "interrupted");
     chat.finish();
@@ -1585,6 +1593,63 @@ fn a_steer_the_turn_did_not_use_is_the_next_prompt() {
     }
 }
 
+#[test]
+fn framed_leftovers_run_or_are_reported_per_id() {
+    for duplicate in [false, true] {
+        let sandbox = Sandbox::new();
+        let (mock, gate) = held_mock(usize::from(duplicate), |_| Reply::text("ok"));
+        let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+        let merged = "/exit\n\nthen right";
+        if duplicate {
+            chat.say(merged);
+            chat.wait_turns(1);
+        }
+        chat.say("hold");
+        chat.wait("the held request", |c| {
+            c.mock.bodies().len() == 1 + usize::from(duplicate)
+        });
+        let ids = ["/exit", "then right"].map(|text| chat.steer_ack(text));
+        gate.open();
+        chat.wait_turns(2 + usize::from(duplicate));
+        chat.say(merged);
+        chat.wait_turns(3 + usize::from(duplicate));
+        let taken = chat
+            .events()
+            .into_iter()
+            .find(|e| e["type"] == "input_taken" && e["source"] == "steer")
+            .unwrap();
+        assert_eq!(taken["kind"], "turn");
+        let ids = if duplicate { &ids[..] } else { &[] };
+        assert_eq!(chat.undelivered(), ids);
+        chat.finish();
+        let bodies = mock.bodies();
+        assert_eq!(bodies.len(), 2);
+        assert!(last_prompt(&bodies[usize::from(!duplicate)]).contains("/exit\\n\\nthen right"));
+    }
+}
+
+#[test]
+fn a_hard_error_drops_steers_without_losing_the_retry_prompt() {
+    let sandbox = Sandbox::new();
+    let (mock, failed) = held_mock(0, |n| match n {
+        0 => Reply::out_of_credits(),
+        _ => Reply::text("ok"),
+    });
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+    chat.say("retry this");
+    chat.wait("the failing request", |c| c.mock.bodies().len() == 1);
+    let ids = ["lost left", "lost right"].map(|text| chat.steer_ack(text));
+    failed.open();
+    chat.wait_turns(1);
+    chat.frame(command_frame("retry", ""));
+    chat.wait("the retry request", |c| c.mock.bodies().len() == 2);
+    assert!(last_prompt(&mock.bodies()[1]).contains("retry this"));
+    chat.wait_turns(2);
+    assert_eq!(chat.undelivered(), ids);
+    chat.finish();
+    assert_eq!(mock.bodies().len(), 2);
+}
+
 /// A stopped turn drops its steers and says so; they never run.
 #[test]
 fn a_stop_drops_the_steers_and_says_so() {
@@ -1629,13 +1694,18 @@ fn a_steer_without_a_turn_is_a_prompt() {
         }
         chat.wait("the summariser", |c| c.mock.bodies().len() == 4);
         chat.say("queued first");
-        assert_eq!(chat.steer("go left"), "steer_as_prompt");
+        let steer = if kind == Loop::Framed {
+            "/exit"
+        } else {
+            "go left"
+        };
+        assert_eq!(chat.steer(steer), "steer_as_prompt");
         gate.open();
         chat.wait_turns(5);
         chat.finish();
         let bodies = mock.bodies();
         assert!(last_prompt(&bodies[4]).contains("queued first"));
-        assert!(last_prompt(&bodies[5]).contains("go left"));
+        assert!(last_prompt(&bodies[5]).contains(steer));
         assert!(!bodies.concat().contains(STEERING), "{kind:?}");
     }
 }
@@ -1681,7 +1751,7 @@ fn a_steer_is_reported_at_the_end_and_refused_without_the_channel() {
     let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
     chat.say("run it");
     chat.wait("the request", |c| c.mock.bodies().len() == 1);
-    assert_eq!(chat.steer("go left"), "steer");
+    let ids = ["go left", "then right"].map(|text| chat.steer_ack(text));
     chat.frame(json!({"type": "end"}));
     chat.poll(WAIT, |_| false);
     assert_eq!(chat.exit_code(), Some(0), "{}", chat.report());
@@ -1689,10 +1759,7 @@ fn a_steer_is_reported_at_the_end_and_refused_without_the_channel() {
     let events = chat.events();
     let last = events.last().expect("events");
     assert_eq!(last["type"], "process_end", "{last}");
-    let acks = events.iter().filter(|e| e["input_id"] == "f2");
-    let acks: Vec<_> = acks.map(|e| (&e["status"], &e["reason"])).collect();
-    assert_eq!(acks.len(), 2, "{events:?}");
-    assert_eq!(acks[1], (&json!("rejected"), &json!("not_delivered")));
+    assert_eq!(chat.undelivered(), ids);
     gate.open();
     let mut chat = Chat::start_as(Loop::Framed, &sandbox, &mock, &["--allow-set-model"]);
     let id = chat.frame(json!({"type": "steer", "text": "go left"}));
@@ -1872,13 +1939,28 @@ impl<'a> Chat<'a> {
         let before = steers(self).len();
         match self.kind {
             Loop::Plain => self.say(&format!("/steer {text}")),
-            Loop::Framed => {
-                let id = self.frame(json!({"type": "steer", "text": text}));
-                assert_eq!(self.wait_ack(&id)["status"], "accepted");
-            }
+            Loop::Framed => drop(self.steer_ack(text)),
         }
         self.wait("the steer's receipt", |c| steers(c).len() > before);
         steers(self).pop().expect("just seen")
+    }
+
+    fn steer_ack(&mut self, text: &str) -> Value {
+        let id = self.frame(json!({"type": "steer", "text": text}));
+        let ack = self.wait_ack(&id);
+        assert_eq!(ack["status"], "accepted");
+        ack["input_id"].clone()
+    }
+
+    fn undelivered(&self) -> Vec<Value> {
+        self.events()
+            .into_iter()
+            .filter(|e| e["reason"] == "not_delivered")
+            .map(|e| {
+                assert_eq!(e["status"], "rejected");
+                e["input_id"].clone()
+            })
+            .collect()
     }
 
     fn stop(&mut self) {

@@ -1161,12 +1161,11 @@ fn run_framed_loop(
                 // chela#609: `/retry` runs as a prompt, with every check a prompt goes through.
                 let retry = frame.kind == FrameKind::Command && frame.payload["name"] == "retry";
                 let mut nothing_to_retry = None;
+                let mut retry_state = None;
                 if retry {
                     match last_failed.prompt() {
                         Ok((payload, state)) => {
-                            if let Some(state) = state {
-                                runtime.restore_task_state(state);
-                            }
+                            retry_state = state;
                             (frame.kind, frame.payload) = (FrameKind::Prompt, payload);
                         }
                         Err(message) => nothing_to_retry = Some(message),
@@ -1417,6 +1416,12 @@ fn run_framed_loop(
                     }
                     None => (ledger.prompt_with_shared(field("text")), None),
                 };
+                let previous_task = retry_state.and_then(|state| {
+                    // This loop retains even ended tasks, so a saved task has one to replace.
+                    let previous = runtime.task_state().cloned();
+                    runtime.restore_task_state(state);
+                    previous
+                });
                 if retry {
                     // The plain chat resets it when the task fails; what was spent since counts there only.
                     runtime.reset_task_budget();
@@ -1438,9 +1443,13 @@ fn run_framed_loop(
                 };
                 emitter.discard_deferred_task_start();
                 let dropped = demux.end_turn(|| discard_steers(&token, &result));
+                if let (Ok(turn), Some(previous)) = (&result, previous_task) {
+                    if turn.ended == TurnEnd::DuplicateSkipped {
+                        runtime.restore_task_state(previous);
+                    }
+                }
                 not_delivered(&*sink, &dropped);
                 ack_skipped_steer(&*sink, &frame, &result);
-                tasks_completed += 1;
                 last_work = Instant::now();
                 // P1c 3b: what Edit/Write wrote but could not record, so the
                 // client can explain a later read_file refusal.
@@ -1452,7 +1461,7 @@ fn run_framed_loop(
                     });
                 }
                 last_failed.turn_ended(&frame.payload, &result, runtime);
-                finish_turn(&emitter, &result, usage_ledger.end_turn());
+                tasks_completed += finish_turn(&emitter, &result, usage_ledger.end_turn());
                 if let Some(end) = terminal_condition(&emitter, signals, &session_dir, last_work) {
                     break 'session end;
                 }
@@ -1718,8 +1727,8 @@ fn task_start_event(
 fn discard_steers(token: &CancellationToken, result: &Result<TurnSummary, RuntimeError>) -> bool {
     // A stop can arrive after the kernel's last check.
     token.is_cancelled()
-        || matches!(result, Ok(turn) if turn.ended == TurnEnd::Interrupted)
-        || matches!(result, Err(error) if !error.is_transient())
+        || matches!(result, Ok(turn) if matches!(turn.ended, TurnEnd::Interrupted | TurnEnd::ContextExhausted))
+        || matches!(result, Err(error) if !error.is_transient() || error.is_context_overflow())
 }
 
 fn ack_skipped_steer(
@@ -1736,12 +1745,12 @@ fn ack_skipped_steer(
 
 /// Report a finished turn. `emit_lossy` records a stdout delivery failure,
 /// which `terminal_condition` (checked right after) and `final_exit_code`
-/// act on — so an undelivered `turn_end` ends the session with exit 10.
+/// act on — so an undelivered `turn_end` ends the session with exit 10. Returns the count of turns run.
 fn finish_turn(
     emitter: &StreamEmitter,
     result: &Result<chela_kernel::TurnSummary, chela_kernel::RuntimeError>,
     (usage, cost_usd): crate::TurnSpend,
-) {
+) -> u32 {
     match result {
         Ok(summary) => emitter.emit_lossy(&Event::TurnEnd {
             stop_reason: crate::stop_reason_for(summary).to_string(),
@@ -1766,6 +1775,7 @@ fn finish_turn(
             });
         }
     }
+    u32::from(!matches!(result, Ok(turn) if turn.ended == TurnEnd::DuplicateSkipped))
 }
 
 /// The sticky re-check after the supervisor re-arms the token: a queued turn
@@ -2623,6 +2633,9 @@ mod tests {
                 context_exhausted: false,
             })
         };
+        assert!(discard_steers(&token, &ok(TurnEnd::ContextExhausted)));
+        let overflow = RuntimeError::transient("502: context length exceeded");
+        assert!(discard_steers(&token, &Err(overflow)));
         token.cancel();
         assert!(discard_steers(&token, &ok(TurnEnd::AssistantStopped)));
         let capture = approval_gate::Shared::default();
@@ -2634,7 +2647,8 @@ mod tests {
             header: FrameHeader::Hello { epoch_seen: 0 },
             payload: serde_json::from_str(r#"{"steer_ids":["a","b"]}"#).unwrap(),
         };
-        ack_skipped_steer(&sink, &frame, &ok(TurnEnd::DuplicateSkipped));
+        let skipped = ok(TurnEnd::DuplicateSkipped);
+        ack_skipped_steer(&sink, &frame, &skipped);
         let events = capture.events();
         assert_eq!(events.len(), 2);
         for (event, id) in events.iter().zip(["a", "b"]) {
@@ -2642,6 +2656,11 @@ mod tests {
             assert_eq!(event["status"], "rejected");
             assert_eq!(event["reason"], "not_delivered");
         }
+        assert_eq!(finish_turn(&sink.emitter, &skipped, (None, None)), 0);
+        assert_eq!(
+            finish_turn(&sink.emitter, &ok(TurnEnd::AssistantStopped), (None, None)),
+            1
+        );
     }
 
     /// A failed turn closes its lifecycle pair: `error{turn_error}` THEN

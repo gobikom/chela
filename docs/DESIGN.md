@@ -1180,12 +1180,13 @@ resume(session_id) -> session                           # reattach from SQLite s
     the reply with `failed` and no lines; after another provider error the oldest messages are
     dropped without a summary and the code is `ok`. `retry` becomes a prompt before any check of a
     prompt runs, so it skips none; once its skill and attachments are read it resets the task budget,
-    as the end of a task does in the plain REPL. A task ends where the plain REPL ends it and the same rule picks
+    as the end of a task does in the plain REPL. A skipped duplicate ends no task in either loop.
+    Otherwise a task ends where the plain REPL ends it and the same rule picks
     the task to resume, but this loop never archives one: the session keeps the state, marked as
     ended, and the model still sees it. Three things differ from the plain REPL. A prompt that
     billing refused with no goal open is sent again whole, also after a skipped duplicate or, with
-    `max_retries` 0, a transient error. After a prompt that was refused for its skill or an attachment
-    there is nothing to retry until another prompt runs. A skill that cannot be read leaves an open
+    `max_retries` 0, a transient error. A prompt refused for its skill or an attachment blocks
+    `/retry` until another prompt runs or is skipped as a duplicate. A skill that cannot be read leaves an open
     goal open. With nothing to retry the answer is the `error` event `retry_failed` alone.
     **steer** (chela#609, `--approval-channel` only, refused `no_human_channel` otherwise):
     The reader decides and acks under the same lock that ends the turn. A running turn reads the
@@ -1193,9 +1194,10 @@ resume(session_id) -> session                           # reattach from SQLite s
     as a prompt, or refused `queue_full` if the work queue is full. Without `CHELA_INPUT_EVENTS`,
     an accepted steer still emits `input_received {input_seq, disposition, waiting}` (`steer` or
     `steer_as_prompt`), numbered by the frame's `n`. `process_start.input_events` stays absent.
-    Leftovers (including steers returned by a transient failure) run in arrival order as one prompt
-    before queued work, emitting `input_taken` with `source: steer` and the first frame's `n`.
-    A stop (even after the turn's last check), session end, or hard error drops the leftovers;
+    Leftovers run in arrival order as one prompt before queued work, emitting `input_taken` with
+    `source: steer` and the first frame's `n`. After a transient failure this only happens with
+    `max_retries` 0: by default, exhausting the retries is a hard error.
+    A stop, session end, hard error, or exhausted context drops the leftovers;
     a duplicate check can skip the merged prompt. In either case every dropped id gets a second
     `input_ack`, `rejected` with `not_delivered`. Missing, non-string, or blank `text`, and any
     `skill`, `attachments`, or `steer_ids` key are `malformed`. A steer never answers an approval
