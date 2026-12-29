@@ -115,8 +115,7 @@ impl Live {
 
     /// Busy goes back to what chela still does.
     fn settle(&mut self) {
-        self.steer_busy = None;
-        self.busy = self.turn_open || !self.compacts.is_empty();
+        self.busy = self.turn_open || !self.compacts.is_empty() || !self.promoted_steers.is_empty();
     }
 
     /// chela#871: the session's running cost — `n/a` while no turn could be priced, and
@@ -285,8 +284,10 @@ pub struct Live {
     pub compacts: Vec<String>,
     /// Frame number, ack id, and text for steer notices.
     pub steers: VecDeque<(u64, String, String)>,
-    /// The steer that made an idle session busy, until a turn or other work starts.
-    pub steer_busy: Option<u64>,
+    /// Steers queued as prompts, in arrival order, until chela takes them.
+    promoted_steers: VecDeque<String>,
+    /// A merged leftover prompt was taken ahead of the queue.
+    took_leftovers: bool,
     /// The batches `/orchestrate` started, until chela says that one ended or that it leaves it
     /// running: `ID (pid N)`.
     pub batches: Vec<String>,
@@ -911,7 +912,9 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             // Steers sent before this child's first event still belong to it.
             if std::mem::replace(&mut live.started, true) {
                 live.steers.clear();
-                live.steer_busy = None;
+                live.promoted_steers.clear();
+                live.compacts.clear();
+                (live.busy, live.turn_open, live.took_leftovers) = (false, false, false);
             }
             live.skills = start_list(&v, "skills");
             let commands = v["commands"].as_array().into_iter().flatten();
@@ -926,7 +929,6 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 .collect();
             live.agent_defs = start_list(&v, "agents");
             live.agent_runs.clear();
-            live.compacts.clear();
             (live.runs_dropped, live.called_skill, live.sandbox_failed) = (0, None, false);
             live.sandboxed = matches!(v["sandbox"].as_str(), Some("read-only" | "workspace-write"));
             live.policy_allow_all = v["policy"].as_str().map(|p| p == "allow-all");
@@ -971,7 +973,11 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             rows
         }
         "turn_start" => {
-            live.steer_busy = None;
+            // A start has no input id. Count at most one queued steer, unless
+            // chela just took the merged leftovers ahead of the queue.
+            if !live.turn_open && !std::mem::take(&mut live.took_leftovers) {
+                live.promoted_steers.pop_front();
+            }
             (live.busy, live.turn_open) = (true, true);
             live.turn = v
                 .get("turn")
@@ -1190,11 +1196,15 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 return vec![];
             }
             let (seq, why) = match fact {
-                InputFact::Taken { seq, source, .. } if source == "steer" => (
-                    seq,
-                    "the turn ended first: what it did not read of the steers runs as the next prompt",
-                ),
-                InputFact::Received { seq, disposition, .. } if disposition == "steer_as_prompt" => (
+                InputFact::Taken {
+                    seq, source, kind, ..
+                } if source == "steer" && kind == "turn" => {
+                    live.took_leftovers = !live.turn_open;
+                    (seq, "the turn ended first: what it did not read of the steers runs as the next prompt")
+                }
+                InputFact::Received {
+                    seq, disposition, ..
+                } if disposition == "steer_as_prompt" => (
                     seq,
                     if live.turn_open {
                         "the turn takes no more steers: the steer runs as a prompt"
@@ -1204,11 +1214,11 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 ),
                 _ => return vec![],
             };
-            if !live.steers.iter().any(|(n, ..)| *n == seq) {
+            let Some((_, id, _)) = live.steers.iter().find(|(n, ..)| *n == seq) else {
                 return vec![];
-            }
-            if !live.busy {
-                live.steer_busy = Some(seq);
+            };
+            if kind == "input_received" && !live.promoted_steers.contains(id) {
+                live.promoted_steers.push_back(id.clone());
             }
             live.busy = true;
             vec![crate::queue::note(why.into())]
@@ -1218,15 +1228,18 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 .answered
                 .take_if(|(id, _)| v["input_id"] == id.as_str());
             if str_of(&v, "status") == "rejected" {
+                let queued = live.promoted_steers.len();
+                live.promoted_steers
+                    .retain(|id| v["input_id"] != id.as_str());
+                if queued != live.promoted_steers.len() {
+                    live.settle();
+                }
                 if let Some(i) = live
                     .steers
                     .iter()
                     .position(|(_, id, _)| v["input_id"] == *id)
                 {
-                    let (seq, _, text) = live.steers.remove(i).unwrap();
-                    if !live.turn_open && live.steer_busy == Some(seq) {
-                        live.settle();
-                    }
+                    let (_, _, text) = live.steers.remove(i).unwrap();
                     let mut why = row_of(&v, "reason");
                     if why == "malformed" {
                         why += "; an older chela has no /steer";
@@ -1412,6 +1425,10 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             ]]
         }
         "turn_end" => {
+            // A popped prompt can finish before it emits a start (e.g. a duplicate).
+            if !live.turn_open && !std::mem::take(&mut live.took_leftovers) {
+                live.promoted_steers.pop_front();
+            }
             (live.turn_open, live.answered) = (false, None);
             live.settle();
             live.tool = None;

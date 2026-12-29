@@ -1977,7 +1977,6 @@ fn submit_framed(app: &mut App, stdin: Option<&mut dyn Write>, text: &str) {
         app.live.compacts.push(wire.last_id());
     }
     if frame["type"] == "prompt" || compact || frame["name"] == "retry" {
-        app.live.steer_busy = None;
         app.live.busy = true;
     }
 }
@@ -2007,7 +2006,7 @@ fn steer(app: &mut App, stdin: Option<&mut dyn Write>) {
     }
     if !wire::one_typed_line(app.input.text()) {
         app.pending.push(vec![Span::styled(
-            "  (steer is one line; draft kept — enter queues it instead)",
+            "  (steer is one line, without control characters; draft kept — enter queues it instead)",
             events::dim(),
         )]);
         return;
@@ -6123,6 +6122,34 @@ mod queue_tests {
                 .any(|r| r.contains("input of an unknown disposition")));
             app.pending.append(&mut copy);
         }
+    }
+
+    #[test]
+    fn older_chela_steer_row_masks_before_shortening() {
+        let _g = events::display_test_lock();
+        let (mut app, mut w) = (new_app(false), Vec::new());
+        app.live.busy = true;
+        let prefix = "x".repeat(80 - 1 - "[REDACTED:github-token]".len());
+        let draft = format!("{prefix} ghp_{} tail", "F".repeat(36));
+        app.input.set(&draft);
+        press(&mut app, KeyCode::Enter, KeyModifiers::ALT, Some(&mut w));
+        assert_eq!(written(&w), format!("/steer {draft}\n"));
+        assert_eq!(
+            drain(&mut app),
+            [format!("  ↳ steer: {prefix} [REDACTED:github-token]…")]
+        );
+    }
+
+    #[test]
+    fn alt_enter_names_control_characters_and_keeps_the_draft() {
+        let (mut app, mut w) = (new_app(false), Vec::new());
+        app.live.busy = true;
+        let draft = "left\u{7}right";
+        app.input.set(draft);
+        press(&mut app, KeyCode::Enter, KeyModifiers::ALT, Some(&mut w));
+        assert_eq!(app.input.text(), draft);
+        assert!(w.is_empty());
+        assert!(drain(&mut app)[0].contains("one line, without control characters"));
     }
 
     /// T11 (B11) + T12 (TUI side): alt+enter while busy writes `/steer <text>`; a
@@ -12749,6 +12776,123 @@ mod wire_tests {
     }
 
     #[test]
+    fn promoted_steers_leave_in_order_or_by_their_own_rejection() {
+        let (mut app, mut out) = wired();
+        for n in 1..=3 {
+            type_line(&mut app, &format!("/steer step {n}"), &mut out);
+            feed(&mut app, steer_prompt(n));
+        }
+        feed(&mut app, rejected("t1", "not_delivered"));
+        assert!(app.live.busy, "two steers still queued");
+        feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+        feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+        feed(&mut app, json!({"type": "turn_end"}));
+        assert!(
+            app.live.busy,
+            "repeated starts belong to the same queued steer"
+        );
+        feed(&mut app, rejected("t3", "not_delivered"));
+        assert!(!app.live.busy, "no queued steers left");
+    }
+
+    #[test]
+    fn promoted_steer_survives_a_later_line_being_refused_or_answered() {
+        for (line, reply) in [
+            ("later prompt", rejected("t2", "queue_full")),
+            ("/retry", rejected("t2", "queue_full")),
+            ("/compact", rejected("t2", "queue_full")),
+            (
+                "/compact",
+                json!({"type": "command_reply", "command": "compact", "lines": []}),
+            ),
+        ] {
+            let (mut app, mut out) = wired();
+            feed(
+                &mut app,
+                json!({"type": "process_start", "commands": ["compact", "retry"]}),
+            );
+            type_line(&mut app, "/steer first", &mut out);
+            feed(&mut app, steer_prompt(1));
+            type_line(&mut app, line, &mut out);
+            assert_eq!(frames(&out).len(), 2, "{line} was sent");
+            feed(&mut app, reply);
+            assert!(app.live.busy, "first steer still queued after {line}");
+            feed(&mut app, rejected("t1", "not_delivered"));
+            assert!(!app.live.busy);
+        }
+    }
+
+    #[test]
+    fn promoted_steer_waits_behind_the_open_turn_and_its_merged_leftovers() {
+        for stop in ["done", "duplicate_skipped"] {
+            let (mut app, mut out) = wired();
+            feed(&mut app, json!({"type": "turn_start"}));
+            for line in [
+                "/steer leftover one",
+                "/steer leftover two",
+                "/steer overflow",
+            ] {
+                type_line(&mut app, line, &mut out);
+            }
+            feed(&mut app, steer_prompt(3));
+            feed(&mut app, json!({"type": "turn_end"}));
+            assert!(app.live.busy, "the overflow steer is queued");
+            feed(
+                &mut app,
+                json!({"type": "input_taken", "input_seq": 1, "source": "steer", "kind": "turn", "waiting": 1}),
+            );
+            if stop == "done" {
+                feed(&mut app, json!({"type": "turn_start"}));
+            } else {
+                for id in ["t1", "t2"] {
+                    feed(&mut app, rejected(id, "not_delivered"));
+                }
+            }
+            feed(&mut app, json!({"type": "turn_end", "stop_reason": stop}));
+            assert!(
+                app.live.busy,
+                "merged leftovers did not take the overflow steer"
+            );
+            feed(&mut app, json!({"type": "turn_start"}));
+            feed(&mut app, json!({"type": "turn_end"}));
+            assert!(!app.live.busy);
+        }
+    }
+
+    #[test]
+    fn promoted_duplicate_without_a_start_does_not_stick_busy() {
+        let (mut app, mut out) = wired();
+        for n in 1..=2 {
+            type_line(&mut app, &format!("/steer step {n}"), &mut out);
+            feed(&mut app, steer_prompt(n));
+        }
+        feed(
+            &mut app,
+            json!({"type": "turn_end", "stop_reason": "duplicate_skipped"}),
+        );
+        assert!(app.live.busy, "the second steer is still queued");
+        feed(&mut app, json!({"type": "turn_start"}));
+        feed(&mut app, json!({"type": "turn_end"}));
+        assert!(!app.live.busy);
+    }
+
+    #[test]
+    fn first_start_keeps_a_sent_prompt_but_restart_resets_busy_and_the_open_turn() {
+        let (mut app, mut out) = starting();
+        type_line(&mut app, "early prompt", &mut out);
+        feed(&mut app, json!({"type": "process_start"}));
+        assert!(app.live.busy, "the first child still has the prompt");
+        feed(&mut app, json!({"type": "turn_start"}));
+        type_line(&mut app, "/steer old work", &mut out);
+        feed(&mut app, steer_prompt(2));
+        feed(&mut app, json!({"type": "process_end"}));
+        feed(&mut app, json!({"type": "process_start"}));
+        assert!(!app.live.busy, "the new child has no work yet");
+        feed(&mut app, rejected("t1", "queue_full"));
+        assert!(!app.live.busy, "settling finds no old open turn or steer");
+    }
+
+    #[test]
     fn a_refused_steer_does_not_settle_a_pending_prompt() {
         let (mut app, mut out) = wired();
         type_line(&mut app, "prompt awaiting turn_start", &mut out);
@@ -12801,7 +12945,8 @@ mod wire_tests {
                 app.pending.clear();
                 key(&mut app, KeyCode::Enter, KeyModifiers::ALT, &mut out);
                 assert_eq!(app.input.text(), draft);
-                assert!(text(&app).contains("steer is one line; draft kept"));
+                assert!(text(&app)
+                    .contains("steer is one line, without control characters; draft kept"));
             }
         }
         assert!(frames(&out).is_empty());
