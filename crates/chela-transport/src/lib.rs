@@ -79,7 +79,7 @@ pub enum AckStatus {
     Rejected,
 }
 
-/// chela#1013: what the plain `--interactive` reader did with one stdin line
+/// What the reader did with a plain `--interactive` line or framed `steer`
 /// (`input_received.disposition`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,7 +87,7 @@ pub enum InputDisposition {
     /// Enqueued for the REPL (an idle or queued line; a bare `/steer` when
     /// stderr is not a terminal).
     Queue,
-    /// A `/steer` with no running turn, enqueued as a prompt.
+    /// A steer queued as a prompt because it cannot enter the running turn.
     SteerAsPrompt,
     /// `STOP` / `/stop`: cancels the running turn, never enqueued.
     Stop,
@@ -476,18 +476,17 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<session_spool::input::RejectReason>,
     },
-    /// chela#1013: the plain `--interactive` reader routed stdin line `input_seq`
-    /// (not `seq`: every line's envelope already carries the emitter's `seq`).
-    /// `waiting` is the number of lines queued for the REPL after it. Only
-    /// with `CHELA_INPUT_EVENTS=1` and stream-json; carries no text.
+    /// Routed a plain input line (stream-json with `CHELA_INPUT_EVENTS=1`), or an
+    /// accepted framed `steer` (no env flag). `input_seq` identifies the input;
+    /// `waiting` counts queued work. No text is sent.
     InputReceived {
         input_seq: u64,
         disposition: InputDisposition,
         waiting: usize,
     },
-    /// chela#1013: the REPL took line `input_seq` (a queued line, or with
-    /// `source: steer` the steers left over from a turn), before any task it
-    /// starts. Same gate as `InputReceived`.
+    /// Taken before the task starts: a plain input line (same gate as
+    /// `InputReceived`), or merged leftover framed steers (`source: steer`,
+    /// numbered by the first steer, no env flag).
     InputTaken {
         input_seq: u64,
         source: InputSource,

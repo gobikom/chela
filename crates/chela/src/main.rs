@@ -122,13 +122,17 @@ USAGE:
     chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat] [--expect-request ID [--expect-sha SHA256] [--expect-point POINT]]  # approve a gate-blocked task (re-queues it); --expect-* refuse when the request is not the one named
     chela tasks deny <id> [--reason TEXT] [--actor NAME] [--all-cwd]  # deny a gate-blocked task (re-queues it)
     chela tasks cancel <id> [--reason TEXT] [--actor NAME] [--force] [--all-cwd]  # cancel a stuck task (live lease needs --force)
-    chela orchestrate --batch FILE [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--no-commands] [--mail-to SESSION_ID] [--quiet]
-    chela orchestrate --issues N,N --repo OWNER/NAME --batch-id ID --gh-bin ABS [--agent NAME] [--allow-external-author] [--worker ...] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--no-commands] [--mail-to SESSION_ID] [--quiet]
+    chela orchestrate --batch FILE [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--no-commands] [--sandbox PRESET] [--mail-to SESSION_ID] [--quiet]
+    chela orchestrate --issues N,N --repo OWNER/NAME --batch-id ID --gh-bin ABS [--agent NAME] [--allow-external-author] [--worker ...] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--no-commands] [--sandbox PRESET] [--mail-to SESSION_ID] [--quiet]
     chela orchestrate --report BATCH_ID [--json]
         --no-commands: this run's jobs get no tool that runs a command or drives another
         session (no bash, monitor_*, agent_*, ping_reply or MCP tools) and no configured
         verify commands. In-process worker only. Per run: pass it again to resume. Your
         hooks and MCP servers still run.
+        --sandbox read-only|workspace-write|danger-full-access: the sandbox level of every
+        job. The batch keeps it: a resume needs no flag and cannot loosen it. A stricter
+        `sandbox.preset` wins. The batch does not start when the sandbox cannot. In-process
+        worker only.
     chela supervisor run [--cwd DIR] [--queue NAME] [--worker in-process|exec-claude] [--claude-bin <abs path>] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS] [--nudge-after-secs S --nudge-max N] [--mail-to SESSION_ID]
                           # fail-closed child ceiling: no MCP-discovered tools, no msg_send
                           # exec-claude runs claude -p unconfined with AllowAll, regardless of startup policy; chela gates dispatch and accept only (I6). Refuses foreign budget/run caps and confinement.
@@ -201,8 +205,9 @@ OPTIONS:
                           The first stdin line must be {\"type\":\"auth_init\",\"key\":K}
                           (≤256 bytes, within 10 s); every later frame carries an
                           HMAC-SHA256 `mac` under K. An `interrupt` frame stops
-                          bash and the provider stream (≤6 s); any other running tool
-                          finishes first (`interrupt_pending`). A 2nd SIGTERM exits now.
+                          the provider stream, bash, and running sub-agents and their
+                          commands (≤6 s). A tool that cannot be stopped finishes
+                          first (`interrupt_pending`). A 2nd SIGTERM exits now.
         --session-dir <dir>   Authoritative spool session (requires --input-format
                           stream-json): events append to <dir>/events.ndjson, frames
                           are read from <dir>/input.ndjson; a spool write error fails
@@ -458,10 +463,24 @@ fn main() -> ProcessExitCode {
     // thread or runtime exists, and remove it from the process env so no grandchild (the
     // agent tool, an exec kind) inherits the parent's session-id file path.
     session_id_file_env_once();
-    let code = run_main();
+    let recovery = Recovery::default();
+    let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_main(&recovery)));
+    let code = match code {
+        Ok(code) => code,
+        #[cfg(unix)]
+        Err(_) if recovery.watching_signals.get() => ProcessExitCode::from(101),
+        Err(payload) => std::panic::resume_unwind(payload),
+    };
     // chela#1120: a credential warning no stream carried (a fallback candidate that never
     // ran, a failed login) still reaches the user before exit.
     chela_providers::codex_auth::flush_pending_warnings_to_stderr();
+    #[cfg(unix)]
+    if recovery.watching_signals.get() {
+        std::mem::forget(interactive_signals::one_shot_exit());
+        interactive_signals::sweep_on_exit();
+    }
+    #[cfg(not(unix))]
+    chela_providers::process_group::kill_all();
     code
 }
 
@@ -498,7 +517,7 @@ fn session_id_file_env_once() {
         SESSION_ID_FILE.get_or_init(|| take_session_id_file_env().map(std::path::PathBuf::from));
 }
 
-fn run_main() -> ProcessExitCode {
+fn run_main(recovery: &Recovery) -> ProcessExitCode {
     #[cfg(not(target_os = "macos"))]
     close_inherited_fds();
     #[cfg(target_os = "macos")]
@@ -508,24 +527,20 @@ fn run_main() -> ProcessExitCode {
         );
         return exit(ExitCode::Internal);
     }
-    // chela#1008: a macOS subagent dies with its parent (no PR_SET_PDEATHSIG there).
     #[cfg(target_os = "macos")]
     if let Err(message) = chela_tools::subagent::watch_parent_from_env() {
         chela_transport::feprintln!("chela: subagent parent watch: {message}");
         return exit(ExitCode::Internal);
     }
     let args = terminal_ux::launch_args();
-    let recovery = Recovery::default();
     lifetime::Lifetime::panic_boundary(
         || recovery.armed.get().map(|(life, format)| (life, *format)),
-        || run_cli(&args, &recovery),
+        || run_cli(&args, recovery),
         |life, format, end, detail| {
             stderr_line("panic", detail);
             let fallback = || fallback_one_shot_emitter(format);
             let emitter = recovery.emitter.get().cloned().unwrap_or_else(fallback);
             let code = finish_one_shot(life, &emitter, end, format, Some(detail), || ());
-            #[cfg(not(target_os = "linux"))]
-            chela_providers::process_group::kill_all();
             exit(code)
         },
     )
@@ -536,17 +551,29 @@ fn run_main() -> ProcessExitCode {
 /// one-shot emitter is built.
 #[derive(Default)]
 struct Recovery {
+    #[cfg(unix)]
+    watching_signals: std::cell::Cell<bool>,
     armed: std::cell::OnceCell<(lifetime::Lifetime, OutputFormat)>,
     emitter: std::cell::OnceCell<StreamEmitter>,
 }
 
-/// The CLI after the pre-arm setup. `main` runs it only inside its panic boundary, so
-/// every path that holds an armed lifetime (parse reads, `Err`, one-shot) is covered.
+/// Start the collector before the proactive watchdog.
+#[cfg(unix)]
+fn prepare_one_shot_signals(recovery: &Recovery) -> Result<(), String> {
+    let subagent = std::env::var_os(chela_kernel::capability::SUBAGENT_ENV).is_some();
+    interactive_signals::watch_one_shot(subagent)?;
+    recovery.watching_signals.set(true);
+    Ok(())
+}
+
+/// The CLI runs inside the panic boundary, including parsing after a lifetime is armed.
 fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
     let mut requested_format = None;
     let mut arm_failed = false;
     let parsed = Cli::parse_with_arm(args, &mut requested_format, |wall, format| {
         arm_failed = true;
+        #[cfg(unix)]
+        prepare_one_shot_signals(recovery)?;
         let started = std::time::Instant::now();
         let home = chela_kernel::default_home().map_err(|e| e.to_string())?;
         let (agent, _) = chela_kernel::agent_config();
@@ -637,13 +664,14 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
         #[cfg(not(unix))]
         Ok(Cli::Skills(_)) => refuse_unsupported_mode("skills"),
         Ok(Cli::OneShot(options)) => {
-            let code = run_one_shot_bounded(options, recovery);
-            // chela#1008: Linux takes a still-running background subagent down with
-            // PR_SET_PDEATHSIG, macOS with the child's parent watch; also signal every
-            // tracked group on the way out, so a normal exit does not wait on either.
-            #[cfg(not(target_os = "linux"))]
-            chela_providers::process_group::kill_all();
-            exit(code)
+            #[cfg(unix)]
+            if recovery.armed.get().is_none() {
+                if let Err(message) = prepare_one_shot_signals(recovery) {
+                    stderr_line("signal setup", &message);
+                    return exit(ExitCode::Internal);
+                }
+            }
+            exit(run_one_shot_bounded(options, recovery))
         }
         Ok(Cli::Interactive(options)) => {
             // chela#651 P1b: harden before any thread or child exists; a refusal is a
@@ -2980,6 +3008,7 @@ fn run_doctor(json: bool) -> i32 {
             "approval_channel": {"available": refused.is_none(), "reason": refused},
             "allow_set_model": cfg!(unix),
             "orchestrate_no_commands": true,
+            "orchestrate_sandbox": true,
         }));
         return if written == 0 {
             i32::from(!ready)
@@ -5132,15 +5161,24 @@ fn base_policy_chain(
 /// chela#43 P4-w: the `chela supervisor run` context, built from the config-resolved
 /// defaults of a plain `chela -p` (no flags) through the shared startup resolution and
 /// [`build_subagent_context`]. Returns the context and the `SessionStore::default_path()`
-/// store whose ledger the supervisor drives.
+/// store whose ledger the supervisor drives, plus the resolved sandbox level to keep (if asked).
 #[rustfmt::skip] // compact: chela crate LOC budget
 fn supervisor_subagent_context(
     cwd: &std::path::Path,
     secret_redactor: &chela_context::redactor::SecretRedactor,
-) -> Result<(chela_tools::subagent::SubagentContext, SessionStore), String> {
-    let options = supervisor_default_options();
+    asked: Option<SandboxPreset>,
+) -> Result<(chela_tools::subagent::SubagentContext, SessionStore, Option<SandboxPreset>), String> {
+    let mut options = supervisor_default_options();
     let config = chela_kernel::ChelaConfig::load().map_err(|error| format!("config: {error}"))?;
-    let policy_choice = resolve_startup_policy(options.policy).policy_choice;
+    let startup = resolve_startup_policy(options.policy);
+    let policy_choice = startup.policy_choice;
+    // chela#652: an asked level never loosens the config's, and starts nothing it cannot hold.
+    if let Some(level) = batch_lock::strictest(asked, config.sandbox_preset()).filter(|_| asked.is_some()) {
+        options.sandbox_preset = Some(level);
+        supervisor_sandbox_ready(cwd, &config, startup, level)?;
+        let why = if asked == Some(level) { "" } else { " (from the config, stricter than the level asked)" };
+        eprintln!("[chela] orchestrate: every job runs with --sandbox {}{why}", level.as_str());
+    }
     let ResolvedSandbox { gh: sandbox_gh, tmux: sandbox_tmux } = resolve_sandbox(&options, &config).map_err(|(code, error)| format!("{code}: {error}"))?;
     let legacy = LegacyRoots::Exclude;
     let ResolvedConfinement { confinement, .. } = resolve_startup_confinement(&options, &config, legacy, secret_redactor)?;
@@ -5158,7 +5196,59 @@ fn supervisor_subagent_context(
     let background = Arc::new(chela_tools::subagent::Background::with_limits(max, queue));
     let (parent_agent_id, _) = chela_kernel::agent_config();
     let ctx = build_subagent_context(&options, &config, &allowed, policy_choice, &confinement, legacy, &sandbox_gh, &sandbox_tmux, approval_tools, Some(&store), subagent_budget.as_ref(), std::env::current_exe(), model, parent_agent_id, agent_registry, &emitter, None, secret_redactor, None, background, None).map_err(|error| error.to_string())?;
-    Ok((ctx, store))
+    Ok((ctx, store, options.sandbox_preset))
+}
+
+/// chela#652: the check a chat makes at startup, before a batch with a sandbox level records or
+/// starts anything: `Err` when a job could not be confined, in fixed words that name no path.
+fn supervisor_sandbox_ready(
+    cwd: &Path,
+    config: &chela_kernel::ChelaConfig,
+    startup: StartupPolicy,
+    level: SandboxPreset,
+) -> Result<(), String> {
+    if !level.restricts_filesystem() {
+        return Ok(());
+    }
+    let secrets = chela_kernel::secrets::load_secrets(None).ok();
+    let under = |paths: &[std::path::PathBuf]| paths.iter().map(|path| cwd.join(path)).collect();
+    let (dirs, sources) = secrets.as_ref().map_or_else(Default::default, |s| {
+        (under(&s.secret_dirs), under(&s.source_paths))
+    });
+    let ctx = build_policy_context(
+        cwd,
+        startup.credential_paths,
+        startup.has_credentials,
+        None,
+        dirs,
+        sources,
+    );
+    let state = match secrets {
+        Some(_) => SecretsState::Known,
+        None => SecretsState::Unknown,
+    };
+    let status = chela_tools::bash::preset_sandbox_status(cwd, Some(level));
+    let (active, note) = preset_confinement_active(
+        &ctx,
+        &cwd.join(config.home()),
+        Some(cwd),
+        std::env::var_os("HOME").as_deref().map(Path::new),
+        state,
+        Some(level),
+        &status,
+    );
+    if active {
+        return Ok(());
+    }
+    let why = match &note {
+        Some(Event::Error { message, .. }) => sandbox_reason_words(message),
+        _ => None,
+    };
+    Err(format!(
+        "the {} sandbox cannot start: {}; nothing was started",
+        level.as_str(),
+        why.unwrap_or("the reason is not known")
+    ))
 }
 
 /// chela#43 P4-c3 / #196: the dedicated ceiling for `chela supervisor run --worker
@@ -5753,6 +5843,22 @@ fn default_sandbox(o: &CommonOptions, interactive: bool, ttys: bool, marker: Opt
     let chat = interactive && o.input_format.is_none() && o.unattended_idle_min.is_none() && (terminal || marker == Some("1"));
     let chosen = o.sandbox_preset.or(config).is_some() || o.policy.is_some() || grants.0.token_file.is_some() || grants.1.socket.is_some();
     (chat && has_credentials && !chosen).then_some(SandboxPreset::WorkspaceWrite)
+}
+
+/// chela#545: a chat that goes without the default sandbox only for want of a credential.
+#[rustfmt::skip] // compact: chela crate LOC budget
+fn unconfined_chat(o: &CommonOptions, interactive: bool, ttys: bool, marker: Option<&str>, has_credentials: bool, config: Option<SandboxPreset>, grants: (&SandboxGh, &SandboxTmux)) -> bool {
+    !has_credentials && default_sandbox(o, interactive, ttys, marker, true, config, grants).is_some()
+}
+
+/// chela#545: that chat's start-up line; `can_start` is whether `workspace-write` confines here.
+fn unconfined_line(can_start: bool) -> String {
+    let remedy = if can_start {
+        "To turn the sandbox on, start with --sandbox workspace-write."
+    } else {
+        "No sandbox can start here, so --sandbox workspace-write would refuse commands."
+    };
+    format!("this chat has no sandbox: commands (bash) run without asking and without a sandbox. {remedy}")
 }
 
 fn sandbox_default_line(macos: bool) -> String {
@@ -7244,7 +7350,9 @@ fn build_runtime_with_emitter(
         }
     };
     #[rustfmt::skip] // compact: chela crate LOC budget
-    let default = default_sandbox(&options, interactive, std::io::stdin().is_terminal() && std::io::stdout().is_terminal(), std::env::var("CHELA_TERMINAL_CHAT").ok().as_deref(), has_credentials, config.sandbox_preset(), (&sandbox_gh, &sandbox_tmux));
+    let (ttys, marker) = (std::io::stdin().is_terminal() && std::io::stdout().is_terminal(), std::env::var("CHELA_TERMINAL_CHAT").ok());
+    #[rustfmt::skip] // compact: chela crate LOC budget
+    let default = default_sandbox(&options, interactive, ttys, marker.as_deref(), has_credentials, config.sandbox_preset(), (&sandbox_gh, &sandbox_tmux));
     options.sandbox_default.set(default);
     let mut sandbox_preset = sandbox_preset(&options, &config);
     let mut policy_context = build_policy_context(
@@ -7303,6 +7411,28 @@ fn build_runtime_with_emitter(
         }
         #[rustfmt::skip] // compact: chela crate LOC budget
         emitter.emit_lossy(&Event::Error { code: "sandbox_default".into(), fatal: false, message, class: None });
+    }
+    // chela#545: only where a command runs unasked: offered, allowed by the policy stack without
+    // hooks (none runs unasked-for), and not refused by CHELA_REQUIRE_CONFINEMENT (Linux ignores it).
+    #[rustfmt::skip] // compact: chela crate LOC budget
+    let unconfined = unconfined_chat(&options, interactive, ttys, marker.as_deref(), has_credentials, config.sandbox_preset(), (&sandbox_gh, &sandbox_tmux))
+        && (allowed.contains("bash") || allowed.contains("monitor_start"))
+        && (cfg!(target_os = "linux") || !chela_tools::sandbox::confinement_required_by_env())
+        && matches!(bridge_stack().check("bash", &serde_json::json!({"command": "true"}), Some(&policy_context)), chela_policy::PolicyDecision::Allow);
+    if unconfined {
+        let can_start =
+            chela_tools::bash::preset_sandbox_status(&cwd, Some(SandboxPreset::WorkspaceWrite))
+                .filesystem_active;
+        let message = unconfined_line(can_start);
+        if options.output_format == OutputFormat::Text {
+            elog!("chela: {message}");
+        }
+        emitter.emit_lossy(&Event::Error {
+            code: "commands_unconfined".into(),
+            fatal: false,
+            message,
+            class: None,
+        });
     }
     if let Some(warning) = warning {
         emitter.emit_lossy(&warning);
@@ -8423,19 +8553,14 @@ fn status_for(ended: chela_kernel::TurnEnd) -> chela_context::WorkerStatus {
     }
 }
 
-/// chela#651: an `agent/` turn never ends in `done` (the external program runs the tool loop, so
-/// the kernel sees an ordinary stop). A stop that left requests for a person reports `Blocked`,
-/// the status the supervisor accepts such requests from; every other ending keeps its own.
-fn held_agent_status(
-    ended: chela_kernel::TurnEnd,
-    status: chela_context::WorkerStatus,
-    is_agent_model: bool,
-    has_requests: bool,
-) -> chela_context::WorkerStatus {
-    if is_agent_model && has_requests && ended == chela_kernel::TurnEnd::AssistantStopped {
-        chela_context::WorkerStatus::Blocked
-    } else {
-        status
+/// chela#651, chela#652: Hold a worker with pending requests after `done` (even with
+/// `success: false`) or an ordinary stop, the only ending the kernel sees for `agent/`.
+/// A run cut short (no room, interrupt, skipped input) is not held.
+/// A stream cut after text arrives here as `AssistantStopped`.
+fn is_held(ended: TurnEnd, has_requests: bool) -> bool {
+    match ended {
+        TurnEnd::Done | TurnEnd::DoneFailed | TurnEnd::AssistantStopped => has_requests,
+        TurnEnd::ContextExhausted | TurnEnd::DuplicateSkipped | TurnEnd::Interrupted => false,
     }
 }
 
@@ -9402,6 +9527,11 @@ fn run_one_shot_with_lifetime(
                 (code, status_for(summary.ended), stop_reason, code.code())
             };
 
+            let requests = runtime.take_irreversible_requests();
+            let held = is_held(summary.ended, !requests.is_empty());
+            let (returned_code, result_exit_code) =
+                held_exit(held, returned_code, result_exit_code);
+
             let (task_usage, task_cost) = usage_ledger.end_task();
             // chela#880: the worker result reports the same task pair the log closes with.
             let worker_cost = cost_summary(task_usage.as_ref(), task_cost);
@@ -9483,13 +9613,19 @@ fn run_one_shot_with_lifetime(
                     prompt: &prompt_for_result,
                     cwd: &cwd_now,
                 });
-                result.irreversible_requests = runtime.take_irreversible_requests();
-                result.status = held_agent_status(
-                    summary.ended,
-                    result.status,
-                    is_agent_model,
-                    !result.irreversible_requests.is_empty(),
-                );
+                result.irreversible_requests = requests;
+                if held {
+                    // The supervisor takes requests from `completed` and `stopped` as they are, not
+                    // from `failed`. An `agent/` stop has reported `blocked` since chela#651.
+                    if is_agent_model || summary.ended == TurnEnd::DoneFailed {
+                        result.status = chela_context::WorkerStatus::Blocked;
+                    }
+                    // A parent refuses an empty summary before the ledger supervisor sees the
+                    // requests. This line is for people; the supervisor reads the requests.
+                    if result.summary.trim().is_empty() {
+                        result.summary = "stopped with a command waiting for approval".to_string();
+                    }
+                }
                 result.chain_depth = chain_depth;
                 if report
                     .as_ref()
@@ -9784,7 +9920,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         ledger_watch: ledger_watch_mode,
         start_cwd,
     } = bundle;
-    // chela#832 (AC-B5): runs `kill_all()` on every exit from here on — EOF,
+    // chela#832 (AC-B5): sweeps tracked groups on every exit from here on — EOF,
     // `/exit`, a stdin error, or an uncaught panic unwind.
     //
     // chela#832 review round 2 (Important, security-reviewer): this MUST be
@@ -9798,11 +9934,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // whole interactive session, not just one tool call.
     // `TrackedGroup::drop` only unregisters a pgid from the live set — it
     // never kills it — so if `runtime` dropped first, that bridge's pgid
-    // would already be gone from the live set by the time `kill_all()`
-    // ran, and `kill_all()` would silently find nothing to kill, orphaning
+    // would already be gone from the live set by the time the sweep
+    // ran, and the sweep would silently find nothing to kill, orphaning
     // the bridge subprocess (and anything IT spawned under the same pgid).
     // Declaring `_exit_guard` after `runtime` instead keeps the group
-    // registered until `kill_all()` has had a chance to signal it; the
+    // registered until the sweep has had a chance to signal it; the
     // `TrackedGroup::drop` that follows afterwards is then a no-op on an
     // already-dead pgid, which is harmless. `build_runtime` above creates
     // no `TrackedGroup` itself (verified: no `process_group`/`TrackedGroup`
@@ -10361,6 +10497,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             let sink = reply_json.then_some(&emitter);
             orchestrate_repl::say(&secret_redactor, sink, "orchestrate", &notice);
         }
+        let mut retry_state = None;
         let prompt = match action {
             LineAction::Skip => continue,
             LineAction::Quit => {
@@ -10386,7 +10523,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 match select_retry_task(runtime.completed_tasks()) {
                     Some((outcome, state)) => {
                         let prompt = conversation_commands::resume_prompt(outcome, &state);
-                        runtime.restore_task_state(state);
+                        retry_state = Some(state);
                         prompt
                     }
                     None => {
@@ -10774,6 +10911,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     } else {
                         None
                     };
+                    if let Some(state) = retry_state {
+                        runtime.retry_with(Some(state), false);
+                    }
                     runtime.run_turn(&prompt)
                 },
             )
@@ -12496,6 +12636,15 @@ fn exit_outcome_for_turn_error(error: &chela_kernel::RuntimeError) -> (ExitCode,
     }
 }
 
+/// A failed `done` that is held is not a failure; an undelivered result still is.
+fn held_exit(held: bool, code: ExitCode, result_code: i32) -> (ExitCode, i32) {
+    if held && code == ExitCode::TaskFailed {
+        (ExitCode::Blocked, ExitCode::Blocked.code())
+    } else {
+        (code, result_code)
+    }
+}
+
 /// chela#1299: the structured class a turn-failure `error` event carries — the exit-outcome
 /// code, and whether re-sending unchanged may succeed (transient or rate limited; a context
 /// overflow needs `/clear` first).
@@ -13633,7 +13782,7 @@ mod tests {
         let _home = EnvVarGuard::set("HOME", dir.path());
         let _chela_home = EnvVarGuard::set("CHELA_HOME", &dir.path().join(".chela"));
         let redactor = chela_context::redactor::SecretRedactor::new(&Default::default());
-        let (ctx, _) = super::supervisor_subagent_context(dir.path(), &redactor).unwrap();
+        let (ctx, _, _) = super::supervisor_subagent_context(dir.path(), &redactor, None).unwrap();
         let rendered = ctx.ceiling.admit(&Request::default()).unwrap().render();
         for key in [TASK_STATE_ROOT_ENV, PING_REPLY_ROOT_ENV] {
             assert!(
@@ -19644,17 +19793,29 @@ mod tests {
             let start = prod.find(name).expect("fn exists");
             &prod[start..start + prod[start..].find("\n}\n").expect("fn end")]
         };
-        // chela#999 sync: main 1.49.1 split `main` into a wrapper (`run_main`, then the final
-        // warning flush) and `run_main`, which now holds the boundary.
-        assert!(fn_body("\nfn main() -> ProcessExitCode {").contains("run_main()"));
-        let main = fn_body("\nfn run_main() -> ProcessExitCode {");
+        let wrapper = fn_body("\nfn main() -> ProcessExitCode {");
+        assert!(wrapper.contains("run_main(&recovery)"));
+        assert!(
+            wrapper.find("flush_pending_warnings_to_stderr()").unwrap()
+                < wrapper.find("one_shot_exit()").unwrap()
+        );
+        assert_eq!(prod.matches("one_shot_exit()").count(), 1);
+        assert!(wrapper.contains("std::mem::forget(interactive_signals::one_shot_exit());"));
+        assert!(
+            wrapper.find("one_shot_exit()").unwrap()
+                < wrapper
+                    .find("interactive_signals::sweep_on_exit();")
+                    .unwrap()
+        );
+        assert!(wrapper.contains("Err(_) if recovery.watching_signals.get()"));
+        let main = fn_body("\nfn run_main(");
         let call = main
             .find("lifetime::Lifetime::panic_boundary(")
             .expect("main calls the boundary");
         let open = call + main[call..].find('(').unwrap();
         let close = matching_delimiter(main.as_bytes(), open, b'(', b')').unwrap();
         let (inside, outside) = (&main[open..close], [&main[..call], &main[close..]].concat());
-        assert!(inside.contains("|| run_cli(&args, &recovery)"));
+        assert!(inside.contains("|| run_cli(&args, recovery)"));
         for needle in ["life", "recovery.", "parse_with_arm", "Cli::"] {
             assert!(
                 !outside.contains(needle),
@@ -25624,29 +25785,25 @@ truncated-stream gap"
         assert!(err.unwrap_err().contains("requires -p"));
     }
 
-    /// chela#651: only an ordinary stop on the `agent/` path that left requests is `Blocked`.
     #[test]
-    fn p94_only_a_held_agent_stop_reports_blocked() {
-        use chela_context::WorkerStatus;
-        use chela_kernel::TurnEnd;
-        for ended in [
-            TurnEnd::Done,
-            TurnEnd::AssistantStopped,
-            TurnEnd::DoneFailed,
-            TurnEnd::ContextExhausted,
-            TurnEnd::DuplicateSkipped,
-            TurnEnd::Interrupted,
-        ] {
-            for (agent, requests) in [(true, true), (true, false), (false, true), (false, false)] {
-                let plain = super::status_for(ended);
-                let want = if agent && requests && ended == TurnEnd::AssistantStopped {
-                    WorkerStatus::Blocked
-                } else {
-                    plain.clone()
-                };
-                let got = super::held_agent_status(ended, plain, agent, requests);
-                assert_eq!(got, want, "{ended:?} agent={agent} requests={requests}");
-            }
+    fn p94_held_worker_with_undelivered_result_keeps_internal_failure() {
+        assert_eq!(
+            super::held_exit(true, ExitCode::Internal, ExitCode::Internal.code()),
+            (ExitCode::Internal, ExitCode::Internal.code())
+        );
+    }
+
+    /// chela#651, chela#652: every ending the worker chose is held when requests wait; a run cut
+    /// short is not, and no ending is held without a request.
+    #[test]
+    fn p94_only_a_chosen_ending_with_requests_is_held() {
+        for ended in all_endings() {
+            let chosen = matches!(
+                ended,
+                TurnEnd::Done | TurnEnd::DoneFailed | TurnEnd::AssistantStopped
+            );
+            assert_eq!(super::is_held(ended, true), chosen, "{ended:?}");
+            assert!(!super::is_held(ended, false), "{ended:?}");
         }
     }
 
@@ -28188,8 +28345,8 @@ mod t1202_tests {
 mod sandbox_default_465 {
     use super::{
         bash_unavailable_notice, default_sandbox, orchestrate_restricted, sandbox_default_line,
-        sandbox_preset, Cli, CommonOptions, InputFormat, PolicyChoice, PolicyContext, SandboxGh,
-        SandboxPreset, SandboxTmux, BASH_OFF,
+        sandbox_preset, unconfined_chat, unconfined_line, Cli, CommonOptions, InputFormat,
+        PolicyChoice, PolicyContext, SandboxGh, SandboxPreset, SandboxTmux, BASH_OFF,
     };
 
     const NO_GH: SandboxGh = SandboxGh {
@@ -28353,6 +28510,67 @@ mod sandbox_default_465 {
         assert_eq!(
             default_sandbox(&attended, true, true, None, true, None, NONE),
             ww
+        );
+    }
+
+    /// chela#545: the same inputs, for the chat that gets no default only for want of a
+    /// credential: exactly where the default would have applied, and nowhere else.
+    #[test]
+    fn unconfined_chat_table() {
+        let choosers: [(&[&str], Option<SandboxPreset>); 6] = [
+            (&[], None),
+            (&["--sandbox", "workspace-write"], None),
+            (&["--sandbox", "danger-full-access"], None),
+            (&["--policy", "allow-all"], None),
+            (&["--policy", "headless"], None),
+            (&[], Some(SandboxPreset::DangerFullAccess)),
+        ];
+        let tmux = SandboxTmux {
+            socket: Some("/run/tmux/s".to_string()),
+        };
+        for (entry, interactive, ttys, marker, framed) in ENTRIES {
+            let chat = interactive && !framed && (ttys || marker == Some("1"));
+            for creds in [true, false] {
+                for (flags, config) in choosers {
+                    for (grant, grants) in [NONE, (&GH, &NO_TMUX), (&NO_GH, &tmux)]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let mut o = opts(flags);
+                        if framed {
+                            o.input_format = Some(InputFormat::StreamJson);
+                        }
+                        let got =
+                            unconfined_chat(&o, interactive, ttys, marker, creds, config, grants);
+                        let bare = flags.is_empty() && config.is_none() && grant == 0;
+                        assert_eq!(
+                            got,
+                            chat && !creds && bare,
+                            "{entry} / credentials {creds} / {flags:?} {config:?} / grant {grant}"
+                        );
+                    }
+                }
+            }
+        }
+        let unattended = opts(&["--proactive", "--unattended"]);
+        assert!(!unconfined_chat(
+            &unattended,
+            true,
+            true,
+            None,
+            false,
+            None,
+            NONE
+        ));
+        let line =
+            "this chat has no sandbox: commands (bash) run without asking and without a sandbox.";
+        assert_eq!(
+            unconfined_line(true),
+            format!("{line} To turn the sandbox on, start with --sandbox workspace-write.")
+        );
+        assert_eq!(
+            unconfined_line(false),
+            format!("{line} No sandbox can start here, so --sandbox workspace-write would refuse commands.")
         );
     }
 

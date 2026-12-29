@@ -750,21 +750,8 @@ impl McpClient {
     }
 }
 
-/// Held across each stdio server's spawn and its group registration (chela#372).
-static SPAWN_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// The exit sweep for a process that is about to leave at once (`mcp test` on a signal):
-/// waits for a server spawn in progress to register its group, then runs
-/// `process_registry::terminate_all` (TERM, `grace`, KILL every tracked group; later
-/// registrations are refused and killed). Returns the sweep failures and the spawn gate:
-/// hold it until the process exits, so no stdio server starts after the sweep. Call only as
-/// the last act before exit.
-pub fn sweep_for_exit(grace: Duration) -> (Vec<String>, std::sync::MutexGuard<'static, ()>) {
-    let gate = SPAWN_GATE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    (chela_policy::process_registry::terminate_all(grace), gate)
-}
+/// Wait for in-flight process group registrations and sweep before exiting.
+pub use chela_policy::process_registry::sweep_for_exit;
 
 #[cfg(test)]
 thread_local! {
@@ -842,9 +829,8 @@ impl StdioIo {
         // chela#372: spawn and registration happen under `SPAWN_GATE`, which
         // [`sweep_for_exit`] also takes, so an exit sweep never runs between them.
         let (mut child, group) = {
-            let _gate = SPAWN_GATE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _gate = chela_policy::process_registry::begin_group_spawn()
+                .map_err(|error| McpError::Spawn(error.to_string()))?;
             let child = cmd
                 .spawn()
                 .map_err(|e| McpError::Spawn(format!("failed to start '{command}': {e}")))?;

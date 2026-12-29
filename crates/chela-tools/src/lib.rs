@@ -5565,22 +5565,81 @@ fn request_tail_text(request: &ApiRequest) -> Option<String> {
     }
 }
 
-/// chela#174: OpenAI-compatible chat messages for one request — the shared
-/// tail composition (`request_tail_text`) appended after the history.
+// Bound the extra prompt text and retained copies without truncating current state.
+const STATE_SNAPSHOT_CAP: usize = 32 * 1024;
+const STATE_REPLACEMENT: &str = "The newest chela state block replaces all earlier ones.";
+const STATE_REMOVED: &str = "[chela control plane: the earlier goal, task state, and ledger block no longer apply — do not reply to this notice]";
+
+#[derive(Clone, Default)]
+struct StateSnapshots {
+    entries: Vec<(usize, String)>,
+    prefix: Option<(usize, [u8; 32])>,
+}
+
+fn state_history_fingerprint(items: &[impl serde::Serialize]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, items).expect("serializable provider items");
+    hash.finalize().into()
+}
+
+impl StateSnapshots {
+    fn apply<T: serde::Serialize>(
+        &mut self,
+        items: &mut Vec<T>,
+        request: &ApiRequest,
+        make_item: impl Fn(&str) -> T,
+    ) {
+        // Compaction borrows the client but is not part of its conversation.
+        if request.system_prompt == [chela_kernel::COMPACT_SUMMARY_SYSTEM] {
+            return;
+        }
+        if self.prefix.is_some_and(|(len, fingerprint)| {
+            items.get(..len).map(state_history_fingerprint) != Some(fingerprint)
+        }) {
+            self.entries.clear();
+        }
+        let current = request_tail_text(request)
+            .map(|text| chela_kernel::wrap_task_state(&format!("{STATE_REPLACEMENT}\n{text}")));
+        let newest = self.entries.last().map(|(_, text)| text.as_str());
+        let next = current.as_deref().or(newest.map(|_| STATE_REMOVED));
+        let len = items.len();
+        if let Some(text) = next.filter(|text| Some(*text) != newest) {
+            let previous_bytes = self
+                .entries
+                .iter()
+                .map(|(_, text)| text.len())
+                .sum::<usize>();
+            // A single oversized current block is kept intact; only replay overhead is capped.
+            if previous_bytes + text.len() > STATE_SNAPSHOT_CAP {
+                self.entries.clear();
+            }
+            self.entries.push((len, text.to_owned()));
+        }
+        self.prefix = (!self.entries.is_empty()).then(|| (len, state_history_fingerprint(items)));
+        // Each offset was the end of a complete request, after all tool results and images.
+        for (offset, text) in self.entries.iter().rev() {
+            items.insert(*offset, make_item(text));
+        }
+    }
+}
+
 fn openai_messages_for_request(
     request: &ApiRequest,
     system: Option<&str>,
     echo_reasoning: bool,
     vision: bool,
+    snapshots: &mut StateSnapshots,
 ) -> Vec<chela_providers::openai::OpenAIMessage> {
-    let tail = request_tail_text(request);
-    chela_providers::openai::messages_to_openai_with_images(
-        system,
-        &request.messages,
-        tail.as_deref(),
-        echo_reasoning,
-        vision,
-    )
+    use chela_providers::openai::{messages_to_openai_with_images, OpenAIMessage};
+    let mut messages =
+        messages_to_openai_with_images(system, &request.messages, None, echo_reasoning, vision);
+    snapshots.apply(&mut messages, request, |text| OpenAIMessage {
+        role: "user".into(),
+        content: Some(text.into()),
+        ..Default::default()
+    });
+    messages
 }
 
 /// chela#792: set once the duplicate-boundary-marker note was written.
@@ -5910,6 +5969,7 @@ pub struct OpenAIRuntimeClient {
     loop_config: LoopConfig,
     allowed_tools: BTreeSet<String>,
     extra_tools: Vec<chela_rpc::McpToolDef>,
+    state_snapshots: StateSnapshots,
     /// chela#869 R1: see `AnthropicRuntimeClient::failed_calls`.
     failed_calls: Vec<FailedCall>,
 }
@@ -5931,6 +5991,7 @@ impl OpenAIRuntimeClient {
             loop_config,
             allowed_tools,
             extra_tools: Vec::new(),
+            state_snapshots: StateSnapshots::default(),
             failed_calls: Vec::new(),
         })
     }
@@ -6022,6 +6083,11 @@ impl ApiClient for OpenAIRuntimeClient {
         self.client.redactor().is_some()
     }
 
+    fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
+        self.state_snapshots = StateSnapshots::default();
+        Ok(())
+    }
+
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
         self.stream_live(request, &mut chela_kernel::NoLiveSink)
     }
@@ -6058,11 +6124,13 @@ impl ApiClient for OpenAIRuntimeClient {
         let mut request = request;
         let offered: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
         restore_bridge_calls(&mut request.messages, &offered);
+        let mut snapshots = self.state_snapshots.clone();
         let openai_messages = openai_messages_for_request(
             &request,
             system.as_deref(),
             thinking.is_some(),
             chela_providers::types::supports_vision(kind, &wire_model),
+            &mut snapshots,
         );
         let chat_request = chela_providers::openai::OpenAIChatRequest {
             model: wire_model,
@@ -6089,6 +6157,11 @@ impl ApiClient for OpenAIRuntimeClient {
         let (mut events, provider_finished) =
             count_failed_call(&mut self.failed_calls, streamed)
                 .map_err(|error| map_provider_error_for_model(error, &self.model))?;
+
+        // Only completed sends establish new replay positions.
+        if provider_finished {
+            self.state_snapshots = snapshots;
+        }
 
         // chela#1126: in-band like the codex adapter, so the turn observer is the one
         // writer (redacted, once, and in the JSON event stream), not a raw `eprintln!`.
@@ -6120,6 +6193,7 @@ pub struct ChatGptCodexRuntimeClient {
     loop_config: LoopConfig,
     allowed_tools: BTreeSet<String>,
     extra_tools: Vec<chela_rpc::McpToolDef>,
+    state_snapshots: StateSnapshots,
     /// chela#869 R1: see `AnthropicRuntimeClient::failed_calls`.
     failed_calls: Vec<FailedCall>,
 }
@@ -6138,6 +6212,7 @@ impl ChatGptCodexRuntimeClient {
             loop_config,
             allowed_tools,
             extra_tools: Vec::new(),
+            state_snapshots: StateSnapshots::default(),
             failed_calls: Vec::new(),
         })
     }
@@ -6157,6 +6232,7 @@ impl ChatGptCodexRuntimeClient {
     fn build_request(
         &self,
         request: &ApiRequest,
+        snapshots: &mut StateSnapshots,
     ) -> chela_providers::responses_api::ResponsesApiRequest {
         // chela#560 (C2): strip the internal boundary marker before joining.
         let system = join_system_sections(&request_system_sections(request));
@@ -6178,18 +6254,23 @@ impl ChatGptCodexRuntimeClient {
             });
         }
 
-        let tail = request_tail_text(request);
+        let mut input = chela_providers::responses_api::messages_to_responses_input_with_images(
+            system.as_deref(),
+            &request.messages,
+            None,
+            chela_providers::types::supports_vision(
+                chela_providers::ProviderKind::detect(&self.model),
+                chela_providers::responses_api::wire_model(&self.model),
+            ),
+        );
+        snapshots.apply(
+            &mut input,
+            request,
+            |text| serde_json::json!({"role": "user", "content": text}),
+        );
         chela_providers::responses_api::ResponsesApiRequest {
             model: self.model.clone(),
-            input: chela_providers::responses_api::messages_to_responses_input_with_images(
-                system.as_deref(),
-                &request.messages,
-                tail.as_deref(),
-                chela_providers::types::supports_vision(
-                    chela_providers::ProviderKind::detect(&self.model),
-                    chela_providers::responses_api::wire_model(&self.model),
-                ),
-            ),
+            input,
             // `loop_config.max_output_tokens` is deliberately NOT mapped:
             // the subscription endpoint rejects `max_output_tokens` with
             // 400 "Unsupported parameter".
@@ -6308,6 +6389,11 @@ impl ApiClient for ChatGptCodexRuntimeClient {
         self.client.redactor().is_some()
     }
 
+    fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
+        self.state_snapshots = StateSnapshots::default();
+        Ok(())
+    }
+
     fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
         self.stream_live(request, &mut chela_kernel::NoLiveSink)
     }
@@ -6323,7 +6409,8 @@ impl ApiClient for ChatGptCodexRuntimeClient {
             .chain(self.extra_tools.iter().map(|def| def.name.as_str()))
             .collect();
         restore_bridge_calls(&mut request.messages, &offered);
-        let responses_request = self.build_request(&request);
+        let mut snapshots = self.state_snapshots.clone();
+        let responses_request = self.build_request(&request, &mut snapshots);
 
         // chela#1120: a failed stream has no events to carry the credential warnings, so
         // they go to stderr here rather than waiting in the queue.
@@ -6338,6 +6425,10 @@ impl ApiClient for ChatGptCodexRuntimeClient {
         let (mut events, provider_finished) = count_failed_call(&mut self.failed_calls, streamed)
             .map_err(|error| map_provider_error_for_model(error, &self.model))
             .inspect_err(flush)?;
+
+        if provider_finished {
+            self.state_snapshots = snapshots;
+        }
 
         // chela#1062: through the in-band provider warning, so the turn observer is the one
         // writer (redacted, once, and in the JSON event stream too), not a raw stderr write.
@@ -6418,48 +6509,358 @@ mod unfinished_warning_tests {
         assert_eq!(none.len(), 1);
     }
 
-    /// Loopback server: answers `count` requests (each read to its content-length) with `sse`.
-    fn serve_sse(sse: &'static str, count: usize) -> (u16, std::thread::JoinHandle<()>) {
+    /// Loopback server: answer each request with the next scripted status and body.
+    fn serve_sse_script(
+        script: Vec<(&'static str, &'static str)>,
+    ) -> (u16, std::thread::JoinHandle<Vec<Value>>) {
         use std::io::{Read, Write};
-        let response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
-             content-length: {}\r\nconnection: close\r\n\r\n{sse}",
-            sse.len()
-        );
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let server = std::thread::spawn(move || {
-            for _ in 0..count {
-                let Ok((mut conn, _)) = listener.accept() else {
-                    return;
-                };
+            let mut captured = Vec::new();
+            for (status, sse) in script {
+                let (mut conn, _) = listener.accept().expect("accept");
                 conn.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .expect("timeout");
+                conn.set_write_timeout(Some(std::time::Duration::from_secs(5)))
                     .expect("timeout");
                 let mut raw = Vec::new();
                 let mut buf = [0_u8; 8192];
-                while let Ok(n @ 1..) = conn.read(&mut buf) {
+                loop {
+                    let n = conn.read(&mut buf).expect("read request");
+                    assert!(n > 0, "incomplete request");
                     raw.extend_from_slice(&buf[..n]);
                     let text = String::from_utf8_lossy(&raw);
                     let Some(end) = text.find("\r\n\r\n") else {
                         continue;
                     };
-                    let length = text[..end]
+                    let length: usize = text[..end]
                         .lines()
                         .find_map(|line| {
                             line.to_ascii_lowercase()
                                 .strip_prefix("content-length:")
-                                .map(|value| value.trim().parse::<usize>().unwrap_or(0))
+                                .map(|value| value.trim().parse().expect("content-length"))
                         })
-                        .unwrap_or(0);
+                        .expect("content-length header");
                     if raw.len() >= end + 4 + length {
+                        captured.push(serde_json::from_slice(&raw[end + 4..][..length]).unwrap());
                         break;
                     }
                 }
-                let _ = conn.write_all(response.as_bytes());
-                let _ = conn.flush();
+                write!(
+                    conn,
+                    "HTTP/1.1 {status}\r\ncontent-type: text/event-stream\r\n\
+                    content-length: {}\r\nconnection: close\r\n\r\n{sse}",
+                    sse.len()
+                )
+                .expect("reply");
             }
+            captured
         });
         (port, server)
+    }
+
+    fn serve_sse(sse: &'static str, count: usize) -> (u16, std::thread::JoinHandle<Vec<Value>>) {
+        serve_sse_script(vec![("200 OK", sse); count])
+    }
+
+    fn snapshot_request() -> ApiRequest {
+        ApiRequest {
+            system_prompt: vec!["snapshot fixture".into()],
+            task_state: Some("private goal A".into()),
+            ledger_block: None,
+            turn_skill: None,
+            messages: vec![ConversationMessage::user_text("first turn")],
+        }
+    }
+
+    fn snapshot_texts(items: &[Value]) -> Vec<&str> {
+        items
+            .iter()
+            .filter_map(|item| {
+                item["content"]
+                    .as_str()
+                    .filter(|text| text.starts_with("[chela control plane:"))
+            })
+            .collect()
+    }
+
+    fn assert_tool_batch(items: &[Value], responses: bool) {
+        let start = items
+            .iter()
+            .position(|item| {
+                if responses {
+                    item["type"] == "function_call"
+                } else {
+                    item["tool_calls"].is_array()
+                }
+            })
+            .expect("tool calls");
+        let outputs = if responses {
+            assert_eq!(items[start]["call_id"], "a");
+            assert_eq!(items[start + 1]["type"], "function_call");
+            assert_eq!(items[start + 1]["call_id"], "b");
+            start + 2
+        } else {
+            let calls = items[start]["tool_calls"].as_array().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0]["id"], "a");
+            assert_eq!(calls[1]["id"], "b");
+            start + 1
+        };
+        let (kind, result, id, image_kind) = if responses {
+            ("type", "function_call_output", "call_id", "input_image")
+        } else {
+            ("role", "tool", "tool_call_id", "image_url")
+        };
+        for (offset, expected) in ["a", "b"].into_iter().enumerate() {
+            assert_eq!(items[outputs + offset][kind], result);
+            assert_eq!(items[outputs + offset][id], expected);
+        }
+        assert_eq!(items[outputs + 2]["content"][1]["type"], image_kind);
+        assert!(items[outputs + 3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("[x] AC1"));
+    }
+
+    #[test]
+    fn openai_snapshot_requests_are_prefixes() {
+        snapshot_prefix_run(false);
+    }
+
+    #[test]
+    fn responses_snapshot_requests_are_prefixes() {
+        snapshot_prefix_run(true);
+    }
+
+    fn snapshot_prefix_run(responses: bool) {
+        use chela_context::session::{
+            AcStatus, AcceptanceCriterion, ImageMediaType, TaskState, ToolImage,
+        };
+        let _lock = test_env_lock();
+        let _no_proxy = TestEnvVar::set("NO_PROXY", "*");
+        let _no_proxy_lower = TestEnvVar::set("no_proxy", "*");
+        const CHAT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        const RESPONSES: &str = concat!(
+            "event: response.output_text.delta\ndata: {\"delta\":\"ok\"}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n",
+        );
+        let sse = if responses { RESPONSES } else { CHAT };
+        let mut script = vec![("200 OK", sse); 13];
+        script[1] = ("503 Service Unavailable", "{}");
+        let (port, server) = serve_sse_script(script);
+        let credential = || chela_providers::Credential::new("stand-in");
+        let mut client: Box<dyn ApiClient> = if responses {
+            Box::new(
+                ChatGptCodexRuntimeClient::new_from_client(
+                    chela_providers::responses_api::ResponsesApiClient::new(
+                        credential(),
+                        "test".into(),
+                    )
+                    .with_base_url(format!("http://127.0.0.1:{port}/responses")),
+                    "chatgpt-codex/gpt-5",
+                    LoopConfig::default(),
+                    BTreeSet::new(),
+                )
+                .unwrap(),
+            )
+        } else {
+            Box::new(
+                OpenAIRuntimeClient::new_from_client(
+                    chela_providers::openai::OpenAIClient::new(credential())
+                        .with_base_url(format!("http://127.0.0.1:{port}")),
+                    "gpt-5",
+                    LoopConfig::default(),
+                    BTreeSet::new(),
+                )
+                .unwrap(),
+            )
+        };
+        let mut request = snapshot_request();
+        let goal = chela_kernel::render_goal("Ship the example");
+        let mut task = TaskState::new("Verify the example");
+        task.acceptance_criteria = ["AC1", "AC2"]
+            .map(|id| AcceptanceCriterion {
+                id: id.into(),
+                description: "check".into(),
+                status: AcStatus::Pending,
+            })
+            .to_vec();
+        let render =
+            |task: &TaskState| format!("{goal}\n\n{}", chela_kernel::render_task_state(task));
+        request.task_state = Some(render(&task));
+        client.stream(request.clone()).unwrap();
+
+        request.messages.push(ConversationMessage::assistant(
+            ["a", "b"]
+                .map(|id| chela_context::ContentBlock::ToolUse {
+                    id: id.into(),
+                    name: "read".into(),
+                    input: "{}".into(),
+                })
+                .to_vec(),
+        ));
+        let mut result = ConversationMessage::tool_result("a", "read", "tool image", false);
+        result.attach_tool_images(vec![ToolImage::new(
+            ImageMediaType::Png,
+            "iVBORw0KGgoAAAANSUhEUg==".into(),
+            16,
+        )
+        .unwrap()]);
+        request.messages.push(result);
+        request.messages.push(ConversationMessage::tool_result(
+            "b",
+            "read",
+            "second result",
+            false,
+        ));
+        let mut failed = request.clone();
+        failed.task_state = Some("failed attempt state".into());
+        assert!(client.stream(failed).unwrap_err().is_transient());
+        task.acceptance_criteria[0].status = AcStatus::Passed;
+        request.task_state = Some(render(&task));
+        assert!(client.stream(request.clone()).unwrap().provider_finished);
+
+        for step in 0..5 {
+            request.messages.push(ConversationMessage::assistant(vec![
+                chela_context::ContentBlock::Text { text: "ok".into() },
+            ]));
+            request
+                .messages
+                .push(ConversationMessage::user_text(format!("follow-up {step}")));
+            match step {
+                1 => {
+                    task.acceptance_criteria[1].status = AcStatus::Passed;
+                    request.task_state = Some(render(&task));
+                }
+                2 => request.ledger_block = Some("ledger: no tasks".into()),
+                3 => {
+                    request.task_state = None;
+                    request.ledger_block = None;
+                }
+                _ => {}
+            }
+            assert!(client.stream(request.clone()).unwrap().provider_finished);
+        }
+
+        // An auxiliary request on the same client sees no prior state.
+        let summary = ApiRequest {
+            system_prompt: vec![chela_kernel::COMPACT_SUMMARY_SYSTEM.into()],
+            task_state: None,
+            messages: vec![ConversationMessage::user_text("summarize")],
+            ..snapshot_request()
+        };
+        client.stream(summary).unwrap();
+        // A summary must not disturb the main history if compaction does not take effect.
+        client.stream(request.clone()).unwrap();
+        // Drop a previously sent image without changing the other logical messages.
+        request.messages[2]
+            .blocks
+            .retain(|block| !matches!(block, chela_context::ContentBlock::Image(_)));
+        request.task_state = Some(render(&task));
+        client.stream(request).unwrap();
+        client.reset_conversation().unwrap();
+        client.stream(snapshot_request()).unwrap();
+        // Explicit reuse must clear even an otherwise indistinguishable first request.
+        client.reset_conversation().unwrap();
+        let mut new_conversation = snapshot_request();
+        new_conversation.task_state = Some("private goal B".into());
+        client.stream(new_conversation).unwrap();
+
+        let bodies = server.join().unwrap();
+        let key = if responses { "input" } else { "messages" };
+        let items: Vec<_> = bodies
+            .iter()
+            .map(|body| body[key].as_array().unwrap())
+            .collect();
+        let successful = [
+            items[0], items[2], items[3], items[4], items[5], items[6], items[7],
+        ];
+        for pair in successful.windows(2) {
+            assert!(
+                pair[1].starts_with(pair[0]),
+                "wire prefix changed: {pair:?}"
+            );
+        }
+        assert_eq!(
+            successful.map(|items| snapshot_texts(items).len()),
+            [1, 2, 2, 3, 4, 5, 5]
+        );
+        assert_tool_batch(items[3], responses);
+        assert!(snapshot_texts(items[1])[1].contains("failed attempt state"));
+        assert!(snapshot_texts(items[2])
+            .iter()
+            .all(|text| !text.contains("failed attempt state")));
+        assert_eq!(snapshot_texts(items[7])[4], STATE_REMOVED);
+        assert!(snapshot_texts(items[8]).is_empty());
+        assert_eq!(items[9], items[7]);
+        let without_image = snapshot_texts(items[10]);
+        assert_eq!(without_image.len(), 1);
+        assert!(without_image[0].contains("[x] AC2"));
+        let new_state = snapshot_texts(items[12]);
+        assert_eq!(new_state.len(), 1);
+        assert!(new_state[0].ends_with("private goal B"));
+    }
+
+    #[test]
+    fn state_snapshots_discard_rewritten_or_shortened_wire_history() {
+        let mut snapshots = StateSnapshots::default();
+        let mut request = snapshot_request();
+        let apply = |snapshots: &mut StateSnapshots, request: &ApiRequest, history: &[&str]| {
+            let mut items: Vec<_> = history
+                .iter()
+                .map(|text| json!({"content": text}))
+                .collect();
+            snapshots.apply(&mut items, request, |text| json!({"content": text}));
+            items
+        };
+        apply(&mut snapshots, &request, &["system", "original", "result"]);
+        request.task_state = Some("updated A".into());
+        assert_eq!(
+            snapshot_texts(&apply(
+                &mut snapshots,
+                &request,
+                &["system", "original", "result", "next"]
+            ))
+            .len(),
+            2
+        );
+        request.task_state = Some("private goal B".into());
+        let rewritten = apply(
+            &mut snapshots,
+            &request,
+            &["system", "other", "result", "next"],
+        );
+        assert_eq!(rewritten.len(), 5);
+        let state = snapshot_texts(&rewritten);
+        assert_eq!(state.len(), 1);
+        assert!(state[0].ends_with("private goal B"));
+        request.task_state = Some("private goal C".into());
+        let compacted = apply(&mut snapshots, &request, &["system", "summary"]);
+        assert_eq!(compacted.len(), 3);
+        assert!(snapshot_texts(&compacted)[0].ends_with("private goal C"));
+    }
+
+    #[test]
+    fn state_snapshots_reset_at_byte_cap() {
+        let mut snapshots = StateSnapshots::default();
+        let mut request = snapshot_request();
+        let mut previous = Vec::new();
+        for (i, expected_count) in [1, 2, 1].into_iter().enumerate() {
+            let mut items: Vec<_> = (0..=i).map(|n| json!({"content": n})).collect();
+            request.task_state = Some(format!("{i}:{}", "é".repeat(6 * 1024)));
+            snapshots.apply(&mut items, &request, |text| json!({"content": text}));
+            assert_eq!(snapshot_texts(&items).len(), expected_count);
+            if i == 1 {
+                assert!(items.starts_with(&previous));
+            }
+            assert!(items.last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .ends_with(request.task_state.as_deref().unwrap()));
+            previous = items;
+        }
     }
 
     /// chela#1209 M3: `OpenAIRuntimeClient::stream_live` forwards each delta to the sink. A
@@ -7268,25 +7669,24 @@ mod tests {
             turn_skill: None,
             messages: vec![chela_kernel::ConversationMessage::user_text("hi")],
         };
-        let primary = codex_client().build_request(&request);
-        let candidate = codex_client().build_request(&request);
+        let primary = codex_client().build_request(&request, &mut super::StateSnapshots::default());
+        let candidate =
+            codex_client().build_request(&request, &mut super::StateSnapshots::default());
         let mut reloaded = codex_client();
         reloaded.client = chela_providers::responses_api::ResponsesApiClient::new(
             chela_providers::Credential::new("reload-token"),
             "acct".to_string(),
         );
-        let reloaded = reloaded.build_request(&request);
+        let reloaded = reloaded.build_request(&request, &mut super::StateSnapshots::default());
         let expected = chela_providers::responses_api::session_cache_key();
         assert_eq!(primary.prompt_cache_key, expected);
         assert_eq!(candidate.prompt_cache_key, expected);
         assert_eq!(reloaded.prompt_cache_key, expected);
     }
 
-    /// chela#905 pure-move regression: `build_request` produces exactly the
-    /// `model` / `input` / `tools` that the old `stream` body built (system
-    /// at position 0, task state last), plus the new cache key.
+    /// The first snapshot is last; the system, history, model and tools are unchanged.
     #[test]
-    fn codex_build_request_matches_previous_stream_shape() {
+    fn codex_build_request_first_snapshot_shape() {
         let codex = super::ChatGptCodexRuntimeClient::new_from_client(
             chela_providers::responses_api::ResponsesApiClient::new(
                 chela_providers::Credential::new("test-token"),
@@ -7304,13 +7704,14 @@ mod tests {
             turn_skill: None,
             messages: vec![chela_kernel::ConversationMessage::user_text("hi")],
         };
-        let built = codex.build_request(&request);
+        let built = codex.build_request(&request, &mut super::StateSnapshots::default());
         assert_eq!(built.model, "codex-5");
         let system = super::join_system_sections(&request.system_prompt);
+        let snapshot = format!("{}\n[ ] AC1", super::STATE_REPLACEMENT);
         let expected_input = chela_providers::responses_api::messages_to_responses_input(
             system.as_deref(),
             &request.messages,
-            request.task_state.as_deref(),
+            Some(&snapshot),
         );
         assert_eq!(built.input, expected_input);
         assert_eq!(built.input[0]["role"], "system");
@@ -8137,8 +8538,12 @@ mod tests {
         )
         .expect("local client construction cannot fail");
         assert_eq!(
-            codex.build_request(&new_shape).input,
-            codex.build_request(&old_shape).input,
+            codex
+                .build_request(&new_shape, &mut super::StateSnapshots::default())
+                .input,
+            codex
+                .build_request(&old_shape, &mut super::StateSnapshots::default())
+                .input,
             "codex"
         );
     }
@@ -8170,11 +8575,9 @@ mod tests {
         );
     }
 
-    /// chela#174 T2: every per-request provider (Anthropic, OpenAI-compatible,
-    /// Codex) still receives `task_state + "\n\n" + ledger_block` as one tail —
-    /// the exact bytes the single `task_state` carried on main.
+    /// Anthropic's tail bytes are unchanged; first snapshots wrap the same payload.
     #[test]
-    fn per_request_tail_bytes_unchanged() {
+    fn per_request_tail_payload_and_anthropic_bytes_unchanged() {
         let block = "[chela ledger digest nonce=0123456789abcdef]\n\
                      queue q: blocked=1\n\
                      [/chela ledger digest 0123456789abcdef]";
@@ -8205,8 +8608,16 @@ mod tests {
         let last_block = last["content"].as_array().unwrap().last().unwrap();
         assert_eq!(last_block["text"], serde_json::json!(wrapped), "anthropic");
 
-        // OpenAI-compatible: the tail is the last message's string content.
-        let openai = super::openai_messages_for_request(&request, Some("sys"), false, false);
+        // OpenAI-compatible: only the first snapshot must be the last message.
+        let wrapped =
+            chela_kernel::wrap_task_state(&format!("{}\n{want}", super::STATE_REPLACEMENT));
+        let openai = super::openai_messages_for_request(
+            &request,
+            Some("sys"),
+            false,
+            false,
+            &mut super::StateSnapshots::default(),
+        );
         let last = openai.last().unwrap();
         assert_eq!(last.role, "user", "openai");
         assert_eq!(
@@ -8226,7 +8637,7 @@ mod tests {
             BTreeSet::new(),
         )
         .expect("local client construction cannot fail");
-        let built = codex.build_request(&request);
+        let built = codex.build_request(&request, &mut super::StateSnapshots::default());
         let last = built.input.last().unwrap();
         assert_eq!(last["role"], "user", "codex");
         assert_eq!(last["content"], serde_json::json!(wrapped), "codex");
@@ -8323,7 +8734,10 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(&sent).expect("JSON request body");
         let messages = body["messages"].as_array().expect("messages");
         let last = messages.last().expect("a last message");
-        let want = chela_kernel::wrap_task_state(&format!("[ ] AC1\n\n{block}"));
+        let want = chela_kernel::wrap_task_state(&format!(
+            "{}\n[ ] AC1\n\n{block}",
+            super::STATE_REPLACEMENT
+        ));
         assert_eq!(last["role"], "user", "body: {body}");
         assert_eq!(last["content"], json!(want), "body: {body}");
         // The system prompt stays in the leading system message, without the tail.

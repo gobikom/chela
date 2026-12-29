@@ -89,7 +89,7 @@
 # plain `on:` is the key "on" (so `on:` plus `"on":` is a duplicate), and `074`, `off`, `1e3`, `On`,
 # an explicit tag, a timestamp or a non-string key is refused with a named error (M250-M260).
 # G18 (#164 r503.1) pins that every gate runs before the first step that compiles or runs PR code.
-# Mutations M1-M454 below prove each rule rejects what it should.
+# Mutations M1-M457 below prove each rule rejects what it should.
 # Plain `python3` (not -I: that drops the PYTHONPATH shim of ci/test-gate-dependencies.sh and a
 # user-site PyYAML), with PYTHONSAFEPATH and a first-line sys.path guard so no module is read from
 # the cwd (M274); missing PyYAML fails closed.
@@ -186,14 +186,14 @@ if [ -z "${RUNS_ON_SPLIT_SHADOW_CHILD:-}" ] && [ -z "$MODE" ]; then
   # M452 (#164): the copy is taken from a scratch repo that also has an action outside .github/, ci/ and
   # scripts/, pinned with --print-pins. The copy must hold it, so the M306 run proves that a pinned action
   # at any path leaves every row green. M455 (#164): a second one sits under vendor/, a directory the M306
-  # setup makes itself. (One under target/, or in a directory named like a word of a run:, is still red:
-  # there G16 itself fails closed on a word that is now a tracked path, see M306 to M310.)
+  # setup makes itself. M456 (#545 668-7): so do one under target/ and one in a directory named like a
+  # word of a ci.yml run: (part), because G16 lets a word name a directory of pinned action files only.
   planted=$(mktemp -d "${TMPDIR:-/tmp}/runs-on-split-planted.XXXXXX")
   trap 'rm -rf "$shadow" "$untracked" "$planted"' EXIT
   scratch_copy "$planted"
-  mkdir -p "$planted/m452 dir/act" "$planted/vendor/m455"
+  mkdir -p "$planted/m452 dir/act" "$planted/vendor/m455" "$planted/target/m456" "$planted/part/m456"
   printf '%s\n' 'name: m452' 'runs:' '  using: composite' '  steps:' '    - run: "true"' '      shell: bash' > "$planted/m452 dir/act/action.yml"
-  cp "$planted/m452 dir/act/action.yml" "$planted/vendor/m455/action.yml"
+  for d in vendor/m455 target/m456 part/m456; do cp "$planted/m452 dir/act/action.yml" "$planted/$d/action.yml"; done
   git -C "$planted" init -q
   git -C "$planted" -c core.excludesFile=/dev/null add -f -A
   bash "$planted/ci/test-runs-on-split.sh" --print-pins > "$planted/.pins"
@@ -202,7 +202,8 @@ if [ -z "${RUNS_ON_SPLIT_SHADOW_CHILD:-}" ] && [ -z "$MODE" ]; then
        !skip { print }
        /^\}$/ { skip = 0 }' "$planted/.pins" ci/test-runs-on-split.sh > "$planted/ci/test-runs-on-split.sh"
   (cd "$planted" && scratch_copy "$untracked")
-  if [ ! -f "$untracked/m452 dir/act/action.yml" ] || [ ! -f "$untracked/vendor/m455/action.yml" ] || ! grep -q "^    'm452 dir/act/action.yml': {" "$untracked/ci/test-runs-on-split.sh"; then
+  if [ ! -f "$untracked/m452 dir/act/action.yml" ] || [ ! -f "$untracked/vendor/m455/action.yml" ] \
+    || [ ! -f "$untracked/target/m456/action.yml" ] || [ ! -f "$untracked/part/m456/action.yml" ] || ! grep -q "^    'm452 dir/act/action.yml': {" "$untracked/ci/test-runs-on-split.sh"; then
     echo "RUNS-ON-SPLIT FAIL: M452 a pinned action outside .github/, ci/ and scripts/ is not in the scratch copy"
     exit 1
   fi
@@ -210,7 +211,7 @@ if [ -z "${RUNS_ON_SPLIT_SHADOW_CHILD:-}" ] && [ -z "$MODE" ]; then
   git -C "$untracked" -c core.excludesFile=/dev/null add -f -A
   mkdir -p "$untracked/target" "$untracked/vendor"  # -p: a pinned action may already sit in one (M455)
   : > "$untracked/target/debug.log"
-  for w in build check test part parts step run; do : > "$untracked/$w"; done
+  for w in build check test part parts step run; do [ -d "$untracked/$w" ] || : > "$untracked/$w"; done
   rc=0
   out=$(cd "$untracked" && RUNS_ON_SPLIT_SHADOW_CHILD=1 bash ci/test-runs-on-split.sh 2>&1) || rc=$?
   if [ "$rc" -ne 0 ] || ! grep -q '^RUNS-ON-SPLIT ok: Invariant holds' <<<"$out"; then
@@ -221,6 +222,7 @@ if [ -z "${RUNS_ON_SPLIT_SHADOW_CHILD:-}" ] && [ -z "$MODE" ]; then
   echo "RUNS-ON-SPLIT ok:   M306 an untracked target/ directory and untracked files change nothing"
   echo "RUNS-ON-SPLIT ok:   M452 a pinned action outside .github/, ci/ and scripts/ leaves every row green"
   echo "RUNS-ON-SPLIT ok:   M455 so does a pinned action under vendor/"
+  echo "RUNS-ON-SPLIT ok:   M456 so does a pinned action under target/ or in a directory named like a run: word"
 fi
 
 python3 - "$MODE" <<'PY'
@@ -733,7 +735,7 @@ RUN_PINS = {
         ]),
     },
     '.github/workflows/tui-matrix.yml': {
-        '@top': 'd08b877525203ac11d074645ce2bb21b15714cd9cf4dfe69d3ae5af66952f5b1',
+        '@top': '38a9be2d3fef79a4a9af5906ab60e00e1b52d28c7d56a6a118a37d92b1c0253c',
         'tui-matrix': ('236dc76a6f4df82212d9c83725d54976bc9c31c20a14df6fbc2e19aad66c9acd', [
             ('actions/checkout@11d5960a326750d5838078e36cf38b85af677262', 'e2832866ea44f894dfacfeaba3d6ca66585772cf73fe123d5b5ca6d661db3bf0'),
             ('provision toolchain', '939b6777a1ec825ff39662169ba043fa9ab5510dc5a66afec0aa221b85b3edc6'),
@@ -1001,10 +1003,7 @@ def read_tracked():
     for item in raw.split(b"\0"):
         if not item:
             continue
-        try:
-            path = item.decode("utf-8")
-        except UnicodeDecodeError:
-            continue  # a non-UTF-8 tracked name cannot be a word of a UTF-8 workflow text
+        path = item.decode("utf-8", errors="surrogateescape")  # retain undecodable names for directory checks
         paths.add(path)
         parts = path.split("/")
         paths.update("/".join(parts[:i]) for i in range(1, len(parts)))
@@ -1016,6 +1015,17 @@ def read_tracked():
 def is_tracked(word):
     """True when the word names a tracked file, or a directory holding one (a trailing slash is the same dir)."""
     return word in TRACKED or (word.endswith("/") and word.rstrip("/") in TRACKED)
+
+
+def only_pinned_actions(word):
+    """True when the word names a tracked directory whose every tracked file is an action file with an entry
+    in RUN_PINS (#545 668-7). Nothing in it is unreviewed, so a run: word that happens to be its name (an
+    ignored `target`, a word of a message) says nothing. Any other file in it, or no pin, and it is a path."""
+    prefix = word.rstrip("/") + "/"
+    below = {p for p in TRACKED if p.startswith(prefix)}
+    files = below - {p[:i] for p in below for i, ch in enumerate(p) if ch == "/"}
+    return bool(files) and all(not re.search(r"[\udc80-\udcff]", p) and os.path.basename(p) in ACTION_NAMES
+                               and p in RUN_PINS for p in files)
 
 
 # G17 (#164 chela#519 B-I1): a python in a workflow run: puts the cwd (the checkout root) first on
@@ -1571,7 +1581,7 @@ def check(docs):
         for st in (job.get("steps") if isinstance(job, dict) else None) or []:
             run = st.get("run") if isinstance(st, dict) else None
             run = run if isinstance(run, str) else ""
-            words = {w for w in re.split(r"[\s'\"`;|&()<>={}$,]+", run) if w and is_tracked(w)}
+            words = {w for w in re.split(r"[\s'\"`;|&()<>={}$,]+", run) if w and is_tracked(w) and not only_pinned_actions(w)}
             for tok in sorted(set(RUN_TOKEN.findall(run)) | words):
                 problem = run_path_problem(tok)
                 if problem and problem.startswith("cannot"):
@@ -2715,6 +2725,39 @@ if any("cannot classify 'Cargo.toml'" in l for l in tracked_without(set())) and 
 else:
     fails += 1
     print("RUNS-ON-SPLIT FAIL: M310 G16 does not follow the tracked tree")
+
+
+def tracked_with(files, pinned, word):
+    """check()'s G16 classification of `word` with these extra tracked paths and pins."""
+    global TRACKED, RUN_PINS
+    saved = TRACKED, RUN_PINS
+    TRACKED = saved[0] | set(files) | {f[:i] for f in files for i, ch in enumerate(f) if ch == "/"}
+    RUN_PINS = {**saved[1], **{f: {} for f in pinned}}
+    try:
+        d = copy.deepcopy(docs)
+        add_run(f"ls {word}\n")(d[CI])
+        return [l for l in check(d) if f"cannot classify {word!r}" in l]
+    finally:
+        TRACKED, RUN_PINS = saved
+
+
+# M457 (#545 668-7): only a bare word naming a directory of pinned action files is exempt.
+ACT = "m457dir/a/action.yml"
+BYTE_ACT = "m457dir/\udcff/action.yml"
+for tname, files, pinned, suffix, red in (
+        ("a directory holding only pinned action files", [ACT, "m457dir/action.yaml"], [ACT, "m457dir/action.yaml"], "", False),
+        ("the same directory with a trailing slash", [ACT, "m457dir/action.yaml"], [ACT, "m457dir/action.yaml"], "/", True),
+        ("an action file that is not pinned", [ACT], [], "", True),
+        ("a script beside a pinned action", [ACT, "m457dir/a/run.sh"], [ACT], "", True),
+        ("an undecodable name beside a pinned action", [ACT, "m457dir/\udcff.txt"], [ACT], "", True),
+        ("a pinned action with an undecodable path", [BYTE_ACT], [BYTE_ACT], "", True),
+        ("a pinned file that is not an action", ["m457dir/x.yml"], ["m457dir/x.yml"], "", True),
+        ("a file of that name", ["m457dir"], ["m457dir"], "", True)):
+    if bool(tracked_with(files, pinned, "m457dir" + suffix)) is red:
+        print(f"RUNS-ON-SPLIT ok:   M457 {tname}: a word that names it is {'refused' if red else 'accepted'}")
+    else:
+        fails += 1
+        print(f"RUNS-ON-SPLIT FAIL: M457 {tname}: a word that names it is not {'refused' if red else 'accepted'}")
 for tname, tdata in (("M311 an unreadable git index", None), ("M312 an empty tracked list", b"")):
     os.environ["RUNS_ON_SPLIT_TRACKED_LIST"] = "/nonexistent/tracked-list" if tdata is None else "/dev/null"
     was_child = os.environ.get("RUNS_ON_SPLIT_SHADOW_CHILD")

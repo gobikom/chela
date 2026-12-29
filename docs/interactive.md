@@ -6,7 +6,7 @@ In a terminal, `chela` with no arguments opens the terminal UI when `chela-tui` 
 
 Here a credential means one of these: a sign-in file from `chela login` (any provider), Claude Code or Codex CLI, or a non-empty `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`. No other key counts, `OPENAI_API_KEY` included (see [Sandbox configuration](sandbox.md#sandbox-configuration) for the files).
 
-With no credential, a run that is given no `--policy` uses `allow-all`: **commands run unasked and, without `--sandbox`, unconfined.** That is the case for a reader who has only set `OPENAI_API_KEY` for the default model. Start with `chela --sandbox workspace-write` to confine them.
+With no credential, a run that is given no `--policy` uses `allow-all`: **commands run unasked and, without `--sandbox`, unconfined.** That is the case for a reader who has only set `OPENAI_API_KEY` for the default model. Start with `chela --sandbox workspace-write` to confine them. A chat in this state says so once when it starts; [Sandbox configuration](sandbox.md#sandbox-configuration) says when.
 
 A chat that finds a credential and is given no `--sandbox`, `--policy`, `sandbox.preset` or other sandbox grant runs its commands under `--sandbox workspace-write` by default and says so once when it starts (see [Sandbox configuration](sandbox.md#sandbox-configuration)).
 
@@ -69,7 +69,7 @@ compacts instead of declining on every step.
 - Only direct-API providers measure a ratio. The agent-SDK subprocess path does not (the
   provider counts a different request there); it keeps whatever was last measured.
 
-`/steer <text>` typed while a turn runs is injected into that turn as ONE user
+In the plain chat, `/steer <text>` typed while a turn runs is injected into that turn as ONE user
 message at its next step boundary (chela#839) — the model sees a mid-turn
 redirect, not a new task. While idle it runs as an ordinary prompt; a steer
 that arrives after the turn's last step runs as the next prompt, ahead of
@@ -77,7 +77,11 @@ already-queued lines. `STOP`/Ctrl-C still win within one step, and a steer
 dropped that way is warned on stderr. `/steering` and `/steerx` are ordinary
 lines. `/steer` is a routing prefix, not an escape: a payload that is itself a
 REPL command (e.g. `/steer /exit`) runs as that command whenever the steer is
-routed as a prompt — while idle, or after the turn's last step.
+routed as a prompt — while idle, or after the turn's last step. With
+`chela-tui --answer-approvals`, dropped steers are shown in the transcript and
+steer text that runs as a prompt is never interpreted as a command. A turn that fails is taken out of
+the conversation with the steers it had read: they are shown as dropped too, although the model may
+have acted on them, so check before you send one again.
 
 Plain `--interactive` input while a turn runs (chela#876): a line typed mid-turn
 is queued — stderr acks it as `chela: queued (N): <first 80 chars>` (the ` (N)`

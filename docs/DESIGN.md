@@ -201,6 +201,30 @@ word. And so does a command where a backslash at a line end splits a redirection
 start of a substitution, where an operator stands right before a process substitution, or where `<<`
 stands in arithmetic outside `$((..))`, in a subscript or in `${..}`.
 
+*Forms that shells read differently (chela#545).* The command is read more than once, and any
+reading may refuse. In the last one the words that a brace expansion makes are the words of the
+command, a word made only of expansions may be empty and so may be gone between a launcher and its
+command, and the end of a `$(..)` is looked for past a `)` inside `${..}`, also in double quotes.
+The far search skips heredoc text when it can match the end word. Only a far end later than the
+near end counts; otherwise this reading uses the near end, as on main. Text read as a script is
+checked as code.
+A substitution that starts with a subshell is read as commands too. A path to the shell's own input,
+as its script or its start file, is a script on stdin; it never takes the place of another check of
+that shell. Brace words, ranges and the search for the end are paid for from the work budget,
+including blank heredoc lines. Hitting the work or nesting limit in the far search refuses the
+command instead of falling back.
+The cost to honest commands: a command substitution in braces (or syntax that looks like one) can
+be refused, as can a substitution whose later end exposes text that the checker cannot read.
+A heredoc can still be refused when a body line starts with the end word followed by a closing
+parenthesis and the body also contains an unclosed expansion. Other families include an ambiguous
+carriage return in a heredoc end word or closing line, a word whose braces make more
+than 4096 words (a range of over 1024 numbers counts as two), a script path ending in an exact
+`fd` component and a nonzero descriptor number when the input text is unknown, a script named by
+a pattern when unknown text is piped to it, and a launcher with a variable before a word that
+would be refused as the command itself. Known quoted heredoc data can also be refused as shell
+code when the script operand looks like a pattern that could name the shell's own input. A variable
+in any other place is still not followed.
+
 ### 4.4 Display-only invariants (BUX-4, chela#567 #759)
 
 - **MILESTONE-PROVENANCE.** A milestone (`PR`, `test`, `lint`, `CI`) is set only by the
@@ -715,8 +739,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     dropped because the turn was stopped, are never taken. `kind: command` can still start a
     task (`/retry`). A `--proactive` wake turn is not an input line: it emits no `input_taken`
     and does not change `waiting`; it is identified by `task_start.wake_source`. Plain
-    `--interactive` only (framed sessions use `input_ack`). Off by
-    default: without both conditions stdout is unchanged and text mode never emits them.
+    `--interactive` with `CHELA_INPUT_EVENTS=1` and stream-json; framed sessions instead
+    report steers as described below, without that flag.
     A steer applied mid-turn gets `input_received` and never `input_taken`; that is not a
     leak. These events are written under the stdin reader's lock, so a client must keep draining
     stdout: one that stops reading also stops chela reading stdin, a typed `STOP` included
@@ -980,7 +1004,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     frame, with `reason` one of `malformed`, `replay`, `duplicate`, `stale_attach`,
     `queue_full`, `not_delivered`, `no_turn_running`, `unsupported_in_this_phase`,
     `no_human_channel` (P1b: `user_shell`, `plan_decision` and `approval_answer`, and with P1c
-    `read_file`, `share` and `external_edit`, and `command` (chela#609), carry the user's authority and are refused unless the kernel started with `--approval-channel`,
+    `read_file`, `share` and `external_edit`, `command` and `steer` (chela#609), carry the user's authority and are refused unless the kernel started with `--approval-channel`,
     which requires framed input and a protected kernel process, or refuses to start: on Linux it
     makes the kernel non-dumpable and needs `kernel.yama.ptrace_scope` ≥ 1; on macOS (chela#609)
     the running chela must be signed with hardened runtime and no entitlements, with a valid,
@@ -1187,14 +1211,32 @@ resume(session_id) -> session                           # reattach from SQLite s
     `no_turn_running`. A billing error is the plain REPL's `credits_exhausted` `error` event, then
     the reply with `failed` and no lines; after another provider error the oldest messages are
     dropped without a summary and the code is `ok`. `retry` becomes a prompt before any check of a
-    prompt runs, so it skips none; once its skill and attachments are read it resets the task budget,
-    as the end of a task does in the plain REPL. A task ends where the plain REPL ends it and the same rule picks
+    prompt runs, so it skips none. A retry that runs restores any saved task state and, in the
+    framed loop, resets the task budget (the plain REPL resets it at task end). A skipped
+    duplicate leaves the task state and budget alone in both loops.
+    Otherwise a task ends where the plain REPL ends it and the same rule picks
     the task to resume, but this loop never archives one: the session keeps the state, marked as
     ended, and the model still sees it. Three things differ from the plain REPL. A prompt that
     billing refused with no goal open is sent again whole, also after a skipped duplicate or, with
-    `max_retries` 0, a transient error. After a prompt that was refused for its skill or an attachment
-    there is nothing to retry until another prompt runs. A skill that cannot be read leaves an open
+    `max_retries` 0, a transient error. A prompt refused for its skill or an attachment blocks
+    `/retry` until another prompt runs or is skipped as a duplicate. A skill that cannot be read leaves an open
     goal open. With nothing to retry the answer is the `error` event `retry_failed` alone.
+    **steer** (chela#609, `--approval-channel` only, refused `no_human_channel` otherwise):
+    The reader decides and acks under the same lock that ends the turn. A running turn reads the
+    text at its next step; otherwise (idle, `compact`, or past 64 steers in one turn) it is queued
+    as a prompt, or refused `queue_full` if the work queue is full. Without `CHELA_INPUT_EVENTS`,
+    an accepted steer still emits `input_received {input_seq, disposition, waiting}` (`steer` or
+    `steer_as_prompt`), numbered by the frame's `n`. `process_start.input_events` stays absent.
+    Leftovers run in arrival order as one prompt before queued work, emitting `input_taken` with
+    `source: steer` and the first frame's `n`. After a transient failure this only happens with
+    `max_retries` 0: by default, exhausting the retries is a hard error.
+    A stop, session end, hard error, or exhausted context drops the leftovers;
+    a duplicate check can skip the merged prompt. In either case every dropped id gets a second
+    `input_ack`, `rejected` with `not_delivered`. A hard error takes the whole turn out of the
+    conversation, so this includes the steers which that turn had read: the model may have acted on
+    them, and sending one again may do it twice. Missing, non-string, or blank `text`, and any
+    `skill`, `attachments`, or `steer_ids` key are `malformed`. A steer never answers an approval
+    or runs as a slash command.
     **`--allow-set-model`** (framed interactive input only, else a usage error): accepts
     `set_model` without the approval channel, and no other frame that needs the channel. It
     changes no policy, sandbox or approval tier and is not passed to sub-agents. The frame MAC
@@ -1287,19 +1329,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     `input_spool_overflow`, `idle_timeout`, `signal`, `reader_dead`, `signal_thread_dead`,
     `startup_failed`, `delivery_failed`. The `--session-dir` spool (`<dir>/events.ndjson`)
     is then the authoritative sink and stdout is unused. **Interrupt** (P1a + P1a-int) ends
-    the turn `interrupted` and the session stays alive. Per operation class
-    (`chela-kernel/src/interrupt.rs` is the source of truth): the direct-API provider stream
-    is dropped at once (its request future is raced against a 100 ms token check, which
-    closes the connection; ≤ 6 s); the `agent/` subprocess provider and the bash tool are
-    torn down as a process group — SIGTERM, 5 s, SIGKILL, reaped (≤ 6 s); every other tool
-    (MCP stdio calls, file Read/Write/Edit, fetch, tmux/agent control) is NOT pre-empted —
-    `interrupt_pending {tool}` is emitted at once and the turn ends when the call returns
-    (MCP stays bounded by chela-rpc's request timeout; a blocked syscall has no bound).
-    `await_reply` is the one exception: also not pre-empted (no process group to tear
-    down), but its poll loop checks the same token and returns an `interrupted` result
-    within one ~100 ms poll tick instead of waiting out its timeout (default 300 s,
-    uncapped — chela#827 PR-C). A
-    second terminal signal exits the process at once with `128 + signal`. Tier 3 (chela-tui) remains
+    the turn `interrupted` and the session stays alive. See §7 for which operations it stops.
+    A second terminal signal exits the process at once with `128 + signal`. Tier 3 (chela-tui) remains
     an add-on client per §5, on P1b–P1d plumbing.
     With `chela-tui --answer-approvals` (chela#471, opt-in, Linux and macOS) it writes the framed input
     itself (`crates/chela-tui/src/wire.rs`): the `auth_init` line first, then one signed frame per
@@ -1393,12 +1424,19 @@ resume(session_id) -> session                           # reattach from SQLite s
     that may have accomplished nothing. Both distinctions are on the wire —
     `turn_end.stop_reason` and `turn_end.context_exhausted` — and neither is visible to a
     caller that only reads the exit code.
-- **Cancel/interrupt:** `interrupt` pre-empts the in-flight provider call and the bash
-  tool (process-group SIGTERM, 5 s grace, SIGKILL, reaped), reports a tool it cannot
-  pre-empt with `interrupt_pending {tool}` and waits for it, then emits `turn_end
-  {stop_reason: interrupted}`; the session stays alive (§7 framed sessions, chela#651) —
-  except `await_reply`, which cooperatively cancels via the same token and returns
-  `interrupted` within one poll tick rather than waiting out its timeout (chela#827 PR-C).
+- **Cancel/interrupt:** `interrupt` drops the in-flight direct API request on the next token
+  check (about 100 ms) and tears down `agent/` provider and bash groups with TERM, then KILL
+  after up to 5 s. It also stops sub-agents that observe the turn token, including background
+  sub-agents that see it before the next turn resets it. A stopped sub-agent sweeps its groups,
+  including monitors. Other tools finish before `turn_end {stop_reason: interrupted}`;
+  `interrupt_pending {tool}` reports the wait (MCP has a request timeout; a blocked syscall
+  has no bound). `await_reply` checks the token on each ~100 ms poll instead.
+- **One-shot signals:** TERM, INT, HUP and QUIT sweep tracked groups before exiting by the signal.
+  A process's own thread can still reap an unowned group leader while the sweep holds its group number.
+  A nested `chela -p` started by a command gets the same signal grace as the outer one-shot,
+  so a TERM-ignoring command inside it can outlive both.
+  In a one-shot run the `claude` CLI has no controlling terminal (`/dev/tty` does not open).
+- **Forced framed exit:** A second TERM still kills tracked groups immediately.
 - **Approval/policy events:** `approval_request` surfaces 3-tier classification
   (auto_allow / require_approval / forbidden) to the caller; pool can auto-answer per
   agent config or escalate to นุด.

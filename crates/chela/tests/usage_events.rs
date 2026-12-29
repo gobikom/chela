@@ -134,16 +134,22 @@ fn proactive_terminal_and_targeted_stop() {
             &["-p", "-", "--proactive", "--proactive-max-wall", "5s"],
             "test prompt",
         );
-        assert_eq!(status, Some(code), "{stderr}\n{events:?}");
+        let seen = format!("{tag}: status {status:?}\nstderr: {stderr}\nevents: {events:?}");
+        assert_eq!(status, Some(code), "{seen}");
         assert_eq!(
             events.iter().filter(|e| e["type"] == "process_end").count(),
-            1
+            1,
+            "{seen}"
         );
         let end = events.last().unwrap();
-        assert_eq!(end["type"], "process_end");
-        assert_eq!(end["exit_code"], code);
-        assert_eq!(end["reason"], reason);
-        assert_eq!(events.iter().any(|e| e["type"] == "task_start"), code == 0);
+        assert_eq!(end["type"], "process_end", "{seen}");
+        assert_eq!(end["exit_code"], code, "{seen}");
+        assert_eq!(end["reason"], reason, "{seen}");
+        assert_eq!(
+            events.iter().any(|e| e["type"] == "task_start"),
+            code == 0,
+            "{seen}"
+        );
     }
 }
 
@@ -191,29 +197,36 @@ fn proactive_closed_stderr_publishes_write_failed_not_a_panic() {
 #[test]
 fn proactive_pending_callback_with_closed_stderr_publishes_process_end() {
     let root = tempfile::tempdir().unwrap();
+    // chela#667: the mailbox is off when HOME is not its own real path, and macOS's temp
+    // dir is behind a symlink, so the sandbox is named by its real path.
+    let real = root.path().canonicalize().unwrap();
     // chela#131: the reply dir sits in the sandbox HOME's ping-reply mailbox (the callback
     // creates the missing `<caller>/<uuid>` levels under the root chela made at startup).
-    let reply = root
-        .path()
-        .join("home/.task-state/ping-reply/psak/00000000-0000-4000-8000-000000001182");
+    let reply = real.join("home/.task-state/ping-reply/psak/00000000-0000-4000-8000-000000001182");
     let prompt = format!(
         "[Ping from psak | tmux:chela-1182-no-such-session | reply:{}] check the build",
         reply.display()
     );
-    let (events, _, code) = run_in(
-        root.path(),
+    let (events, stderr, code) = run_in(
+        &real,
         MODEL,
         "proactive-closed-stderr-callback",
         vec![text(CACHED)],
         &["-p", &prompt, "--proactive", "--proactive-max-wall", "5s"],
         "",
     );
-    assert_eq!(code, Some(10), "{events:?}");
-    assert!(reply.join("reply.md").exists(), "the pending callback ran");
+    let seen = format!("code {code:?}\nstderr: {stderr}\nevents: {events:?}");
+    assert_eq!(code, Some(10), "{seen}");
+    let mailbox = std::fs::read_dir(&reply).map(|d| d.flatten().map(|e| e.file_name()).collect());
+    let mailbox: Result<Vec<_>, _> = mailbox;
+    assert!(
+        reply.join("reply.md").exists(),
+        "the pending callback ran; reply dir {mailbox:?}\n{seen}"
+    );
     let end = events.last().unwrap();
-    assert_eq!(end["type"], "process_end");
-    assert_eq!(end["exit_code"], 10);
-    assert_eq!(end["reason"], "task_error");
+    assert_eq!(end["type"], "process_end", "{seen}");
+    assert_eq!(end["exit_code"], 10, "{seen}");
+    assert_eq!(end["reason"], "task_error", "{seen}");
 }
 
 /// A6.34 boundary 1 (P-ONE-SHOT-PANIC-BOUNDARY in `main`): the lifetime arms, then the

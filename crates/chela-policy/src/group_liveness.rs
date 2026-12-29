@@ -32,14 +32,25 @@ use std::io;
 pub enum GroupState {
     /// No member, or only exited (zombie) members: nothing is left to signal.
     Gone,
-    /// A member runs, or its absence cannot be proven.
+    /// A member is still alive.
     Live,
+    /// A member list was needed but could not be read.
+    Unknown,
 }
 
 /// [`GroupState`] of `pgid`: `kill(-pgid, 0)`, then the member list when that answer is
 /// ambiguous (success or EPERM). A pgid of 1 or less is never probed and is never gone.
 #[must_use]
 pub fn group_state(pgid: i32) -> GroupState {
+    match inspect_group(pgid) {
+        GroupState::Unknown => GroupState::Live,
+        state => state,
+    }
+}
+
+/// Like [`group_state`], but distinguishes an unreadable member list from live members.
+#[must_use]
+pub fn inspect_group(pgid: i32) -> GroupState {
     if pgid <= 1 {
         return GroupState::Live;
     }
@@ -56,20 +67,27 @@ pub fn group_state(pgid: i32) -> GroupState {
 /// success means a running member.
 const KILL_FINDS_ZOMBIES: bool = !cfg!(target_os = "macos");
 
-/// The decision: ESRCH is gone; EPERM, or a success that `finds_zombies`, is gone only when
-/// `all_exited` proves it twice in a row; every other answer is live.
+/// Ambiguous results need two scans to prove the group gone; an unreadable list is unknown.
 fn classify(
     errno: i32,
     finds_zombies: bool,
     mut all_exited: impl FnMut() -> Option<bool>,
 ) -> GroupState {
     let ambiguous = errno == libc::EPERM || (errno == 0 && finds_zombies);
-    let mut proven = || all_exited() == Some(true);
-    if errno == libc::ESRCH || (ambiguous && proven() && proven()) {
-        GroupState::Gone
-    } else {
-        GroupState::Live
+    if errno == libc::ESRCH {
+        return GroupState::Gone;
     }
+    if ambiguous {
+        for _ in 0..2 {
+            match all_exited() {
+                Some(true) => {}
+                Some(false) => return GroupState::Live,
+                None => return GroupState::Unknown,
+            }
+        }
+        return GroupState::Gone;
+    }
+    GroupState::Live
 }
 
 /// The one bound on the `/proc` scan: directory entries visited.
@@ -252,14 +270,14 @@ mod tests {
                 GroupState::Live,
                 "{errno}"
             );
-            // Stated limit: an unknown member list keeps the group live.
-            assert_eq!(state([Some(true), None]), GroupState::Live, "{errno}");
+            // Only callers that can fall back distinguish an unreadable list.
+            assert_eq!(state([Some(true), None]), GroupState::Unknown, "{errno}");
             assert_eq!(
                 state([Some(false), Some(true)]),
                 GroupState::Live,
                 "{errno}"
             );
-            assert_eq!(state([None, Some(true)]), GroupState::Live, "{errno}");
+            assert_eq!(state([None, Some(true)]), GroupState::Unknown, "{errno}");
         }
         assert_eq!(group_state(1), GroupState::Live);
         assert_eq!(group_state(0), GroupState::Live);
@@ -313,6 +331,15 @@ mod tests {
         assert_eq!(members_all_exited(i32::MAX), None);
     }
 
+    /// What the kernel and the member list answer now, for a failure message (chela#667).
+    fn seen(pgid: i32) -> String {
+        // SAFETY: signal 0 on this test's own group.
+        let errno = (unsafe { libc::kill(-pgid, 0) } != 0)
+            .then(|| io::Error::last_os_error().raw_os_error());
+        let lists = [members_all_exited(pgid), members_all_exited(pgid)];
+        format!("group {pgid}: kill errno {errno:?}, members_all_exited {lists:?}")
+    }
+
     /// The real member list shows an unreaped zombie, so a zombie-only group is still proven
     /// exited now that an empty list is not.
     #[test]
@@ -322,8 +349,13 @@ mod tests {
         let running = members_all_exited(pgid);
         exit_unreaped(&mut child);
         let zombie = members_all_exited(pgid);
+        let at_zombie = seen(pgid);
         child.wait().unwrap();
-        assert_eq!((running, zombie), (Some(false), Some(true)));
+        assert_eq!(
+            (running, zombie),
+            (Some(false), Some(true)),
+            "while unreaped: {at_zombie}"
+        );
     }
 
     #[test]
@@ -401,14 +433,24 @@ mod tests {
     fn real_group_is_gone_once_only_a_zombie_is_left() {
         let mut child = spawn_reader(0);
         let pgid = child.id() as i32;
-        assert_eq!(group_state(pgid), GroupState::Live);
+        assert_eq!(group_state(pgid), GroupState::Live, "{}", seen(pgid));
         exit_unreaped(&mut child);
         // SAFETY: signal 0 on this test's own group.
         let found = unsafe { libc::kill(-pgid, 0) } == 0;
-        assert_eq!(found, KILL_FINDS_ZOMBIES);
-        assert_eq!(group_state(pgid), GroupState::Gone);
+        assert_eq!(found, KILL_FINDS_ZOMBIES, "{}", seen(pgid));
+        assert_eq!(
+            group_state(pgid),
+            GroupState::Gone,
+            "zombie: {}",
+            seen(pgid)
+        );
         child.wait().unwrap();
-        assert_eq!(group_state(pgid), GroupState::Gone);
+        assert_eq!(
+            group_state(pgid),
+            GroupState::Gone,
+            "reaped: {}",
+            seen(pgid)
+        );
     }
 
     /// Linux non-reaping PID 1, played by this test process: the leader is reaped, a member
@@ -420,11 +462,26 @@ mod tests {
         let pgid = leader.id() as i32;
         let mut member = spawn_reader(pgid);
         exit_unreaped(&mut member);
-        assert_eq!(group_state(pgid), GroupState::Live, "the leader still runs");
+        assert_eq!(
+            group_state(pgid),
+            GroupState::Live,
+            "the leader still runs: {}",
+            seen(pgid)
+        );
         exit_unreaped(&mut leader);
         leader.wait().unwrap();
-        assert_eq!(group_state(pgid), GroupState::Gone);
+        assert_eq!(
+            group_state(pgid),
+            GroupState::Gone,
+            "zombie member: {}",
+            seen(pgid)
+        );
         member.wait().unwrap();
-        assert_eq!(group_state(pgid), GroupState::Gone);
+        assert_eq!(
+            group_state(pgid),
+            GroupState::Gone,
+            "reaped: {}",
+            seen(pgid)
+        );
     }
 }

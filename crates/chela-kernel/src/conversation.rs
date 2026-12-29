@@ -2593,7 +2593,11 @@ fn spawn_verify_command(
     }
     #[cfg(test)]
     VERIFY_SPAWNS.with(|n| n.set(n.get() + 1));
-    let mut child = match cmd.spawn() {
+    let mut start = || -> std::io::Result<_> {
+        let gate = chela_policy::process_registry::begin_group_spawn()?;
+        cmd.spawn().map(|child| (child, gate))
+    };
+    let (mut child, spawn) = match start() {
         Ok(child) => child,
         Err(e) => {
             return VerifyCommandResult {
@@ -2601,7 +2605,7 @@ fn spawn_verify_command(
                 stderr: e.to_string(),
                 return_code: Some(-1),
                 timed_out: false,
-                cancelled: false,
+                cancelled: chela_policy::process_registry::shutting_down(),
                 refused: false,
                 notes: String::new(),
             };
@@ -2611,7 +2615,7 @@ fn spawn_verify_command(
     // is reported as `cancelled`, so the caller stops at the first refused command like it
     // does for an interrupt. The registration is dropped as soon as the leader is reaped
     // (`group` below), so a sweep cannot hit a recycled pgid while the pipes are collected.
-    let group = match chela_policy::process_registry::track_std_child(&mut child) {
+    let group = match chela_policy::process_registry::track_std_child(&mut child, spawn) {
         Ok(group) => std::cell::Cell::new(Some(group)),
         Err(e) => {
             return VerifyCommandResult {
@@ -3456,6 +3460,7 @@ pub struct ConversationRuntime<C, T> {
     /// chela#517 A3: time-windowed seen-set for user-input content hashes.
     /// Bounded ring (100) — see `INPUT_DEDUP_WINDOW_SECS` for the window.
     seen_user_inputs: std::collections::VecDeque<(u64, std::time::Instant)>,
+    pending_retry: Option<(Option<TaskState>, bool)>,
     /// chela#651 P1d-2: notes taken this turn; notes a failed attempt took (taken again).
     plan_notes_taken: Vec<crate::approval::PlanNote>,
     plan_notes_held: Vec<crate::approval::PlanNote>,
@@ -3716,6 +3721,7 @@ where
             max_retries: 2,
             retry_backoff_base_secs: 2.0,
             seen_user_inputs: std::collections::VecDeque::new(),
+            pending_retry: None,
             plan_notes_taken: Vec::new(),
             plan_notes_held: Vec::new(),
             recent_assistant_prefixes: std::collections::VecDeque::new(),
@@ -4070,6 +4076,11 @@ where
     pub fn restore_task_state(&mut self, state: TaskState) {
         self.task_state = Some(state);
         self.notify_task_state();
+    }
+
+    /// Restore the saved task and/or reset its budget only if the next turn runs.
+    pub fn retry_with(&mut self, state: Option<TaskState>, reset_budget: bool) {
+        self.pending_retry = Some((state, reset_budget));
     }
 
     /// chela#43 P2-b: the mail state the P2-c2 poller reads (idle, acks, excluded ids).
@@ -6831,13 +6842,14 @@ where
     }
 
     pub fn run_turn(&mut self, user_input: impl Into<String>) -> Result<TurnSummary, RuntimeError> {
+        let retry = self.pending_retry.take();
         // Taken first: a refused or skipped turn must not leave it for the next one.
         self.turn_attachment_block = std::mem::take(&mut self.pending_attachment_block);
         // chela#43 P2-b: one mail turn around every exit of the retry loop.
         self.mail.turn_start();
         // chela#43 P6-c: one ledger probe per user turn; compaction refreshes it mid-turn.
         self.refresh_ledger_block();
-        let ended = self.run_turn_retrying(user_input.into());
+        let ended = self.run_turn_retrying(user_input.into(), retry);
         // The block is for this turn's requests only, whatever the ending.
         self.turn_attachment_slot = None;
         self.turn_attachment_block.clear();
@@ -6845,7 +6857,11 @@ where
         ended
     }
 
-    fn run_turn_retrying(&mut self, user_input: String) -> Result<TurnSummary, RuntimeError> {
+    fn run_turn_retrying(
+        &mut self,
+        user_input: String,
+        retry: Option<(Option<TaskState>, bool)>,
+    ) -> Result<TurnSummary, RuntimeError> {
         self.refuse_turn_if_goal_unloaded()?;
         let input_str = user_input;
         // chela#517 A3: user-input dedup — content-hash + time-window, ONCE
@@ -6882,6 +6898,14 @@ where
                 context_exhausted: false,
                 ended: TurnEnd::DuplicateSkipped,
             });
+        }
+        if let Some((state, reset_budget)) = retry {
+            if let Some(state) = state {
+                self.restore_task_state(state);
+            }
+            if reset_budget {
+                self.reset_task_budget();
+            }
         }
         self.seen_user_inputs.push_back((input_hash, now));
         if self.seen_user_inputs.len() > INPUT_DEDUP_MAX_ENTRIES {
@@ -10093,6 +10117,65 @@ mod tests {
         runtime.run_turn("hello").expect("dup skip");
         // No user message, no assistant reply — session unchanged by the skip.
         assert_eq!(runtime.session().messages.len(), before);
+    }
+
+    #[test]
+    fn duplicate_retry_leaves_task_state_and_budget_untouched() {
+        struct Budget(u32);
+        impl ApiClient for Budget {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                SimpleApi.stream(request)
+            }
+            fn reset_task_budget(&mut self) -> TaskBudgetReset {
+                self.0 = 0;
+                TaskBudgetReset::Applied
+            }
+        }
+
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            Budget(0),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        );
+        let saved = TaskState::new("failed task");
+        runtime.retry_with(Some(saved.clone()), true);
+        runtime.run_turn("resume").unwrap();
+        assert_eq!(runtime.task_state(), Some(&saved));
+        let open = TaskState::new("open task");
+        let mut ended = TaskState::new("ended task");
+        ended.ended = true;
+        let instruction = "IMPLEMENT TASK (delegated by caller)\nGoal: delegated task";
+        let delegation = chela_context::parse_delegation(instruction).unwrap();
+        runtime.auto_task_state_from_delegation(&delegation, instruction);
+        let delegated = runtime.task_state().cloned();
+        for current in [delegated, Some(open), Some(ended), None] {
+            runtime.task_state = current.clone();
+            runtime.api_client.0 = 42;
+            runtime.retry_with(Some(saved.clone()), true);
+            assert_eq!(
+                runtime.run_turn("resume").unwrap().ended,
+                TurnEnd::DuplicateSkipped
+            );
+            assert_eq!(
+                (runtime.task_state(), runtime.api_client.0),
+                (current.as_ref(), 42)
+            );
+        }
+        assert_eq!(runtime.delegation_info(), Some(&delegation));
+        runtime.delegation_info = None;
+        runtime.retry_with(None, true);
+        assert_eq!(
+            runtime.run_turn("resume").unwrap().ended,
+            TurnEnd::DuplicateSkipped
+        );
+        assert_eq!(runtime.api_client.0, 42);
+        runtime.run_turn("unrelated").unwrap();
+        assert_eq!((runtime.task_state(), runtime.api_client.0), (None, 42));
+        runtime.retry_with(None, true);
+        runtime.run_turn("new retry").unwrap();
+        assert_eq!(runtime.api_client.0, 0);
     }
 
     #[test]
