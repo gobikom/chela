@@ -144,7 +144,8 @@ chela --sandbox workspace-write --allow-tmux /tmp/tmux-$(id -u)/worker ...
 
 A session approval action that cannot be displayed verbatim is refused, including when
 whole-text redaction detects a split registered value or vendor-prefix token, or a run beside
-a recognized marker with at least eight token characters and at least one hidden form.
+a recognized marker with at least eight token characters and at least one hidden form before
+the end of the run farther from the marker.
 A withheld reason shows one marker in the display copy. This display check does not change
 confinement or the standalone `chela tasks` approval check. Whole-text withholding is off when
 `CHELA_SUBAGENT` is set.
