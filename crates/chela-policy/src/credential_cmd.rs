@@ -4537,9 +4537,14 @@ fn classify(
             return Ok(Some(class));
         }
     }
+    let source_script = if matches!(base, "." | "source") {
+        args.get(usize::from(args.first().is_some_and(|a| a == "--")))
+    } else {
+        None
+    };
     // chela#435: a script read from `<(..)` (`sh <(echo env)`, `. <(..)`) is unseen: refused.
     let unseen = |a: Option<&String>| a.is_some_and(|a| a.contains(SUB_MARK));
-    if matches!(base, "." | "source") && unseen(args.first()) {
+    if unseen(source_script) {
         return Err(LexError);
     }
     if is_shell(base)
@@ -4557,10 +4562,8 @@ fn classify(
             other_fd |= fd.bytes().all(|b| b.is_ascii_digit()) && fd.bytes().any(|b| b != b'0');
         }
     };
-    if matches!(base, "." | "source") {
-        if let Some(script) = args.first() {
-            file(script);
-        }
+    if let Some(script) = source_script {
+        file(script);
     } else if is_shell(base) {
         shell_files(args, &mut file);
         for (name, value) in env_words(&cmd.words)?.iter().filter_map(|w| assignment(w)) {
@@ -12516,10 +12519,20 @@ mod tests {
             "su -s /bin/sh demo /dev/fd/3",
             "bash /dev/stdin /dev/fd/3",
             "bash -s BASH_ENV=/dev/fd/3",
+            ". ./script.sh /dev/fd/3",
+            "source ./script.sh /dev/stdin <<<env",
+            "source -- ./script.sh /dev/fd/3",
         ]);
+        denied(ENV_DUMP, &[". /dev/stdin <<<env", ". -- /dev/stdin <<<env"]);
         denied(
             UNPARSABLE,
             &[
+                "source /dev/fd/3",
+                "source -- /dev/fd/3",
+                ". <(echo true)",
+                ". -- <(echo true)",
+                "source <(echo true)",
+                "source -- <(echo true)",
                 "bash /dev/fd/3",
                 "bash --rcfile /dev/fd/3 -s -- x",
                 "BASH_ENV=/dev/fd/3 bash -s",

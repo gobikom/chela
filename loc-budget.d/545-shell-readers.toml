@@ -6,8 +6,8 @@
 # substitution in braces is refused. Brace words are capped and paid for before they are built. The text of a heredoc
 # is passed over when the far end of a substitution is looked for, so that ordinary commit and PR texts stay readable.
 # The check runs before every bash call inside the policy chain, so it cannot move to an MCP server.
-# Measured with scripts/loc-gate.sh: chela-policy 12745 on main, 13175 before this follow-up,
-# 13276 after it; total 148113 to 148644. The follow-up accounts for delimiter parsing, ambiguous
-# carriage returns, and selecting script and startup-file operands.
+# Measured with scripts/loc-gate.sh: chela-policy 12745 on main, 13276 before this follow-up,
+# 13279 after it; total 148113 to 148647. The follow-up uses the same sourced script operand
+# for input-file and process-substitution checks, skipping a leading `--` only.
 [budgets]
-chela-policy = 531
+chela-policy = 534
