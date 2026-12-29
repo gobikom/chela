@@ -205,19 +205,23 @@ stands in arithmetic outside `$((..))`, in a subscript or in `${..}`.
 reading may refuse. In the last one the words that a brace expansion makes are the words of the
 command, a word made only of expansions may be empty and so may be gone between a launcher and its
 command, and the end of a `$(..)` is looked for past a `)` inside `${..}`, also in double quotes.
-The far search skips heredoc text when it can match the end word; other readings still check
-substitution boundaries, and text read as a script is checked as code. A substitution that starts
-with a subshell is read as commands too. A path to the shell's own input, as its script or its start
-file, is a script on stdin; it never takes the place of another check of that shell. Brace words,
-ranges and the search for the end are paid for from the work budget, including blank heredoc lines.
+The far search skips heredoc text when it can match the end word. If a substitution's near text
+contains a heredoc marker and the far search finds no end, only the near end is used, as on main;
+the search still counts against the work budget. Text read as a script is checked as code.
+A substitution that starts with a subshell is read as commands too. A path to the shell's own input,
+as its script or its start file, is a script on stdin; it never takes the place of another check of
+that shell. Brace words, ranges and the search for the end are paid for from the work budget,
+including blank heredoc lines.
 The cost to honest commands: a command substitution in braces (or syntax that looks like one) can
-be refused, as can an unclosed or deeply nested expansion in a quoted substitution, an ambiguous
-carriage return in a heredoc end word or closing line, a word whose braces make more than 4096
-words (a range of over 1024 numbers counts as two), a script from a descriptor that an earlier
-command opened, a script named by a pattern when unknown text is piped to it, or a launcher with a
-variable before a word that would be refused as the command itself. Known quoted heredoc data can
-also be refused as shell code when the script operand is a pattern that could name the shell's own
-input. A variable in any other place is still not followed.
+be refused, as can expansions in quoted substitutions when the far search finds no end and there
+is no heredoc marker, or when the search exceeds the work budget. Other families include an
+ambiguous carriage return in a heredoc end word or closing line, a word whose braces make more
+than 4096 words (a range of over 1024 numbers counts as two), a script path ending in an exact
+`fd` component and a nonzero descriptor number when the input text is unknown, a script named by
+a pattern when unknown text is piped to it, and a launcher with a variable before a word that
+would be refused as the command itself. Known quoted heredoc data can also be refused as shell
+code when the script operand looks like a pattern that could name the shell's own input. A variable
+in any other place is still not followed.
 
 ### 4.4 Display-only invariants (BUX-4, chela#567 #759)
 

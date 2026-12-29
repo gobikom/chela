@@ -997,8 +997,12 @@ impl<'a> Lexer<'a> {
             let far = end(true);
             // It may be far past the near one, again and again.
             spend(far.unwrap_or(self.c.len()) - self.i)?;
-            let close = if far != Some(near) && fifth_reading() {
-                far.ok_or(LexError)?
+            let close = if fifth_reading() {
+                match far {
+                    Some(end) => end,
+                    None if self.c[self.i + 2..near].windows(2).any(|s| s == ['<', '<']) => near,
+                    None => return Err(LexError),
+                }
             } else {
                 near
             };
@@ -1371,16 +1375,23 @@ fn matching(c: &[char], from: usize, pair: (char, char), whole: bool, nest: u8) 
     let mut k = from;
     let mut docs = Vec::new();
     let mut word_start = true;
+    let mut comment_end = from;
     while k < c.len() {
         let ch = c[k];
         match ch {
-            '#' if word_start && pair == ('(', ')') && whole && fifth_reading() => {
+            '#' if k >= comment_end
+                && word_start
+                && pair == ('(', ')')
+                && whole
+                && fifth_reading() =>
+            {
                 // Only change the far reading when a comment could arm a heredoc. Otherwise
                 // keep the existing interpretation of any quote or closing parenthesis in it.
                 let len = c[k..].iter().take_while(|&&ch| ch != '\n').count();
                 spend(len + 1).ok()?;
-                if c[k..k + len].windows(2).any(|s| s == ['<', '<']) {
-                    k += len;
+                comment_end = k + len;
+                if c[k..comment_end].windows(2).any(|s| s == ['<', '<']) {
+                    k = comment_end;
                     continue;
                 }
             }
@@ -4558,7 +4569,8 @@ fn classify(
     let mut other_fd = false;
     let mut file = |path: &str| {
         reads_input |= input_path(path);
-        if let Some((_, fd)) = path.rsplit_once("fd/") {
+        let mut parts = path.rsplit('/').filter(|p| !matches!(*p, "" | "."));
+        if let (Some(fd), Some("fd")) = (parts.next(), parts.next()) {
             other_fd |= fd.bytes().all(|b| b.is_ascii_digit()) && fd.bytes().any(|b| b != b'0');
         }
     };
@@ -12509,6 +12521,56 @@ mod tests {
             let text = format!("git commit -m \"$(cat <<{word}\ndocs: the ${{ form\n{end}\n)\"");
             allowed(&[&text]);
         }
+    }
+
+    #[test]
+    fn r545_heredoc_without_a_far_end_keeps_the_near_reading() {
+        allowed(&[
+            "git commit -m \"$(cat <<\"$END\"\nDocs: the ${ form\n$END\n)\"",
+            "gh pr create --body \"$(cat <<$'END'\nDocs: the ${ form\nEND\n)\"",
+            "git commit -m \"$(cat <<\"$END\"\ndocs: explain ${NAME\n$END\n)\"",
+            "gh pr create --title x --body \"$(cat <<\"$END\"\n## Summary\n- document the ${ form\n$END\n)\"",
+            "git commit -m \"$(cat <<$END\ndocs: explain ${NAME\n$END\n)\"",
+            "git commit -m \"$(cat <<$'END'\ndocs: explain ${NAME\nEND\n)\"",
+            "git commit -m \"$(cat <<'E' # note ${NAME\ndocs: update the build guide\nE\n)\"",
+        ]);
+        // A delimiter prefix followed by a parenthesis can still give a definite far end.
+        denied(
+            UNPARSABLE,
+            &[
+                "git commit -m \"$(cat <<'E'\nE) in a code example\ndocs: explain the ${ form\nE\n)\"",
+                "gh pr create --body \"$(cat <<'EOF'\nEOF) in a code example\ndocs: explain the ${ form\nEOF\n)\"",
+            ],
+        );
+        denied(
+            ENV_DUMP,
+            &["echo \"$(cat <<'E'\nnotes\nE\necho ${x%)}; env)\""],
+        );
+        denied(UNPARSABLE, &["echo \"$(echo ${x)\""]);
+    }
+
+    #[test]
+    fn r545_a_comment_line_is_charged_once() {
+        let hashes = "# ".repeat(3500);
+        allowed(&[
+            &format!("cargo test -- \"$(printf '%s' unit # {hashes}\n)\""),
+            &format!("git commit -m \"$(cat <<'E' # {hashes}\nnotes\nE\n)\""),
+        ]);
+        let comment = format!("# {hashes}\n");
+        let text: Vec<_> = format!("{comment})").chars().collect();
+        READING.set((4, None));
+        WORK.set(0);
+        assert_eq!(
+            matching(&text, 0, ('(', ')'), true, 0),
+            Some(text.len() - 1)
+        );
+        assert_eq!(WORK.get(), comment.len() + WORK_STEP);
+    }
+
+    #[test]
+    fn r545_descriptor_paths_require_an_fd_component() {
+        allowed(&["bash ./ci/notfd/3", "source ./ci/notfd/3; cargo build"]);
+        denied(UNPARSABLE, &["bash ./ci/fd/3; cargo build"]);
     }
 
     #[test]
