@@ -1182,12 +1182,13 @@ resume(session_id) -> session                           # reattach from SQLite s
     prompt runs, so it skips none, and resets the task budget as the end of a task does in the plain
     REPL. A task ends where the plain REPL ends it and the same rule picks
     the task to resume, but this loop never archives one: the session keeps the state, marked as
-    ended, and the model still sees it. Three things differ from the plain REPL. A prompt that
-    billing refused before it set a goal is sent again whole, also after a transient error or a
-    skipped duplicate. After a prompt that was refused for its skill or an attachment there is
-    nothing to retry until another prompt runs. The mark is not saved, so a resumed session takes
-    its saved goal as open. With nothing to retry the answer is the `error` event `retry_failed`
-    alone.
+    ended, and the model still sees it. Four things differ from the plain REPL. A prompt that
+    billing refused with no goal open is sent again whole, also after a skipped duplicate or, with
+    `max_retries` 0, a transient error. After a prompt that was refused for its skill or an attachment
+    there is nothing to retry until another prompt runs. A skill that cannot be read leaves an open
+    goal open. The mark is not saved, so in a resumed session a prompt that fails makes `retry`
+    resume the goal that was saved, also one that had ended. With nothing to retry the answer is the
+    `error` event `retry_failed` alone.
     **`--allow-set-model`** (framed interactive input only, else a usage error): accepts
     `set_model` without the approval channel, and no other frame that needs the channel. It
     changes no policy, sandbox or approval tier and is not passed to sub-agents. The frame MAC

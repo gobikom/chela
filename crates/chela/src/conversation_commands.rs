@@ -86,13 +86,14 @@ impl Retry {
         result: &Result<TurnSummary, RuntimeError>,
         runtime: &mut ConversationRuntime<C, T>,
     ) {
+        self.refused = false;
         let outcome = match result {
             Err(error) if error.is_transient() => return,
             Err(error) => Some(error_task_outcome(error)),
             Ok(summary) => ended_task_outcome(summary.ended, runtime),
         };
         if !matches!(result, Ok(s) if s.ended == TurnEnd::DuplicateSkipped) {
-            (self.resend, self.refused) = (None, false);
+            self.resend = None;
         }
         let Some(outcome) = outcome else { return };
         let task = runtime.end_task();
