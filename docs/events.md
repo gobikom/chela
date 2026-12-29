@@ -72,6 +72,8 @@ least eight token characters and one hidden form before the end farther from the
 `[REDACTED:…]` marker chela did not write, in a text that also holds a split value, withholds
 the text too. An error can be withheld even if
 shortening removed the credential.
+A literal backslash and letter can look like a hidden form, so a Windows path with a folder name
+that starts like a vendor token (`sk-…`) can be withheld without a credential.
 A withheld tool result is plain text, not the tool's usual JSON. The final `message` supersedes
 its `message_delta` previews, which keep their ordinary redaction. The same rule applies to
 approval display text: a withheld action is refused, while a withheld reason shows a marker in
