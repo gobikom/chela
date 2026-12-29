@@ -8,9 +8,11 @@
 //! rule's `Ask` (and only that — see `chela_policy::Approval`) is put to the human.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use chela_policy::{Approval, PolicyContext, PolicyDecision, PolicyEngine, SessionRules};
+use chela_policy::{
+    Approval, Attendance, PolicyContext, PolicyDecision, PolicyEngine, SessionRules,
+};
 use serde_json::Value;
 
 use crate::conversation::{evaluate_policy, evaluate_with_approval};
@@ -209,6 +211,7 @@ impl ApprovalGate for RefuseGate {
 #[derive(Default)]
 pub struct ApprovalChannel {
     gate: Mutex<Option<Box<dyn ApprovalGate>>>,
+    attendance: Mutex<Option<Arc<dyn Attendance>>>,
     rules: Mutex<SessionRules>,
     next_id: AtomicU64,
 }
@@ -223,6 +226,13 @@ impl ApprovalChannel {
 
     pub fn install(&self, gate: Box<dyn ApprovalGate>) {
         *self.gate() = Some(gate);
+    }
+
+    pub fn set_attendance(&self, attendance: Arc<dyn Attendance>) {
+        *self
+            .attendance
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(attendance);
     }
 
     /// chela#651 P1d: the gate's answer, or `None` without one (no plan mode).
@@ -287,6 +297,16 @@ impl ApprovalChannel {
             return (evaluate_policy(engine, tool, &input, ctx), input);
         };
         loop {
+            if self
+                .attendance
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|attendance| attendance.unattended())
+            {
+                // The model path can store a proposal but cannot grant a tier Ask.
+                return (evaluate_policy(engine, tool, &input, ctx), input);
+            }
             let (rule_id, reason) = match evaluate_with_approval(engine, tool, &input, ctx) {
                 Approval::Decided(decision) => return (decision, input),
                 Approval::Ask { rule_id, reason } => (rule_id, reason),
@@ -391,6 +411,88 @@ mod refuse_gate_tests {
         assert_eq!(gate.propose_plan(&[]), PlanAnswer::Deny(DenyCause::NoHuman));
         assert!(gate.plan_step("s1", StepStatus::Started).is_err());
         assert!(gate.take_plan_notes().is_empty());
+    }
+
+    #[test]
+    fn proposals_are_for_unattended_model_calls_not_operator_replay() {
+        use chela_policy::{ApprovalPass, ProposalSink, ProposePolicy};
+        use std::sync::atomic::AtomicUsize;
+
+        struct AttendanceReads(bool, bool, AtomicUsize);
+        impl Attendance for AttendanceReads {
+            fn unattended(&self) -> bool {
+                if self.2.fetch_add(1, Ordering::SeqCst) == 0 {
+                    self.0
+                } else {
+                    self.1
+                }
+            }
+        }
+        #[derive(Default)]
+        struct Rows(Mutex<Vec<(String, String)>>);
+        impl ProposalSink for Rows {
+            fn record(&self, tool: &str, input: &str, _: &str, _: &str) -> Result<i64, String> {
+                self.0.lock().unwrap().push((tool.into(), input.into()));
+                Ok(1)
+            }
+        }
+        struct NoApi;
+        impl crate::ApiClient for NoApi {
+            fn stream(
+                &mut self,
+                _: crate::ApiRequest,
+            ) -> Result<crate::StreamOutcome, crate::RuntimeError> {
+                panic!("replay must not call the model")
+            }
+        }
+        let input = r#"{"command":"echo replay"}"#;
+        for (first, second, want_rows, want_questions) in [
+            (true, true, 1, 0),
+            (false, false, 0, 1),
+            (true, false, 0, 0),
+            (false, true, 0, 0),
+        ] {
+            let attendance = Arc::new(AttendanceReads(first, second, AtomicUsize::new(0)));
+            let rows = Arc::new(Rows::default());
+            let pass = Arc::new(ApprovalPass::default());
+            let engine = || {
+                ProposePolicy::new(
+                    Box::new(TierPolicy::new(
+                        [("bash".into(), ToolTier::RequireApproval)].into(),
+                        ToolTier::AutoAllow,
+                    )),
+                    attendance.clone(),
+                    rows.clone(),
+                    pass.clone(),
+                )
+            };
+            let mut runtime = crate::ConversationRuntime::new(
+                chela_context::Session::new(),
+                NoApi,
+                crate::StaticToolExecutor::new().register("bash", |_| Ok("replayed".into())),
+                Box::new(engine()) as Box<dyn PolicyEngine>,
+                vec![],
+            );
+            let engine = engine();
+            let channel = runtime.approval_channel();
+            channel.install(Box::new(RefuseGate));
+            channel.set_attendance(attendance);
+            let mut questions = 0;
+            let (decision, _) =
+                channel.decide(&engine, "bash", input.into(), None, &mut |_| questions += 1);
+            assert!(
+                matches!(decision, PolicyDecision::Deny { .. }),
+                "{first}/{second}: {decision:?}"
+            );
+            assert_eq!(rows.0.lock().unwrap().len(), want_rows, "{first}/{second}");
+            assert_eq!(questions, want_questions, "{first}/{second}");
+            pass.grant(1, "bash", input);
+            assert!(matches!(
+                runtime.run_approved_tool("bash", input),
+                crate::ApprovedOutcome::Ran { ok: true, .. }
+            ));
+            assert_eq!(rows.0.lock().unwrap().len(), want_rows, "replay made a row");
+        }
     }
 
     /// chela#1202: a tier Ask under an installed `RefuseGate` is a deny carrying the tier's

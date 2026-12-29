@@ -278,7 +278,7 @@ const ROWS: &[Row] = &[
         plain: Seen::WaitsForNextPrompt,
         framed: Seen::WaitsForNextPrompt,
     },
-    // ... only `--proactive` with a goal does, and the framed loop refuses that flag.
+    // ... only `--proactive` with a goal does.
     Row {
         name: "same, --proactive and a goal",
         probe: Probe::Background {
@@ -286,7 +286,7 @@ const ROWS: &[Row] = &[
             proactive: true,
         },
         plain: Seen::Wakes,
-        framed: Seen::ExitsAtStart(10),
+        framed: Seen::Wakes,
     },
     Row {
         name: "--continue",
@@ -524,13 +524,15 @@ fn background(kind: Loop, after_turn: bool, proactive: bool) -> Seen {
     let mut chat = Chat::start(kind, &sandbox, &mock, args);
     if proactive {
         // A wake needs a goal to work on.
-        if let Some(code) = chat.open("/goal ship it", Evidence::Stderr("[chela] goal set")) {
-            assert!(
-                chat.has(Evidence::Stderr("--proactive needs plain --interactive")),
-                "{}",
-                chat.report()
-            );
-            return Seen::ExitsAtStart(code);
+        match kind {
+            Loop::Plain => assert_eq!(
+                chat.open("/goal ship it", Evidence::Stderr("[chela] goal set")),
+                None
+            ),
+            Loop::Framed => {
+                chat.frame(command_frame("goal", "ship it"));
+                chat.wait_evidence(Evidence::Reply("goal", "goal set"));
+            }
         }
     }
     chat.say("start a reviewer");
@@ -576,6 +578,526 @@ fn background(kind: Loop, after_turn: bool, proactive: bool) -> Seen {
     } else {
         Seen::WaitsForNextPrompt
     }
+}
+
+#[test]
+fn framed_proactive_commands_follow_the_start_flags() {
+    for (flags, proactive, proposals) in [
+        (&[][..], false, false),
+        (&["--proactive"][..], true, false),
+        (&["--proactive", "--unattended"][..], true, true),
+    ] {
+        let sandbox = Sandbox::new();
+        if proactive {
+            let path = sandbox.path("chela-home/proactive");
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("STOP"), "hard\n").unwrap();
+        }
+        let mock = Mock {
+            url: "http://127.0.0.1:1".into(),
+            bodies: Arc::default(),
+        };
+        let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, flags);
+        chat.wait_event("process_start", "");
+        let start = chat.events().remove(0);
+        for (name, enabled) in [("proactive", proactive), ("proposals", proposals)] {
+            assert_eq!(
+                start["commands"].as_array().unwrap().contains(&json!(name)),
+                enabled
+            );
+            let id = chat.frame(command_frame(name, "status"));
+            assert_eq!(chat.wait_ack(&id)["status"], "accepted");
+            chat.wait_evidence(Evidence::Reply(
+                name,
+                if !enabled {
+                    "needs --"
+                } else if name == "proactive" {
+                    "not armed"
+                } else {
+                    "usage:"
+                },
+            ));
+            let reply = chat
+                .events()
+                .into_iter()
+                .find(|e| e["type"] == "command_reply" && e["command"] == name)
+                .unwrap();
+            assert_eq!(
+                reply["code"],
+                if proposals && name == "proposals" {
+                    "failed"
+                } else {
+                    "unavailable"
+                }
+            );
+        }
+        if proposals {
+            for arg in ["show 999", "approve 999"] {
+                chat.frame(command_frame("proposals", arg));
+            }
+            chat.wait("proposal replies", |c| codes(c, "proposals").len() == 3);
+            assert_eq!(codes(&chat, "proposals"), ["failed"; 3]);
+            chat.wait_evidence(Evidence::Reply("proposals", "no proposal #999"));
+        }
+        if proactive {
+            chat.frame(command_frame("proactive", "resume"));
+            chat.wait_evidence(Evidence::Reply("proactive", "still says `hard`"));
+            assert_eq!(codes(&chat, "proactive"), ["unavailable", "refused"]);
+            assert!(!chat.has(Evidence::Event("killed_by_switch", "")));
+        }
+        assert!(mock.bodies().is_empty());
+        chat.finish();
+    }
+}
+
+#[test]
+fn framed_proactive_status_reports_the_effective_stop() {
+    let mock = Mock {
+        url: "http://127.0.0.1:1".into(),
+        bodies: Arc::default(),
+    };
+    let mut failures = Vec::new();
+    for armed in [true, false] {
+        let sandbox = Sandbox::new();
+        let path = sandbox.path("chela-home/proactive/STOP");
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        if !armed {
+            std::fs::write(&path, "soft\n").unwrap();
+        }
+        let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &["--proactive"]);
+        let mut reply_count = 0;
+        let mut reply = |chat: &mut Chat<'_>, args| {
+            chat.frame(command_frame("proactive", args));
+            reply_count += 1;
+            chat.wait("proactive reply", |c| {
+                codes(c, "proactive").len() == reply_count
+            });
+            chat.events()
+                .into_iter()
+                .rfind(|e| e["type"] == "command_reply" && e["command"] == "proactive")
+                .unwrap()
+        };
+        // A reply proves startup has read the original STOP state before it changes.
+        reply(&mut chat, "status");
+        let file_line = format!(
+            "[proactive] STOP file present ({}): wakes held",
+            path.display()
+        );
+        for (state, expected) in [
+            ("soft", Some(file_line.clone())),
+            ("hard", Some(format!("{file_line}; cancelling running agents"))),
+            ("latched", Some("[proactive] hard STOP still in force (no STOP file says hard now): wakes held; /proactive resume releases it".into())),
+            ("clear", None),
+        ] {
+            match state {
+                "latched" => {
+                    // Make sure hard was observed even when testing without status reporting.
+                    assert_eq!(reply(&mut chat, "resume")["code"], "refused");
+                    std::fs::remove_file(&path).unwrap();
+                }
+                "clear" => assert_eq!(reply(&mut chat, "resume")["code"], "ok"),
+                _ => std::fs::write(&path, state).unwrap(),
+            }
+            for args in ["status", ""] {
+                let event = reply(&mut chat, args);
+                let lines = event["lines"].as_array().unwrap();
+                let actual = lines.iter().filter_map(Value::as_str).find(|line| line.contains("wakes held"));
+                let code = if armed { "ok" } else { "unavailable" };
+                let status = if armed { "[proactive] armed ·" } else { "[proactive] not armed (" };
+                let has_status = lines.iter().filter_map(Value::as_str).any(|line| line.starts_with(status));
+                if actual != expected.as_deref() || event["code"] != code || !has_status {
+                    failures.push(format!("armed={armed}, {state}, args={args:?}: expected {expected:?}, got {event}"));
+                }
+            }
+        }
+        chat.finish();
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn framed_exit_stops_a_wake_in_flight() {
+    let sandbox = Sandbox::new();
+    write_agent(&sandbox);
+    let wake = Gate::default();
+    let held = wake.clone();
+    let child = Gate::default();
+    let child_reply = child.clone();
+    let mock = Mock::start(move |body, n| {
+        if !is_parent(body) {
+            child_reply.wait();
+            return Reply::text("child report");
+        }
+        if is_wake(body) {
+            held.wait();
+            return Reply::text("wake must be interrupted");
+        }
+        if n == 0 {
+            start_reviewer()
+        } else {
+            Reply::tool("done", &json!({"summary":"scheduled"}))
+        }
+    });
+    let mut chat = Chat::start(
+        Loop::Framed,
+        &sandbox,
+        &mock,
+        &["--policy", "allow-all", "--proactive"],
+    );
+    chat.frame(command_frame("goal", "ship it"));
+    chat.wait_evidence(Evidence::Reply("goal", "goal set"));
+    chat.say("start a reviewer");
+    chat.wait_turns(1);
+    child.open();
+    chat.wait("wake request", |c| {
+        c.mock.bodies().iter().any(|b| is_wake(b))
+    });
+    let id = chat.frame(json!({"type":"end"})); // the framed client's /exit
+    assert_eq!(chat.wait_ack(&id)["status"], "accepted");
+    chat.wait_event("turn_end", "interrupted");
+    chat.wait_event("process_end", "");
+    wake.open();
+    assert_eq!(
+        chat.events()
+            .iter()
+            .filter(|e| e["wake_source"].is_string())
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn framed_failed_wake_leaves_the_human_retry_target_alone() {
+    let sandbox = Sandbox::new();
+    write_agent(&sandbox);
+    let child = Gate::default();
+    let child_reply = child.clone();
+    let mock = Mock::start(move |body, _| {
+        if !is_parent(body) {
+            child_reply.wait();
+            return Reply::text("child report");
+        }
+        if is_wake(body) || last_prompt(body).contains("keep this prompt") {
+            Reply::out_of_credits()
+        } else if body.contains(r#""type":"tool_result""#) {
+            Reply::tool("done", &json!({"summary":"started"}))
+        } else {
+            start_reviewer()
+        }
+    });
+    let mut chat = Chat::start(
+        Loop::Framed,
+        &sandbox,
+        &mock,
+        &["--policy", "allow-all", "--proactive"],
+    );
+    chat.frame(command_frame("goal", "ship it"));
+    chat.wait_evidence(Evidence::Reply("goal", "goal set"));
+    chat.say("start reviewer");
+    chat.wait_turns(1);
+    chat.say("keep this prompt");
+    chat.wait_turns(2);
+    child.open();
+    chat.wait_turns(3);
+    chat.wait_event("task_start", "background_done");
+    let failed = chat
+        .events()
+        .iter()
+        .rev()
+        .find(|e| e["type"] == "turn_end")
+        .cloned();
+    assert_eq!(
+        failed.unwrap()["stop_reason"],
+        "error",
+        "the wake must fail"
+    );
+    chat.frame(command_frame("retry", ""));
+    chat.wait_turns(4);
+    let bodies = mock.bodies();
+    let replay = last_prompt(bodies.last().unwrap());
+    assert!(
+        replay.contains("keep this prompt") && !replay.contains("[chela wake]"),
+        "{replay}"
+    );
+    chat.finish();
+}
+
+#[test]
+fn idle_wake_runs_sandboxed_bash_in_plain_chat_but_proposes_it_in_framed_ask() {
+    for kind in [Loop::Plain, Loop::Framed] {
+        let sandbox = Sandbox::new(); // No config.json, hence no tool_tiers.
+        let mock = Mock::start(|_, n| match n {
+            0 => Reply::tool("wake_after", &json!({"seconds": 61, "label": "idle"})),
+            2 => Reply::tool("bash", &json!({"command": "echo ran >> idle-marker"})),
+            _ => Reply::text("ok"),
+        });
+        let mut chat = Chat::start(
+            kind,
+            &sandbox,
+            &mock,
+            &[
+                "--sandbox",
+                "workspace-write",
+                "--proactive",
+                "--unattended",
+                "--idle-min",
+                "1",
+            ],
+        );
+        match kind {
+            Loop::Plain => {
+                chat.say("/goal ship it");
+                chat.wait_evidence(Evidence::Stderr("goal set"));
+            }
+            Loop::Framed => {
+                chat.frame(command_frame("goal", "ship it"));
+                chat.wait_evidence(Evidence::Reply("goal", "goal set"));
+            }
+        }
+        chat.say("set an idle timer");
+        // No human input may arrive between scheduling and the model call.
+        chat.wait_turns(2);
+        chat.wait_event("task_start", "timer");
+        let marker = sandbox.path("ws/idle-marker");
+        assert!(!chat.has(Evidence::Event("approval_request", "")));
+        if kind == Loop::Framed {
+            assert!(
+                chat.has(Evidence::Event(
+                    "policy_evaluated",
+                    "proposed, not executed (proposal #1)"
+                )),
+                "{}",
+                chat.report()
+            );
+            assert!(!marker.exists());
+            chat.frame(command_frame("proposals", "list"));
+            chat.wait_evidence(Evidence::Reply("proposals", "idle-marker"));
+            chat.frame(command_frame("proposals", "show 1"));
+            chat.wait("show reply", |c| codes(c, "proposals").len() == 2);
+            chat.frame(command_frame("proposals", "approve 1"));
+            chat.wait_evidence(Evidence::Reply("proposals", "#1 executed"));
+            chat.frame(command_frame("proposals", "approve 1"));
+            chat.wait_evidence(Evidence::Reply("proposals", "#1 is executed"));
+            assert_eq!(codes(&chat, "proposals"), ["ok", "ok", "ok", "failed"]);
+        } else {
+            assert!(!chat.has(Evidence::Event(
+                "policy_evaluated",
+                "proposed, not executed"
+            )));
+        }
+        assert_eq!(
+            std::fs::read_to_string(marker).unwrap_or_else(|e| panic!("{e}; {}", chat.report())),
+            "ran\n"
+        );
+        chat.finish();
+    }
+}
+
+#[test]
+fn framed_goal_hold_repeats_after_reactivation_but_not_after_status() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, n| match n {
+        0 => Reply::tool("wake_after", &json!({"seconds": 10})),
+        _ => Reply::text("ok"),
+    });
+    let mut chat = Chat::start(
+        Loop::Framed,
+        &sandbox,
+        &mock,
+        &["--policy", "allow-all", "--proactive"],
+    );
+    let holds = |c: &Chat<'_>| {
+        c.events()
+            .iter()
+            .filter(|e| e["type"] == "goal_wake_held")
+            .count()
+    };
+    chat.say("set a timer without a goal");
+    chat.wait("first hold", |c| holds(c) == 1);
+    chat.frame(command_frame("status", ""));
+    chat.wait("status reply", |c| codes(c, "status").len() == 1);
+    assert!(!chat.poll(QUIET, |c| holds(c) > 1));
+    // Keep the pending timer from running between the two goal commands.
+    chat.frame(command_frame("proactive", "pause 5s"));
+    chat.wait_evidence(Evidence::Reply("proactive", "paused for 5s"));
+    chat.frame(command_frame("goal", "ship it"));
+    chat.wait_evidence(Evidence::Reply("goal", "goal set"));
+    chat.frame(command_frame("goal", "clear"));
+    chat.wait("second hold", |c| holds(c) == 2);
+    assert_eq!(mock.bodies().len(), 2, "no wake went to the model");
+    chat.finish();
+}
+
+#[test]
+fn framed_reports_budget_closed_after_human_turn() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, _| Reply::text("ok"));
+    let mut chat = Chat::start(
+        Loop::Framed,
+        &sandbox,
+        &mock,
+        &["--proactive", "--proactive-max-tokens", "1"],
+    );
+    chat.say("use the budget");
+    chat.wait_turns(1);
+    chat.wait_event("budget_exhausted", "max_tokens 1 reached");
+    chat.finish();
+}
+
+#[test]
+fn framed_reports_budget_closed_after_wake_turn() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|body, n| {
+        if n == 0 {
+            return Reply::tool("wake_after", &json!({"seconds": 10}));
+        }
+        let mut answer = Reply::text("ok");
+        if is_wake(body) {
+            let billed = "\"output_tokens\":120000";
+            answer.body = answer.body.replace("\"output_tokens\":2", billed);
+        }
+        answer
+    });
+    let mut chat = Chat::start(
+        Loop::Framed,
+        &sandbox,
+        &mock,
+        &["--proactive", "--proactive-max-tokens", "100000"],
+    );
+    chat.frame(command_frame("goal", "ship it"));
+    chat.wait_evidence(Evidence::Reply("goal", "goal set"));
+    chat.say("set a timer");
+    chat.wait_turns(1);
+    assert!(!chat.has(Evidence::Event("budget_exhausted", "")));
+    chat.wait_turns(2);
+    // No later input: the wake turn itself reports it.
+    chat.wait_event("budget_exhausted", "max_tokens 100000 reached");
+    chat.finish();
+}
+
+#[test]
+fn framed_proposal_approval_runs_once_and_accepts_interrupt() {
+    let sandbox = Sandbox::new();
+    let mock = Mock {
+        url: "http://127.0.0.1:1".into(),
+        bodies: Arc::default(),
+    };
+    let mut chat = Chat::start(
+        Loop::Framed,
+        &sandbox,
+        &mock,
+        &["--policy", "allow-all", "--proactive", "--unattended"],
+    );
+    chat.wait_event("process_start", "");
+    chat.frame(command_frame("proposals", "list"));
+    chat.wait_evidence(Evidence::Reply("proposals", "none in this session"));
+    // Seed the real store instead of waiting a full idle timeout. The command to
+    // show and approve this proposal still traverses the authenticated reader.
+    let db = rusqlite::Connection::open(sandbox.path("chela-home/sessions.db")).unwrap();
+    let input = json!({"command":"echo ran >> replay-marker; sleep 45"}).to_string();
+    assert_eq!(
+        db.execute(
+            "INSERT INTO proposals (session_id, tool, input, reason, risk, status, created_at)
+         SELECT id, 'bash', ?1, 'test', 'test', 'open', 'test' FROM sessions",
+            [&input],
+        )
+        .unwrap(),
+        1
+    );
+    let id = db.last_insert_rowid();
+    chat.frame(command_frame("proposals", &format!("show {id}")));
+    chat.wait_evidence(Evidence::Reply("proposals", "replay-marker"));
+    chat.frame(command_frame("proposals", &format!("approve {id}")));
+    let marker = sandbox.path("ws/replay-marker");
+    chat.wait("proposal starts", |_| marker.exists());
+    let stop = chat.frame(json!({"type":"interrupt"}));
+    assert_eq!(chat.wait_ack(&stop)["status"], "accepted");
+    chat.wait_evidence(Evidence::Reply("proposals", "interrupted"));
+    chat.frame(command_frame("proposals", &format!("approve {id}")));
+    chat.wait_evidence(Evidence::Reply("proposals", "is executed"));
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "ran\n");
+    assert!(mock.bodies().is_empty());
+    chat.finish();
+}
+
+/// Under a hard STOP no approved action runs to its end, also not after another turn.
+#[test]
+fn framed_hard_stop_refuses_every_approval() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|body, _| {
+        if body.contains("after the stop") {
+            std::thread::sleep(Duration::from_secs(1)); // four looks of the wake thread
+        }
+        Reply::text("ok")
+    });
+    let mut chat = Chat::start(
+        Loop::Framed,
+        &sandbox,
+        &mock,
+        &["--policy", "allow-all", "--proactive", "--unattended"],
+    );
+    chat.wait_event("process_start", "");
+    chat.frame(command_frame("proposals", "list"));
+    chat.wait_evidence(Evidence::Reply("proposals", "none in this session"));
+    for n in 1..=3 {
+        chat.say(&format!("seed {n}"));
+        chat.wait_turns(n);
+    }
+    let db = rusqlite::Connection::open(sandbox.path("chela-home/sessions.db")).unwrap();
+    let ids: Vec<i64> = (0..4)
+        .map(|n| {
+            let (tool, input) = match n {
+                1 => ("write_file", json!({"path": "done-1", "content": "ran"})),
+                _ => ("bash", json!({"command": format!("echo ran >> done-{n}")})),
+            };
+            db.execute(
+                "INSERT INTO proposals (session_id, tool, input, reason, risk, status, created_at)
+             SELECT id, ?1, ?2, 'test', 'test', 'open', 'test' FROM sessions",
+                [tool, &input.to_string()],
+            )
+            .unwrap();
+            db.last_insert_rowid()
+        })
+        .collect();
+    let approve = |chat: &mut Chat<'_>, n: usize| {
+        for word in ["show", "approve"] {
+            let before = codes(chat, "proposals").len();
+            chat.frame(command_frame("proposals", &format!("{word} {}", ids[n])));
+            chat.wait("proposals reply", |c| codes(c, "proposals").len() > before);
+        }
+        sandbox.path(&format!("ws/done-{n}")).exists()
+    };
+    let stop = sandbox.path("chela-home/proactive/STOP");
+    std::fs::create_dir_all(stop.parent().unwrap()).unwrap();
+    std::fs::write(&stop, "hard\n").unwrap();
+    assert!(!approve(&mut chat, 0), "{}", chat.report());
+    assert!(!approve(&mut chat, 1), "{}", chat.report());
+    // The STOP interrupts at most one turn of the user; `/compact` then runs as in plain chat.
+    chat.say("after the stop");
+    chat.wait_turns(4);
+    chat.frame(command_frame("compact", ""));
+    chat.wait("the compact answer", |c| !codes(c, "compact").is_empty());
+    assert_eq!(codes(&chat, "compact"), ["ok"], "{}", chat.report());
+    // The latch holds after the file is gone.
+    std::fs::remove_file(&stop).unwrap();
+    assert!(!approve(&mut chat, 2), "{}", chat.report());
+    let refused = codes(&chat, "proposals")
+        .iter()
+        .filter(|c| *c == "refused")
+        .count();
+    assert_eq!(refused, 3, "{}", chat.report());
+    let stored: i64 = db
+        .query_row(
+            "SELECT count(*) FROM proposals WHERE status = 'refused' AND outcome LIKE 'proactive.hard_stop:%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, 3);
+    chat.frame(command_frame("proactive", "resume"));
+    chat.wait_evidence(Evidence::Reply("proactive", "hard STOP released"));
+    assert!(approve(&mut chat, 3), "{}", chat.report());
+    chat.finish();
 }
 
 fn continue_session(kind: Loop, pick: Pick) -> Seen {
@@ -2337,6 +2859,16 @@ fn last_prompt(body: &str) -> String {
     let texts = messages.iter().rev().filter(|m| m["role"] == "user");
     let mut texts = texts.map(|m| m["content"].to_string());
     texts.next().unwrap_or_default()
+}
+
+/// The request belongs to a wake turn. The report of the background agent can follow the
+/// wake text, so every user message after the last answer counts.
+fn is_wake(body: &str) -> bool {
+    let body: Value = serde_json::from_str(body).expect("json");
+    let messages = body["messages"].as_array().expect("messages");
+    let new = messages.iter().rev().take_while(|m| m["role"] == "user");
+    new.into_iter()
+        .any(|m| m["content"].to_string().contains("[chela wake]"))
 }
 
 /// The parent offers the `agent` tool; the agent it starts does not.

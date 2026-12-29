@@ -44,8 +44,14 @@ about how commands are treated:
   expiry date of an override file entry (`CHELA_POLICY_OVERRIDE` has no expiry). With `confinement_active:
   true` commands are confined regardless; with `policy: allow-all` there is no rule to lift.
 - `commands` (chela#609): the slash commands this session takes as signed `command` frames
-  (`status`, `bg`, `skills`, `model`, `tasks`, `orchestrate`, `goal`, `compact`, `retry`). Left out without
-  `--approval-channel`.
+  (`status`, `bg`, `skills`, `model`, `tasks`, `orchestrate`, `goal`, `compact`, `retry`).
+  Proactive approval sessions also list `proactive`, and unattended ones list `proposals`.
+  A frame for either command when its flag is off gets `command_reply` with code
+  `unavailable`. `commands` is left out without `--approval-channel`.
+
+A wake turn uses the normal turn events and adds `wake_source` to `task_start`.
+It emits no `input_taken`. A STOP switch reports `killed_by_switch`, a held goal
+reports `goal_wake_held`, and an exhausted wake budget reports `budget_exhausted`.
 
 A key is left out when there is nothing to report or the value is not known. The path and
 the body of a definition file are never sent. A name is listed only when it has a plain

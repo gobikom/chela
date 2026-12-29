@@ -246,6 +246,11 @@ OPTIONS:
                           servers, unconfined commands, not --sandbox ones) can forge a
                           switch, which changes spend and can send the conversation to
                           another provider. Use a new key for every session.
+        --proactive           Let timers and background work wake an interactive chat with a goal.
+                          Framed input needs --approval-channel; session dirs, detach and attach
+                          are not supported. Use /proactive to check or change wake settings.
+        --unattended          With --proactive: store approval requests as proposals while idle.
+                          Use /proposals to review them.
         --attach <dir>        Rejoin a session dir: replay events.ndjson then follow it
                           live; stdin lines (already-signed frames) are appended
                           verbatim to the input spool.
@@ -1912,6 +1917,9 @@ impl Cli {
                 other => return Err(format!("unrecognised argument: {other}")),
             }
         }
+        if proactive && (session_dir.is_some() || detach || attach_dir.is_some()) {
+            return Err("--proactive cannot use --session-dir, --detach or --attach".into());
+        }
         let one_shot_proactive = proactive && !interactive;
         if wall.is_some() && !one_shot_proactive {
             return Err("--proactive-max-wall needs a proactive one-shot run".into());
@@ -2017,9 +2025,13 @@ impl Cli {
         if idle_min.is_some() && !unattended {
             return Err("--idle-min needs --unattended".to_string());
         }
-        // chela#999 PR-1: plain --interactive only in this version.
-        if proactive && (session_flag || orchestrate || supervise || result_path.is_some()) {
-            return Err("--proactive needs plain --interactive in this version".to_string());
+        if proactive
+            && ((session_flag && !approval_channel)
+                || orchestrate
+                || supervise
+                || result_path.is_some())
+        {
+            return Err("--proactive needs plain --interactive or an interactive --approval-channel session".into());
         }
         // chela#1202: `--approval-parent-tools` is a spawned child's own flag (it legitimately
         // pairs with `--result`), but the orchestrate/supervise/attach modes never read it.
@@ -10456,7 +10468,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 };
                 match proactive::next_wake(
                     p,
-                    &input_rx,
+                    || proactive::waiting_input(&input_rx).map(proactive::AfterWake::Input),
                     stop,
                     &runtime,
                     &mut held_reported,
@@ -22802,6 +22814,51 @@ truncated-stream gap"
                 "{argv:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_framed_proactive_requires_an_attached_stdin_approval_channel() {
+        let base = [
+            "--interactive",
+            "--input-format",
+            "stream-json",
+            "--proactive",
+        ];
+        for trailing in [
+            &["--approval-channel"][..],
+            &["--approval-channel", "--unattended"],
+        ] {
+            let argv = [base.as_slice(), trailing].concat();
+            assert!(
+                matches!(Cli::parse(&args(&argv)), Ok(Cli::Interactive(o)) if o.proactive && o.approval_channel)
+            );
+        }
+        for trailing in [
+            &[][..],
+            &["--unattended"],
+            &["--approval-channel", "--orchestrate"],
+            &["--approval-channel", "--supervise"],
+            &["--approval-channel", "--result", "out"],
+            &["--approval-channel", "--from-seq", "2"],
+            &["--approval-channel", "--steal"],
+        ] {
+            let argv = [base.as_slice(), trailing].concat();
+            assert!(Cli::parse(&args(&argv)).is_err(), "{argv:?}");
+        }
+        for trailing in [
+            &["--session-dir", "session"][..],
+            &["--detach"],
+            &["--attach", "session"],
+        ] {
+            let argv = [base.as_slice(), &["--approval-channel"], trailing].concat();
+            assert!(
+                matches!(Cli::parse(&args(&argv)), Err(m) if m.contains("cannot use --session-dir, --detach or --attach")),
+                "{argv:?}"
+            );
+        }
+        assert!(
+            matches!(Cli::parse(&args(&["--proactive", "--attach", "session"])), Err(m) if m.contains("cannot use --session-dir, --detach or --attach"))
+        );
     }
 
     /// chela#46 (was chela#1074 G4 T7): `--continue <id>` without `--result` resumes that

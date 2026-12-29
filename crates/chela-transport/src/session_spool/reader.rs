@@ -104,7 +104,7 @@ const STEER_IDS: &str = "steer_ids";
 #[derive(Default)]
 pub struct Demux {
     queue: Mutex<WorkQueue>,
-    turn_running: AtomicBool,
+    turn_running: Arc<AtomicBool>,
     /// Set once the session is ending (`end`, or the spool latch). Lock-free
     /// on purpose: the spool-failure hook sets it from inside the emitter
     /// lock, and the reader takes the queue lock BEFORE the emitter lock, so
@@ -135,7 +135,7 @@ impl Demux {
     #[must_use]
     pub fn end_turn(&self, discard: impl FnOnce() -> bool) -> Option<Frame> {
         let mut queue = self.lock();
-        self.turn_running.store(false, Ordering::SeqCst);
+        self.set_turn_running_locked(false);
         let left = self.steering.as_ref().map_or(0, |inbox| inbox.close());
         // A failed turn gives back what it read; on success the unread texts are the newest ones.
         let mut steers = std::mem::take(&mut queue.steers);
@@ -160,6 +160,12 @@ impl Demux {
         let mut queue = self.lock();
         queue.in_flight = false;
         report(queue.len());
+    }
+
+    /// Check for room to start a wake without holding the lock during the decision.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        self.lock().is_empty() && !self.is_halted()
     }
 
     /// Pop the next queued work frame (supervisor side, at turn boundaries).
@@ -205,7 +211,16 @@ impl Demux {
     /// delivering, so that one never reaches the next turn.
     pub fn set_turn_running(&self, running: bool) {
         let _queue = self.lock();
+        self.set_turn_running_locked(running);
+    }
+
+    fn set_turn_running_locked(&self, running: bool) {
         self.turn_running.store(running, Ordering::SeqCst);
+    }
+
+    /// The same turn flag read by the reader and the wake/STOP threads.
+    pub fn turn_flag(&self) -> Arc<AtomicBool> {
+        self.turn_running.clone()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, WorkQueue> {
@@ -265,6 +280,8 @@ pub struct ReaderContext {
     /// chela#651 P1b: the session started with `--approval-channel`. Without it,
     /// frames that carry the user's authority are refused `no_human_channel`.
     pub human_channel: bool,
+    /// Called on verified human input, before it is queued or an answer is delivered.
+    pub on_human_input: Option<Box<dyn Fn() + Send>>,
     /// Report ordinary work receipts, in addition to the always-on steer receipts.
     pub input_events: bool,
     /// The session started with `--allow-set-model`: `set_model`, and no other
@@ -449,6 +466,11 @@ impl Reader {
                 return true;
             }
         };
+        if context.human_channel && frame.kind != FrameKind::AttachHello {
+            if let Some(touch) = &context.on_human_input {
+                touch();
+            }
+        }
         let id = frame.id().unwrap_or("").to_string();
         let ack = |status, reason| context.sink.input_ack(&id, status, reason);
         match frame.kind {
@@ -670,7 +692,7 @@ fn model_shape_ok(model: &str) -> bool {
 }
 
 /// chela#609: the commands a `command` frame may name; `process_start.commands` lists them.
-pub const COMMAND_NAMES: [&str; 9] = [
+pub const COMMAND_NAMES: [&str; 11] = [
     "status",
     "bg",
     "skills",
@@ -680,6 +702,8 @@ pub const COMMAND_NAMES: [&str; 9] = [
     "goal",
     "compact",
     "retry",
+    "proactive",
+    "proposals",
 ];
 
 /// chela#609: `args` is one typed line ([`command_args_ok`]). `model` takes nothing or `--list`:
@@ -896,6 +920,7 @@ mod tests {
                 interrupt: interrupt.clone(),
                 demux: demux.clone(),
                 human_channel,
+                on_human_input: None,
                 input_events: false,
                 allow_set_model: false,
                 approvals: Arc::new(super::super::approvals::Approvals::default()),
@@ -1593,17 +1618,76 @@ mod tests {
         for (n, name) in (2..).zip(COMMAND_NAMES) {
             f.reader.handle(command(name, n, name, ""));
         }
-        f.reader.handle(command("list", 11, "model", " --list "));
+        let after_names = 2 + COMMAND_NAMES.len();
         f.reader
-            .handle(command("long", 12, "tasks", &"x".repeat(4096)));
+            .handle(command("list", after_names as u64, "model", " --list "));
+        f.reader.handle(command(
+            "long",
+            after_names as u64 + 1,
+            "tasks",
+            &"x".repeat(4096),
+        ));
         assert!(acks(&f).iter().all(|(_, s, _)| *s == AckStatus::Accepted));
         let queued = f.demux.close_and_drain();
         let ids: Vec<_> = queued.iter().filter_map(|w| w.id()).collect();
         assert_eq!(ids[0], "p1");
-        assert_eq!(ids[1..10], COMMAND_NAMES);
-        assert_eq!(ids[10..], ["list", "long"]);
+        assert_eq!(ids[1..after_names - 1], COMMAND_NAMES);
+        assert_eq!(ids[after_names - 1..], ["list", "long"]);
         assert!(queued[1..].iter().all(|w| w.kind == FrameKind::Command));
         assert_eq!(f.interrupt.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn proactive_commands_are_valid_signed_work() {
+        let mut f = fixture();
+        for (n, name) in [(1, "proactive"), (2, "proposals")] {
+            f.reader.handle(command(name, n, name, ""));
+            assert_eq!(
+                f.demux.pop(false).as_ref().and_then(|frame| frame.id()),
+                Some(name)
+            );
+        }
+    }
+
+    #[test]
+    fn queued_frame_wins_the_same_tick_as_a_wake() {
+        let mut f = fixture();
+        assert!(f.demux.pop(false).is_none());
+        f.reader.handle(work("prompt", "p", 1));
+        assert!(!f.demux.is_idle());
+        assert!(f.demux.pop(false).is_some());
+        assert!(f.demux.is_idle());
+        f.demux.halt();
+        assert!(!f.demux.is_idle());
+    }
+
+    #[test]
+    fn human_activity_is_reported_for_work_and_side_channel_frames() {
+        let mut f = fixture();
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        f.reader.context.on_human_input = Some(Box::new(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }));
+        for (i, kind) in [
+            "prompt",
+            "steer",
+            "command",
+            "approval_answer",
+            "plan_decision",
+            "interrupt",
+            "end",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut frame =
+                serde_json::json!({"type":kind,"epoch":0,"n":i+1,"id":kind,"text":"hi"});
+            frame["name"] = "status".into();
+            frame["args"] = "".into();
+            f.reader.handle(signed(frame));
+            assert_eq!(count.load(Ordering::SeqCst), i + 1, "{kind}");
+        }
     }
 
     /// An unknown name or a wrong shape is `malformed` and never queued. A model name is one
