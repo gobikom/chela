@@ -1187,9 +1187,11 @@ printf '%s\r\n' '```' '```' >> "$RB_TREE/PATCHES.md"; printf '%s\n' "$RB_OLD" >>
 rb_case "a row after a CRLF fence" ok
 # A directory token follows a rename of the directory as a file token follows its file.
 mkdir "$RB_TREE/docs/rb-dir"; seq 7000 7060 > "$RB_TREE/docs/rb-dir/one.txt"; seq 8000 8060 > "$RB_TREE/docs/rb-dir/two.txt"
-RB_TH=$(printf '\340\271\204'); mkdir "$RB_TREE/docs/rb-sl" "$RB_TREE/docs/rb-th"
+RB_TH=$(printf '\340\271\204'); mkdir "$RB_TREE/docs/rb-sl" "$RB_TREE/docs/rb-th" "$RB_TREE/docs/rb-link-dir"
+ln -s .. "$RB_TREE/docs/rb-link-dir/link"
 seq 9000 9060 > "$RB_TREE/docs/rb-sl/s.txt"; seq 9500 9560 > "$RB_TREE/docs/rb-th/$RB_TH.txt"; seq 9700 9760 > "$RB_TREE/docs/rb-th/a\"b.txt"
 printf '%s\n' "| 2026-01-07 | docs/rb-dir | rb folder | rb why |" "| 2026-01-07 | docs/rb-sl/ | rb slash dir | rb why |" \
+  "| 2026-01-07 | docs/rb-link-dir/ | rb slash symlink | rb why |" \
   "| 2026-01-07 | docs/rb-th | rb quoted dir | rb why |" >> "$RB_TREE/PATCHES.md"
 rb_git add -f -A; rb_git commit -q -m dir; rb_git update-ref refs/remotes/origin/main HEAD; RB_DIR=$(rb_git rev-parse HEAD)
 rb_dir() { rb_git reset -q --hard "$RB_DIR"; }
@@ -1197,6 +1199,8 @@ rb_git mv docs/rb-dir docs/rb-moved; rb_drop 'rb folder'
 rb_case "a row that drops a renamed directory" "its file was only renamed: docs/rb-dir is now docs/rb-moved ("
 rb_dir; rb_git mv docs/rb-dir docs/rb-moved; sed_i 's/docs\/rb-dir/docs\/rb-moved/' "$RB_TREE/PATCHES.md"
 rb_case "a row that names the new path of a renamed directory" ok
+rb_dir; rb_git mv docs/rb-dir docs/rb-moved; sed_i 's|docs/rb-dir|docs/rb-moved/|' "$RB_TREE/PATCHES.md"
+rb_case "a plain directory row that adds a slash to the new path" "its file was only renamed: docs/rb-dir is now docs/rb-moved ("
 rb_dir; rb_git mv docs/rb-dir docs/rb-moved;         rb_case "a row that keeps the old path of a renamed directory" ok
 rb_dir; rb_git mv docs/rb-dir/one.txt docs/other-name.txt; rb_git rm -q docs/rb-dir/two.txt; sed_i 's/docs\/rb-dir/docs\/other-name.txt/' "$RB_TREE/PATCHES.md"
 rb_case "a row that names the one file kept from a deleted directory" ok
@@ -1204,12 +1208,21 @@ rb_dir; rb_git mv docs/rb-dir/one.txt docs/other-name.txt; rb_git rm -q docs/rb-
 rb_case "a directory row that adds a slash to the one file kept" "its file was only renamed: docs/rb-dir is now docs/other-name.txt"
 rb_dir; rb_git rm -q -r docs/rb-dir; rb_drop 'rb folder'
 rb_case "a row deleted with its directory" ok
+RB_SL_GONE="$RB_GONE, and its file was already gone (the one edit accepted is removed:docs/rb-sl/ with"
+rb_dir; rb_git mv docs/rb-sl docs/rb-moved
+rb_case "a row with a trailing slash kept after its directory was renamed" ok
 rb_dir; rb_git mv docs/rb-sl docs/rb-moved; rb_drop 'rb slash dir'
-rb_case "a row with a trailing slash that drops a renamed directory" "its file was only renamed: docs/rb-sl is now docs/rb-moved ("
-rb_dir; rb_git mv docs/rb-sl docs/rb-moved; sed_i 's/docs\/rb-sl/docs\/rb-moved/' "$RB_TREE/PATCHES.md"
-rb_case "a row with a trailing slash that names the new directory" ok
+rb_case "a row with a trailing slash that drops a renamed directory" "$RB_SL_GONE"
+rb_dir; rb_git mv docs/rb-sl docs/rb-moved; sed_i 's|docs/rb-sl/|docs/rb-moved/|' "$RB_TREE/PATCHES.md"
+rb_case "a row with a trailing slash edited to the new directory with a slash" "$RB_SL_GONE"
+rb_dir; rb_git mv docs/rb-sl docs/rb-moved; sed_i 's|docs/rb-sl/|docs/rb-moved|' "$RB_TREE/PATCHES.md"
+rb_case "a row with a trailing slash edited to the new directory without a slash" "$RB_SL_GONE"
 rb_dir; rb_git rm -q -r docs/rb-sl; rb_drop 'rb slash dir'
-rb_case "a row with a trailing slash deleted with its directory" ok
+rb_case "a row with a trailing slash deleted with its directory" "$RB_SL_GONE"
+rb_dir; rb_git mv docs/rb-link-dir/link docs/rb-link; rmdir "$RB_TREE/docs/rb-link-dir"
+[ -L "$RB_TREE/docs/rb-link" ] && [ -d "$RB_TREE/docs/rb-link" ] || exit 1
+sed_i 's|docs/rb-link-dir/|docs/rb-link/|' "$RB_TREE/PATCHES.md"
+rb_case "a row with a trailing slash edited to a moved symlink to a directory" "$RB_GONE, and its file was already gone (the one edit accepted is removed:docs/rb-link-dir/ with"
 # Only the destination's spelling needs high-byte quoting with Git's default core.quotePath.
 rb_dir; rb_git mv docs/rb-dir "docs/rb-$RB_TH"; sed_i "s|docs/rb-dir|docs/rb-$RB_TH|" "$RB_TREE/PATCHES.md"
 rb_case "a row that names the non-ASCII destination of an ASCII directory" ok
