@@ -6,8 +6,8 @@
 # substitution in braces is refused. Brace words are capped and paid for before they are built. The text of a heredoc
 # is passed over when the far end of a substitution is looked for and its end word can be matched.
 # The check runs before every bash call inside the policy chain, so it cannot move to an MCP server.
-# Measured with scripts/loc-gate.sh: chela-policy 12745 at the merge base, 13279 before this
-# follow-up, 13291 after it; total 148113 to 148659. Keep the near reading when a heredoc marker
-# has no far end, charge each checked comment line once, and match descriptor path parts exactly.
+# Measured with scripts/loc-gate.sh: chela-policy 12745 at the merge base, 13291 before this
+# follow-up, 13315 after it; total 148113 to 148683. A far end only counts past the near end;
+# the far search still refuses on work or nesting exhaustion.
 [budgets]
-chela-policy = 546
+chela-policy = 570

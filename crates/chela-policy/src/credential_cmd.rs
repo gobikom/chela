@@ -7,6 +7,8 @@
 //! payloads, variable indirection and script files are out of scope (L2/L3 cover them).
 //! A refusal is the soft `credential-command.<class>`; the model gets no command text back.
 
+use std::cell::Cell;
+
 use serde_json::Value;
 
 use crate::{
@@ -992,17 +994,18 @@ impl<'a> Lexer<'a> {
         } else {
             let dollar = self.c[self.i] == '$';
             // chela#545: bash 3.2 ends the text at a `)` inside `${..}`, the other shells do not.
-            let end = |whole| matching(self.c, self.i + 2, ('(', ')'), whole, 0);
-            let near = end(false).ok_or(LexError)?;
-            let far = end(true);
+            let from = self.i + 2;
+            let pair = ('(', ')');
+            let near = matching(self.c, from, pair, false, 0).ok_or(LexError)?;
+            let too_deep = Cell::new(false);
+            let far = matching_inner(self.c, from, pair, true, 0, &too_deep);
             // It may be far past the near one, again and again.
             spend(far.unwrap_or(self.c.len()) - self.i)?;
             let close = if fifth_reading() {
-                match far {
-                    Some(end) => end,
-                    None if self.c[self.i + 2..near].windows(2).any(|s| s == ['<', '<']) => near,
-                    None => return Err(LexError),
+                if too_deep.get() {
+                    return Err(LexError);
                 }
+                far.filter(|&end| end > near).unwrap_or(near)
             } else {
                 near
             };
@@ -1368,7 +1371,20 @@ fn heredoc_end_word(c: &[char], mut k: usize) -> Option<(Vec<char>, usize)> {
 /// with `whole` any `$(..)` and `${..}` too (at worst the answer is then too far on).
 /// Nested `$(` recursion is capped at `MAX_DEPTH`: past it there is no answer (unparsable).
 fn matching(c: &[char], from: usize, pair: (char, char), whole: bool, nest: u8) -> Option<usize> {
+    matching_inner(c, from, pair, whole, nest, &Cell::new(false))
+}
+
+// Keep depth exhaustion local to the search: the lexer's shift lookahead also calls `matching`.
+fn matching_inner(
+    c: &[char],
+    from: usize,
+    pair: (char, char),
+    whole: bool,
+    nest: u8,
+    too_deep: &Cell<bool>,
+) -> Option<usize> {
     if nest > MAX_DEPTH {
+        too_deep.set(true);
         return None;
     }
     let mut depth = 1usize;
@@ -1419,7 +1435,7 @@ fn matching(c: &[char], from: usize, pair: (char, char), whole: bool, nest: u8) 
             }
             '\\' => k += 1,
             '\'' => k = (k + 1..c.len()).find(|&j| c[j] == '\'')?,
-            '"' => k = quoted_end(c, k + 1, '"', whole, nest)?,
+            '"' => k = quoted_end(c, k + 1, '"', whole, nest, too_deep)?,
             '`' => k = (k + 1..c.len()).find(|&j| c[j] == '`' && c[j - 1] != '\\')?,
             '$' if whole && matches!(c.get(k + 1), Some('(' | '{')) => {
                 let inner = if c[k + 1] == '(' {
@@ -1427,7 +1443,7 @@ fn matching(c: &[char], from: usize, pair: (char, char), whole: bool, nest: u8) 
                 } else {
                     ('{', '}')
                 };
-                k = matching(c, k + 2, inner, whole, nest + 1)?
+                k = matching_inner(c, k + 2, inner, whole, nest + 1, too_deep)?
             }
             x if x == pair.0 => depth += 1,
             x if x == pair.1 => {
@@ -1475,18 +1491,28 @@ fn past_bodies(c: &[char], k: usize, docs: Vec<(Vec<char>, bool)>) -> Option<usi
 
 /// Index of the `close` of the text in double quotes from `k` on. With `whole` the text of a
 /// `${..}` in it is passed over too, in the [`fifth_reading`]: there `"` quotes and `'` does not.
-fn quoted_end(c: &[char], mut k: usize, close: char, whole: bool, nest: u8) -> Option<usize> {
+fn quoted_end(
+    c: &[char],
+    mut k: usize,
+    close: char,
+    whole: bool,
+    nest: u8,
+    too_deep: &Cell<bool>,
+) -> Option<usize> {
     if nest > MAX_DEPTH {
+        too_deep.set(true);
         return None;
     }
     while *c.get(k)? != close {
         match (c[k], c.get(k + 1)) {
             ('\\', _) => k += 1,
-            ('$', Some('(')) => k = matching(c, k + 2, ('(', ')'), whole, nest + 1)?,
-            ('$', Some('{')) if whole && fifth_reading() => {
-                k = quoted_end(c, k + 2, '}', whole, nest + 1)?
+            ('$', Some('(')) => {
+                k = matching_inner(c, k + 2, ('(', ')'), whole, nest + 1, too_deep)?
             }
-            ('"', _) => k = quoted_end(c, k + 1, '"', whole, nest + 1)?,
+            ('$', Some('{')) if whole && fifth_reading() => {
+                k = quoted_end(c, k + 2, '}', whole, nest + 1, too_deep)?
+            }
+            ('"', _) => k = quoted_end(c, k + 1, '"', whole, nest + 1, too_deep)?,
             _ => {}
         }
         k += 1;
@@ -12524,8 +12550,14 @@ mod tests {
     }
 
     #[test]
-    fn r545_heredoc_without_a_far_end_keeps_the_near_reading() {
+    fn r545_substitution_uses_the_near_end_unless_the_far_end_is_later() {
         allowed(&[
+            "git commit -m \"$(cat <<EOF\nDocs: opening (continued \\\nEOF\n) and more documentation\nEOF\n)\"",
+            "gh pr create --body \"$(cat <<EOF\nDocs: opening (continued \\\nEOF\n) and more documentation\nEOF\n)\"",
+            "git commit -m \"$(printf '%s' 'docs: update examples' # document the ${ form\n)\"",
+            "gh pr create --body \"$(printf '%s' 'Update examples' # document the ${ form\n)\"",
+            "cargo build --package \"$(printf '%s' chela-policy # builds the ${NAME example\n)\"",
+            "cargo test -- \"$(printf '%s' unit # use ${NAME as a literal prefix\n)\"",
             "git commit -m \"$(cat <<\"$END\"\nDocs: the ${ form\n$END\n)\"",
             "gh pr create --body \"$(cat <<$'END'\nDocs: the ${ form\nEND\n)\"",
             "git commit -m \"$(cat <<\"$END\"\ndocs: explain ${NAME\n$END\n)\"",
@@ -12533,8 +12565,9 @@ mod tests {
             "git commit -m \"$(cat <<$END\ndocs: explain ${NAME\n$END\n)\"",
             "git commit -m \"$(cat <<$'END'\ndocs: explain ${NAME\nEND\n)\"",
             "git commit -m \"$(cat <<'E' # note ${NAME\ndocs: update the build guide\nE\n)\"",
+            "echo \"$(echo ${x)\"",
         ]);
-        // A delimiter prefix followed by a parenthesis can still give a definite far end.
+        // Known limit: an end word followed by `)` in the body can be mistaken for a close.
         denied(
             UNPARSABLE,
             &[
@@ -12546,7 +12579,52 @@ mod tests {
             ENV_DUMP,
             &["echo \"$(cat <<'E'\nnotes\nE\necho ${x%)}; env)\""],
         );
-        denied(UNPARSABLE, &["echo \"$(echo ${x)\""]);
+    }
+
+    #[test]
+    fn r545_a_far_search_that_exhausts_work_refuses() {
+        let command = "echo \"$(cat <<'e'\nnotes\ne\n)\"";
+        allowed(&[command]);
+        let text: Vec<_> = command.chars().collect();
+        let open = "echo \"$(".len();
+        READING.set((4, None));
+        WORK.set(MAX_WORK - WORK_STEP);
+        assert!(matching(&text, open, ('(', ')'), false, 0).is_some());
+        assert_eq!(matching(&text, open, ('(', ')'), true, 0), None);
+        assert_eq!(WORK.get(), MAX_WORK + "notes\n".len());
+
+        // Leave the same budget at the start of the search, after paying for lexing.
+        WORK.set(MAX_WORK - 2 * WORK_STEP - text.len());
+        assert_eq!(read_once(command, command), Some(UNPARSABLE));
+        assert_eq!(
+            WORK.get(),
+            MAX_WORK + "notes\n".len() + text.len() - (open - 2) + WORK_STEP
+        );
+    }
+
+    #[test]
+    fn r545_a_far_search_that_exhausts_nesting_refuses() {
+        for quote in ["", "\""] {
+            let opens = "${x:-".repeat(usize::from(MAX_DEPTH) + 1);
+            let command = format!("echo $({quote}{opens}text{quote})");
+            let text: Vec<_> = command.chars().collect();
+            let from = "echo $(".len();
+            assert_eq!(
+                matching(&text, from, ('(', ')'), false, 0),
+                Some(text.len() - 1)
+            );
+
+            READING.set((4, None));
+            WORK.set(0);
+            let too_deep = Cell::new(false);
+            assert_eq!(
+                matching_inner(&text, from, ('(', ')'), true, 0, &too_deep),
+                None
+            );
+            assert!(too_deep.get());
+            assert_eq!(read_once(&command, &command), Some(UNPARSABLE));
+            assert!(WORK.get() < MAX_WORK);
+        }
     }
 
     #[test]
