@@ -197,7 +197,7 @@ thread_local! {
     static MATCHER_PASSES: Cell<usize> = const { Cell::new(0) };
     /// Cover ranges [`SecretRedactor::opener_hid`] sorted or merged.
     static COVER_STEPS: Cell<usize> = const { Cell::new(0) };
-    /// Merged ranges [`SecretRedactor::opener_hid`] looked at to place its kept spans.
+    /// Ranges or fold joints examined by a lookup.
     static LOOKUP_STEPS: Cell<usize> = const { Cell::new(0) };
     /// Bytes asked of the allocator: a copy made for each item shows here, wherever it is
     /// written.
@@ -666,8 +666,12 @@ impl FoldScan {
             if kept {
                 f.text.push_str(&text[i..i + len]);
                 f.at.extend(i..i + len);
-            } else if joint && f.joints.last() != Some(&f.text.len()) {
-                f.joints.push(f.text.len());
+            } else if joint {
+                #[cfg(test)]
+                LOOKUP_STEPS.set(LOOKUP_STEPS.get() + 1);
+                if f.joints.last() != Some(&f.text.len()) {
+                    f.joints.push(f.text.len());
+                }
             }
             i += len;
         }
@@ -1172,8 +1176,16 @@ impl SecretRedactor {
                 // `ghp_<36>\0`): `token: ghp_<16>` + ZWSP cuts the `token:` match there, never the
                 // token's own shape. Found once on `text`, so the cut is one lookup a joint.
                 for mut span in pattern_spans(&f.text) {
-                    let lo = f.joints.partition_point(|j| *j <= span.range.start);
-                    let hi = f.joints.partition_point(|j| *j < span.range.end);
+                    let lo = f.joints.partition_point(|j| {
+                        #[cfg(test)]
+                        LOOKUP_STEPS.set(LOOKUP_STEPS.get() + 1);
+                        *j <= span.range.start
+                    });
+                    let hi = f.joints.partition_point(|j| {
+                        #[cfg(test)]
+                        LOOKUP_STEPS.set(LOOKUP_STEPS.get() + 1);
+                        *j < span.range.end
+                    });
                     if lo < hi {
                         let whole = whole.get_or_insert_with(|| {
                             let found = match found {
@@ -4499,6 +4511,7 @@ mod tests {
         read: usize,
         stream_read: usize,
         tries: usize,
+        lookups: usize,
     }
 
     /// `run` with a cold opener memo, so that a second run counts what the first did.
@@ -4511,6 +4524,7 @@ mod tests {
             &FOLD_READ,
             &STREAM_READ,
             &HOLD_TRIES,
+            &LOOKUP_STEPS,
         ] {
             count.set(0);
         }
@@ -4521,6 +4535,7 @@ mod tests {
             read: FOLD_READ.get(),
             stream_read: STREAM_READ.get(),
             tries: HOLD_TRIES.get(),
+            lookups: LOOKUP_STEPS.get(),
         }
     }
 
@@ -4635,8 +4650,11 @@ mod tests {
     /// tokens split by NULs costs a bounded amount (821b1cd0 re-ran the matcher up to 64
     /// times a span: ~360x main's rules). chela#545: counted, not timed: the matcher passes
     /// do not grow with the spans, and 4x the text reads and allocates under 6x the bytes.
+    /// Each input span also has a budget for the joint insert checks and the two bisections.
     #[test]
     fn fold_cut_work_is_bounded() {
+        // Allow for repeated folds in each sink as well as both bisections per cut.
+        const LOOKUPS_PER_SPAN: usize = 256;
         let r = SecretRedactor::new(&HashMap::new());
         let unit = format!("ghp_{} ", "A\0".repeat(24));
         for (name, sink) in [
@@ -4647,11 +4665,20 @@ mod tests {
             ("display_safe", &|t: &str| r.display_safe(t)),
         ] {
             let work = |size: usize| {
-                let text = unit.repeat(size / unit.len());
+                // One credential span per unit, before the sinks' separate fold passes.
+                let spans = size / unit.len();
+                let text = unit.repeat(spans);
                 let run = || {
                     std::hint::black_box(sink(&text));
                 };
-                against(run, run, |bytes| bytes.saturating_add(1)).0
+                let work = against(run, run, |bytes| bytes.saturating_add(1)).0;
+                let limit = spans * LOOKUPS_PER_SPAN;
+                assert!(
+                    (spans..=limit).contains(&work.lookups),
+                    "{name} at {size} bytes: {} lookup steps for {spans} spans (expected {spans}..={limit})",
+                    work.lookups
+                );
+                work
             };
             // The small size is checked first: a matcher pass a cut fails before the large run.
             let small = work(8 * 1024);
@@ -4811,9 +4838,9 @@ mod tests {
     fn known_value_holds_cost_what_main_s_do() {
         let mut failed = Vec::new();
         for (name, count, len, delta, size) in [
-            ("20 values/4", 20, 48, 4, 5_000),
-            ("5 x 3000/16", 5, 3000, 16, 16_000),
-            ("100 values/1", 100, 48, 1, 4_000),
+            ("20 values/4", 20, 48, 4, 1_000),
+            ("5 x 3000/16", 5, 3000, 16, 4_000),
+            ("100 values/1", 100, 48, 1, 1_000),
         ] {
             let r = SecretRedactor::new(&sk_values(count, len));
             let text = listing(size);
