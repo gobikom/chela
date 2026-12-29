@@ -16780,6 +16780,21 @@ mod tests {
     }
 
     #[test]
+    fn error_withholding_checks_both_final_texts() {
+        let vendor = format!("ghp_K7[31m{}", "q9".repeat(14));
+        let raw = format!("[REDACTED:note\u{200d} {vendor}]");
+        let mark = "[REDACTED:unaligned]";
+        // Only the event keeps the joiner, so only one sink sees a genuine marker each time.
+        for label in [format!("note {vendor}"), format!("note\u{200d} {vendor}")] {
+            let r = super::Redactor::new(&[(label, "Qa7UnrelatedValue".into())].into());
+            assert_eq!(
+                super::error_texts(&raw, "turn_error", Some(&r)),
+                [mark, "✗ [turn_error] [REDACTED:unaligned]"]
+            );
+        }
+    }
+
+    #[test]
     fn error_withholding_keeps_the_redacted_prefix() {
         let code = "turn_error";
         let (known, _) = redacting_stream_observer(&[("K", code)], None);

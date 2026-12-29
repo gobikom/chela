@@ -155,7 +155,8 @@ In session events, a final assistant message, tool result, or paired error text 
 replaced with one redaction marker when ordinary redaction would still show a credential
 split by hidden characters. Streaming previews keep ordinary redaction; use the final message
 as the transcript. Session approval text has the same check, but `/tasks` uses the same
-approval check as standalone `chela tasks`.
+approval check as standalone `chela tasks`. Whole-text withholding is off when
+`CHELA_SUBAGENT` is set.
 
 ## Live agent progress and milestones (`agent_progress`, `milestones`, `CHELA_AGENT_PROGRESS`, `CHELA_MILESTONES`)
 

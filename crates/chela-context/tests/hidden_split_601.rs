@@ -39,6 +39,39 @@ fn display_sinks_only_withhold_in_scope() {
 }
 
 #[test]
+fn whole_text_checks_bracketed_prose() {
+    let vendor = format!("ghp_K7[31m{}", "q9".repeat(14));
+    let cases = [
+        ("[REDACTED:note {value}]", vendor.as_str()),
+        ("[REDACTED:note {value}]", "Qa7Synthetic[31mBlueCedar7174"),
+        (r#"["[REDACTED:note {value}"]"#, vendor.as_str()),
+    ];
+    let r = SecretRedactor::new(&[("K".into(), "Qa7SyntheticBlueCedar7174".into())].into());
+    let shown = cases.map(|(template, value)| {
+        let text = template.replace("{value}", value);
+        [
+            SecretRedactor::redact_for_display,
+            SecretRedactor::redact_for_display_json,
+        ]
+        .map(|sink| {
+            assert_eq!(sink(&r, &text), text);
+            whole_text(|| sink(&r, &text))
+        })
+    });
+    assert_eq!(shown, [["[REDACTED:unaligned]"; 2]; 3]);
+}
+
+#[test]
+fn whole_text_skips_registered_masks() {
+    let r = SecretRedactor::new(&[("K".into(), "Qa7SyntheticBlueCedar7174".into())].into());
+    let text = r"before Qa7Synthetic\u200bBlueCedar7174 after";
+    assert_eq!(
+        whole_text(|| r.redact_for_display_json(text)),
+        "before [REDACTED:K] after"
+    );
+}
+
+#[test]
 fn consecutive_sinks_keep_the_scope() {
     let split = format!("ghp_{}[1;31m{}", "K7".repeat(4), "q9".repeat(14));
     whole_text(|| {

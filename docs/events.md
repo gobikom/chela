@@ -63,12 +63,14 @@ they typed, can appear. Example (shortened):
 ```
 
 Whole-text withholding is off when `CHELA_SUBAGENT` is set. Otherwise, if ordinary redaction
-may still show a credential split by hidden characters, it can replace the final `message.text`,
-`tool_result.output`, or the paired error text with `[REDACTED:unaligned]` (chela#601). An error
-can be withheld even if shortening removed the credential. A withheld tool result is plain
-text, not the tool's usual JSON. The final `message` supersedes its `message_delta` previews,
-which keep their ordinary redaction. The same rule applies to approval display text: a withheld
-action is refused, while a withheld reason shows a marker in `reason_display`.
+may still show a registered value or vendor-prefix token split by hidden characters, it can
+replace the final `message.text`, `tool_result.output`, or the paired error text with
+`[REDACTED:unaligned]` (chela#601). The text error line keeps its `✗ [<code>] ` prefix and
+replaces only the message. An error can be withheld even if shortening removed the credential.
+A withheld tool result is plain text, not the tool's usual JSON. The final `message` supersedes
+its `message_delta` previews, which keep their ordinary redaction. The same rule applies to
+approval display text: a withheld action is refused, while a withheld reason shows a marker in
+`reason_display`.
 
 Tail a log human-readably with `jq`:
 

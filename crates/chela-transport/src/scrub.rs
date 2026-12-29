@@ -3634,7 +3634,7 @@ fn password_spans(text: &str, opaque: impl Fn(usize) -> bool) -> (Vec<Span>, usi
 /// the result. Nothing new ever changes the text main's rules read.
 #[must_use]
 pub fn scrub_one_line(text: &str) -> String {
-    withhold_split(text, &scrub_line, &|_, _| Vec::new())
+    withhold_split(text, &scrub_line, &|_, _| Vec::new(), &|_| false)
 }
 
 /// [`scrub_one_line`] before [`withhold_split`].
@@ -3737,8 +3737,8 @@ fn joiner_split_spans(text: &str) -> Vec<Span> {
         .collect()
 }
 
-/// Terminal sequences and invisible characters spelled as escapes. A string body stops at
-/// whatever can open the next one, so the scan stays linear.
+/// Terminal sequences and invisible forms, including raw C1 controls, terminal tails without
+/// ESC, and HTML entities. A string body stops at the next opener to keep the scan linear.
 const HIDDEN: &str = r"\x1b(?i:[\]PX^_])[^\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c})|(?i:\\+(?:u001b|x1b|033|e)[\]PX^_])[^\\\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c}|(?i:\\+(?:u0007|x07|007|a|(?:u001b|x1b|033|e)\\+)))|(?:\x1b|(?i:\\+(?:u001b|x1b|033|e)))(?:\[[0-?]*[ -/]*[@-~]|[ -/]*[0-~])|\x{9b}[0-?]*[ -/]*[@-~]|[\x{90}\x{98}\x{9d}-\x{9f}][^\x07\x1b\x{90}\x{98}\x{9c}-\x{9f}]*(?:\x07|\x1b\\|\x{9c})|\[(?:[0-9;?]+[A-Za-z]|[mK])|(?i:\\+(?:u00|x)(?:0[0-8bcef]|1[0-9a-f]|7f|ad)|\\+u(?:00[89][0-9a-f]|200[b-f]|202[013-5789a-f]|206[0-9a-f]|03[0-6][0-9a-f]|180[b-f]|3164|fe0[0-9a-f]|feff)|&(?:zwn?j|shy);)";
 
 /// Display patterns with a vendor opener; JWTs and generic credential shapes stay out.
@@ -3797,7 +3797,12 @@ pub type FindKnown<'a> = &'a dyn Fn(&str, &[usize]) -> Vec<Span>;
 /// that differently and show what it hides now. `key=value` and bearer shapes do not count, so
 /// ordinary text is not lost to a guess.
 #[must_use]
-pub fn withhold_split(text: &str, sink: &dyn Fn(&str) -> String, known: FindKnown<'_>) -> String {
+pub fn withhold_split(
+    text: &str,
+    sink: &dyn Fn(&str) -> String,
+    known: FindKnown<'_>,
+    known_label: &dyn Fn(&str) -> bool,
+) -> String {
     if !WITHHOLDS.with(std::cell::Cell::get) {
         return sink(text);
     }
@@ -3819,7 +3824,7 @@ pub fn withhold_split(text: &str, sink: &dyn Fn(&str) -> String, known: FindKnow
     ];
     views.retain(|(view, _)| view.len() < text.len());
     views.dedup();
-    if split_shows(text, &out, &views, known, hidden) {
+    if split_shows(text, &out, &views, known, known_label, hidden) {
         "[REDACTED:unaligned]".into()
     } else {
         out
@@ -3831,9 +3836,11 @@ fn split_shows(
     out: &str,
     views: &[(String, Vec<usize>)],
     known: FindKnown<'_>,
+    known_label: &dyn Fn(&str) -> bool,
     hidden: &Regex,
 ) -> bool {
     let mut values: Vec<Span> = views.iter().flat_map(|(v, at)| known(v, at)).collect();
+    // HIDDEN's escaped C0 range also matches both bare ESC spellings.
     values.retain(|s| {
         s.range.end <= text.len()
             && bare(&text[s.range.clone()], Some(hidden)).0.len() < s.range.len()
@@ -3872,7 +3879,11 @@ fn split_shows(
         })
     };
     let mut from = 0;
-    for mark in markers {
+    // Alignment treats bracketed prose as a marker too; only skip labels we write.
+    for mark in markers
+        .into_iter()
+        .filter(|m| genuine_marker_len(&out[m.clone()], known_label).is_some())
+    {
         if visible(from..mark.start) {
             return true;
         }
@@ -6514,12 +6525,15 @@ mod tests {
         ] {
             assert!(hidden.is_match(s), "{s}");
         }
+        for s in [r"\x1b", r"\u001b"] {
+            assert_eq!(hidden.find(s).unwrap().as_str(), s);
+        }
     }
 
     #[test]
     fn whole_text_respects_vendor_placeholders_and_boundaries() {
         let apply = |source: &str, shown: &str| {
-            whole_text(|| withhold_split(source, &|_| shown.into(), &|_, _| vec![]))
+            whole_text(|| withhold_split(source, &|_| shown.into(), &|_, _| vec![], &|_| false))
         };
         for source in [
             format!("{}[31m{}", "ghp_", "x".repeat(24)),
@@ -6548,7 +6562,15 @@ mod tests {
         assert_eq!(apply(&source, &source), "[REDACTED:unaligned]");
         let source = format!("{}[31m{}", "ghp_K7", "q9".repeat(20));
         assert_eq!(apply(&source, "ghp_K7[REDACTED:K]"), "[REDACTED:unaligned]");
-        assert_eq!(apply(&source, "[REDACTED:K]"), "[REDACTED:K]");
+        assert_eq!(
+            apply(&source, "[REDACTED:github-token]"),
+            "[REDACTED:github-token]"
+        );
+        let prose = "task-abcd[31mefghijklmnopqrstuv";
+        assert_eq!(apply(prose, prose), prose);
+        let source = format!("{source}_");
+        let shown = "[REDACTED:github-token]_";
+        assert_eq!(apply(&source, shown), shown);
     }
 
     #[test]
@@ -6560,7 +6582,9 @@ mod tests {
             let shown = format!("{prefix}[REDACTED:K]");
             let start = Instant::now();
             assert_eq!(
-                whole_text(|| withhold_split(&source, &|_| shown.clone(), &|_, _| vec![])),
+                whole_text(
+                    || withhold_split(&source, &|_| shown.clone(), &|_, _| vec![], &|_| false)
+                ),
                 "[REDACTED:unaligned]"
             );
             start.elapsed()
