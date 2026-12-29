@@ -2918,7 +2918,14 @@ pub(crate) const LEDGER_TRIGGERS: [(&str, &str); 9] = [
     (
         "ledger_tasks_terminal_final",
         "CREATE TRIGGER ledger_tasks_terminal_final BEFORE UPDATE ON ledger_tasks
-WHEN OLD.status IN ('done','failed','cancelled')
+WHEN OLD.status IN ('done','failed','cancelled') AND NOT (
+    OLD.status IN ('failed','cancelled') AND NEW.status = 'queued' AND NEW.attempt = 0
+    AND NEW.reason IS NULL AND NEW.result_json IS NULL AND NEW.terminal_ms IS NULL
+    AND NEW.lease_token IS NULL AND NEW.lease_owner IS NULL AND NEW.lease_expires_ms IS NULL
+    AND NEW.id = OLD.id AND NEW.cwd = OLD.cwd AND NEW.queue = OLD.queue
+    AND NEW.dedupe_key IS OLD.dedupe_key AND NEW.batch_id IS OLD.batch_id
+    AND NEW.spec_json = OLD.spec_json AND NEW.max_attempts = OLD.max_attempts
+    AND NEW.created_ms = OLD.created_ms)
 BEGIN SELECT RAISE(ABORT, 'ledger: terminal task is final (update)'); END",
     ),
     (
