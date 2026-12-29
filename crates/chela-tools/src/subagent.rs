@@ -2861,23 +2861,18 @@ enum Wait {
 #[cfg(target_os = "macos")]
 pub const PARENT_PID_ENV: &str = "CHELA_SUBAGENT_PARENT_PID";
 
-/// Removes the parent-watch variable before any other thread starts.
+/// Arm the parent watch before parsing. Call before starting any other thread.
 #[cfg(target_os = "macos")]
-pub fn take_parent_pid() -> Result<Option<libc::pid_t>, String> {
+pub fn watch_parent_from_env() -> Result<(), String> {
     let Some(raw) = std::env::var_os(PARENT_PID_ENV) else {
-        return Ok(None);
+        return Ok(());
     };
     std::env::remove_var(PARENT_PID_ENV);
-    raw.to_str()
+    let parent = raw
+        .to_str()
         .and_then(|s| s.parse::<libc::pid_t>().ok())
         .filter(|pid| *pid > 1)
-        .map(Some)
-        .ok_or_else(|| format!("{PARENT_PID_ENV} is not a process id: {raw:?}"))
-}
-
-/// chela#1008: arm the macOS parent-exit watch after fd cleanup and signal blocking.
-#[cfg(target_os = "macos")]
-pub fn watch_parent(parent: libc::pid_t) -> Result<(), String> {
+        .ok_or_else(|| format!("{PARENT_PID_ENV} is not a process id: {raw:?}"))?;
     // SAFETY: kqueue takes no arguments.
     let kq = unsafe { libc::kqueue() };
     if kq < 0 {
@@ -2901,7 +2896,17 @@ pub fn watch_parent(parent: libc::pid_t) -> Result<(), String> {
     if unsafe { libc::getppid() } != parent {
         die_with_group();
     }
-    std::thread::Builder::new()
+    // SAFETY: sets a mask on this thread; its new watcher inherits it.
+    let old = unsafe {
+        let (mut all, mut old) = (std::mem::zeroed(), std::mem::zeroed());
+        libc::sigfillset(&mut all);
+        let rc = libc::pthread_sigmask(libc::SIG_BLOCK, &all, &mut old);
+        if rc != 0 {
+            return Err(std::io::Error::from_raw_os_error(rc).to_string());
+        }
+        old
+    };
+    let watch = std::thread::Builder::new()
         .name("parent-watch".into())
         .spawn(move || loop {
             // SAFETY: as above; one zeroed slot for the event.
@@ -2912,9 +2917,12 @@ pub fn watch_parent(parent: libc::pid_t) -> Result<(), String> {
                 continue;
             }
             die_with_group(); // the parent exited, or the watch broke: fail closed
-        })
-        .map_err(|e| format!("parent-watch thread: {e}"))?;
-    Ok(())
+        });
+    // SAFETY: the successful mask change initialized `old`.
+    unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut()) };
+    watch
+        .map(drop)
+        .map_err(|e| format!("parent-watch thread: {e}"))
 }
 
 #[cfg(target_os = "macos")]

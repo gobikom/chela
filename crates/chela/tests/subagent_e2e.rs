@@ -795,8 +795,9 @@ impl SignalRun {
         let command = format!(
             "{trap}echo $$ > ready; while [ ! -f release ]; do sleep 0.05; done; echo ran > late"
         );
-        let background = mode == "background";
-        let session = mode == "session" || background;
+        let background = matches!(mode, "background" | "one-shot-background");
+        let session = matches!(mode, "session" | "background");
+        let one_shot_background = mode == "one-shot-background";
         let terminal = tool_call_sse(tool, &json!({"command": command, "description": "probe"}));
         let agent = tool_call_sse(
             "agent",
@@ -805,14 +806,22 @@ impl SignalRun {
         let hold = background || tool == "monitor_start";
         let url = signal_mock(move |body| {
             if !body.contains(r#""type":"tool_result""#) {
-                return if session && body.contains(r#""name":"agent""#) {
+                return if (session || one_shot_background) && body.contains(r#""name":"agent""#) {
                     agent.clone()
                 } else {
                     terminal.clone()
                 };
             }
             if hold {
-                let _ = wait(25, || work.join("release").exists().then_some(()));
+                let gate = if one_shot_background {
+                    "finish-parent"
+                } else {
+                    "release"
+                };
+                let _ = wait(25, || work.join(gate).exists().then_some(()));
+            }
+            if one_shot_background {
+                return tool_call_sse_as("finish", "done", &json!({"summary": "done"}));
             }
             text_sse("done")
         });
@@ -871,6 +880,10 @@ impl SignalRun {
         let path = self.root.path().join(file);
         // Only the start is allowed to be slow: a loaded machine needs many seconds for it.
         let pid = wait(60, || {
+            assert!(
+                self.child.try_wait().unwrap().is_none(),
+                "chela exited before command startup"
+            );
             std::fs::read_to_string(&path).ok()?.trim().parse().ok()
         })
         .expect("command never started");
@@ -922,6 +935,25 @@ impl Drop for SignalRun {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn stop_commands_when_parent_turn_ends() {
+    for signal in [None, Some(libc::SIGTERM)] {
+        let mut run = SignalRun::start("one-shot-background", "bash", true, None);
+        let start = std::time::Instant::now();
+        if let Some(sig) = signal {
+            run.signal(sig);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        std::fs::write(run.root.path().join("work/finish-parent"), "").unwrap();
+        let status = run.exit(5);
+        assert_eq!(status.signal(), signal);
+        assert!(signal.is_some() || status.success());
+        assert!(start.elapsed() < Duration::from_millis(2500));
+        assert!(!run.running());
+        run.pgid = None;
     }
 }
 

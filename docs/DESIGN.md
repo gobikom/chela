@@ -1405,8 +1405,12 @@ resume(session_id) -> session                           # reattach from SQLite s
   including monitors. Other tools finish before `turn_end {stop_reason: interrupted}`;
   `interrupt_pending {tool}` reports the wait (MCP has a request timeout; a blocked syscall
   has no bound). `await_reply` checks the token on each ~100 ms poll instead.
+- **One-shot signals:** TERM, INT, HUP and QUIT sweep tracked groups before exiting by the signal.
+  A process's own thread can still reap an unowned group leader while the sweep holds its group number.
   A nested `chela -p` started by a command gets the same signal grace as the outer one-shot,
   so a TERM-ignoring command inside it can outlive both.
+  In a one-shot run the `claude` CLI has no controlling terminal (`/dev/tty` does not open).
+- **Forced framed exit:** A second TERM still kills tracked groups immediately.
 - **Approval/policy events:** `approval_request` surfaces 3-tier classification
   (auto_allow / require_approval / forbidden) to the caller; pool can auto-answer per
   agent config or escalate to นุด.

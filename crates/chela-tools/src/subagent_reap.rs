@@ -25,7 +25,7 @@ use chela_kernel::capability::{ReapReserve, SpawnedChild};
 use chela_kernel::interrupt::TERM_GRACE;
 use chela_policy::process_registry::SweepTarget;
 #[cfg(unix)]
-use chela_policy::process_registry::{seam, signal};
+use chela_policy::process_registry::{group_state, seam, signal, GroupState};
 
 #[cfg(unix)]
 use super::POLL;
@@ -465,12 +465,11 @@ impl ReapOwner {
         }
     }
 
-    /// Sends `sig` to the group while the leader is unreaped; `Ok` also when nothing was
-    /// sent. Errors: the errno of an undelivered signal.
+    /// Sends `sig` while the leader still pins the group; ESRCH if already reaped.
     #[cfg(unix)]
     fn signal_live(&self, sig: libc::c_int) -> Result<(), i32> {
         let Ok(_inner) = self.live() else {
-            return Ok(());
+            return Err(libc::ESRCH);
         };
         if signal(self.pgid, sig) {
             Ok(())
@@ -622,20 +621,27 @@ impl SweepTarget for ReapOwner {
 
     /// Whether the sweep is finished with this group. It never reaps a leader that left
     /// members behind: a leader that has exited but is still unreaped (a zombie pins the
-    /// pgid) gets the group SIGKILL first, and only then is reaped, so a descendant that
-    /// ignored the group SIGTERM is killed too and no signal follows the reap. A leader
+    /// pgid) gets the group SIGKILL first. Reap only after the group is gone. A leader
     /// still running is not gone: the sweep escalates to `sweep_kill` after its grace.
     fn sweep_gone(&self) -> bool {
         #[cfg(unix)]
-        if self.live().is_ok() {
+        let status = {
+            let Ok(mut inner) = self.live() else {
+                return true;
+            };
             if !matches!(self.peek_leader(), Peek::Exited) {
                 return false;
             }
-            // Errors are not reported here: EPERM is what macOS answers for a group whose
-            // only member is the zombie leader.
-            let _ = self.signal_live(libc::SIGKILL);
-        }
-        match self.try_reap() {
+            // Keep the leader pinned until its last descendant dies.
+            if group_state(self.pgid) != GroupState::Gone {
+                signal(self.pgid, libc::SIGKILL);
+                return false;
+            }
+            inner.reap_step()
+        };
+        #[cfg(not(unix))]
+        let status = self.try_reap();
+        match status {
             Ok(status) => status.is_some(),
             Err(error) => is_echild(&error),
         }
@@ -1152,6 +1158,8 @@ mod tests {
         let (owner, group, pgid) = owned("exit 0");
         assert!(owner.reap_within(Duration::from_secs(5)).expect("reap"));
         assert!(matches!(owner.state(), LeaderState::Reaped(_)));
+        assert_eq!(owner.sweep_term(), Err(libc::ESRCH));
+        assert_eq!(owner.sweep_kill(), Err(libc::ESRCH));
         assert!(terminate_group_for_tests(pgid, Duration::from_millis(200)).is_empty());
         assert!(
             recorded_signals_for_tests(pgid).is_empty(),

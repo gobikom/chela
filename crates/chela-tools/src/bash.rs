@@ -2064,21 +2064,34 @@ fn warn_old_supervised_git(
     let dirs: Vec<_> = env::split_paths(path).collect();
     let dirs: Vec<_> = dirs.iter().filter_map(|dir| dir.to_str()).collect();
     let git = crate::sandbox::trusted_binary_resolved("git", &dirs, Some(cwd));
+    let key = format!("{git:?} {developer_dir:?}");
     if !WARNED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .insert(format!("{git:?} {developer_dir:?}"))
+        .insert(key.clone())
     {
         return;
     }
-    let version = git.as_ref().ok().and_then(|git| {
-        let out = crate::sandbox::host_command(git)
+    let out = git.as_ref().ok().and_then(|git| {
+        crate::sandbox::host_command(git)
             .envs(developer_dir.map(|dir| ("DEVELOPER_DIR", dir)))
             .arg("--version")
             .output()
-            .ok()?;
-        parse_git_version(&out.stdout).filter(|_| out.status.success())
+            .ok()
     });
+    if out
+        .as_ref()
+        .is_some_and(|o| std::os::unix::process::ExitStatusExt::signal(&o.status).is_some())
+    {
+        WARNED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
+        return;
+    }
+    let version = out
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_git_version(&o.stdout));
     if supervised_git_needs_warning(version) {
         // Debug-quoted: a path or reason built from a crafted file name must not carry
         // ESC/OSC bytes to the operator's terminal.

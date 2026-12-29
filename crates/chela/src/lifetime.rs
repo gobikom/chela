@@ -473,6 +473,7 @@ mod stage_two_tests {
     fn watchdog_calls_the_sweep() {
         let prod = include_str!("lifetime.rs");
         let prod = prod.split("#[cfg(test)]").next().unwrap();
+        assert!(prod.contains("let _exit = crate::interactive_signals::one_shot_exit();\n                force_exit(stage_two("));
         assert_eq!(prod.matches("sweep_for_exit(SWEEP_GRACE)").count(), 1);
         assert_eq!(prod.matches("forced_sweep,").count(), 1);
         assert_eq!(

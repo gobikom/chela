@@ -475,7 +475,10 @@ fn main() -> ProcessExitCode {
     #[cfg(unix)]
     if recovery.watching_signals.get() {
         std::mem::forget(interactive_signals::one_shot_exit());
+        interactive_signals::sweep_on_exit();
     }
+    #[cfg(not(unix))]
+    chela_providers::process_group::kill_all();
     code
 }
 
@@ -522,6 +525,11 @@ fn run_main(recovery: &Recovery) -> ProcessExitCode {
         );
         return exit(ExitCode::Internal);
     }
+    #[cfg(target_os = "macos")]
+    if let Err(message) = chela_tools::subagent::watch_parent_from_env() {
+        chela_transport::feprintln!("chela: subagent parent watch: {message}");
+        return exit(ExitCode::Internal);
+    }
     let args = terminal_ux::launch_args();
     lifetime::Lifetime::panic_boundary(
         || recovery.armed.get().map(|(life, format)| (life, *format)),
@@ -531,8 +539,6 @@ fn run_main(recovery: &Recovery) -> ProcessExitCode {
             let fallback = || fallback_one_shot_emitter(format);
             let emitter = recovery.emitter.get().cloned().unwrap_or_else(fallback);
             let code = finish_one_shot(life, &emitter, end, format, Some(detail), || ());
-            #[cfg(not(target_os = "linux"))]
-            chela_providers::process_group::kill_all();
             exit(code)
         },
     )
@@ -549,18 +555,12 @@ struct Recovery {
     emitter: std::cell::OnceCell<StreamEmitter>,
 }
 
-/// Start the collector before the macOS parent watch or the proactive watchdog.
+/// Start the collector before the proactive watchdog.
 #[cfg(unix)]
 fn prepare_one_shot_signals(recovery: &Recovery) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    let parent = chela_tools::subagent::take_parent_pid()?;
     let subagent = std::env::var_os(chela_kernel::capability::SUBAGENT_ENV).is_some();
     interactive_signals::watch_one_shot(subagent)?;
     recovery.watching_signals.set(true);
-    #[cfg(target_os = "macos")]
-    if let Some(parent) = parent {
-        chela_tools::subagent::watch_parent(parent)?;
-    }
     Ok(())
 }
 
@@ -669,13 +669,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                     return exit(ExitCode::Internal);
                 }
             }
-            let code = run_one_shot_bounded(options, recovery);
-            // chela#1008: Linux takes a still-running background subagent down with
-            // PR_SET_PDEATHSIG, macOS with the child's parent watch; also signal every
-            // tracked group on the way out, so a normal exit does not wait on either.
-            #[cfg(not(target_os = "linux"))]
-            chela_providers::process_group::kill_all();
-            exit(code)
+            exit(run_one_shot_bounded(options, recovery))
         }
         Ok(Cli::Interactive(options)) => {
             // chela#651 P1b: harden before any thread or child exists; a refusal is a
@@ -9903,7 +9897,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         ledger_watch: ledger_watch_mode,
         start_cwd,
     } = bundle;
-    // chela#832 (AC-B5): runs `kill_all()` on every exit from here on — EOF,
+    // chela#832 (AC-B5): sweeps tracked groups on every exit from here on — EOF,
     // `/exit`, a stdin error, or an uncaught panic unwind.
     //
     // chela#832 review round 2 (Important, security-reviewer): this MUST be
@@ -9917,11 +9911,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // whole interactive session, not just one tool call.
     // `TrackedGroup::drop` only unregisters a pgid from the live set — it
     // never kills it — so if `runtime` dropped first, that bridge's pgid
-    // would already be gone from the live set by the time `kill_all()`
-    // ran, and `kill_all()` would silently find nothing to kill, orphaning
+    // would already be gone from the live set by the time the sweep
+    // ran, and the sweep would silently find nothing to kill, orphaning
     // the bridge subprocess (and anything IT spawned under the same pgid).
     // Declaring `_exit_guard` after `runtime` instead keeps the group
-    // registered until `kill_all()` has had a chance to signal it; the
+    // registered until the sweep has had a chance to signal it; the
     // `TrackedGroup::drop` that follows afterwards is then a no-op on an
     // already-dead pgid, which is harmless. `build_runtime` above creates
     // no `TrackedGroup` itself (verified: no `process_group`/`TrackedGroup`
@@ -19778,6 +19772,7 @@ mod tests {
                 < wrapper.find("one_shot_exit()").unwrap()
         );
         assert_eq!(prod.matches("one_shot_exit()").count(), 1);
+        assert!(wrapper.contains("std::mem::forget(interactive_signals::one_shot_exit());"));
         assert!(wrapper.contains("Err(_) if recovery.watching_signals.get()"));
         let main = fn_body("\nfn run_main(");
         let call = main

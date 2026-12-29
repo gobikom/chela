@@ -56,6 +56,13 @@ pub(crate) fn one_shot_exit() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+const EXIT_GRACE: Duration = Duration::from_secs(2);
+
+pub(crate) fn sweep_on_exit() {
+    let (failures, _gate) = chela_rpc::sweep_for_exit(EXIT_GRACE);
+    chela_policy::process_registry::report_sweep_failures(&failures);
+}
+
 pub(crate) fn watch_one_shot(subagent: bool) -> Result<(), String> {
     let set = terminal_sigset_with_ignores(true)?;
     // SAFETY: set was initialized above. Do not start a waiter for an empty set.
@@ -577,7 +584,11 @@ fn flush_force_exit_notes() {
 /// sequence is too (chela#1438, chela#1444 I1). Separate so a test can run it for real.
 fn plain_force_exit_sequence() {
     plain_force_exit_sequence_with(
-        &chela_policy::process_registry::kill_all_failures,
+        &|| {
+            let (failures, gate) = chela_rpc::sweep_for_exit(EXIT_GRACE);
+            std::mem::forget(gate);
+            failures
+        },
         &crate::plain_input::restore_tty_forced,
     );
 }
@@ -590,16 +601,14 @@ fn plain_force_exit_sequence() {
 /// written by the caller), then here the renderer flush, the group sweep, the tty restore
 /// and last the sweep report. So on this path the signal line and the flush are waited on
 /// BEFORE the restore; what is promised is only that the restore never waits on the sweep
-/// report, and that no step is unbounded.
+/// report, and that no step is unbounded once in-flight spawns register.
 ///
 /// Worst case from the forced-exit decision to `_exit` (chela#60 M1), each step bounded:
 /// the signal line 200 ms, the renderer flush 200 ms plus one missed-flush line 200 ms (a
 /// stalled writer or a busy renderer; chela#80 item 11), the restore 600 ms (TTY_LOCK wait
 /// 100 + escape write 200 + TTY_LOCK wait 100 + ONE report line 200, which carries both
 /// the lock-less and the failed-apply report) and the sweep report 200 ms: 1.4 s in all,
-/// with a stalled stderr, a busy renderer, a contended TTY_LOCK and a failed tcsetattr
-/// together (a lock held throughout skips the second wait: 1.3 s). A stalled stderr with no queued
-/// notes costs 800 ms. The sweep itself sends signals only and does not wait. The forced
+/// plus up to 2.3 s for the sweep (TERM grace and the wait after SIGKILL). The forced
 /// `tcsetattr` runs under TTY_LOCK without a timeout: it never blocks (TCSANOW), an
 /// assumption inherited from chela#78.
 fn plain_force_exit_sequence_with(sweep: &dyn Fn() -> Vec<String>, restore: &dyn Fn()) {
@@ -732,7 +741,7 @@ fn plain_signal_loop_with(
     }
 }
 
-/// Runs `process_group::kill_all()` on every exit from `run_interactive` —
+/// Sweeps groups on every exit from `run_interactive`, giving sub-agents time to clean up.
 /// EOF, `/exit`, a stdin error, or an uncaught panic unwind (chela#832,
 /// AC-B5). Every `break` in the REPL loop falls through to the same return
 /// point, and a panic during a turn is already caught before it unwinds
@@ -742,7 +751,7 @@ pub(crate) struct ExitGuard;
 
 impl Drop for ExitGuard {
     fn drop(&mut self) {
-        chela_providers::process_group::kill_all();
+        sweep_on_exit();
     }
 }
 
@@ -827,6 +836,17 @@ fn report_watchdog_outcome(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_shot_signal_set_excludes_inherited_ignore() {
+        // SAFETY: change one signal disposition and restore it before asserting.
+        unsafe {
+            let old = libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            let set = super::terminal_sigset_with_ignores(true);
+            libc::signal(libc::SIGHUP, old);
+            assert_eq!(libc::sigismember(&set.unwrap(), libc::SIGHUP), 0);
+        }
+    }
+
     use super::*;
     use std::cell::Cell;
 
@@ -1320,11 +1340,10 @@ mod tests {
         // not refused (chela#1010).
         chela_policy::process_registry::reset_shutdown_for_tests();
         let group = group.expect("registered before the sweep");
-        drop(group);
-        let status = child.wait().expect("wait on SIGKILLed child");
+        let _ = child.wait();
         assert!(
-            !status.success(),
-            "ExitGuard::drop must kill_all() the tracked group, got status {status:?}"
+            chela_policy::process_registry::recorded_signals_for_tests(group.pgid())
+                .contains(&libc::SIGTERM)
         );
     }
 
