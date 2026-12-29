@@ -822,12 +822,13 @@ impl Batch {
         Self(pid(chat).expect("just seen"))
     }
 
-    /// Chela may not have looked at it yet: then it stays a zombie.
+    /// Chela may not have looked at it yet: then it stays a zombie. On Linux `l` says that other
+    /// threads still end: until they have, no parent can reap it, so it still counts as running.
     fn ended(&self) -> bool {
         let mut ps = Command::new("ps");
         ps.args(["-o", "stat=", "-p", &self.0.to_string()]);
         let stat = ps.output().expect("ps").stdout;
-        stat.is_empty() || stat.starts_with(b"Z")
+        stat.is_empty() || stat.starts_with(b"Z") && !stat.contains(&b'l')
     }
 }
 
