@@ -3412,11 +3412,12 @@ fn approval_commands_auto_with_allow_all_reaches_sub_agents() {
     assert_eq!(auto.bodies.iter().filter(agent).count(), 2);
     child_call("c678bg", true, &ALL_AUTO, "{}", bash(), true).assert_ran("background");
     // A monitor runs on its own and stops with the child, so a hook holds the child after the
-    // call until the command has left its line (at most 60 s).
+    // call until the command has left its line (at most 25 s; chela
+    // ends every hook after 30 s).
     let log = Path::new(&ws_of("c678mon")).join("ran.log");
-    let wait = r#"for _ in $(seq 600); do [ -s "$0" ] && exit 0; sleep 0.1; done; exit 1"#;
+    let wait = r#"for _ in $(seq 250); do [ -s "$0" ] && exit 0; sleep 0.1; done; exit 1"#;
     let hook = json!({"tool": "monitor_start", "command": ["sh", "-c", wait, log],
-        "timeout_secs": 90});
+        "timeout_secs": 30});
     let hold = json!({"hooks": {"PostToolUse": [hook]}}).to_string();
     child_call("c678mon", true, &ALL_AUTO, &hold, monitor(), false).assert_ran("monitor_start");
 }
