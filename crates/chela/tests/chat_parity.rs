@@ -1531,20 +1531,27 @@ fn steers_reach_the_running_turn_as_one_message() {
     }
 }
 
-/// Steers after the last step are the next prompt, before a line that was queued first; so is a
-/// steer the turn had read when it failed. After either the next steer is an ordinary prompt.
+/// Steers a turn does not use run together before the next queued prompt.
 #[test]
 fn a_steer_the_turn_did_not_use_is_the_next_prompt() {
+    // The first attempt plus the provider's DEFAULT_MAX_RETRIES.
+    const FAILED_ATTEMPTS: usize = 1 + 2;
     let after_the_last_step: fn(usize) -> Reply = |_| Reply::text("ok");
     let read_and_failed: fn(usize) -> Reply = |n| match n {
         0 => Reply::goal(),
-        1 => Reply::out_of_credits(),
+        1..=FAILED_ATTEMPTS => Reply::failed("503 Service Unavailable", "later"),
         _ => Reply::text("ok"),
     };
     for (kind, failed) in BOTH.into_iter().flat_map(|k| [(k, false), (k, true)]) {
         let sandbox = Sandbox::new();
         let script = [after_the_last_step, read_and_failed][usize::from(failed)];
         let (mock, gate) = held_mock(0, script);
+        // Let the provider retry the request, but not the runtime retry the turn.
+        std::fs::write(
+            sandbox.path("chela-home/config.json"),
+            r#"{"max_retries":0}"#,
+        )
+        .unwrap();
         let mut chat = Chat::start(kind, &sandbox, &mock, &[]);
         chat.say("run it");
         chat.wait("the request", |c| c.mock.bodies().len() == 1);
@@ -1555,24 +1562,26 @@ fn a_steer_the_turn_did_not_use_is_the_next_prompt() {
         chat.wait_turns(3);
         assert_eq!(chat.steer("and up"), "steer_as_prompt", "{kind:?}");
         chat.wait_turns(4);
-        let taken = |c: &Chat| {
-            let events = c.events().into_iter();
-            let taken = events.filter(|e| e["type"] == "input_taken" && e["source"] == "steer");
-            taken.count()
+        let taken: Vec<_> = chat
+            .events()
+            .into_iter()
+            .filter(|e| e["type"] == "input_taken" && e["source"] == "steer")
+            .collect();
+        let [taken] = taken.as_slice() else {
+            panic!("{}", chat.report())
         };
-        assert_eq!(taken(&chat), 1, "{}", chat.report());
+        assert_eq!(taken["waiting"], 1);
+        assert_eq!(taken["input_seq"], 3);
         chat.finish();
         let bodies = mock.bodies();
         let prompts: Vec<_> = bodies.iter().map(|b| last_prompt(b)).collect();
         let at = |text: &str| prompts.iter().position(|p| p.contains(text));
-        let steered = at("go left\\n\\nthen right\"").expect("the leftover prompt");
-        assert_eq!(prompts[steered].contains(STEERING), failed && steered == 1);
-        let last = bodies.last().expect("a request");
-        assert!(at("queued first") < at("and up"), "{kind:?}: {prompts:?}");
-        let order = ["go left", "queued first", "and up"].map(|text| last.find(text));
-        assert!(order[0].is_some() && order.is_sorted(), "{kind:?}: {last}");
-        assert_eq!(last.matches("go left").count(), 1, "{kind:?}: {last}");
-        assert!(!last.contains(STEERING), "{kind:?}: {last}");
+        let failed_attempts = if failed { FAILED_ATTEMPTS } else { 0 };
+        let leftover = &prompts[1 + failed_attempts];
+        assert!(leftover.contains("go left\\n\\nthen right\""));
+        assert!(!leftover.contains(STEERING));
+        assert_eq!(at("queued first"), Some(2 + failed_attempts));
+        assert_eq!(at("and up"), Some(3 + failed_attempts));
     }
 }
 
@@ -1674,7 +1683,9 @@ fn a_steer_is_reported_at_the_end_and_refused_without_the_channel() {
     chat.wait("the request", |c| c.mock.bodies().len() == 1);
     assert_eq!(chat.steer("go left"), "steer");
     chat.frame(json!({"type": "end"}));
-    chat.wait_event("process_end", "");
+    chat.poll(WAIT, |_| false);
+    assert_eq!(chat.exit_code(), Some(0), "{}", chat.report());
+    assert!(chat.readers.iter().all(|r| r.is_finished()));
     let events = chat.events();
     let last = events.last().expect("events");
     assert_eq!(last["type"], "process_end", "{last}");
@@ -1784,7 +1795,10 @@ impl<'a> Chat<'a> {
             .env("CHELA_MODEL", "claude-opus-5")
             .env("CHELA_AUTH_BACKOFF_SECS", "0")
             // Plain loop only: the framed loop always reports what it did with a `steer`.
-            .env("CHELA_INPUT_EVENTS", "1")
+            .env(
+                "CHELA_INPUT_EVENTS",
+                if kind == Loop::Plain { "1" } else { "" },
+            )
             .env("ANTHROPIC_API_KEY", "sk-ant-mock")
             .env("ANTHROPIC_BASE_URL", &mock.url)
             .stdin(Stdio::piped())

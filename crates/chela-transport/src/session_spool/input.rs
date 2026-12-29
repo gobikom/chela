@@ -423,7 +423,7 @@ pub enum RejectReason {
     StaleHello,
     /// The 64-entry work queue is full.
     QueueFull,
-    /// The session ended (end, signal, failure) before this queued work ran.
+    /// The session ended before this queued work ran, or a steer was dropped.
     NotDelivered,
     /// An `interrupt` arrived while no turn was running.
     NoTurnRunning,
