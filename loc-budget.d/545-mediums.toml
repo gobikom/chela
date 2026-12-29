@@ -1,0 +1,6 @@
+# Refs #545: driver lock migration and the preview floor belong in the CLI;
+# provider prefix hashing has to see the serialized wire items before send.
+# Production LOC: chela 31009 -> 31081; chela-tools 28497 -> 28524.
+[budgets]
+chela = 72
+chela-tools = 27
