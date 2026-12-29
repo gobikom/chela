@@ -2,7 +2,7 @@ use chela_transport::main_compat;
 pub use chela_transport::scrub::pattern_scrub;
 use chela_transport::scrub::{
     credential_prefix_tail, current_only, flat_block_spans, is_marker_label, is_pattern_label,
-    only_rules, replace_spans, spans_by_alignment, withhold_split, without_hidden, Only, Span,
+    only_rules, replace_spans, spans_by_alignment, withhold_split, Only, Span,
 };
 #[cfg(not(test))]
 use chela_transport::scrub::{credential_spans, pattern_spans};
@@ -1896,7 +1896,7 @@ impl StreamingRedactor {
         if forced {
             // chela#436: the 4 KiB bound read an unfinished sequence as finished, but its end
             // can still join a token across it: mask its line on and stop (fail closed).
-            let mut redacted = self.display(end);
+            let mut redacted = self.redactor.redact_for_display(&self.raw[..end]);
             redacted.push_str(&format!(
                 "{REDACTION_MARKER_PREFIX}unterminated{REDACTION_MARKER_SUFFIX}"
             ));
@@ -1908,24 +1908,17 @@ impl StreamingRedactor {
             return None;
         }
         self.safe_seen = end;
-        let redacted = self.display(end);
+        let redacted = self.redactor.redact_for_display(&self.raw[..end]);
         self.advance(redacted)
     }
 
-    /// The text up to `end` as the stream shows it. It never withholds what it already sent
-    /// part of; the final `message` does (chela#601).
-    fn display(&self, end: usize) -> String {
-        without_hidden(|| self.redactor.redact_for_display(&self.raw[..end]))
-    }
-
     /// The stream ended: emit the rest of `redact_for_display(everything)` and reset, so the
-    /// emitted deltas add up to the `message` text, or to what a withheld one stands for
-    /// ([`Self::display`]). `None` when latched or nothing is left.
+    /// emitted deltas add up to exactly the `message` text. `None` when latched or nothing is left.
     pub fn finish(&mut self) -> Option<String> {
         let out = if self.latched {
             None
         } else {
-            let redacted = self.display(self.raw.len());
+            let redacted = self.redactor.redact_for_display(&self.raw);
             self.advance(redacted)
         };
         self.reset();
@@ -3471,15 +3464,14 @@ mod tests {
     /// PR #1353 r10: main's `display_safe` (be86f77b `crates/chela/src/main.rs`), verbatim;
     /// r11: with main's own helpers ([`main_compat`]), so the oracle cannot drift with HEAD.
     fn main_display_safe(redactor: &SecretRedactor, output: &str) -> String {
-        let main = |t: &str| without_hidden(|| redactor.redact_for_display(t));
-        let redacted = main(output);
+        let redacted = redactor.redact_for_display(output);
         let lines: Vec<String> = redacted
             .lines()
             .map(main_compat::sanitize_one_line)
             .collect();
         // B11 r2 (N1): redact again what the terminal will show, so a secret re-joined by a
         // stripped character cannot print whole.
-        main(&lines.join("\n"))
+        redactor.redact_for_display(&lines.join("\n"))
     }
 
     /// Main's `redact_separated` (be86f77b `crates/chela/src/main.rs`), verbatim, with main's
@@ -3875,13 +3867,13 @@ mod tests {
                 let main_label = main_display_safe(&r, &clean);
                 windows += assert_superset("label_safe", input, &clean, &main_label, &one_line);
                 let visible = main_compat::visible_one_line(input);
-                let main_bg = without_hidden(|| r.redact_for_display(&visible));
+                let main_bg = r.redact_for_display(&visible);
                 windows += assert_superset("display_label", input, &visible, &main_bg, &one_line);
                 let spaced = main_compat::separator_forms(input).spaced;
-                let main_sep = without_hidden(|| main_redact_separated(&r, input));
+                let main_sep = main_redact_separated(&r, input);
                 let sep = r.redact_separated(input);
                 windows += assert_superset("redact_separated", input, &spaced, &main_sep, &sep);
-                let main_raw = without_hidden(|| r.redact_for_display(input));
+                let main_raw = r.redact_for_display(input);
                 let json = r.redact_for_display_json(input);
                 windows += assert_superset("json", input, input, &main_raw, &json);
             }
@@ -5278,8 +5270,7 @@ mod tests {
                     text.push_str(words[next(words.len())]);
                 }
                 text.push('\n');
-                // chela#601: a stream sends what a final text that is withheld stands for.
-                let once = visible(&without_hidden(|| r.redact_for_display(&text)));
+                let once = visible(&r.redact_for_display(&text));
                 for delta in [1, 4, 16, 64] {
                     let streamed = visible(&stream(&r, &text, delta));
                     let shown: Vec<&str> = (0..body.len().saturating_sub(5))

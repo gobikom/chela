@@ -41,7 +41,7 @@ use chela_providers::model_registry::{self, Lookup, Registry};
 use chela_providers::{classify_auth_failure, resolve_startup_auth};
 use chela_tools::msg_send::MSG_SEND_TOOL;
 use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
-use chela_transport::scrub::{for_parent, without_hidden};
+use chela_transport::scrub::whole_text;
 use chela_transport::text::TextRenderer;
 use chela_transport::{EndReason, Event, ExitCode, StreamEmitter, UsageTotals};
 use sha2::{Digest, Sha256};
@@ -52,8 +52,8 @@ use sha2::{Digest, Sha256};
 macro_rules! elog {
     ($($arg:tt)*) => {{
         use std::io::Write as _;
-        let _ = chela_transport::scrub::for_parent(|| writeln!(
-    chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()), $($arg)*));
+        let _ = writeln!(
+    chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()), $($arg)*);
     }};
 }
 
@@ -619,7 +619,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
         Ok(Cli::SelfTest(_)) => refuse_unsupported_mode("self-test"),
         Ok(Cli::Logs(options)) => exit(logs::run(options)),
         Ok(Cli::Sessions(options)) => exit(sessions::run(options)),
-        Ok(Cli::Tasks(options)) => exit(for_parent(|| tasks_cli::run(options))),
+        Ok(Cli::Tasks(options)) => exit(tasks_cli::run(options)),
         Ok(Cli::OrchestrateBatch(options)) => orchestrate_cli::run(options).process_exit(),
         Ok(Cli::Supervisor(options)) => supervisor_cli::run(options).process_exit(),
         Ok(Cli::Msg(options)) => exit(msg::run(options)),
@@ -3330,8 +3330,7 @@ fn fold_tool_input(redactor: &chela_context::redactor::SecretRedactor, input: &s
     let Ok(value) = serde_json::from_str::<serde_json::Value>(input) else {
         return redactor.redact_separated(input);
     };
-    // chela#601: a leaf is a part; [`redact_tool_input`] reads the whole.
-    let folded = without_hidden(|| walk(redactor, &value));
+    let folded = walk(redactor, &value);
     if folded == value {
         input.to_string()
     } else {
@@ -3361,7 +3360,7 @@ fn redact_tool_input(redactor: &chela_context::redactor::SecretRedactor, input: 
         probe.to_string()
     };
     let text_pass = redactor.redact_for_display(&probe_text);
-    let walked = without_hidden(|| redact_json_leaves(redactor, &probe));
+    let walked = redact_json_leaves(redactor, &probe);
     if walked == probe && text_pass == probe_text {
         return input.to_string();
     }
@@ -3559,7 +3558,7 @@ impl StreamObserver {
     /// chela#1132: the fallback lines to `out`; a warning lost on both channels (not a broken
     /// pipe) fails the delivery, not silently.
     fn warn_to(&mut self, out: &mut impl std::io::Write, message: &str) {
-        let redacted = || redacted_warning(&self.redactor, message);
+        let redacted = redacted_warning(&self.redactor, message);
         for line in provider_warning_fallback(&self.emitter, redacted) {
             let line = chela_transport::scrub::final_mask(&line);
             if chela_kernel::compact::write_warning_best_effort(out, &format!("{line}\n")) {
@@ -3653,7 +3652,7 @@ impl TurnObserver for StreamObserver {
     fn on_assistant_text(&mut self, text: &str) {
         self.wire_emitted = false; // the final `message` supersedes every preview of the call
         self.emitter.emit_lossy(&Event::Message {
-            text: self.redactor.redact_for_display(text),
+            text: whole_text(|| self.redactor.redact_for_display(text)),
         });
     }
 
@@ -3677,7 +3676,7 @@ impl TurnObserver for StreamObserver {
         // too, as the same placeholder `on_tool_call` used (review r1 S3a).
         self.emitter.emit_lossy(&Event::ToolResult {
             id: wire_id(&self.redactor, id),
-            output: self.redactor.redact_for_display_json(output),
+            output: whole_text(|| self.redactor.redact_for_display_json(output)),
             is_error,
             status: Some(self.tool_status.take(id, is_error)),
         });
@@ -4431,12 +4430,12 @@ fn redacted_warning(redactor: &chela_context::redactor::SecretRedactor, message:
 /// is scrubbed to one control-free line like the text-mode path. A broken pipe is the
 /// consumer going away, not a delivery failure, as in `emit_lossy`; any other error is
 /// named first (`chela: failed to emit event: ...`, as `emit_lossy` prints it) and recorded.
-fn provider_warning_fallback(emitter: &StreamEmitter, text: impl Fn() -> String) -> Vec<String> {
-    let line = for_parent(|| provider_warning_line(&text()));
+fn provider_warning_fallback(emitter: &StreamEmitter, redacted: String) -> Vec<String> {
+    let line = provider_warning_line(&redacted);
     let event = Event::Error {
         code: "provider_warning".to_string(),
         fatal: false,
-        message: text(),
+        message: redacted,
         class: None,
     };
     match emitter.emit(&event) {
@@ -5024,7 +5023,7 @@ struct ResolvedConfinement {
 fn startup_warning(redactor: &chela_context::redactor::SecretRedactor, warning: &str) {
     eprintln!(
         "{}",
-        chela_transport::scrub::final_mask(&for_parent(|| redactor.one_line_safe(warning)))
+        chela_transport::scrub::final_mask(&redactor.one_line_safe(warning))
     );
 }
 
@@ -8601,7 +8600,7 @@ fn stderr_line(kind: &str, detail: &str) {
     let _ = writeln!(
         chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
         "{}",
-        for_parent(|| stderr_error_line(kind, detail))
+        stderr_error_line(kind, detail)
     );
 }
 
@@ -11765,8 +11764,7 @@ fn skills_reply(
     skills: &[(String, String)],
     filter: Option<&str>,
 ) -> String {
-    // chela#601: a part of its row, which `say_coded` cleans whole.
-    let clean = |text: &str| without_hidden(|| redactor.one_line_safe(&drop_zero_width(text)));
+    let clean = |text: &str| redactor.one_line_safe(&drop_zero_width(text));
     let (title, mut rows, more) =
         chela_transport::text::skill_list_lines(skills, filter, SKILLS_REPLY_MAX, &clean);
     if rows.is_empty() {
@@ -12836,19 +12834,28 @@ type Redactor = chela_context::redactor::SecretRedactor;
 /// shows a run main's does not ([`shows_no_more_runs`]), both show main's text with each span
 /// main's redaction lacks masked by its text, else (only pieces of that text show) `unaligned`.
 /// A credit refusal does not come here: its text is chela's own (chela#601).
-///
-/// chela#601: both are withheld when `raw` holds a split credential either still shows, but not
-/// in a subagent, whose parent joins the message to its stderr.
 fn error_texts(raw: &str, code: &str, redactor: Option<&Redactor>) -> [String; 2] {
-    let none = Redactor::new(&Default::default());
-    let texts = without_hidden(|| error_texts_of(raw, code, redactor));
-    let withhold = |t: &String| redactor.unwrap_or(&none).withhold(raw, &|_| t.clone());
-    let mut pairs = texts.iter().map(|t| for_parent(|| withhold(t))).zip(&texts);
-    let Some((mark, _)) = pairs.find(|(w, t)| w != *t) else {
-        return texts;
-    };
-    let code = chela_transport::scrub::scrub_one_line(code);
-    [mark.clone(), format!("✗ [{code}] {mark}")]
+    use chela_transport::scrub::{final_mask, scrub_one_line};
+    let texts = error_texts_of(raw, code, redactor);
+    let empty = Redactor::new(&Default::default());
+    let redactor = redactor.unwrap_or(&empty);
+    // Compare only the text each sink actually shows after ordinary redaction.
+    let shown = final_mask(&scrub_one_line(&texts[0])).into_owned();
+    let line = final_mask(&texts[1]);
+    let code_shown = scrub_one_line(code);
+    whole_text(|| {
+        let changed = |raw, shown: &str| {
+            let masked = redactor.withhold(raw, &|_| shown.to_string());
+            (masked != shown).then_some(masked)
+        };
+        let code_mark = changed(code, &code_shown);
+        let mark = changed(raw, &shown)
+            .or_else(|| changed(raw, &line))
+            .or_else(|| code_mark.clone())?;
+        let code = code_mark.unwrap_or(code_shown);
+        Some([mark.clone(), format!("✗ [{code}] {mark}")])
+    })
+    .unwrap_or(texts)
 }
 
 fn error_texts_of(raw: &str, code: &str, redactor: Option<&Redactor>) -> [String; 2] {
@@ -16284,7 +16291,7 @@ mod tests {
             Box::new(ClosedSink(std::io::ErrorKind::Other)),
             "test-agent",
         );
-        let lines = super::provider_warning_fallback(&failing, || "slow\u{1b}[2J down".into());
+        let lines = super::provider_warning_fallback(&failing, "slow\u{1b}[2J down".to_string());
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(
             lines[0].starts_with("chela: failed to emit event:")
@@ -16302,7 +16309,7 @@ mod tests {
             Box::new(ClosedSink(std::io::ErrorKind::BrokenPipe)),
             "test-agent",
         );
-        let lines = super::provider_warning_fallback(&broken, || "gone".to_string());
+        let lines = super::provider_warning_fallback(&broken, "gone".to_string());
         assert_eq!(
             lines.len(),
             1,
@@ -16319,7 +16326,7 @@ mod tests {
             Box::new(WriteInto(std::sync::Arc::clone(&recorder))),
             "test-agent",
         );
-        assert!(super::provider_warning_fallback(&working, || "ok".to_string()).is_empty());
+        assert!(super::provider_warning_fallback(&working, "ok".to_string()).is_empty());
     }
 
     /// Runs `f` with fd 2 pointing at a temp file and returns what was written to it.
@@ -16625,6 +16632,69 @@ mod tests {
             tool_status: Default::default(),
         };
         (observer, recorder)
+    }
+
+    #[test]
+    fn final_message_and_tool_result_withhold_whole_but_deltas_do_not() {
+        use chela_kernel::TurnObserver;
+        let (mut stream, recorder) = redacting_stream_observer(&[], None);
+        let split = format!("sample ghp_{}[1;31m{}", "K7".repeat(4), "q9".repeat(14));
+        let mark = "[REDACTED:github-token]";
+        stream.partial = Some(chela_context::redactor::StreamingRedactor::new(
+            stream.redactor.clone(),
+        ));
+        stream.on_text_delta(&split);
+        stream.on_text_block_end();
+        stream.on_assistant_text(&split);
+        stream.on_tool_result(
+            "id",
+            &serde_json::json!({"stdout": split}).to_string(),
+            false,
+        );
+        let events: Vec<_> = recorder.events().collect();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["type"], "message_delta");
+        assert_eq!(events[0]["text"], split);
+        assert_eq!(events[1]["type"], "message");
+        assert_eq!(events[1]["text"], mark);
+        assert_eq!(events[2]["type"], "tool_result");
+        assert_eq!(events[2]["output"], mark);
+    }
+
+    #[test]
+    fn error_withholding_pairs_the_event_and_line_and_survives_wire_cleaning() {
+        let (stream, recorder) = redacting_stream_observer(&[], None);
+        let split = format!("ghp_{}[1;31m{}", "K7".repeat(4), "q9".repeat(14));
+        let mark = "[REDACTED:github-token]";
+        let body = serde_json::json!({"error": {"message": "slow down"}, "id": split});
+        let shortened = format!("p returned 429: {body}");
+        for r in [None, Some(&stream.redactor)] {
+            let clean = super::error_texts(&shortened, "turn_error", r);
+            assert_eq!(clean, super::error_texts_of(&shortened, "turn_error", r));
+            assert!(clean[0].ends_with("slow down"));
+            assert_eq!(
+                super::error_texts("ordinary error", &split, r),
+                [mark.to_string(), format!("✗ [{mark}] {mark}")]
+            );
+            let raw = format!("bad credential {split} given");
+            let [event, line] = super::error_texts(&raw, "turn_error", r);
+            assert_eq!(event, mark);
+            assert_eq!(line, format!("✗ [turn_error] {mark}"));
+            super::fail_turn(
+                &stream.emitter,
+                super::ExitCode::Internal,
+                "turn_error",
+                &raw,
+                (None, None),
+                None,
+                r,
+            );
+        }
+        let errors: Vec<_> = recorder.events().filter(|e| e["type"] == "error").collect();
+        assert_eq!(errors.len(), 2);
+        assert!(errors
+            .iter()
+            .all(|e| e["message"] == mark && e["code"] == "turn_error"));
     }
 
     /// chela#1192 K4: a kernel note is one non-fatal `error` event (redacted), never tool
@@ -17643,100 +17713,6 @@ mod tests {
         assert!(q.contains("[REDACTED:Q]"), "{q}");
         let raw = events[2]["input"].as_str().unwrap();
         assert!(!raw.contains(&ghp) && raw.contains("[REDACTED:"), "{raw}");
-    }
-
-    /// chela#601: a token split by a dropped colour code withholds the whole tool input, result,
-    /// error and row, a JSON leaf included; a split key keeps the old text.
-    #[test]
-    fn a_split_token_is_withheld_whole_by_each_event_and_row() {
-        use chela_kernel::TurnObserver;
-        let mark = "[REDACTED:github-token]";
-        let split = format!("ghp_{}[1;31m{}", "K7".repeat(4), "q9".repeat(14));
-        let (mut stream, recorder) = redacting_stream_observer(&[], None);
-        let input = serde_json::json!({"command": format!("echo {split}"), "n": 1}).to_string();
-        stream.on_tool_call("t1", "bash", &input);
-        let key = r#"{"command":"pass[1;31mword=hunter2hunter2"}"#;
-        stream.on_tool_call("t2", "bash", key);
-        let output = serde_json::json!({"stdout": format!("a {split}\n"), "stderr": ""});
-        stream.on_tool_result("t1", &output.to_string(), false);
-        let events: Vec<serde_json::Value> = recorder.events().collect();
-        assert_eq!(events[0]["input"], format!("\"{mark}\""));
-        let old = super::without_hidden(|| super::redact_tool_input(&stream.redactor, key));
-        assert_eq!(events[1]["input"], old);
-        assert_eq!(events[2]["output"], mark);
-        let fold = || super::fold_tool_input(&stream.redactor, &input);
-        assert_eq!(fold(), super::without_hidden(fold));
-
-        for redactor in [None, Some(&stream.redactor)] {
-            let raw = format!("401 bad key {split} given");
-            let [event, line] = super::error_texts(&raw, "turn_error", redactor);
-            assert_eq!(event, mark);
-            assert_eq!(line, format!("✗ [turn_error] {mark}"));
-            // One that only a dropped field holds costs nothing, unless the line shows it.
-            let raw = serde_json::json!({"error": {"message": "slow down"}, "id": &split});
-            let raw = format!("p returned 429: {raw}");
-            let shown = super::error_texts(&raw, "turn_error", redactor);
-            assert!(shown[0].ends_with("slow down"), "{shown:?}");
-            let shown = super::error_texts(&raw, &split, redactor);
-            assert_eq!(shown, [mark.to_string(), format!("✗ [{mark}] {mark}")]);
-        }
-
-        let renderer = std::sync::Arc::new(std::sync::Mutex::new(
-            chela_transport::text::TextRenderer::new(),
-        ));
-        renderer.lock().unwrap().record_lines();
-        let mut plain = super::TextObserver {
-            displays: Default::default(),
-            renderer: renderer.clone(),
-            tool_starts: std::collections::HashMap::new(),
-            redactor: stream.redactor.clone(),
-        };
-        plain.on_tool_call("t1", "bash", &input);
-        plain.on_tool_result("t1", &output.to_string(), true);
-        let rows = renderer.lock().unwrap().recorded_lines().join("\n");
-        assert_eq!(rows.matches(mark).count(), 2, "{rows}");
-        assert!(rows.contains(&format!("\"{mark}\"")), "{rows}");
-        assert!(!rows.contains("K7K7"), "{rows}");
-    }
-
-    /// chela#601: what is cleaned again after it is joined keeps the old text: a `/skills` row,
-    /// a batch report, and each stderr line of a subagent, which is this test run as one.
-    #[cfg(unix)]
-    #[test]
-    fn a_part_of_a_joined_text_keeps_its_old_text() {
-        let mark = "[REDACTED:github-token]";
-        let split = format!("ghp_{}[1;31m{}", "K7".repeat(4), "q9".repeat(14));
-        let old = |t: &str| t.contains(&split) && !t.contains("[REDACTED:");
-        let r = redacting_stream_observer(&[], None).0.redactor;
-        let skill = [("x".to_string(), split.clone())];
-        assert!(old(&super::skills_reply(&r, &skill, None)));
-        assert!(format!("{:?}", super::shown_skills(&r, &skill)).contains(mark));
-        if std::env::var_os("CHELA_SUBAGENT").is_none() {
-            let name = "tests::a_part_of_a_joined_text_keeps_its_old_text";
-            let mut run = std::process::Command::new(std::env::current_exe().unwrap());
-            run.args([name, "--exact", "--nocapture"])
-                .env("CHELA_SUBAGENT", "1");
-            let run = run.env("CHELA_HOME", format!("/none/{split}")).output();
-            let out = String::from_utf8(run.unwrap().stdout).unwrap();
-            assert!(out.contains("1 passed"), "{out}");
-            return;
-        }
-        let report = crate::orchestrate_cli::report_text("b", &r);
-        assert!(old(&report.unwrap_err()));
-        let texts = super::error_texts(&split, "c", Some(&r)).concat();
-        let shown = capture_fd2(|| {
-            elog!("{}", chela_transport::scrub::scrub_one_line(&split));
-            chela_transport::feprintln!("{}", chela_transport::scrub::scrub_one_line(&split));
-            chela_transport::feprint!("{}\n", chela_transport::scrub::scrub_one_line(&split));
-            super::startup_warning(&r, &split);
-            super::stderr_line("k", &split);
-        });
-        assert_eq!(shown.lines().filter(|l| old(l)).count(), 5, "{shown}");
-        let closed = ClosedSink(std::io::ErrorKind::BrokenPipe);
-        let emitter = chela_transport::StreamEmitter::new(Box::new(closed), "a");
-        let warned =
-            super::provider_warning_fallback(&emitter, || super::redacted_warning(&r, &split));
-        assert!(old(&texts) && old(&warned.concat()), "{texts} {warned:?}");
     }
 
     /// B16 T3b: `redact_tool_input` unit cases (auth-header key, leaf walk).
@@ -30388,8 +30364,7 @@ mod k8_superset_tests {
                 let display = error.to_string();
                 // The fixed words of chela#541 (13) are in the old text too: only the body is compared.
                 let old = |text: &str| {
-                    let old = || redactor.redact_for_display(&super::error_wording(text));
-                    super::without_hidden(|| scrub_one_line(&old()))
+                    scrub_one_line(&redactor.redact_for_display(&super::error_wording(text)))
                 };
                 let hint = format!(
                     "{display} — authentication failed on m after retries. Use /model <name> \
@@ -31120,8 +31095,8 @@ mod k8_superset_tests {
                 assert!(!shown.contains(part), "{shown}");
             }
             // The same input on main's path shows it.
-            let old = super::without_hidden(|| redactor.redact_for_display(&raw));
-            let old = super::error_message_shown(old, Some(&redactor));
+            let old =
+                super::error_message_shown(redactor.redact_for_display(&raw), Some(&redactor));
             assert!(old.contains(part), "{old}");
         }
     }

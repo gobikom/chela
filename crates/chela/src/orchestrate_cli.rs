@@ -1340,9 +1340,7 @@ pub(crate) fn report_text(id: &str, r: &SecretRedactor) -> Result<String, String
     }
     let mut err = Vec::new();
     let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
-    // chela#601: the fields are parts of lines the caller cleans whole.
-    let report = || report_only(&SessionStore::default_path(), id, r, &mut err);
-    match chela_transport::scrub::without_hidden(report) {
+    match report_only(&SessionStore::default_path(), id, r, &mut err) {
         Ok(report) => {
             let mut out = Vec::new();
             report.render(&mut out).map_err(|e| e.to_string())?;

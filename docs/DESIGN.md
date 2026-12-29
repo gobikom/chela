@@ -1056,7 +1056,10 @@ resume(session_id) -> session                           # reattach from SQLite s
     back until a newline, before an unclosed `-----BEGIN`, and before a tail that could still become a known
     value — so the deltas since the last `message_delta_reset` (or the call start), concatenated, are
     a prefix of the display-redacted `message` text of a call that has one text block, unless that
-    `message` is withheld: it is then only `[REDACTED:<label>]` (chela#601). A tool call
+    `message` is withheld: it is then only `[REDACTED:<label>]` (chela#601). Whole-text
+    withholding applies only to final message text, tool result output, the paired error message
+    and line, and session approval display text. It is off in subagents, whose parent joins the
+    output. Other output, including streaming previews, keeps its ordinary redaction. A tool call
     ends a text block: the held tail is released and the next block is redacted on its own, as its
     `message` is, so a call with several text blocks streams the blocks back to back (no separator). The Responses
     stream flushes tool calls after all text, so a Codex call is one block; Anthropic ends a block

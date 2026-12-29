@@ -140,6 +140,13 @@ chela --sandbox workspace-write --allow-tmux /tmp/tmux-$(id -u)/worker ...
 # inside confined bash:  tmux -S /tmp/tmux-$(id -u)/worker ls
 ```
 
+## Session approval display
+
+A session approval action that cannot be displayed verbatim is refused, including when
+whole-text redaction withholds it because of a split credential. A withheld reason shows
+one marker in the display copy. This display check does not change confinement or the
+standalone `chela tasks` approval check.
+
 ## Bash tool confinement (Linux, macOS; Windows below)
 
 A `bash` tool call that asks for filesystem confinement probes the host with a

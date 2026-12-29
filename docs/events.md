@@ -62,9 +62,12 @@ they typed, can appear. Example (shortened):
 {"type":"process_start","model":"claude-sonnet-5","provider":"anthropic","interactive":true,"skill_count":1,"skills":[{"name":"recap","source":"project_commands","description":"Summarise the session"}],"mcp_server_count":0,"agents":[{"name":"Explore","description":"Search agent, intended read-only","source":"built-in"}],"policy":"headless","confinement_active":true}
 ```
 
-When a credential would still show in a tool's text, the whole text is withheld (chela#601):
-`tool_result.output` is then only `[REDACTED:<label>]`, not the tool's usual JSON, and
-`tool_call.input` is that marker as one JSON string, not an object. Read both as possibly plain.
+If ordinary redaction would still show a credential split by hidden characters, a top-level
+session can replace the final `message.text`, `tool_result.output`, or the paired error text
+with `[REDACTED:<label>]` (chela#601). A withheld tool result is plain text, not the tool's
+usual JSON. The final `message` supersedes its `message_delta` previews, which keep their
+ordinary redaction. The same rule applies to approval display text: a withheld action is
+refused, while a withheld reason shows a marker in `reason_display`.
 
 Tail a log human-readably with `jq`:
 

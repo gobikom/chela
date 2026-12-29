@@ -149,6 +149,14 @@ before a batch of tool calls; `agent/` models, `-p`, stream-json and framed sess
 get it. `CHELA_INTENT_NUDGE=0` (or `false` / `off` / `no`, any case) turns it off; any other
 value keeps it on, with a warning at startup.
 
+## Session display redaction
+
+In session events, a final assistant message, tool result, or paired error text can be
+replaced with one redaction marker when ordinary redaction would still show a credential
+split by hidden characters. Streaming previews keep ordinary redaction; use the final message
+as the transcript. Session approval text has the same check, but `/tasks` uses the same
+approval check as standalone `chela tasks`.
+
 ## Live agent progress and milestones (`agent_progress`, `milestones`, `CHELA_AGENT_PROGRESS`, `CHELA_MILESTONES`)
 
 In a plain `chela --interactive` text session on a terminal, every running subagent

@@ -77,21 +77,6 @@ fn stream_json_startup_failure_is_an_event_not_stderr() {
     );
 }
 
-/// chela#601: `chela tasks` withholds a token a colour code splits. Run for `/tasks` or in a
-/// subagent its lines are parts of a text that is cleaned whole, so they keep the old text.
-#[test]
-fn a_tasks_line_another_chela_reads_keeps_its_old_text() {
-    let root = std::env::temp_dir().join(format!("chela-601-part-{}", std::process::id()));
-    let home = format!("/none/ghp_{}[1;31m{}", "K7".repeat(4), "q9".repeat(14));
-    for part in ["CHELA_OUTPUT_PART", "CHELA_SUBAGENT", "OTHER_PART"] {
-        let env = [("CHELA_HOME", home.as_str()), (part, "1")];
-        let out = chela_with(&root, &["tasks", "list"], &env);
-        let err = String::from_utf8_lossy(&out.stderr);
-        let old = err.contains(&home) && !err.contains("[REDACTED:");
-        assert_eq!(old, part != "OTHER_PART", "{part}: {err}");
-    }
-}
-
 // `--sessions` lists and exits 0 through build_runtime's Err channel: no failure line.
 #[test]
 fn text_mode_sessions_listing_prints_no_failure_line() {

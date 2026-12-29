@@ -2994,25 +2994,20 @@ mod tests {
         assert!(live.last_collapsed_diff.is_none());
     }
 
-    /// chela#601: chela may send one marker for a whole envelope: the row shows it, no stream or
-    /// exit code is made up, and an input that is only a marker leaves the call's name.
     #[test]
-    fn a_withheld_bash_envelope_or_input_is_a_plain_row() {
+    fn the_transcript_ignores_previews_and_renders_the_final_marker() {
         let _guard = display_test_lock();
-        let mark = "[REDACTED:github-token]";
         let mut live = Live::default();
-        for (err, colour) in [(false, dim().fg), (true, Some(Color::Red))] {
-            let row = run_tool(&mut live, "bash", Value::from(mark), err, 80);
-            assert_eq!(plain(&row), format!("  ⎿  {mark}"));
-            assert_eq!(row[0][0].style.fg, colour);
-            assert!(live.last_output.is_none());
-        }
-        let input = serde_json::json!(mark).to_string();
-        let call = serde_json::json!({"type":"tool_call","id":"t","name":"bash","input":input});
-        assert_eq!(
-            plain(&apply(&call.to_string(), &mut live, 80)).trim_end(),
-            "● bash"
+        assert!(line(
+            r#"{"type":"message_delta","text":"earlier preview"}"#,
+            &mut live
+        )
+        .is_empty());
+        let rows = line(
+            r#"{"type":"message","text":"[REDACTED:github-token]"}"#,
+            &mut live,
         );
+        assert_eq!(plain(&rows).trim_end(), "[REDACTED:github-token]");
     }
 
     /// The shapes belong to one tool each: another tool's result, or one with no known

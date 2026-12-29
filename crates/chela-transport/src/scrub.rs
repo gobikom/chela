@@ -18,7 +18,7 @@ thread_local! {
     static MAIN_FLOOR: std::cell::RefCell<Option<(Vec<Span>, Vec<Span>)>> =
         const { std::cell::RefCell::new(None) };
     static EXTRAS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-    static WITHHOLDS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static WITHHOLDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The last staged New passes with the PR 567 producers, each keyed by the spans the same
     /// pass gave without them (what the sink got, and hands [`spans_by_alignment`]).
     static EXTRA_PASS: std::cell::RefCell<Vec<ExtraPass>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -367,34 +367,25 @@ pub fn without_extras<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// chela#601: run `f` with no sink withholding a whole text ([`withhold_split`]): for a pass
-/// over a part of a text (a JSON leaf, a stream), whose whole is read by a later one.
+/// Opt in to whole-text withholding for final display fields on this thread. In a subagent
+/// the parent joins the output and cleans it again, so this scope does not enable it.
 #[doc(hidden)]
-pub fn without_hidden<R>(f: impl FnOnce() -> R) -> R {
+pub fn whole_text<R>(f: impl FnOnce() -> R) -> R {
+    if std::env::var_os("CHELA_SUBAGENT").is_some() {
+        return f();
+    }
+    with_withholds(true, f)
+}
+
+fn with_withholds<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
             WITHHOLDS.with(|c| c.set(self.0));
         }
     }
-    let _restore = Restore(WITHHOLDS.with(|c| c.replace(false)));
+    let _restore = Restore(WITHHOLDS.with(|c| c.replace(enabled)));
     f()
-}
-
-/// Set for a `chela tasks` a session runs for its own reply (`/tasks`): see [`for_parent`].
-pub const OUTPUT_PART_ENV: &str = "CHELA_OUTPUT_PART";
-
-/// chela#601: run `f`, which cleans one line of this process's stderr (or a `tasks` output).
-/// Another chela joins those lines and cleans them again when this process is a subagent or
-/// has [`OUTPUT_PART_ENV`]: there each line is a part ([`without_hidden`]).
-#[doc(hidden)]
-pub fn for_parent<R>(f: impl FnOnce() -> R) -> R {
-    let set = |key: &&str| std::env::var_os(key).is_some();
-    if ["CHELA_SUBAGENT", OUTPUT_PART_ENV].iter().any(set) {
-        without_hidden(f)
-    } else {
-        f()
-    }
 }
 
 /// chela#44 round 3b: the rule-A mode on this thread: `None` both, `Some(false)` every rule
@@ -3794,9 +3785,13 @@ pub type FindKnown<'a> = &'a dyn Fn(&str, &[usize]) -> Vec<Span>;
 /// ordinary text is not lost to a guess.
 #[must_use]
 pub fn withhold_split(text: &str, sink: &dyn Fn(&str) -> String, known: FindKnown<'_>) -> String {
-    let out = without_hidden(|| sink(text));
+    if !WITHHOLDS.with(std::cell::Cell::get) {
+        return sink(text);
+    }
+    // Intermediate sinks must produce their ordinary text for the whole-text decision.
+    let out = with_withholds(false, || sink(text));
     let hides = |c| matches!(c, '\\' | '[' | '&') || !crate::text::shown_or_break(c);
-    if !WITHHOLDS.with(std::cell::Cell::get) || current_only().is_some() || !text.contains(hides) {
+    if current_only().is_some() || !text.contains(hides) {
         return out;
     }
     let mut views = vec![bare(text, false), bare(text, true)];
@@ -4393,14 +4388,14 @@ mod tests {
         }
     }
 
-    /// B11 r2 T7 (B4, B5): a colour sequence between halves is not re-joined (chela#601: the
-    /// line is withheld), and benign text (Thai, emoji, ZWJ/ZWNJ) is unchanged.
+    /// B11 r2 T7 (B4, B5): a colour sequence between halves is not re-joined, and benign
+    /// text (Thai, emoji, ZWJ/ZWNJ) is unchanged.
     #[test]
-    fn scrub_one_line_masks_colour_split_and_keeps_benign_text() {
+    fn scrub_one_line_keeps_colour_split_and_benign_text() {
         let half = "J".repeat(18);
         assert_eq!(
             scrub_one_line(&format!("ghp_{half}\u{1b}[31m{half}")),
-            "[REDACTED:github-token]"
+            format!("ghp_{half}[31m{half}")
         );
         let benign = "ไทย 👨\u{200D}💻 a\u{200C}b — ok";
         assert_eq!(scrub_one_line(benign), benign);
@@ -9438,8 +9433,7 @@ mod tests {
                 ("error_line", &|t: &str| unjoined(p40_error_line(t, &known))),
             ];
             for (name, sink) in sinks {
-                let base = || without_extras(|| sink(&text));
-                let (h, b) = (sink(&text), without_hidden(base));
+                let (h, b) = (sink(&text), without_extras(|| sink(&text)));
                 let leaks = p40_leaks(&h, &b, &secrets);
                 assert!(leaks.is_empty(), "{name} {text:?}\nhead {h:?}\nbase {b:?}");
             }

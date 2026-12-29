@@ -3040,9 +3040,7 @@ mod tests {
                 .collect();
             let filler = one.repeat(1200 / one.len() + 1);
             let prompt = format!("do {head}{filler}{tail} now");
-            // chela#601: a cut text is a part, so what only the whole withholds does not count.
-            let safe = || redactor.one_line_safe(&prompt);
-            let masked = !shows_a_secret(&chela_transport::scrub::without_hidden(safe));
+            let masked = !shows_a_secret(&redactor.one_line_safe(&prompt));
             joined += usize::from(masked);
             let start = 3 + head.len();
             let step = filler.len() / 3;

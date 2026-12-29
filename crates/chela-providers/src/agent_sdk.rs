@@ -27,9 +27,10 @@ use crate::process_group::TrackedGroup;
 /// tricks. The scrub sees the whole line before the 512-char cut. Always appends a newline
 /// so truncated lines don't merge with the next.
 fn sanitize_diag(s: &str) -> String {
-    use chela_transport::scrub::{for_parent, scrub_one_line};
-    let line = for_parent(|| scrub_one_line(s.trim_end_matches('\n')));
-    let mut out: String = line.chars().take(512).collect();
+    let mut out: String = chela_transport::scrub::scrub_one_line(s.trim_end_matches('\n'))
+        .chars()
+        .take(512)
+        .collect();
     out.push('\n');
     out
 }
@@ -2279,33 +2280,6 @@ impl AgentSession {
 
 #[cfg(test)]
 mod tests {
-    /// chela#601: a line withholds a token a colour code splits, but not on the stderr of a
-    /// subagent (this test run as one), whose parent joins the lines and cleans them whole.
-    #[test]
-    fn a_subagent_stderr_line_keeps_its_old_text() {
-        use chela_transport::scrub::scrub_one_line;
-        let split = format!("e ghp_{}[1;31m{}", "K7".repeat(4), "q9".repeat(14));
-        let mut want = "[REDACTED:github-token]";
-        if std::env::var_os("CHELA_SUBAGENT").is_some() {
-            want = &split;
-        } else {
-            let mut run = std::process::Command::new(std::env::current_exe().unwrap());
-            run.arg("a_subagent_stderr_line_keeps_its_old_text");
-            let run = run.env("CHELA_SUBAGENT", "1").output().unwrap();
-            let out = String::from_utf8(run.stdout).unwrap();
-            assert!(out.contains("1 passed"), "{out}");
-        }
-        let redact: crate::fallback::DisplayRedactor = std::sync::Arc::new(scrub_one_line);
-        for line in [
-            super::sanitize_diag(&split),
-            crate::responses_api::one_line(&split),
-            crate::fallback::one_line(&split),
-            crate::fallback::apply_redact(&Some(redact), split.clone()),
-        ] {
-            assert_eq!(line.trim_end(), want);
-        }
-    }
-
     /// chela#294 (regression pin, passes on main): the `claude` subprocess scrub lists the
     /// supervisor's grant and parent call id (the `CHELA_` prefix), and both spawns use it.
     #[test]

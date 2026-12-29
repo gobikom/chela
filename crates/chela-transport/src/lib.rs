@@ -22,7 +22,7 @@ pub mod scrub;
 #[macro_export]
 macro_rules! feprintln {
     ($($arg:tt)*) => {
-        ::std::eprintln!("{}", $crate::scrub::final_mask(&$crate::scrub::for_parent(|| ::std::format!($($arg)*))))
+        ::std::eprintln!("{}", $crate::scrub::final_mask(&::std::format!($($arg)*)))
     };
 }
 
@@ -38,7 +38,7 @@ macro_rules! fprintln {
 #[macro_export]
 macro_rules! feprint {
     ($($arg:tt)*) => {
-        ::std::eprint!("{}", $crate::scrub::final_mask(&$crate::scrub::for_parent(|| ::std::format!($($arg)*))))
+        ::std::eprint!("{}", $crate::scrub::final_mask(&::std::format!($($arg)*)))
     };
 }
 
