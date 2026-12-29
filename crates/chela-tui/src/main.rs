@@ -983,8 +983,9 @@ fn run(mode: Mode, answers: Option<bool>) -> std::io::Result<()> {
             }
         }
         batch_notices(&rx, &mut app.live, BATCH_WAIT);
-        // Idle, chela ends by itself once its input ends, and only then is its session free
-        // for `--continue`: a TERM would keep it taken for two minutes.
+        // Idle, or with its turn just cancelled, chela ends by itself once its input ends, and
+        // only then is its session free for `--continue`: a TERM would keep it taken for two
+        // minutes.
         let limit = Instant::now() + Duration::from_secs(1);
         while !app.live.busy
             && signals::pending().is_none()
@@ -13341,6 +13342,7 @@ mod wire_tests {
             assert_eq!(rows.matches("/model opus").count(), 1, "{end}: {rows}");
             assert_eq!(rows.contains("❯ /model opus"), ran, "{end}: {rows}");
             assert!(rows.contains("❯ work"));
+            assert_eq!(app.queue.waiting(), 0, "{end}");
         }
     }
 

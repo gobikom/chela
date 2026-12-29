@@ -258,14 +258,7 @@ impl InputQueue {
             }
             InputFact::Rejected { seq, not_delivered } => {
                 if let Some(line) = self.frames.remove(&seq) {
-                    if line.state == Queued {
-                        self.framed_waiting = self.framed_waiting.map(|n| n.saturating_sub(1));
-                    }
-                    // The rest can still wait: a line without a receipt too, and the steers left at
-                    // the turn's end as one prompt.
-                    let count = |state| self.frames.values().filter(|l| l.state == state).count();
-                    let most = count(Queued) + count(Sent) + count(Model) + count(Steering).min(1);
-                    self.framed_waiting = self.framed_waiting.map(|n| n.min(most));
+                    self.no_longer_waits(line.state);
                     if not_delivered || !line.echoed {
                         rows.push(not_run(
                             if not_delivered {
@@ -280,14 +273,28 @@ impl InputQueue {
             }
             InputFact::ModelDone(seq) => {
                 // Its receipts can be lost, then this is the first news of it.
-                if let Some(line) = self.frames.remove(&seq).filter(|line| !line.echoed) {
-                    echo(&mut rows, &line.text);
+                if let Some(line) = self.frames.remove(&seq) {
+                    self.no_longer_waits(line.state);
+                    if !line.echoed {
+                        echo(&mut rows, &line.text);
+                    }
                 }
             }
             InputFact::TurnBoundary => self.frames.retain(|_, line| line.state != Leftover),
             InputFact::Unpaired => {}
         }
         (rows, starts_turn)
+    }
+
+    /// A frame left without a take, so no `waiting` came with it.
+    fn no_longer_waits(&mut self, was: FrameState) {
+        use FrameState::*;
+        // The rest can still wait: a line without a receipt too, and the steers left at
+        // the turn's end as one prompt.
+        let count = |state| self.frames.values().filter(|l| l.state == state).count();
+        let most = count(Queued) + count(Sent) + count(Model) + count(Steering).min(1);
+        let left = |n: usize| n.saturating_sub((was == Queued) as usize).min(most);
+        self.framed_waiting = self.framed_waiting.map(left);
     }
 
     /// A line was written to chela's stdin (only after the write succeeded).
