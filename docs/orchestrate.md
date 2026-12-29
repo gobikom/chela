@@ -181,13 +181,17 @@ child, so the session is never blocked and nothing runs in-process.
   `orchestrate-runs/` are not pruned.
 
 The child runs in its own session, with this session's environment minus the same startup and
-grant keys every supervised child loses, and no `CHELA_INPUT_EVENTS`; nothing is added. Its
+grant keys every supervised child loses, and without `CHELA_INPUT_EVENTS` or `CHELA_TERMINAL_CHAT`. Its
 stdout and stderr go to `orchestrate-runs/` next to `sessions.db` (directory `0700`, files
 `0600`). It outlives `/exit`: `/exit` lists the running batches (`chela-tui` too, on every quit) and `kill -TERM -PID` stops one.
 A session started with `--sandbox`, `--policy`, `--profile`, `--mcp`, `--no-gh`,
 `--no-user-instructions`, `--proactive` or under an attended parent refuses `/orchestrate`, because the batch builds its worker context from
 configuration defaults and would be wider than the session; run `chela orchestrate` from a
 shell instead. A sandbox set only as `sandbox.preset` in `config.json` refuses nothing here.
+The chat's sandbox default applies to in-process batches without a recorded level unless the line sets
+`--sandbox` or `--no-commands`. In an approval chat with the default, external workers are refused because
+they cannot be confined; run `chela orchestrate` from a shell instead.
+Commands in a batch using the chat default run inside the sandbox without asking, even when credentials are present.
 The workers of a batch that `/orchestrate` starts run their commands **without asking through the
 approvals of this session**, also when the session itself asks before every command. The one
 exception is an irreversible command such as `git push`: it is refused, and the job waits for

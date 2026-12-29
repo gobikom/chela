@@ -5839,9 +5839,10 @@ fn unconfined_line(can_start: bool) -> String {
     format!("this chat has no sandbox: commands (bash) run without asking and without a sandbox. {remedy}")
 }
 
-fn sandbox_default_line(macos: bool) -> String {
+fn sandbox_default_line(macos: bool, approval_channel: bool) -> String {
     let net = if macos { " and have no network" } else { "" };
-    format!("this chat runs sandboxed (workspace-write): commands write only inside the work folder{net}. To opt out, start with --sandbox danger-full-access or --policy allow-all.")
+    let choice = ["--sandbox danger-full-access or ", ""][usize::from(approval_channel)];
+    format!("this chat runs sandboxed (workspace-write): commands write only inside the work folder{net}. To opt out, start with {choice}--policy allow-all.")
 }
 
 /// True when a sandbox preset was set on the CLI or in config. The notice uses this.
@@ -5955,6 +5956,7 @@ fn bash_remedy(approval_channel: bool, lifted: bool, asked: bool, note: Option<&
     let note = note.filter(|note| !note.is_empty());
     match (approval_channel, asked, note.and_then(sandbox_reason_words)) {
         (true, true, _) => (inactive, note.map(str::to_string)),
+        (true, false, Some(words)) if words != "filesystem confinement is not available here" => ("The sandbox cannot protect credential and secret files".into(), Some(words.into())),
         // A sandbox that already has a warning should not be recommended again.
         (_, false, words) if note.is_some() => ("Could not start the sandbox".into(), words.or(Some("the reason is not known")).map(str::to_string)),
         (true, false, _) => ("Start with --sandbox <preset> to make bash approvable".into(), None),
@@ -5975,10 +5977,16 @@ fn bash_denial_remedy(approval_channel: bool, lifted: bool, asked: bool, note: O
 
 /// Outermost on the direct path and the agent/ bridge: a measured `headless.bash-capability`
 /// deny names this run's [`bash_denial_remedy`] before the `--policy allow-all` opt-out.
-struct BashRemedy(Box<dyn PolicyEngine>, String);
+struct BashRemedy(Box<dyn PolicyEngine>, String, Option<String>);
 
 #[rustfmt::skip] // compact: chela crate LOC budget
 impl BashRemedy {
+    fn startup_denial(&self, tool: &str) -> Option<chela_policy::PolicyDecision> {
+        self.2.as_ref().filter(|_| chela_policy::COMMAND_TOOLS.contains(&tool)).map(|reason| {
+            chela_policy::PolicyDecision::DenyTerminal { policy_id: "sandbox.startup".into(), reason: reason.clone() }
+        })
+    }
+
     fn name(&self, decision: chela_policy::PolicyDecision, ctx: Option<&PolicyContext>) -> chela_policy::PolicyDecision {
         use chela_policy::PolicyDecision::DenyTerminal;
         match decision {
@@ -5994,10 +6002,13 @@ impl BashRemedy {
 #[rustfmt::skip] // compact: chela crate LOC budget
 impl PolicyEngine for BashRemedy {
     fn check(&self, tool: &str, input: &serde_json::Value, ctx: Option<&PolicyContext>) -> chela_policy::PolicyDecision {
-        self.name(self.0.check(tool, input, ctx), ctx)
+        self.startup_denial(tool).unwrap_or_else(|| self.name(self.0.check(tool, input, ctx), ctx))
     }
     fn policy_id(&self) -> &'static str { self.0.policy_id() }
     fn check_with_approval(&self, tool: &str, input: &serde_json::Value, ctx: Option<&PolicyContext>) -> chela_policy::Approval {
+        if let Some(denial) = self.startup_denial(tool) {
+            return chela_policy::Approval::Decided(denial);
+        }
         match self.0.check_with_approval(tool, input, ctx) {
             chela_policy::Approval::Decided(d) => chela_policy::Approval::Decided(self.name(d, ctx)),
             ask => ask,
@@ -7386,7 +7397,7 @@ fn build_runtime_with_emitter(
         _ => None,
     };
     if confinement_active && options.sandbox_default.get().is_some() {
-        let message = sandbox_default_line(cfg!(target_os = "macos"));
+        let message = sandbox_default_line(cfg!(target_os = "macos"), options.approval_channel);
         if options.output_format == OutputFormat::Text {
             elog!("chela: {message}");
         }
@@ -7420,13 +7431,17 @@ fn build_runtime_with_emitter(
         Some(SandboxPreset::ReadOnly | SandboxPreset::WorkspaceWrite)
     ) && !sandbox_status.filesystem_active;
     let default_warning = options.sandbox_default.get().is_some() && warning.is_some();
+    let mut startup_denial = None;
     if let Some(mut warning) = warning {
-        if default_warning {
-            if let Event::Error { code, message, .. } = &mut warning {
+        if let Event::Error { code, message, .. } = &mut warning {
+            if default_warning {
                 let why = sandbox_reason_words(message).unwrap_or("the reason is not known");
                 let off = "Commands are off. To opt out, start with --policy allow-all.";
                 *message = if preset_failed {
                     *code = "bash_unavailable".into();
+                    if loaded_secrets.is_none() {
+                        eprintln!("[chela] WARNING: the secrets config failed to load");
+                    }
                     format!("Could not start the sandbox: {why}. {off}")
                 } else {
                     let effect = if bash_refused(policy_choice, &policy_context) {
@@ -7438,6 +7453,9 @@ fn build_runtime_with_emitter(
                         "The sandbox cannot protect credential and secret files: {why}. {effect}"
                     )
                 };
+            }
+            if options.approval_channel && preset_failed {
+                startup_denial = Some(message.clone());
             }
         }
         emitter.emit_lossy(&warning);
@@ -7534,9 +7552,10 @@ fn build_runtime_with_emitter(
     };
     // The bridge's policy chain: the direct path's base chain (GitSafety → Budget →
     // [profile Tier] → [config Tier] → selected, PR #990 review), its overrides, PhasePolicyLayer.
-    let bridge_remedy = remedy.clone();
-    let agent_bridge_policy =
-        move || -> Box<dyn PolicyEngine> { Box::new(BashRemedy(bridge_stack(), bridge_remedy)) };
+    let (bridge_remedy, bridge_denial) = (remedy.clone(), startup_denial.clone());
+    let agent_bridge_policy = move || -> Box<dyn PolicyEngine> {
+        Box::new(BashRemedy(bridge_stack(), bridge_remedy, bridge_denial))
+    };
     let (bridge, executor, mcp_runtime) = select_agent_bridge(
         mcp_registry,
         is_agent_model,
@@ -8081,12 +8100,19 @@ fn build_runtime_with_emitter(
                 eprintln!("[agents] note: this session has no session store (--no-persist or it could not open), so sub-agents get no mailbox to send to");
             }
             // chela#1202: computed once; the spawn gate and the child's argv carry the same set.
-            let approval_tools =
-                spawn_approval_tools(&allowed, &base_chain_for(selected_policy(policy_choice)));
+            // A child must not retry a sandbox that failed in the parent.
+            let mut child_tools = allowed.clone();
+            if startup_denial.is_some() {
+                child_tools.retain(|tool| !chela_policy::COMMAND_TOOLS.contains(&tool.as_str()));
+            }
+            let approval_tools = spawn_approval_tools(
+                &child_tools,
+                &base_chain_for(selected_policy(policy_choice)),
+            );
             match build_subagent_context(
                 &options,
                 &config,
-                &allowed,
+                &child_tools,
                 policy_choice,
                 &confinement,
                 legacy,
@@ -8134,7 +8160,7 @@ fn build_runtime_with_emitter(
         initial_session,
         api_client,
         executor,
-        Box::new(BashRemedy(policy_engine, remedy)) as Box<dyn PolicyEngine>,
+        Box::new(BashRemedy(policy_engine, remedy, startup_denial)) as Box<dyn PolicyEngine>,
         system_prompt,
     )
     .with_policy_context(policy_context)
@@ -10311,7 +10337,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // chela#1349: lines the REPL received but never dispatched because `/exit` was typed
     // during the turn; reported once after the loop.
     let mut not_run: Vec<String> = Vec::new();
-    let mut orchestrate_runs = orchestrate_repl::Runs::new(orchestrate_restricted, sandbox_default);
+    let mut orchestrate_runs =
+        orchestrate_repl::Runs::new(orchestrate_restricted, sandbox_default, false);
     // chela#281 PR-281b: stream-json mode (no text renderer) shows command replies as events.
     let reply_json = text_renderer.is_none();
     loop {
@@ -15030,6 +15057,7 @@ mod tests {
                 (false, Some(false), true, Some(raw), inactive.into()),
                 (true, None, true, Some(raw), inactive.into()),
                 (true, None, false, Some(raw), "Could not start the sandbox".into()),
+                (true, None, false, Some("secrets config failed to load"), "The sandbox cannot protect credential and secret files".into()),
                 (true, None, false, Some("unknown warning"), "Could not start the sandbox".into()),
                 (false, Some(false), true, None, format!("{inactive}: use --sandbox workspace-write or read-only")),
                 (false, Some(false), false, Some(raw), "Could not start the sandbox".into()),
@@ -15039,10 +15067,13 @@ mod tests {
                 let notice = bash_unavailable_notice(channel, chat, headless, &c, asked, note);
                 let notice = notice.expect("notice");
                 assert!(notice.contains(&remedy), "{notice}");
+                if note == Some("unknown warning") {
+                    assert!(notice.contains("the reason is not known"), "{notice}");
+                }
                 // The same remedy; "them" (the notice's commands) is named in the denial.
                 let remedy = remedy.replace(" them ", " commands ");
                 let named = crate::bash_denial_remedy(channel, chat == Some(true), asked, note);
-                let engine = crate::BashRemedy(crate::selected_policy(headless), named);
+                let engine = crate::BashRemedy(crate::selected_policy(headless), named, None);
                 let decided = match engine.check_with_approval("bash", &ls(), Some(&c)) {
                     Approval::Decided(decision) => decision,
                     ask => panic!("{ask:?}"),
@@ -15059,7 +15090,7 @@ mod tests {
                 }
             }
             // An unmeasured run is not given a remedy it may not have.
-            let engine = crate::BashRemedy(crate::selected_policy(headless), "X".into());
+            let engine = crate::BashRemedy(crate::selected_policy(headless), "X".into(), None);
             let PolicyDecision::DenyTerminal { reason, .. } = engine.check("bash", &ls(), None)
             else {
                 panic!("expected a terminal denial");
@@ -28569,16 +28600,14 @@ mod sandbox_default_465 {
     }
 
     #[test]
+    #[rustfmt::skip]
     fn startup_line_is_exact() {
         let tail = "To opt out, start with --sandbox danger-full-access or --policy allow-all.";
         assert_eq!(
-            sandbox_default_line(true),
+            sandbox_default_line(true, false),
             format!("this chat runs sandboxed (workspace-write): commands write only inside the work folder and have no network. {tail}")
         );
-        assert_eq!(
-            sandbox_default_line(false),
-            format!("this chat runs sandboxed (workspace-write): commands write only inside the work folder. {tail}")
-        );
+        assert_eq!(sandbox_default_line(false, true), "this chat runs sandboxed (workspace-write): commands write only inside the work folder. To opt out, start with --policy allow-all.");
     }
 
     fn ctx() -> PolicyContext {

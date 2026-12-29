@@ -70,6 +70,7 @@ pub(crate) enum OrchestrateOptions {
         no_commands: bool,
         /// chela#652: the least sandbox level of this batch's workers.
         sandbox: Option<SandboxPreset>,
+        sandbox_default: bool,
         gate_file: Option<PathBuf>,
         /// chela#282: concurrent supervisor slots, 1..=8 (1 = today's single loop).
         max_parallel: u8,
@@ -94,7 +95,8 @@ impl OrchestrateOptions {
         let mut args = args.iter().map(String::as_str);
         while let Some(flag) = args.next() {
             let value = match flag {
-                "--quiet" | "--json" | "--allow-external-author" | "--no-commands" => "",
+                "--sandbox-default" | "--quiet" | "--json" | "--no-commands" => "",
+                "--allow-external-author" => "",
                 "--batch" | "--report" | "--worker" | "--claude-bin" | "--gate-file"
                 | "--issues" | "--repo" | "--batch-id" | "--gh-bin" | "--agent"
                 | "--max-parallel" | "--mail-to" | "--sandbox" => args
@@ -129,7 +131,11 @@ impl OrchestrateOptions {
                     let sandbox = flags.remove("--sandbox").map(str::parse::<SandboxPreset>);
                     let sandbox =
                         (sandbox.transpose()).map_err(|e| usage(format!("--sandbox: {e}")))?;
-                    if sandbox.is_some() && worker != WorkerChoice::InProcess {
+                    let sandbox_default = flags.remove("--sandbox-default").is_some();
+                    if sandbox_default && sandbox.is_some() {
+                        return Err(usage("--sandbox-default conflicts with --sandbox".into()));
+                    }
+                    if (sandbox.is_some() || sandbox_default) && worker != WorkerChoice::InProcess {
                         return Err(usage(EXTERNAL_SANDBOX.into()));
                     }
                     let source = match mode {
@@ -146,6 +152,7 @@ impl OrchestrateOptions {
                         quiet: flags.remove("--quiet").is_some(),
                         no_commands,
                         sandbox,
+                        sandbox_default: sandbox_default && !no_commands,
                         gate_file: flags.remove("--gate-file").map(PathBuf::from),
                         max_parallel: flags
                             .remove("--max-parallel")
@@ -778,31 +785,38 @@ fn in_git_work_tree(cwd: &str) -> bool {
         .any(|dir| dir.join(".git").exists())
 }
 
-/// The sandbox level this run asks for its workers: the stricter of the flag and what an
-/// earlier run of the batch recorded, so a resume keeps the level without the flag.
+/// A chat default fills an empty record; an explicit flag can tighten it.
+#[rustfmt::skip] // compact: chela crate LOC budget
 fn asked_level(
     path: &Path,
     id: &str,
     flag: Option<SandboxPreset>,
+    sandbox_default: bool,
     worker: &WorkerChoice,
     err: &mut dyn Write,
-) -> Result<Option<SandboxPreset>, String> {
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let cwd = ledger::canonical_cwd(&cwd).map_err(|e| e.to_string())?;
+    r: &SecretRedactor,
+) -> Result<(Option<SandboxPreset>, Option<File>), SupervisorExit> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string()).and_then(|cwd| ledger::canonical_cwd(&cwd).map_err(|e| e.to_string()))
+        .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
     let home = path.parent().unwrap_or(Path::new("."));
-    let recorded = batch_lock::peek_level(home, cwd.as_str(), id)?;
+    // Keep the lock from the default decision through submission.
+    let lock = sandbox_default.then(|| driver_lock(home, cwd.as_str(), id, err, r)).transpose()?;
+    let recorded = batch_lock::peek_level(home, cwd.as_str(), id)
+        .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
+    if sandbox_default {
+        return Ok((recorded.or(Some(SandboxPreset::WorkspaceWrite)), lock));
+    }
     let asked = batch_lock::strictest(recorded, flag);
     if *worker != WorkerChoice::InProcess && asked.is_some_and(SandboxPreset::restricts_filesystem)
     {
-        return Err(format!(
-            "batch {id} was started with a sandbox level; an external worker cannot be confined"
-        ));
+        let msg = format!("batch {id} was started with a sandbox level; an external worker cannot be confined");
+        return Err(diagnostic(err, r, ExitCode::TaskFailed, &msg));
     }
     if let (Some(flag), Some(kept)) = (flag, asked.filter(|_| asked != flag)) {
         let (flag, kept) = (flag.as_str(), kept.as_str());
         let _ = writeln!(err, "[chela] orchestrate {id}: this batch was started with --sandbox {kept}; --sandbox {flag} does not loosen it (use a new batch_id)");
     }
-    Ok(asked)
+    Ok((asked, lock))
 }
 
 struct Observer {
@@ -818,8 +832,18 @@ struct Observer {
     report: Option<BatchReport>,
     /// The batch driver lock (chela#256), held until the process ends.
     lock: Option<File>,
+    sandbox_default: bool,
     /// #266: the `--mail-to` bridge, when the operator asked for one.
     bridge: Option<MailBridge>,
+}
+
+#[rustfmt::skip] // compact: chela crate LOC budget
+fn driver_lock(home: &Path, cwd: &str, id: &str, err: &mut dyn Write, r: &SecretRedactor) -> Result<File, SupervisorExit> {
+    match batch_lock::acquire(home, cwd, id) {
+        Ok((file, _)) => Ok(file),
+        Err(batch_lock::LockError::Busy(lock)) => Err(diagnostic(err, r, ExitCode::PolicyBlock, &format!("another chela orchestrate is driving batch {id} (lock {}); not driving", lock.display()))),
+        Err(batch_lock::LockError::Io(e)) => Err(diagnostic(err, r, ExitCode::TaskFailed, &format!("cannot take the batch driver lock: {e}"))),
+    }
 }
 
 impl LoopHooks for Observer {
@@ -836,19 +860,8 @@ impl LoopHooks for Observer {
         let scope = Scope { cwd, id };
         // One driver per batch, taken before any ledger write (chela#256).
         let home = self.path.parent().unwrap_or(Path::new("."));
-        match batch_lock::acquire(home, cwd, id) {
-            Ok((file, _)) => self.lock = Some(file),
-            Err(batch_lock::LockError::Busy(lock)) => {
-                let msg = format!(
-                    "another chela orchestrate is driving batch {id} (lock {}); not driving",
-                    lock.display()
-                );
-                return Err(diagnostic(err, r, ExitCode::PolicyBlock, &msg));
-            }
-            Err(batch_lock::LockError::Io(e)) => {
-                let msg = format!("cannot take the batch driver lock: {e}");
-                return Err(diagnostic(err, r, ExitCode::TaskFailed, &msg));
-            }
+        if self.lock.is_none() {
+            self.lock = Some(driver_lock(home, cwd, id, err, r)?);
         }
         let db =
             Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -865,14 +878,14 @@ impl LoopHooks for Observer {
                 let msg = "another run asked for a stricter sandbox level; run this again";
                 return Err(diagnostic(err, r, ExitCode::TaskFailed, msg));
             }
-            if recorded != sandbox {
+            scope
+                .submit(writer, &self.batch, label)
+                .map_err(|e| diagnostic(err, r, ExitCode::PolicyBlock, &e))?;
+            if recorded != sandbox && !(self.sandbox_default && recorded.is_some()) {
                 batch_lock::record_level(lock, sandbox)
                     .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
             }
         }
-        scope
-            .submit(writer, &self.batch, label)
-            .map_err(|e| diagnostic(err, r, ExitCode::PolicyBlock, &e))?;
         self.redactor = r.clone();
         self.cwd = cwd.into();
         self.db = Some(db);
@@ -1258,6 +1271,7 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
             mail_to,
             no_commands,
             sandbox,
+            sandbox_default,
         } => {
             // Inherited by every child; this process runs no model tools.
             if no_commands {
@@ -1281,14 +1295,15 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
                 Err(msg) => return diagnostic(&mut err, &pattern, ExitCode::PolicyBlock, &msg),
             };
             let path = SessionStore::default_path();
-            let sandbox = match asked_level(&path, &batch.batch_id, sandbox, &worker, &mut err) {
-                Ok(sandbox) => sandbox,
-                Err(msg) => return diagnostic(&mut err, &pattern, ExitCode::TaskFailed, &msg),
+            let id = &batch.batch_id;
+            #[rustfmt::skip]
+            let (sandbox, lock) = match asked_level(&path, id, sandbox, sandbox_default, &worker, &mut err, &pattern) {
+                Ok(level) => level,
+                Err(exit) => return exit,
             };
             let mut options = SupervisorCliOptions::for_batch(&batch.batch_id, worker, bin)
                 .with_parallel(max_parallel)
                 .with_sandbox(sandbox);
-            let id = &batch.batch_id;
             match gate_file
                 .as_deref()
                 .map(chela_kernel::gate_rules::load_rules)
@@ -1327,7 +1342,8 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
                 previous: None,
                 failures: 0,
                 report: None,
-                lock: None,
+                lock,
+                sandbox_default,
                 bridge: mail_to.map(MailBridge::new),
             };
             let exit = supervisor_cli::run_hooked(options, &mut hooks);
@@ -1474,6 +1490,7 @@ mod tests {
                 failures: 0,
                 report: None,
                 lock: None,
+                sandbox_default: false,
                 bridge: None,
             }
         }
@@ -1798,12 +1815,33 @@ mod tests {
                 "do not match the selected",
             ),
             (
+                "--batch f.json --sandbox read-only --sandbox-default",
+                "conflicts with --sandbox",
+            ),
+            (
                 "--batch f.json --sandbox read-only --sandbox read-only",
                 "duplicate flag --sandbox",
             ),
         ] {
             let error = parse(line).unwrap_err();
             assert!(error.contains(wanted), "{line}: {error}");
+        }
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn chat_default_only_fills_an_empty_sandbox_record() {
+        let fx = Fixture::new();
+        let cwd = ledger::canonical_cwd(&std::env::current_dir().unwrap()).unwrap();
+        for (id, record) in [("empty", None), ("open", Some(SandboxPreset::DangerFullAccess)), ("closed", Some(SandboxPreset::ReadOnly))] {
+            let (mut file, path) = batch_lock::acquire(fx.dir.path(), cwd.as_str(), id).unwrap();
+            batch_lock::record_level(&mut file, record).unwrap();
+            drop(file);
+            let mut err = Vec::new();
+            let (level, lock) = asked_level(&fx.path(), id, None, true, &WorkerChoice::InProcess, &mut err, &fx.observer().redactor).unwrap();
+            assert_eq!(level, record.or(Some(SandboxPreset::WorkspaceWrite)));
+            assert!(err.is_empty() && lock.is_some());
+            assert_eq!(std::fs::read_to_string(path).unwrap(), record.map_or_else(String::new, |level| format!("{}\n", level.as_str())));
         }
     }
 
@@ -1835,6 +1873,15 @@ mod tests {
             assert!(err.contains("stricter sandbox level"), "{err}");
             assert_eq!((rows(), peek()), (0, Some(SandboxPreset::WorkspaceWrite)));
         }
+        let mut rejected = fx.observer();
+        start(Some(SandboxPreset::WorkspaceWrite)).0.unwrap();
+        rejected.batch.tasks[0].key = "different".into();
+        let r = rejected.redactor.clone();
+        #[rustfmt::skip]
+        let denied = rejected.before_loop(&mut fx.db(), &fx.cwd, "in-process", &r, &mut Vec::new(), Some(SandboxPreset::ReadOnly));
+        assert!(denied.is_err());
+        assert_eq!(peek(), Some(SandboxPreset::WorkspaceWrite));
+        drop(rejected);
         assert_eq!(start(Some(SandboxPreset::ReadOnly)).0, Ok(()));
         assert_eq!((rows(), peek()), (1, Some(SandboxPreset::ReadOnly)));
     }

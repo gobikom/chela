@@ -15,21 +15,23 @@ A terminal chat that has none of them, and would otherwise have got the default 
 
 Set `sandbox.preset` in `config.json`, for example `{"sandbox":{"preset":"workspace-write"}}`.
 The `--sandbox` flag overrides this setting. The available presets are `read-only`,
-`workspace-write`, and `danger-full-access`. Without the setting a run has no preset, with one
-exception: a terminal chat (the plain prompt on a terminal, or `chela-tui`) that finds a credential
-and is given no `--sandbox`, no `--policy`, no gh token file (`sandbox.gh_token_file` or
+`workspace-write`, and `danger-full-access`. Without a preset or an explicit choice below,
+`workspace-write` is the default for a plain terminal chat that finds a credential and for a
+framed chat with `--approval-channel` and `CHELA_TERMINAL_CHAT=1`, even without credentials.
+The default applies only if the chat has no `--sandbox`, no `--policy`, no gh token file (`sandbox.gh_token_file` or
 `--gh-token-file`) and no tmux socket (`sandbox.tmux` or `--allow-tmux`: a granted socket runs
-commands on the host, outside any sandbox) runs under `workspace-write` (chela#465). It says so
+commands on the host, outside any sandbox). It says so
 in one start-up line (`this chat runs sandboxed (workspace-write): …`), and `process_start`
 carries `"sandbox":"workspace-write","sandbox_default":true`. Commands may then write only inside
 the work folder (operator verify commands excepted, see below), and on macOS they have no network and cannot read the home directory outside
 the work folder. **On Linux, commands under the presets (the default included) keep network access.** To opt out, start with `--policy allow-all` for unconfined commands (`--sandbox danger-full-access` disables only the preset).
-A plain chat drops a failed or downgraded default and says why. A framed chat with
-`--approval-channel` and `CHELA_TERMINAL_CHAT=1` defaults even without credentials and keeps the
-preset: a failed probe refuses commands at launch, but a later probe (at least 30 s later) can succeed.
+A plain chat drops a failed or downgraded default and says why. With `--approval-channel`,
+if a restricting preset cannot start, command tools and signed shell lines stay off for the session.
+Only runs without the channel can retry a failed probe (at least 30 seconds later).
 If the sandbox starts but cannot protect credential or secret files, commands without credentials
 still run inside it and can read those files; with credentials commands stay off.
-`/orchestrate` passes the chat default to in-process workers unless the line sets `--sandbox` or `--no-commands`.
+`/orchestrate` uses the chat default for in-process batches without a recorded level unless the line sets `--sandbox` or `--no-commands`.
+Commands in a batch using this default run inside the sandbox without asking, even when credentials are present.
 Sub-agents get the same preset. `-p`, unmarked stream-json, framed sessions without the channel,
 `--proactive --unattended`, standalone orchestrate and the supervisor never get the chat default.
 Operator verify commands (`verify_commands` and `test_after_edit`) run outside the sandbox,

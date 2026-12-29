@@ -999,7 +999,7 @@ fn run_framed_loop(
     let runtime = &mut bundle.runtime;
     let restored = crate::restored_unknown(&runtime.spend());
     let mut orchestrate_runs =
-        crate::orchestrate_repl::Runs::new(orchestrate_restricted, sandbox_default);
+        crate::orchestrate_repl::Runs::new(orchestrate_restricted, sandbox_default, human_channel);
     let show_batches = |notices: Vec<String>| {
         for notice in notices {
             let redactor = &bundle.secret_redactor;

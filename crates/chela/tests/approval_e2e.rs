@@ -705,9 +705,13 @@ done
 }
 
 fn openai_bash_sse(command: &str) -> String {
-    let arguments = json!({"command": command}).to_string();
+    openai_tool_sse("bash", &json!({"command": command}))
+}
+
+fn openai_tool_sse(tool: &str, input: &Value) -> String {
+    let arguments = input.to_string();
     let call = json!({"index":0,"id":"call_1","type":"function",
-        "function":{"name":"bash","arguments":arguments}});
+        "function":{"name":tool,"arguments":arguments}});
     format!(
         "\u{1c}{}",
         openai_sse(json!({"tool_calls":[call]}), "tool_calls")
@@ -3230,14 +3234,14 @@ fn asked(events: &[Value]) -> bool {
 /// Exercise the model's command executor, not the signed user-shell path.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn model_bash_uses_the_approval_chat_default() {
+fn model_commands_use_the_approval_chat_default() {
     use chela_kernel::config::SandboxPreset::WorkspaceWrite;
     let supported = chela_tools::bash::preset_sandbox_status(
         &std::env::current_dir().unwrap(),
         Some(WorkspaceWrite),
     )
     .filesystem_active;
-    for (probe, downgraded, credentials, mode) in [
+    let rows = [
         (true, false, true, "ask"),
         (true, false, false, "auto"),
         (true, true, false, "auto"),
@@ -3245,8 +3249,13 @@ fn model_bash_uses_the_approval_chat_default() {
         (false, false, true, "auto"),
         (false, false, false, "ask"),
         (false, false, false, "auto"),
-    ] {
+    ];
+    let cases = rows
+        .into_iter()
+        .flat_map(|row| [("bash", row), ("monitor_start", row)]);
+    for (tool, (probe, downgraded, credentials, mode)) in cases {
         if probe && !supported {
+            eprintln!("skipping {tool} row (downgraded={downgraded}, credentials={credentials}, {mode}): no filesystem sandbox");
             continue;
         }
         let mut env = vec![("CHELA_TERMINAL_CHAT", "1")];
@@ -3268,13 +3277,17 @@ fn model_bash_uses_the_approval_chat_default() {
             |root| {
                 std::fs::write(root.join("ws/readable.txt"), "inside").unwrap();
                 let command = format!(
-                    "cat readable.txt > ran.log; echo escape > '{}'",
+                    "cat readable.txt > ran.log; echo escape > '{}'; touch finished",
                     root.join("outside").display()
                 );
+                let mut input = json!({"command": command});
+                if tool == "monitor_start" {
+                    input["description"] = json!("check sandbox writes");
+                }
                 if credentials {
-                    bash_call_sse(&command)
+                    tool_call_sse(tool, &input)
                 } else {
-                    openai_bash_sse(&command)
+                    openai_tool_sse(tool, &input)
                 }
             },
             true,
@@ -3300,10 +3313,22 @@ fn model_bash_uses_the_approval_chat_default() {
             s.send(answer(&next, "a1", "allow"));
             s.wait_for("turn_end", |e| e["type"] == "turn_end");
         }
+        if probe && tool == "monitor_start" {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !s.root.join("ws/finished").exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         let (events, _, root) = s.finish();
         let ran = std::fs::read_to_string(root.join("ws/ran.log")).ok();
         let escaped = root.join("outside").exists();
+        let finished = root.join("ws/finished").exists();
         std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(finished, probe, "{events:#?}");
+        if !probe {
+            assert!(!asked(&events), "{events:#?}");
+            assert!(events.iter().any(|e| e["policy_id"] == "sandbox.startup"));
+        }
         assert_eq!(ran.as_deref(), probe.then_some("inside"), "{events:#?}");
         assert!(!escaped, "command escaped: {events:#?}");
     }
