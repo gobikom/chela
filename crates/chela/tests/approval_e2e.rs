@@ -3292,14 +3292,14 @@ fn model_bash_uses_the_approval_chat_default() {
             "{start}"
         );
         s.send(json!({"type":"prompt","id":"p1","text":"run it"}));
-        let next = s.wait_for("approval or result", |e| {
-            e["type"] == "approval_request" || e["type"] == "tool_result"
+        // With credentials a refused command ends the turn without a result.
+        let next = s.wait_for("approval or turn_end", |e| {
+            e["type"] == "approval_request" || e["type"] == "turn_end"
         });
         if next["type"] == "approval_request" {
             s.send(answer(&next, "a1", "allow"));
-            s.wait_for("tool_result", |e| e["type"] == "tool_result");
+            s.wait_for("turn_end", |e| e["type"] == "turn_end");
         }
-        s.wait_for("turn_end", |e| e["type"] == "turn_end");
         let (events, _, root) = s.finish();
         let ran = std::fs::read_to_string(root.join("ws/ran.log")).ok();
         let escaped = root.join("outside").exists();
