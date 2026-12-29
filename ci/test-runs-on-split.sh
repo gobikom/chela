@@ -2743,11 +2743,14 @@ def tracked_with(files, pinned, word):
 
 # M457 (#545 668-7): only a bare word naming a directory of pinned action files is exempt.
 ACT = "m457dir/a/action.yml"
+BYTE_ACT = "m457dir/\udcff/action.yml"
 for tname, files, pinned, suffix, red in (
         ("a directory holding only pinned action files", [ACT, "m457dir/action.yaml"], [ACT, "m457dir/action.yaml"], "", False),
         ("the same directory with a trailing slash", [ACT, "m457dir/action.yaml"], [ACT, "m457dir/action.yaml"], "/", True),
         ("an action file that is not pinned", [ACT], [], "", True),
         ("a script beside a pinned action", [ACT, "m457dir/a/run.sh"], [ACT], "", True),
+        ("an undecodable name beside a pinned action", [ACT, "m457dir/\udcff.txt"], [ACT], "", True),
+        ("a pinned action with an undecodable path", [BYTE_ACT], [BYTE_ACT], "", True),
         ("a pinned file that is not an action", ["m457dir/x.yml"], ["m457dir/x.yml"], "", True),
         ("a file of that name", ["m457dir"], ["m457dir"], "", True)):
     if bool(tracked_with(files, pinned, "m457dir" + suffix)) is red:

@@ -644,11 +644,12 @@ ok "patches: $(printf '%s\n' "$modified_dests" | grep -c .) modified files each 
 # split into one entry per file-cell token: the token, plus the row's date, change and why. Each
 # entry must still be there, in either place and at least as often. The exceptions follow the file:
 #   - the path is in the base and gone from this tree: the entry may go too, or become `removed:<path>`;
-#   - git sees the path as renamed: the entry stays as it is or names the new path;
+#   - git sees the path as renamed: keep the entry or name the new path (unless it starts with `removed:`);
 #   - an entry written `removed:<path>` may name the path again;
+#   - a token starting with `removed:removed:` must stay;
 #   - the path is neither in the base nor in this tree: the entry may become `removed:<path>`, with the
-#     same date, change and reason. This is the way out when two changes cross, one adding a row that
-#     names a file and the other deleting that file: main is then red until a change writes `removed:`.
+#     same date, change and reason. This is one way to keep a record when two changes cross, one adding
+#     a row that names a file and the other deleting that file.
 # Any other entry has to stay: a `removed:<path>`, a path that was gone before, a token that is not a
 # plain path (old rows hold some). Editing the text of a row counts as deleting it: the log is
 # append-only. Limits: a file moved with more than half of it rewritten is not seen as a rename (a
@@ -662,7 +663,7 @@ ok "patches: $(printf '%s\n' "$modified_dests" | grep -c .) modified files each 
 # False reds, and the edit that passes. All of them keep the record, so none hides a removal:
 #   - a file is deleted and a similar one is added or rewritten, so git reports a rename: name both, the
 #     old path as `removed:<old>` in a fragment (`removed:<old>, <new>`);
-#   - a chain (b becomes c, a becomes b): the row of b keeps b, which still exists, and may add c;
+#   - a chain (b becomes c, a becomes b): the row of b keeps b, which still exists, and may add c.
 #
 # The base in GitHub Actions is HEAD^1 of the commit under test: for a pull request (a fork's too)
 # the base branch, as HEAD is GitHub's merge commit; for a push to main, main before its last commit;
@@ -713,16 +714,6 @@ base_rows() { # the rows of PATCHES.md and of every fragment at R_BASE; fails if
 record_count() { # $1 = entries, $2 = path, $3 = date | change | why |: how many, `removed:` or not
   grep -cxF -e "$2"$'\t'"$3" -e "removed:$2"$'\t'"$3" <<<"$1"
 }
-record_pair_kept() { # $1 = base, $2 = head, $3 = path, $4 = date | change | why |
-  local double="removed:removed:$3"$'\t'"$4" reserve=0
-  # Main lets a missing legacy double-prefix row use the exact single-prefix row.
-  # If it does, that head row isn't also available to the counted pair.
-  if grep -qxF -- "removed:$3"$'\t'"$4" <<<"$2" &&
-    [ "$(grep -cxF -- "$double" <<<"$1")" -gt "$(grep -cxF -- "$double" <<<"$2")" ]; then
-    reserve=1
-  fi
-  [ "$(record_count "$2" "$3" "$4")" -ge "$(( $(record_count "$1" "$3" "$4") + reserve ))" ]
-}
 check_records() {
   local rows base head renames missing tok rest path new n
   rows=$(base_rows 2>/dev/null) || { fail "records: cannot read $PATCHES and $PATCHES_DIR/ at the base $R_BASE"; return; }
@@ -739,15 +730,13 @@ check_records() {
   while IFS=$'\t' read -r tok rest; do
     [ -n "$tok" ] || continue
     path=${tok#removed:}
-    # A legacy double prefix is outside the counted pair; keep main's exact-match rule.
-    if [[ "$path" = removed:* ]]; then
-      if grep -qxF -- "$path"$'\t'"$rest" <<<"$head"; then continue; fi
-    elif [ "$path" != "$tok" ] && record_pair_kept "$base" "$head" "$path" "$rest"; then
+    if [[ "$path" != "$tok" && "$path" != removed:* ]] \
+      && [ "$(record_count "$head" "$path" "$rest")" -ge "$(record_count "$base" "$path" "$rest")" ]; then
       continue
     fi
     if [ "$path" = "$tok" ] && [[ "$path" =~ ^[A-Za-z0-9_.][A-Za-z0-9_./-]*$ ]] \
       && [ ! -e "$path" ] && [ ! -L "$path" ] && ! git cat-file -e "$R_BASE:$path" 2>/dev/null; then
-      if record_pair_kept "$base" "$head" "$path" "$rest"; then continue; fi
+      if [ "$(record_count "$head" "$path" "$rest")" -ge "$(record_count "$base" "$path" "$rest")" ]; then continue; fi
       fail "a dated record of the base is gone or was edited, and its file was already gone (the one edit accepted is removed:$path with the same date, change and reason): $tok: ${rest:0:90}"
       continue
     fi
@@ -755,7 +744,7 @@ check_records() {
       && git cat-file -e "$R_BASE:$path" 2>/dev/null; then
       new=$(awk -F'\t' -v p="$path" '$2 == p { print $3; exit }' <<<"$renames")
       [ -n "$new" ] || continue
-      if grep -qxF -- "$new"$'\t'"$rest" <<<"$head"; then continue; fi
+      if [[ "$new" != removed:* ]] && grep -qxF -- "$new"$'\t'"$rest" <<<"$head"; then continue; fi
       fail "a dated record is gone, but its file was only renamed: $path is now $new (keep the row, or name the new path in it): ${rest:0:90}"
       continue
     fi

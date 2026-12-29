@@ -1156,8 +1156,8 @@ rb_git add -f -A; rb_git commit -q -m symlink; rb_git update-ref refs/remotes/or
 rm "$RB_TREE/docs/rb-link"; mkdir "$RB_TREE/docs/rb-link"; echo d > "$RB_TREE/docs/rb-link/new.txt"; rb_drop 'rb symlink'
 rb_case "a row deleted while its symlink became a directory" "$RB_GONE, and this change does not remove its file: docs/rb-link"
 rb_git update-ref refs/remotes/origin/main "$RB_BASE"
-# #545 668-1: two changes crossed. The base names RB_A, which another change deleted: main is red, and
-# the one accepted edit is `removed:` with the same date, change and reason.
+# #545 668-1: two changes crossed. The fragment still names RB_A, which another change deleted.
+# One way to keep the record is `removed:` with the same date, change and reason.
 rb_git rm -q "$RB_A"; rb_git commit -q -m crossed; rb_git update-ref refs/remotes/origin/main HEAD; RB_CROSS=$(rb_git rev-parse HEAD)
 rb_cross() { rb_git reset -q --hard "$RB_CROSS"; }
 RB_REMOVED="| 2026-01-02 | removed:$RB_A, $RB_B | rb change | rb why |"
@@ -1185,6 +1185,28 @@ rb_git add -f -A; rb_git commit -q -m overlap; rb_git update-ref refs/remotes/or
 rb_drop 'rb overlap'
 printf '%s\n' '| 2026-01-08 | removed:docs/rb-absent.txt | rb overlap | rb why |' >> "$RB_TREE/PATCHES.md"
 rb_case "one removed: row replacing a plain and a double-prefix row" "$RB_GONE"
+rb_git update-ref refs/remotes/origin/main "$RB_BASE"
+RB_PLAIN="| 2026-01-08 | docs/rb-absent.txt | rb overlap | rb why |"
+RB_SINGLE=${RB_PLAIN/docs\//removed:docs\/}
+RB_DOUBLE=${RB_SINGLE/removed:/removed:removed:}
+printf '%s\n' "$RB_PLAIN" "$RB_DOUBLE" "$RB_DOUBLE" >> "$RB_TREE/PATCHES.md"
+rb_git add -f -A; rb_git commit -q -m overlap-twice; rb_git update-ref refs/remotes/origin/main HEAD
+rb_drop 'rb overlap'; printf '%s\n' "$RB_SINGLE" "$RB_SINGLE" >> "$RB_TREE/PATCHES.md"
+rb_case "two removed: rows replacing a plain and two equal double-prefix rows" "$RB_GONE, and this change does not remove its file: removed:removed:docs/rb-absent.txt"
+rb_git update-ref refs/remotes/origin/main "$RB_BASE"
+printf '%s\n' "$RB_DOUBLE" >> "$RB_TREE/PATCHES.md"
+rb_git add -f -A; rb_git commit -q -m double-prefix; rb_git update-ref refs/remotes/origin/main HEAD
+rb_drop 'rb overlap'; printf '%s\n' "$RB_SINGLE" >> "$RB_TREE/PATCHES.md"
+rb_case "a double-prefix row rewritten to one prefix" "$RB_GONE, and this change does not remove its file: removed:removed:docs/rb-absent.txt"
+rb_git update-ref refs/remotes/origin/main "$RB_BASE"
+# The marker spelling cannot serve as both a crossed rewrite and the destination of a rename.
+RB_OLD_PATH=docs/rb-old.txt
+seq 2000 2200 > "$RB_TREE/$RB_OLD_PATH"
+printf '%s\n' "$RB_PLAIN" "${RB_PLAIN/docs\/rb-absent.txt/$RB_OLD_PATH}" >> "$RB_TREE/PATCHES.md"
+rb_git add -f -A; rb_git commit -q -m rename-marker; rb_git update-ref refs/remotes/origin/main HEAD
+mkdir -p "$RB_TREE/removed:docs"; rb_git mv "$RB_OLD_PATH" removed:docs/rb-absent.txt
+rb_drop 'rb overlap'; printf '%s\n' "$RB_SINGLE" >> "$RB_TREE/PATCHES.md"
+rb_case "one removed: row replacing an absent path and a renamed path" "its file was only renamed: $RB_OLD_PATH is now removed:docs/rb-absent.txt"
 rb_git update-ref refs/remotes/origin/main "$RB_BASE"
 # A base with rows whose file is not there: only a file that THIS change removes frees its row.
 cp "$RB_TREE/$RB_A" "$RB_TREE/docs/rb-0.txt"
