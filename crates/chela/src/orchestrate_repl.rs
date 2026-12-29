@@ -217,6 +217,7 @@ mod imp {
         expired: &dyn Fn() -> bool,
     ) -> String {
         let mut cmd = build_command(exe, "tasks", words, cwd);
+        cmd.env(chela_transport::scrub::OUTPUT_PART_ENV, "1"); // chela#601: `say` cleans it whole
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = match cmd.spawn() {
             Ok(child) => child,
@@ -595,10 +596,11 @@ mod imp {
             let dir = tempfile::tempdir().unwrap();
             let exe = stub(
                 dir.path(),
-                "if read x; then echo got-input; else echo eof; fi",
+                "if read x; then echo got-input; else echo eof$CHELA_OUTPUT_PART; fi",
             );
             let out = run_tasks(&exe, &[], dir.path(), Duration::from_secs(20));
-            assert!(out.contains("eof"), "{out}");
+            // chela#601: and it is told that its output is a part of a text cleaned whole.
+            assert!(out.contains("eof1"), "{out}");
         }
 
         /// Reads a pid a stub wrote, waiting (bounded, generously) for it to appear.

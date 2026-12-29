@@ -369,6 +369,22 @@ pub fn without_hidden<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Set for a `chela tasks` a session runs for its own reply (`/tasks`): see [`for_parent`].
+pub const OUTPUT_PART_ENV: &str = "CHELA_OUTPUT_PART";
+
+/// chela#601: run `f`, which cleans one line of this process's stderr (or a `tasks` output).
+/// Another chela joins those lines and cleans them again when this process is a subagent or
+/// has [`OUTPUT_PART_ENV`]: there each line is a part ([`without_hidden`]).
+#[doc(hidden)]
+pub fn for_parent<R>(f: impl FnOnce() -> R) -> R {
+    let set = |key: &&str| std::env::var_os(key).is_some();
+    if ["CHELA_SUBAGENT", OUTPUT_PART_ENV].iter().any(set) {
+        without_hidden(f)
+    } else {
+        f()
+    }
+}
+
 /// chela#44 round 3b: the rule-A mode on this thread: `None` both, `Some(false)` every rule
 /// but rule A (shipped main's full rule set), `Some(true)` rule A alone.
 fn rule_a_mode() -> Option<bool> {
@@ -3781,11 +3797,8 @@ fn split_label(
     let mut values: Vec<Span> = views.iter().flat_map(|(v, at)| known(v, at)).collect();
     values.retain(|s| bare(&text[s.range.clone()], true).0.len() < s.range.len());
     let placed = without_extras(|| place_by_alignment(text, out, values));
-    let shows = |s: &Span| {
-        bare(&out[s.range.clone()], true)
-            .0
-            .contains(char::is_alphanumeric)
-    };
+    let shown = |s: &Span| bare(&out[s.range.clone()], true).0;
+    let shows = |s: &Span| shown(s).contains(char::is_alphanumeric);
     if let Some(value) = placed.into_iter().find(shows) {
         return Some(value.label);
     }
@@ -3810,11 +3823,8 @@ fn split_label(
         // one search a byte, however many tokens there are.
         tokens.sort_unstable();
         tokens.dedup_by(|b, a| b.0.starts_with(&a.0));
-        let shown = if tokens.is_empty() {
-            String::new()
-        } else {
-            bare(out, sequences).0
-        };
+        let shown = (!tokens.is_empty()).then(|| bare(out, sequences).0);
+        let shown = shown.unwrap_or_default();
         for i in 0..shown.len() {
             let rest = &shown.as_bytes()[i..];
             let n = tokens.partition_point(|(t, _)| t.as_bytes() <= rest);

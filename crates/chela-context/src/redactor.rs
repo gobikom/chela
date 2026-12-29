@@ -865,7 +865,15 @@ impl SecretRedactor {
     #[must_use]
     pub fn withhold(&self, text: &str, sink: &dyn Fn(&str) -> String) -> String {
         withhold_split(text, sink, &|view, at| {
-            self.known_on_fold(view, at, chela_transport::text::shown_or_break)
+            let mut found = self.known_on_fold(view, at, chela_transport::text::shown_or_break);
+            // A value with hidden or combining chars of its own that stands there as it is, is
+            // not split: the sink masks it (chela#601).
+            found.retain(|s| {
+                let rest = &text[s.range.start..];
+                let whole = |v: &String| v.len() >= s.range.len() && rest.starts_with(v.as_str());
+                !self.entries.iter().any(|(_, v)| whole(v))
+            });
+            found
         })
     }
 

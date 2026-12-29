@@ -30,6 +30,7 @@ use crate::prompt::{
     cap_digest, render_goal, render_ledger_block, render_task_state, LEDGER_DIGEST_FRAMING,
 };
 use crate::wake::{clean_why, parse_goal_state, GoalState};
+use chela_transport::scrub::for_parent;
 
 mod inbound;
 pub use inbound::{MailFaults, MailStatus};
@@ -3019,11 +3020,13 @@ fn strip_mcp_prefix(name: &str) -> &str {
 /// can carry a registered value; this line goes to the terminal/log, so it must not.
 /// chela#541: one clean line too, since the name and the skill's path can hold escape codes.
 fn skill_prepare_failed_line(executor: &dyn ToolExecutor, error: &str) -> String {
-    let line = executor.redact_display(&format!("[chela] skill prepare failed: {error}"));
     let redactor = executor.display_redactor();
-    redactor
-        .unwrap_or_else(|| chela_context::redactor::SecretRedactor::new(&Default::default()))
-        .one_line_safe(&line)
+    let redactor = redactor
+        .unwrap_or_else(|| chela_context::redactor::SecretRedactor::new(&Default::default()));
+    for_parent(|| {
+        let line = executor.redact_display(&format!("[chela] skill prepare failed: {error}"));
+        redactor.one_line_safe(&line)
+    })
 }
 
 /// Map a skill tool invocation to a canonical phase name (chela#311).
@@ -6214,6 +6217,7 @@ where
             Err((kind, detail)) => {
                 let why = self.ledger_failure_why(kind, &detail);
                 if !std::mem::replace(&mut self.ledger_digest_warned, true) {
+                    let why = for_parent(|| self.ledger_failure_why(kind, &detail));
                     let line = format!("[chela] WARNING: ledger digest unavailable: {why}");
                     self.ledger_stderr_warning(&line);
                 }
@@ -6300,6 +6304,7 @@ where
             Err((kind, detail)) => {
                 let why = self.ledger_failure_why(kind, &detail);
                 if !std::mem::replace(&mut self.ledger_digest_warned, true) {
+                    let why = for_parent(|| self.ledger_failure_why(kind, &detail));
                     let line =
                         format!("[chela] WARNING: ledger digest (shadow) unavailable: {why}");
                     self.ledger_stderr_warning(&line);
@@ -16150,6 +16155,46 @@ mod tests {
                     "straddle {straddle}: a secret fragment reached stderr: {line:?}"
                 );
                 assert!(!line.contains(VALUE), "{line:?}");
+            }
+        }
+
+        /// chela#601: each warning withholds a value a colour code splits, but not on the stderr
+        /// of a subagent (this test run as one), whose parent joins the lines and cleans them.
+        #[test]
+        fn a_subagent_stderr_warning_keeps_its_old_text() {
+            let split = "QaSyn[1;31mtheticBlueCedar7174";
+            let mut want = "[REDACTED:TOKEN_A]";
+            if std::env::var_os("CHELA_SUBAGENT").is_some() {
+                want = split;
+            } else {
+                let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+                run.arg("a_subagent_stderr_warning_keeps_its_old_text");
+                let run = run.env("CHELA_SUBAGENT", "1").output().unwrap();
+                let out = String::from_utf8(run.stdout).unwrap();
+                assert!(out.contains("1 passed"), "{out}");
+            }
+            let value = "QaSyntheticBlueCedar7174".to_string();
+            use chela_context::redactor::SecretRedactor;
+            let redactor = SecretRedactor::new(&[("TOKEN_A".into(), value)].into());
+            for mode in [LedgerDigestMode::On, LedgerDigestMode::Shadow] {
+                let executor = StaticToolExecutor::new().with_redactor(redactor.clone());
+                let skill = super::super::skill_prepare_failed_line(&executor, split);
+                let warned = crate::compact::off_process_text(split, Some(&redactor));
+                let mut f = match mode {
+                    LedgerDigestMode::On => fx_turn_with_exec(mode, false, executor),
+                    _ => fx_with_exec(mode, false, false, executor),
+                };
+                let dbp = f.dir.path().join(split);
+                let store = SessionStore::open_or_create(&dbp, "m", "/tmp/shadow").unwrap();
+                std::fs::remove_file(&dbp).unwrap();
+                f.runtime = f.runtime.with_session_store(store);
+                match mode {
+                    LedgerDigestMode::On => drop(f.runtime.run_turn("status")),
+                    _ => f.compact(),
+                }
+                for line in [skill, warned, f.runtime.ledger_stderr.join(" ")] {
+                    assert!(line.contains(want), "{line}");
+                }
             }
         }
 

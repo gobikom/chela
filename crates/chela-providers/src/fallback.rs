@@ -72,6 +72,7 @@ impl LiveSink for Tracking<'_> {
 }
 
 use crate::provider::ProviderKind;
+use chela_transport::scrub::for_parent;
 
 /// chela#1378 fix r1 (F4): the registered-secret display redactor, injected as a plain
 /// closure so this crate gains no `chela-context` dependency. Aliased to keep the
@@ -94,15 +95,15 @@ fn stderr() -> chela_transport::scrub::FinalMaskWriter<std::io::Stderr> {
 
 /// chela#1378 fix r1 (F4): apply the optional registered-secret display redactor to a
 /// retry diagnostic before it reaches stderr (and the test capture).
-fn apply_redact(redact: &Option<DisplayRedactor>, line: String) -> String {
+pub(crate) fn apply_redact(redact: &Option<DisplayRedactor>, line: String) -> String {
     match redact {
-        Some(redact) => redact(&line),
+        Some(redact) => for_parent(|| redact(&line)),
         None => line,
     }
 }
 
-fn one_line(text: &impl std::fmt::Display) -> String {
-    let line = chela_transport::scrub::scrub_one_line(&text.to_string());
+pub(crate) fn one_line(text: &impl std::fmt::Display) -> String {
+    let line = for_parent(|| chela_transport::scrub::scrub_one_line(&text.to_string()));
     // Review item 2: an all-control text must not print as an empty `()` diagnostic.
     match line.trim() {
         "" => "<unprintable error text>".to_string(),

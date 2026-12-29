@@ -1,12 +1,13 @@
 # chela#601 (a key with hidden characters inside, loc_bump): a display sink also reads its text
-# with the hidden characters taken out, and gives one marker for the whole text when a
-# registered value or a vendor token found there would still show. chela-kernel's line for
-# off-process text, which is made of several sinks, does so once for the whole line. The
-# repository owner delegated the decision on this raise; these are the exact measured numbers,
-# with no slack. Measured with scripts/loc-gate.sh against origin/main: chela-context 14363 to
-# 14377, chela-transport 12480 to 12610, chela-kernel 23265 to 23271, chela 30647 to 30666.
+# with the hidden characters taken out, and gives one marker for the whole text when a registered
+# value or a vendor token found there would still show. What a parent joins and cleans again keeps
+# the old reading. The repository owner delegated the decision on this raise; these are the exact
+# measured numbers, with no slack. Measured with scripts/loc-gate.sh against origin/main:
+# chela-context 14363 to 14385, chela-transport 12480 to 12618, chela-kernel 23265 to 23277,
+# chela-providers 13597 to 13598, chela 30647 to 30666.
 [budgets]
-chela-context = 14
-chela-transport = 130
-chela-kernel = 6
+chela-context = 22
+chela-transport = 138
+chela-kernel = 12
+chela-providers = 1
 chela = 19

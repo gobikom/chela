@@ -880,7 +880,7 @@ const OFF_PROCESS_SHOWN: usize = 512;
 /// alone and to what the two orders before chela#608 show (strip, redact, final mask; strip,
 /// final mask): a line that shows a character any of them hides is not used, and with none left
 /// only a mask is shown. The cut comes last, never inside a mark.
-fn off_process_text(message: &str, redactor: Option<&SecretRedactor>) -> String {
+pub(crate) fn off_process_text(message: &str, redactor: Option<&SecretRedactor>) -> String {
     let none;
     let redactor = match redactor {
         Some(redactor) => redactor,
@@ -900,7 +900,8 @@ fn off_process_text(message: &str, redactor: Option<&SecretRedactor>) -> String 
         text.len()
     };
     // chela#601: this line is main's or one marker, so the readings it is held to are main's too.
-    redactor.withhold(text, &|text| off_process_line(text, end, redactor))
+    let line = || redactor.withhold(text, &|text| off_process_line(text, end, redactor));
+    chela_transport::scrub::for_parent(line)
 }
 
 /// The line [`off_process_text`] makes of `text`, which it read up to `end`.

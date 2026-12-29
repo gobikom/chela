@@ -1055,7 +1055,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     (known values + credential shapes + private-key blocks) at line granularity — text is held
     back until a newline, before an unclosed `-----BEGIN`, and before a tail that could still become a known
     value — so the deltas since the last `message_delta_reset` (or the call start), concatenated, are
-    a prefix of the display-redacted `message` text of a call that has one text block. A tool call
+    a prefix of the display-redacted `message` text of a call that has one text block, unless that
+    `message` is withheld: it is then only `[REDACTED:<label>]` (chela#601). A tool call
     ends a text block: the held tail is released and the next block is redacted on its own, as its
     `message` is, so a call with several text blocks streams the blocks back to back (no separator). The Responses
     stream flushes tool calls after all text, so a Codex call is one block; Anthropic ends a block

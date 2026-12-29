@@ -41,7 +41,7 @@ use chela_providers::model_registry::{self, Lookup, Registry};
 use chela_providers::{classify_auth_failure, resolve_startup_auth};
 use chela_tools::msg_send::MSG_SEND_TOOL;
 use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
-use chela_transport::scrub::without_hidden;
+use chela_transport::scrub::{for_parent, without_hidden};
 use chela_transport::text::TextRenderer;
 use chela_transport::{EndReason, Event, ExitCode, StreamEmitter, UsageTotals};
 use sha2::{Digest, Sha256};
@@ -52,8 +52,8 @@ use sha2::{Digest, Sha256};
 macro_rules! elog {
     ($($arg:tt)*) => {{
         use std::io::Write as _;
-        let _ = writeln!(
-    chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()), $($arg)*);
+        let _ = chela_transport::scrub::for_parent(|| writeln!(
+    chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()), $($arg)*));
     }};
 }
 
@@ -619,7 +619,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
         Ok(Cli::SelfTest(_)) => refuse_unsupported_mode("self-test"),
         Ok(Cli::Logs(options)) => exit(logs::run(options)),
         Ok(Cli::Sessions(options)) => exit(sessions::run(options)),
-        Ok(Cli::Tasks(options)) => exit(tasks_cli::run(options)),
+        Ok(Cli::Tasks(options)) => exit(for_parent(|| tasks_cli::run(options))),
         Ok(Cli::OrchestrateBatch(options)) => orchestrate_cli::run(options).process_exit(),
         Ok(Cli::Supervisor(options)) => supervisor_cli::run(options).process_exit(),
         Ok(Cli::Msg(options)) => exit(msg::run(options)),
@@ -3559,7 +3559,7 @@ impl StreamObserver {
     /// chela#1132: the fallback lines to `out`; a warning lost on both channels (not a broken
     /// pipe) fails the delivery, not silently.
     fn warn_to(&mut self, out: &mut impl std::io::Write, message: &str) {
-        let redacted = redacted_warning(&self.redactor, message);
+        let redacted = || redacted_warning(&self.redactor, message);
         for line in provider_warning_fallback(&self.emitter, redacted) {
             let line = chela_transport::scrub::final_mask(&line);
             if chela_kernel::compact::write_warning_best_effort(out, &format!("{line}\n")) {
@@ -4431,12 +4431,12 @@ fn redacted_warning(redactor: &chela_context::redactor::SecretRedactor, message:
 /// is scrubbed to one control-free line like the text-mode path. A broken pipe is the
 /// consumer going away, not a delivery failure, as in `emit_lossy`; any other error is
 /// named first (`chela: failed to emit event: ...`, as `emit_lossy` prints it) and recorded.
-fn provider_warning_fallback(emitter: &StreamEmitter, redacted: String) -> Vec<String> {
-    let line = provider_warning_line(&redacted);
+fn provider_warning_fallback(emitter: &StreamEmitter, text: impl Fn() -> String) -> Vec<String> {
+    let line = for_parent(|| provider_warning_line(&text()));
     let event = Event::Error {
         code: "provider_warning".to_string(),
         fatal: false,
-        message: redacted,
+        message: text(),
         class: None,
     };
     match emitter.emit(&event) {
@@ -5024,7 +5024,7 @@ struct ResolvedConfinement {
 fn startup_warning(redactor: &chela_context::redactor::SecretRedactor, warning: &str) {
     eprintln!(
         "{}",
-        chela_transport::scrub::final_mask(&redactor.one_line_safe(warning))
+        chela_transport::scrub::final_mask(&for_parent(|| redactor.one_line_safe(warning)))
     );
 }
 
@@ -8561,7 +8561,7 @@ fn stderr_line(kind: &str, detail: &str) {
     let _ = writeln!(
         chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
         "{}",
-        stderr_error_line(kind, detail)
+        for_parent(|| stderr_error_line(kind, detail))
     );
 }
 
@@ -11807,7 +11807,8 @@ fn skills_reply(
     skills: &[(String, String)],
     filter: Option<&str>,
 ) -> String {
-    let clean = |text: &str| redactor.one_line_safe(&drop_zero_width(text));
+    // chela#601: a part of its row, which `say_coded` cleans whole.
+    let clean = |text: &str| without_hidden(|| redactor.one_line_safe(&drop_zero_width(text)));
     let (title, mut rows, more) =
         chela_transport::text::skill_list_lines(skills, filter, SKILLS_REPLY_MAX, &clean);
     if rows.is_empty() {
@@ -12878,17 +12879,14 @@ type Redactor = chela_context::redactor::SecretRedactor;
 /// main's redaction lacks masked by its text, else (only pieces of that text show) `unaligned`.
 /// A credit refusal does not come here: its text is chela's own (chela#601).
 ///
-/// chela#601: both are withheld when `raw` holds a split credential either still shows.
+/// chela#601: both are withheld when `raw` holds a split credential either still shows, but not
+/// in a subagent, whose parent joins the message to its stderr.
 fn error_texts(raw: &str, code: &str, redactor: Option<&Redactor>) -> [String; 2] {
     let none = Redactor::new(&Default::default());
     let texts = without_hidden(|| error_texts_of(raw, code, redactor));
     let withhold = |t: &String| redactor.unwrap_or(&none).withhold(raw, &|_| t.clone());
-    let withheld = texts
-        .iter()
-        .map(withhold)
-        .zip(&texts)
-        .find(|(w, t)| w != *t);
-    let Some((mark, _)) = withheld else {
+    let mut pairs = texts.iter().map(|t| for_parent(|| withhold(t))).zip(&texts);
+    let Some((mark, _)) = pairs.find(|(w, t)| w != *t) else {
         return texts;
     };
     let code = chela_transport::scrub::scrub_one_line(code);
@@ -16328,7 +16326,7 @@ mod tests {
             Box::new(ClosedSink(std::io::ErrorKind::Other)),
             "test-agent",
         );
-        let lines = super::provider_warning_fallback(&failing, "slow\u{1b}[2J down".to_string());
+        let lines = super::provider_warning_fallback(&failing, || "slow\u{1b}[2J down".into());
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(
             lines[0].starts_with("chela: failed to emit event:")
@@ -16346,7 +16344,7 @@ mod tests {
             Box::new(ClosedSink(std::io::ErrorKind::BrokenPipe)),
             "test-agent",
         );
-        let lines = super::provider_warning_fallback(&broken, "gone".to_string());
+        let lines = super::provider_warning_fallback(&broken, || "gone".to_string());
         assert_eq!(
             lines.len(),
             1,
@@ -16363,7 +16361,7 @@ mod tests {
             Box::new(WriteInto(std::sync::Arc::clone(&recorder))),
             "test-agent",
         );
-        assert!(super::provider_warning_fallback(&working, "ok".to_string()).is_empty());
+        assert!(super::provider_warning_fallback(&working, || "ok".to_string()).is_empty());
     }
 
     /// Runs `f` with fd 2 pointing at a temp file and returns what was written to it.
@@ -17716,6 +17714,13 @@ mod tests {
             let [event, line] = super::error_texts(&raw, "turn_error", redactor);
             assert_eq!(event, mark);
             assert_eq!(line, format!("✗ [turn_error] {mark}"));
+            // One that only a dropped field holds costs nothing, unless the line shows it.
+            let raw = serde_json::json!({"error": {"message": "slow down"}, "id": &split});
+            let raw = format!("p returned 429: {raw}");
+            let shown = super::error_texts(&raw, "turn_error", redactor);
+            assert!(shown[0].ends_with("slow down"), "{shown:?}");
+            let shown = super::error_texts(&raw, &split, redactor);
+            assert_eq!(shown, [mark.to_string(), format!("✗ [{mark}] {mark}")]);
         }
 
         let renderer = std::sync::Arc::new(std::sync::Mutex::new(
@@ -17732,10 +17737,48 @@ mod tests {
         plain.on_tool_result("t1", &output.to_string(), true);
         let rows = renderer.lock().unwrap().recorded_lines().join("\n");
         assert_eq!(rows.matches(mark).count(), 2, "{rows}");
-        assert!(
-            rows.contains(&format!("\"{mark}\"")) && !rows.contains("K7K7"),
-            "{rows}"
-        );
+        assert!(rows.contains(&format!("\"{mark}\"")), "{rows}");
+        assert!(!rows.contains("K7K7"), "{rows}");
+    }
+
+    /// chela#601: what is cleaned again after it is joined keeps the old text: a `/skills` row,
+    /// a batch report, and each stderr line of a subagent, which is this test run as one.
+    #[cfg(unix)]
+    #[test]
+    fn a_part_of_a_joined_text_keeps_its_old_text() {
+        let mark = "[REDACTED:github-token]";
+        let split = format!("ghp_{}[1;31m{}", "K7".repeat(4), "q9".repeat(14));
+        let old = |t: &str| t.contains(&split) && !t.contains("[REDACTED:");
+        let r = redacting_stream_observer(&[], None).0.redactor;
+        let skill = [("x".to_string(), split.clone())];
+        assert!(old(&super::skills_reply(&r, &skill, None)));
+        assert!(format!("{:?}", super::shown_skills(&r, &skill)).contains(mark));
+        if std::env::var_os("CHELA_SUBAGENT").is_none() {
+            let name = "tests::a_part_of_a_joined_text_keeps_its_old_text";
+            let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+            run.args([name, "--exact", "--nocapture"])
+                .env("CHELA_SUBAGENT", "1");
+            let run = run.env("CHELA_HOME", format!("/none/{split}")).output();
+            let out = String::from_utf8(run.unwrap().stdout).unwrap();
+            assert!(out.contains("1 passed"), "{out}");
+            return;
+        }
+        let report = crate::orchestrate_cli::report_text("b", &r);
+        assert!(old(&report.unwrap_err()));
+        let texts = super::error_texts(&split, "c", Some(&r)).concat();
+        let shown = capture_fd2(|| {
+            elog!("{}", chela_transport::scrub::scrub_one_line(&split));
+            chela_transport::feprintln!("{}", chela_transport::scrub::scrub_one_line(&split));
+            chela_transport::feprint!("{}\n", chela_transport::scrub::scrub_one_line(&split));
+            super::startup_warning(&r, &split);
+            super::stderr_line("k", &split);
+        });
+        assert_eq!(shown.lines().filter(|l| old(l)).count(), 5, "{shown}");
+        let closed = ClosedSink(std::io::ErrorKind::BrokenPipe);
+        let emitter = chela_transport::StreamEmitter::new(Box::new(closed), "a");
+        let warned =
+            super::provider_warning_fallback(&emitter, || super::redacted_warning(&r, &split));
+        assert!(old(&texts) && old(&warned.concat()), "{texts} {warned:?}");
     }
 
     /// B16 T3b: `redact_tool_input` unit cases (auth-header key, leaf walk).
@@ -30420,9 +30463,6 @@ mod k8_superset_tests {
                     let entry = families.entry(case.family).or_default();
                     entry.0 += 1;
                     if new != before {
-                        // chela#601: such a text only changes when it is withheld whole.
-                        let withheld = new.ends_with(']') && new.len() < 60;
-                        assert!(case.family != "not an object" || withheld, "{context}");
                         entry.1 += 1;
                         total.2 += 1;
                         *by_sink.entry(sink).or_default() += 1;
@@ -30452,6 +30492,7 @@ mod k8_superset_tests {
                 "{family} is never shortened: {families:?}"
             );
         }
+        assert_eq!(families["not an object"].1, 0, "{families:?}");
     }
 
     // ---- chela#541 rows 1-4 and chela#601: one error-text pipeline, held to main ----
