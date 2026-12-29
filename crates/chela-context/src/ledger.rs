@@ -474,6 +474,15 @@ pub struct TaskRow {
     pub terminal_ms: Option<i64>,
 }
 
+impl TaskRow {
+    /// The current reason, excluding stale block reasons on older done rows.
+    pub fn current_reason(&self) -> Option<&str> {
+        self.reason
+            .as_deref()
+            .filter(|_| self.status != TaskStatus::Done)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventRow {
     pub id: i64,
@@ -861,7 +870,8 @@ impl<'a> Ledger<'a> {
         match &o {
             Outcome::Done { result_json } => {
                 check_result(result_json)?;
-                let s = Step::holder(l, "'running'", TaskStatus::Done, ", result_json=?5");
+                let set = ", result_json=?5, reason=NULL";
+                let s = Step::holder(l, "'running'", TaskStatus::Done, set);
                 self.step(s, &[result_json])
             }
             Outcome::Failed {
