@@ -153,6 +153,34 @@ fn text_sse() -> String {
     )
 }
 
+/// A scripted reply in the chat-completions format, for a model of that provider family.
+fn chat_sse(reply: &str) -> String {
+    let (mut name, mut arguments) = (Value::Null, String::new());
+    for data in reply.lines().filter_map(|l| l.strip_prefix("data: ")) {
+        let data: Value = serde_json::from_str(data).expect("scripted data");
+        if data["content_block"]["type"] == "tool_use" {
+            name = data["content_block"]["name"].clone();
+        }
+        arguments += data["delta"]["partial_json"].as_str().unwrap_or("");
+    }
+    let (delta, finish) = if name.is_null() {
+        (json!({"role": "assistant", "content": "done"}), "stop")
+    } else {
+        let function = json!({"name": name, "arguments": arguments});
+        let call = json!({"index": 0, "id": "call_1", "type": "function", "function": function});
+        (
+            json!({"role": "assistant", "tool_calls": [call]}),
+            "tool_calls",
+        )
+    };
+    let chunk = |delta: Value, finish: Value| {
+        json!({"id": "c1", "model": "mock",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+    };
+    let (first, last) = (chunk(delta, Value::Null), chunk(json!({}), json!(finish)));
+    format!("data: {first}\n\ndata: {last}\n\ndata: [DONE]\n\n")
+}
+
 fn read_request(stream: &mut TcpStream) -> Option<String> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -752,7 +780,10 @@ fn mock_provider_with(first: String, bodies: Arc<Mutex<Vec<String>>>) -> String 
                     return;
                 };
                 bodies.lock().expect("bodies").push(body.clone());
-                let results = body.matches(r#""type":"tool_result""#).count();
+                // A chat-completions request (it has no top-level `system`) marks results by role.
+                let chat = body.contains(r#""role":"system""#);
+                let results = body.matches(r#""type":"tool_result""#).count()
+                    + body.matches(r#""role":"tool""#).count();
                 // chela#1202: `\u{1f}<parent first>\u{1f}<child first>` serves a parent (it
                 // offers the `agent` tool) and its spawned child (it does not) apart.
                 let reply = if let Some(openai) = first.strip_prefix('\u{1c}') {
@@ -788,6 +819,7 @@ fn mock_provider_with(first: String, bodies: Arc<Mutex<Vec<String>>>) -> String 
                 } else {
                     reply
                 };
+                let reply = if chat { chat_sse(&reply) } else { reply };
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{reply}"
@@ -922,6 +954,7 @@ impl Session {
             .env("TMPDIR", root.join("tmp"))
             .env("CHELA_MODEL", "claude-opus-5")
             .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+            .env("DEEPSEEK_BASE_URL", format!("{url}/v1"))
             .env("ANTHROPIC_BASE_URL", &url)
             .env("OPENAI_BASE_URL", url)
             .envs(env.iter().map(|(k, v)| (k, v.replace("{root}", root_str))))
@@ -3377,21 +3410,76 @@ fn approval_commands_auto_keeps_the_other_denials() {
     }
 }
 
-/// `auto` does not reach sub-agents: the frozen parent set still names the command tools, and
-/// a child has no human to ask, so its bash is refused as under `ask` (never looser).
+/// What a sub-agent's one tool call did: the parent's events, every provider
+/// request (parent and child), and what the command left in `ran.log`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[test]
-fn approval_commands_auto_does_not_loosen_a_sub_agent() {
-    let tag = "c609sub";
+struct ChildCall {
+    events: Vec<Value>,
+    bodies: Vec<String>,
+    ran: Option<String>,
+    outside: bool,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl ChildCall {
+    /// The call ran and nobody was asked.
+    fn assert_ran(&self, tag: &str) {
+        assert!(!asked(&self.events), "{tag}: {:#?}", self.events);
+        assert!(self.ran.is_some(), "{tag}: {:#?}", self.bodies);
+    }
+
+    /// The call did not run, nobody was asked, and a model was told `why`.
+    fn assert_refused(&self, tag: &str, why: &str) {
+        assert!(!asked(&self.events), "{tag}: {:#?}", self.events);
+        assert!(self.ran.is_none(), "{tag}: the child ran the command");
+        assert!(
+            self.bodies.iter().any(|b| b.contains(why)),
+            "{tag}: no {why:?} in {:#?}",
+            self.bodies
+        );
+    }
+}
+
+/// A parent session with `flags` delegates to a sub-agent that makes the one call `call`.
+/// `{outside}` in `input` names a file outside the work folder.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn child_call(
+    tag: &str,
+    channel: bool,
+    flags: &[&str],
+    config: &str,
+    call: (&str, Value),
+    background: bool,
+) -> ChildCall {
+    child_call_env(tag, channel, flags, config, call, background, &[])
+}
+
+/// [`child_call`] with `env` added to the session's environment.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn child_call_env(
+    tag: &str,
+    channel: bool,
+    flags: &[&str],
+    config: &str,
+    (tool, input): (&str, Value),
+    background: bool,
+    env: &[(&str, &str)],
+) -> ChildCall {
     let ws = ws_of(tag);
-    let spawn = tool_call_sse(
-        "agent",
-        &json!({"subagent_type": "rev", "description": "run", "prompt": "run it"}),
-    );
+    let outside = Path::new(&ws).parent().expect("root").join("outside.log");
+    let spawn = json!({"subagent_type": "rev", "description": "run", "prompt": "run it",
+        "run_in_background": background});
+    let input = input
+        .to_string()
+        .replace("{outside}", outside.to_str().expect("utf8"));
     let first = format!(
-        "\u{1f}{spawn}\u{1f}{}",
-        bash_call_sse("echo ran >> ran.log")
+        "\u{1f}{}\u{1f}{}",
+        tool_call_sse("agent", &spawn),
+        tool_call_sse(tool, &serde_json::from_str(&input).expect("input"))
     );
+    let args = [flags, &["--cwd", &ws]].concat();
+    let model = env.iter().find(|(name, _)| *name == "CHELA_MODEL");
+    let model = model.map_or("sonnet", |(_, model)| *model).to_string();
     let mut session = Session::start_full(
         tag,
         move |root| {
@@ -3400,40 +3488,209 @@ fn approval_commands_auto_does_not_loosen_a_sub_agent() {
                 std::fs::create_dir_all(&agents).expect("agents dir");
                 std::fs::write(
                     agents.join("rev.md"),
-                    "---\nname: rev\ndescription: runs shell\ntools: Bash\nmodel: sonnet\n---\nYou run commands.",
+                    format!("---\nname: rev\ndescription: runs shell\ntools: Bash, monitor_start, agent\nmodel: {model}\n---\nYou run commands."),
                 )
                 .expect("definition");
             }
             first.clone()
         },
-        true,
-        &[],
-        &[
-            "--policy",
-            "allow-all",
-            "--approval-commands",
-            "auto",
-            "--sandbox",
-            "workspace-write",
-            "--cwd",
-            &ws,
-        ],
-        "{}",
+        channel,
+        env,
+        &args,
+        config,
     );
     session.send(json!({"type": "prompt", "id": "p1", "text": "delegate"}));
     session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    // The child is the one that is not offered the `agent` tool. A foreground child is done
+    // here; one in the background is once a request of it carries the result of its call.
+    let done =
+        |b: &String| !b.contains(r#""name":"agent""#) && b.contains(r#""type":"tool_result""#);
+    let deadline = Instant::now() + EVENT_WAIT;
+    while background && !session.bodies.lock().expect("bodies").iter().any(done) {
+        assert!(Instant::now() < deadline, "{tag}: the child made no call");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let bodies = session.bodies.lock().expect("bodies").clone();
     let (events, _, root) = session.finish();
-    assert!(!asked(&events), "{tag}: {events:#?}");
-    assert!(
-        !Path::new(&ws).join("ran.log").exists(),
-        "the child ran bash: {events:#?}"
-    );
-    assert!(
-        bodies.iter().any(|b| b.contains("no human is attached")),
-        "the child's model was not told why: {bodies:#?}"
-    );
+    let ran = std::fs::read_to_string(Path::new(&ws).join("ran.log")).ok();
+    let outside = outside.exists();
     let _ = std::fs::remove_dir_all(root);
+    ChildCall {
+        events,
+        bodies,
+        ran,
+        outside,
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn child_bash(tag: &str, flags: &[&str], config: &str, command: &str) -> ChildCall {
+    let call = ("bash", json!({ "command": command }));
+    child_call(tag, true, flags, config, call, false)
+}
+
+const CHILD_LOG: &str = "echo ran >> ran.log";
+const NO_HUMAN: &str = "no human is attached";
+const ALL_AUTO: [&str; 4] = ["--policy", "allow-all", "--approval-commands", "auto"];
+
+/// chela#678: under a typed `--policy allow-all` with `auto`, a sub-agent runs commands as
+/// it does without the channel: at once, in the background, and under the parent's sandbox.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn approval_commands_auto_with_allow_all_reaches_sub_agents() {
+    let bash = || ("bash", json!({ "command": CHILD_LOG }));
+    let plain = child_call("c678plain", false, &ALL_AUTO[..2], "{}", bash(), false);
+    plain.assert_ran("plain allow-all, no channel");
+    let auto = child_bash("c678auto", &ALL_AUTO, "{}", CHILD_LOG);
+    auto.assert_ran("auto");
+    // The definition lists `agent`: a child offered it would have spawned one of its own.
+    let agent = |b: &&String| b.contains(r#""name":"agent""#);
+    assert_eq!(auto.bodies.iter().filter(agent).count(), 2);
+    child_call("c678bg", true, &ALL_AUTO, "{}", bash(), true).assert_ran("background");
+    // A monitor runs on its own and stops with the child, so a hook holds the child after the
+    // call until the command has left its line (at most 25 s; chela
+    // ends every hook after 30 s).
+    let log = Path::new(&ws_of("c678mon")).join("ran.log");
+    let wait = r#"for _ in $(seq 250); do [ -s "$0" ] && exit 0; sleep 0.1; done; exit 1"#;
+    let hook = json!({"tool": "monitor_start", "command": ["sh", "-c", wait, log],
+        "timeout_secs": 30});
+    let hold = json!({"hooks": {"PostToolUse": [hook]}}).to_string();
+    child_call("c678mon", true, &ALL_AUTO, &hold, monitor(), false).assert_ran("monitor_start");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn monitor() -> (&'static str, Value) {
+    let input = json!({"command": CHILD_LOG, "description": "d"});
+    ("monitor_start", input)
+}
+
+/// `bash` asks and `monitor_start` is let through: the session runs a monitor unasked, and its
+/// sub-agent is refused one, because the set it gets names `bash` and binds both tools.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_bash_tier_also_keeps_monitor_start_from_the_sub_agent() {
+    let tiers = r#"{"tool_tiers":{"bash":"require_approval","monitor_start":"auto_allow"}}"#;
+    child_call("c678monb", true, &ALL_AUTO, tiers, monitor(), false)
+        .assert_refused("bash asks, monitor_start does not", NO_HUMAN);
+
+    let ws = ws_of("c678mono");
+    let args = [&ALL_AUTO[..], &["--cwd", &ws]].concat();
+    let (tool, input) = monitor();
+    let call = |_: &Path| tool_call_sse(tool, &input);
+    let mut own = Session::start_full("c678mono", call, true, &[], &args, tiers);
+    own.send(json!({"type": "prompt", "id": "p1", "text": "run it"}));
+    own.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let deadline = Instant::now() + EVENT_WAIT;
+    while !Path::new(&ws).join("ran.log").exists() {
+        assert!(Instant::now() < deadline, "the session's monitor never ran");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (events, _, root) = own.finish();
+    assert!(!asked(&events), "{events:#?}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Every other start keeps refusing the sub-agent's commands: `ask` (default or typed), `auto`
+/// under headless, `auto` with no `--policy` typed; at once and in the background.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn sub_agents_stay_refused_without_allow_all_and_auto() {
+    let ws = ["--sandbox", "workspace-write"];
+    let rows: [(&str, Vec<&str>); 4] = [
+        ("c678dflt", ALL_AUTO[..2].to_vec()),
+        (
+            "c678ask",
+            [&ALL_AUTO[..2], &["--approval-commands", "ask"]].concat(),
+        ),
+        (
+            "c678head",
+            [&["--policy", "headless"], &ALL_AUTO[2..], &ws].concat(),
+        ),
+        ("c678none", [&ALL_AUTO[2..], &ws].concat()),
+    ];
+    for (tag, flags) in rows {
+        child_bash(tag, &flags, "{}", CHILD_LOG).assert_refused(tag, NO_HUMAN);
+    }
+    let bash = ("bash", json!({ "command": CHILD_LOG }));
+    child_call("c678askbg", true, &ALL_AUTO[..2], "{}", bash, true)
+        .assert_refused("background ask", NO_HUMAN);
+}
+
+/// With no `--policy` and no credential chela counts, chela resolves allow-all by itself.
+/// Nobody typed it, so `auto` does not reach the sub-agent.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_default_allow_all_with_auto_does_not_reach_sub_agents() {
+    let env = [
+        ("ANTHROPIC_API_KEY", ""),
+        ("DEEPSEEK_API_KEY", "sk-mock"),
+        ("CHELA_MODEL", "deepseek-flash"),
+    ];
+    let run = |tag, channel, flags| {
+        let call = ("bash", json!({ "command": CHILD_LOG }));
+        child_call_env(tag, channel, flags, "{}", call, false, &env)
+    };
+    run("c678dsp", false, &[]).assert_ran("control: the default is allow-all");
+    run("c678dsa", true, &ALL_AUTO[2..]).assert_refused("default allow-all", NO_HUMAN);
+}
+
+/// Under allow-all with `auto`, the operator's own tiers and profile still decide.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn explicit_tiers_and_profile_still_bind_the_sub_agent_under_auto() {
+    let require = r#"{"tool_tiers":{"bash":"require_approval"}}"#;
+    child_bash("c678req", &ALL_AUTO, require, CHILD_LOG).assert_refused("require", NO_HUMAN);
+    let every = r#"{"default_tier":"require_approval","tool_tiers":{"agent":"auto_allow"}}"#;
+    child_bash("c678deft", &ALL_AUTO, every, CHILD_LOG).assert_refused("default tier", NO_HUMAN);
+
+    let forbid = r#"{"tool_tiers":{"bash":"forbidden"}}"#;
+    let forbidden = "tool `bash` is forbidden by operator policy";
+    child_bash("c678forb", &ALL_AUTO, forbid, CHILD_LOG).assert_refused("forbidden", forbidden);
+    let call = |_: &Path| bash_call_sse(CHILD_LOG);
+    let mut own = Session::start_full("c678own", call, true, &[], &ALL_AUTO, forbid);
+    own.send(json!({"type": "prompt", "id": "p1", "text": "run it"}));
+    own.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let (events, _, root) = own.finish();
+    assert!(!asked(&events), "{events:#?}");
+    assert!(events.iter().any(|e| e.to_string().contains(forbidden)));
+    let ran = root.join("ran.log").exists();
+    assert!(!ran, "the session ran a forbidden command");
+    let _ = std::fs::remove_dir_all(root);
+
+    let monitor_only = r#"{"tool_tiers":{"monitor_start":"require_approval"}}"#;
+    let call = json!({"command": CHILD_LOG, "description": "d"});
+    let call = ("monitor_start", call);
+    child_call("c678monr", true, &ALL_AUTO, monitor_only, call, false)
+        .assert_refused("monitor_start only", NO_HUMAN);
+
+    let plan = [&ALL_AUTO[..], &["--profile", "plan"]].concat();
+    child_bash("c678plan", &plan, "{}", CHILD_LOG).assert_refused("plan profile", forbidden);
+    let review = [&ALL_AUTO[..], &["--profile", "review"]].concat();
+    child_bash("c678rev", &review, "{}", CHILD_LOG).assert_refused("review profile", NO_HUMAN);
+}
+
+/// The refusals that read the command, and the parent's sandbox, hold in a sub-agent that may
+/// run commands.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn command_rules_and_sandbox_hold_in_the_sub_agent_under_auto() {
+    for (tag, command, why) in [
+        ("c678git", "git push origin main", "pushing to main/master"),
+        ("c678cred", "gh auth token", "credential-command"),
+    ] {
+        let command = format!("{CHILD_LOG}; {command}");
+        child_bash(tag, &ALL_AUTO, "{}", &command).assert_refused(tag, why);
+    }
+    let hook = r#"{"hooks":{"PreToolUse":[{"tool":"bash","command":["sh","-c","echo hook-678-no; exit 1"]}]}}"#;
+    child_bash("c678hook", &ALL_AUTO, hook, CHILD_LOG).assert_refused("hook", "hook-678-no");
+    let write = "echo ran >> ran.log; echo out > '{outside}'";
+    let open = child_bash("c678open", &ALL_AUTO, "{}", write);
+    open.assert_ran("no sandbox");
+    assert!(open.outside, "control: without a sandbox the write lands");
+    let ws = [&ALL_AUTO[..], &["--sandbox", "workspace-write"]].concat();
+    let confined = child_bash("c678box", &ws, "{}", write);
+    confined.assert_ran("sandbox");
+    assert!(!confined.outside, "the child wrote outside the work folder");
 }
 
 /// `--policy allow-all` with `auto`: `set_model` still switches.
