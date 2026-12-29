@@ -2,11 +2,12 @@
 # Fast pre-push check: the cheap, high-yield subset of CI's `check-gates` and `check-test` jobs. Run it before every
 # push; run tools/local-gates.sh before opening the PR. It does NOT replace either.
 #
-#   1. cargo fmt --all --check
-#   2. scripts/loc-gate.sh
-#   3. scripts/vendor-audit.sh
-#   4. cargo clippy --workspace --all-targets --locked -- -D warnings
-#   5. cargo test --locked -p <pkg> for each crates/<dir> the branch touches, renames
+#   1. ci/refuse-cargo-config.sh (a tracked .cargo, refused before cargo could read it)
+#   2. cargo fmt --all --check
+#   3. scripts/loc-gate.sh
+#   4. scripts/vendor-audit.sh
+#   5. cargo clippy --workspace --all-targets --locked -- -D warnings
+#   6. cargo test --locked -p <pkg> for each crates/<dir> the branch touches, renames
 #      included (--workspace when a build input outside crates/ changed — Cargo.toml,
 #      Cargo.lock, .cargo/, rust-toolchain*, ci/rust-toolchain.version,
 #      ci/provision-toolchain.sh, clippy/rustfmt config, vendor/ — or the diff cannot be
@@ -96,6 +97,7 @@ step() {  # $1 = name, rest = command
   fi
 }
 
+step cargo-config bash ci/refuse-cargo-config.sh
 step fmt cargo fmt --all --check
 step loc-gate scripts/loc-gate.sh
 step vendor-audit scripts/vendor-audit.sh

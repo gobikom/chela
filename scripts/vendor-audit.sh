@@ -644,16 +644,26 @@ ok "patches: $(printf '%s\n' "$modified_dests" | grep -c .) modified files each 
 # split into one entry per file-cell token: the token, plus the row's date, change and why. Each
 # entry must still be there, in either place and at least as often. The exceptions follow the file:
 #   - the path is in the base and gone from this tree: the entry may go too, or become `removed:<path>`;
-#   - git sees the path as renamed: the entry stays as it is or names the new path;
-#   - an entry written `removed:<path>` may name the path again.
+#   - git sees the path as renamed: keep the entry or name the new path (unless it starts with `removed:`);
+#   - an entry written `removed:<path>` may name the path again;
+#   - a token starting with `removed:removed:` must stay;
+#   - the path is neither in the base nor in this tree: the entry may become `removed:<path>`, with the
+#     same date, change and reason. This is one way to keep a record when two changes cross, one adding
+#     a row that names a file and the other deleting that file.
 # Any other entry has to stay: a `removed:<path>`, a path that was gone before, a token that is not a
 # plain path (old rows hold some). Editing the text of a row counts as deleting it: the log is
 # append-only. Limits: a file moved with more than half of it rewritten is not seen as a rename (a
 # MODIFIED destination still needs its own dated entry, above), nor is a move onto a path of the base
-# whose old content was small or similar; a deleted file is seen as one if the
-# change adds a similar file; a directory token is not followed through a rename; a row in an HTML
-# comment or a code fence counts; and only dated rows are compared: the verdict table and the
-# MANIFEST have their own checks.
+# whose old content was small or similar; a directory token is not followed through a rename;
+# a new name that git quotes, or a letter-case-only rename on a disk that folds case, is refused as
+# a rename edit (keep the old row); a file replaced by a directory is still there (keep the row).
+# A row in an HTML comment or a code fence counts. Only dated rows are compared: the verdict table
+# and the MANIFEST have their own checks.
+#
+# False reds, and the edit that passes. All of them keep the record, so none hides a removal:
+#   - a file is deleted and a similar one is added or rewritten, so git reports a rename: name both, the
+#     old path as `removed:<old>` in a fragment (`removed:<old>, <new>`);
+#   - a chain (b becomes c, a becomes b): the row of b keeps b, which still exists, and may add c.
 #
 # The base in GitHub Actions is HEAD^1 of the commit under test: for a pull request (a fork's too)
 # the base branch, as HEAD is GitHub's merge commit; for a push to main, main before its last commit;
@@ -684,6 +694,7 @@ records_base() { # sets R_BASE, or R_WHY and returns 1
 record_entries() { # stdin: rows; prints `token<TAB>date | change | why |` per file-cell token of a dated row
   local l rest cell tok toks
   while IFS= read -r l || [ -n "$l" ]; do
+    l=${l//$'\t'/ } # The entry separator is a tab.
     [[ "$l" =~ ^\|\ 20[0-9]{2}-[0-9]{2}-[0-9]{2}\ \|\ .*\ \|\  ]] || continue
     rest=${l:15}; cell=${rest%% | *}; rest="${l:2:10} | ${rest#* | }"
     IFS=',' read -ra toks <<<"$cell"
@@ -701,6 +712,14 @@ base_rows() { # the rows of PATCHES.md and of every fragment at R_BASE; fails if
     [ -z "$name" ] || { echo; git cat-file blob "$R_BASE:$name"; } || return 1
   done <<<"$names"
 }
+record_count() { # $1 = entries, $2 = path, $3 = date | change | why |: how many, `removed:` or not
+  grep -cxF -e "$2"$'\t'"$3" -e "removed:$2"$'\t'"$3" <<<"$1"
+}
+record_count_kept() { # $1 = base, $2 = head, $3 = path, $4 = rest
+  local count
+  count=$(record_count "$1" "$3" "$4")
+  [ "$count" -gt 0 ] && [ "$(record_count "$2" "$3" "$4")" -ge "$count" ]
+}
 check_records() {
   local rows base head renames missing tok rest path new n
   rows=$(base_rows 2>/dev/null) || { fail "records: cannot read $PATCHES and $PATCHES_DIR/ at the base $R_BASE"; return; }
@@ -717,13 +736,21 @@ check_records() {
   while IFS=$'\t' read -r tok rest; do
     [ -n "$tok" ] || continue
     path=${tok#removed:}
-    if [ "$path" != "$tok" ] && grep -qxF -- "$path"$'\t'"$rest" <<<"$head"; then continue; fi
+    if [[ "$path" != "$tok" && "$path" != removed:* ]] && record_count_kept "$base" "$head" "$path" "$rest"; then
+      continue
+    fi
+    if [ "$path" = "$tok" ] && [[ "$path" =~ ^[A-Za-z0-9_.][A-Za-z0-9_./-]*$ ]] \
+      && [ ! -e "$path" ] && [ ! -L "$path" ] && ! git cat-file -e "$R_BASE:$path" 2>/dev/null; then
+      if record_count_kept "$base" "$head" "$path" "$rest"; then continue; fi
+      fail "a dated record of the base is gone or was edited, and its file was already gone (the one edit accepted is removed:$path with the same date, change and reason): $tok: ${rest:0:90}"
+      continue
+    fi
     if [[ "$path" =~ ^[A-Za-z0-9_.][A-Za-z0-9_./-]*$ ]] && [ ! -e "$path" ] && [ ! -L "$path" ] \
       && git cat-file -e "$R_BASE:$path" 2>/dev/null; then
       new=$(awk -F'\t' -v p="$path" '$2 == p { print $3; exit }' <<<"$renames")
       [ -n "$new" ] || continue
-      if grep -qxF -- "$new"$'\t'"$rest" <<<"$head"; then continue; fi
-      fail "a dated record is gone, but its file was only renamed: $path is now $new (keep the row, or name the new path in it): ${rest:0:90}"
+      if [[ "$new" != removed:* ]] && grep -qxF -- "$new"$'\t'"$rest" <<<"$head"; then continue; fi
+      fail "a dated record is gone, but its file was only renamed: $path is now $new (keep the row, or name the new path in it; a new path starting with removed: cannot be named): ${rest:0:90}"
       continue
     fi
     fail "a dated record of the base is gone or was edited, and this change does not remove its file: $tok: ${rest:0:90}"
