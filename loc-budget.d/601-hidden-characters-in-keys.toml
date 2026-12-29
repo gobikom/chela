@@ -3,8 +3,8 @@
 # a registered value or vendor token found there would still show. Other sinks keep the old
 # reading. The repository owner delegated this raise; these are the exact measured numbers, with
 # no slack. Measured with the LOC gate's counter against origin/main:
-# chela-context 14381 to 14397, chela-transport 12494 to 12626, chela 30957 to 30995.
+# chela-context 14381 to 14403, chela-transport 12596 to 12768, chela 31009 to 31031.
 [budgets]
-chela-context = 16
-chela-transport = 132
-chela = 38
+chela-context = 22
+chela-transport = 172
+chela = 22
