@@ -1201,6 +1201,12 @@ impl ApiClient for FallbackApiClient {
             .echoes_reasoning()
     }
 
+    fn image_estimate(&self) -> chela_context::compaction::ImageEstimate {
+        self.groups[self.active_group].models[self.active_model]
+            .client
+            .image_estimate()
+    }
+
     fn flat_rate(&self) -> bool {
         self.groups[self.active_group].models[self.active_model]
             .client

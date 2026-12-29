@@ -122,6 +122,7 @@ USAGE:
     chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat] [--expect-request ID [--expect-sha SHA256] [--expect-point POINT]]  # approve a gate-blocked task (re-queues it); --expect-* refuse when the request is not the one named
     chela tasks deny <id> [--reason TEXT] [--actor NAME] [--all-cwd]  # deny a gate-blocked task (re-queues it)
     chela tasks cancel <id> [--reason TEXT] [--actor NAME] [--force] [--all-cwd]  # cancel a stuck task (live lease needs --force)
+    chela tasks retry <id> [--reason TEXT] [--all-cwd]  # requeue a failed/cancelled task to start from the beginning; work may repeat
     chela orchestrate --batch FILE [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--no-commands] [--sandbox PRESET] [--mail-to SESSION_ID] [--quiet]
     chela orchestrate --issues N,N --repo OWNER/NAME --batch-id ID --gh-bin ABS [--agent NAME] [--allow-external-author] [--worker ...] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--no-commands] [--sandbox PRESET] [--mail-to SESSION_ID] [--quiet]
     chela orchestrate --report BATCH_ID [--json]

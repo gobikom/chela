@@ -113,14 +113,16 @@ fn run(history_tokens: usize, chars: usize) -> (TurnEnd, usize) {
     (summary.ended, images)
 }
 
+// The text is cut to its own allowance, so the image still fits beside it. The case where it
+// does not fit and is dropped is in `chela_context::compaction`.
 #[test]
 fn a_held_image_does_not_exhaust_dense_context_at_ratio_three() {
-    assert_eq!(run(35_000, 29_000), (TurnEnd::AssistantStopped, 0));
+    assert_eq!(run(35_000, 29_000), (TurnEnd::AssistantStopped, 1));
 }
 
 #[test]
 fn a_held_image_does_not_exhaust_dense_context_at_ratio_three_and_a_half() {
-    assert_eq!(run(30_000, 25_000), (TurnEnd::AssistantStopped, 0));
+    assert_eq!(run(30_000, 25_000), (TurnEnd::AssistantStopped, 1));
 }
 
 #[test]

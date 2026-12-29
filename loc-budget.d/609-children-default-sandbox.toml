@@ -1,5 +1,5 @@
 # Refs chela#609 (sub-agent commands in the default approval-chat sandbox): open the
 # frozen command probe only once the default sandbox is active, with measured policy context.
-# Measured with scripts/loc-count.py: chela 31599 to 31608.
+# Measured with scripts/loc-count.py: chela 31674 to 31683.
 [budgets]
 chela = 9

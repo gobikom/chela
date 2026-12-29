@@ -291,6 +291,30 @@ pub const MAX_REQUEST_IMAGES: usize = 20;
 pub const MAX_REQUEST_IMAGE_BYTES: usize = 15 * 1024 * 1024;
 /// Stands for an image a model without image input would have been sent.
 pub const IMAGE_NOT_SUPPORTED: &str = "[image not shown: this model does not take images]";
+
+pub fn image_estimate(
+    kind: crate::ProviderKind,
+    wire_model: &str,
+) -> chela_context::compaction::ImageEstimate {
+    use crate::ProviderKind as K;
+    use chela_context::compaction::{ImageEstimate, CHARS_PER_TOKEN, DEFAULT_IMAGE_ESTIMATE};
+    if !supports_vision(kind, wire_model) {
+        return ImageEstimate {
+            tokens: IMAGE_NOT_SUPPORTED.len().div_ceil(CHARS_PER_TOKEN),
+            limit: usize::MAX,
+        };
+    }
+    let model = wire_model.strip_suffix("[1m]").unwrap_or(wire_model);
+    if matches!(kind, K::OpenAI | K::ChatGptCodex) && model == "gpt-5.5" {
+        // Conservative ceiling at original detail; neither OpenAI wire format sets detail.
+        ImageEstimate {
+            tokens: 12_000,
+            ..DEFAULT_IMAGE_ESTIMATE
+        }
+    } else {
+        DEFAULT_IMAGE_ESTIMATE
+    }
+}
 /// Stands for an older image left out to keep the request within its image budget.
 pub const IMAGE_NOT_RESENT: &str = "[image not resent: over this request's image budget]";
 
