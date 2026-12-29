@@ -1,0 +1,8 @@
+# Refs chela#678 (sub-agents keep the command tools under a typed allow-all with auto): the one
+# rule that says when, and the probe of the command tools with a harmless command when the set
+# frozen for sub-agents is computed. It decides what an in-process spawn grants, so it cannot
+# move to an MCP server.
+# Measured with scripts/loc-gate.sh on main 7ab0004f plus this change: chela 31131 to 31153,
+# total 149736 to 149758.
+[budgets]
+chela = 22
