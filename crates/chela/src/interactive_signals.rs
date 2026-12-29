@@ -63,8 +63,16 @@ pub(crate) fn sweep_on_exit() {
     chela_policy::process_registry::report_sweep_failures(&failures);
 }
 
+fn one_shot_sigset() -> Result<libc::sigset_t, String> {
+    terminal_sigset_with_ignores(true)
+}
+
+fn one_shot_grace(subagent: bool) -> Duration {
+    Duration::from_secs(if subagent { 1 } else { 3 })
+}
+
 pub(crate) fn watch_one_shot(subagent: bool) -> Result<(), String> {
-    let set = terminal_sigset_with_ignores(true)?;
+    let set = one_shot_sigset()?;
     // SAFETY: set was initialized above. Do not start a waiter for an empty set.
     if ![libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT]
         .into_iter()
@@ -89,8 +97,7 @@ pub(crate) fn watch_one_shot(subagent: bool) -> Result<(), String> {
                 _ => return,
             } {}
             let _exit = one_shot_exit();
-            let grace = Duration::from_secs(if subagent { 1 } else { 3 });
-            let (failures, _spawn_gate) = chela_rpc::sweep_for_exit(grace);
+            let (failures, _spawn_gate) = chela_rpc::sweep_for_exit(one_shot_grace(subagent));
             chela_policy::process_registry::report_sweep_failures(&failures);
             // SAFETY: re-deliver the original signal to this thread with its default action.
             unsafe {
@@ -838,13 +845,23 @@ fn report_watchdog_outcome(
 mod tests {
     #[test]
     fn one_shot_signal_set_excludes_inherited_ignore() {
-        // SAFETY: change one signal disposition and restore it before asserting.
+        // SAFETY: restore both dispositions before asserting.
         unsafe {
-            let old = libc::signal(libc::SIGHUP, libc::SIG_IGN);
-            let set = super::terminal_sigset_with_ignores(true);
-            libc::signal(libc::SIGHUP, old);
-            assert_eq!(libc::sigismember(&set.unwrap(), libc::SIGHUP), 0);
+            let term = libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            let hup = libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            let set = one_shot_sigset();
+            libc::signal(libc::SIGHUP, hup);
+            libc::signal(libc::SIGTERM, term);
+            let set = set.unwrap();
+            assert_eq!(libc::sigismember(&set, libc::SIGHUP), 0);
+            assert_eq!(libc::sigismember(&set, libc::SIGTERM), 1);
         }
+    }
+
+    #[test]
+    fn one_shot_grace_is_shorter_for_subagents() {
+        assert_eq!(one_shot_grace(true), Duration::from_secs(1));
+        assert_eq!(one_shot_grace(false), Duration::from_secs(3));
     }
 
     use super::*;

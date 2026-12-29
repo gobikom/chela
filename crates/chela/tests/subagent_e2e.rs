@@ -791,22 +791,32 @@ impl SignalRun {
         let agents = work.join(".claude/agents");
         std::fs::create_dir_all(&agents).unwrap();
         std::fs::write(agents.join("rev.md"), "---\nname: rev\ndescription: runs commands\ntools: Bash, monitor_start, agent\nmodel: sonnet\n---\nRun the command.").unwrap();
-        let trap = if stubborn { "trap '' TERM; " } else { "" };
+        let ending_idle = mode == "idle-framed";
+        let trap = if ending_idle {
+            "trap 'echo term > swept' TERM; "
+        } else if stubborn {
+            "trap '' TERM; "
+        } else {
+            ""
+        };
         let command = format!(
             "{trap}echo $$ > ready; while [ ! -f release ]; do sleep 0.05; done; echo ran > late"
         );
         let background = matches!(mode, "background" | "one-shot-background");
-        let session = matches!(mode, "session" | "background");
+        let session = matches!(mode, "session" | "background") || ending_idle;
         let one_shot_background = mode == "one-shot-background";
         let terminal = tool_call_sse(tool, &json!({"command": command, "description": "probe"}));
         let agent = tool_call_sse(
             "agent",
             &json!({"subagent_type": "rev", "description": "probe", "prompt": "run it", "run_in_background": background}),
         );
-        let hold = background || tool == "monitor_start";
+        let hold = (background || tool == "monitor_start") && !ending_idle;
         let url = signal_mock(move |body| {
             if !body.contains(r#""type":"tool_result""#) {
-                return if (session || one_shot_background) && body.contains(r#""name":"agent""#) {
+                return if (session || one_shot_background)
+                    && !ending_idle
+                    && body.contains(r#""name":"agent""#)
+                {
                     agent.clone()
                 } else {
                     terminal.clone()
@@ -833,7 +843,7 @@ impl SignalRun {
             "allow-all",
         ]);
         match mode {
-            "session" | "background" => cmd
+            "session" | "background" | "idle-framed" => cmd
                 .args(["--interactive", "--input-format", "stream-json"])
                 .stdin(Stdio::piped())
                 .stdout(std::fs::File::create(root.path().join("events")).unwrap()),
@@ -953,6 +963,40 @@ fn stop_commands_when_parent_turn_ends() {
         assert!(signal.is_some() || status.success());
         assert!(start.elapsed() < Duration::from_millis(2500));
         assert!(!run.running());
+        run.pgid = None;
+    }
+}
+
+/// A turn waits for its sub-agents, so what an idle session leaves running is its own monitor.
+#[test]
+fn stop_commands_when_idle_framed_session_ends() {
+    for ending in ["end", "eof", "term"] {
+        let mut run = SignalRun::start("idle-framed", "monitor_start", true, None);
+        wait(15, || {
+            std::fs::read_to_string(run.root.path().join("events"))
+                .ok()?
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|event| event["type"] == "turn_end")
+        })
+        .unwrap_or_else(|| {
+            let events = std::fs::read_to_string(run.root.path().join("events"));
+            panic!("parent turn did not finish before {ending}: {events:?}")
+        });
+        assert!(run.running(), "the monitor was not live before {ending}");
+        match ending {
+            "end" => run.frame(2, "end"),
+            "eof" => drop(run.child.stdin.take()),
+            _ => run.signal(libc::SIGTERM),
+        }
+        // 10: the input of the session was lost.
+        let code = if ending == "eof" { 10 } else { 0 };
+        assert_eq!(run.exit(6).code(), Some(code), "framed exit after {ending}");
+        assert!(
+            run.root.path().join("work/swept").exists(),
+            "the command did not get TERM before {ending} exited"
+        );
+        assert!(!run.running(), "the monitor survived {ending}");
         run.pgid = None;
     }
 }

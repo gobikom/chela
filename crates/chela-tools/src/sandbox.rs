@@ -1248,12 +1248,12 @@ fn run_probe_if(supported: bool, mut command: Command, limit: Duration) -> Probe
         .stderr(Stdio::piped());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    #[cfg(test)]
-    PROBE_SPAWNS.with(|n| n.set(n.get() + 1));
     let spawn = match chela_policy::process_registry::begin_group_spawn() {
         Ok(spawn) => spawn,
         Err(e) => return ProbeResult::Inconclusive(e.to_string()),
     };
+    #[cfg(test)]
+    PROBE_SPAWNS.with(|n| n.set(n.get() + 1));
     match command.spawn() {
         Ok(mut child) => {
             let tracked = chela_providers::process_group::track_std_child(&mut child, spawn);
@@ -2633,6 +2633,42 @@ mod tests {
         );
         assert!(matches!(ran, ProbeResult::Supported), "{ran:?}");
         assert_eq!(super::PROBE_SPAWNS.with(std::cell::Cell::get), before + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_refuses_before_spawn_during_shutdown() {
+        use chela_policy::process_registry::sweep_for_exit;
+        const CHILD: &str = "CHELA_TEST_SHUTDOWN_PROBE";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sandbox::tests::probe_refuses_before_spawn_during_shutdown",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
+            return;
+        }
+        let (_, _gate) = sweep_for_exit(Duration::ZERO);
+        let source = include_str!("sandbox.rs");
+        let probe = source.split_once("\nfn run_probe_if(").unwrap().1;
+        assert!(
+            probe.find("begin_group_spawn()").unwrap() < probe.find("command.spawn()").unwrap()
+        );
+        let result = super::run_probe_if(
+            true,
+            std::process::Command::new("true"),
+            Duration::from_secs(1),
+        );
+        assert!(matches!(result, ProbeResult::Inconclusive(why) if why.contains("shutting down")));
+        assert_eq!(super::PROBE_SPAWNS.with(std::cell::Cell::get), 0);
     }
 
     /// A wedged probe (holds the pipes, sleeps forever, has a background child): inconclusive

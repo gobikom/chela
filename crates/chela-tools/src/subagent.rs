@@ -2740,7 +2740,7 @@ impl SubagentContext {
         let (mut progress, mut last_progress, mut tick) =
             (Progress::new(child_agent_id, spawned_at), began, 0u32);
         loop {
-            match owner.try_reap() {
+            match owner.poll_reap(|| {}) {
                 Ok(Some(status)) => {
                     // chela#1444 I2: reaped — the owner has recorded it, so from here no
                     // path signals the pid.
@@ -6502,20 +6502,17 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
         assert!(desc_gone, "same-group descendant {} survived", desc.trim());
     }
 
-    /// chela#1444 I2: a panic after the leader was reaped must not signal its (reusable)
-    /// pid or group: the same-group descendant it left behind stays alive.
+    /// A panic after reaping must not signal a group whose number can be reused.
     #[test]
     fn a_panic_after_the_reap_sends_no_signal() {
-        let f = Fixture::new(
-            "panic-after-reap",
-            "sleep 30 &\necho $! > \"$(dirname \"$0\")/desc\"\nexit 0",
-        );
-        let result = dispatch_with_seam_panic(&f, "subagent-reaped", "desc");
-        let desc = read_pid(&f, "desc");
-        let survived = alive(&desc);
-        kill_pid(&desc);
+        let f = Fixture::new("panic-after-reap", "echo $$ > \"${0%/*}/pid\"\nexit 0");
+        let result = dispatch_with_seam_panic(&f, "subagent-reaped", "pid");
+        let pid = read_pid(&f, "pid").trim().parse().unwrap();
         assert!(result.is_err(), "the panic surfaces as a tool error");
-        assert!(survived, "the guard signalled a reaped child's group");
+        assert!(
+            chela_policy::process_registry::recorded_signals_for_tests(pid).is_empty(),
+            "the guard signalled a reaped child's group"
+        );
     }
 
     #[test]

@@ -2363,6 +2363,40 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_claude_clears_signal_mask_and_bash_env() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "test -z \"${BASH_ENV+x}\" || exit 41; kill -TERM $$; exit 42",
+        ]);
+        cmd.env("BASH_ENV", "poison");
+        // SAFETY: mask changes affect only this thread, and the old mask is restored before await.
+        let child = unsafe {
+            let mut set = std::mem::zeroed();
+            let mut old = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old), 0);
+            let child = super::spawn_grouped_claude(&mut cmd);
+            assert_eq!(
+                libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut()),
+                0
+            );
+            child
+        };
+        let (mut child, group) = child.unwrap();
+        let _group = group.unwrap().unwrap();
+        let status = child.wait().await.unwrap();
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGTERM),
+            "41 means BASH_ENV was inherited; 42 means SIGTERM was blocked: {status}"
+        );
+    }
+
     /// chela#1014 addendum E (codex QA r1 #5): SDK stderr is credential-scrubbed and
     /// control-free — a token, TAB, U+061C and U+2060 go; ZWNJ/ZWJ stay. The subtype
     /// echo takes the same path. Fake token shape built at runtime.

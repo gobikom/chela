@@ -19773,6 +19773,12 @@ mod tests {
         );
         assert_eq!(prod.matches("one_shot_exit()").count(), 1);
         assert!(wrapper.contains("std::mem::forget(interactive_signals::one_shot_exit());"));
+        assert!(
+            wrapper.find("one_shot_exit()").unwrap()
+                < wrapper
+                    .find("interactive_signals::sweep_on_exit();")
+                    .unwrap()
+        );
         assert!(wrapper.contains("Err(_) if recovery.watching_signals.get()"));
         let main = fn_body("\nfn run_main(");
         let call = main
