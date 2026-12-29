@@ -945,6 +945,37 @@ fn framed_reports_budget_closed_after_human_turn() {
 }
 
 #[test]
+fn framed_reports_budget_closed_after_wake_turn() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|body, n| {
+        if n == 0 {
+            return Reply::tool("wake_after", &json!({"seconds": 10}));
+        }
+        let mut answer = Reply::text("ok");
+        if is_wake(body) {
+            let billed = "\"output_tokens\":120000";
+            answer.body = answer.body.replace("\"output_tokens\":2", billed);
+        }
+        answer
+    });
+    let mut chat = Chat::start(
+        Loop::Framed,
+        &sandbox,
+        &mock,
+        &["--proactive", "--proactive-max-tokens", "100000"],
+    );
+    chat.frame(command_frame("goal", "ship it"));
+    chat.wait_evidence(Evidence::Reply("goal", "goal set"));
+    chat.say("set a timer");
+    chat.wait_turns(1);
+    assert!(!chat.has(Evidence::Event("budget_exhausted", "")));
+    chat.wait_turns(2);
+    // No later input: the wake turn itself reports it.
+    chat.wait_event("budget_exhausted", "max_tokens 100000 reached");
+    chat.finish();
+}
+
+#[test]
 fn framed_proposal_approval_runs_once_and_accepts_interrupt() {
     let sandbox = Sandbox::new();
     let mock = Mock {

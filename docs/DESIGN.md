@@ -1208,8 +1208,10 @@ resume(session_id) -> session                           # reattach from SQLite s
     the human idle clock. A signed `proposals approve` runs with interrupts enabled.
     A `tasks` command holds the next turn for up to about 34 s, while the
     reader goes on. A client sends the frame only when `commands` lists the name.
-    `goal` and `compact` answer with one `command_reply` each, which has a `code`: `ok`, `refused`
-    (the goal was not changed), `failed` (also a goal that cannot be stored), `nothing_to_compact`, `interrupted` or `blocked` (a PreCompact
+    `goal`, `compact`, `proactive` and `proposals` answer with one `command_reply` each, which has a
+    `code`: `ok`, `refused` (the goal was not changed, the approval was refused, or a STOP file holds
+    `resume`), `failed` (also a goal that cannot be stored, or wrong usage), `unavailable` (the session
+    was not started with the flag), `nothing_to_compact`, `interrupted` or `blocked` (a PreCompact
     hook or an unreadable goal); no other reply has one. A turn counts as running while `compact`
     works, so an `interrupt` cancels it and leaves the history; one that comes later is refused
     `no_turn_running`. A billing error is the plain REPL's `credits_exhausted` `error` event, then
