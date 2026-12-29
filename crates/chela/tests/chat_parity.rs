@@ -975,22 +975,43 @@ fn framed_reports_budget_closed_after_wake_turn() {
     chat.finish();
 }
 
+fn send_command(chat: &mut Chat<'_>, kind: Loop, name: &str, args: &str) {
+    match kind {
+        Loop::Plain => chat.say(&format!("/{name} {args}")),
+        Loop::Framed => drop(chat.frame(command_frame(name, args))),
+    }
+}
+
+/// The text that answers a command: a line on stderr, or the reply frame.
+fn command_text(kind: Loop, name: &'static str, text: &'static str) -> Evidence {
+    match kind {
+        Loop::Plain => Evidence::Stderr(text),
+        Loop::Framed => Evidence::Reply(name, text),
+    }
+}
+
 #[test]
-fn framed_proposal_approval_runs_once_and_accepts_interrupt() {
+fn a_proposal_approval_runs_once_and_can_be_interrupted() {
+    for kind in BOTH {
+        proposal_approval_runs_once(kind);
+    }
+}
+
+fn proposal_approval_runs_once(kind: Loop) {
     let sandbox = Sandbox::new();
     let mock = Mock {
         url: "http://127.0.0.1:1".into(),
         bodies: Arc::default(),
     };
     let mut chat = Chat::start(
-        Loop::Framed,
+        kind,
         &sandbox,
         &mock,
         &["--policy", "allow-all", "--proactive", "--unattended"],
     );
     chat.wait_event("process_start", "");
-    chat.frame(command_frame("proposals", "list"));
-    chat.wait_evidence(Evidence::Reply("proposals", "none in this session"));
+    send_command(&mut chat, kind, "proposals", "list");
+    chat.wait_evidence(command_text(kind, "proposals", "none in this session"));
     // Seed the real store instead of waiting a full idle timeout. The command to
     // show and approve this proposal still traverses the authenticated reader.
     let db = rusqlite::Connection::open(sandbox.path("chela-home/sessions.db")).unwrap();
@@ -1005,16 +1026,20 @@ fn framed_proposal_approval_runs_once_and_accepts_interrupt() {
         1
     );
     let id = db.last_insert_rowid();
-    chat.frame(command_frame("proposals", &format!("show {id}")));
-    chat.wait_evidence(Evidence::Reply("proposals", "replay-marker"));
-    chat.frame(command_frame("proposals", &format!("approve {id}")));
+    send_command(&mut chat, kind, "proposals", &format!("show {id}"));
+    chat.wait_evidence(command_text(kind, "proposals", "replay-marker"));
+    send_command(&mut chat, kind, "proposals", &format!("approve {id}"));
     let marker = sandbox.path("ws/replay-marker");
     chat.wait("proposal starts", |_| marker.exists());
-    let stop = chat.frame(json!({"type":"interrupt"}));
-    assert_eq!(chat.wait_ack(&stop)["status"], "accepted");
-    chat.wait_evidence(Evidence::Reply("proposals", "interrupted"));
-    chat.frame(command_frame("proposals", &format!("approve {id}")));
-    chat.wait_evidence(Evidence::Reply("proposals", "is executed"));
+    if kind == Loop::Framed {
+        let stop = chat.frame(json!({"type":"interrupt"}));
+        assert_eq!(chat.wait_ack(&stop)["status"], "accepted");
+    } else {
+        chat.stop();
+    }
+    chat.wait_evidence(command_text(kind, "proposals", "\"interrupted\": true"));
+    send_command(&mut chat, kind, "proposals", &format!("approve {id}"));
+    chat.wait_evidence(command_text(kind, "proposals", "is executed"));
     assert_eq!(std::fs::read_to_string(marker).unwrap(), "ran\n");
     assert!(mock.bodies().is_empty());
     chat.finish();
@@ -1022,7 +1047,13 @@ fn framed_proposal_approval_runs_once_and_accepts_interrupt() {
 
 /// Under a hard STOP no approved action runs to its end, also not after another turn.
 #[test]
-fn framed_hard_stop_refuses_every_approval() {
+fn a_hard_stop_refuses_every_approval() {
+    for kind in BOTH {
+        hard_stop_refuses_every_approval(kind);
+    }
+}
+
+fn hard_stop_refuses_every_approval(kind: Loop) {
     let sandbox = Sandbox::new();
     let mock = Mock::start(|body, _| {
         if body.contains("after the stop") {
@@ -1031,14 +1062,14 @@ fn framed_hard_stop_refuses_every_approval() {
         Reply::text("ok")
     });
     let mut chat = Chat::start(
-        Loop::Framed,
+        kind,
         &sandbox,
         &mock,
         &["--policy", "allow-all", "--proactive", "--unattended"],
     );
     chat.wait_event("process_start", "");
-    chat.frame(command_frame("proposals", "list"));
-    chat.wait_evidence(Evidence::Reply("proposals", "none in this session"));
+    send_command(&mut chat, kind, "proposals", "list");
+    chat.wait_evidence(command_text(kind, "proposals", "none in this session"));
     for n in 1..=3 {
         chat.say(&format!("seed {n}"));
         chat.wait_turns(n);
@@ -1061,10 +1092,13 @@ fn framed_hard_stop_refuses_every_approval() {
         .collect();
     let approve = |chat: &mut Chat<'_>, n: usize| {
         for word in ["show", "approve"] {
-            let before = codes(chat, "proposals").len();
-            chat.frame(command_frame("proposals", &format!("{word} {}", ids[n])));
-            chat.wait("proposals reply", |c| codes(c, "proposals").len() > before);
+            send_command(chat, kind, "proposals", &format!("{word} {}", ids[n]));
         }
+        chat.wait("the approval's outcome", |_| {
+            let sql =
+                "SELECT status IN ('refused', 'executed', 'failed') FROM proposals WHERE id = ?1";
+            db.query_row(sql, [ids[n]], |row| row.get(0)).unwrap()
+        });
         sandbox.path(&format!("ws/done-{n}")).exists()
     };
     let stop = sandbox.path("chela-home/proactive/STOP");
@@ -1075,17 +1109,19 @@ fn framed_hard_stop_refuses_every_approval() {
     // The STOP interrupts at most one turn of the user; `/compact` then runs as in plain chat.
     chat.say("after the stop");
     chat.wait_turns(4);
-    chat.frame(command_frame("compact", ""));
-    chat.wait("the compact answer", |c| !codes(c, "compact").is_empty());
-    assert_eq!(codes(&chat, "compact"), ["ok"], "{}", chat.report());
+    if kind == Loop::Framed {
+        chat.frame(command_frame("compact", ""));
+        chat.wait("the compact answer", |c| !codes(c, "compact").is_empty());
+        assert_eq!(codes(&chat, "compact"), ["ok"], "{}", chat.report());
+    }
     // The latch holds after the file is gone.
     std::fs::remove_file(&stop).unwrap();
     assert!(!approve(&mut chat, 2), "{}", chat.report());
-    let refused = codes(&chat, "proposals")
-        .iter()
-        .filter(|c| *c == "refused")
-        .count();
-    assert_eq!(refused, 3, "{}", chat.report());
+    if kind == Loop::Framed {
+        let codes = codes(&chat, "proposals");
+        let refused = codes.iter().filter(|c| *c == "refused").count();
+        assert_eq!(refused, 3, "{}", chat.report());
+    }
     let stored: i64 = db
         .query_row(
             "SELECT count(*) FROM proposals WHERE status = 'refused' AND outcome LIKE 'proactive.hard_stop:%'",
@@ -1094,8 +1130,8 @@ fn framed_hard_stop_refuses_every_approval() {
         )
         .unwrap();
     assert_eq!(stored, 3);
-    chat.frame(command_frame("proactive", "resume"));
-    chat.wait_evidence(Evidence::Reply("proactive", "hard STOP released"));
+    send_command(&mut chat, kind, "proactive", "resume");
+    chat.wait_evidence(command_text(kind, "proactive", "hard STOP released"));
     assert!(approve(&mut chat, 3), "{}", chat.report());
     chat.finish();
 }

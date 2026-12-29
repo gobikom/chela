@@ -1,0 +1,5 @@
+# Refs chela#719 (loc_bump): `/proposals approve` in the plain chat runs as a turn does (a fresh
+# stop signal, no terminal echo, an end when the signal thread is dead) and refuses under a held
+# hard STOP. Production LOC from scripts/loc-count.py: chela 32236 to 32252.
+[budgets]
+chela = 16

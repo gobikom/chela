@@ -1277,11 +1277,10 @@ fn run_framed_loop(
                                     field("args"),
                                     u,
                                     |id, tool, input| {
-                                        // Not every tool obeys a cancelled token.
-                                        if halt_control.as_ref().is_some_and(|halt| halt.held()) {
-                                            return proposals::stopped();
-                                        }
-                                        proposals::Unattended::replay(runtime, id, tool, input)
+                                        let halt = halt_control.as_ref();
+                                        proposals::Unattended::replay(
+                                            runtime, id, tool, input, halt,
+                                        )
                                     },
                                     |text| bundle.secret_redactor.redact(text),
                                 )
