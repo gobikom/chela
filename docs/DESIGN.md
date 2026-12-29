@@ -739,8 +739,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     dropped because the turn was stopped, are never taken. `kind: command` can still start a
     task (`/retry`). A `--proactive` wake turn is not an input line: it emits no `input_taken`
     and does not change `waiting`; it is identified by `task_start.wake_source`. Plain
-    `--interactive` only (framed sessions use `input_ack`). Off by
-    default: without both conditions stdout is unchanged and text mode never emits them.
+    `--interactive` with `CHELA_INPUT_EVENTS=1` and stream-json; framed sessions instead
+    report steers as described below, without that flag.
     A steer applied mid-turn gets `input_received` and never `input_taken`; that is not a
     leak. These events are written under the stdin reader's lock, so a client must keep draining
     stdout: one that stops reading also stops chela reading stdin, a typed `STOP` included
@@ -1004,7 +1004,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     frame, with `reason` one of `malformed`, `replay`, `duplicate`, `stale_attach`,
     `queue_full`, `not_delivered`, `no_turn_running`, `unsupported_in_this_phase`,
     `no_human_channel` (P1b: `user_shell`, `plan_decision` and `approval_answer`, and with P1c
-    `read_file`, `share` and `external_edit`, and `command` (chela#609), carry the user's authority and are refused unless the kernel started with `--approval-channel`,
+    `read_file`, `share` and `external_edit`, `command` and `steer` (chela#609), carry the user's authority and are refused unless the kernel started with `--approval-channel`,
     which requires framed input and a protected kernel process, or refuses to start: on Linux it
     makes the kernel non-dumpable and needs `kernel.yama.ptrace_scope` ≥ 1; on macOS (chela#609)
     the running chela must be signed with hardened runtime and no entitlements, with a valid,
@@ -1203,14 +1203,30 @@ resume(session_id) -> session                           # reattach from SQLite s
     `no_turn_running`. A billing error is the plain REPL's `credits_exhausted` `error` event, then
     the reply with `failed` and no lines; after another provider error the oldest messages are
     dropped without a summary and the code is `ok`. `retry` becomes a prompt before any check of a
-    prompt runs, so it skips none; once its skill and attachments are read it resets the task budget,
-    as the end of a task does in the plain REPL. A task ends where the plain REPL ends it and the same rule picks
+    prompt runs, so it skips none. A retry that runs restores any saved task state and, in the
+    framed loop, resets the task budget (the plain REPL resets it at task end). A skipped
+    duplicate leaves the task state and budget alone in both loops.
+    Otherwise a task ends where the plain REPL ends it and the same rule picks
     the task to resume, but this loop never archives one: the session keeps the state, marked as
     ended, and the model still sees it. Three things differ from the plain REPL. A prompt that
     billing refused with no goal open is sent again whole, also after a skipped duplicate or, with
-    `max_retries` 0, a transient error. After a prompt that was refused for its skill or an attachment
-    there is nothing to retry until another prompt runs. A skill that cannot be read leaves an open
+    `max_retries` 0, a transient error. A prompt refused for its skill or an attachment blocks
+    `/retry` until another prompt runs or is skipped as a duplicate. A skill that cannot be read leaves an open
     goal open. With nothing to retry the answer is the `error` event `retry_failed` alone.
+    **steer** (chela#609, `--approval-channel` only, refused `no_human_channel` otherwise):
+    The reader decides and acks under the same lock that ends the turn. A running turn reads the
+    text at its next step; otherwise (idle, `compact`, or past 64 steers in one turn) it is queued
+    as a prompt, or refused `queue_full` if the work queue is full. Without `CHELA_INPUT_EVENTS`,
+    an accepted steer still emits `input_received {input_seq, disposition, waiting}` (`steer` or
+    `steer_as_prompt`), numbered by the frame's `n`. `process_start.input_events` stays absent.
+    Leftovers run in arrival order as one prompt before queued work, emitting `input_taken` with
+    `source: steer` and the first frame's `n`. After a transient failure this only happens with
+    `max_retries` 0: by default, exhausting the retries is a hard error.
+    A stop, session end, hard error, or exhausted context drops the leftovers;
+    a duplicate check can skip the merged prompt. In either case every dropped id gets a second
+    `input_ack`, `rejected` with `not_delivered`. Missing, non-string, or blank `text`, and any
+    `skill`, `attachments`, or `steer_ids` key are `malformed`. A steer never answers an approval
+    or runs as a slash command.
     **`--allow-set-model`** (framed interactive input only, else a usage error): accepts
     `set_model` without the approval channel, and no other frame that needs the channel. It
     changes no policy, sandbox or approval tier and is not passed to sub-agents. The frame MAC
