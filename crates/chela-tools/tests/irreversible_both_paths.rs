@@ -13,6 +13,10 @@ use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError};
 use chela_context::redactor::SecretRedactor;
 use chela_context::worker_result::IrreversibleRequest;
 use chela_context::ContentBlock;
+use chela_kernel::approval::{
+    ApprovalAnswer, ApprovalChannel, ApprovalGate, ApprovalRequest, DenyCause, PlanAnswer,
+    PlanNote, PlanStep, StepStatus,
+};
 use chela_kernel::config::SandboxPreset;
 use chela_kernel::conversation::TurnObserver;
 use chela_kernel::irreversible::IrreversibleGate;
@@ -21,7 +25,7 @@ use chela_kernel::{
     ApiClient, ApiRequest, AssistantEvent, BridgeCallResult, BridgeToolHandler,
     ConversationRuntime, RuntimeError, Session, StreamOutcome,
 };
-use chela_policy::{GitSafetyPolicy, PolicyEngine};
+use chela_policy::{AllowAllPolicy, GitSafetyPolicy, PolicyEngine, TierPolicy, ToolTier};
 use chela_tools::{ChelaToolExecutor, PolicyAwareBridge};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -131,10 +135,20 @@ fn direct_with(
     executor: ChelaToolExecutor,
     policy: Box<dyn PolicyEngine>,
 ) -> (Direct, Blocks) {
+    direct_text(tool, input.to_string(), executor, policy)
+}
+
+/// [`direct_with`] for an input that is text only, such as one no parser takes.
+fn direct_text(
+    tool: &str,
+    input: String,
+    executor: ChelaToolExecutor,
+    policy: Box<dyn PolicyEngine>,
+) -> (Direct, Blocks) {
     let blocks = Blocks::default();
     let runtime = ConversationRuntime::new(
         Session::new(),
-        OneCall(Some((tool.into(), input.to_string()))),
+        OneCall(Some((tool.into(), input))),
         executor,
         policy,
         vec![],
@@ -163,7 +177,11 @@ fn bridge() -> PolicyAwareBridge {
 /// The bridge reports a refusal as `SubprocessPolicyBlock`, which the runtime hands to the
 /// same observer method with these two values.
 fn run_bridge(bridge: &mut PolicyAwareBridge, tool: &str, input: &Value) -> Outcome {
-    let (text, block) = match bridge.call_tool(tool, &input.to_string()) {
+    run_bridge_text(bridge, tool, &input.to_string())
+}
+
+fn run_bridge_text(bridge: &mut PolicyAwareBridge, tool: &str, input: &str) -> Outcome {
+    let (text, block) = match bridge.call_tool(tool, input) {
         BridgeCallResult::Ok(text) | BridgeCallResult::ToolError(text) => (text, None),
         BridgeCallResult::PolicyDenied { policy_id, reason } => {
             (reason.clone(), Some((policy_id, reason)))
@@ -311,14 +329,108 @@ fn a_denied_call_keeps_the_grant() {
         assert!(outcome.block.is_some() && !outcome.held(), "{outcome:?}");
         assert!(gate.take_requests().is_empty(), "{path}");
         // The grant is still there: without that policy the same call spends it.
-        let mut open =
-            PolicyAwareBridge::new(executor(), Box::new(chela_policy::AllowAllPolicy), None)
-                .with_irreversible_gate(gate);
+        let mut open = PolicyAwareBridge::new(executor(), Box::new(AllowAllPolicy), None)
+            .with_irreversible_gate(gate);
         assert!(
             run_bridge(&mut open, "bash", &call).reached_executor(),
             "{path}"
         );
         assert!(run_bridge(&mut open, "bash", &call).held(), "{path}");
+    }
+}
+
+/// A person who changes the call to this input and then allows it.
+struct EditsTo(Option<String>);
+
+impl ApprovalGate for EditsTo {
+    fn ask(&mut self, _: &ApprovalRequest) -> ApprovalAnswer {
+        self.0
+            .take()
+            .map_or(ApprovalAnswer::Allow, ApprovalAnswer::Edit)
+    }
+    fn propose_plan(&mut self, _: &[PlanStep]) -> PlanAnswer {
+        PlanAnswer::Deny(DenyCause::NoHuman)
+    }
+    fn plan_step(&mut self, _: &str, _: StepStatus) -> Result<(), String> {
+        Err("no plan".into())
+    }
+    fn take_plan_notes(&mut self) -> Vec<PlanNote> {
+        Vec::new()
+    }
+}
+
+/// The check reads the call as the person edited it, on both paths: an edit can make a call
+/// irreversible or harmless, and the grant is compared with the edited command.
+#[test]
+fn an_edited_call_is_checked_as_edited() {
+    let _parent = Parent::set(None);
+    let other = "git push origin other";
+    // (the model's command, the edited one, the granted one, held)
+    let rows = [
+        ("printf ok", PUSH, None, true),
+        (PUSH, "printf ok", None, false),
+        (PUSH, other, Some(PUSH), true),
+        (other, PUSH, Some(PUSH), false),
+    ];
+    for path in ["direct", "bridge"] {
+        for (model, edited, granted, held) in rows {
+            let gate = gate(granted);
+            let channel = Arc::new(ApprovalChannel::default());
+            let edit = input("bash", edited).to_string();
+            channel.install(Box::new(EditsTo(Some(edit))));
+            let asks = [("bash".to_string(), ToolTier::RequireApproval)];
+            let policy = Box::new(TierPolicy::new(asks.into(), ToolTier::AutoAllow));
+            let call = input("bash", model);
+            let outcome = if path == "bridge" {
+                let mut bridge = PolicyAwareBridge::new(executor(), policy, None)
+                    .with_approval_channel(channel)
+                    .with_irreversible_gate(gate.clone());
+                run_bridge(&mut bridge, "bash", &call)
+            } else {
+                let (runtime, blocks) = direct_with("bash", &call, executor(), policy);
+                let runtime = runtime
+                    .with_approval_channel(channel)
+                    .with_irreversible_gate(gate.clone());
+                run_direct(&mut (runtime, blocks))
+            };
+            let label = format!("{path}: `{model}` edited to `{edited}`: {outcome:?}");
+            assert_eq!(outcome.held(), held, "{label}");
+            assert_eq!(outcome.reached_executor(), !held, "{label}");
+            let recorded: Vec<_> = (gate.take_requests().into_iter().map(|r| r.command)).collect();
+            let expected: &[&str] = if held { &[edited] } else { &[] };
+            assert_eq!(recorded, expected, "{label}");
+        }
+    }
+}
+
+/// A command beside a value that nests too deep to parse is refused before the irreversible
+/// check on both paths, whatever the policy, and does not spend the grant. One level less is
+/// parsed, and held.
+#[test]
+fn a_call_nested_too_deep_never_runs() {
+    let _parent = Parent::set(None);
+    // The object is one level; the parser stops at 128.
+    for (arrays, held) in [(126, true), (127, false), (5_000, false)] {
+        let (open, close) = ("[".repeat(arrays), "]".repeat(arrays));
+        let call = format!(r#"{{"command":"{PUSH}","x":{open}{close}}}"#);
+        for path in ["direct", "bridge"] {
+            let gate = gate(Some(PUSH));
+            let mut open = PolicyAwareBridge::new(executor(), Box::new(AllowAllPolicy), None)
+                .with_irreversible_gate(gate.clone());
+            let outcome = if path == "bridge" {
+                run_bridge_text(&mut open, "bash", &call)
+            } else {
+                let policy = Box::new(AllowAllPolicy);
+                let (runtime, blocks) = direct_text("bash", call.clone(), executor(), policy);
+                run_direct(&mut (runtime.with_irreversible_gate(gate), blocks))
+            };
+            let label = format!("{path}, {arrays} arrays: {outcome:?}");
+            assert!(outcome.block.is_some(), "{label}");
+            assert_eq!(outcome.held(), held, "{label}");
+            // The grant is still there for the call it names.
+            let granted = run_bridge(&mut open, "bash", &input("bash", PUSH));
+            assert!(granted.reached_executor(), "{label}: {granted:?}");
+        }
     }
 }
 
