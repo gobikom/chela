@@ -1003,10 +1003,7 @@ def read_tracked():
     for item in raw.split(b"\0"):
         if not item:
             continue
-        try:
-            path = item.decode("utf-8")
-        except UnicodeDecodeError:
-            continue  # a non-UTF-8 tracked name cannot be a word of a UTF-8 workflow text
+        path = item.decode("utf-8", errors="surrogateescape")  # retain undecodable names for directory checks
         paths.add(path)
         parts = path.split("/")
         paths.update("/".join(parts[:i]) for i in range(1, len(parts)))
@@ -1027,7 +1024,8 @@ def only_pinned_actions(word):
     prefix = word.rstrip("/") + "/"
     below = {p for p in TRACKED if p.startswith(prefix)}
     files = below - {p[:i] for p in below for i, ch in enumerate(p) if ch == "/"}
-    return bool(files) and all(os.path.basename(p) in ACTION_NAMES and p in RUN_PINS for p in files)
+    return bool(files) and all(not re.search(r"[\udc80-\udcff]", p) and os.path.basename(p) in ACTION_NAMES
+                               and p in RUN_PINS for p in files)
 
 
 # G17 (#164 chela#519 B-I1): a python in a workflow run: puts the cwd (the checkout root) first on
@@ -2729,29 +2727,30 @@ else:
     print("RUNS-ON-SPLIT FAIL: M310 G16 does not follow the tracked tree")
 
 
-def tracked_with(files, pinned):
-    """check()'s G16 classification lines when these files are tracked too and `pinned` have a RUN_PINS entry."""
+def tracked_with(files, pinned, word):
+    """check()'s G16 classification of `word` with these extra tracked paths and pins."""
     global TRACKED, RUN_PINS
     saved = TRACKED, RUN_PINS
     TRACKED = saved[0] | set(files) | {f[:i] for f in files for i, ch in enumerate(f) if ch == "/"}
     RUN_PINS = {**saved[1], **{f: {} for f in pinned}}
     try:
         d = copy.deepcopy(docs)
-        add_run("ls m457dir\n")(d[CI])
-        return [l for l in check(d) if "cannot classify 'm457dir'" in l]
+        add_run(f"ls {word}\n")(d[CI])
+        return [l for l in check(d) if f"cannot classify {word!r}" in l]
     finally:
         TRACKED, RUN_PINS = saved
 
 
-# M457 (#545 668-7): only a directory of pinned action files is not a path; anything else in it still is.
+# M457 (#545 668-7): only a bare word naming a directory of pinned action files is exempt.
 ACT = "m457dir/a/action.yml"
-for tname, files, pinned, red in (
-        ("a directory holding only pinned action files", [ACT, "m457dir/action.yaml"], [ACT, "m457dir/action.yaml"], False),
-        ("an action file that is not pinned", [ACT], [], True),
-        ("a script beside a pinned action", [ACT, "m457dir/a/run.sh"], [ACT], True),
-        ("a pinned file that is not an action", ["m457dir/x.yml"], ["m457dir/x.yml"], True),
-        ("a file of that name", ["m457dir"], ["m457dir"], True)):
-    if bool(tracked_with(files, pinned)) is red:
+for tname, files, pinned, suffix, red in (
+        ("a directory holding only pinned action files", [ACT, "m457dir/action.yaml"], [ACT, "m457dir/action.yaml"], "", False),
+        ("the same directory with a trailing slash", [ACT, "m457dir/action.yaml"], [ACT, "m457dir/action.yaml"], "/", True),
+        ("an action file that is not pinned", [ACT], [], "", True),
+        ("a script beside a pinned action", [ACT, "m457dir/a/run.sh"], [ACT], "", True),
+        ("a pinned file that is not an action", ["m457dir/x.yml"], ["m457dir/x.yml"], "", True),
+        ("a file of that name", ["m457dir"], ["m457dir"], "", True)):
+    if bool(tracked_with(files, pinned, "m457dir" + suffix)) is red:
         print(f"RUNS-ON-SPLIT ok:   M457 {tname}: a word that names it is {'refused' if red else 'accepted'}")
     else:
         fails += 1

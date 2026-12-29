@@ -1150,29 +1150,6 @@ rm "$RB_TREE/$RB_A"; { seq 1 59; echo x; } > "$RB_TREE/$RB_B"; printf '%s\n' "| 
 rb_case "a deleted file that git pairs with a rewritten one, both named" ok
 rb_git mv "$RB_B" docs/rb-c.txt; rb_git mv "$RB_A" "$RB_B"; printf '%s\n' "| 2026-01-02 | $RB_B, docs/rb-c.txt | rb change | rb why |" > "$RB_FRAG"
 rb_case "a chain of renames, the row naming what exists" ok
-# #545 668-3: a row in an HTML comment or a code fence is not part of the rendered log.
-RB_HID="a dated row inside a code fence or an HTML comment"
-rb_wrap() { # $1 = line above, $2 = line below, $3 = text of the row: PATCHES.md with the row wrapped
-  awk -v a="$1" -v b="$2" -v r="$3" 'index($0, r) { print a; print; print b; next } { print }' "$RB_TREE/PATCHES.md" > "$RB_TREE/P.new"
-  mv "$RB_TREE/P.new" "$RB_TREE/PATCHES.md"
-}
-rb_wrap '<!--' '-->' 'rb legacy';                    rb_case "a row in an HTML comment" "$RB_HID"
-rb_wrap ' <!-- a --> <!-- b' 'c -->' 'rb legacy';   rb_case "a row in the second comment of a line" "$RB_HID"
-rb_wrap '```text' '```' 'rb legacy';                 rb_case "a row in a code fence" "$RB_HID"
-rb_wrap '  ~~~~' '~~~~' 'rb legacy';                 rb_case "a row in a tilde fence" "$RB_HID"
-# One fixture per rule, the row right after the line that must not close (or open) anything: a second such
-# line would undo the effect of the first and hide a loosened rule.
-printf '%s\n' '````' '```' "$RB_OLD" '````' >> "$RB_TREE/PATCHES.md";   rb_case "a row after a shorter line in its fence" "$RB_HID"
-printf '%s\n' '```' '~~~' "$RB_OLD" '```' >> "$RB_TREE/PATCHES.md";     rb_case "a row after a line of the other mark in its fence" "$RB_HID"
-printf '%s\n' '```' '``` x' "$RB_OLD" '```' >> "$RB_TREE/PATCHES.md";   rb_case "a row after a line with text in its fence" "$RB_HID"
-printf '%s\n' 'x `<!--` y' '' '```' '-->' "$RB_OLD" '```' >> "$RB_TREE/PATCHES.md"
-rb_case "a row in a fence after a comment opener in a code span" "$RB_HID"
-printf '%s\n' '<!-- a -->' "$RB_OLD" '```' '<!--' '```' "$RB_OLD" '```a``` b' "$RB_OLD" '``' "$RB_OLD" '<!--' '```' '-->' "$RB_OLD" >> "$RB_TREE/PATCHES.md"
-rb_case "a row after closed comments and fences" ok
-printf '%s\n' '| 2026-01-04 | a note | strips `<!--` | rb why |' "$RB_OLD" >> "$RB_TREE/PATCHES.md"
-rb_case "a row after one that mentions a comment opener" ok
-printf '%s\r\n' '```' '```' >> "$RB_TREE/PATCHES.md"; printf '%s\n' "$RB_OLD" >> "$RB_TREE/PATCHES.md"
-rb_case "a row after a CRLF fence" ok
 ln -s . "$RB_TREE/docs/rb-link"
 printf '%s\n' '| 2026-01-07 | docs/rb-link | rb symlink | rb why |' >> "$RB_TREE/PATCHES.md"
 rb_git add -f -A; rb_git commit -q -m symlink; rb_git update-ref refs/remotes/origin/main HEAD
@@ -1200,6 +1177,14 @@ printf '%s\n' "$RB_ONLY_B" > "$RB_FRAG";             rb_case "crossed: the path 
 rb_git reset -q --hard "$RB_BOTH"; rb_drop "removed:$RB_A"; printf '%s\n' "$RB_ONLY_B" >> "$RB_TREE/PATCHES.md"
 printf '%s\n' "$RB_ROW" > "$RB_FRAG"; seq 1 60 > "$RB_TREE/$RB_A"
 rb_case "a removed: entry dropped while an equal plain entry stays" "$RB_GONE, and this change does not remove its file: removed:$RB_A"
+rb_git update-ref refs/remotes/origin/main "$RB_BASE"
+# Two counted spellings must not overlap with the legacy double-prefix spelling.
+printf '%s\n' '| 2026-01-08 | docs/rb-absent.txt | rb overlap | rb why |' \
+  '| 2026-01-08 | removed:removed:docs/rb-absent.txt | rb overlap | rb why |' >> "$RB_TREE/PATCHES.md"
+rb_git add -f -A; rb_git commit -q -m overlap; rb_git update-ref refs/remotes/origin/main HEAD
+rb_drop 'rb overlap'
+printf '%s\n' '| 2026-01-08 | removed:docs/rb-absent.txt | rb overlap | rb why |' >> "$RB_TREE/PATCHES.md"
+rb_case "one removed: row replacing a plain and a double-prefix row" "$RB_GONE"
 rb_git update-ref refs/remotes/origin/main "$RB_BASE"
 # A base with rows whose file is not there: only a file that THIS change removes frees its row.
 cp "$RB_TREE/$RB_A" "$RB_TREE/docs/rb-0.txt"

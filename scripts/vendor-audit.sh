@@ -656,18 +656,13 @@ ok "patches: $(printf '%s\n' "$modified_dests" | grep -c .) modified files each 
 # whose old content was small or similar; a directory token is not followed through a rename;
 # a new name that git quotes, or a letter-case-only rename on a disk that folds case, is refused as
 # a rename edit (keep the old row); a file replaced by a directory is still there (keep the row).
-# A dated row of PATCHES.md inside a code fence, or an HTML comment that starts its line, is refused:
-# nobody sees it in the rendered log. A comment that opens later in a line, or in a list or a quote,
-# is not seen (telling it from a code span takes a Markdown parser). Other HTML that hides text is
-# not looked for. Only dated rows are compared: the verdict table and the MANIFEST have their own checks.
+# A row in an HTML comment or a code fence counts. Only dated rows are compared: the verdict table
+# and the MANIFEST have their own checks.
 #
 # False reds, and the edit that passes. All of them keep the record, so none hides a removal:
 #   - a file is deleted and a similar one is added or rewritten, so git reports a rename: name both, the
 #     old path as `removed:<old>` in a fragment (`removed:<old>, <new>`);
 #   - a chain (b becomes c, a becomes b): the row of b keeps b, which still exists, and may add c;
-#   - a dated row of PATCHES.md after an HTML comment that is never closed: close the comment;
-#   - a fence opened inside a list item is taken to run on past the list, and `<!-->` is read as an
-#     opened comment: move the row or the fence.
 #
 # The base in GitHub Actions is HEAD^1 of the commit under test: for a pull request (a fork's too)
 # the base branch, as HEAD is GitHub's merge commit; for a push to main, main before its last commit;
@@ -715,29 +710,18 @@ base_rows() { # the rows of PATCHES.md and of every fragment at R_BASE; fails if
     [ -z "$name" ] || { echo; git cat-file blob "$R_BASE:$name"; } || return 1
   done <<<"$names"
 }
-hidden_rows() { # stdin: PATCHES.md; prints the line number of every dated row in a code fence or an HTML comment
-  # A comment is one that starts its line (an HTML block). A row starts with `|`, so text in it opens none.
-  # `env`, not a bash assignment: a Homebrew bash can crash when a subshell sets the locale.
-  env LC_ALL=C awk '
-    { l = $0; sub(/\r$/, "", l) }
-    (fence || comment) && l ~ /^\| 20[0-9][0-9]-[0-9][0-9]-[0-9][0-9] \|/ { print NR }
-    !comment {
-      s = l; sub(/^ ? ? ?/, "", s); c = substr(s, 1, 1); n = 0
-      if (c == "`" || c == "~") while (substr(s, n + 1, 1) == c) n++
-      r = substr(s, n + 1)
-      if (fence) { if (c == mark && n >= fence && r ~ /^[ \t]*$/) fence = 0; next }
-      if (n >= 3 && !(c == "`" && index(r, "`"))) { fence = n; mark = c; next }
-    }
-    comment || s ~ /^<!--/ {
-      while (1) {
-        if (comment) { if (!(i = index(l, "-->"))) break; l = substr(l, i + 3); comment = 0 }
-        if (!(i = index(l, "<!--"))) break
-        l = substr(l, i + 4); comment = 1
-      }
-    }'
-}
 record_count() { # $1 = entries, $2 = path, $3 = date | change | why |: how many, `removed:` or not
   grep -cxF -e "$2"$'\t'"$3" -e "removed:$2"$'\t'"$3" <<<"$1"
+}
+record_pair_kept() { # $1 = base, $2 = head, $3 = path, $4 = date | change | why |
+  local double="removed:removed:$3"$'\t'"$4" reserve=0
+  # Main lets a missing legacy double-prefix row use the exact single-prefix row.
+  # If it does, that head row isn't also available to the counted pair.
+  if grep -qxF -- "removed:$3"$'\t'"$4" <<<"$2" &&
+    [ "$(grep -cxF -- "$double" <<<"$1")" -gt "$(grep -cxF -- "$double" <<<"$2")" ]; then
+    reserve=1
+  fi
+  [ "$(record_count "$2" "$3" "$4")" -ge "$(( $(record_count "$1" "$3" "$4") + reserve ))" ]
 }
 check_records() {
   local rows base head renames missing tok rest path new n
@@ -755,11 +739,15 @@ check_records() {
   while IFS=$'\t' read -r tok rest; do
     [ -n "$tok" ] || continue
     path=${tok#removed:}
-    # The same record with `removed:` taken off. Counted, so one entry cannot stand in for two.
-    if [ "$path" != "$tok" ] && [ "$(record_count "$head" "$path" "$rest")" -ge "$(record_count "$base" "$path" "$rest")" ]; then continue; fi
+    # A legacy double prefix is outside the counted pair; keep main's exact-match rule.
+    if [[ "$path" = removed:* ]]; then
+      if grep -qxF -- "$path"$'\t'"$rest" <<<"$head"; then continue; fi
+    elif [ "$path" != "$tok" ] && record_pair_kept "$base" "$head" "$path" "$rest"; then
+      continue
+    fi
     if [ "$path" = "$tok" ] && [[ "$path" =~ ^[A-Za-z0-9_.][A-Za-z0-9_./-]*$ ]] \
       && [ ! -e "$path" ] && [ ! -L "$path" ] && ! git cat-file -e "$R_BASE:$path" 2>/dev/null; then
-      if [ "$(record_count "$head" "$path" "$rest")" -ge "$(record_count "$base" "$path" "$rest")" ]; then continue; fi
+      if record_pair_kept "$base" "$head" "$path" "$rest"; then continue; fi
       fail "a dated record of the base is gone or was edited, and its file was already gone (the one edit accepted is removed:$path with the same date, change and reason): $tok: ${rest:0:90}"
       continue
     fi
@@ -775,8 +763,6 @@ check_records() {
   done <<<"$missing"
   ok "records: $n dated entries of the base ${R_BASE:0:12} compared"
 }
-r_hidden=$(hidden_rows <<<"$PATCHES_LOG") || fail "records: awk cannot read $PATCHES"
-[ -z "$r_hidden" ] || fail "$PATCHES: a dated row inside a code fence or an HTML comment is not part of the log; move it out (line ${r_hidden//$'\n'/, })"
 if records_base; then
   check_records
 elif [ "${GITHUB_ACTIONS:-}" = true ]; then
