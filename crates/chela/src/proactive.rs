@@ -3264,6 +3264,46 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn stop_after_recv_reports_changes() {
+        let home = tempfile::tempdir().expect("tmp");
+        let p = proactive(home.path(), None);
+        let token = CancellationToken::new();
+        // Returning to None changes the recorded state but must not report a STOP.
+        let mut reported = (Stop::Soft, true);
+        for (stop, text) in [(Stop::None, ""), (Stop::Soft, "soft"), (Stop::Hard, "hard")] {
+            let hard = stop == Stop::Hard;
+            let expected = if stop == Stop::None {
+                vec![]
+            } else {
+                let path = write_stop(home.path(), "STOP-a", text);
+                vec![
+                    format!(
+                        "stderr: {}",
+                        latched_line(hard, &path.display().to_string())
+                    ),
+                    format!("stop: {hard} {}", path.display()),
+                ]
+            };
+            for expected in [expected, vec![]] {
+                let mut reports = Vec::new();
+                let actual = stop_after_recv(&p, &token, &mut reported, &mut |report| {
+                    reports.push(match report {
+                        WakeReport::Stderr(line) => format!("stderr: {line}"),
+                        WakeReport::Event(Event::ProactiveStop { hard, path }) => {
+                            format!("stop: {hard} {path}")
+                        }
+                        _ => panic!("{stop:?}: unexpected report"),
+                    });
+                });
+                assert_eq!(actual, stop);
+                assert_eq!(reports, expected, "{stop:?}: reports in order");
+                assert_eq!(token.is_cancelled(), hard, "{stop:?}: token cancellation");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn next_wake_table() {
         let cases = [
             ("human line waiting", Stop::Soft, None, 0, None),
@@ -3314,7 +3354,8 @@ mod tests {
             let mut reports = Vec::new();
             let result = next_wake(&p, &rx, stop, &runtime, &mut held_reported, &mut |report| {
                 reports.push(match report {
-                    WakeReport::Stderr(line) | WakeReport::Diagnostic(line) => line.to_owned(),
+                    WakeReport::Stderr(line) => format!("stderr: {line}"),
+                    WakeReport::Diagnostic(line) => format!("diagnostic: {line}"),
                     WakeReport::Event(Event::GoalHeld { reason }) => format!("held: {reason}"),
                     WakeReport::Event(Event::BudgetExhausted { reason }) => {
                         format!("exhausted: {reason}")
@@ -3348,12 +3389,12 @@ mod tests {
                 _ => panic!("{name}: expected idle"),
             }
             let expected: Vec<String> = match (name, hold) {
-                (_, Some(reason)) => vec![format!("[proactive] wakes held: {reason}"), format!("held: {reason}")],
+                (_, Some(reason)) => vec![format!("stderr: [proactive] wakes held: {reason}"), format!("held: {reason}")],
                 ("budget used up", _) => vec![
-                    "[proactive] budget exhausted (max_wakes 0 reached): no new wakes or agents this session".into(),
+                    "diagnostic: [proactive] budget exhausted (max_wakes 0 reached): no new wakes or agents this session".into(),
                     "exhausted: max_wakes 0 reached".into(),
                 ],
-                ("wake ready", _) => vec!["charge: wake 1/2".into(), "[wake] background agent finished".into()],
+                ("wake ready", _) => vec!["charge: wake 1/2".into(), "stderr: [wake] background agent finished".into()],
                 _ => vec![],
             };
             assert_eq!(reports, expected, "{name}: reports in order");
@@ -3370,6 +3411,64 @@ mod tests {
                 !matches!(name, "budget used up" | "wake ready"),
                 "{name}: pending wake"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn next_wake_reports_held_once_per_reason() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let runtime = ConversationRuntime::new(
+            chela_context::Session::new(),
+            NoApi,
+            chela_kernel::StaticToolExecutor::new(),
+            chela_kernel::PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_session_store(goal_store(dir.path(), Some("blocked: paused")));
+        let (hub, now) = pending_hub();
+        let mut p = proactive(dir.path(), None);
+        p.hub = Arc::new(hub);
+        let (_tx, rx) = mpsc::channel();
+        let mut held_reported = None;
+        for (reason, changed) in [
+            ("goal is blocked: paused", true),
+            ("goal is blocked: paused", false),
+            ("goal is done", true),
+        ] {
+            if reason == "goal is done" {
+                // Change the stored reason without replacing the runtime or its report state.
+                rusqlite::Connection::open(dir.path().join("sessions.db"))
+                    .expect("db")
+                    .execute("UPDATE goals SET status = 'done'", [])
+                    .expect("status");
+            }
+            let mut reports = Vec::new();
+            let result = next_wake(
+                &p,
+                &rx,
+                Stop::None,
+                &runtime,
+                &mut held_reported,
+                &mut |report| {
+                    reports.push(match report {
+                        WakeReport::Stderr(line) => format!("stderr: {line}"),
+                        WakeReport::Event(Event::GoalHeld { reason }) => format!("held: {reason}"),
+                        _ => panic!("{reason}: unexpected report"),
+                    });
+                },
+            );
+            let expected = if changed {
+                vec![
+                    format!("stderr: [proactive] wakes held: {reason}"),
+                    format!("held: {reason}"),
+                ]
+            } else {
+                vec![]
+            };
+            assert!(matches!(result, Wake::Idle), "{reason}: expected idle");
+            assert_eq!(reports, expected, "{reason}: reports in order");
+            assert!(p.hub.ready(now), "{reason}: pending wake");
         }
     }
 
