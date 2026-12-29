@@ -92,6 +92,7 @@ pub fn scrub_inert_child_std(command: &mut std::process::Command) {
     scrub_grant_std(command);
     scrub_credentials_std(command);
     scrub_credential_families_std(command);
+    reset_signal_mask_on_exec(command);
 }
 
 /// The two credential names the foreign `claude -p` child consumes itself. Operator decision
@@ -189,20 +190,50 @@ pub fn scrub_grant_std(command: &mut std::process::Command) {
 /// on a std `Command`.
 /// tokio callers use [`startup_injection_keys`] and `pre_exec(clear_signal_mask)` directly.
 pub fn harden_std(command: &mut std::process::Command) {
-    for key in startup_injection_keys() {
+    // The fixed names always, so one that is set while the spawn waits does not get through.
+    let fixed = STARTUP_INJECTION_KEYS.map(OsString::from);
+    for key in fixed.into_iter().chain(startup_injection_keys()) {
         command.env_remove(key);
     }
     scrub_grant_std(command);
+    reset_signal_mask_on_exec(command);
+}
+
+/// Clear the inherited signal mask in the child before exec; a no-op off Unix.
+pub fn reset_signal_mask_on_exec(_command: &mut std::process::Command) {
     #[cfg(unix)]
     // SAFETY: `clear_signal_mask` makes only async-signal-safe calls.
     unsafe {
-        std::os::unix::process::CommandExt::pre_exec(command, clear_signal_mask);
+        std::os::unix::process::CommandExt::pre_exec(_command, clear_signal_mask);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::startup_injection_keys;
+
+    /// A child must be stoppable although chela blocks the signal for its own threads. bash keeps
+    /// an inherited mask, so without the reset it would outlive its own SIGTERM and exit with 7.
+    #[cfg(unix)]
+    #[test]
+    fn child_starts_with_an_empty_signal_mask() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut command = std::process::Command::new("bash");
+        command.args(["-c", "kill -TERM $$; exit 7"]);
+        super::reset_signal_mask_on_exec(&mut command);
+        // SAFETY: changes only this thread's mask and restores it before asserting.
+        let status = unsafe {
+            let mut term: libc::sigset_t = std::mem::zeroed();
+            let mut old: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut term);
+            libc::sigaddset(&mut term, libc::SIGTERM);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &term, &mut old);
+            let status = command.status();
+            libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+            status
+        };
+        assert_eq!(status.unwrap().signal(), Some(libc::SIGTERM));
+    }
 
     /// chela#294: the helper drops the grant and leaves the parent call id inherited.
     #[test]

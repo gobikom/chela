@@ -206,8 +206,9 @@ OPTIONS:
                           The first stdin line must be {\"type\":\"auth_init\",\"key\":K}
                           (≤256 bytes, within 10 s); every later frame carries an
                           HMAC-SHA256 `mac` under K. An `interrupt` frame stops
-                          bash and the provider stream (≤6 s); any other running tool
-                          finishes first (`interrupt_pending`). A 2nd SIGTERM exits now.
+                          the provider stream, bash, and running sub-agents and their
+                          commands (≤6 s). A tool that cannot be stopped finishes
+                          first (`interrupt_pending`). A 2nd SIGTERM exits now.
         --session-dir <dir>   Authoritative spool session (requires --input-format
                           stream-json): events append to <dir>/events.ndjson, frames
                           are read from <dir>/input.ndjson; a spool write error fails
@@ -461,10 +462,24 @@ fn main() -> ProcessExitCode {
     // thread or runtime exists, and remove it from the process env so no grandchild (the
     // agent tool, an exec kind) inherits the parent's session-id file path.
     session_id_file_env_once();
-    let code = run_main();
+    let recovery = Recovery::default();
+    let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_main(&recovery)));
+    let code = match code {
+        Ok(code) => code,
+        #[cfg(unix)]
+        Err(_) if recovery.watching_signals.get() => ProcessExitCode::from(101),
+        Err(payload) => std::panic::resume_unwind(payload),
+    };
     // chela#1120: a credential warning no stream carried (a fallback candidate that never
     // ran, a failed login) still reaches the user before exit.
     chela_providers::codex_auth::flush_pending_warnings_to_stderr();
+    #[cfg(unix)]
+    if recovery.watching_signals.get() {
+        std::mem::forget(interactive_signals::one_shot_exit());
+        interactive_signals::sweep_on_exit();
+    }
+    #[cfg(not(unix))]
+    chela_providers::process_group::kill_all();
     code
 }
 
@@ -501,7 +516,7 @@ fn session_id_file_env_once() {
         SESSION_ID_FILE.get_or_init(|| take_session_id_file_env().map(std::path::PathBuf::from));
 }
 
-fn run_main() -> ProcessExitCode {
+fn run_main(recovery: &Recovery) -> ProcessExitCode {
     #[cfg(not(target_os = "macos"))]
     close_inherited_fds();
     #[cfg(target_os = "macos")]
@@ -511,24 +526,20 @@ fn run_main() -> ProcessExitCode {
         );
         return exit(ExitCode::Internal);
     }
-    // chela#1008: a macOS subagent dies with its parent (no PR_SET_PDEATHSIG there).
     #[cfg(target_os = "macos")]
     if let Err(message) = chela_tools::subagent::watch_parent_from_env() {
         chela_transport::feprintln!("chela: subagent parent watch: {message}");
         return exit(ExitCode::Internal);
     }
     let args = terminal_ux::launch_args();
-    let recovery = Recovery::default();
     lifetime::Lifetime::panic_boundary(
         || recovery.armed.get().map(|(life, format)| (life, *format)),
-        || run_cli(&args, &recovery),
+        || run_cli(&args, recovery),
         |life, format, end, detail| {
             stderr_line("panic", detail);
             let fallback = || fallback_one_shot_emitter(format);
             let emitter = recovery.emitter.get().cloned().unwrap_or_else(fallback);
             let code = finish_one_shot(life, &emitter, end, format, Some(detail), || ());
-            #[cfg(not(target_os = "linux"))]
-            chela_providers::process_group::kill_all();
             exit(code)
         },
     )
@@ -539,17 +550,29 @@ fn run_main() -> ProcessExitCode {
 /// one-shot emitter is built.
 #[derive(Default)]
 struct Recovery {
+    #[cfg(unix)]
+    watching_signals: std::cell::Cell<bool>,
     armed: std::cell::OnceCell<(lifetime::Lifetime, OutputFormat)>,
     emitter: std::cell::OnceCell<StreamEmitter>,
 }
 
-/// The CLI after the pre-arm setup. `main` runs it only inside its panic boundary, so
-/// every path that holds an armed lifetime (parse reads, `Err`, one-shot) is covered.
+/// Start the collector before the proactive watchdog.
+#[cfg(unix)]
+fn prepare_one_shot_signals(recovery: &Recovery) -> Result<(), String> {
+    let subagent = std::env::var_os(chela_kernel::capability::SUBAGENT_ENV).is_some();
+    interactive_signals::watch_one_shot(subagent)?;
+    recovery.watching_signals.set(true);
+    Ok(())
+}
+
+/// The CLI runs inside the panic boundary, including parsing after a lifetime is armed.
 fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
     let mut requested_format = None;
     let mut arm_failed = false;
     let parsed = Cli::parse_with_arm(args, &mut requested_format, |wall, format| {
         arm_failed = true;
+        #[cfg(unix)]
+        prepare_one_shot_signals(recovery)?;
         let started = std::time::Instant::now();
         let home = chela_kernel::default_home().map_err(|e| e.to_string())?;
         let (agent, _) = chela_kernel::agent_config();
@@ -640,13 +663,14 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
         #[cfg(not(unix))]
         Ok(Cli::Skills(_)) => refuse_unsupported_mode("skills"),
         Ok(Cli::OneShot(options)) => {
-            let code = run_one_shot_bounded(options, recovery);
-            // chela#1008: Linux takes a still-running background subagent down with
-            // PR_SET_PDEATHSIG, macOS with the child's parent watch; also signal every
-            // tracked group on the way out, so a normal exit does not wait on either.
-            #[cfg(not(target_os = "linux"))]
-            chela_providers::process_group::kill_all();
-            exit(code)
+            #[cfg(unix)]
+            if recovery.armed.get().is_none() {
+                if let Err(message) = prepare_one_shot_signals(recovery) {
+                    stderr_line("signal setup", &message);
+                    return exit(ExitCode::Internal);
+                }
+            }
+            exit(run_one_shot_bounded(options, recovery))
         }
         Ok(Cli::Interactive(options)) => {
             // chela#651 P1b: harden before any thread or child exists; a refusal is a
@@ -9879,7 +9903,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         ledger_watch: ledger_watch_mode,
         start_cwd,
     } = bundle;
-    // chela#832 (AC-B5): runs `kill_all()` on every exit from here on — EOF,
+    // chela#832 (AC-B5): sweeps tracked groups on every exit from here on — EOF,
     // `/exit`, a stdin error, or an uncaught panic unwind.
     //
     // chela#832 review round 2 (Important, security-reviewer): this MUST be
@@ -9893,11 +9917,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // whole interactive session, not just one tool call.
     // `TrackedGroup::drop` only unregisters a pgid from the live set — it
     // never kills it — so if `runtime` dropped first, that bridge's pgid
-    // would already be gone from the live set by the time `kill_all()`
-    // ran, and `kill_all()` would silently find nothing to kill, orphaning
+    // would already be gone from the live set by the time the sweep
+    // ran, and the sweep would silently find nothing to kill, orphaning
     // the bridge subprocess (and anything IT spawned under the same pgid).
     // Declaring `_exit_guard` after `runtime` instead keeps the group
-    // registered until `kill_all()` has had a chance to signal it; the
+    // registered until the sweep has had a chance to signal it; the
     // `TrackedGroup::drop` that follows afterwards is then a no-op on an
     // already-dead pgid, which is harmless. `build_runtime` above creates
     // no `TrackedGroup` itself (verified: no `process_group`/`TrackedGroup`
@@ -19751,17 +19775,29 @@ mod tests {
             let start = prod.find(name).expect("fn exists");
             &prod[start..start + prod[start..].find("\n}\n").expect("fn end")]
         };
-        // chela#999 sync: main 1.49.1 split `main` into a wrapper (`run_main`, then the final
-        // warning flush) and `run_main`, which now holds the boundary.
-        assert!(fn_body("\nfn main() -> ProcessExitCode {").contains("run_main()"));
-        let main = fn_body("\nfn run_main() -> ProcessExitCode {");
+        let wrapper = fn_body("\nfn main() -> ProcessExitCode {");
+        assert!(wrapper.contains("run_main(&recovery)"));
+        assert!(
+            wrapper.find("flush_pending_warnings_to_stderr()").unwrap()
+                < wrapper.find("one_shot_exit()").unwrap()
+        );
+        assert_eq!(prod.matches("one_shot_exit()").count(), 1);
+        assert!(wrapper.contains("std::mem::forget(interactive_signals::one_shot_exit());"));
+        assert!(
+            wrapper.find("one_shot_exit()").unwrap()
+                < wrapper
+                    .find("interactive_signals::sweep_on_exit();")
+                    .unwrap()
+        );
+        assert!(wrapper.contains("Err(_) if recovery.watching_signals.get()"));
+        let main = fn_body("\nfn run_main(");
         let call = main
             .find("lifetime::Lifetime::panic_boundary(")
             .expect("main calls the boundary");
         let open = call + main[call..].find('(').unwrap();
         let close = matching_delimiter(main.as_bytes(), open, b'(', b')').unwrap();
         let (inside, outside) = (&main[open..close], [&main[..call], &main[close..]].concat());
-        assert!(inside.contains("|| run_cli(&args, &recovery)"));
+        assert!(inside.contains("|| run_cli(&args, recovery)"));
         for needle in ["life", "recovery.", "parse_with_arm", "Cli::"] {
             assert!(
                 !outside.contains(needle),
