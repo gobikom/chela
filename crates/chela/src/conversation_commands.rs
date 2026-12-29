@@ -1,8 +1,127 @@
-//! What the plain chat and a framed session (chela#609) share of `/goal` and `/compact`.
+//! What the plain chat and a framed session (chela#609) share of `/goal`, `/compact` and `/retry`.
 use chela_hooks::PreCompactOutcome;
 use chela_kernel::compact::CompactionOutcome;
 use chela_kernel::conversation::ManualCompactReport;
-use chela_kernel::{ApiClient, ConversationRuntime, SkillPreparer, ToolExecutor};
+use chela_kernel::{AcStatus, ApiClient, ConversationRuntime, RuntimeError, SkillPreparer};
+use chela_kernel::{TaskOutcome, TaskState, ToolExecutor, TurnEnd, TurnSummary};
+use chela_transport::ExitCode;
+
+type Payload = serde_json::Map<String, serde_json::Value>;
+
+/// chela#555: the task `/retry` resumes, of the tasks that ended: the LAST retryable one WITH
+/// saved state. Husks without a state and later successes alike are skipped, so the recovery
+/// flow in the auth-failure hint works.
+pub(crate) fn last_retryable<'a>(
+    ended: impl DoubleEndedIterator<Item = (TaskOutcome, Option<&'a TaskState>)>,
+) -> Option<(TaskOutcome, TaskState)> {
+    ended
+        .rev()
+        .filter(|(outcome, _)| crate::is_retryable_outcome(*outcome))
+        .find_map(|(outcome, state)| Some((outcome, state?.clone())))
+}
+
+pub(crate) fn resume_prompt(outcome: TaskOutcome, ts: &TaskState) -> String {
+    let pending: Vec<_> = ts
+        .acceptance_criteria
+        .iter()
+        .filter(|ac| ac.status != AcStatus::Passed)
+        .map(|ac| format!("  - [{}] {}", ac.id, ac.description))
+        .collect();
+    format!(
+        "{}{}). Goal: {}. {}{}{}",
+        crate::sessions::RETRY_PROMPT_HEAD,
+        outcome.as_str(),
+        ts.goal,
+        pending.len(),
+        crate::sessions::RETRY_PROMPT_LIST,
+        pending.join("\n"),
+    )
+}
+
+/// The outcome of the task that a turn ended, or `None` if it goes on (chela#280): a task ENDS
+/// when the turn ends without AssistantStopped, or (chela#624) when a delegation's callback
+/// already went out: as Replied, not Done, while its work ACs are unverified. `delegation_info`
+/// is required: `/retry` restores a passed callback without the delegation.
+pub(crate) fn ended_task_outcome<C: ApiClient, T: ToolExecutor + SkillPreparer>(
+    ended: TurnEnd,
+    runtime: &ConversationRuntime<C, T>,
+) -> Option<TaskOutcome> {
+    if ended == TurnEnd::AssistantStopped {
+        runtime.delegation_info()?;
+        let state = runtime.task_state().filter(|s| s.callback_passed())?;
+        if !state.work_acs_passed() {
+            return Some(TaskOutcome::Replied);
+        }
+    }
+    Some(crate::task_outcome_for(ended))
+}
+
+pub(crate) fn error_task_outcome(error: &RuntimeError) -> TaskOutcome {
+    match crate::exit_outcome_for_turn_error(error).0 {
+        ExitCode::PolicyBlock => TaskOutcome::PolicyDenied,
+        // chela#512: same archival outcome a `TurnEnd::ContextExhausted`
+        // gets — the context is gone, not the task's logic.
+        ExitCode::ContextExhausted => TaskOutcome::Exhausted,
+        ExitCode::ProviderAuth => TaskOutcome::AuthExpired,
+        _ => TaskOutcome::Failed,
+    }
+}
+
+/// What `/retry` runs in a framed session. That loop keeps the state of an ended task and never
+/// archives it, so the last retryable one is kept here.
+#[derive(Default)]
+pub(crate) struct Retry {
+    failed: Option<(TaskOutcome, TaskState)>,
+    /// The prompt billing refused before it saved any task state: sent again as it was.
+    resend: Option<Payload>,
+    /// The last prompt was refused for its skill or an attachment, and never ran.
+    pub(crate) refused: bool,
+}
+
+impl Retry {
+    /// Ends the turn's task where the plain chat archives it.
+    pub(crate) fn turn_ended<C: ApiClient, T: ToolExecutor + SkillPreparer>(
+        &mut self,
+        payload: &Payload,
+        result: &Result<TurnSummary, RuntimeError>,
+        runtime: &mut ConversationRuntime<C, T>,
+    ) {
+        self.refused = false;
+        let outcome = match result {
+            Err(error) if error.is_transient() => return,
+            Err(error) => Some(error_task_outcome(error)),
+            Ok(summary) => ended_task_outcome(summary.ended, runtime),
+        };
+        if !matches!(result, Ok(s) if s.ended == TurnEnd::DuplicateSkipped) {
+            self.resend = None;
+        }
+        let Some(outcome) = outcome else { return };
+        let task = runtime.end_task();
+        if task.is_none() && matches!(result, Err(e) if e.is_credits_exhausted()) {
+            self.resend = Some(payload.clone());
+        }
+        let ended = [(outcome, task.as_ref())];
+        self.failed = last_retryable(ended.into_iter()).or(self.failed.take());
+    }
+
+    /// The payload of the prompt to run, and the task state to restore for it.
+    pub(crate) fn prompt(&self) -> Result<(Payload, Option<TaskState>), &'static str> {
+        if self.refused {
+            return Err("the last prompt was refused before it ran — nothing to retry");
+        }
+        if let Some(payload) = &self.resend {
+            return Ok((payload.clone(), None));
+        }
+        let (outcome, state) = self.failed.clone().ok_or(NOTHING_TO_RETRY)?;
+        let text = resume_prompt(outcome, &state).into();
+        Ok((
+            Payload::from_iter([("text".to_string(), text)]),
+            Some(state),
+        ))
+    }
+}
+
+pub(crate) const NOTHING_TO_RETRY: &str = "no retryable failed task found — nothing to retry";
 
 /// The `command_reply` code of a `/goal` answer.
 pub(crate) fn goal_code<C: ApiClient, T: ToolExecutor + SkillPreparer>(
@@ -65,6 +184,76 @@ pub(crate) fn compact_reply(report: &ManualCompactReport) -> (&'static str, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retry_names_how_the_task_failed_and_what_is_left_of_it() {
+        let mut task = TaskState::new("a");
+        task.acceptance_criteria = [("ac1", AcStatus::Passed), ("ac2", AcStatus::Failed)]
+            .map(|(id, status)| chela_kernel::AcceptanceCriterion {
+                id: id.to_string(),
+                description: "tests pass".to_string(),
+                status,
+            })
+            .into();
+        let policy = error_task_outcome(&RuntimeError::policy_blocked("rule", "no"));
+        let failed = error_task_outcome(&RuntimeError::of_known_kind("no", "turn_failed"));
+        let ended = [(failed, Some(&task)), (policy, Some(&task)), (failed, None)];
+        let (outcome, state) = last_retryable(ended.into_iter()).expect("the first");
+        assert_eq!(
+            resume_prompt(outcome, &state),
+            "[RETRY] Resume previous task (failed: failed). Goal: a. 1 ACs pending:\n  \
+             - [ac2] tests pass"
+        );
+        assert_eq!(last_retryable([(policy, Some(&task))].into_iter()), None);
+    }
+
+    #[test]
+    fn a_task_ends_with_the_outcome_that_the_archive_gets() {
+        struct Fails;
+        impl ApiClient for Fails {
+            fn stream(
+                &mut self,
+                _: chela_kernel::ApiRequest,
+            ) -> Result<chela_kernel::StreamOutcome, RuntimeError> {
+                Err(RuntimeError::of_known_kind("no", "turn_failed"))
+            }
+        }
+        let gone = RuntimeError::of_known_kind("too long", "turn_failed");
+        let gone = RuntimeError::context_exhausted_after_compaction(gone);
+        assert_eq!(error_task_outcome(&gone), TaskOutcome::Exhausted);
+
+        const DELEGATED: &str = "IMPLEMENT TASK (delegated by caller)\n\n\
+            Task ID:  t-1\nReply:    ~/.task-state/ping-reply/caller/t-1\n";
+        let (passed, pending) = (AcStatus::Passed, AcStatus::Pending);
+        for (prompt, callback, work, want) in [
+            (DELEGATED, passed, passed, Some(TaskOutcome::Done)),
+            (DELEGATED, passed, pending, Some(TaskOutcome::Replied)),
+            (DELEGATED, pending, passed, None),
+            // `/retry` restores a passed callback without the delegation.
+            ("go on", passed, passed, None),
+        ] {
+            let mut runtime = ConversationRuntime::new(
+                chela_context::Session::new(),
+                Fails,
+                chela_kernel::StaticToolExecutor::new(),
+                chela_kernel::PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            );
+            runtime.run_turn(prompt).expect_err("the turn fails");
+            let mut task = TaskState::new("a");
+            task.acceptance_criteria = [("ac1", work), ("callback", callback)]
+                .map(|(id, status)| chela_kernel::AcceptanceCriterion {
+                    id: id.to_string(),
+                    description: String::new(),
+                    status,
+                })
+                .into();
+            runtime.restore_task_state(task);
+            assert_eq!(runtime.delegation_info().is_some(), prompt == DELEGATED);
+            let outcome = ended_task_outcome(TurnEnd::AssistantStopped, &runtime);
+            assert_eq!(outcome, want, "{callback:?} {work:?}");
+        }
+    }
 
     #[test]
     fn each_compact_outcome_has_its_code_and_a_block_its_reason() {

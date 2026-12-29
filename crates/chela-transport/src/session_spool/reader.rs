@@ -118,8 +118,10 @@ impl Demux {
 
     /// Mark a turn as running. The supervisor MUST re-arm its cancellation
     /// token BEFORE setting this, so an interrupt accepted after it is never
-    /// erased by the re-arm.
+    /// erased by the re-arm. The lock makes it wait for an interrupt that the reader is
+    /// delivering, so that one never reaches the next turn.
     pub fn set_turn_running(&self, running: bool) {
+        let _queue = self.lock();
         self.turn_running.store(running, Ordering::SeqCst);
     }
 
@@ -371,8 +373,13 @@ impl Reader {
                 context.sink.attach_changed(verifier.epoch(), &nonce);
             }
             FrameKind::Interrupt => {
-                if context.demux.turn_running.load(Ordering::SeqCst) {
+                let queue = context.demux.lock();
+                let running = context.demux.turn_running.load(Ordering::SeqCst);
+                if running {
                     context.interrupt.interrupt_now();
+                }
+                drop(queue);
+                if running {
                     ack(AckStatus::Accepted, None);
                 } else {
                     ack(AckStatus::Rejected, Some(RejectReason::NoTurnRunning));
@@ -538,7 +545,7 @@ fn model_shape_ok(model: &str) -> bool {
 }
 
 /// chela#609: the commands a `command` frame may name; `process_start.commands` lists them.
-pub const COMMAND_NAMES: [&str; 8] = [
+pub const COMMAND_NAMES: [&str; 9] = [
     "status",
     "bg",
     "skills",
@@ -547,10 +554,11 @@ pub const COMMAND_NAMES: [&str; 8] = [
     "orchestrate",
     "goal",
     "compact",
+    "retry",
 ];
 
 /// chela#609: `args` is one typed line ([`command_args_ok`]). `model` takes nothing or `--list`:
-/// a switch is a `set_model` frame, with its own checks and result.
+/// a switch is a `set_model` frame, with its own checks and result. `retry` takes nothing.
 fn command_shape_ok(payload: &serde_json::Map<String, serde_json::Value>) -> bool {
     let text = |key: &str| payload.get(key).and_then(serde_json::Value::as_str);
     let (Some(name), Some(args)) = (text("name"), text("args")) else {
@@ -559,6 +567,7 @@ fn command_shape_ok(payload: &serde_json::Map<String, serde_json::Value>) -> boo
     COMMAND_NAMES.contains(&name)
         && command_args_ok(args)
         && (name != "model" || matches!(args.trim(), "" | "--list"))
+        && (name != "retry" || args.trim().is_empty())
 }
 
 /// chela#609: whether a `command` frame may carry `args`. chela-tui asks before it sends one.
@@ -1015,6 +1024,30 @@ mod tests {
         );
     }
 
+    /// The turn cannot end while its interrupt is delivered, so the next one never gets it.
+    #[test]
+    fn an_interrupt_is_delivered_before_the_turn_can_end() {
+        struct Slow(Arc<Demux>, AtomicBool);
+        impl InterruptSink for Slow {
+            fn interrupt_now(&self) {
+                let (demux, (ended, wait)) = (self.0.clone(), mpsc::channel());
+                std::thread::spawn(move || {
+                    demux.set_turn_running(false);
+                    let _ = ended.send(());
+                });
+                let ended = wait.recv_timeout(Duration::from_millis(200)).is_ok();
+                self.1.store(ended, Ordering::SeqCst);
+            }
+        }
+        let mut f = fixture();
+        let slow = Arc::new(Slow(f.demux.clone(), AtomicBool::new(true)));
+        f.reader.context.interrupt = slow.clone();
+        f.demux.set_turn_running(true);
+        f.reader.handle(work("interrupt", "i1", 1));
+        assert!(!slow.1.load(Ordering::SeqCst));
+        assert_eq!(acks(&f), [("i1".to_string(), AckStatus::Accepted, None)]);
+    }
+
     /// `end` behind queued prompts is terminal for them too: the demux halts
     /// (the supervisor's pop returns None, so no queued turn starts) and every
     /// queued prompt is acked not_delivered after the `end` ack.
@@ -1412,15 +1445,15 @@ mod tests {
         for (n, name) in (2..).zip(COMMAND_NAMES) {
             f.reader.handle(command(name, n, name, ""));
         }
-        f.reader.handle(command("list", 10, "model", " --list "));
+        f.reader.handle(command("list", 11, "model", " --list "));
         f.reader
-            .handle(command("long", 11, "tasks", &"x".repeat(4096)));
+            .handle(command("long", 12, "tasks", &"x".repeat(4096)));
         assert!(acks(&f).iter().all(|(_, s, _)| *s == AckStatus::Accepted));
         let queued = f.demux.close_and_drain();
         let ids: Vec<_> = queued.iter().filter_map(|w| w.id()).collect();
         assert_eq!(ids[0], "p1");
-        assert_eq!(ids[1..9], COMMAND_NAMES);
-        assert_eq!(ids[9..], ["list", "long"]);
+        assert_eq!(ids[1..10], COMMAND_NAMES);
+        assert_eq!(ids[10..], ["list", "long"]);
         assert!(queued[1..].iter().all(|w| w.kind == FrameKind::Command));
         assert_eq!(f.interrupt.0.load(Ordering::SeqCst), 0);
     }
@@ -1439,7 +1472,7 @@ mod tests {
             ("st\u{430}tus", ""),
             ("steer", ""),
             ("exit", ""),
-            ("retry", ""),
+            ("retry", "now"),
             ("model", "codex/example"),
             ("model", "--list x"),
             ("model", "\u{200b}"),
