@@ -713,7 +713,8 @@ base_rows() { # the rows of PATCHES.md and of every fragment at R_BASE; fails if
   done <<<"$names"
 }
 hidden_rows() { # stdin: PATCHES.md; prints the line number of every dated row in a code fence or an HTML comment
-  LC_ALL=C awk '
+  # `env`, not a bash assignment: a Homebrew bash can crash when a subshell sets the locale.
+  env LC_ALL=C awk '
     { l = $0; sub(/\r$/, "", l) }
     (fence || comment) && l ~ /^\| 20[0-9][0-9]-[0-9][0-9]-[0-9][0-9] \|/ { print NR }
     !comment {
