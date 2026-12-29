@@ -201,6 +201,18 @@ word. And so does a command where a backslash at a line end splits a redirection
 start of a substitution, where an operator stands right before a process substitution, or where `<<`
 stands in arithmetic outside `$((..))`, in a subscript or in `${..}`.
 
+*Forms that shells read differently (chela#545).* The command is read more than once, and any
+reading may refuse. In the last one the words that a brace expansion makes are the words of the
+command, a word made only of expansions may be empty and so may be gone between a launcher and its
+command, and the end of a `$(..)` is looked for past a `)` inside `${..}`. A substitution that
+starts with a subshell is read as commands too. A path to the shell's own input is a script on
+stdin. The cost to honest commands: refused are a command substitution in braces, a heredoc whose
+end line differs from its end word by a carriage return, one word whose braces make more than 4096
+words (a range of over 1024 numbers counts as two), a script from a descriptor that an earlier
+command opened, a script named by a pattern when unknown text is piped to it, and a launcher with a
+variable before a word that would be refused as the command itself. A variable in any other place is
+still not followed.
+
 ### 4.4 Display-only invariants (BUX-4, chela#567 #759)
 
 - **MILESTONE-PROVENANCE.** A milestone (`PR`, `test`, `lint`, `CI`) is set only by the

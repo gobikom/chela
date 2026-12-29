@@ -1,0 +1,11 @@
+# chela#545 (credential command check, loc_bump): places where a shell reads a command otherwise than the check did.
+# One more reading of the command, which can only add refusals: the words a brace expansion makes, a word of expansions
+# only that may be gone before a command, and the far end of a substitution with a parenthesis inside an expansion.
+# A shell given its own input as a script file, a substitution that starts with a subshell, the words of a split string
+# behind a launcher, and a carriage return after the end word of a heredoc are read as the shells read them; a
+# substitution in braces is refused. Brace words are capped and paid for before they are built.
+# The check runs before every bash call inside the policy chain, so it cannot move to an MCP server.
+# Measured with scripts/loc-gate.sh on main c0e7e2d4 plus this change: chela-policy 12745 to 13080,
+# total 148113 to 148448.
+[budgets]
+chela-policy = 335

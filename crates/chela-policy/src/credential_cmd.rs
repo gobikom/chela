@@ -10,8 +10,8 @@
 use serde_json::Value;
 
 use crate::{
-    agent_launcher, env_split_string, is_command_tool, shell_assignment, shell_basename,
-    shell_word, PolicyContext, PolicyDecision, PolicyEngine,
+    agent_launcher, env_split_string, is_command_tool, shell_assignment, shell_word, PolicyContext,
+    PolicyDecision, PolicyEngine,
 };
 
 /// The policy before chela#403's reader, frozen: main's own floor (see the main floor).
@@ -21,10 +21,6 @@ mod legacy;
 /// What it refuses stays refused, read by its own code (see [`CredentialCommandPolicy`]).
 #[path = "credential_cmd_main_floor.rs"]
 mod main_floor;
-/// The shared linear-time check (chela#164), for the `env` chain scale test.
-#[cfg(test)]
-#[path = "../../chela-transport/src/scale_budget.rs"]
-mod scale_budget;
 
 const MAX_DEPTH: u8 = 4;
 /// The most launcher operands one command walks (`sudo nice timeout .. cmd`), and the most
@@ -88,7 +84,7 @@ thread_local! {
     /// A table launcher has a multi-byte option letter: main's frozen reader slices inside it
     /// and panics, so such a command is refused before that reader runs (chela#435).
     static WIDE_OPTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// chela#435: which reading of the command this is (0 to 3), and the next one that takes a
+    /// chela#435: which reading of the command this is (0 to 4), and the next one that takes a
     /// word met here for something else (see [`second_reading`], [`third_reading`]).
     static READING: std::cell::Cell<(u8, Option<u8>)> = const { std::cell::Cell::new((0, None)) };
 }
@@ -108,6 +104,14 @@ fn third_reading() -> bool {
     in_reading(2)
 }
 
+/// The reading after the one of `--max-lines` (3): braces expand ([`expand_braces`]), a word
+/// made of expansions alone is gone ([`vanishes`]), a `)` inside `${..}` does not close a
+/// `$(..)`, and one that starts with a subshell is no arithmetic ([`Lexer::substitution`]). Not
+/// every shell reads these so, and the earlier readings keep the other answer.
+fn fifth_reading() -> bool {
+    in_reading(4)
+}
+
 /// Whether the rules of reading `level` hold now; asks for that reading if they do not.
 fn in_reading(level: u8) -> bool {
     let (now, next) = READING.get();
@@ -125,6 +129,19 @@ fn spend(bytes: usize) -> Result<(), LexError> {
         return Err(LexError);
     }
     Ok(())
+}
+
+/// chela#635: one step of a loop over words or options that [`spend`] does not pay for. The tests
+/// count them, so that they need no clock to see a loop inside a loop.
+fn step() {
+    #[cfg(test)]
+    tests::STEPS.set(tests::STEPS.get() + 1);
+}
+
+/// [`crate::shell_basename`], a [`step`].
+fn shell_basename(word: &str) -> &str {
+    step();
+    crate::shell_basename(word)
 }
 
 /// The work of copying and scanning `list` once. An entry costs a fixed step however short it is,
@@ -339,6 +356,11 @@ struct Lexer<'a> {
     nested: Vec<Cmd>,
     cur: Cmd,
     word: String,
+    /// Where in `word` an unquoted `$`, `{`, `,`, `}` or an opening quote (`"`) stands
+    /// ([`expand_braces`]).
+    bare: Vec<(usize, char)>,
+    /// A word could not be expanded within the budget: the script is refused.
+    failed: bool,
     in_word: bool,
     quoted: bool,
     redir: Redir,
@@ -367,7 +389,7 @@ fn lex_stdin(c: &[char], depth: u8) -> Result<(Vec<Cmd>, bool), LexError> {
     l.run()?;
     l.end_cmd(false);
     // A heredoc whose body never started (no newline after its line) is not read completely.
-    if !l.pending.is_empty() {
+    if l.failed || !l.pending.is_empty() {
         return Err(LexError);
     }
     let mut all = std::mem::take(&mut l.cmds);
@@ -451,6 +473,8 @@ impl<'a> Lexer<'a> {
             nested: Vec::new(),
             cur: Cmd::default(),
             word: String::new(),
+            bare: Vec::new(),
+            failed: false,
             in_word: false,
             quoted: false,
             redir: Redir::None,
@@ -476,10 +500,25 @@ impl<'a> Lexer<'a> {
             return;
         }
         let w = std::mem::take(&mut self.word);
+        let bare = std::mem::take(&mut self.bare);
         let quoted = std::mem::take(&mut self.quoted);
         self.in_word = false;
         self.cur.touched = true;
-        match std::mem::replace(&mut self.redir, Redir::None) {
+        let redir = std::mem::replace(&mut self.redir, Redir::None);
+        // No shell expands the braces of a here-string or of a heredoc's end word.
+        if matches!(redir, Redir::None | Redir::In) {
+            match expand_braces(&w, &bare) {
+                Ok(None) => {}
+                Ok(Some(words)) if redir == Redir::None => {
+                    self.cur.first.get_or_insert(0);
+                    return self.cur.words.extend(words);
+                }
+                // zsh reads each file, bash takes one name only.
+                Ok(Some(words)) => return self.cur.redirs.extend(words),
+                Err(LexError) => self.failed = true,
+            }
+        }
+        match redir {
             Redir::None => {
                 // Quoted, a reserved word is the name of a program.
                 let reserved = !quoted && RESERVED.contains(&w.as_str());
@@ -588,6 +627,12 @@ impl<'a> Lexer<'a> {
         };
     }
 
+    fn open_quote(&mut self) {
+        self.bare.push((self.word.len(), '"'));
+        self.quoted = true;
+        self.in_word = true;
+    }
+
     fn run(&mut self) -> Result<(), LexError> {
         while let Some(ch) = self.at(0) {
             let pair = match ch {
@@ -603,6 +648,11 @@ impl<'a> Lexer<'a> {
                 self.shifts = end.unwrap_or(self.c.len());
             }
             match ch {
+                // chela#545: to the shell a carriage return is part of the end word.
+                '\r' if matches!(self.redir, Redir::Heredoc { .. }) => {
+                    self.push(ch);
+                    self.i += 1;
+                }
                 ' ' | '\t' | '\r' => {
                     self.finish_word();
                     self.i += 1;
@@ -626,15 +676,13 @@ impl<'a> Lexer<'a> {
                         .find(|&k| self.c[k] == '\'')
                         .ok_or(LexError)?;
                     let lit: String = self.c[self.i + 1..end].iter().collect();
-                    self.quoted = true;
-                    self.in_word = true;
+                    self.open_quote();
                     self.word.push_str(&lit);
                     self.i = end + 1;
                 }
                 '"' => {
                     self.i += 1;
-                    self.quoted = true;
-                    self.in_word = true;
+                    self.open_quote();
                     self.dquote(true)?;
                 }
                 '`' | '$' if self.at(1) == Some('(') || ch == '`' => self.substitution()?,
@@ -665,8 +713,7 @@ impl<'a> Lexer<'a> {
                             }
                         }
                     }
-                    self.quoted = true;
-                    self.in_word = true;
+                    self.open_quote();
                     self.word.push_str(&lit);
                     self.i = k + 1;
                 }
@@ -675,7 +722,7 @@ impl<'a> Lexer<'a> {
                 '<' | '>' => self.redirect()?,
                 '&' if self.at(1) == Some('>') => self.redirect()?,
                 '&' if self.joined(1, ">") => return Err(LexError),
-                '$' if self.joined(1, "({'\"") => return Err(LexError),
+                '$' if self.joined(1, "({'\"") || funsub(self.c, self.i) => return Err(LexError),
                 '(' => {
                     self.i += 1;
                     let at_start = !self.cur.touched && !self.in_word;
@@ -707,6 +754,9 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 _ => {
+                    if "${,}".contains(ch) {
+                        self.bare.push((self.word.len(), ch));
+                    }
                     self.push(ch);
                     self.i += 1;
                 }
@@ -734,6 +784,7 @@ impl<'a> Lexer<'a> {
                 let sure = w.len() == 1 && self.at(0) != Some('&') && before != Some('\n');
                 self.cur.unsure |= !sure;
                 self.word.clear();
+                self.bare.clear();
                 self.in_word = false;
             }
         }
@@ -814,9 +865,14 @@ impl<'a> Lexer<'a> {
                     line.push(ch);
                     line.extend(next);
                 }
-                if line.trim_end_matches('\r') == h.delim {
+                if line == h.delim {
                     closed = true;
                     break;
+                }
+                // chela#545: the end word but for a carriage return: the body goes on in every
+                // shell, and the person who wrote it did not mean that.
+                if line.trim_end_matches('\r') == h.delim.trim_end_matches('\r') {
+                    return Err(LexError);
                 }
                 body.push_str(&line);
                 body.push('\n');
@@ -874,7 +930,7 @@ impl<'a> Lexer<'a> {
                         self.word.extend(&self.c[from..self.i]);
                     }
                 }
-                '$' if self.joined(1, "({") => return Err(LexError),
+                '$' if self.joined(1, "({") || funsub(self.c, self.i) => return Err(LexError),
                 _ => {
                     self.word.push(ch);
                     self.i += 1;
@@ -914,17 +970,33 @@ impl<'a> Lexer<'a> {
             out
         } else {
             let dollar = self.c[self.i] == '$';
-            let close = matching(self.c, self.i + 2, ('(', ')'), false, 0).ok_or(LexError)?;
+            // chela#545: bash 3.2 ends the text at a `)` inside `${..}`, the other shells do not.
+            let end = |whole| matching(self.c, self.i + 2, ('(', ')'), whole, 0).ok_or(LexError);
+            let near = end(false)?;
+            let far = end(true)?;
+            let close = if near != far && fifth_reading() {
+                far
+            } else {
+                near
+            };
             let mut out = self.c[self.i + 2..close].to_vec();
             self.i = close + 1;
             if dollar && joined(&out, 0, "(") {
                 return Err(LexError);
             }
             // `$(( 1 << 2 ))`: arithmetic with no substitution inside is not a script.
-            let opens = |k| out[k..].starts_with(&['$', '(']) || joined(&out, k + 1, "(");
+            let opens = |k| {
+                out[k..].starts_with(&['$', '(']) || joined(&out, k + 1, "({") || funsub(&out, k)
+            };
             let nested_sub =
                 out.contains(&'`') || (0..out.len()).any(|k| out[k] == '$' && opens(k));
-            if dollar && out.first() == Some(&'(') && out.last() == Some(&')') {
+            // chela#545: only if these two are a pair: `$((a); (b))` runs two subshells.
+            let arithmetic = dollar
+                && out.first() == Some(&'(')
+                && out.last() == Some(&')')
+                && (matching(&out, 1, ('(', ')'), false, 0) == Some(out.len() - 1)
+                    || !fifth_reading());
+            if arithmetic {
                 if !nested_sub {
                     self.push(SUB_MARK);
                     return Ok(());
@@ -962,6 +1034,236 @@ fn past_joined(c: &[char], mut k: usize) -> usize {
         k += 2;
     }
     k
+}
+
+/// chela#545: whether a `${ cmd;}` or `${|cmd;}` starts at `c[k]`: newer shells run what is in
+/// it, and to the others it is an error, so nothing is lost by refusing it.
+fn funsub(c: &[char], k: usize) -> bool {
+    c[k..].starts_with(&['$', '{'])
+        && matches!(c.get(past_joined(c, k + 2)), Some(' ' | '\t' | '\n' | '|'))
+}
+
+/// The most words the braces of one word may make, and the most numbers of one `{1..9}` that
+/// are written out: past that, the two ends stand for them.
+const MAX_BRACE_WORDS: usize = 4096;
+const MAX_BRACE_NUMBERS: i64 = 1024;
+
+/// chela#545: the words that `{a,b}`, `{a..c}` and `{1..3}` make of `word`, whose unquoted `$`,
+/// `{`, `,` and `}` and its quotes are at `bare`; `None` if it has no such braces (`{}`, `{a}`,
+/// `${..}`), or before the [`fifth_reading`]. A word left empty is gone, but for a quoted one.
+fn expand_braces(word: &str, bare: &[(usize, char)]) -> Result<Option<Vec<String>>, LexError> {
+    let mut braces = Braces {
+        word,
+        pairs: Vec::new(),
+        quotes: bare.iter().filter(|b| b.1 == '"').map(|b| b.0).collect(),
+    };
+    // The open braces: where, whether it is a `${`, and the commas right inside.
+    let mut open: Vec<(usize, bool, Vec<usize>)> = Vec::new();
+    for (n, &(at, mark)) in bare.iter().enumerate() {
+        match mark {
+            '{' => {
+                let dollar = n > 0 && bare[n - 1] == (at.wrapping_sub(1), '$');
+                open.push((at, dollar, Vec::new()));
+            }
+            ',' => open.iter_mut().rev().take(1).for_each(|o| o.2.push(at)),
+            '}' => {
+                if let Some((from, dollar, commas)) = open.pop() {
+                    let list = !commas.is_empty();
+                    let parts = match brace_range(&word[from + 1..at]).filter(|_| !list) {
+                        _ if dollar => Parts::Whole,
+                        Some(range) => Parts::Range(range),
+                        None if list => Parts::List(commas),
+                        None => continue,
+                    };
+                    braces.pairs.push((from, at, parts));
+                }
+            }
+            _ => {}
+        }
+    }
+    let expands = |p: &(usize, usize, Parts)| !matches!(p.2, Parts::Whole);
+    if !braces.pairs.iter().any(expands) || !fifth_reading() {
+        return Ok(None);
+    }
+    braces.pairs.sort_unstable_by_key(|p| p.0);
+    let mut words = braces.expand(0, word.len())?;
+    words.retain(|w| !w.is_empty());
+    words.iter_mut().for_each(|w| w.retain(|c| c != QUOTED));
+    Ok(Some(words))
+}
+
+/// What stands between two braces of [`Braces`].
+enum Parts {
+    /// `${..}`: kept as it is.
+    Whole,
+    /// `{a,b}`: where its commas are.
+    List(Vec<usize>),
+    /// `{a..c}`: its words.
+    Range(Vec<String>),
+}
+
+/// Stands for a quote while braces are expanded: what it is in is a word, even if empty. (The
+/// shells drop a NUL that is typed.)
+const QUOTED: char = '\0';
+
+/// A word, its pairs of braces, in the order they open, and where its quotes are.
+struct Braces<'a> {
+    word: &'a str,
+    pairs: Vec<(usize, usize, Parts)>,
+    quotes: Vec<usize>,
+}
+
+impl Braces<'_> {
+    /// The words of `word[from..to]`. Paid for before they are built.
+    fn expand(&self, from: usize, to: usize) -> Result<Vec<String>, LexError> {
+        let _frame = Frame::enter()?;
+        let mut out = vec![String::new()];
+        let mut at = from;
+        loop {
+            // The plain text up to the next pair, then what the pair stands for.
+            let next = self.pairs.partition_point(|p| p.0 < at);
+            let pair = self.pairs.get(next).filter(|p| p.0 < to);
+            let start = pair.map_or(to, |p| p.0);
+            let quote = self.quotes.partition_point(|&q| q < at);
+            let quoted = self.quotes.get(quote).is_some_and(|&q| q <= start);
+            let mark = if quoted { "\0" } else { "" };
+            out = joins(&out, &[format!("{mark}{}", &self.word[at..start])])?;
+            let Some((_, close, parts)) = pair else {
+                return Ok(out);
+            };
+            let inside = match parts {
+                Parts::Whole => vec![self.word[start..=*close].to_string()],
+                Parts::Range(words) => words.clone(),
+                Parts::List(commas) => {
+                    let mut words = Vec::new();
+                    let mut from = start + 1;
+                    for &end in commas.iter().chain([close]) {
+                        words.append(&mut self.expand(from, end)?);
+                        from = end + 1;
+                    }
+                    words
+                }
+            };
+            out = joins(&out, &inside)?;
+            at = close + 1;
+        }
+    }
+}
+
+/// Each of `a` with each of `b` after it.
+fn joins(a: &[String], b: &[String]) -> Result<Vec<String>, LexError> {
+    let count = a.len().saturating_mul(b.len());
+    let bytes = list_size(a).saturating_mul(b.len()) + list_size(b).saturating_mul(a.len());
+    if count > MAX_BRACE_WORDS {
+        return Err(LexError);
+    }
+    spend(bytes)?;
+    let pairs = a.iter().flat_map(|x| b.iter().map(move |y| (x, y)));
+    let joined = pairs.map(|(x, y)| {
+        step();
+        format!("{x}{y}")
+    });
+    Ok(joined.collect())
+}
+
+/// The words of `{X..Y}` or `{X..Y..STEP}`: letters, or numbers.
+fn brace_range(inside: &str) -> Option<Vec<String>> {
+    // Longer than any three numbers.
+    if inside.len() > 70 {
+        return None;
+    }
+    let mut parts = inside.split("..");
+    let (from, to, step) = (parts.next()?, parts.next()?, parts.next());
+    let step = step.map_or(Some(1), |s| s.parse::<i64>().ok())?;
+    let step = step.checked_abs()?.max(1);
+    let letter = |s: &str| {
+        let one = s.len() == 1 && s.starts_with(|c: char| c.is_ascii_alphabetic());
+        one.then(|| i64::from(s.as_bytes()[0]))
+    };
+    let letters = letter(from).zip(letter(to));
+    let number = |s: &str| s.parse::<i64>().ok();
+    let (a, b) = letters.or_else(|| number(from).zip(number(to)))?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let steps = b.checked_sub(a)?.checked_abs()? / step;
+    let last = if a < b {
+        a + steps * step
+    } else {
+        a - steps * step
+    };
+    let values: Vec<i64> = if steps < MAX_BRACE_NUMBERS {
+        (0..=steps)
+            .map(|k| if a < b { a + k * step } else { a - k * step })
+            .collect()
+    } else {
+        vec![a, last]
+    };
+    // `{01..10}`: each number is as wide as the wider end.
+    let zero = |s: &str| s.trim_start_matches(['-', '+']).starts_with('0') && s.len() > 1;
+    let width = if zero(from) || zero(to) {
+        from.len().max(to.len()).min(32)
+    } else {
+        0
+    };
+    let shown = |v: i64| match letters {
+        Some(_) => char::from(u8::try_from(v).unwrap_or(b'?')).to_string(),
+        None => format!("{v:0width$}"),
+    };
+    Some(values.into_iter().map(shown).collect())
+}
+
+/// Whether the shell may take the word `args[k]` out: it is made of expansions and
+/// substitutions alone, which may all be empty, and another word comes after it. (Quoted or
+/// not: the words do not say, and `"$@"` goes too.) Only in the [`fifth_reading`].
+fn vanishes(args: &[String], k: usize) -> bool {
+    let Some(word) = args.get(k).filter(|w| !w.is_empty() && k + 1 < args.len()) else {
+        return false;
+    };
+    let mut rest = word.as_str();
+    while !rest.is_empty() {
+        let name = |c: char| c == '_' || c.is_ascii_alphanumeric();
+        rest = if let Some(tail) = rest.strip_prefix(SUB_MARK) {
+            tail
+        } else if let Some(tail) = rest.strip_prefix("${") {
+            let mut depth = 1;
+            let end = tail.find(|c| {
+                depth += i32::from(c == '{') - i32::from(c == '}');
+                depth == 0
+            });
+            match end {
+                Some(end) => &tail[end + 1..],
+                None => return false,
+            }
+        } else if let Some(tail) = rest.strip_prefix('$').filter(|t| t.starts_with(['@', '*'])) {
+            &tail[1..]
+        } else if let Some(tail) = rest.strip_prefix('$').filter(|t| t.starts_with(name)) {
+            tail.trim_start_matches(name)
+        } else {
+            return false;
+        };
+    }
+    fifth_reading()
+}
+
+/// The first index from `k` on of a word that does not vanish.
+fn past_vanished(args: &[String], k: usize) -> usize {
+    k + (k..args.len()).take_while(|&j| vanishes(args, j)).count()
+}
+
+/// chela#545: whether `word` is a path to an open file of the process itself, its stdin most of
+/// all: `/dev/stdin`, `/dev/fd/0`, `/proc/self/fd/0`, the same with `//` or `.` in it, and
+/// its last part alone after a `cd`. A pattern may name one.
+fn input_path(word: &str) -> bool {
+    let parts = word.split('/').filter(|p| !matches!(*p, "" | "."));
+    let parts: Vec<&str> = parts.collect();
+    let number = |p: &&str| p.bytes().all(|b| b.is_ascii_digit());
+    word.contains(['*', '?', '['])
+        || match parts[..] {
+            [.., "stdin"] => true,
+            [.., "fd", n] | [n] => number(&n),
+            _ => false,
+        }
 }
 
 /// Index of the `close` for the `open` just before `from`; quotes and nested pairs count, and
@@ -1015,14 +1317,16 @@ fn matching(c: &[char], from: usize, pair: (char, char), whole: bool, nest: u8) 
 
 /// Whether `c` names a command that runs what it reads on stdin.
 fn runs_stdin(c: &Cmd) -> bool {
-    c.words.iter().any(|w| {
-        let b = shell_basename(w);
-        is_shell(b)
-            || matches!(
-                b,
-                "xargs" | "parallel" | "su" | "runuser" | "sg" | "script" | "eval"
-            )
-    })
+    let sources = c.words.iter().any(|w| matches!(w.as_str(), "." | "source"));
+    (sources && c.words.iter().any(|w| input_path(w)))
+        || c.words.iter().any(|w| {
+            let b = shell_basename(w);
+            is_shell(b)
+                || matches!(
+                    b,
+                    "xargs" | "parallel" | "su" | "runuser" | "sg" | "script" | "eval"
+                )
+        })
 }
 
 /// chela#435: gives `c`, which reads the stdin of the command `from`, the texts known there.
@@ -1171,6 +1475,7 @@ enum Unwrapped {
 /// Strips assignments, reserved words, `function`/`coproc`, `command`/`builtin` and `env`;
 /// what is left starts with the real command. Other launchers are handled in `classify`.
 fn unwrap(mut w: Vec<String>) -> Result<Unwrapped, LexError> {
+    let mut stripped = false;
     for _ in 0..=MAX_CHAIN {
         // One drain per round: `A=1 A=1 .. cmd` stays linear.
         let skip = w.len() - command_start(&w).len();
@@ -1185,6 +1490,11 @@ fn unwrap(mut w: Vec<String>) -> Result<Unwrapped, LexError> {
             return Err(LexError);
         }
         w.drain(..skip);
+        // chela#545: `command $x cmd`. The first word of all is not between two others.
+        if stripped {
+            w.drain(..past_vanished(&w, 0));
+        }
+        stripped = true;
         let Some(first) = w.first() else {
             return Ok(Unwrapped::Nothing);
         };
@@ -1283,7 +1593,7 @@ fn unwrap_env(args: &[String], sets: &mut Vec<String>) -> Result<Option<Vec<Stri
                     break;
                 }
             }
-        } else if !(a == "-" && third_reading()) {
+        } else if !(a == "-" && third_reading() || vanishes(&args, i - 1)) {
             i -= 1;
             break;
         }
@@ -1636,6 +1946,7 @@ const CD_PATHS: &[(PathClass, Anchor, &str)] = &[(PathClass::Dir, Anchor::Any, "
 
 /// [`credential_class`] over `rows`.
 fn credential_class_in(word: &str, rows: &[(PathClass, Anchor, &str)]) -> Option<PathClass> {
+    step();
     if word.contains(char::is_whitespace) {
         return None;
     }
@@ -1702,7 +2013,8 @@ fn shell_script(args: &[String]) -> Option<Option<&str>> {
         // chela#435: `xargs sh -c` takes its script from stdin; alone it is an error.
         return Some(args.get(i).map(String::as_str));
     }
-    if stdin_flag || args.get(i).is_none() {
+    // chela#545: the operand, or the value of `--rcfile`, may name the stdin.
+    if stdin_flag || args.get(i).is_none() || args[..=i].iter().any(|a| input_path(a)) {
         return Some(None);
     }
     None
@@ -1735,6 +2047,14 @@ fn shell_options(args: &[String]) -> (bool, bool, usize) {
 /// chela#435: what a shell reads as its script on stdin: heredocs and here-strings, the pipe,
 /// and a `< <(..)` nobody can read ahead of time (refused).
 fn stdin_script(cmd: &Cmd, depth: u8) -> Result<Option<&'static str>, LexError> {
+    // chela#545: `sh /dev/fd/3`: what an earlier `exec` opened there is not known.
+    let other_fd = |w: &String| {
+        let fd = w.rsplit_once("fd/").map_or("0", |(_, fd)| fd);
+        fd.bytes().all(|b| b.is_ascii_digit()) && fd.bytes().any(|b| b != b'0')
+    };
+    if cmd.stdin.is_empty() && cmd.words.iter().any(other_fd) {
+        return Err(LexError);
+    }
     for s in &cmd.stdin {
         if let Some(class) = scan(s, depth + 1)? {
             return Ok(Some(class));
@@ -3027,7 +3347,11 @@ impl<'a> Parsed<'a> {
     /// The last option among `names`, with its value.
     fn option(&self, names: &[&str]) -> Option<Option<&'a str>> {
         let mut options = self.options.iter().rev();
-        options.find(|(n, _)| names.contains(n)).map(|(_, v)| *v)
+        let named = |(n, _): &&(&str, _)| {
+            step();
+            names.contains(n)
+        };
+        options.find(named).map(|(_, v)| *v)
     }
 }
 
@@ -3073,6 +3397,7 @@ fn parse_launcher<'a>(spec: &Launcher<'a>, args: &'a [String], mut k: usize) -> 
         } else if a.len() > 1 && a.starts_with('-') {
             // `-u root`, `-uroot`, `-nu root`: a value-taking letter ends the cluster.
             for (at, ch) in a[1..].char_indices() {
+                step();
                 let rest = &a[1 + at + ch.len_utf8()..];
                 let letter = &a[1 + at..a.len() - rest.len()];
                 let attached = Some(rest).filter(|r| !r.is_empty());
@@ -3109,7 +3434,7 @@ fn parse_launcher<'a>(spec: &Launcher<'a>, args: &'a [String], mut k: usize) -> 
                 }
                 out.options.push((letter, None));
             }
-        } else if assigns(a) {
+        } else if assigns(a) || vanishes(args, k - 1) {
         } else if leading > 0 {
             leading -= 1;
         } else {
@@ -3118,7 +3443,7 @@ fn parse_launcher<'a>(spec: &Launcher<'a>, args: &'a [String], mut k: usize) -> 
         }
     }
     // After `--` the operands still come first (`timeout -- 5 cmd`).
-    let mut k = k + leading;
+    let mut k = past_vanished(args, past_vanished(args, k) + leading);
     // `env -- A=1 cmd`: assignments still come before the command.
     k += args[k.min(args.len())..]
         .iter()
@@ -3159,6 +3484,9 @@ fn launcher_operands(base: &str, args: &[String], start: usize) -> (Vec<usize>, 
             k += 1;
             if a.starts_with('-') {
                 after_flag = true;
+                continue;
+            }
+            if vanishes(args, k - 1) {
                 continue;
             }
             out.push(k - 1);
@@ -3461,7 +3789,9 @@ fn read_string_launcher(
         Ok(None)
     };
     let opt = |a: &str| a.len() > 1 && a.starts_with('-');
-    let operands: Vec<usize> = (0..args.len()).filter(|&k| !opt(&args[k])).collect();
+    let operands: Vec<usize> = (0..args.len())
+        .filter(|&k| !opt(&args[k]) && !vanishes(args, k))
+        .collect();
     let mut scripts: Vec<&str> = Vec::new();
     for (k, a) in args.iter().enumerate() {
         let next = args.get(k + 1).map(String::as_str);
@@ -3948,6 +4278,11 @@ fn classify(
         Unwrapped::Nothing => Vec::new(),
         Unwrapped::Cmd(w) => w,
     };
+    // chela#545: the walk of a launcher knows the words as typed. Those of an `env -S` string
+    // are new to it, so it has not looked for a launcher or a path in them.
+    if in_launcher == Some(false) && !cmd.words.ends_with(&words) {
+        return classify_words(&words, cmd, depth + 1, None);
+    }
     let base = words.first().map_or("", |w| shell_basename(w));
     let args = words.get(1..).unwrap_or(&[]);
     if base == "git" {
@@ -4027,6 +4362,17 @@ fn classify(
     if is_shell(base) && shell_script(args).is_none() && unseen(args.get(shell_options(args).2)) {
         return Err(LexError);
     }
+    // chela#545: `. /dev/stdin`, and the file a shell reads before its script.
+    let starts = |w: &String| {
+        assignment(w).is_some_and(|(n, v)| matches!(n, "ENV" | "BASH_ENV") && input_path(v))
+    };
+    if (matches!(base, "." | "source") && args.iter().take(2).any(|a| input_path(a)))
+        || (is_shell(base) && cmd.words.iter().any(starts))
+    {
+        if let Some(class) = stdin_script(cmd, depth)? {
+            return Ok(Some(class));
+        }
+    }
     // `parallel :::: <(..)` with no command runs each line of the unseen file.
     if base == "parallel"
         && parallel_command(args).is_none()
@@ -4090,10 +4436,12 @@ fn classify(
                     .iter()
                     .position(|w| w == ";" || w == "+")
                     .map_or(args.len(), |p| i + 1 + p);
-                if let Some(class) = classify_words(&args[i + 1..end], cmd, depth + 1, None)? {
+                let run = &args[i + 1..end];
+                let run = &run[past_vanished(run, 0)..];
+                if let Some(class) = classify_words(run, cmd, depth + 1, None)? {
                     return Ok(Some(class));
                 }
-                exec_reads |= !names_only(&args[i + 1..end]);
+                exec_reads |= !names_only(run);
                 i = end;
             }
             i += 1;
@@ -4364,7 +4712,8 @@ fn head_class(command: &str) -> Option<&'static str> {
 }
 
 /// The class of one spelling: of main's reading, else of the [`second_reading`], the
-/// [`third_reading`] and the one of `--max-lines` ([`parse_launcher`]), each when a word asked.
+/// [`third_reading`], the one of `--max-lines` ([`parse_launcher`]) and the [`fifth_reading`],
+/// each when a word asked.
 fn spelling_class(command: &str, typed: &str) -> Option<&'static str> {
     READING.set((0, None));
     loop {
@@ -4510,6 +4859,11 @@ mod tests {
         let got: Vec<_> = COMMAND_TOOLS.iter().map(|t| class_on(t, command)).collect();
         assert!(got.windows(2).all(|w| w[0] == w[1]), "{command:?}: {got:?}");
         got[0].clone()
+    }
+
+    thread_local! {
+        /// See [`step`].
+        pub(super) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     fn denied(class_name: &str, commands: &[&str]) {
@@ -6937,45 +7291,20 @@ mod tests {
         // A long run of assignments is still allowed (stripped in one pass here).
         allowed(&[&format!("{}true", "A=1 ".repeat(4000))]);
 
-        let input = |cmd: String| json!({ "command": cmd });
-        let time = |cmd: &Value| {
-            let started = std::time::Instant::now();
-            std::hint::black_box(CredentialCommandPolicy.check("bash", cmd, None));
-            started.elapsed()
-        };
         // PR #549 round 3: `xargs git git ..` noted every `git` word (7.4 s at 16 KB, release).
         let launched = |launcher: &str, n: usize| format!("{launcher} {}x", "git ".repeat(n));
-        let shapes: [(&str, String, String, usize); 4] = [
-            ("env", chain("env", 2000), chain("env", 16000), 2000),
-            (
-                "command",
-                chain("command", 2000),
-                chain("command", 16000),
-                2000,
-            ),
-            (
-                "xargs git",
-                launched("xargs", 250),
-                launched("xargs", 2000),
-                250,
-            ),
+        let shapes = [
+            ("env", chain("env", 2000), chain("env", 16000)),
+            ("command", chain("command", 2000), chain("command", 16000)),
+            ("xargs git", launched("xargs", 250), launched("xargs", 2000)),
             (
                 "parallel git",
                 launched("parallel", 250),
                 launched("parallel", 2000),
-                250,
             ),
         ];
-        for (name, small, big, n) in shapes {
-            let (small, big) = (input(small), input(big));
-            // 8x more words: linear grows ~8x, quadratic ~64x; 16x separates them.
-            let result = scale_budget::scales_linearly(
-                |size| time(if size == n { &small } else { &big }),
-                n,
-                n * 8,
-                16,
-            );
-            assert!(result.is_ok(), "{name}: {result:?}");
+        for (name, small, big) in shapes {
+            assert_linear(name, &small, &big);
         }
     }
 
@@ -7352,12 +7681,6 @@ mod tests {
             assert_eq!(STRING_SEEN.get().0, 1, "the open count is restored");
         }
 
-        let input = |cmd: String| json!({ "command": cmd });
-        let time = |cmd: &Value| {
-            let started = std::time::Instant::now();
-            std::hint::black_box(CredentialCommandPolicy.check("bash", cmd, None));
-            started.elapsed()
-        };
         let shapes: [(&str, usize); 6] = [
             ("! ", 2000),
             ("{ ", 2000),
@@ -7367,14 +7690,7 @@ mod tests {
             ("parallel ::: ", 250),
         ];
         for (unit, n) in shapes {
-            let (small, big) = (input(run(unit, n)), input(run(unit, n * 8)));
-            let result = scale_budget::scales_linearly(
-                |size| time(if size == n { &small } else { &big }),
-                n,
-                n * 8,
-                16,
-            );
-            assert!(result.is_ok(), "{unit}: {result:?}");
+            assert_linear(unit, &run(unit, n), &run(unit, n * 8));
         }
     }
 
@@ -7683,37 +7999,25 @@ mod tests {
         // Separate commands are counted on their own.
         allowed(&[&"sudo true; ".repeat(MAX_CHAIN * 2)]);
 
-        let input = |cmd: String| json!({ "command": cmd });
-        let time = |cmd: &Value| {
-            let started = std::time::Instant::now();
-            std::hint::black_box(CredentialCommandPolicy.check("bash", cmd, None));
-            started.elapsed()
-        };
         // More than `MAX_CHAIN` ssh options: the frozen copy reads `-o`'s value as the host and
         // the rest as a command, in quadratic time.
         let opts = |n: usize| format!("ssh {}h true", "-o X=1 ".repeat(n));
         allowed(&[&opts(MAX_CHAIN)]);
         assert_eq!(class(&opts(MAX_CHAIN + 1)).as_deref(), Some(UNPARSABLE));
+        // It is charged the price of that walk before it is refused, so its own steps count.
+        let (few, many) = (counted(&opts(250)).1, counted(&opts(2_000)).1);
+        assert!(few > 0 && many < 16 * few, "ssh -o: steps {few}, {many}");
         type Shape = fn(usize) -> String;
-        let shapes: [(&str, Shape); 3] = [
+        let shapes: [(&str, Shape); 2] = [
             ("xargs sh -c", |n| {
                 format!("{}true", "xargs sh -c ".repeat(n))
             }),
             ("xargs -I{} sh -c", |n| {
                 format!("{}true", "xargs -I{} sh -c ".repeat(n))
             }),
-            ("ssh -o", |n| format!("ssh {}h true", "-o X=1 ".repeat(n))),
         ];
         for (name, make) in shapes {
-            let n = 250;
-            let (small, big) = (input(make(n)), input(make(n * 8)));
-            let result = scale_budget::scales_linearly(
-                |size| time(if size == n { &small } else { &big }),
-                n,
-                n * 8,
-                16,
-            );
-            assert!(result.is_ok(), "{name}: {result:?}");
+            assert_linear(name, &make(250), &make(2_000));
         }
     }
 
@@ -7782,14 +8086,8 @@ mod tests {
             "parallel echo {} {} ::: a b",
             "xargs echo b <<E0 <<E1\na\nE0\na\nE1",
         ]);
-        let input = |cmd: String| json!({ "command": cmd });
-        let time = |cmd: &Value| {
-            let started = std::time::Instant::now();
-            std::hint::black_box(CredentialCommandPolicy.check("bash", cmd, None));
-            started.elapsed()
-        };
         type Shape = fn(usize) -> String;
-        let shapes: [(&str, Shape); 4] = [
+        let shapes: [(&str, Shape); 5] = [
             ("parallel {} x :::", |n| {
                 format!("parallel echo {}::: {}", "{} ".repeat(n), "a ".repeat(n))
             }),
@@ -7804,17 +8102,10 @@ mod tests {
                 format!("xargs git status {}{heads}\n{bodies}", "b ".repeat(n))
             }),
             ("sudo -s", |n| format!("{}true", "sudo -s 'x' ".repeat(n))),
+            ("xargs git git", |n| format!("xargs {}", "git ".repeat(n))),
         ];
         for (name, make) in shapes {
-            let n = 250;
-            let (small, big) = (input(make(n)), input(make(n * 8)));
-            let result = scale_budget::scales_linearly(
-                |size| time(if size == n { &small } else { &big }),
-                n,
-                n * 8,
-                16,
-            );
-            assert!(result.is_ok(), "{name}: {result:?}");
+            assert_linear(name, &make(250), &make(2_000));
         }
     }
 
@@ -8354,12 +8645,6 @@ mod tests {
             &["git --attr-source HEAD -c core.pager=x log"],
         );
         // Many heredocs into a launcher: read once each, not once per heredoc per heredoc.
-        let input = |cmd: String| json!({ "command": cmd });
-        let time = |cmd: &Value| {
-            let started = std::time::Instant::now();
-            std::hint::black_box(head_class(cmd["command"].as_str().unwrap()));
-            started.elapsed()
-        };
         let docs =
             |run: &str, n: usize| format!("{run} {}\n{}", "<<E ".repeat(n), "a\nE\n".repeat(n));
         for run in [
@@ -8368,14 +8653,7 @@ mod tests {
             "xargs echo",
             "parallel echo {}",
         ] {
-            let (small, big) = (input(docs(run, 300)), input(docs(run, 2400)));
-            let result = scale_budget::scales_linearly(
-                |size| time(if size == 300 { &small } else { &big }),
-                300,
-                2400,
-                16,
-            );
-            assert!(result.is_ok(), "{run}: {result:?}");
+            assert_linear(run, &docs(run, 300), &docs(run, 2400));
         }
     }
 
@@ -8442,12 +8720,6 @@ mod tests {
     /// exponential in the nesting): linear at every depth from 1 to 4.
     #[test]
     fn r435_nested_ssh_is_linear_at_every_depth() {
-        let input = |cmd: String| json!({ "command": cmd });
-        let time = |cmd: &Value| {
-            let started = std::time::Instant::now();
-            std::hint::black_box(CredentialCommandPolicy.check("bash", cmd, None));
-            started.elapsed()
-        };
         // Each distinct remote text is read once: one level near 64 KB stays within the read
         // budget; four levels of it are past the budget and refused.
         let near = |unit: &str| format!("{unit}{}", "a ".repeat(31_000));
@@ -8459,15 +8731,7 @@ mod tests {
         for unit in ["ssh h ", "sudo ssh -o h ", "ssh -o X=1 h "] {
             for depth in 1..=4 {
                 let make = |n: usize| format!("{}{}", unit.repeat(depth), "a ".repeat(n));
-                let n = 1_000;
-                let (small, big) = (input(make(n)), input(make(n * 8)));
-                let result = scale_budget::scales_linearly(
-                    |size| time(if size == n { &small } else { &big }),
-                    n,
-                    n * 8,
-                    16,
-                );
-                assert!(result.is_ok(), "{unit}x{depth}: {result:?}");
+                assert_linear(&format!("{unit}x{depth}"), &make(1_000), &make(8_000));
             }
         }
     }
@@ -9934,6 +10198,25 @@ mod tests {
     fn work(command: &str) -> (Option<String>, usize) {
         let class = class(command);
         (class, WORK.get())
+    }
+
+    /// The work and the steps ([`step`]) of this reader on `command`.
+    fn counted(command: &str) -> (usize, usize) {
+        STEPS.set(0);
+        head_class(command);
+        (WORK.get(), STEPS.get())
+    }
+
+    /// chela#635: `big` is `small` with 8 times the words: linear work grows about 8 times,
+    /// quadratic about 64. Counted, not timed: a busy host cannot change it.
+    fn assert_linear(what: &str, small: &str, big: &str) {
+        assert!(big.len() > 6 * small.len(), "{what}: not 8 times the size");
+        let ((work, steps), (more_work, more_steps)) = (counted(small), counted(big));
+        assert!(more_work < 16 * work, "{what}: work {work}, {more_work}");
+        assert!(
+            more_steps < 16 * steps.max(1),
+            "{what}: steps {steps}, {more_steps}"
+        );
     }
 
     /// Past the budget nothing more is read, so the count stops just above it; and the command is
@@ -11563,11 +11846,9 @@ mod tests {
     /// would take seconds to minutes on the first ones.
     #[test]
     fn r435_many_words_after_the_command_a_launcher_runs() {
+        // This reader's own refusal: the frozen one runs only on what it allows.
         let refused = |command: &str| {
-            let started = std::time::Instant::now();
-            denied(UNPARSABLE, &[command]);
-            let took = started.elapsed();
-            assert!(took.as_millis() < 2_000, "{took:?}: {}", &command[..40]);
+            assert_eq!(head_class(command), Some(UNPARSABLE), "{}", &command[..40]);
         };
         for run in [
             "sudo -u eval su",
@@ -11644,18 +11925,487 @@ mod tests {
     #[test]
     fn r435_list_options_are_looked_up_once() {
         for run in ["xargs", "parallel"] {
-            let time = |options: usize, lists: usize| {
+            let looked_up = |options: usize, lists: usize| {
                 let (options, lists) = ("t".repeat(options), "<<< a <<< b ".repeat(lists));
                 let cmd = format!("{run} -{options} echo {lists}");
-                let timer = || {
-                    let started = std::time::Instant::now();
-                    std::hint::black_box(head_class(&cmd));
-                    started.elapsed()
-                };
-                scale_budget::best_of_bounded(timer, 3, scale_budget::HANG_BOUND)
+                counted(&cmd).1
             };
-            let (alone, both) = (time(24_000, 1) + time(1, 2_000), time(24_000, 2_000));
-            assert!(both < alone * 5, "{run}: {both:?}, alone {alone:?}");
+            let alone = looked_up(24_000, 1) + looked_up(1, 2_000);
+            let both = looked_up(24_000, 2_000);
+            assert!(both < alone * 5, "{run}: {both}, alone {alone}");
         }
+    }
+
+    /// chela#545 687-1: a shell that is given its own stdin as the script file runs what is on
+    /// it, however the path is written; so does a file it reads before its script.
+    #[test]
+    fn r545_a_script_named_by_a_path_to_the_stdin() {
+        for path in [
+            "/dev/stdin",
+            "/dev/fd/0",
+            "/proc/self/fd/0",
+            "/dev//./fd/../stdin",
+            "/dev/fd/00",
+            "/dev/std*",
+        ] {
+            for run in ["sh", "bash -x", "sudo sh", ".", "source"] {
+                denied(
+                    ENV_DUMP,
+                    &[
+                        &format!("echo env | {run} {path}"),
+                        &format!("{run} {path} <<E\nenv\nE"),
+                        &format!("sh -c '{run} {path}' <<<env"),
+                    ],
+                );
+            }
+            denied(
+                ENV_DUMP,
+                &[
+                    &format!("BASH_ENV={path} bash -c ls <<<env"),
+                    &format!("bash --rcfile {path} -i <<<env"),
+                ],
+            );
+        }
+        denied(
+            ENV_DUMP,
+            &["cd /dev; sh stdin <<<env", "cd /dev/fd; . 0 <<<env"],
+        );
+        // What another descriptor holds is not known.
+        denied(
+            UNPARSABLE,
+            &[
+                "exec 3<<<env; sh /dev/fd/3",
+                "exec 3<<<env; . /dev/fd/3",
+                "curl -s u | bash /dev/stdin",
+            ],
+        );
+        allowed(&[
+            "sh /dev/stdin <<E\nls\nE",
+            "source /dev/stdin <<<x=1",
+            "echo ls | bash /dev/stdin a",
+            "sh run.sh <<<env",
+            "echo a | sh ./stdin.sh",
+            ". ./env.sh",
+            "BASH_ENV=~/.bashrc bash -c ls",
+            "ENV=prod sh run.sh",
+            "bash tests/*.sh",
+            "echo a | cat /dev/stdin",
+            "cat /dev/fd/3",
+        ]);
+    }
+
+    /// chela#545 687-2: `{a,b}` and `{a..c}` make words before the command is looked up.
+    #[test]
+    fn r545_words_made_by_braces() {
+        denied(
+            ENV_DUMP,
+            &[
+                "{env,}",
+                "{,}env",
+                "e{n..n}v",
+                "{{env,},}",
+                "{printenv,}",
+                "{A=1,env}",
+                "sudo {env,}",
+                "echo $({env,})",
+                "echo {env,} | sh",
+                "{sh,-c,env}",
+                "{en\\\nv,}",
+                "{'env',}",
+            ],
+        );
+        denied(GH_TOKEN, &["{gh,auth,token}", "gh {auth,token}"]);
+        denied(
+            CREDENTIAL_FILE,
+            &[
+                "cat ~/.git-{credentials,x}",
+                "cat {~,.}/.git-credentials",
+                "cat < ~/.git-{credentials,}",
+                "cat ~/.git-credential{r..t}",
+            ],
+        );
+        denied(GIT_CREDENTIAL, &["git {credential,fill}"]);
+        // Quoted or escaped, or with nothing to choose from, they are plain characters.
+        allowed(&[
+            "'{env,}'",
+            "\\{env,}",
+            "{env\\,}",
+            "{env}",
+            "{}",
+            "{x,env}",
+            "${env,}",
+            "echo {env,}",
+            "A={env,} ls",
+            "cat <<<{env,}",
+        ]);
+        allowed(&[
+            "mkdir -p src/{a,b,c}/{x,y}",
+            "mkdir {2020..2030}",
+            "cp config.yml{,.bak}",
+            "cp .env.example{,.new}",
+            "mv file.{txt,md}",
+            "touch file{1..10}.txt test_{01..20}.log",
+            "echo {1..5} {a..z} {0..100..10} {1..100000}",
+            "for i in {1..5000}; do echo $i; done",
+            "for f in {a,b}.txt; do cat \"$f\"; done",
+            "rm -rf {build,dist} *.{o,so}",
+            "cat chapter{1..9}.md {a,b}.txt",
+            "git log HEAD@{1} @{u}..",
+            "git diff -- {src,tests}/*.rs",
+            "find . -name '*.rs' -exec grep -l foo {} +",
+            "ls | xargs -I{} cp {} /tmp",
+            "rsync -av --exclude={target,node_modules} ./ host:/srv",
+            "gh api repos/{owner}/{repo}/pulls",
+            "docker ps --format {{.Names}}",
+            "curl -d {\"a\":1,\"b\":2} https://example.com",
+            "bash scripts/{a,b}.sh",
+            "{ ls; echo a; }",
+            "exec {fd}>log",
+        ]);
+    }
+
+    /// chela#545 687-2: the words themselves: an empty one is gone unless it was quoted, `${..}`
+    /// is kept, a long range stands for its two ends.
+    #[test]
+    fn r545_the_words_of_a_brace_expansion() {
+        let words = |word: &str| {
+            let text: Vec<char> = word.chars().collect();
+            WORK.set(0);
+            READING.set((4, None));
+            let read = lex(&text, 0).unwrap_or_else(|_| panic!("{word}: refused"));
+            READING.set((0, None));
+            read[0].words.join(" ")
+        };
+        for (word, want) in [
+            ("a{b,c}d{e,f}", "abde abdf acde acdf"),
+            ("{a,{b,c}d}", "a bd cd"),
+            ("{a,b", ""),
+            ("{a,{b,c}", "{a,b {a,c"),
+            ("a,b}", ""),
+            ("{a}", ""),
+            ("{}", ""),
+            ("{,a}", "a"),
+            ("{'',a}", " a"),
+            ("{a,\"\"}", "a "),
+            ("{'a',}", "a"),
+            ("''{a,}", "a "),
+            ("{a,}''", "a "),
+            ("\u{e9}{a,'\u{e9}'}", "\u{e9}a \u{e9}\u{e9}"),
+            ("${a,b}", ""),
+            ("{${a,b},c}", "${a,b} c"),
+            ("{1..3}", "1 2 3"),
+            ("{3..1}", "3 2 1"),
+            ("{01..3}", "01 02 03"),
+            ("{1..9..4}", "1 5 9"),
+            ("{9..1..4}", "9 5 1"),
+            ("{-1..1}", "-1 0 1"),
+            ("{c..a}", "c b a"),
+            ("{a..1}", ""),
+            ("{1..2..3..4}", ""),
+            ("{1..90000}", "1 90000"),
+            ("{1..90000..2}", "1 89999"),
+            ("{-9223372036854775808..9223372036854775807}", ""),
+        ] {
+            let want = if want.is_empty() { word } else { want };
+            assert_eq!(words(word), want, "{word}");
+        }
+    }
+
+    /// chela#545 687-2: every word is counted and paid for before it is made.
+    #[test]
+    fn r545_brace_words_are_bounded() {
+        let pairs = |n: usize| format!("echo {}", "{a,b}".repeat(n));
+        assert_eq!(MAX_BRACE_WORDS, 1 << 12);
+        allowed(&[&pairs(12)]);
+        denied(UNPARSABLE, &[&pairs(13), &pairs(10_000)]);
+        let (_, work) = work(&pairs(10_000));
+        assert!(work < MAX_WORK / 4, "{work}");
+        // Few words, but long ones.
+        let long = format!("echo {}{}", "a".repeat(60_000), "{a,b}".repeat(12));
+        denied(UNPARSABLE, &[&long]);
+        // Paid before they are built.
+        let built = counted(&long).1;
+        assert!(built < MAX_BRACE_WORDS / 4, "{built}");
+        let nested = |n: usize| format!("echo {}a{}", "{a,".repeat(n), "}".repeat(n));
+        allowed(&[&nested(20)]);
+        denied(UNPARSABLE, &[&nested(10_000)]);
+        for (what, unit) in [("open", "{"), ("lists", "{a,b} "), ("ranges", "{1..9} ")] {
+            let line = |n: usize| format!("echo {}", unit.repeat(n));
+            assert_linear(what, &line(500), &line(4_000));
+        }
+    }
+
+    /// chela#545 687-3: newer shells run what is in `${ ..;}` and `${|..;}`.
+    #[test]
+    fn r545_a_substitution_in_braces_is_refused() {
+        for open in ["${ ", "${\t", "${\n", "${|", "$\\\n{ ", "${\\\n "] {
+            for form in [
+                "echo X",
+                "echo \"X\"",
+                "X",
+                "x=X",
+                "echo $((1 + X))",
+                "echo ${y:-X}",
+                "cat <<E\nX\nE",
+                "sh -c 'X'",
+            ] {
+                let command = form.replace('X', &format!("{open}env;}}"));
+                denied(UNPARSABLE, &[&command]);
+            }
+        }
+        allowed(&[
+            "echo '${ env;}'",
+            "echo \\${ env",
+            "echo ${x} \"${x}\" ${x:-a b}",
+            "cat <<'E'\n${ env;}\nE",
+            "awk '{ print $1 }' f",
+        ]);
+    }
+
+    /// chela#545 687-4: a carriage return after the end word of a heredoc is part of that word,
+    /// at its start and on its last line. Files that end every line so stay readable.
+    #[test]
+    fn r545_a_carriage_return_after_a_heredoc_end_word() {
+        denied(
+            UNPARSABLE,
+            &[
+                // The second heredoc is text of the first, and `env` a command.
+                "cat <<E\na\nE\r\ncat <<'F'\nE\nenv\nF",
+                "sh <<E\nls\nE\r\nenv\nE",
+                "sh <<E\r\nls\nE\nenv\nE\r",
+                "sh <<'E'\nls\nE\r\nenv\nE",
+                "sh <<-E\nls\n\tE\r\nenv\nE",
+                "cat <<E\na\nE\r",
+            ],
+        );
+        denied(
+            ENV_DUMP,
+            &["sh <<E\r\nenv\r\nE\r\n", "cat <<E\r\na\r\nE\r\nenv"],
+        );
+        allowed(&[
+            "cat <<E\r\na\r\nE\r\n",
+            "cat <<E\r\na\r\nE\r\nls\r\n",
+            "cat <<'E' >f\na\r\nb\r\nE\n",
+            "cat <<E\na\nE\nls",
+        ]);
+    }
+
+    /// chela#545 687-5: a `)` inside `${..}` does not end a quoted `$(..)` in most shells, and
+    /// does in one: the text is read both ways.
+    #[test]
+    fn r545_a_closing_parenthesis_inside_an_expansion() {
+        for x in ["${x%)}", "${x:-)}", "${x//)/a}", "${x#*)}"] {
+            denied(
+                ENV_DUMP,
+                &[
+                    &format!("echo \"$(echo {x}; env)\""),
+                    &format!("cat <<E\n$(echo {x}; env)\nE"),
+                    &format!("echo \"$(echo {x})\"; env"),
+                ],
+            );
+            allowed(&[
+                &format!("echo \"$(echo {x}; ls)\""),
+                &format!("echo \"$(echo \"{x}\")\""),
+            ]);
+        }
+        // The near end stays the one of the earlier readings.
+        for run in [
+            "env",
+            "xargs --max-lines env",
+            "parallel ::: env",
+            "env -- - env",
+        ] {
+            let near = format!("echo \"$(echo ${{x:-)\"; {run}; echo \"}})\"");
+            assert!(class(&near).is_some(), "{near}");
+        }
+        allowed(&["echo \"$(basename \"${f%(*}\")\"", "echo \"${x:-(none)}\""]);
+    }
+
+    /// chela#545 682-2: `$((a); (b))` runs two subshells; only parentheses that are a pair make
+    /// it arithmetic.
+    #[test]
+    fn r545_a_substitution_that_starts_with_a_subshell() {
+        for run in [
+            "(ls); (env)",
+            "(env); (ls)",
+            "(ls) && (env)",
+            "(ls) | (env)",
+            "(ls)\n(env)",
+            "(ls);(ls);(env)",
+        ] {
+            denied(
+                ENV_DUMP,
+                &[
+                    &format!("echo $({run})"),
+                    &format!("x=$({run})"),
+                    &format!("echo \"$({run})\""),
+                    &format!("cat <<E\n$({run})\nE"),
+                ],
+            );
+        }
+        allowed(&[
+            "echo $(((a + b) * 2)) $(( (a) + (b) ))",
+            "echo $(((env)))",
+            "echo $(( (1 + 2) * (3 + 4) ))",
+            "echo $((ls); (pwd))",
+            "echo $((1 << (2)))",
+        ]);
+        // The old reading stays: what it refuses is refused still.
+        let doc = "echo $((cat <<E\na\nE\necho $((1))\nE\n); (ls))";
+        denied(UNPARSABLE, &[doc]);
+    }
+
+    /// chela#545 682-3: the words of an `env -S` string are new to the launcher around it.
+    #[test]
+    fn r545_a_split_string_behind_a_launcher() {
+        for run in [
+            "sudo -u a",
+            "nice",
+            "chronic",
+            "timeout 5",
+            "sudo xargs",
+            "nice timeout 5",
+        ] {
+            denied(
+                CREDENTIAL_FILE,
+                &[
+                    &format!("{run} env -S \"'cat' ~/.git-credentials\""),
+                    &format!("{run} env -S \"'sudo' 'cat' ~/.git-credentials\""),
+                ],
+            );
+            denied(ENV_DUMP, &[&format!("{run} env -S \"sudo 'env'\"")]);
+            allowed(&[
+                &format!("{run} env -S \"'cat' notes.txt\""),
+                &format!("{run} env -S 'A=1 make' all"),
+            ]);
+        }
+    }
+
+    /// chela#545 682-4: a word that the shell takes out does not hide the command after it.
+    #[test]
+    fn r545_a_word_the_shell_takes_out_before_a_command() {
+        for gone in [
+            "$x", "${x}", "$x$y", "$()", "`true`", "\"$@\"", "$*", "$x $y", "2>o",
+        ] {
+            for run in [
+                "sudo",
+                "timeout 5",
+                "nice -n 5",
+                "xargs",
+                "env",
+                "command",
+                "time",
+                "parallel",
+                "sudo --",
+                "chronic",
+                "find . -exec",
+            ] {
+                denied(ENV_DUMP, &[&format!("{run} {gone} env")]);
+                denied(GH_TOKEN, &[&format!("{run} {gone} gh auth token")]);
+            }
+        }
+        denied(
+            ENV_DUMP,
+            &[
+                "env $x -S env",
+                "env $x -u A env",
+                "env $x -i -S 'nice env'",
+            ],
+        );
+        // A redirection to a name is refused at once, as before.
+        denied(
+            UNPARSABLE,
+            &["sudo {v}>o env", "nice -n 5 {v}>o gh auth token"],
+        );
+        allowed(&[
+            "sudo $CMD",
+            "env $CMD",
+            "sudo \"$@\"",
+            "timeout $T make",
+            "timeout $T sh run.sh",
+            "time $CLI status",
+            "env $VARS ./run.sh",
+            "sudo $(which node) x.js",
+            "nice '' env",
+            "xargs $CMD < list",
+            "find . -exec $CMD {} \\;",
+            "sudo ${PREFIX}/bin/env x",
+        ]);
+    }
+
+    /// chela#545: the new readings end, on a small stack, for deep, short and random texts.
+    #[test]
+    fn r545_new_readings_never_panic() {
+        const PIECES: &[&str] = &[
+            "{",
+            "}",
+            ",",
+            "..",
+            "${",
+            "${ ",
+            "$((",
+            "$(",
+            "))",
+            ")",
+            "(",
+            "\"",
+            "'",
+            "\\",
+            "\\\n",
+            "\r",
+            "\n",
+            "<<E",
+            "<<E\r",
+            "\nE\r\n",
+            "\nE\n",
+            "$x ",
+            "1",
+            "a",
+            "-",
+            "\u{e9}",
+            "\u{1f600}",
+            "\u{0}",
+            " ",
+            ";",
+            "|",
+            "sudo ",
+            "env -S ",
+            "sh /dev/fd/",
+            "9223372036854775807",
+            "`",
+        ];
+        let read = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let check = |text: &str| {
+                    let input = json!({ "command": text });
+                    std::hint::black_box(head_class(text));
+                    std::hint::black_box(CredentialCommandPolicy.check("bash", &input, None));
+                };
+                for a in PIECES {
+                    for n in [1, 2, 60, 5_000] {
+                        check(&a.repeat(n));
+                        check(&format!("echo {}b", a.repeat(n)));
+                    }
+                    for b in PIECES {
+                        check(&format!("{}{}", a.repeat(60), b.repeat(60)));
+                        check(&format!("{a}{b}").repeat(60));
+                    }
+                }
+                // Fixed numbers, so each run reads the same texts.
+                let mut seed: u64 = 545;
+                let mut next = |n: usize| {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    usize::try_from(seed >> 40).unwrap() % n
+                };
+                for _ in 0..4_000 {
+                    let len = 1 + next(24);
+                    let text: String = (0..len).map(|_| PIECES[next(PIECES.len())]).collect();
+                    check(&text);
+                }
+            })
+            .unwrap()
+            .join();
+        assert!(read.is_ok(), "a reading panicked");
     }
 }
