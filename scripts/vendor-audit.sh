@@ -654,11 +654,13 @@ ok "patches: $(printf '%s\n' "$modified_dests" | grep -c .) modified files each 
 # letter case only on a disk that folds case, is gone.
 # Any other entry has to stay: a `removed:<path>`, a path that was gone before, a token that is not a
 # plain path (old rows hold some). Editing the text of a row counts as deleting it: the log is
-# append-only. A dated row of PATCHES.md inside an HTML comment or a code fence is refused: nobody sees it
-# in the rendered log. Limits: a file moved with more than half of it rewritten is not seen as a rename
-# (a MODIFIED destination still needs its own dated entry, above), nor is a move onto a path of the base
-# whose old content was small or similar; other HTML that hides text is not looked for; and only dated
-# rows are compared: the verdict table and the MANIFEST have their own checks.
+# append-only. A dated row of PATCHES.md inside a code fence, or an HTML comment that starts its line, is
+# refused: nobody sees it in the rendered log. Limits: a comment that opens later in a line, or in a
+# list or a quote, is not seen (telling it from a code span takes a Markdown parser); a file moved with
+# more than half of it rewritten is not seen as a rename (a MODIFIED destination still needs its own
+# dated entry, above), nor is a move onto a path of the base whose old content was small or similar;
+# other HTML that hides text is not looked for; and only dated rows are compared: the verdict table and
+# the MANIFEST have their own checks.
 #
 # False reds, and the edit that passes. All of them keep the record, so none hides a removal:
 #   - a file is deleted and a similar one is added or rewritten, so git reports a rename: name both, the
@@ -713,6 +715,7 @@ base_rows() { # the rows of PATCHES.md and of every fragment at R_BASE; fails if
   done <<<"$names"
 }
 hidden_rows() { # stdin: PATCHES.md; prints the line number of every dated row in a code fence or an HTML comment
+  # A comment is one that starts its line (an HTML block). A row starts with `|`, so text in it opens none.
   # `env`, not a bash assignment: a Homebrew bash can crash when a subshell sets the locale.
   env LC_ALL=C awk '
     { l = $0; sub(/\r$/, "", l) }
@@ -724,7 +727,7 @@ hidden_rows() { # stdin: PATCHES.md; prints the line number of every dated row i
       if (fence) { if (c == mark && n >= fence && r ~ /^[ \t]*$/) fence = 0; next }
       if (n >= 3 && !(c == "`" && index(r, "`"))) { fence = n; mark = c; next }
     }
-    {
+    comment || s ~ /^<!--/ {
       while (1) {
         if (comment) { if (!(i = index(l, "-->"))) break; l = substr(l, i + 3); comment = 0 }
         if (!(i = index(l, "<!--"))) break
@@ -736,14 +739,14 @@ record_count() { # $1 = entries, $2 = path, $3 = date | change | why |: how many
   grep -cxF -e "$2"$'\t'"$3" -e "removed:$2"$'\t'"$3" <<<"$1"
 }
 check_records() {
-  local rows base head renames deleted missing tok rest path new news n at_base
+  local rows base head renames deleted missing tok rest path file new news n at_base
   rows=$(base_rows 2>/dev/null) || { fail "records: cannot read $PATCHES and $PATCHES_DIR/ at the base $R_BASE"; return; }
   base=$(record_entries <<<"$rows" | LC_ALL=C sort)
   [ -n "$base" ] || { fail "records: the base $R_BASE holds no dated row, so nothing can be compared"; return; }
   head=$(record_entries <<<"$PATCHES_LOG"$'\n'"$PATCHES_FRAG_ROWS" | LC_ALL=C sort)
   # Twice: -B also sees a move onto a path that existed, but may pair a plain rename differently.
-  renames=$(git diff --no-ext-diff -M -l0 --diff-filter=R --name-status "$R_BASE" -- \
-    && git diff --no-ext-diff -B -M -l0 --diff-filter=R --name-status "$R_BASE" --) \
+  renames=$(git -c core.quotePath=false diff --no-ext-diff -M -l0 --diff-filter=R --name-status "$R_BASE" -- \
+    && git -c core.quotePath=false diff --no-ext-diff -B -M -l0 --diff-filter=R --name-status "$R_BASE" --) \
     && deleted=$(git -c core.quotePath=false diff --no-ext-diff --no-renames --diff-filter=D --name-only "$R_BASE" --) \
     || { fail "records: git cannot compare this tree with the base $R_BASE"; return; }
   missing=$(LC_ALL=C comm -23 <(printf '%s\n' "$base") <(printf '%s\n' "$head")) \
@@ -755,15 +758,19 @@ check_records() {
     # The same record with `removed:` taken off. Counted, so one entry cannot stand in for two.
     if [ "$path" != "$tok" ] && [ "$(record_count "$head" "$path" "$rest")" -ge "$(record_count "$base" "$path" "$rest")" ]; then continue; fi
     if [[ "$path" =~ ^[A-Za-z0-9_.][A-Za-z0-9_./-]*$ ]]; then
-      at_base=$(git ls-tree --name-only "$R_BASE" -- "$path") || { fail "records: git cannot look up $path at the base $R_BASE"; continue; }
-      if [ -z "$at_base" ] && [ "$path" = "$tok" ] && [ ! -e "$path" ] && [ ! -L "$path" ]; then
+      file=${path%/} # a directory may be written with a slash
+      at_base=$(git ls-tree --name-only "$R_BASE" -- "$file") || { fail "records: git cannot look up $path at the base $R_BASE"; continue; }
+      # git normalises the path (`..`, `//`); the disk and the rename list below take it as written.
+      [ "$at_base" = "$file" ] || at_base=""
+      if [ -z "$at_base" ] && [ "$path" = "$tok" ] && [ ! -e "$file" ] && [ ! -L "$file" ]; then
         if [ "$(record_count "$head" "$path" "$rest")" -ge "$(record_count "$base" "$path" "$rest")" ]; then continue; fi
         fail "a dated record of the base is gone or was edited, and its file was already gone (the one edit accepted is removed:$path with the same date, change and reason): $tok: ${rest:0:90}"
         continue
       fi
-      if [ -n "$at_base" ] && { { [ ! -e "$path" ] && [ ! -L "$path" ]; } || grep -qxF -- "$path" <<<"$deleted"; }; then
+      if [ -n "$at_base" ] && { { [ ! -e "$file" ] && [ ! -L "$file" ]; } || grep -qxF -- "$file" <<<"$deleted"; }; then
         # The new path of a file; for a directory, one line per new directory (or new path of a file in it).
-        news=$(awk -F'\t' -v p="$path" '
+        news=$(awk -F'\t' -v p="$file" '
+          { sub(/^"/, "", $2); sub(/^"/, "", $3) } # git quotes a name with a quote or a control character in it
           $2 == p { print $3; exit }
           index($2, p "/") == 1 {
             tail = substr($2, length(p) + 1); at = length($3) - length(tail)
@@ -771,9 +778,9 @@ check_records() {
           }' <<<"$renames")
         [ -n "$news" ] || continue
         while IFS= read -r new; do
-          if grep -qxF -- "$new"$'\t'"$rest" <<<"$head"; then continue 2; fi
+          if grep -qxF -e "$new"$'\t'"$rest" -e "$new/"$'\t'"$rest" <<<"$head"; then continue 2; fi
         done <<<"$news"
-        fail "a dated record is gone, but its file was only renamed: $path is now ${news%%$'\n'*} (keep the row, or name the new path in it): ${rest:0:90}"
+        fail "a dated record is gone, but its file was only renamed: $file is now ${news%%$'\n'*} (keep the row, or name the new path in it): ${rest:0:90}"
         continue
       fi
     fi

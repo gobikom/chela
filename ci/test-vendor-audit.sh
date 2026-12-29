@@ -1166,16 +1166,26 @@ rb_wrap() { # $1 = line above, $2 = line below, $3 = text of the row: PATCHES.md
   mv "$RB_TREE/P.new" "$RB_TREE/PATCHES.md"
 }
 rb_wrap '<!--' '-->' 'rb legacy';                    rb_case "a row in an HTML comment" "$RB_HID"
-rb_wrap 'x <!-- a --> <!-- b' 'c -->' 'rb legacy';   rb_case "a row in the second comment of a line" "$RB_HID"
+rb_wrap ' <!-- a --> <!-- b' 'c -->' 'rb legacy';   rb_case "a row in the second comment of a line" "$RB_HID"
 rb_wrap '```text' '```' 'rb legacy';                 rb_case "a row in a code fence" "$RB_HID"
 rb_wrap '  ~~~~' '~~~~' 'rb legacy';                 rb_case "a row in a tilde fence" "$RB_HID"
-printf '%s\n' '````' '```' '~~~~' '```` x' "$RB_OLD" '````' >> "$RB_TREE/PATCHES.md"
-rb_case "a row after lines that do not close its fence" "$RB_HID"
-printf '%s\n' '<!-- a -->' '```' '<!--' '```' '`<!-- b -->`' '```a``` b' '<!--' '```' '-->' "$RB_OLD" >> "$RB_TREE/PATCHES.md"
+# One fixture per rule, the row right after the line that must not close (or open) anything: a second such
+# line would undo the effect of the first and hide a loosened rule.
+printf '%s\n' '````' '```' "$RB_OLD" '````' >> "$RB_TREE/PATCHES.md";   rb_case "a row after a shorter line in its fence" "$RB_HID"
+printf '%s\n' '```' '~~~' "$RB_OLD" '```' >> "$RB_TREE/PATCHES.md";     rb_case "a row after a line of the other mark in its fence" "$RB_HID"
+printf '%s\n' '```' '``` x' "$RB_OLD" '```' >> "$RB_TREE/PATCHES.md";   rb_case "a row after a line with text in its fence" "$RB_HID"
+printf '%s\n' 'x `<!--` y' '' '```' '-->' "$RB_OLD" '```' >> "$RB_TREE/PATCHES.md"
+rb_case "a row in a fence after a comment opener in a code span" "$RB_HID"
+printf '%s\n' '<!-- a -->' "$RB_OLD" '```' '<!--' '```' "$RB_OLD" '```a``` b' "$RB_OLD" '``' "$RB_OLD" '<!--' '```' '-->' "$RB_OLD" >> "$RB_TREE/PATCHES.md"
 rb_case "a row after closed comments and fences" ok
+printf '%s\n' '| 2026-01-04 | a note | strips `<!--` | rb why |' "$RB_OLD" >> "$RB_TREE/PATCHES.md"
+rb_case "a row after one that mentions a comment opener" ok
 # A directory token follows a rename of the directory as a file token follows its file.
 mkdir "$RB_TREE/docs/rb-dir"; seq 7000 7060 > "$RB_TREE/docs/rb-dir/one.txt"; seq 8000 8060 > "$RB_TREE/docs/rb-dir/two.txt"
-printf '%s\n' "| 2026-01-07 | docs/rb-dir | rb folder | rb why |" >> "$RB_TREE/PATCHES.md"
+RB_TH=$(printf '\340\271\204'); mkdir "$RB_TREE/docs/rb-sl" "$RB_TREE/docs/rb-th"
+seq 9000 9060 > "$RB_TREE/docs/rb-sl/s.txt"; seq 9500 9560 > "$RB_TREE/docs/rb-th/$RB_TH.txt"; seq 9700 9760 > "$RB_TREE/docs/rb-th/a\"b.txt"
+printf '%s\n' "| 2026-01-07 | docs/rb-dir | rb folder | rb why |" "| 2026-01-07 | docs/rb-sl/ | rb slash dir | rb why |" \
+  "| 2026-01-07 | docs/rb-th | rb quoted dir | rb why |" >> "$RB_TREE/PATCHES.md"
 rb_git add -f -A; rb_git commit -q -m dir; rb_git update-ref refs/remotes/origin/main HEAD; RB_DIR=$(rb_git rev-parse HEAD)
 rb_dir() { rb_git reset -q --hard "$RB_DIR"; }
 rb_git mv docs/rb-dir docs/rb-moved; rb_drop 'rb folder'
@@ -1187,6 +1197,16 @@ rb_dir; rb_git mv docs/rb-dir/one.txt docs/other-name.txt; rb_git rm -q docs/rb-
 rb_case "a row that names the one file kept from a deleted directory" ok
 rb_dir; rb_git rm -q -r docs/rb-dir; rb_drop 'rb folder'
 rb_case "a row deleted with its directory" ok
+rb_dir; rb_git mv docs/rb-sl docs/rb-moved; rb_drop 'rb slash dir'
+rb_case "a row with a trailing slash that drops a renamed directory" "its file was only renamed: docs/rb-sl is now docs/rb-moved ("
+rb_dir; rb_git mv docs/rb-sl docs/rb-moved; sed_i 's/docs\/rb-sl/docs\/rb-moved/' "$RB_TREE/PATCHES.md"
+rb_case "a row with a trailing slash that names the new directory" ok
+rb_dir; rb_git rm -q -r docs/rb-sl; rb_drop 'rb slash dir'
+rb_case "a row with a trailing slash deleted with its directory" ok
+rb_dir; rb_git rm -q "docs/rb-th/a\"b.txt"; rb_git mv docs/rb-th docs/rb-moved; rb_drop 'rb quoted dir'
+rb_case "a row that drops a renamed directory of non-ASCII names" "its file was only renamed: docs/rb-th is now docs/rb-moved ("
+rb_dir; rb_git rm -q "docs/rb-th/$RB_TH.txt"; rb_git mv docs/rb-th docs/rb-moved; rb_drop 'rb quoted dir'
+rb_case "a row that drops a renamed directory of names git quotes" "its file was only renamed: docs/rb-th is now docs/rb-moved ("
 # #545 668-1: two changes crossed. The base names RB_A, which another change deleted: main is red, and
 # the one accepted edit is `removed:` with the same date, change and reason.
 rb_git rm -q "$RB_A"; rb_git commit -q -m crossed; rb_git update-ref refs/remotes/origin/main HEAD; RB_CROSS=$(rb_git rev-parse HEAD)
@@ -1213,13 +1233,18 @@ rb_git update-ref refs/remotes/origin/main "$RB_BASE"
 # last row names a file whose name git quotes, so a rename of it cannot be looked up.
 RB_Q='docs/rb"q.txt'; seq 200 260 > "$RB_TREE/$RB_Q"; cp "$RB_TREE/$RB_A" "$RB_TREE/docs/rb-0.txt"
 printf '%s\n' "| 2026-01-06 | removed:docs/rb-d.txt | rb back | rb why |" "| 2026-01-06 | docs/rb-never.txt | rb never | rb why |" \
-  "| 2026-01-06 | rb-word | rb word | rb why |" "| 2026-01-06 | $RB_Q | rb quote | rb why |" >> "$RB_TREE/PATCHES.md"
+  "| 2026-01-06 | rb-word | rb word | rb why |" "| 2026-01-06 | $RB_Q | rb quote | rb why |" \
+  "| 2026-01-06 | docs/x/../rb-b.txt | rb dots | rb why |" "| 2026-01-06 | docs//rb-b.txt | rb double | rb why |" >> "$RB_TREE/PATCHES.md"
 rb_git add -f -A; rb_git commit -q -m removed; rb_git update-ref refs/remotes/origin/main HEAD
 RB_ABSENT=$(rb_git rev-parse HEAD)
 rb_absent() { rb_git reset -q --hard "$RB_ABSENT"; }
 rb_drop 'rb back';                                   rb_case "a deleted removed: row" "$RB_GONE"
 rb_absent; rb_drop 'rb never';                       rb_case "a deleted row whose path the base did not have" "$RB_GONE"
 rb_absent; rb_drop 'rb word';                        rb_case "a deleted row whose root file the base did not have" "$RB_GONE"
+# git finds a file under another spelling of its path; the disk and the rename list do not.
+rb_absent; rb_drop 'rb dots';                        rb_case "a deleted row that spells its file with .." "$RB_GONE"
+rb_absent; rb_git mv "$RB_B" docs/rb-e.txt; rb_drop 'rb double'; sed_i 's/docs\/rb-b/docs\/rb-e/' "$RB_FRAG"
+rb_case "a deleted row that spells its renamed file with //" "$RB_GONE, and its file was already gone (the one edit accepted is removed:docs//rb-b.txt with"
 rb_absent; rb_git mv "$RB_Q" docs/rb-e.txt; rb_drop 'rb quote'
 rb_case "a deleted row whose file has a quoted name and was renamed" "$RB_GONE"
 rb_absent; rb_git mv "$RB_A" docs/rb-c.txt; seq 5000 5300 > "$RB_TREE/docs/rb-0.txt"; rb_drop 'rb legacy'; printf '%s\n' "$RB_ONLY_B" > "$RB_FRAG"
