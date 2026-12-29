@@ -122,13 +122,17 @@ USAGE:
     chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat] [--expect-request ID [--expect-sha SHA256] [--expect-point POINT]]  # approve a gate-blocked task (re-queues it); --expect-* refuse when the request is not the one named
     chela tasks deny <id> [--reason TEXT] [--actor NAME] [--all-cwd]  # deny a gate-blocked task (re-queues it)
     chela tasks cancel <id> [--reason TEXT] [--actor NAME] [--force] [--all-cwd]  # cancel a stuck task (live lease needs --force)
-    chela orchestrate --batch FILE [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--no-commands] [--mail-to SESSION_ID] [--quiet]
-    chela orchestrate --issues N,N --repo OWNER/NAME --batch-id ID --gh-bin ABS [--agent NAME] [--allow-external-author] [--worker ...] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--no-commands] [--mail-to SESSION_ID] [--quiet]
+    chela orchestrate --batch FILE [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--no-commands] [--sandbox PRESET] [--mail-to SESSION_ID] [--quiet]
+    chela orchestrate --issues N,N --repo OWNER/NAME --batch-id ID --gh-bin ABS [--agent NAME] [--allow-external-author] [--worker ...] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--no-commands] [--sandbox PRESET] [--mail-to SESSION_ID] [--quiet]
     chela orchestrate --report BATCH_ID [--json]
         --no-commands: this run's jobs get no tool that runs a command or drives another
         session (no bash, monitor_*, agent_*, ping_reply or MCP tools) and no configured
         verify commands. In-process worker only. Per run: pass it again to resume. Your
         hooks and MCP servers still run.
+        --sandbox read-only|workspace-write|danger-full-access: the sandbox level of every
+        job. The batch keeps it: a resume needs no flag and cannot loosen it. A stricter
+        `sandbox.preset` wins. The batch does not start when the sandbox cannot. In-process
+        worker only.
     chela supervisor run [--cwd DIR] [--queue NAME] [--worker in-process|exec-claude] [--claude-bin <abs path>] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS] [--nudge-after-secs S --nudge-max N] [--mail-to SESSION_ID]
                           # fail-closed child ceiling: no MCP-discovered tools, no msg_send
                           # exec-claude runs claude -p unconfined with AllowAll, regardless of startup policy; chela gates dispatch and accept only (I6). Refuses foreign budget/run caps and confinement.
@@ -2978,6 +2982,7 @@ fn run_doctor(json: bool) -> i32 {
             "approval_channel": {"available": refused.is_none(), "reason": refused},
             "allow_set_model": cfg!(unix),
             "orchestrate_no_commands": true,
+            "orchestrate_sandbox": true,
         }));
         return if written == 0 {
             i32::from(!ready)
@@ -5130,15 +5135,24 @@ fn base_policy_chain(
 /// chela#43 P4-w: the `chela supervisor run` context, built from the config-resolved
 /// defaults of a plain `chela -p` (no flags) through the shared startup resolution and
 /// [`build_subagent_context`]. Returns the context and the `SessionStore::default_path()`
-/// store whose ledger the supervisor drives.
+/// store whose ledger the supervisor drives, plus the resolved sandbox level to keep (if asked).
 #[rustfmt::skip] // compact: chela crate LOC budget
 fn supervisor_subagent_context(
     cwd: &std::path::Path,
     secret_redactor: &chela_context::redactor::SecretRedactor,
-) -> Result<(chela_tools::subagent::SubagentContext, SessionStore), String> {
-    let options = supervisor_default_options();
+    asked: Option<SandboxPreset>,
+) -> Result<(chela_tools::subagent::SubagentContext, SessionStore, Option<SandboxPreset>), String> {
+    let mut options = supervisor_default_options();
     let config = chela_kernel::ChelaConfig::load().map_err(|error| format!("config: {error}"))?;
-    let policy_choice = resolve_startup_policy(options.policy).policy_choice;
+    let startup = resolve_startup_policy(options.policy);
+    let policy_choice = startup.policy_choice;
+    // chela#652: an asked level never loosens the config's, and starts nothing it cannot hold.
+    if let Some(level) = batch_lock::strictest(asked, config.sandbox_preset()).filter(|_| asked.is_some()) {
+        options.sandbox_preset = Some(level);
+        supervisor_sandbox_ready(cwd, &config, startup, level)?;
+        let why = if asked == Some(level) { "" } else { " (from the config, stricter than the level asked)" };
+        eprintln!("[chela] orchestrate: every job runs with --sandbox {}{why}", level.as_str());
+    }
     let ResolvedSandbox { gh: sandbox_gh, tmux: sandbox_tmux } = resolve_sandbox(&options, &config).map_err(|(code, error)| format!("{code}: {error}"))?;
     let legacy = LegacyRoots::Exclude;
     let ResolvedConfinement { confinement, .. } = resolve_startup_confinement(&options, &config, legacy, secret_redactor)?;
@@ -5156,7 +5170,59 @@ fn supervisor_subagent_context(
     let background = Arc::new(chela_tools::subagent::Background::with_limits(max, queue));
     let (parent_agent_id, _) = chela_kernel::agent_config();
     let ctx = build_subagent_context(&options, &config, &allowed, policy_choice, &confinement, legacy, &sandbox_gh, &sandbox_tmux, approval_tools, Some(&store), subagent_budget.as_ref(), std::env::current_exe(), model, parent_agent_id, agent_registry, &emitter, None, secret_redactor, None, background, None).map_err(|error| error.to_string())?;
-    Ok((ctx, store))
+    Ok((ctx, store, options.sandbox_preset))
+}
+
+/// chela#652: the check a chat makes at startup, before a batch with a sandbox level records or
+/// starts anything: `Err` when a job could not be confined, in fixed words that name no path.
+fn supervisor_sandbox_ready(
+    cwd: &Path,
+    config: &chela_kernel::ChelaConfig,
+    startup: StartupPolicy,
+    level: SandboxPreset,
+) -> Result<(), String> {
+    if !level.restricts_filesystem() {
+        return Ok(());
+    }
+    let secrets = chela_kernel::secrets::load_secrets(None).ok();
+    let under = |paths: &[std::path::PathBuf]| paths.iter().map(|path| cwd.join(path)).collect();
+    let (dirs, sources) = secrets.as_ref().map_or_else(Default::default, |s| {
+        (under(&s.secret_dirs), under(&s.source_paths))
+    });
+    let ctx = build_policy_context(
+        cwd,
+        startup.credential_paths,
+        startup.has_credentials,
+        None,
+        dirs,
+        sources,
+    );
+    let state = match secrets {
+        Some(_) => SecretsState::Known,
+        None => SecretsState::Unknown,
+    };
+    let status = chela_tools::bash::preset_sandbox_status(cwd, Some(level));
+    let (active, note) = preset_confinement_active(
+        &ctx,
+        &cwd.join(config.home()),
+        Some(cwd),
+        std::env::var_os("HOME").as_deref().map(Path::new),
+        state,
+        Some(level),
+        &status,
+    );
+    if active {
+        return Ok(());
+    }
+    let why = match &note {
+        Some(Event::Error { message, .. }) => sandbox_reason_words(message),
+        _ => None,
+    };
+    Err(format!(
+        "the {} sandbox cannot start: {}; nothing was started",
+        level.as_str(),
+        why.unwrap_or("the reason is not known")
+    ))
 }
 
 /// chela#43 P4-c3 / #196: the dedicated ceiling for `chela supervisor run --worker
@@ -5722,23 +5788,23 @@ fn sandbox_preset(o: &CommonOptions, config: &chela_kernel::ChelaConfig) -> Opti
     o.sandbox_preset.or(config.sandbox_preset()).or(o.sandbox_default.get())
 }
 
-/// chela#465: `workspace-write` for a terminal chat (the plain REPL with a terminal on stdin and
-/// stdout and text output, or a chela-tui child: `CHELA_TERMINAL_CHAT=1`; no framed input, not
-/// unattended) with credentials and no `--sandbox`, `--policy`, `sandbox.preset`, gh token file
-/// (its read fails per call) or tmux socket (it runs host commands). Like a config preset:
-/// `/orchestrate` stays on. `grants` are the resolved flag-or-config grants.
+/// `workspace-write` for a terminal chat with credentials, or a framed approval chat with the
+/// terminal marker (even without credentials). A preset, policy, gh token file or tmux socket
+/// wins over the default. Like a config preset, this leaves `/orchestrate` on.
 #[rustfmt::skip] // compact: chela crate LOC budget
 fn default_sandbox(o: &CommonOptions, interactive: bool, ttys: bool, marker: Option<&str>, has_credentials: bool, config: Option<SandboxPreset>, grants: (&SandboxGh, &SandboxTmux)) -> Option<SandboxPreset> {
     let terminal = ttys && o.output_format == OutputFormat::Text;
-    let chat = interactive && o.input_format.is_none() && o.unattended_idle_min.is_none() && (terminal || marker == Some("1"));
+    let framed_chat = o.approval_channel && o.input_format.is_some() && marker == Some("1");
+    let chat = interactive && o.unattended_idle_min.is_none()
+        && (framed_chat || (has_credentials && o.input_format.is_none() && (terminal || marker == Some("1"))));
     let chosen = o.sandbox_preset.or(config).is_some() || o.policy.is_some() || grants.0.token_file.is_some() || grants.1.socket.is_some();
-    (chat && has_credentials && !chosen).then_some(SandboxPreset::WorkspaceWrite)
+    (chat && !chosen).then_some(SandboxPreset::WorkspaceWrite)
 }
 
 /// chela#545: a chat that goes without the default sandbox only for want of a credential.
 #[rustfmt::skip] // compact: chela crate LOC budget
 fn unconfined_chat(o: &CommonOptions, interactive: bool, ttys: bool, marker: Option<&str>, has_credentials: bool, config: Option<SandboxPreset>, grants: (&SandboxGh, &SandboxTmux)) -> bool {
-    !has_credentials && default_sandbox(o, interactive, ttys, marker, true, config, grants).is_some()
+    !o.approval_channel && !has_credentials && default_sandbox(o, interactive, ttys, marker, true, config, grants).is_some()
 }
 
 /// chela#545: that chat's start-up line; `can_start` is whether `workspace-write` confines here.
@@ -5867,11 +5933,11 @@ fn bash_remedy(approval_channel: bool, lifted: bool, asked: bool, note: Option<&
     let note = note.filter(|note| !note.is_empty());
     match (approval_channel, asked, note.and_then(sandbox_reason_words)) {
         (true, true, _) => (inactive, note.map(str::to_string)),
-        (true, false, _) => ("Start with --sandbox <preset> to make bash approvable".into(), None),
+        // A chat default that could not confine already has a reason.
+        (_, false, Some(words)) => ("Could not start the sandbox".into(), Some(words.to_string())),
+        (true, false, None) => ("Start with --sandbox <preset> to make bash approvable".into(), None),
         (false, true, None) if note.is_none() => (format!("{inactive}: use {ww} or read-only to {to}"), None),
         (false, true, words) => (inactive, words.map(str::to_string)),
-        // chela#465: only a dropped chat default has a note it did not request.
-        (false, false, Some(words)) => ("Could not start the sandbox".into(), Some(words.to_string())),
         (false, false, None) => (format!("Start with {ww} to {on}"), None),
     }
 }
@@ -7276,8 +7342,9 @@ fn build_runtime_with_emitter(
         &sandbox_status,
     );
     policy_context.confinement_active = confinement_active;
-    // chela#465: a default that cannot confine is dropped (today's run); its reason goes to the notice.
-    let dropped = warning.take_if(|_| default.is_some() && !confinement_active);
+    // Keep the preset for approval chats so a failed probe cannot allow unconfined commands.
+    let dropped =
+        warning.take_if(|_| default.is_some() && !confinement_active && !options.approval_channel);
     if dropped.is_some() {
         options.sandbox_default.set(None);
         sandbox_preset = None;
@@ -7294,7 +7361,7 @@ fn build_runtime_with_emitter(
         Some(Event::Error { message, .. }) => Some(message.clone()),
         _ => None,
     };
-    if options.sandbox_default.get().is_some() {
+    if confinement_active && options.sandbox_default.get().is_some() {
         let message = sandbox_default_line(cfg!(target_os = "macos"));
         if options.output_format == OutputFormat::Text {
             elog!("chela: {message}");
@@ -8440,19 +8507,14 @@ fn status_for(ended: chela_kernel::TurnEnd) -> chela_context::WorkerStatus {
     }
 }
 
-/// chela#651: an `agent/` turn never ends in `done` (the external program runs the tool loop, so
-/// the kernel sees an ordinary stop). A stop that left requests for a person reports `Blocked`,
-/// the status the supervisor accepts such requests from; every other ending keeps its own.
-fn held_agent_status(
-    ended: chela_kernel::TurnEnd,
-    status: chela_context::WorkerStatus,
-    is_agent_model: bool,
-    has_requests: bool,
-) -> chela_context::WorkerStatus {
-    if is_agent_model && has_requests && ended == chela_kernel::TurnEnd::AssistantStopped {
-        chela_context::WorkerStatus::Blocked
-    } else {
-        status
+/// chela#651, chela#652: Hold a worker with pending requests after `done` (even with
+/// `success: false`) or an ordinary stop, the only ending the kernel sees for `agent/`.
+/// A run cut short (no room, interrupt, skipped input) is not held.
+/// A stream cut after text arrives here as `AssistantStopped`.
+fn is_held(ended: TurnEnd, has_requests: bool) -> bool {
+    match ended {
+        TurnEnd::Done | TurnEnd::DoneFailed | TurnEnd::AssistantStopped => has_requests,
+        TurnEnd::ContextExhausted | TurnEnd::DuplicateSkipped | TurnEnd::Interrupted => false,
     }
 }
 
@@ -9419,6 +9481,11 @@ fn run_one_shot_with_lifetime(
                 (code, status_for(summary.ended), stop_reason, code.code())
             };
 
+            let requests = runtime.take_irreversible_requests();
+            let held = is_held(summary.ended, !requests.is_empty());
+            let (returned_code, result_exit_code) =
+                held_exit(held, returned_code, result_exit_code);
+
             let (task_usage, task_cost) = usage_ledger.end_task();
             // chela#880: the worker result reports the same task pair the log closes with.
             let worker_cost = cost_summary(task_usage.as_ref(), task_cost);
@@ -9500,13 +9567,19 @@ fn run_one_shot_with_lifetime(
                     prompt: &prompt_for_result,
                     cwd: &cwd_now,
                 });
-                result.irreversible_requests = runtime.take_irreversible_requests();
-                result.status = held_agent_status(
-                    summary.ended,
-                    result.status,
-                    is_agent_model,
-                    !result.irreversible_requests.is_empty(),
-                );
+                result.irreversible_requests = requests;
+                if held {
+                    // The supervisor takes requests from `completed` and `stopped` as they are, not
+                    // from `failed`. An `agent/` stop has reported `blocked` since chela#651.
+                    if is_agent_model || summary.ended == TurnEnd::DoneFailed {
+                        result.status = chela_context::WorkerStatus::Blocked;
+                    }
+                    // A parent refuses an empty summary before the ledger supervisor sees the
+                    // requests. This line is for people; the supervisor reads the requests.
+                    if result.summary.trim().is_empty() {
+                        result.summary = "stopped with a command waiting for approval".to_string();
+                    }
+                }
                 result.chain_depth = chain_depth;
                 if report
                     .as_ref()
@@ -12513,6 +12586,15 @@ fn exit_outcome_for_turn_error(error: &chela_kernel::RuntimeError) -> (ExitCode,
     }
 }
 
+/// A failed `done` that is held is not a failure; an undelivered result still is.
+fn held_exit(held: bool, code: ExitCode, result_code: i32) -> (ExitCode, i32) {
+    if held && code == ExitCode::TaskFailed {
+        (ExitCode::Blocked, ExitCode::Blocked.code())
+    } else {
+        (code, result_code)
+    }
+}
+
 /// chela#1299: the structured class a turn-failure `error` event carries — the exit-outcome
 /// code, and whether re-sending unchanged may succeed (transient or rate limited; a context
 /// overflow needs `/clear` first).
@@ -13650,7 +13732,7 @@ mod tests {
         let _home = EnvVarGuard::set("HOME", dir.path());
         let _chela_home = EnvVarGuard::set("CHELA_HOME", &dir.path().join(".chela"));
         let redactor = chela_context::redactor::SecretRedactor::new(&Default::default());
-        let (ctx, _) = super::supervisor_subagent_context(dir.path(), &redactor).unwrap();
+        let (ctx, _, _) = super::supervisor_subagent_context(dir.path(), &redactor, None).unwrap();
         let rendered = ctx.ceiling.admit(&Request::default()).unwrap().render();
         for key in [TASK_STATE_ROOT_ENV, PING_REPLY_ROOT_ENV] {
             assert!(
@@ -14888,6 +14970,7 @@ mod tests {
                 (true, None, false, None, "Start with --sandbox <preset> to make bash approvable".into()),
                 (false, Some(false), true, Some(raw), inactive.into()),
                 (true, None, true, Some(raw), inactive.into()),
+                (true, None, false, Some(raw), "Could not start the sandbox".into()),
                 (false, Some(false), true, None, format!("{inactive}: use --sandbox workspace-write or read-only")),
                 (false, Some(false), false, Some(raw), "Could not start the sandbox".into()),
                 (false, Some(true), false, None, format!("{ww} run them confined")),
@@ -25640,29 +25723,25 @@ truncated-stream gap"
         assert!(err.unwrap_err().contains("requires -p"));
     }
 
-    /// chela#651: only an ordinary stop on the `agent/` path that left requests is `Blocked`.
     #[test]
-    fn p94_only_a_held_agent_stop_reports_blocked() {
-        use chela_context::WorkerStatus;
-        use chela_kernel::TurnEnd;
-        for ended in [
-            TurnEnd::Done,
-            TurnEnd::AssistantStopped,
-            TurnEnd::DoneFailed,
-            TurnEnd::ContextExhausted,
-            TurnEnd::DuplicateSkipped,
-            TurnEnd::Interrupted,
-        ] {
-            for (agent, requests) in [(true, true), (true, false), (false, true), (false, false)] {
-                let plain = super::status_for(ended);
-                let want = if agent && requests && ended == TurnEnd::AssistantStopped {
-                    WorkerStatus::Blocked
-                } else {
-                    plain.clone()
-                };
-                let got = super::held_agent_status(ended, plain, agent, requests);
-                assert_eq!(got, want, "{ended:?} agent={agent} requests={requests}");
-            }
+    fn p94_held_worker_with_undelivered_result_keeps_internal_failure() {
+        assert_eq!(
+            super::held_exit(true, ExitCode::Internal, ExitCode::Internal.code()),
+            (ExitCode::Internal, ExitCode::Internal.code())
+        );
+    }
+
+    /// chela#651, chela#652: every ending the worker chose is held when requests wait; a run cut
+    /// short is not, and no ending is held without a request.
+    #[test]
+    fn p94_only_a_chosen_ending_with_requests_is_held() {
+        for ended in all_endings() {
+            let chosen = matches!(
+                ended,
+                TurnEnd::Done | TurnEnd::DoneFailed | TurnEnd::AssistantStopped
+            );
+            assert_eq!(super::is_held(ended, true), chosen, "{ended:?}");
+            assert!(!super::is_held(ended, false), "{ended:?}");
         }
     }
 
@@ -28261,6 +28340,61 @@ mod sandbox_default_465 {
             default_sandbox(&attended, true, true, None, true, None, NONE),
             ww
         );
+    }
+
+    /// Pinned framed rows: channel, marker, then the expected default with and without credentials.
+    #[test]
+    #[rustfmt::skip]
+    fn framed_channel_default_table() {
+        let ww = Some(SandboxPreset::WorkspaceWrite);
+        let tmux = SandboxTmux { socket: Some("/run/tmux/s".into()) };
+        for (channel, marker, bare) in [
+            (false, None, [None, None]),
+            (false, Some("0"), [None, None]),
+            (false, Some("1"), [None, None]),
+            (true, None, [None, None]),
+            (true, Some("0"), [None, None]),
+            (true, Some("1"), [ww, ww]),
+        ] {
+            for (flags, config, grants, expected) in [
+                (&[][..], None, NONE, bare),
+                (&["--sandbox", "workspace-write"], None, NONE, [None, None]),
+                (&["--sandbox", "danger-full-access"], None, NONE, [None, None]),
+                (&["--policy", "allow-all"], None, NONE, [None, None]),
+                (&["--policy", "headless"], None, NONE, [None, None]),
+                (&[], ww, NONE, [None, None]),
+                (&[], None, (&GH, &NO_TMUX), [None, None]),
+                (&[], None, (&NO_GH, &tmux), [None, None]),
+            ] {
+                let mut o = opts(flags);
+                o.input_format = Some(InputFormat::StreamJson);
+                o.approval_channel = channel;
+                for (creds, want) in [true, false].into_iter().zip(expected) {
+                    assert_eq!(default_sandbox(&o, true, false, marker, creds, config, grants), want,
+                        "channel {channel} / {marker:?} / credentials {creds} / {flags:?} {config:?} {grants:?}");
+                }
+            }
+        }
+        let mut o = opts(&["--input-format", "stream-json", "--allow-set-model"]);
+        assert_eq!(default_sandbox(&o, true, false, Some("1"), true, None, NONE), None);
+        o.approval_channel = true;
+        assert_eq!(default_sandbox(&o, false, false, Some("1"), true, None, NONE), None);
+        o.unattended_idle_min = Some(10);
+        assert_eq!(default_sandbox(&o, true, false, Some("1"), true, None, NONE), None);
+    }
+
+    #[test]
+    fn channel_chat_never_says_commands_run_unasked() {
+        let o = opts(&["--input-format", "stream-json", "--approval-channel"]);
+        assert!(!unconfined_chat(
+            &o,
+            true,
+            false,
+            Some("1"),
+            false,
+            None,
+            NONE
+        ));
     }
 
     /// chela#545: the same inputs, for the chat that gets no default only for want of a

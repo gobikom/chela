@@ -6,9 +6,9 @@ In a terminal, `chela` with no arguments opens the terminal UI when `chela-tui` 
 
 Here a credential means one of these: a sign-in file from `chela login` (any provider), Claude Code or Codex CLI, or a non-empty `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`. No other key counts, `OPENAI_API_KEY` included (see [Sandbox configuration](sandbox.md#sandbox-configuration) for the files).
 
-With no credential, a run that is given no `--policy` uses `allow-all`: **commands run unasked and, without `--sandbox`, unconfined.** That is the case for a reader who has only set `OPENAI_API_KEY` for the default model. Start with `chela --sandbox workspace-write` to confine them. A chat in this state says so once when it starts; [Sandbox configuration](sandbox.md#sandbox-configuration) says when.
+Without the approval channel, a run with no credential and no `--policy` uses `allow-all`: **commands run unasked and, without `--sandbox`, unconfined.** That is the case for a reader who has only set `OPENAI_API_KEY` for the default model. Start with `chela --sandbox workspace-write` to confine them. A chat in this state says so once when it starts; [Sandbox configuration](sandbox.md#sandbox-configuration) says when.
 
-A chat that finds a credential and is given no `--sandbox`, `--policy`, `sandbox.preset` or other sandbox grant runs its commands under `--sandbox workspace-write` by default and says so once when it starts (see [Sandbox configuration](sandbox.md#sandbox-configuration)).
+A chat that finds a credential and is given no `--sandbox`, `--policy`, `sandbox.preset` or other sandbox grant runs its commands under `--sandbox workspace-write` by default and says so once when it starts (see [Sandbox configuration](sandbox.md#sandbox-configuration)). A framed terminal client using `--approval-channel` and `CHELA_TERMINAL_CHAT=1` gets this default even without a credential.
 
 When a credential is present and no sandbox is active, the policy refuses commands (`bash`) for the whole session. A chat says so once when it starts and names the option that turns them on (`--sandbox workspace-write`), or, when the default sandbox could not start, the reason.
 

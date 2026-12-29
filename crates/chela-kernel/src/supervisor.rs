@@ -1187,11 +1187,12 @@ impl<'a, W: Worker> Supervisor<'a, W> {
                 let observation =
                     Self::budget_observation(active, "end", Some(&result.cost), false);
                 let invalid = validate_irreversible_requests(&mut result);
-                // R1-8: only Completed or Blocked may ask; other statuses keep the
+                // R1-8: a worker that ended its own turn may ask: with `done` (Completed), with
+                // plain text (Stopped, chela#652) or held (Blocked). Other statuses keep the
                 // validated reports in the result without entering the irreversible gate.
                 let pending = if matches!(
                     result.status,
-                    WorkerStatus::Completed | WorkerStatus::Blocked
+                    WorkerStatus::Completed | WorkerStatus::Stopped | WorkerStatus::Blocked
                 ) && (invalid || !result.irreversible_requests.is_empty())
                 {
                     PendingWrite::Reported {
@@ -6720,7 +6721,7 @@ pub(crate) mod tests {
             let saved: serde_json::Value = serde_json::from_str(&row.result_json.unwrap()).unwrap();
             assert_eq!(saved["irreversible_requests"].as_array().unwrap().len(), 1);
             let payloads = gate_payloads(&observer, id);
-            if status == WorkerStatus::Completed {
+            if matches!(status, WorkerStatus::Completed | WorkerStatus::Stopped) {
                 assert_eq!(row.reason.as_deref(), Some("gate_denied:irreversible:no"));
                 assert_eq!(payloads[1]["invalid_irreversible_request"], true);
             } else {
