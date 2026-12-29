@@ -32,11 +32,13 @@ important branches on the server (branch protection) before you use it. A policy
 default off: under it commands stay confined.
 Where that sandbox cannot start (Windows, no user namespaces or no trusted `sandbox-exec`, a
 credential inside the work folder, a secrets config that failed to load), the default is
-dropped: the run is the same as without it, and the startup notice says why
-(`Could not start the sandbox: <reason>`). Like a config preset, the default leaves `/orchestrate`
-on, and sub-agents of the chat get the same preset. `-p`, stream-json without the `chela-tui`
-marker (also on a terminal), framed sessions, `--proactive --unattended`, orchestrate and the
-supervisor never get it.
+dropped in a plain chat: the run is the same as without it, and the startup notice says why
+(`Could not start the sandbox: <reason>`). A framed terminal chat with `--approval-channel` and
+`CHELA_TERMINAL_CHAT=1` gets the default even without credentials and keeps the preset if the
+sandbox cannot start, so commands cannot run unconfined. Like a config preset, the default leaves
+`/orchestrate` on, and sub-agents of the chat get the same preset. `-p`, stream-json without the
+terminal marker (also on a terminal), framed sessions without the channel,
+`--proactive --unattended`, orchestrate and the supervisor never get it.
 Operator verify commands (`verify_commands` and `test_after_edit`) run outside the sandbox,
 even with a confining preset. They receive no provider API keys; `GH_TOKEN`/`GITHUB_TOKEN` are
 passed so a verify command can run `gh`.

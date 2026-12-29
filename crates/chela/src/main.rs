@@ -5788,23 +5788,23 @@ fn sandbox_preset(o: &CommonOptions, config: &chela_kernel::ChelaConfig) -> Opti
     o.sandbox_preset.or(config.sandbox_preset()).or(o.sandbox_default.get())
 }
 
-/// chela#465: `workspace-write` for a terminal chat (the plain REPL with a terminal on stdin and
-/// stdout and text output, or a chela-tui child: `CHELA_TERMINAL_CHAT=1`; no framed input, not
-/// unattended) with credentials and no `--sandbox`, `--policy`, `sandbox.preset`, gh token file
-/// (its read fails per call) or tmux socket (it runs host commands). Like a config preset:
-/// `/orchestrate` stays on. `grants` are the resolved flag-or-config grants.
+/// `workspace-write` for a terminal chat with credentials, or a framed approval chat with the
+/// terminal marker (even without credentials). A preset, policy, gh token file or tmux socket
+/// wins over the default. Like a config preset, this leaves `/orchestrate` on.
 #[rustfmt::skip] // compact: chela crate LOC budget
 fn default_sandbox(o: &CommonOptions, interactive: bool, ttys: bool, marker: Option<&str>, has_credentials: bool, config: Option<SandboxPreset>, grants: (&SandboxGh, &SandboxTmux)) -> Option<SandboxPreset> {
     let terminal = ttys && o.output_format == OutputFormat::Text;
-    let chat = interactive && o.input_format.is_none() && o.unattended_idle_min.is_none() && (terminal || marker == Some("1"));
+    let framed_chat = o.approval_channel && o.input_format.is_some() && marker == Some("1");
+    let chat = interactive && o.unattended_idle_min.is_none()
+        && (framed_chat || (has_credentials && o.input_format.is_none() && (terminal || marker == Some("1"))));
     let chosen = o.sandbox_preset.or(config).is_some() || o.policy.is_some() || grants.0.token_file.is_some() || grants.1.socket.is_some();
-    (chat && has_credentials && !chosen).then_some(SandboxPreset::WorkspaceWrite)
+    (chat && !chosen).then_some(SandboxPreset::WorkspaceWrite)
 }
 
 /// chela#545: a chat that goes without the default sandbox only for want of a credential.
 #[rustfmt::skip] // compact: chela crate LOC budget
 fn unconfined_chat(o: &CommonOptions, interactive: bool, ttys: bool, marker: Option<&str>, has_credentials: bool, config: Option<SandboxPreset>, grants: (&SandboxGh, &SandboxTmux)) -> bool {
-    !has_credentials && default_sandbox(o, interactive, ttys, marker, true, config, grants).is_some()
+    !o.approval_channel && !has_credentials && default_sandbox(o, interactive, ttys, marker, true, config, grants).is_some()
 }
 
 /// chela#545: that chat's start-up line; `can_start` is whether `workspace-write` confines here.
@@ -5933,11 +5933,11 @@ fn bash_remedy(approval_channel: bool, lifted: bool, asked: bool, note: Option<&
     let note = note.filter(|note| !note.is_empty());
     match (approval_channel, asked, note.and_then(sandbox_reason_words)) {
         (true, true, _) => (inactive, note.map(str::to_string)),
-        (true, false, _) => ("Start with --sandbox <preset> to make bash approvable".into(), None),
+        // A chat default that could not confine already has a reason.
+        (_, false, Some(words)) => ("Could not start the sandbox".into(), Some(words.to_string())),
+        (true, false, None) => ("Start with --sandbox <preset> to make bash approvable".into(), None),
         (false, true, None) if note.is_none() => (format!("{inactive}: use {ww} or read-only to {to}"), None),
         (false, true, words) => (inactive, words.map(str::to_string)),
-        // chela#465: only a dropped chat default has a note it did not request.
-        (false, false, Some(words)) => ("Could not start the sandbox".into(), Some(words.to_string())),
         (false, false, None) => (format!("Start with {ww} to {on}"), None),
     }
 }
@@ -7342,8 +7342,9 @@ fn build_runtime_with_emitter(
         &sandbox_status,
     );
     policy_context.confinement_active = confinement_active;
-    // chela#465: a default that cannot confine is dropped (today's run); its reason goes to the notice.
-    let dropped = warning.take_if(|_| default.is_some() && !confinement_active);
+    // Keep the preset for approval chats so a failed probe cannot allow unconfined commands.
+    let dropped =
+        warning.take_if(|_| default.is_some() && !confinement_active && !options.approval_channel);
     if dropped.is_some() {
         options.sandbox_default.set(None);
         sandbox_preset = None;
@@ -7360,7 +7361,7 @@ fn build_runtime_with_emitter(
         Some(Event::Error { message, .. }) => Some(message.clone()),
         _ => None,
     };
-    if options.sandbox_default.get().is_some() {
+    if confinement_active && options.sandbox_default.get().is_some() {
         let message = sandbox_default_line(cfg!(target_os = "macos"));
         if options.output_format == OutputFormat::Text {
             elog!("chela: {message}");
@@ -14969,6 +14970,7 @@ mod tests {
                 (true, None, false, None, "Start with --sandbox <preset> to make bash approvable".into()),
                 (false, Some(false), true, Some(raw), inactive.into()),
                 (true, None, true, Some(raw), inactive.into()),
+                (true, None, false, Some(raw), "Could not start the sandbox".into()),
                 (false, Some(false), true, None, format!("{inactive}: use --sandbox workspace-write or read-only")),
                 (false, Some(false), false, Some(raw), "Could not start the sandbox".into()),
                 (false, Some(true), false, None, format!("{ww} run them confined")),
@@ -28338,6 +28340,61 @@ mod sandbox_default_465 {
             default_sandbox(&attended, true, true, None, true, None, NONE),
             ww
         );
+    }
+
+    /// Pinned framed rows: channel, marker, then the expected default with and without credentials.
+    #[test]
+    #[rustfmt::skip]
+    fn framed_channel_default_table() {
+        let ww = Some(SandboxPreset::WorkspaceWrite);
+        let tmux = SandboxTmux { socket: Some("/run/tmux/s".into()) };
+        for (channel, marker, bare) in [
+            (false, None, [None, None]),
+            (false, Some("0"), [None, None]),
+            (false, Some("1"), [None, None]),
+            (true, None, [None, None]),
+            (true, Some("0"), [None, None]),
+            (true, Some("1"), [ww, ww]),
+        ] {
+            for (flags, config, grants, expected) in [
+                (&[][..], None, NONE, bare),
+                (&["--sandbox", "workspace-write"], None, NONE, [None, None]),
+                (&["--sandbox", "danger-full-access"], None, NONE, [None, None]),
+                (&["--policy", "allow-all"], None, NONE, [None, None]),
+                (&["--policy", "headless"], None, NONE, [None, None]),
+                (&[], ww, NONE, [None, None]),
+                (&[], None, (&GH, &NO_TMUX), [None, None]),
+                (&[], None, (&NO_GH, &tmux), [None, None]),
+            ] {
+                let mut o = opts(flags);
+                o.input_format = Some(InputFormat::StreamJson);
+                o.approval_channel = channel;
+                for (creds, want) in [true, false].into_iter().zip(expected) {
+                    assert_eq!(default_sandbox(&o, true, false, marker, creds, config, grants), want,
+                        "channel {channel} / {marker:?} / credentials {creds} / {flags:?} {config:?} {grants:?}");
+                }
+            }
+        }
+        let mut o = opts(&["--input-format", "stream-json", "--allow-set-model"]);
+        assert_eq!(default_sandbox(&o, true, false, Some("1"), true, None, NONE), None);
+        o.approval_channel = true;
+        assert_eq!(default_sandbox(&o, false, false, Some("1"), true, None, NONE), None);
+        o.unattended_idle_min = Some(10);
+        assert_eq!(default_sandbox(&o, true, false, Some("1"), true, None, NONE), None);
+    }
+
+    #[test]
+    fn channel_chat_never_says_commands_run_unasked() {
+        let o = opts(&["--input-format", "stream-json", "--approval-channel"]);
+        assert!(!unconfined_chat(
+            &o,
+            true,
+            false,
+            Some("1"),
+            false,
+            None,
+            NONE
+        ));
     }
 
     /// chela#545: the same inputs, for the chat that gets no default only for want of a

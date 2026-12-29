@@ -1,0 +1,5 @@
+# chela#609 P5 part 1: choose and hold the approval chat's preset in the process that uses it.
+# Measured on main 832db0b7 plus this change with the LOC gate's scripts/loc-count.py:
+# chela 30957 to 30958, total 148515 to 148516.
+[budgets]
+chela = 1
