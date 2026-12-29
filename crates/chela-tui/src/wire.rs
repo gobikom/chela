@@ -171,7 +171,7 @@ impl Wire {
 /// command that has a frame or is answered on screen. `commands`: `process_start.commands`.
 pub fn offered(name: &str, commands: &[String]) -> bool {
     let lower = name.to_ascii_lowercase();
-    matches!(name, "model" | "steer" | "stop" | "help" | "exit" | "quit")
+    matches!(name, "model" | "stop" | "help" | "exit" | "quit")
         || commands.iter().any(|command| command == name)
         || !MORE.contains(&&*lower) && !slash::COMMANDS.iter().any(|(command, _)| *command == lower)
 }
@@ -194,12 +194,6 @@ pub fn frame_for(text: &str, skills: &[Listed], commands: Option<&[String]>) -> 
         word.split_once(char::is_whitespace).unwrap_or((word, ""))
     });
     let rest = rest.trim();
-    if name == "steer" {
-        if rest.is_empty() {
-            return Err(Error::other("/steer needs text: /steer <text>"));
-        }
-        return Ok(json!({"type": "steer", "text": rest}));
-    }
     // The part before `rest` too: a pasted line break there is no typed command either.
     let one_line = command_args_ok(rest) && command_args_ok(&line[..line.len() - rest.len()]);
     if name == "model" && !rest.is_empty() && !rest.starts_with('-') {
@@ -306,7 +300,6 @@ mod tests {
                 json!({"type": "prompt", "skill": "deploy", "text": "to prod"}),
             ),
             ("/nope x", json!({"type": "prompt", "text": "/nope x"})),
-            ("/steer  go on ", json!({"type": "steer", "text": "go on"})),
             ("stop it", json!({"type": "prompt", "text": "stop it"})),
             (
                 "/status\nof the build",
@@ -320,7 +313,7 @@ mod tests {
             for name in [command.to_string(), command.to_uppercase()] {
                 let why = frame(&format!("/{name} x"));
                 match (*command, name == *command) {
-                    ("model" | "steer", true) => assert!(why.is_ok()),
+                    ("model", true) => assert!(why.is_ok()),
                     (_, true) if alone => {
                         assert_eq!(why, Err(format!("/{name} takes no argument")))
                     }
@@ -331,7 +324,6 @@ mod tests {
         for line in ["/", "/ x", "/queue", "/Proactive on", "/proposals"] {
             assert!(frame(line).unwrap_err().ends_with(NOT_HERE), "{line}");
         }
-        assert!(frame(" /steer ").unwrap_err().contains("needs text"));
         for bad in ["/model", "/model --list", "/model -x"] {
             assert!(frame(bad).unwrap_err().contains("model name"), "{bad:?}");
         }
@@ -359,12 +351,10 @@ mod tests {
                 "{line}"
             );
         }
-        for line in ["/queue", "/proposals", "/", "/Status"] {
+        for line in ["/steer x", "/queue", "/proposals", "/", "/Status"] {
             assert!(frame(line).unwrap_err().ends_with(NOT_HERE), "{line}");
         }
-        for line in ["/model opus", "/nope", "/steer x"] {
-            assert!(frame(line).is_ok(), "{line}");
-        }
+        assert!(frame("/model opus").is_ok() && frame("/nope").is_ok());
     }
 
     /// chela#609: a command chela announced has a frame; one it did not stays refused, and a model
