@@ -1086,6 +1086,14 @@ fn framed_hard_stop_refuses_every_approval() {
         .filter(|c| *c == "refused")
         .count();
     assert_eq!(refused, 3, "{}", chat.report());
+    let stored: i64 = db
+        .query_row(
+            "SELECT count(*) FROM proposals WHERE status = 'refused' AND outcome LIKE 'proactive.hard_stop:%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, 3);
     chat.frame(command_frame("proactive", "resume"));
     chat.wait_evidence(Evidence::Reply("proactive", "hard STOP released"));
     assert!(approve(&mut chat, 3), "{}", chat.report());
