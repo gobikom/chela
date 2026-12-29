@@ -1312,16 +1312,73 @@ pub struct Listed {
     pub stranded: bool,
 }
 
-/// The `list` query. By id it is a rowid lookup (chela#166 99.P2): the id is never inside an
-/// OR, so the visibility filter is checked on one row, not over the table.
+const LIST_SCOPE: &str = "(:cwds IS NULL OR cwd IN (SELECT value FROM json_each(:cwds)) \
+    OR EXISTS (SELECT 1 FROM sessions s WHERE s.id=addressed_session_id \
+    AND s.cwd IN (SELECT value FROM json_each(:cwds))))";
+
+/// By id this is a rowid lookup: the visibility filter is checked on one row.
 fn list_sql(by_id: bool) -> String {
     let id = if by_id { "id=:id" } else { ":id IS NULL" };
     format!(
-        "SELECT {MAIL_COLS} FROM mail_messages WHERE {id} AND (:cwds IS NULL \
-         OR cwd IN (SELECT value FROM json_each(:cwds)) OR EXISTS (SELECT 1 FROM sessions s \
-         WHERE s.id=addressed_session_id AND s.cwd IN (SELECT value FROM json_each(:cwds)))) \
+        "SELECT {MAIL_COLS} FROM mail_messages WHERE {id} AND {LIST_SCOPE} \
          AND (:state IS NULL OR state=:state) ORDER BY id DESC LIMIT :limit"
     )
+}
+
+fn list_scope(db: &Connection, cwd: Option<&CanonCwd>) -> Result<Option<String>, MailError> {
+    cwd.map(|own| {
+        let cwds = crate::store::equivalent_cwds(db, own)?;
+        Ok(serde_json::Value::from(cwds).to_string())
+    })
+    .transpose()
+}
+
+/// List and count out-of-scope rows whose sender or recipient cwd could not be resolved.
+/// The count honors the state filter, not the display limit; an unscoped list hides none.
+pub fn list_with_skipped(
+    db: &Connection,
+    cwd: Option<&CanonCwd>,
+    state: Option<MailState>,
+    limit: u32,
+) -> Result<(Vec<Listed>, crate::store::SkippedHits), MailError> {
+    use std::io::ErrorKind;
+
+    let cwds = list_scope(db, cwd)?;
+    let listed = list_rows(db, cwds.as_deref(), state, None, limit)?;
+    let mut skipped = crate::store::SkippedHits::default();
+    if cwds.is_some() {
+        let sql = format!(
+            "SELECT cwd, (SELECT s.cwd FROM sessions s WHERE s.id=addressed_session_id) \
+             FROM mail_messages WHERE NOT {LIST_SCOPE} AND (:state IS NULL OR state=:state)"
+        );
+        let mut stmt = db.prepare(&sql)?;
+        let mut rows =
+            stmt.query(named_params! {":cwds": cwds, ":state": state.map(MailState::as_str)})?;
+        let mut checked = std::collections::HashMap::new();
+        while let Some(row) = rows.next()? {
+            for col in 0..2 {
+                let cell = row.get_ref(col)?;
+                if col == 1 && cell == rusqlite::types::ValueRef::Null {
+                    continue;
+                }
+                let cause = match cell.as_str() {
+                    Ok(path) => *checked.entry(path.to_string()).or_insert_with(|| {
+                        let path = std::path::Path::new(path);
+                        if !path.is_absolute() {
+                            return Some(ErrorKind::InvalidInput);
+                        }
+                        path.canonicalize().err().map(|e| e.kind())
+                    }),
+                    Err(_) => Some(ErrorKind::InvalidData),
+                };
+                if let Some(kind) = cause {
+                    skipped.record(kind);
+                    break;
+                }
+            }
+        }
+    }
+    Ok((listed, skipped))
 }
 
 /// `chela msg list|show` (P2-c1): rows newest first, at most `limit`, `id` picks one. With
@@ -1336,11 +1393,17 @@ pub fn list(
     id: Option<i64>,
     limit: u32,
 ) -> Result<Vec<Listed>, MailError> {
-    let cwds = match cwd {
-        Some(own) => Some(crate::store::equivalent_cwds(db, own)?),
-        None => None,
-    };
-    let cwds = cwds.map(|c| serde_json::Value::from(c).to_string());
+    let cwds = list_scope(db, cwd)?;
+    list_rows(db, cwds.as_deref(), state, id, limit)
+}
+
+fn list_rows(
+    db: &Connection,
+    cwds: Option<&str>,
+    state: Option<MailState>,
+    id: Option<i64>,
+    limit: u32,
+) -> Result<Vec<Listed>, MailError> {
     let args = named_params! {":cwds": cwds, ":state": state.map(MailState::as_str),
     ":id": id, ":limit": limit};
     let mut stmt = db.prepare(&list_sql(id.is_some()))?;

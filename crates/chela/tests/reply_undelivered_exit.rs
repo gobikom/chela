@@ -85,7 +85,9 @@ impl Sandbox {
     /// A tmux on PATH that accepts every call, so the inject is delivered and only the reply
     /// file can be skipped. Returns the PATH to run chela with.
     fn accepting_tmux_path(&self) -> std::ffi::OsString {
-        self.tmux_path("#!/bin/sh\ncase \"$1\" in load-buffer) cat >/dev/null ;; esac\nexit 0\n")
+        self.tmux_path(
+            "#!/bin/sh\ncase \"$1\" in list-panes) echo %7 ;; load-buffer) cat >/dev/null ;; esac\nexit 0\n",
+        )
     }
 
     /// A tmux on PATH running `script`. Returns the PATH to run chela with.

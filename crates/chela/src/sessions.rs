@@ -371,7 +371,7 @@ fn run_list(
             return ExitCode::TaskFailed;
         }
     };
-    report_left_out(&skipped, "session(s)", redactor, err);
+    report_left_out(&skipped, ("sessions", "session(s)"), redactor, err);
     if skipped.limit_reached() {
         let line = format!(
             "chela sessions: showing the newest {SESSION_LIST_LIMIT} sessions; older ones are \
@@ -473,9 +473,9 @@ fn solid_bytes(text: &str) -> usize {
 
 /// What a view left out, on stderr: `what` whose stored directory could not be read, then
 /// sessions hidden because their directory is gone.
-fn report_left_out(
+pub(crate) fn report_left_out(
     skipped: &SkippedHits,
-    what: &str,
+    (command, what): (&str, &str),
     redactor: &SecretRedactor,
     err: &mut dyn Write,
 ) {
@@ -494,7 +494,7 @@ fn report_left_out(
             .map(|kind| format!("{kind:?}"))
             .collect();
         let line = format!(
-            "chela sessions: skipped {at_least}{} {what} whose stored directory could not be \
+            "chela {command}: skipped {at_least}{} {what} whose stored directory could not be \
              read ({})",
             skipped.count(),
             kinds.join(", ")
@@ -545,7 +545,7 @@ fn run_search(
             return ExitCode::TaskFailed;
         }
     };
-    report_left_out(&skipped, "hit(s)", redactor, err);
+    report_left_out(&skipped, ("sessions", "hit(s)"), redactor, err);
     let at_least = if skipped.limit_reached() {
         "at least "
     } else {

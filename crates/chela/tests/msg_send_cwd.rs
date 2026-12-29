@@ -81,6 +81,34 @@ fn send_from_a_bad_cwd_fails_and_stores_nothing() {
     assert_eq!(rows, 0);
 }
 
+#[test]
+fn refused_home_names_the_setting_not_the_internal_path() {
+    let home = tempfile::tempdir().unwrap();
+    for (args, command) in [
+        (&["msg", "list"][..], "msg"),
+        (&["tasks", "list"][..], "tasks"),
+        (&["orchestrate", "--report", "batch"][..], "orchestrate"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_chela"))
+            .args(args)
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("CHELA_HOME", "relative")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{command}: {err}");
+        assert!(
+            err.contains(&format!(
+                "chela {command}: CHELA_HOME must be an absolute path"
+            )),
+            "{err}"
+        );
+        assert!(!err.contains(chela_context::store::REFUSED_HOME), "{err}");
+    }
+}
+
 /// chela#158 87.L2: on a parse error the secrets-loader warning names the command that was
 /// run, never `chela sessions` for `tasks`, `msg` or `supervisor`; so does a parsed `msg` run.
 #[test]

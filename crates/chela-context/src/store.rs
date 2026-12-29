@@ -1656,6 +1656,10 @@ pub struct SkippedHits {
 }
 
 impl SkippedHits {
+    pub(crate) fn record(&mut self, kind: std::io::ErrorKind) {
+        self.kinds.push(kind);
+    }
+
     /// Number of hits skipped. A lower bound when [`Self::limit_reached`] is true.
     #[must_use]
     pub fn count(&self) -> usize {
