@@ -144,9 +144,7 @@ const ROW_CHARS: usize = 1000;
 /// It promises only what a new start does: no resume of the closed session. `model` is the
 /// session's model as shown (`Live::model`); it is put into the command only when it is a
 /// plain token of at most 64 chars, so the row stays one command that can be pasted.
-/// `sandboxed`: the session already ran in a sandbox (`--sandbox` or `process_start.sandbox`), so
-/// the same command would be denied again and none is given. `sandbox_failed`: the sandbox chela
-/// chose by default could not start, so `--sandbox` would fail the same way.
+/// `sandboxed`: commands could run in a sandbox. `sandbox_failed`: the sandbox could not start.
 pub fn closing_hint(
     exit: Option<i64>,
     error_code: &str,
@@ -347,11 +345,10 @@ pub struct Live {
     /// `process_start.policy` said whether the resolved policy is allow-all; `None` while no
     /// `process_start` has come, or when it names no policy (an older chela).
     pub policy_allow_all: Option<bool>,
-    /// chela#465: `process_start.sandbox` names a confining preset (given, configured or chela's
-    /// terminal-chat default), so the closing hint must not suggest `--sandbox`.
-    pub sandboxed: bool,
-    /// The sandbox chela chose by default could not start (`bash_unavailable` says so), so
-    /// `--sandbox workspace-write` is not a way out.
+    /// Whether commands could run in a sandbox; old starts can leave this unknown.
+    pub sandboxed: Option<bool>,
+    sandbox_off: bool,
+    /// The sandbox could not start, so asking for it again would not help.
     pub sandbox_failed: bool,
     pub work: crate::ledger::Reads, // #469: the work panel's Tasks and MCP tabs
 }
@@ -928,11 +925,25 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             live.agent_runs.clear();
             live.compacts.clear();
             (live.runs_dropped, live.called_skill, live.sandbox_failed) = (0, None, false);
-            live.sandboxed = matches!(v["sandbox"].as_str(), Some("read-only" | "workspace-write"));
-            live.policy_allow_all = v["policy"].as_str().map(|p| p == "allow-all");
-            // #468: what the resolved policy does with commands (README, `process_start`).
-            let open = v["bash_override"] == true && v["confinement_active"] != true;
-            live.unconfined = match (v["policy"] == "allow-all", open) {
+            let preset = matches!(v["sandbox"].as_str(), Some("read-only" | "workspace-write"));
+            let bash = v["bash"]
+                .as_str()
+                .filter(|_| v["confinement_active"].is_boolean());
+            live.sandboxed = match bash {
+                Some("confined") => Some(true),
+                Some("off" | "unconfined") => Some(false),
+                _ => preset.then_some(true),
+            };
+            let off = bash == Some("off");
+            live.sandbox_off = preset && off;
+            let all = v["policy"] == "allow-all";
+            live.policy_allow_all = if off {
+                Some(false)
+            } else {
+                v["policy"].as_str().map(|_| all)
+            };
+            let open = bash.map_or(v["confinement_active"] != true, |b| b == "unconfined");
+            live.unconfined = match (!off && all, open && v["bash_override"] == true) {
                 (true, true) => {
                     "no approval and unconfined: policy allow-all, and a policy override"
                 }
@@ -1601,8 +1612,11 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             ) {
                 live.settle(); // that prompt starts no turn
             }
-            live.sandbox_failed |=
-                code == "bash_unavailable" && text.contains("Could not start the sandbox");
+            // A sandbox that started can still turn bash off if files are not protected.
+            live.sandbox_off &= code != "sandbox_confinement_downgraded";
+            live.sandbox_failed |= code == "sandbox_unavailable"
+                || (code == "bash_unavailable"
+                    && (live.sandbox_off || text.contains("Could not start the sandbox")));
             vec![vec![s(
                 format!("{mark} {} · {}", str_of(&v, "code"), str_of(&v, "message")),
                 fg(colour),
@@ -4541,6 +4555,45 @@ mod tests {
             "● skill hello",
             "a later call clears it"
         );
+    }
+
+    #[test]
+    fn sandbox_start_rows_follow_command_availability() {
+        #[rustfmt::skip]
+        let cases = [ // bash, policy confinement, notice, failed, ran confined, legacy override
+            (Some("confined"), Some(true), "sandbox_default", false, true, false),
+            (Some("off"), Some(false), "bash_unavailable", true, false, false),
+            (Some("confined"), Some(false), "sandbox_confinement_downgraded", false, true, false),
+            (Some("off"), Some(false), "sandbox_confinement_downgraded", false, false, false),
+            (Some("off"), Some(false), "sandbox_unavailable", true, false, false),
+            (None, Some(false), "", false, true, true),
+            (Some("off"), None, "", false, true, true),
+        ];
+        for policy in ["headless", "allow-all"] {
+            for (bash, active, notice, failed, boxed, open) in cases {
+                let start = json!({"type":"process_start", "sandbox":"workspace-write",
+                    "sandbox_default": notice != "sandbox_unavailable", "bash_override":true,
+                    "policy":policy, "confinement_active":active, "bash":bash});
+                let mut live = Live::default();
+                line(&start.to_string(), &mut live);
+                let all = policy == "allow-all" && (active.is_none() || bash != Some("off"));
+                assert_eq!(live.policy_allow_all, Some(all), "{start}");
+                assert_eq!(live.unconfined.contains("unconfined:"), open, "{start}");
+                let unasked = live.unconfined.contains("runs commands unasked");
+                assert_eq!(unasked, all && !open, "{start}");
+                let note = json!({"type":"error", "code":notice, "message":"Changed wording"});
+                line(&note.to_string(), &mut live);
+                if notice == "sandbox_confinement_downgraded" && bash == Some("off") {
+                    line(r#"{"type":"error","code":"bash_unavailable"}"#, &mut live);
+                }
+                assert_eq!(live.sandbox_failed, failed, "{start}, {note}");
+                let hint =
+                    closing_hint(Some(2), "", "m", (live.sandboxed.unwrap(), failed)).unwrap();
+                assert_eq!(live.sandboxed, Some(boxed), "{start}");
+                assert_eq!(hint.contains("ran in a sandbox"), boxed, "{start}, {note}");
+                assert_eq!(hint.contains("could not start"), failed, "{start}, {note}");
+            }
+        }
     }
 
     /// 571-a: after the default sandbox could not start, the hint does not send the user to

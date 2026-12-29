@@ -393,6 +393,7 @@ fn spawn_source(
     bin: &str,
     tx: Sender<Msg>,
     wire: Option<&wire::Wire>,
+    check_sandbox: Option<bool>,
 ) -> std::io::Result<Option<Spawned>> {
     match mode {
         Mode::Replay(path, delay) => {
@@ -441,6 +442,7 @@ fn spawn_source(
             }
             let shown = log.display().to_string();
             let (wired, read_log) = (wire.is_some(), log.clone());
+            let (bin, mut check_sandbox) = (bin.to_owned(), check_sandbox);
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stdout);
                 let mut buf = Vec::new();
@@ -449,6 +451,29 @@ fn spawn_source(
                 let why = loop {
                     match read_line_lossy(&mut reader, &mut buf) {
                         Ok(Some(line)) => {
+                            // Do not release buffered prompts until this start is accepted.
+                            let start = check_sandbox
+                                .and_then(|_| serde_json::from_str::<serde_json::Value>(&line).ok())
+                                .filter(|v| v["type"] == "process_start");
+                            if let Some(start) = start {
+                                match check_sandbox.take().filter(|_| start["sandbox"].is_null()) {
+                                    Some(true)
+                                        if !approval_sandbox_supported(
+                                            &bin,
+                                            Duration::from_secs(2),
+                                        ) =>
+                                    {
+                                        let why = "chela did not confirm a sandbox default for approval chats";
+                                        let _ = tx.send(Msg::ApprovalRefused(why.into()));
+                                        return;
+                                    }
+                                    Some(false) => {
+                                        let why = "chela did not report a sandbox; use --sandbox workspace-write to request one";
+                                        let _ = tx.send(Msg::Note(why.into()));
+                                    }
+                                    _ => {}
+                                }
+                            }
                             if starting && startup_refusal_line(&early, &line) {
                                 early.push(line);
                                 continue;
@@ -691,6 +716,49 @@ fn start_app(mode: &Mode, work: ledger::Reads) -> App {
     app
 }
 
+fn approval_sandbox_supported(bin: &str, timeout: Duration) -> bool {
+    use std::io::Read;
+
+    let _counted = signals::PanelChild::new();
+    let Ok(mut child) = Command::new(bin)
+        .args(["doctor", "--json"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+    else {
+        return false;
+    };
+    let end = Instant::now() + timeout;
+    let mut pipe = child.stdout.take().unwrap().take(8192);
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new().spawn(move || {
+        let mut out = Vec::new();
+        let _ = tx.send(pipe.read_to_end(&mut out).map(|_| out));
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(None) if Instant::now() < end && signals::pending().is_none() => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(Some(status)) => break status.code(),
+            _ => {
+                let _ = (child.kill(), child.wait());
+                return false;
+            }
+        }
+    };
+    // Doctor exits 1 when sign-in is missing, even when its JSON is valid.
+    matches!(status, Some(0 | 1))
+        && rx
+            .recv_timeout(end.saturating_duration_since(Instant::now()))
+            .is_ok_and(|out| {
+                out.ok()
+                    .and_then(|out| serde_json::from_slice::<serde_json::Value>(&out).ok())
+                    .is_some_and(|v| v["approval_chat_default_sandbox"] == true)
+            })
+}
+
 fn refusal_reason(reason: &str) -> bool {
     reason.starts_with("--approval-channel refused:")
         || matches!(
@@ -743,6 +811,7 @@ struct Setup {
     mode: Mode,
     wire: Option<wire::Wire>,
     refused: Option<String>,
+    check_sandbox: Option<bool>,
 }
 
 fn approval_start(mode: &Mode, answers: Option<bool>) -> Option<bool> {
@@ -786,6 +855,17 @@ fn setup(
         Some(Err(why)) => (None, Some(why.to_string())),
         None => (None, None),
     };
+    let check_sandbox = match mode {
+        Mode::Live(extra)
+            if wire.is_some()
+                && !extra
+                    .iter()
+                    .any(|arg| matches!(arg.split('=').next(), Some("--sandbox" | "--policy"))) =>
+        {
+            start
+        }
+        _ => None,
+    };
     let mode = match mode {
         Mode::Live(extra) if wire.is_some() => Mode::Live(wire::args(extra, start == Some(true))),
         mode => mode.clone(),
@@ -794,12 +874,13 @@ fn setup(
         mode,
         wire,
         refused,
+        check_sandbox,
     }
 }
 
 impl Setup {
     fn spawn(&self, bin: &str, tx: Sender<Msg>) -> std::io::Result<Option<Spawned>> {
-        spawn_source(&self.mode, bin, tx, self.wire.as_ref())
+        spawn_source(&self.mode, bin, tx, self.wire.as_ref(), self.check_sandbox)
     }
 
     fn app(self, work: ledger::Reads) -> App {
@@ -832,7 +913,7 @@ fn sessions(
         unwire(app, mode, &why);
         let (tx, next) = mpsc::channel();
         *rx = next;
-        *child = spawn_source(mode, bin, tx, None)?;
+        *child = spawn_source(mode, bin, tx, None, None)?;
     }
 }
 
@@ -1238,13 +1319,12 @@ fn on_closed(app: &mut App, why: String) {
     close_startup_lines(app, "chela exited");
     app.pending.push(events::closing_row(why));
     // #457: what the exit means and the next command, when it is known.
-    let (live, boxed) = (&app.live, app.sandboxed || app.live.sandboxed);
-    let failed = live.sandbox_failed;
+    let (live, boxed) = (&app.live, app.live.sandboxed.unwrap_or(app.sandboxed));
     let hint = events::closing_hint(
         live.exit_code,
         &live.last_error_code,
         &live.model,
-        (boxed, failed),
+        (boxed, live.sandbox_failed),
     );
     if let Some(hint) = hint {
         app.pending.push(events::closing_row(hint));
@@ -1875,7 +1955,7 @@ fn send_approval_answer(
             },
             _ => format!(
                 "not sent: approvals cannot be answered in this session. {}",
-                if app.sandboxed || app.live.sandboxed {
+                if app.live.sandbox_failed || app.live.sandboxed.unwrap_or(app.sandboxed) {
                     APPROVALS_BOXED
                 } else {
                     APPROVALS_OPEN
@@ -2042,7 +2122,7 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
         return Ok(());
     }
     if is_local_help(&text) {
-        let boxed = app.sandboxed || app.live.sandboxed;
+        let boxed = app.live.sandbox_failed || app.live.sandboxed.unwrap_or(app.sandboxed);
         let rows = help_rows(boxed, taken(&app.wire, &app.live), app.width)
             .into_iter()
             .map(|r| vec![Span::styled(r, events::dim())]);
@@ -11839,7 +11919,7 @@ mod startup_tests {
         let _g = events::display_test_lock();
         let row = |sandboxed: bool, from_start: bool| {
             let mut app = approval_card_tests::app_with_pending("ls");
-            app.live.sandboxed = from_start;
+            app.live.sandboxed = from_start.then_some(true);
             app.sandboxed = sandboxed;
             send_approval_answer(&mut app, "allow", None, None);
             pending_rows(&app).join(" ")
@@ -13104,7 +13184,7 @@ mod wire_tests {
         for round in 0..2 {
             let (tx, rx) = mpsc::channel();
             let mode = Mode::Live(wire::args(&[], false));
-            let child = spawn_source(&mode, bin.to_str().unwrap(), tx, Some(&wire)).unwrap();
+            let child = spawn_source(&mode, bin.to_str().unwrap(), tx, Some(&wire), None).unwrap();
             let mut said = Vec::new();
             while let Msg::Line(line) = rx.recv_timeout(Duration::from_secs(30)).unwrap() {
                 said.push(line);
@@ -13117,7 +13197,65 @@ mod wire_tests {
             reap_refused(child.unwrap());
         }
         no_fallback_for_a_real_error(&dir);
+        only_supported_default_channels_get_prompts(&dir);
         one_start_without_the_channel(&dir);
+    }
+
+    #[rustfmt::skip]
+    fn only_supported_default_channels_get_prompts(dir: &std::path::Path) {
+        let path = dir.join("sandbox-check");
+        let bin = path.to_str().unwrap();
+        #[rustfmt::skip]
+        let cases = [
+            (true, &[][..], "", "{}", true, false),
+            (true, &[][..], "", r#"{"approval_chat_default_sandbox":true}"#, true, true),
+            (true, &[][..], r#", "sandbox":"workspace-write""#, "{}", false, true),
+            (true, &["--sandbox", "read-only"][..], "", "{}", false, true),
+            (true, &["--policy=allow-all"][..], "", "{}", false, true),
+            (false, &[][..], "", "{}", false, true),
+        ];
+        for (auto, args, sandbox, doctor, checked, framed) in cases {
+            let script = format!(
+                r#"#!/bin/sh
+case "$1" in doctor) echo checked >> "$TUI_TEST_471_DIR/received"; echo '{doctor}'; exit 1;; esac
+case "$*" in *--approval-channel*) read -r key; mode=framed;; *) mode=plain;; esac
+echo '{{"type":"process_start"{sandbox}}}'
+if read -r input; then printf '%s %s\n' "$mode" "$input" >> "$TUI_TEST_471_DIR/received"; fi
+"#
+            );
+            exec_support::write_executable(&path, script);
+            let received = dir.join("received");
+            std::fs::write(&received, "").unwrap();
+            let mode = Mode::Live(args.iter().map(|s| (*s).into()).collect());
+            let first = setup(&mode, Some(auto), || Ok(wired().0.wire.unwrap()));
+            let (tx, mut rx) = mpsc::channel();
+            let mut child = first.spawn(bin, tx).unwrap();
+            let mut app = first.app(Default::default());
+            app.input.insert("first prompt");
+            submit(&mut app, None).unwrap();
+            sessions(&mut app, (&mode, bin), &mut child, &mut rx, |app, rx, mut stdin| {
+                while !app.closed && app.unwire.is_none() {
+                    apply_msg(app, rx.recv_timeout(Duration::from_secs(5)).unwrap(), 80);
+                    if app.unwire.is_none() {
+                        send_startup_lines(app, stdin.as_deref_mut().map(|w| w as &mut dyn Write))?;
+                    }
+                }
+                Ok(())
+            }).unwrap();
+            reap_refused(child.unwrap());
+            let got = std::fs::read_to_string(received).unwrap();
+            assert_eq!(got.matches("checked\n").count(), usize::from(checked), "{got:?}");
+            let prefix = if framed { "framed " } else { "plain first prompt" };
+            assert!(got.contains(prefix), "{got:?}");
+            assert_eq!(got.matches("first prompt").count(), 1, "{got:?}");
+            let why = text(&app);
+            assert_eq!(why.matches("Approvals cannot be answered here").count(), usize::from(!framed));
+            assert_eq!(why.contains("use --sandbox workspace-write"), !auto);
+        }
+        exec_support::write_executable(&path, "#!/bin/sh\nexec /bin/sleep 30\n");
+        let started = Instant::now();
+        assert!(!approval_sandbox_supported(bin, Duration::from_millis(50)));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     fn no_fallback_for_a_real_error(dir: &std::path::Path) {
@@ -13157,7 +13295,7 @@ mod wire_tests {
             let mut app = first.app(Default::default());
             let (tx, rx) = mpsc::channel();
             let (mut child, _, log) =
-                spawn_source(&mode, bin.to_str().unwrap(), tx, app.wire.as_ref())
+                spawn_source(&mode, bin.to_str().unwrap(), tx, app.wire.as_ref(), None)
                     .unwrap()
                     .unwrap();
             while !app.closed && app.unwire.is_none() {
