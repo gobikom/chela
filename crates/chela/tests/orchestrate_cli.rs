@@ -3877,7 +3877,7 @@ done
 "#;
         exec_support::write_executable(
             &claude,
-            &script.replace("COMMAND", command).replace("SAID", said),
+            script.replace("COMMAND", command).replace("SAID", said),
         );
         let (code, out, err) = Driver::spawn(
             &sb,

@@ -1810,6 +1810,38 @@ mod tests {
         }
     }
 
+    /// chela#652: a stricter level recorded after this run chose its own refuses the run before
+    /// any row; the level a run was built with is recorded for the next one.
+    #[test]
+    fn a_level_recorded_meanwhile_refuses_a_looser_run() {
+        let fx = Fixture::new();
+        let start = |sandbox| {
+            let mut observer = fx.observer();
+            observer.sandbox = sandbox;
+            let r = observer.redactor.clone();
+            let mut err = Vec::new();
+            let exit = observer.before_loop(&mut fx.db(), &fx.cwd, "in-process", &r, &mut err);
+            (exit, String::from_utf8(err).unwrap())
+        };
+        let rows = || -> i64 {
+            (fx.db()
+                .query_row("SELECT count(*) FROM ledger_tasks", [], |row| row.get(0)))
+            .unwrap()
+        };
+        let peek = || batch_lock::peek_level(fx.dir.path(), &fx.cwd, "batch").unwrap();
+        let (mut lock, _) = batch_lock::acquire(fx.dir.path(), &fx.cwd, "batch").unwrap();
+        batch_lock::record_level(&mut lock, Some(SandboxPreset::WorkspaceWrite)).unwrap();
+        drop(lock);
+        for looser in [None, Some(SandboxPreset::DangerFullAccess)] {
+            let (exit, err) = start(looser);
+            assert_eq!(exit, Err(SupervisorExit::Code(ExitCode::TaskFailed)));
+            assert!(err.contains("stricter sandbox level"), "{err}");
+            assert_eq!((rows(), peek()), (0, Some(SandboxPreset::WorkspaceWrite)));
+        }
+        assert_eq!(start(Some(SandboxPreset::ReadOnly)).0, Ok(()));
+        assert_eq!((rows(), peek()), (1, Some(SandboxPreset::ReadOnly)));
+    }
+
     /// chela#282 T1: `--max-parallel` is digits only, 1..=8, once, and batch/issues only.
     #[test]
     fn max_parallel_parses_only_one_to_eight() {
