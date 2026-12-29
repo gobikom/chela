@@ -43,7 +43,7 @@ about how commands are treated:
   expiry date of an override file entry (`CHELA_POLICY_OVERRIDE` has no expiry). With `confinement_active:
   true` commands are confined regardless; with `policy: allow-all` there is no rule to lift.
 - `commands` (chela#609): the slash commands this session takes as signed `command` frames
-  (`status`, `bg`, `skills`, `model`, `tasks`, `orchestrate`, `goal`, `compact`). Left out without
+  (`status`, `bg`, `skills`, `model`, `tasks`, `orchestrate`, `goal`, `compact`, `retry`). Left out without
   `--approval-channel`.
 
 A key is left out when there is nothing to report or the value is not known. The path and

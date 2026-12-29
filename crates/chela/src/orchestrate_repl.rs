@@ -335,21 +335,22 @@ mod imp {
                 .filter(|r| r.exit.is_some() && !r.announced);
             done.map(|r| {
                 r.announced = true;
-                let (id, exit) = (&r.id, r.exit.as_deref().unwrap_or_default());
-                format!("[orchestrate] batch {id} {exit} — /orchestrate status {id}")
+                let (id, pid, exit) = (&r.id, r.pid, r.exit.as_deref().unwrap_or_default());
+                format!("[orchestrate] batch {id} {exit} (pid {pid}) — /orchestrate status {id}")
             })
             .collect()
         }
 
-        /// What `/exit` leaves behind: the batches keep running, and how to stop them.
+        /// What the end of a session tells: the batches that finished since the last [`Self::poll`],
+        /// and by the same look those that keep running, and how to stop them.
         pub(crate) fn exit_notice(&mut self) -> Vec<String> {
-            self.refresh();
+            let mut notices = self.poll();
             let live = self.runs.iter().filter(|r| r.exit.is_none());
-            live.map(|r| {
+            notices.extend(live.map(|r| {
                 let (id, pid) = (&r.id, r.pid);
                 format!("[orchestrate] batch {id} (pid {pid}) is still running; stop it with: kill -TERM -{pid}")
-            })
-            .collect()
+            }));
+            notices
         }
 
         pub(crate) fn command(&mut self, arg: &str, r: &SecretRedactor) -> String {

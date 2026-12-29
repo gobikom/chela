@@ -156,7 +156,7 @@ child, so the session is never blocked and nothing runs in-process.
 - `/orchestrate stop ID` sends `SIGTERM` to the process group of a batch this session started
   (never to any other pid); the batch stops after its grace period and exits `130`. A second `stop` on a batch already
   signalled sends nothing (a second signal would force the child to exit at once).
-- A finished batch prints `[orchestrate] batch ID exited N` before the next line you type; until
+- A finished batch prints `[orchestrate] batch ID exited N (pid PID)` before the next line you type, or when the session ends; until
   then it stays an unreaped process (at most one per started batch). Run files in
   `orchestrate-runs/` are not pruned.
 
@@ -179,7 +179,8 @@ line of such a session is JSON; in the plain REPL they are drawn as before. With
 (`--input-format stream-json`) and `--approval-channel` the same commands come as signed
 `command` frames, with the same rules and replies. There `/goal` and `/compact` answer with a
 `command_reply` too, which has a `code` (`ok`, `refused`, `failed`, `nothing_to_compact`,
-`interrupted` or `blocked`). In the `chela-tui` transcript, a row of model text that starts with a box-drawing or block character, another vertical bar, or `●` `■` `▶` `○` is shown with a leading backslash, so it cannot pass for chela-tui's own rows (in ASCII mode only `^` and its lookalikes are treated so). The `status` reply
+`interrupted` or `blocked`), and `/retry` runs a turn or answers with an `error` event, code
+`retry_failed`. In the `chela-tui` transcript, a row of model text that starts with a box-drawing or block character, another vertical bar, or `●` `■` `▶` `○` is shown with a leading backslash, so it cannot pass for chela-tui's own rows (in ASCII mode only `^` and its lookalikes are treated so). The `status` reply
 has the model, auth, policy, cost, context, skill and MCP rows (the turn count and the elapsed
 time are in the turn events), a `skills` reply lists at most 200 skills and then counts the
 rest, and a `/model <name>` switch is still its own `model_switch` event, followed by the one

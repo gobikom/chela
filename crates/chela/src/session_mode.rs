@@ -37,7 +37,7 @@ use chela_transport::session_spool::session::{
 use chela_transport::session_spool::INPUT_SPOOL_MAX_BYTES;
 use chela_transport::{AckStatus, EndReason, Event, ExitCode, StreamEmitter};
 
-use crate::conversation_commands::{compact_reply, goal_code};
+use crate::conversation_commands::{compact_reply, goal_code, Retry};
 use crate::orchestrate_repl::say_coded;
 use crate::{build_runtime_with_emitter, AttachOptions, CommonOptions, OutputFormat};
 
@@ -994,6 +994,7 @@ fn run_framed_loop(
     }));
     // chela#758: the observer fills it per response; each turn_end and process_end drains it.
     let usage_ledger = bundle.usage_ledger.clone();
+    let mut last_failed = Retry::default();
     let runtime = &mut bundle.runtime;
     let restored = crate::restored_unknown(&runtime.spend());
     let mut orchestrate_runs = crate::orchestrate_repl::Runs::new(orchestrate_restricted);
@@ -1116,7 +1117,7 @@ fn run_framed_loop(
             // `demux.halted` / the signal outcome, which no reset clears, and
             // is re-checked right after the re-arm — so a cancel that landed
             // before the reset still stops the session before this turn runs.
-            while let Some(frame) = demux.pop() {
+            while let Some(mut frame) = demux.pop() {
                 if !begin_turn(&token, &demux, &emitter, signals, &session_dir, last_work) {
                     sink.input_ack(
                         frame.id().unwrap_or(""),
@@ -1126,6 +1127,20 @@ fn run_framed_loop(
                     continue 'session;
                 }
                 show_batches(orchestrate_runs.poll());
+                // chela#609: `/retry` runs as a prompt, with every check a prompt goes through.
+                let retry = frame.kind == FrameKind::Command && frame.payload["name"] == "retry";
+                let mut nothing_to_retry = None;
+                if retry {
+                    match last_failed.prompt() {
+                        Ok((payload, state)) => {
+                            if let Some(state) = state {
+                                runtime.restore_task_state(state);
+                            }
+                            (frame.kind, frame.payload) = (FrameKind::Prompt, payload);
+                        }
+                        Err(message) => nothing_to_retry = Some(message),
+                    }
+                }
                 let field = |name: &str| {
                     frame
                         .payload
@@ -1185,7 +1200,9 @@ fn run_framed_loop(
                             let redactor = &bundle.secret_redactor;
                             say_coded(redactor, Some(&emitter), name, Some(code), text);
                         };
-                        if let Some(report) = compact {
+                        if let Some(message) = nothing_to_retry {
+                            emitter.emit_lossy(&crate::retry_failed(message));
+                        } else if let Some(report) = compact {
                             match report {
                                 Ok(report) => {
                                     let (code, text) = compact_reply(&report);
@@ -1290,6 +1307,7 @@ fn run_framed_loop(
                         },
                     };
                     if let Some((code, message)) = refusal {
+                        last_failed.refused |= !retry;
                         demux.set_turn_running(false);
                         emitter.emit_lossy(&Event::Error {
                             code: code.to_string(),
@@ -1337,6 +1355,7 @@ fn run_framed_loop(
                             runtime.set_attachment_block(block.text);
                         }
                         Err(refusal) => {
+                            last_failed.refused |= !retry;
                             demux.set_turn_running(false);
                             emitter.emit_lossy(&Event::Error {
                                 code: "attachment_refused".to_string(),
@@ -1367,6 +1386,10 @@ fn run_framed_loop(
                     }
                     None => (ledger.prompt_with_shared(field("text")), None),
                 };
+                if retry {
+                    // The plain chat resets it when the task fails; what was spent since counts there only.
+                    runtime.reset_task_budget();
+                }
                 // chela#417: held, and written by the emitter right before this prompt's
                 // first `turn_start`, so a prompt the kernel never opens a turn for
                 // (duplicate, goal-load refusal, early failure) emits no `task_start`.
@@ -1394,6 +1417,7 @@ fn run_framed_loop(
                         errno: note.errno,
                     });
                 }
+                last_failed.turn_ended(&frame.payload, &result, runtime);
                 finish_turn(&emitter, &result, usage_ledger.end_turn());
                 if let Some(end) = terminal_condition(&emitter, signals, &session_dir, last_work) {
                     break 'session end;

@@ -1,0 +1,13 @@
+# Refs chela#609 (typed commands in the framed loop, loc_bump): both loops tell at the end of a
+# session of a batch that ended unseen and chela-tui keeps its list of batches by id and pid,
+# /retry resets the task budget as in the plain chat, and an interrupt cannot reach the turn after
+# its own. This belongs to the loop, the kernel, the reader and the client that hold that state.
+# The repository owner approved the chela-tui parity plan on 2026-12-28, with no line limit for that
+# plan. Measured with scripts/loc-gate.sh before and after this change:
+# chela 30694 to 30699, chela-kernel 23276 to 23279, chela-transport 12482 to 12489,
+# chela-tui 7387 to 7428, total 148181 to 148237.
+[budgets]
+chela = 5
+chela-kernel = 3
+chela-transport = 7
+chela-tui = 41
