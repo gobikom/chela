@@ -2,8 +2,8 @@
 # a steer into the turn or after it. chela-tui's side follows in its own change.
 # The repository owner approved the chela-tui parity plan on 2026-12-28, with no line limit for that
 # plan. Production LOC from the LOC gate's counter, before and after this change:
-# chela 30737 to 30781, chela-transport 12494 to 12597,
-# total 148294 to 148441.
+# chela 30957 to 31017, chela-transport 12494 to 12596,
+# total 149085 to 149247.
 [budgets]
-chela = 44
-chela-transport = 103
+chela = 60
+chela-transport = 102
