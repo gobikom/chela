@@ -33,7 +33,10 @@ const RESCUE_MIN_CHARS: usize = 1024;
 /// Chars of a tool result carried into the summarisation prompt.
 const SUMMARY_RESULT_PREVIEW: usize = 500;
 
-/// Default per-image estimate: the high-resolution tier of Claude 4.7 and later.
+/// Default estimated tokens of one image (chela#10). The wire sends no pixel size to measure, so
+/// this is the most Anthropic bills for one: 4,784 visual tokens, the high-resolution tier of
+/// Claude 4.7 and later (platform.claude.com/docs/en/build-with-claude/vision, "Resolution
+/// and token cost"). `chela_providers::types::image_estimate` picks the cost per model.
 pub const IMAGE_ESTIMATE_TOKENS: usize = 4_784;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
