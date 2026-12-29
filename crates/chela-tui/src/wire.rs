@@ -17,7 +17,15 @@ const NOT_HERE: &str =
     "is not available while approvals are answered here; restart without --answer-approvals";
 
 #[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
+pub use chela_transport::session_spool::reader::one_typed_line;
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
 use chela_transport::session_spool::reader::{command_args_ok, COMMAND_NAMES};
+#[cfg(not(any(target_os = "linux", target_os = "macos", all(test, unix))))]
+pub fn one_typed_line(text: &str) -> bool {
+    !text
+        .chars()
+        .any(|c| c.is_control() && c != '\t' || matches!(c, '\u{2028}' | '\u{2029}'))
+}
 /// No session has the channel on another system.
 #[cfg(not(any(target_os = "linux", target_os = "macos", all(test, unix))))]
 const COMMAND_NAMES: [&str; 0] = [];
@@ -161,6 +169,10 @@ impl Wire {
         Ok(id)
     }
 
+    pub fn last_number(&self) -> u64 {
+        self.n
+    }
+
     /// The id of the last frame.
     pub fn last_id(&self) -> String {
         format!("t{}", self.n)
@@ -171,7 +183,7 @@ impl Wire {
 /// command that has a frame or is answered on screen. `commands`: `process_start.commands`.
 pub fn offered(name: &str, commands: &[String]) -> bool {
     let lower = name.to_ascii_lowercase();
-    matches!(name, "model" | "stop" | "help" | "exit" | "quit")
+    matches!(name, "model" | "steer" | "stop" | "help" | "exit" | "quit")
         || commands.iter().any(|command| command == name)
         || !MORE.contains(&&*lower) && !slash::COMMANDS.iter().any(|(command, _)| *command == lower)
 }
@@ -181,13 +193,26 @@ pub fn may_come(name: &str) -> bool {
     COMMAND_NAMES.contains(&name)
 }
 
-/// The frame for one line the user sent, or why there is none. `STOP` and `/stop` cancel, as in
-/// the plain chat; another chela command has a frame when chela announced it (`commands`,
-/// chela#609; `None` before `process_start`). A draft of several lines is a prompt.
+/// `STOP` and `/stop` cancel. `/steer` and `/model <name>` need no announcement;
+/// other chela commands use `process_start.commands` (`None` before startup).
 pub fn frame_for(text: &str, skills: &[Listed], commands: Option<&[String]>) -> Result<Value> {
     let line = text.trim();
     if matches!(line, "STOP" | "/stop") {
         return Ok(json!({"type": "interrupt"}));
+    }
+    if let Some(rest) = line.strip_prefix("/steer").filter(|rest| {
+        rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || c.is_control())
+    }) {
+        if !one_typed_line(line) {
+            return Err(Error::other(
+                "/steer takes one line, without control characters",
+            ));
+        }
+        let rest = rest.trim();
+        if rest.is_empty() {
+            return Err(Error::other("/steer needs text: /steer <text>"));
+        }
+        return Ok(json!({"type": "steer", "text": rest}));
     }
     let word = line.strip_prefix('/').filter(|rest| !rest.contains('\n'));
     let (name, rest) = word.map_or(("", ""), |word| {
@@ -300,6 +325,7 @@ mod tests {
                 json!({"type": "prompt", "skill": "deploy", "text": "to prod"}),
             ),
             ("/nope x", json!({"type": "prompt", "text": "/nope x"})),
+            ("/steer  go on ", json!({"type": "steer", "text": "go on"})),
             ("stop it", json!({"type": "prompt", "text": "stop it"})),
             (
                 "/status\nof the build",
@@ -313,7 +339,7 @@ mod tests {
             for name in [command.to_string(), command.to_uppercase()] {
                 let why = frame(&format!("/{name} x"));
                 match (*command, name == *command) {
-                    ("model", true) => assert!(why.is_ok()),
+                    ("model" | "steer", true) => assert!(why.is_ok()),
                     (_, true) if alone => {
                         assert_eq!(why, Err(format!("/{name} takes no argument")))
                     }
@@ -324,6 +350,7 @@ mod tests {
         for line in ["/", "/ x", "/queue", "/Proactive on", "/proposals"] {
             assert!(frame(line).unwrap_err().ends_with(NOT_HERE), "{line}");
         }
+        assert!(frame(" /steer ").unwrap_err().contains("needs text"));
         for bad in ["/model", "/model --list", "/model -x"] {
             assert!(frame(bad).unwrap_err().contains("model name"), "{bad:?}");
         }
@@ -351,10 +378,12 @@ mod tests {
                 "{line}"
             );
         }
-        for line in ["/steer x", "/queue", "/proposals", "/", "/Status"] {
+        for line in ["/queue", "/proposals", "/", "/Status"] {
             assert!(frame(line).unwrap_err().ends_with(NOT_HERE), "{line}");
         }
-        assert!(frame("/model opus").is_ok() && frame("/nope").is_ok());
+        for line in ["/model opus", "/nope", "/steer x"] {
+            assert!(frame(line).is_ok(), "{line}");
+        }
     }
 
     /// chela#609: a command chela announced has a frame; one it did not stays refused, and a model
@@ -394,6 +423,39 @@ mod tests {
             let why = frame(&format!("/tasks {bad}")).unwrap_err();
             assert!(why.starts_with("/tasks takes one line of at most 4096 bytes"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn typed_steer_refuses_all_line_breaks() {
+        let commands = ["tasks".into()];
+        for c in [
+            '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+        ] {
+            for args in [format!("{c}left"), format!(" left{c}right")] {
+                for name in ["steer", "model", "tasks"] {
+                    let text = format!("/{name}{args}");
+                    let frame = frame_with(&text, &commands);
+                    if name == "steer" {
+                        assert_eq!(
+                            frame,
+                            Err("/steer takes one line, without control characters".into()),
+                            "{text:?}"
+                        );
+                    } else if c == '\n' {
+                        assert_eq!(frame, Ok(json!({"type": "prompt", "text": text})));
+                    } else {
+                        assert!(frame.is_err(), "{text:?}: {frame:?}");
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            frame("/steer one\n"),
+            Ok(json!({"type": "steer", "text": "one"}))
+        );
+        let text = "/steering a\nb";
+        assert_eq!(frame(text), Ok(json!({"type": "prompt", "text": text})));
     }
 
     /// D2: the channel comes first, the user's arguments stay whole and last, and a sandbox is
