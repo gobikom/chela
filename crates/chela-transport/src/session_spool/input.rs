@@ -423,15 +423,13 @@ pub enum RejectReason {
     StaleHello,
     /// The 64-entry work queue is full.
     QueueFull,
-    /// The session ended (end, signal, failure) before this queued work ran.
+    /// The session ended before this queued work ran, or a steer was dropped.
     NotDelivered,
     /// An `interrupt` arrived while no turn was running.
     NoTurnRunning,
     /// A P1b–P1d frame type that this build does not route yet.
     UnsupportedInThisPhase,
-    /// chela#651 P1b: a frame that carries the user's authority (`user_shell`,
-    /// `plan_decision`, `approval_answer`) arrived on a session started without
-    /// `--approval-channel`.
+    /// User-authority frames, including `steer`, require `--approval-channel`.
     NoHumanChannel,
     /// chela#651 P1b: an `approval_answer` names no pending request (stale,
     /// withdrawn after a timeout or interrupt, or already answered).

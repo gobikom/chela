@@ -38,6 +38,19 @@ data over the network; other folders whose files programs act on (`~/.config`, f
 are not refused, and symlinks deeper inside a settings folder are not checked. A client asks `chela doctor --json` and reads
 `orchestrate_no_commands`; an older chela has no such key and refuses the flag.
 
+**Sandbox level of the jobs.** `--sandbox read-only|workspace-write|danger-full-access` (with
+`--batch` or `--issues`) runs every job of the batch at that level, the presets of a chat's
+`--sandbox`. The strictest of the flag, the level the batch already kept, and `sandbox.preset`
+in `config.json` is in force. A rerun or resume needs no flag, a stricter level tightens the
+record from then on, and a looser one changes nothing. If only the config sets a level, nothing
+is recorded. Deleting or emptying the batch's lock file under `orchestrate-locks/` forgets the
+level; an unreadable record refuses the run. A chela without this feature ignores the kept level.
+If the sandbox cannot start, the batch exits `1` with the reason in fixed words before recording
+any tasks, though `--issues` fetches the issues first. This sandbox option needs the
+in-process worker: `exec-claude` and named workers are refused, also for a batch that already
+has a confining level. Without the flag and without a recorded level nothing changes. A client asks
+`chela doctor --json` and reads `orchestrate_sandbox`.
+
 Rerun the same file with the same worker to resume a batch. Changing membership,
 attempt limits or even whitespace inside a recorded spec requires a new batch ID.
 Worker binding checks dispatch history only: the worker can change before the first
@@ -90,12 +103,19 @@ work. Batch exit codes, in order of precedence where conditions overlap:
 | --- | --- |
 | `130` | Interrupted by a terminal signal. |
 | `2` | Usage/input error, membership/spec/worker mismatch, unknown named worker, or another driver already holds the batch lock. |
-| `1` | Startup failure or foreign-worker preflight refusal (before intake). |
+| `1` | Startup failure, a `--sandbox` level that cannot start, or foreign-worker preflight refusal (before intake). |
 | `12` | `--no-commands` refused the work folder (`protected_work_folder`), before intake. |
 | `10` | Internal error, including five consecutive status read failures or an empty scope after intake. A report write or render failure after settlement also returns `10`, overriding the settled exit code. |
 | `7` | Settled with a gate waiting for a human, even if another task failed or is stuck. |
 | `1` | Settled with a stuck, failed, or cancelled task and no gate wait. |
 | `0` | All tasks done. |
+
+A job with an eligible irreversible command request waits for approval if its worker ends with
+`done` (even with `success: false`) or text (even whitespace), including text cut off by a dropped
+stream or a length limit. An answer with no content, a provider error, or a run cut short by a
+budget limit, turn limit, or interrupt fails the job. The worker's summary is in the result that
+`chela tasks show ID` prints. With no waiting request, `done` with `success: false` fails for a
+direct model; an `agent/` task still ends `done`.
 
 For a gate wait, review with `chela tasks show ID`, then follow the report's applicable
 hint: `chela tasks approve ID` (add `--repeat` when requested) or
@@ -169,7 +189,9 @@ A session started with `--sandbox`, `--policy`, `--profile`, `--mcp`, `--no-gh`,
 configuration defaults and would be wider than the session; run `chela orchestrate` from a
 shell instead. A sandbox set only as `sandbox.preset` in `config.json` refuses nothing here.
 The workers of a batch that `/orchestrate` starts run their commands **without asking through the
-approvals of this session**, also when the session itself asks before every command. A `--batch` path must be a regular file. A wake turn or a pasted text with any line break is never read as this command.
+approvals of this session**, also when the session itself asks before every command. The one
+exception is an irreversible command such as `git push`: it is refused, and the job waits for
+`chela tasks approve ID` or `chela tasks deny ID`. A `--batch` path must be a regular file. A wake turn or a pasted text with any line break is never read as this command.
 
 Replies go to stderr in the plain REPL. In `--output-format stream-json` (how `chela-tui` runs
 the session) each reply is one `command_reply` event (`command`, redacted `lines`), which

@@ -1230,6 +1230,8 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                     let mut why = row_of(&v, "reason");
                     if why == "malformed" {
                         why += "; an older chela has no /steer";
+                    } else if why == "not_delivered" {
+                        why += "; a turn that read it may have acted on it";
                     }
                     let text = crate::scrub::scrub(&sanitize(text));
                     return vec![crate::queue::note(format!("steer dropped ({why}): {text}"))];

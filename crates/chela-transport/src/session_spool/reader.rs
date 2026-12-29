@@ -12,6 +12,7 @@
 //! - Control: `interrupt` cancels the running turn (or is rejected with
 //!   `no_turn_running`); `end` cancels any running turn and stops the reader;
 //!   an accepted `attach_hello` opens a new epoch.
+//! - `steer`: routed to the running turn's inbox or queued as a prompt.
 //! - Work (`prompt`): admitted to the shared bounded FIFO (64) and acked
 //!   `accepted`, or acked `rejected: queue_full` — never dropped silently.
 //! - Authority frames (P1b `approval_answer`, P1d `plan_decision`) go to their
@@ -78,7 +79,7 @@ pub trait SteerInbox: Send + Sync {
     fn open(&self);
     /// False when it is closed: the text was not taken.
     fn offer(&self, text: &str) -> bool;
-    /// Closes it and returns how many texts the turn left unread.
+    /// Closes the inbox and returns its unread count, at most the number of successful offers.
     fn close(&self) -> usize;
 }
 
@@ -130,14 +131,15 @@ impl Demux {
     }
 
     /// The turn is over. The steers it did not read become one prompt before the queued work,
-    /// or come back for [`not_delivered`] when it was `stopped` or the session ends.
+    /// or come back for [`not_delivered`] when `discard` says not to run them or the session ends.
     #[must_use]
-    pub fn end_turn(&self, stopped: impl FnOnce() -> bool) -> Option<Frame> {
+    pub fn end_turn(&self, discard: impl FnOnce() -> bool) -> Option<Frame> {
         let mut queue = self.lock();
         self.turn_running.store(false, Ordering::SeqCst);
         let left = self.steering.as_ref().map_or(0, |inbox| inbox.close());
-        // A failed turn gives back all it read, so what is left is always the newest ones.
+        // A failed turn gives back what it read; on success the unread texts are the newest ones.
         let mut steers = std::mem::take(&mut queue.steers);
+        debug_assert!(left <= steers.len());
         let steers = steers.split_off(steers.len().saturating_sub(left));
         let mut merged = steers.first()?.clone();
         let texts: Vec<_> = steers.iter().map(steer_text).collect();
@@ -146,14 +148,14 @@ impl Demux {
             ("text".to_string(), texts.join("\n\n").into()),
             (STEER_IDS.to_string(), ids.into()),
         ]);
-        if queue.closed || self.is_halted() || stopped() {
+        if queue.closed || self.is_halted() || discard() {
             return Some(merged);
         }
         queue.queue.push_front(merged);
         None
     }
 
-    /// How many work frames wait.
+    /// Counts queued work.
     #[must_use]
     pub fn waiting(&self) -> usize {
         self.lock().len()
@@ -504,12 +506,8 @@ impl Reader {
             {
                 ack(AckStatus::Rejected, Some(RejectReason::NotPermitted));
             }
-            // Work frames (chela#651 P1c adds `user_shell`, `read_file`, `share` and
-            // `external_edit`):
-            // acked at once, run at turn boundaries in arrival order, so a user's
-            // command never races the agent's own tools and a read sees the agent's
-            // writes settled (PSak L2 read_file timing amendment). Each needs its
-            // one non-blank field.
+            // Queued work runs at turn boundaries so it can't race the agent's tools.
+            // A steer can instead go to the running turn.
             FrameKind::Prompt
             | FrameKind::UserShell
             | FrameKind::ReadFile
@@ -571,7 +569,7 @@ impl Reader {
                 // A steer can become a prompt, so it may not carry what only a prompt is checked for.
                 let mut frame = frame;
                 let steer = frame.kind == FrameKind::Steer;
-                let extras = ["skill", "attachments"];
+                let extras = ["skill", "attachments", STEER_IDS];
                 let steer_ok = !steer || !extras.iter().any(|k| frame.payload.contains_key(*k));
                 if !(has_field && attachments_ok && model_ok && skill_ok && command_ok && steer_ok)
                 {
@@ -1118,6 +1116,9 @@ mod tests {
         f.demux.set_turn_running(true);
         f.reader.handle(work("interrupt", "i2", 2));
         assert_eq!(f.interrupt.0.load(Ordering::SeqCst), 1);
+        assert!(f.demux.end_turn(|| false).is_none());
+        f.reader.handle(work("interrupt", "i3", 3));
+        assert_eq!(f.interrupt.0.load(Ordering::SeqCst), 1);
         assert_eq!(
             acks(&f),
             vec![
@@ -1127,6 +1128,11 @@ mod tests {
                     Some(RejectReason::NoTurnRunning)
                 ),
                 ("i2".to_string(), AckStatus::Accepted, None),
+                (
+                    "i3".into(),
+                    AckStatus::Rejected,
+                    Some(RejectReason::NoTurnRunning)
+                ),
             ]
         );
     }
@@ -1504,12 +1510,13 @@ mod tests {
             "external_edit",
             "plan_decision",
             "command",
+            "steer",
         ];
         for (n, kind) in (1..).zip(refused) {
             f.reader.handle(work(kind, kind, n));
         }
         f.reader.handle(signed(serde_json::json!({
-            "type": "prompt", "id": "att", "epoch": 0, "n": 8, "text": "hi", "attachments": ["a"]
+            "type": "prompt", "id": "att", "epoch": 0, "n": 9, "text": "hi", "attachments": ["a"]
         })));
         let mut expected: Vec<_> = refused
             .iter()
@@ -1525,7 +1532,7 @@ mod tests {
         assert_eq!(acks(&f), expected);
 
         let frame = serde_json::json!(
-            {"type": "set_model", "id": "m1", "epoch": 0, "n": 9, "model": "codex/example"}
+            {"type": "set_model", "id": "m1", "epoch": 0, "n": 10, "model": "codex/example"}
         );
         let forged = sign_frame(&SessionKey::new([4u8; 32]), &frame);
         f.reader.handle(BoundedLine::Line(forged));
@@ -1654,8 +1661,7 @@ mod tests {
         }
     }
 
-    /// The checks of every other frame hold for `command`: a wrong key is not answered at all,
-    /// and a replayed number, a used id and another epoch are refused by name.
+    /// Wrong keys get no ack; replayed numbers, used ids and stale epochs are refused.
     #[test]
     fn a_forged_or_replayed_command_or_steer_never_runs() {
         for (kind, in_turn) in [("command", false), ("steer", false), ("steer", true)] {
@@ -1690,7 +1696,8 @@ mod tests {
                 Some(RejectReason::StaleAttach)
             ]
         );
-        assert_eq!(f.demux.close_and_drain().len() + inbox.close(), 1);
+        assert_eq!(f.demux.close_and_drain().len(), usize::from(!in_turn));
+        assert_eq!(inbox.close(), usize::from(in_turn));
     }
 
     /// An inbox that is open between `open` and `close`, as the kernel's is.
@@ -1712,7 +1719,6 @@ mod tests {
         }
     }
 
-    /// A fixture whose turn runs and takes steers.
     fn steered() -> (Fixture, Arc<Inbox>) {
         let (mut f, inbox) = (fixture(), Arc::new(Inbox::default()));
         f.demux = Arc::new(Demux::with_steering(inbox.clone()));
@@ -1751,7 +1757,14 @@ mod tests {
         let next = f.demux.pop().expect("the leftovers");
         assert_eq!((next.kind, next.n()), (FrameKind::Steer, 3));
         assert_eq!(next.payload["text"], "a\n\nb");
-        f.demux.lock().queue.push_front(next);
+        let mut prompt = f.demux.pop().unwrap();
+        prompt
+            .payload
+            .insert(STEER_IDS.into(), serde_json::json!(["not-p1"]));
+        let mut queue = f.demux.lock();
+        queue.queue.push_front(prompt);
+        queue.queue.push_front(next);
+        drop(queue);
         f.reader.handle(work("end", "e1", 6));
         let refused: Vec<_> = acks(&f)[6..].iter().map(|a| (a.0.clone(), a.2)).collect();
         let lost = Some(RejectReason::NotDelivered);
@@ -1765,6 +1778,7 @@ mod tests {
     /// queued. A steer past the bound of one turn is a prompt.
     #[test]
     fn leftover_steers_of_a_stopped_turn_never_run() {
+        let lost = Some(RejectReason::NotDelivered);
         for (stopped, halted) in [(true, false), (false, true)] {
             let (mut f, _) = steered();
             f.reader.handle(steer("a", 1));
@@ -1776,16 +1790,33 @@ mod tests {
             }
             let dropped = f.demux.end_turn(|| stopped).expect("the leftovers");
             not_delivered(&*f.sink, [&dropped]);
-            let ids: Vec<_> = acks(&f).into_iter().map(|a| a.0).collect();
-            assert_eq!(ids[ids.len() - 2..], ["a", "b"]);
+            let refused = ["a", "b"].map(|id| (id.to_string(), AckStatus::Rejected, lost));
+            assert_eq!(acks(&f)[if halted { 3 } else { 2 }..], refused);
             assert!(f.demux.close_and_drain().is_empty());
         }
         let (mut f, inbox) = steered();
-        for n in 1..=WORK_QUEUE_CAPACITY as u64 + 1 {
+        let cap = WORK_QUEUE_CAPACITY as u64;
+        for n in 1..=2 * cap + 1 {
             f.reader.handle(steer(&format!("s{n}"), n));
         }
         assert_eq!(inbox.close(), WORK_QUEUE_CAPACITY);
-        assert_eq!(f.demux.pop().unwrap().kind, FrameKind::Prompt);
+        let first = f.demux.pop().unwrap();
+        assert_eq!((first.kind, first.n()), (FrameKind::Prompt, cap + 1));
+        let receipts = f.sink.steers.lock().unwrap();
+        assert_eq!(
+            receipts[cap as usize],
+            (cap + 1, InputDisposition::SteerAsPrompt, 1)
+        );
+        assert_eq!(receipts.len() as u64, 2 * cap);
+        let got = acks(&f);
+        let (id, status, reason) = got.last().unwrap();
+        assert_eq!(id, &format!("s{}", 2 * cap + 1));
+        let full = (AckStatus::Rejected, Some(RejectReason::QueueFull));
+        assert_eq!((*status, *reason), full);
+        assert!(matches!(
+            f.receiver.try_recv(),
+            Ok(ReaderMessage::WorkQueued)
+        ));
     }
 
     #[test]
@@ -1797,6 +1828,7 @@ mod tests {
             serde_json::json!({"text": 5}),
             serde_json::json!({"text": "x", "skill": "recap"}),
             serde_json::json!({"text": "x", "attachments": ["a"]}),
+            serde_json::json!({"text": "x", "steer_ids": null}),
         ]) {
             let mut frame =
                 serde_json::json!({"type": "steer", "id": format!("s{n}"), "epoch": 0, "n": n});
@@ -1810,30 +1842,39 @@ mod tests {
         assert!(f.demux.close_and_drain().is_empty());
     }
 
-    /// The turn cannot end between the decision about a steer and its ack, and the ack says
-    /// what was decided.
     #[test]
     fn a_steer_is_decided_and_acked_before_the_turn_can_end() {
-        struct Slow(Arc<Demux>, Arc<Inbox>, Mutex<Vec<(usize, bool)>>);
-        impl ReaderEventSink for Slow {
-            fn input_ack(&self, _: &str, _: AckStatus, _: Option<RejectReason>) {
-                let offered = self.1 .0.lock().unwrap().1.len();
-                let (demux, (ended, wait)) = (self.0.clone(), mpsc::channel());
-                std::thread::spawn(move || {
-                    let _ = demux.end_turn(|| false);
-                    let _ = ended.send(());
-                });
-                let ended = wait.recv_timeout(Duration::from_millis(200)).is_ok();
-                self.2.lock().unwrap().push((offered, ended));
+        struct AtAck(Arc<Demux>, InputDisposition, AtomicUsize);
+        impl ReaderEventSink for AtAck {
+            fn input_ack(&self, _: &str, status: AckStatus, reason: Option<RejectReason>) {
+                assert_eq!((status, reason), (AckStatus::Accepted, None));
+                assert!(self.0.queue.try_lock().is_err());
+                assert_eq!(self.2.fetch_add(1, Ordering::SeqCst), 0);
             }
             fn attach_changed(&self, _: u64, _: &str) {}
-            fn steer_received(&self, _: u64, _: InputDisposition, _: usize) {}
+            fn steer_received(&self, n: u64, disposition: InputDisposition, waiting: usize) {
+                assert_eq!(n, 1);
+                assert_eq!(
+                    waiting,
+                    usize::from(self.1 == InputDisposition::SteerAsPrompt)
+                );
+                assert_eq!(disposition, self.1);
+                assert!(self.0.queue.try_lock().is_err());
+                assert_eq!(self.2.fetch_add(1, Ordering::SeqCst), 1);
+            }
         }
-        let (mut f, inbox) = steered();
-        let slow = Arc::new(Slow(f.demux.clone(), inbox, Mutex::default()));
-        f.reader.context.sink = slow.clone();
-        f.reader.handle(steer("a", 1));
-        assert_eq!(*slow.2.lock().unwrap(), [(1, false)]);
+        for disposition in [InputDisposition::Steer, InputDisposition::SteerAsPrompt] {
+            let running = disposition == InputDisposition::Steer;
+            let (mut f, _) = steered();
+            if !running {
+                assert!(f.demux.end_turn(|| false).is_none());
+            }
+            let sink = Arc::new(AtAck(f.demux.clone(), disposition, AtomicUsize::new(0)));
+            f.reader.context.sink = sink.clone();
+            f.reader.handle(steer("a", 1));
+            assert_eq!(sink.2.load(Ordering::SeqCst), 2);
+            assert_eq!(f.demux.end_turn(|| true).is_some(), running);
+        }
     }
 
     #[test]

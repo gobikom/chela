@@ -201,6 +201,30 @@ word. And so does a command where a backslash at a line end splits a redirection
 start of a substitution, where an operator stands right before a process substitution, or where `<<`
 stands in arithmetic outside `$((..))`, in a subscript or in `${..}`.
 
+*Forms that shells read differently (chela#545).* The command is read more than once, and any
+reading may refuse. In the last one the words that a brace expansion makes are the words of the
+command, a word made only of expansions may be empty and so may be gone between a launcher and its
+command, and the end of a `$(..)` is looked for past a `)` inside `${..}`, also in double quotes.
+The far search skips heredoc text when it can match the end word. Only a far end later than the
+near end counts; otherwise this reading uses the near end, as on main. Text read as a script is
+checked as code.
+A substitution that starts with a subshell is read as commands too. A path to the shell's own input,
+as its script or its start file, is a script on stdin; it never takes the place of another check of
+that shell. Brace words, ranges and the search for the end are paid for from the work budget,
+including blank heredoc lines. Hitting the work or nesting limit in the far search refuses the
+command instead of falling back.
+The cost to honest commands: a command substitution in braces (or syntax that looks like one) can
+be refused, as can a substitution whose later end exposes text that the checker cannot read.
+A heredoc can still be refused when a body line starts with the end word followed by a closing
+parenthesis and the body also contains an unclosed expansion. Other families include an ambiguous
+carriage return in a heredoc end word or closing line, a word whose braces make more
+than 4096 words (a range of over 1024 numbers counts as two), a script path ending in an exact
+`fd` component and a nonzero descriptor number when the input text is unknown, a script named by
+a pattern when unknown text is piped to it, and a launcher with a variable before a word that
+would be refused as the command itself. Known quoted heredoc data can also be refused as shell
+code when the script operand looks like a pattern that could name the shell's own input. A variable
+in any other place is still not followed.
+
 ### 4.4 Display-only invariants (BUX-4, chela#567 #759)
 
 - **MILESTONE-PROVENANCE.** A milestone (`PR`, `test`, `lint`, `CI`) is set only by the
@@ -715,9 +739,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     dropped because the turn was stopped, are never taken. `kind: command` can still start a
     task (`/retry`). A `--proactive` wake turn is not an input line: it emits no `input_taken`
     and does not change `waiting`; it is identified by `task_start.wake_source`. Plain
-    `--interactive` only (framed sessions use `input_ack`, and these events for a `steer` frame
-    alone). Off by
-    default: without both conditions stdout is unchanged and text mode never emits them.
+    `--interactive` with `CHELA_INPUT_EVENTS=1` and stream-json; framed sessions instead
+    report steers as described below, without that flag.
     A steer applied mid-turn gets `input_received` and never `input_taken`; that is not a
     leak. These events are written under the stdin reader's lock, so a client must keep draining
     stdout: one that stops reading also stops chela reading stdin, a typed `STOP` included
@@ -1180,28 +1203,32 @@ resume(session_id) -> session                           # reattach from SQLite s
     `no_turn_running`. A billing error is the plain REPL's `credits_exhausted` `error` event, then
     the reply with `failed` and no lines; after another provider error the oldest messages are
     dropped without a summary and the code is `ok`. `retry` becomes a prompt before any check of a
-    prompt runs, so it skips none; once its skill and attachments are read it resets the task budget,
-    as the end of a task does in the plain REPL. A task ends where the plain REPL ends it and the same rule picks
+    prompt runs, so it skips none. A retry that runs restores any saved task state and, in the
+    framed loop, resets the task budget (the plain REPL resets it at task end). A skipped
+    duplicate leaves the task state and budget alone in both loops.
+    Otherwise a task ends where the plain REPL ends it and the same rule picks
     the task to resume, but this loop never archives one: the session keeps the state, marked as
     ended, and the model still sees it. Three things differ from the plain REPL. A prompt that
     billing refused with no goal open is sent again whole, also after a skipped duplicate or, with
-    `max_retries` 0, a transient error. After a prompt that was refused for its skill or an attachment
-    there is nothing to retry until another prompt runs. A skill that cannot be read leaves an open
+    `max_retries` 0, a transient error. A prompt refused for its skill or an attachment blocks
+    `/retry` until another prompt runs or is skipped as a duplicate. A skill that cannot be read leaves an open
     goal open. With nothing to retry the answer is the `error` event `retry_failed` alone.
     **steer** (chela#609, `--approval-channel` only, refused `no_human_channel` otherwise):
-    `steer {text}` is what `/steer <text>` is in the plain REPL. The reader decides once, under the
-    lock that also ends the turn, and acks after that: while a prompt's turn runs the text goes into
-    the turn, which reads it at its next step; otherwise (idle, `compact`, or more than 64 steers in
-    one turn) it is queued as a prompt. `input_received {input_seq, disposition, waiting}` says which
-    (`steer` | `steer_as_prompt`), with the frame's `n` as `input_seq`; `process_start.input_events`
-    stays absent. The steers a turn ended without reading, or read in a turn that failed, run
-    together as the next prompt, before queued work: `input_taken` with `source: steer` and the `n` of the first.
-    When the turn was interrupted, or the session ends, each of them gets a second `input_ack`,
-    `rejected` with `not_delivered`. A steer never answers an approval. `text` that is not a string, or a
-    `skill` or `attachments` key, is `malformed`, as is every `steer` for an older chela. Unlike in the
-    plain REPL, a steer that becomes a prompt is never run as a command (`/exit`), an interrupt
-    accepted after the turn's last look at it still drops the steers left over, and after a failed
-    turn they keep the order they came in.
+    The reader decides and acks under the same lock that ends the turn. A running turn reads the
+    text at its next step; otherwise (idle, `compact`, or past 64 steers in one turn) it is queued
+    as a prompt, or refused `queue_full` if the work queue is full. Without `CHELA_INPUT_EVENTS`,
+    an accepted steer still emits `input_received {input_seq, disposition, waiting}` (`steer` or
+    `steer_as_prompt`), numbered by the frame's `n`. `process_start.input_events` stays absent.
+    Leftovers run in arrival order as one prompt before queued work, emitting `input_taken` with
+    `source: steer` and the first frame's `n`. After a transient failure this only happens with
+    `max_retries` 0: by default, exhausting the retries is a hard error.
+    A stop, session end, hard error, or exhausted context drops the leftovers;
+    a duplicate check can skip the merged prompt. In either case every dropped id gets a second
+    `input_ack`, `rejected` with `not_delivered`. A hard error takes the whole turn out of the
+    conversation, so this includes the steers which that turn had read: the model may have acted on
+    them, and sending one again may do it twice. Missing, non-string, or blank `text`, and any
+    `skill`, `attachments`, or `steer_ids` key are `malformed`. A steer never answers an approval
+    or runs as a slash command.
     **`--allow-set-model`** (framed interactive input only, else a usage error): accepts
     `set_model` without the approval channel, and no other frame that needs the channel. It
     changes no policy, sandbox or approval tier and is not passed to sub-agents. The frame MAC
@@ -1310,7 +1337,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     an add-on client per §5, on P1b–P1d plumbing.
     With `chela-tui --answer-approvals` (chela#471, opt-in, Linux and macOS) it writes the framed input
     itself (`crates/chela-tui/src/wire.rs`): the `auth_init` line first, then one signed frame per
-    user input, with ids `t<n>`. It sends `prompt`, `steer`, `set_model`, `interrupt`, `approval_answer`,
+    user input, with ids `t<n>`. It sends `prompt`, `set_model`, `interrupt`, `approval_answer`,
     `plan_decision` (a plan whole: every step approved, or `cancel`) and, for the names in
     `process_start.commands`, `command`, and refuses the other slash commands locally. A card takes a key only 750 ms after both its first draw and the last key or
     paste, and never a ctrl or alt chord. An edit starts from the `command` of the action, and the

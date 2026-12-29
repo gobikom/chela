@@ -12710,7 +12710,7 @@ mod wire_tests {
             (
                 "t2",
                 "not_delivered",
-                "steer dropped (not_delivered): then right",
+                "steer dropped (not_delivered; a turn that read it may have acted on it): then right",
             ),
             ("t1", "malformed", "an older chela has no /steer): go left"),
         ] {
@@ -12735,7 +12735,7 @@ mod wire_tests {
         feed(&mut app, steer_prompt(1));
         assert!(app.live.busy && text(&app).contains("no turn is running"));
         feed(&mut app, rejected("t1", "not_delivered"));
-        assert!(!app.live.busy && text(&app).contains("steer dropped (not_delivered): go left"));
+        assert!(!app.live.busy && text(&app).contains("steer dropped (not_delivered; a turn that read it may have acted on it): go left"));
     }
 
     #[test]
@@ -12822,7 +12822,7 @@ mod wire_tests {
         feed(&mut app, rejected("t1", "not_delivered\u{2028}ignored"));
         assert_eq!(app.pending.len(), 1);
         assert!(text(&app).ends_with(&format!(
-            "steer dropped (not_delivered): {long} [REDACTED:github-token] tail"
+            "steer dropped (not_delivered; a turn that read it may have acted on it): {long} [REDACTED:github-token] tail"
         )));
         app.pending.clear();
         feed(&mut app, rejected("t1", "not_delivered"));

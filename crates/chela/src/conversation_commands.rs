@@ -38,14 +38,17 @@ pub(crate) fn resume_prompt(outcome: TaskOutcome, ts: &TaskState) -> String {
     )
 }
 
-/// The outcome of the task that a turn ended, or `None` if it goes on (chela#280): a task ENDS
-/// when the turn ends without AssistantStopped, or (chela#624) when a delegation's callback
-/// already went out: as Replied, not Done, while its work ACs are unverified. `delegation_info`
+/// The outcome of the task that a turn ended, or `None` if it goes on (chela#280): a duplicate
+/// ends nothing. `AssistantStopped` only ends a task when a delegation's callback already went
+/// out: as Replied, not Done, while its work ACs are unverified. `delegation_info`
 /// is required: `/retry` restores a passed callback without the delegation.
 pub(crate) fn ended_task_outcome<C: ApiClient, T: ToolExecutor + SkillPreparer>(
     ended: TurnEnd,
     runtime: &ConversationRuntime<C, T>,
 ) -> Option<TaskOutcome> {
+    if ended == TurnEnd::DuplicateSkipped {
+        return None;
+    }
     if ended == TurnEnd::AssistantStopped {
         runtime.delegation_info()?;
         let state = runtime.task_state().filter(|s| s.callback_passed())?;
@@ -86,19 +89,23 @@ impl Retry {
         result: &Result<TurnSummary, RuntimeError>,
         runtime: &mut ConversationRuntime<C, T>,
     ) {
+        // A skipped duplicate clears the refusal but leaves the task and retry targets alone.
         self.refused = false;
+        if matches!(result, Ok(s) if s.ended == TurnEnd::DuplicateSkipped) {
+            return;
+        }
         let outcome = match result {
             Err(error) if error.is_transient() => return,
             Err(error) => Some(error_task_outcome(error)),
             Ok(summary) => ended_task_outcome(summary.ended, runtime),
         };
-        if !matches!(result, Ok(s) if s.ended == TurnEnd::DuplicateSkipped) {
-            self.resend = None;
-        }
+        self.resend = None;
         let Some(outcome) = outcome else { return };
         let task = runtime.end_task();
         if task.is_none() && matches!(result, Err(e) if e.is_credits_exhausted()) {
-            self.resend = Some(payload.clone());
+            let mut prompt = payload.clone();
+            prompt.remove("steer_ids");
+            self.resend = Some(prompt);
         }
         let ended = [(outcome, task.as_ref())];
         self.failed = last_retryable(ended.into_iter()).or(self.failed.take());
@@ -252,6 +259,41 @@ mod tests {
             assert_eq!(runtime.delegation_info().is_some(), prompt == DELEGATED);
             let outcome = ended_task_outcome(TurnEnd::AssistantStopped, &runtime);
             assert_eq!(outcome, want, "{callback:?} {work:?}");
+            assert_eq!(
+                ended_task_outcome(TurnEnd::DuplicateSkipped, &runtime),
+                None
+            );
+            let mut retry = Retry {
+                failed: Some((TaskOutcome::Failed, TaskState::new("previous"))),
+                resend: Some(Payload::new()),
+                refused: true,
+            };
+            let skipped = Ok(TurnSummary {
+                ended: TurnEnd::DuplicateSkipped,
+                assistant_messages: vec![],
+                tool_results: vec![],
+                iterations: 0,
+                usage: Default::default(),
+                context_exhausted: false,
+            });
+            retry.turn_ended(&Payload::new(), &skipped, &mut runtime);
+            assert!(!retry.refused);
+            assert!(!runtime.task_state().unwrap().ended);
+            assert!(retry.resend.is_some());
+            assert_eq!(retry.failed.take().unwrap().1.goal, "previous");
+
+            runtime.end_task();
+            let mut payload = serde_json::from_value(serde_json::json!({
+                "text": "again", "steer_ids": ["a", "b"]
+            }))
+            .unwrap();
+            retry.turn_ended(
+                &payload,
+                &Err(RuntimeError::credits_exhausted("p", "m")),
+                &mut runtime,
+            );
+            payload.remove("steer_ids");
+            assert_eq!(retry.prompt().unwrap().0, payload);
         }
     }
 

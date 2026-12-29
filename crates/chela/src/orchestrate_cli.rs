@@ -11,6 +11,7 @@ use chela_context::mailbox;
 use chela_context::redactor::SecretRedactor;
 use chela_context::worker_result::CostSummary;
 use chela_context::{open_read_only, SessionStore};
+use chela_kernel::config::SandboxPreset;
 use chela_kernel::gate::sanitize_reason;
 use chela_kernel::supervisor::TickOutcome;
 use chela_transport::ExitCode;
@@ -18,6 +19,7 @@ use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
 
+use crate::batch_lock;
 use crate::orchestrate_issues;
 use crate::supervisor_cli::{
     self, LoopHooks, SupervisorCliOptions, SupervisorExit, WorkerChoice, ORCHESTRATE_PREFIX,
@@ -66,6 +68,8 @@ pub(crate) enum OrchestrateOptions {
         bin: Option<PathBuf>,
         quiet: bool,
         no_commands: bool,
+        /// chela#652: the least sandbox level of this batch's workers.
+        sandbox: Option<SandboxPreset>,
         gate_file: Option<PathBuf>,
         /// chela#282: concurrent supervisor slots, 1..=8 (1 = today's single loop).
         max_parallel: u8,
@@ -81,6 +85,9 @@ pub(crate) enum OrchestrateOptions {
 const EXTERNAL_WORKER: &str =
     "--no-commands needs the in-process worker: an external worker's tools cannot be limited";
 
+const EXTERNAL_SANDBOX: &str =
+    "--sandbox needs the in-process worker: an external worker cannot be confined";
+
 impl OrchestrateOptions {
     pub(crate) fn parse(args: &[String]) -> Result<Self, String> {
         let mut flags = HashMap::new();
@@ -90,7 +97,7 @@ impl OrchestrateOptions {
                 "--quiet" | "--json" | "--allow-external-author" | "--no-commands" => "",
                 "--batch" | "--report" | "--worker" | "--claude-bin" | "--gate-file"
                 | "--issues" | "--repo" | "--batch-id" | "--gh-bin" | "--agent"
-                | "--max-parallel" | "--mail-to" => args
+                | "--max-parallel" | "--mail-to" | "--sandbox" => args
                     .next()
                     .filter(|v| !v.is_empty() && (flag == "--report" || !v.starts_with("--")))
                     .ok_or_else(|| format!("chela orchestrate: {flag} requires a value"))?,
@@ -119,6 +126,12 @@ impl OrchestrateOptions {
                     if no_commands && worker != WorkerChoice::InProcess {
                         return Err(usage(EXTERNAL_WORKER.into()));
                     }
+                    let sandbox = flags.remove("--sandbox").map(str::parse::<SandboxPreset>);
+                    let sandbox =
+                        (sandbox.transpose()).map_err(|e| usage(format!("--sandbox: {e}")))?;
+                    if sandbox.is_some() && worker != WorkerChoice::InProcess {
+                        return Err(usage(EXTERNAL_SANDBOX.into()));
+                    }
                     let source = match mode {
                         (Some(path), ..) => Source::File(path.into()),
                         (_, _, Some(list)) => {
@@ -132,6 +145,7 @@ impl OrchestrateOptions {
                         bin,
                         quiet: flags.remove("--quiet").is_some(),
                         no_commands,
+                        sandbox,
                         gate_file: flags.remove("--gate-file").map(PathBuf::from),
                         max_parallel: flags
                             .remove("--max-parallel")
@@ -764,6 +778,33 @@ fn in_git_work_tree(cwd: &str) -> bool {
         .any(|dir| dir.join(".git").exists())
 }
 
+/// The sandbox level this run asks for its workers: the stricter of the flag and what an
+/// earlier run of the batch recorded, so a resume keeps the level without the flag.
+fn asked_level(
+    path: &Path,
+    id: &str,
+    flag: Option<SandboxPreset>,
+    worker: &WorkerChoice,
+    err: &mut dyn Write,
+) -> Result<Option<SandboxPreset>, String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let cwd = ledger::canonical_cwd(&cwd).map_err(|e| e.to_string())?;
+    let home = path.parent().unwrap_or(Path::new("."));
+    let recorded = batch_lock::peek_level(home, cwd.as_str(), id)?;
+    let asked = batch_lock::strictest(recorded, flag);
+    if *worker != WorkerChoice::InProcess && asked.is_some_and(SandboxPreset::restricts_filesystem)
+    {
+        return Err(format!(
+            "batch {id} was started with a sandbox level; an external worker cannot be confined"
+        ));
+    }
+    if let (Some(flag), Some(kept)) = (flag, asked.filter(|_| asked != flag)) {
+        let (flag, kept) = (flag.as_str(), kept.as_str());
+        let _ = writeln!(err, "[chela] orchestrate {id}: this batch was started with --sandbox {kept}; --sandbox {flag} does not loosen it (use a new batch_id)");
+    }
+    Ok(asked)
+}
+
 struct Observer {
     batch: Batch,
     max_parallel: u8,
@@ -789,21 +830,22 @@ impl LoopHooks for Observer {
         label: &str,
         r: &SecretRedactor,
         err: &mut dyn Write,
+        sandbox: Option<SandboxPreset>,
     ) -> Result<(), SupervisorExit> {
         let id = &self.batch.batch_id;
         let scope = Scope { cwd, id };
         // One driver per batch, taken before any ledger write (chela#256).
         let home = self.path.parent().unwrap_or(Path::new("."));
-        match crate::batch_lock::acquire(home, cwd, id) {
+        match batch_lock::acquire(home, cwd, id) {
             Ok((file, _)) => self.lock = Some(file),
-            Err(crate::batch_lock::LockError::Busy(lock)) => {
+            Err(batch_lock::LockError::Busy(lock)) => {
                 let msg = format!(
                     "another chela orchestrate is driving batch {id} (lock {}); not driving",
                     lock.display()
                 );
                 return Err(diagnostic(err, r, ExitCode::PolicyBlock, &msg));
             }
-            Err(crate::batch_lock::LockError::Io(e)) => {
+            Err(batch_lock::LockError::Io(e)) => {
                 let msg = format!("cannot take the batch driver lock: {e}");
                 return Err(diagnostic(err, r, ExitCode::TaskFailed, &msg));
             }
@@ -814,6 +856,19 @@ impl LoopHooks for Observer {
         if let Some(bridge) = &mut self.bridge {
             (bridge.check(writer, cwd))
                 .map_err(|e| diagnostic(err, r, ExitCode::PolicyBlock, &e))?;
+        }
+        if let Some(lock) = &mut self.lock {
+            // Read again under the lock: another run may have asked for more since.
+            let recorded = batch_lock::read_level(lock)
+                .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
+            if batch_lock::strictest(sandbox, recorded) != sandbox {
+                let msg = "another run asked for a stricter sandbox level; run this again";
+                return Err(diagnostic(err, r, ExitCode::TaskFailed, msg));
+            }
+            if recorded != sandbox {
+                batch_lock::record_level(lock, sandbox)
+                    .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
+            }
         }
         scope
             .submit(writer, &self.batch, label)
@@ -1202,6 +1257,7 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
             max_parallel,
             mail_to,
             no_commands,
+            sandbox,
         } => {
             // Inherited by every child; this process runs no model tools.
             if no_commands {
@@ -1224,8 +1280,14 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
                 Ok(batch) => batch,
                 Err(msg) => return diagnostic(&mut err, &pattern, ExitCode::PolicyBlock, &msg),
             };
+            let path = SessionStore::default_path();
+            let sandbox = match asked_level(&path, &batch.batch_id, sandbox, &worker, &mut err) {
+                Ok(sandbox) => sandbox,
+                Err(msg) => return diagnostic(&mut err, &pattern, ExitCode::TaskFailed, &msg),
+            };
             let mut options = SupervisorCliOptions::for_batch(&batch.batch_id, worker, bin)
-                .with_parallel(max_parallel);
+                .with_parallel(max_parallel)
+                .with_sandbox(sandbox);
             let id = &batch.batch_id;
             match gate_file
                 .as_deref()
@@ -1257,7 +1319,7 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
             let mut hooks = Observer {
                 batch,
                 max_parallel,
-                path: SessionStore::default_path(),
+                path,
                 cwd: String::new(),
                 quiet,
                 db: None,
@@ -1421,7 +1483,7 @@ mod tests {
             let mut err = Vec::new();
             let r = observer.redactor.clone();
             observer
-                .before_loop(&mut writer, &self.cwd, "in-process", &r, &mut err)
+                .before_loop(&mut writer, &self.cwd, "in-process", &r, &mut err, None)
                 .unwrap();
             let opts = SupervisorCliOptions::for_batch("batch", WorkerChoice::InProcess, None);
             let cfg = SupervisorConfig {
@@ -1708,6 +1770,73 @@ mod tests {
         }
         let mode = "chela orchestrate: flags do not match the selected mode";
         assert_eq!(parse("--report r --no-commands").unwrap_err(), mode);
+    }
+
+    /// chela#652: `--sandbox` takes the chat's presets, for in-process batches only.
+    #[test]
+    fn sandbox_parses_every_preset_for_the_in_process_worker_only() {
+        let level = |line: &str| match parse(line) {
+            Ok(OrchestrateOptions::Batch { sandbox, .. }) => sandbox,
+            other => panic!("{line}: {other:?}"),
+        };
+        assert_eq!(level("--batch f.json"), None);
+        for preset in SandboxPreset::ALL {
+            let line = format!("--batch f.json --sandbox {}", preset.as_str());
+            assert_eq!(level(&line), Some(preset));
+            let error = parse(&format!("{line} --worker named")).unwrap_err();
+            assert!(error.contains("needs the in-process worker"), "{error}");
+        }
+        for (line, wanted) in [
+            ("--batch f.json --sandbox", "requires a value"),
+            (
+                "--batch f.json --sandbox none",
+                "--sandbox: expected read-only",
+            ),
+            ("--batch f.json --sandbox Read-Only", "--sandbox: expected"),
+            (
+                "--report r --sandbox read-only",
+                "do not match the selected",
+            ),
+            (
+                "--batch f.json --sandbox read-only --sandbox read-only",
+                "duplicate flag --sandbox",
+            ),
+        ] {
+            let error = parse(line).unwrap_err();
+            assert!(error.contains(wanted), "{line}: {error}");
+        }
+    }
+
+    /// chela#652: a stricter level recorded after this run chose its own refuses the run before
+    /// any row; the level a run was built with is recorded for the next one.
+    #[test]
+    fn a_level_recorded_meanwhile_refuses_a_looser_run() {
+        let fx = Fixture::new();
+        let start = |sandbox| {
+            let mut observer = fx.observer();
+            let r = observer.redactor.clone();
+            let mut err = Vec::new();
+            let exit =
+                observer.before_loop(&mut fx.db(), &fx.cwd, "in-process", &r, &mut err, sandbox);
+            (exit, String::from_utf8(err).unwrap())
+        };
+        let rows = || -> i64 {
+            (fx.db()
+                .query_row("SELECT count(*) FROM ledger_tasks", [], |row| row.get(0)))
+            .unwrap()
+        };
+        let peek = || batch_lock::peek_level(fx.dir.path(), &fx.cwd, "batch").unwrap();
+        let (mut lock, _) = batch_lock::acquire(fx.dir.path(), &fx.cwd, "batch").unwrap();
+        batch_lock::record_level(&mut lock, Some(SandboxPreset::WorkspaceWrite)).unwrap();
+        drop(lock);
+        for looser in [None, Some(SandboxPreset::DangerFullAccess)] {
+            let (exit, err) = start(looser);
+            assert_eq!(exit, Err(SupervisorExit::Code(ExitCode::TaskFailed)));
+            assert!(err.contains("stricter sandbox level"), "{err}");
+            assert_eq!((rows(), peek()), (0, Some(SandboxPreset::WorkspaceWrite)));
+        }
+        assert_eq!(start(Some(SandboxPreset::ReadOnly)).0, Ok(()));
+        assert_eq!((rows(), peek()), (1, Some(SandboxPreset::ReadOnly)));
     }
 
     /// chela#282 T1: `--max-parallel` is digits only, 1..=8, once, and batch/issues only.
