@@ -923,8 +923,9 @@ impl Session {
             .env("CHELA_MODEL", "claude-opus-5")
             .env("ANTHROPIC_API_KEY", "sk-ant-mock")
             .env("DEEPSEEK_BASE_URL", format!("{url}/v1"))
-            .env("ANTHROPIC_BASE_URL", url)
-            .envs(env.iter().copied())
+            .env("ANTHROPIC_BASE_URL", &url)
+            .env("OPENAI_BASE_URL", url)
+            .envs(env.iter().map(|(k, v)| (k, v.replace("{root}", root_str))))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -3229,6 +3230,105 @@ fn commands_run(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn asked(events: &[Value]) -> bool {
     events.iter().any(|e| e["type"] == "approval_request")
+}
+
+/// Exercise the model's command executor, not the signed user-shell path.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn model_commands_use_the_approval_chat_default() {
+    use chela_kernel::config::SandboxPreset::WorkspaceWrite;
+    let supported = chela_tools::bash::preset_sandbox_status(
+        &std::env::current_dir().unwrap(),
+        Some(WorkspaceWrite),
+    )
+    .filesystem_active;
+    let rows = [
+        (true, false, true, "ask"),
+        (true, false, false, "auto"),
+        (true, true, false, "auto"),
+        (false, false, true, "ask"),
+        (false, false, true, "auto"),
+        (false, false, false, "ask"),
+        (false, false, false, "auto"),
+    ];
+    let cases = rows
+        .into_iter()
+        .flat_map(|row| [("bash", row), ("monitor_start", row)]);
+    for (tool, (probe, downgraded, credentials, mode)) in cases {
+        if probe && !supported {
+            eprintln!("skipping {tool} row (downgraded={downgraded}, credentials={credentials}, {mode}): no filesystem sandbox");
+            continue;
+        }
+        let mut env = vec![("CHELA_TERMINAL_CHAT", "1")];
+        if !probe {
+            env.push(("TMPDIR", "{root}/missing"));
+        }
+        if downgraded {
+            env.push(("HOME", "{root}/ws"));
+        }
+        if !credentials {
+            env.extend([
+                ("ANTHROPIC_API_KEY", ""),
+                ("CHELA_MODEL", "gpt-4o"),
+                ("OPENAI_API_KEY", "sk-mock"),
+            ]);
+        }
+        let mut s = Session::start_full(
+            "c609-model-default",
+            |root| {
+                std::fs::write(root.join("ws/readable.txt"), "inside").unwrap();
+                let command = format!(
+                    "cat readable.txt > ran.log; echo escape > '{}'; touch finished",
+                    root.join("outside").display()
+                );
+                let mut input = json!({"command": command});
+                if tool == "monitor_start" {
+                    input["description"] = json!("check sandbox writes");
+                }
+                tool_call_sse(tool, &input)
+            },
+            true,
+            &env,
+            &["--approval-commands", mode, "--cwd", "{root}/ws"],
+            "{}",
+        );
+        let start = &s.seen[0];
+        assert_eq!(start["sandbox_default"], true, "{start}");
+        assert_eq!(start["sandbox"], "workspace-write", "{start}");
+        assert_eq!(start["confinement_active"], probe && !downgraded, "{start}");
+        assert_eq!(
+            start["bash"],
+            if probe { "confined" } else { "off" },
+            "{start}"
+        );
+        s.send(json!({"type":"prompt","id":"p1","text":"run it"}));
+        // With credentials a refused command ends the turn without a result.
+        let next = s.wait_for("approval or turn_end", |e| {
+            e["type"] == "approval_request" || e["type"] == "turn_end"
+        });
+        if next["type"] == "approval_request" {
+            s.send(answer(&next, "a1", "allow"));
+            s.wait_for("turn_end", |e| e["type"] == "turn_end");
+        }
+        if probe && tool == "monitor_start" {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !s.root.join("ws/finished").exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let (events, _, root) = s.finish();
+        let ran = std::fs::read_to_string(root.join("ws/ran.log")).ok();
+        let escaped = root.join("outside").exists();
+        let finished = root.join("ws/finished").exists();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(finished, probe, "{events:#?}");
+        if !probe {
+            assert!(!asked(&events), "{events:#?}");
+            assert!(events.iter().any(|e| e["policy_id"] == "sandbox.startup"));
+        }
+        assert_eq!(ran.as_deref(), probe.then_some("inside"), "{events:#?}");
+        assert!(!escaped, "command escaped: {events:#?}");
+    }
 }
 
 /// `ask` (the default) asks; `auto` runs the same command unasked; an explicit

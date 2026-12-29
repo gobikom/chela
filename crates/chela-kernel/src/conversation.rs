@@ -12716,6 +12716,8 @@ mod tests {
             "ANTHROPIC_API_KEY",
             "ANTHROPIC_AUTH_TOKEN",
             "CHELA_IRREVERSIBLE_GRANT",
+            "CHELA_TERMINAL_CHAT",
+            "CHELA_INPUT_EVENTS",
         ]);
         let control = "CHELA_F6_CONTROL";
         let saved: Vec<_> = planted

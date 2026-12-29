@@ -23,17 +23,18 @@ about how commands are treated:
 
 - `bash` (chela#510): `off`, `confined` or `unconfined`: whether commands (`bash`) can run in
   this session and whether they run confined, as the policy this run resolved decides it, so a
-  client does not rebuild the rule from the three keys below. `off` means the policy refuses
-  commands (credentials are available and no sandbox is active) and no override lifts that.
-  Under `--approval-channel` no override lifts the refusal, so it reads `off` there, as the startup notice says. Other layers (a hook, a tier, an approval prompt) can still refuse or ask for a call. Left
-  out when not known.
+  client does not rebuild the rule from the keys below. `off` also covers a preset that could
+  not start. A downgraded approval-chat default without credentials reports `confined`: commands
+  still run inside the sandbox but can read files it could not protect, as the
+  `sandbox_confinement_downgraded` notice explains. Other layers can still refuse or ask.
 - `policy`: the policy the run resolved, `headless` or `allow-all`. It is not always the
   `--policy` you typed: with none typed, a run that finds no credential resolves to `allow-all`.
 - `confinement_active`: whether the policy engine treats the run as confined to the work
   folder. `false` is not a statement that a write outside the work folder will succeed.
 - `sandbox` (chela#465): the preset commands run under (`read-only`, `workspace-write` or
   `danger-full-access`), left out when there is none; `sandbox_default: true` (left out
-  otherwise) says chela chose `workspace-write` for a terminal chat with a credential.
+  otherwise) says chela chose `workspace-write`: for a terminal chat with credentials, or
+  for a marked framed approval chat even without credentials.
 - `bash_override: true` (left out otherwise): a policy override names the rule that turns
   commands off. That rule exists only when credentials are available (on disk or in the
   environment) and no sandbox is active, so the override changes nothing in a session without
@@ -61,6 +62,14 @@ they typed, can appear. Example (shortened):
 ```json
 {"type":"process_start","model":"claude-sonnet-5","provider":"anthropic","interactive":true,"skill_count":1,"skills":[{"name":"recap","source":"project_commands","description":"Summarise the session"}],"mcp_server_count":0,"agents":[{"name":"Explore","description":"Search agent, intended read-only","source":"built-in"}],"policy":"headless","confinement_active":true}
 ```
+
+Other startup notices:
+
+- `secrets_config_failed` (chela#609): a non-fatal `error` event (`fatal: false`) sent
+  after `bash_unavailable` when an approval chat keeps its default `workspace-write`
+  preset, the sandbox could not start, and the secrets config failed to load. It is not
+  sent when the sandbox starts but cannot protect secret files. The fixed `message` is
+  `The secrets config failed to load.`; it does not include a path or the underlying error.
 
 Tail a log human-readably with `jq`:
 

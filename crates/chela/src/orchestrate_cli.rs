@@ -70,6 +70,7 @@ pub(crate) enum OrchestrateOptions {
         no_commands: bool,
         /// chela#652: the least sandbox level of this batch's workers.
         sandbox: Option<SandboxPreset>,
+        sandbox_default: bool,
         gate_file: Option<PathBuf>,
         /// chela#282: concurrent supervisor slots, 1..=8 (1 = today's single loop).
         max_parallel: u8,
@@ -97,7 +98,8 @@ impl OrchestrateOptions {
         let mut args = args.iter().map(String::as_str);
         while let Some(flag) = args.next() {
             let value = match flag {
-                "--quiet" | "--json" | "--allow-external-author" | "--no-commands" | "--list" => "",
+                "--sandbox-default" | "--quiet" | "--json" | "--no-commands" | "--list" => "",
+                "--allow-external-author" => "",
                 "--batch" | "--report" | "--worker" | "--claude-bin" | "--gate-file"
                 | "--issues" | "--repo" | "--batch-id" | "--gh-bin" | "--agent"
                 | "--max-parallel" | "--mail-to" | "--sandbox" => args
@@ -140,7 +142,11 @@ impl OrchestrateOptions {
                     let sandbox = flags.remove("--sandbox").map(str::parse::<SandboxPreset>);
                     let sandbox =
                         (sandbox.transpose()).map_err(|e| usage(format!("--sandbox: {e}")))?;
-                    if sandbox.is_some() && worker != WorkerChoice::InProcess {
+                    let sandbox_default = flags.remove("--sandbox-default").is_some();
+                    if sandbox_default && sandbox.is_some() {
+                        return Err(usage("--sandbox-default conflicts with --sandbox".into()));
+                    }
+                    if (sandbox.is_some() || sandbox_default) && worker != WorkerChoice::InProcess {
                         return Err(usage(EXTERNAL_SANDBOX.into()));
                     }
                     let source = match mode {
@@ -157,6 +163,7 @@ impl OrchestrateOptions {
                         quiet: flags.remove("--quiet").is_some(),
                         no_commands,
                         sandbox,
+                        sandbox_default: sandbox_default && !no_commands,
                         gate_file: flags.remove("--gate-file").map(PathBuf::from),
                         max_parallel: flags
                             .remove("--max-parallel")
@@ -793,31 +800,38 @@ fn in_git_work_tree(cwd: &str) -> bool {
         .any(|dir| dir.join(".git").exists())
 }
 
-/// The sandbox level this run asks for its workers: the stricter of the flag and what an
-/// earlier run of the batch recorded, so a resume keeps the level without the flag.
+/// A chat default fills an empty record; an explicit flag can tighten it.
+#[rustfmt::skip] // compact: chela crate LOC budget
 fn asked_level(
     path: &Path,
     id: &str,
     flag: Option<SandboxPreset>,
+    sandbox_default: bool,
     worker: &WorkerChoice,
     err: &mut dyn Write,
-) -> Result<Option<SandboxPreset>, String> {
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let cwd = ledger::canonical_cwd(&cwd).map_err(|e| e.to_string())?;
+    r: &SecretRedactor,
+) -> Result<(Option<SandboxPreset>, Option<batch_lock::BatchLock>), SupervisorExit> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string()).and_then(|cwd| ledger::canonical_cwd(&cwd).map_err(|e| e.to_string()))
+        .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
     let home = path.parent().unwrap_or(Path::new("."));
-    let recorded = batch_lock::peek_level(home, cwd.as_str(), id)?;
+    // Keep the lock from the default decision through submission.
+    let lock = sandbox_default.then(|| driver_lock(home, cwd.as_str(), id, err, r)).transpose()?;
+    let recorded = batch_lock::peek_level(home, cwd.as_str(), id)
+        .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
+    if sandbox_default {
+        return Ok((recorded.or(Some(SandboxPreset::WorkspaceWrite)), lock));
+    }
     let asked = batch_lock::strictest(recorded, flag);
     if *worker != WorkerChoice::InProcess && asked.is_some_and(SandboxPreset::restricts_filesystem)
     {
-        return Err(format!(
-            "batch {id} was started with a sandbox level; an external worker cannot be confined"
-        ));
+        let msg = format!("batch {id} was started with a sandbox level; an external worker cannot be confined");
+        return Err(diagnostic(err, r, ExitCode::TaskFailed, &msg));
     }
     if let (Some(flag), Some(kept)) = (flag, asked.filter(|_| asked != flag)) {
         let (flag, kept) = (flag.as_str(), kept.as_str());
         let _ = writeln!(err, "[chela] orchestrate {id}: this batch was started with --sandbox {kept}; --sandbox {flag} does not loosen it (use a new batch_id)");
     }
-    Ok(asked)
+    Ok((asked, lock))
 }
 
 struct Observer {
@@ -837,6 +851,15 @@ struct Observer {
     bridge: Option<MailBridge>,
 }
 
+#[rustfmt::skip] // compact: chela crate LOC budget
+fn driver_lock(home: &Path, cwd: &str, id: &str, err: &mut dyn Write, r: &SecretRedactor) -> Result<batch_lock::BatchLock, SupervisorExit> {
+    match batch_lock::acquire(home, cwd, id) {
+        Ok((file, _)) => Ok(file),
+        Err(batch_lock::LockError::Busy(lock)) => Err(diagnostic(err, r, ExitCode::PolicyBlock, &format!("another chela orchestrate is driving batch {id} (lock {}); not driving", lock.display()))),
+        Err(batch_lock::LockError::Io(e)) => Err(diagnostic(err, r, ExitCode::TaskFailed, &format!("cannot take the batch driver lock: {e}"))),
+    }
+}
+
 impl LoopHooks for Observer {
     fn before_loop(
         &mut self,
@@ -851,19 +874,8 @@ impl LoopHooks for Observer {
         let scope = Scope { cwd, id };
         // One driver per batch, taken before any ledger write (chela#256).
         let home = self.path.parent().unwrap_or(Path::new("."));
-        match batch_lock::acquire(home, cwd, id) {
-            Ok((file, _)) => self.lock = Some(file),
-            Err(batch_lock::LockError::Busy(lock)) => {
-                let msg = format!(
-                    "another chela orchestrate is driving batch {id} (lock {}); not driving",
-                    lock.display()
-                );
-                return Err(diagnostic(err, r, ExitCode::PolicyBlock, &msg));
-            }
-            Err(batch_lock::LockError::Io(e)) => {
-                let msg = format!("cannot take the batch driver lock: {e}");
-                return Err(diagnostic(err, r, ExitCode::TaskFailed, &msg));
-            }
+        if self.lock.is_none() {
+            self.lock = Some(driver_lock(home, cwd, id, err, r)?);
         }
         let db =
             Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -872,23 +884,35 @@ impl LoopHooks for Observer {
             (bridge.check(writer, cwd))
                 .map_err(|e| diagnostic(err, r, ExitCode::PolicyBlock, &e))?;
         }
-        // Recheck both records under lock before allowing the sandbox chosen at startup.
-        if let Some(lock) = &mut self.lock {
-            let recorded = lock
-                .read_level()
-                .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
-            if batch_lock::strictest(sandbox, recorded) != sandbox {
-                let msg = "another run asked for a stricter sandbox level; run this again";
-                return Err(diagnostic(err, r, ExitCode::TaskFailed, msg));
-            }
-            if recorded != sandbox {
-                lock.record_level(sandbox)
-                    .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
-            }
+        let lock = self.lock.as_mut().expect("driver lock acquired above");
+        // Recheck both records under lock: another run may have tightened them since we chose.
+        let recorded =
+            (lock.read_level()).map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
+        if batch_lock::strictest(sandbox, recorded) != sandbox {
+            let msg = "another run asked for a stricter sandbox level; run this again";
+            return Err(diagnostic(err, r, ExitCode::TaskFailed, msg));
         }
-        scope
-            .submit(writer, &self.batch, label)
-            .map_err(|e| diagnostic(err, r, ExitCode::PolicyBlock, &e))?;
+        // If we crash during submission, a resume must keep this level.
+        let appended = if recorded == sandbox {
+            None
+        } else {
+            (lock.record_level(sandbox))
+                .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?
+        };
+        let before = appended.and_then(|_| scope.rows(writer).ok());
+        if let Err(mut e) = scope.submit(writer, &self.batch, label) {
+            // Submit can refuse after commit. Keep the stricter level unless both reads agree.
+            if let Some(len) = appended.filter(|_| {
+                before.is_some_and(|before| scope.rows(writer).is_ok_and(|after| before == after))
+            }) {
+                if let Err(restore) = lock.restore_record(len) {
+                    e.push_str(&format!(
+                        "; could not restore the batch's sandbox record: {restore}"
+                    ));
+                }
+            }
+            return Err(diagnostic(err, r, ExitCode::PolicyBlock, &e));
+        }
         self.redactor = r.clone();
         self.cwd = cwd.into();
         self.db = Some(db);
@@ -1304,6 +1328,7 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
             mail_to,
             no_commands,
             sandbox,
+            sandbox_default,
         } => {
             // Inherited by every child; this process runs no model tools.
             if no_commands {
@@ -1327,14 +1352,15 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
                 Err(msg) => return diagnostic(&mut err, &pattern, ExitCode::PolicyBlock, &msg),
             };
             let path = SessionStore::default_path();
-            let sandbox = match asked_level(&path, &batch.batch_id, sandbox, &worker, &mut err) {
-                Ok(sandbox) => sandbox,
-                Err(msg) => return diagnostic(&mut err, &pattern, ExitCode::TaskFailed, &msg),
+            let id = &batch.batch_id;
+            #[rustfmt::skip]
+            let (sandbox, lock) = match asked_level(&path, id, sandbox, sandbox_default, &worker, &mut err, &pattern) {
+                Ok(level) => level,
+                Err(exit) => return exit,
             };
             let mut options = SupervisorCliOptions::for_batch(&batch.batch_id, worker, bin)
                 .with_parallel(max_parallel)
                 .with_sandbox(sandbox);
-            let id = &batch.batch_id;
             match gate_file
                 .as_deref()
                 .map(chela_kernel::gate_rules::load_rules)
@@ -1373,7 +1399,7 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
                 previous: None,
                 failures: 0,
                 report: None,
-                lock: None,
+                lock,
                 bridge: mail_to.map(MailBridge::new),
             };
             let exit = supervisor_cli::run_hooked(options, &mut hooks);
@@ -1996,6 +2022,14 @@ mod tests {
                 "do not match the selected",
             ),
             (
+                "--batch f.json --sandbox read-only --sandbox-default",
+                "conflicts with --sandbox",
+            ),
+            (
+                "--batch f.json --worker exec-claude --claude-bin /bin/sh --sandbox-default",
+                "needs the in-process worker",
+            ),
+            (
                 "--batch f.json --sandbox read-only --sandbox read-only",
                 "duplicate flag --sandbox",
             ),
@@ -2003,6 +2037,340 @@ mod tests {
             let error = parse(line).unwrap_err();
             assert!(error.contains(wanted), "{line}: {error}");
         }
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn chat_default_only_fills_an_empty_sandbox_record() {
+        let fx = Fixture::new();
+        let cwd = ledger::canonical_cwd(&std::env::current_dir().unwrap()).unwrap();
+        for (id, record) in [("empty", None), ("open", Some(SandboxPreset::DangerFullAccess)), ("closed", Some(SandboxPreset::ReadOnly))] {
+            let (mut file, path) = batch_lock::acquire(fx.dir.path(), cwd.as_str(), id).unwrap();
+            file.record_level(record).unwrap();
+            drop(file);
+            let mut err = Vec::new();
+            let (level, lock) = asked_level(&fx.path(), id, None, true, &WorkerChoice::InProcess, &mut err, &fx.observer().redactor).unwrap();
+            assert_eq!(level, record.or(Some(SandboxPreset::WorkspaceWrite)));
+            assert!(err.is_empty() && lock.is_some());
+            assert_eq!(std::fs::read_to_string(path).unwrap(), record.map_or_else(String::new, |level| format!("{}\n", level.as_str())));
+        }
+    }
+
+    #[test]
+    fn no_commands_leaves_the_sandbox_record_empty() {
+        let mut fx = Fixture::new();
+        fx.cwd = ledger::canonical_cwd(&std::env::current_dir().unwrap())
+            .unwrap()
+            .as_str()
+            .to_owned();
+        let mut observer = fx.observer();
+        let r = observer.redactor.clone();
+        let mut err = Vec::new();
+        let OrchestrateOptions::Batch {
+            sandbox,
+            sandbox_default,
+            worker,
+            ..
+        } = parse("--batch f.json --no-commands --sandbox-default").unwrap()
+        else {
+            panic!("expected a batch");
+        };
+        let (sandbox, lock) = asked_level(
+            &fx.path(),
+            "batch",
+            sandbox,
+            sandbox_default,
+            &worker,
+            &mut err,
+            &r,
+        )
+        .unwrap();
+        observer.lock = lock;
+        observer
+            .before_loop(&mut fx.db(), &fx.cwd, "in-process", &r, &mut err, sandbox)
+            .unwrap();
+        assert_eq!(
+            batch_lock::peek_level(fx.dir.path(), &fx.cwd, "batch").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn sandbox_is_on_disk_during_submit_and_refusal_restores_the_record() {
+        for older in ["", "danger-full-access\nworkspace-write\n"] {
+            let fx = Fixture::new();
+            let (lock, path) = batch_lock::acquire(fx.dir.path(), &fx.cwd, "batch").unwrap();
+            std::fs::write(&path, older).unwrap();
+            let mut observer = fx.observer();
+            observer.lock = Some(lock);
+            let mut writer = fx.db();
+            let record_path = path.clone();
+            writer
+                .create_scalar_function(
+                    "sandbox_record",
+                    0,
+                    rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                    move |_| Ok(std::fs::read_to_string(&record_path).unwrap()),
+                )
+                .unwrap();
+            writer
+                .execute_batch(&format!(
+                    "CREATE TEMP TRIGGER refuse BEFORE INSERT ON ledger_tasks BEGIN
+                   SELECT CASE WHEN sandbox_record() = '{older}read-only\n'
+                     THEN RAISE(ABORT, 'refused with the sandbox recorded')
+                     ELSE RAISE(ABORT, 'sandbox was not recorded') END;
+                 END;"
+                ))
+                .unwrap();
+            let r = observer.redactor.clone();
+            let mut err = Vec::new();
+            let exit = observer.before_loop(
+                &mut writer,
+                &fx.cwd,
+                "in-process",
+                &r,
+                &mut err,
+                Some(SandboxPreset::ReadOnly),
+            );
+            assert_eq!(exit, Err(SupervisorExit::Code(ExitCode::PolicyBlock)));
+            let err = String::from_utf8(err).unwrap();
+            assert!(err.contains("refused with the sandbox recorded"), "{err}");
+            assert_eq!(std::fs::read_to_string(path).unwrap(), older);
+        }
+    }
+
+    #[test]
+    fn equal_sandbox_leaves_lock_record_unchanged_on_repeated_start() {
+        let fx = Fixture::new();
+        let (lock, path) = batch_lock::acquire(fx.dir.path(), &fx.cwd, "batch").unwrap();
+        let recorded = b"workspace-write\nread-only\n";
+        std::fs::write(&path, recorded).unwrap();
+        let mut observer = fx.observer();
+        observer.lock = Some(lock);
+        let mut writer = fx.db();
+        let r = observer.redactor.clone();
+        for call in 1..=2 {
+            observer
+                .before_loop(
+                    &mut writer,
+                    &fx.cwd,
+                    "in-process",
+                    &r,
+                    &mut Vec::new(),
+                    Some(SandboxPreset::ReadOnly),
+                )
+                .unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), recorded, "call {call}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_restore_failure_reaches_the_refusal_diagnostic() {
+        use std::os::fd::FromRawFd;
+
+        let fx = Fixture::new();
+        let mut observer = fx.observer();
+        // SAFETY: the name is NUL-terminated, and a successful call returns an owned fd.
+        let fd = unsafe {
+            libc::memfd_create(
+                c"sandbox-record".as_ptr(),
+                libc::MFD_ALLOW_SEALING | libc::MFD_CLOEXEC,
+            )
+        };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: fd was just created and has not been transferred.
+        let current = unsafe { File::from_raw_fd(fd) };
+        observer.lock = Some(batch_lock::BatchLock {
+            current,
+            legacy: None,
+        });
+        // SAFETY: fd is open and F_ADD_SEALS takes an integer. This allows appending but not rollback.
+        let sealed = unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) };
+        assert_eq!(sealed, 0, "{}", std::io::Error::last_os_error());
+        let mut writer = fx.db();
+        writer
+            .execute_batch(
+                "CREATE TEMP TRIGGER refuse BEFORE INSERT ON ledger_tasks BEGIN
+                   SELECT RAISE(ABORT, 'submission refused');
+                 END;",
+            )
+            .unwrap();
+        let r = observer.redactor.clone();
+        let mut err = Vec::new();
+        let exit = observer.before_loop(
+            &mut writer,
+            &fx.cwd,
+            "in-process",
+            &r,
+            &mut err,
+            Some(SandboxPreset::ReadOnly),
+        );
+        assert_eq!(exit, Err(SupervisorExit::Code(ExitCode::PolicyBlock)));
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("submission refused"), "{err}");
+        assert!(
+            err.contains("; could not restore the batch's sandbox record: "),
+            "{err}"
+        );
+    }
+
+    // One scoped row makes this non-deterministic SQLite function run once per scope read.
+    // The TEMP view is private to the writer; other connections see the real ledger.
+    fn probe_ledger_reads(
+        writer: &Connection,
+        mut probe: impl FnMut(usize) -> rusqlite::Result<()> + Send + 'static,
+    ) {
+        let mut read = 0;
+        writer
+            .create_scalar_function(
+                "probe_ledger_read",
+                1,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                move |_| {
+                    read += 1;
+                    probe(read)?;
+                    Ok(true)
+                },
+            )
+            .unwrap();
+        writer
+            .execute_batch(
+                "CREATE TEMP VIEW ledger_tasks AS
+                 SELECT * FROM main.ledger_tasks WHERE probe_ledger_read(id);",
+            )
+            .unwrap();
+    }
+
+    fn refuse_changed_membership(fx: &Fixture, writer: &mut Connection) {
+        let mut observer = fx.observer();
+        observer.batch.tasks[0].key = "different".into();
+        let mut err = Vec::new();
+        assert_eq!(
+            observer.before_loop(
+                writer,
+                &fx.cwd,
+                "in-process",
+                &observer.redactor.clone(),
+                &mut err,
+                Some(SandboxPreset::ReadOnly),
+            ),
+            Err(SupervisorExit::Code(ExitCode::PolicyBlock))
+        );
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("membership changed"), "{err}");
+    }
+
+    #[test]
+    fn sandbox_stays_recorded_when_refused_submit_changes_only_status() {
+        let fx = Fixture::new();
+        let mut writer = fx.db();
+        let scope = fx.scope();
+        scope
+            .submit(&mut writer, &fx.observer().batch, "in-process")
+            .unwrap();
+        let mut expected = scope.rows(&writer).unwrap();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0].status, TaskStatus::Queued);
+        let id = expected[0].id;
+        let other = fx.db();
+        probe_ledger_reads(&writer, move |read| {
+            // Let a peer update the row during submit's own read, before its refusal.
+            if read == 2 {
+                assert_eq!(
+                    other.execute(
+                        "UPDATE ledger_tasks SET status='cancelled' WHERE id=?1",
+                        [id]
+                    )?,
+                    1
+                );
+            }
+            Ok(())
+        });
+        refuse_changed_membership(&fx, &mut writer);
+        expected[0].status = TaskStatus::Cancelled;
+        assert_eq!(scope.rows(&fx.db()).unwrap(), expected);
+        assert_eq!(
+            batch_lock::peek_level(fx.dir.path(), &fx.cwd, "batch").unwrap(),
+            Some(SandboxPreset::ReadOnly)
+        );
+    }
+
+    fn sandbox_stays_recorded_when_ledger_read_fails(fail_on: usize) {
+        let fx = Fixture::new();
+        let mut writer = fx.db();
+        let scope = fx.scope();
+        scope
+            .submit(&mut writer, &fx.observer().batch, "in-process")
+            .unwrap();
+        let before = scope.rows(&writer).unwrap();
+        assert_eq!(before.len(), 1);
+        let failed = std::sync::Arc::new(AtomicBool::new(false));
+        let probe_failed = failed.clone();
+        probe_ledger_reads(&writer, move |read| {
+            if read == fail_on {
+                probe_failed.store(true, SeqCst);
+                return Err(rusqlite::Error::UserFunctionError(Box::new(
+                    std::io::Error::other("injected ledger read failure"),
+                )));
+            }
+            Ok(())
+        });
+        refuse_changed_membership(&fx, &mut writer);
+        assert!(failed.load(SeqCst), "did not fail ledger read {fail_on}");
+        assert_eq!(scope.rows(&fx.db()).unwrap(), before);
+        assert_eq!(
+            batch_lock::peek_level(fx.dir.path(), &fx.cwd, "batch").unwrap(),
+            Some(SandboxPreset::ReadOnly)
+        );
+    }
+
+    #[test]
+    fn sandbox_stays_recorded_when_pre_submit_ledger_read_fails() {
+        sandbox_stays_recorded_when_ledger_read_fails(1);
+    }
+
+    #[test]
+    fn sandbox_stays_recorded_when_post_refusal_ledger_read_fails() {
+        // The middle read is the successful membership check inside submit.
+        sandbox_stays_recorded_when_ledger_read_fails(3);
+    }
+
+    #[test]
+    fn sandbox_stays_recorded_when_submit_refuses_after_commit() {
+        let fx = Fixture::new();
+        let mut writer = fx.db();
+        writer
+            .execute_batch(
+                "CREATE TEMP TRIGGER add_foreign_task AFTER INSERT ON ledger_tasks
+                 WHEN NEW.batch_id = 'batch' BEGIN
+                   INSERT INTO ledger_tasks (cwd, queue, batch_id, dedupe_key, spec_json,
+                                             status, created_ms, updated_ms)
+                   VALUES (NEW.cwd, NEW.queue, 'other', 'foreign', '{}', 'queued', 1, 1);
+                 END;",
+            )
+            .unwrap();
+        let start = |writer: &mut Connection, sandbox| {
+            let mut observer = fx.observer();
+            let r = observer.redactor.clone();
+            let mut err = Vec::new();
+            let exit = observer.before_loop(writer, &fx.cwd, "in-process", &r, &mut err, sandbox);
+            (exit, String::from_utf8(err).unwrap())
+        };
+        let (exit, err) = start(&mut writer, Some(SandboxPreset::ReadOnly));
+        assert_eq!(exit, Err(SupervisorExit::Code(ExitCode::PolicyBlock)));
+        assert!(err.contains("was modified concurrently"), "{err}");
+        let rows = fx.scope().rows(&fx.db()).unwrap();
+        let batches: Vec<_> = rows.iter().map(|row| row.batch_id.as_deref()).collect();
+        assert_eq!(batches, [Some("batch"), Some("other")]);
+        assert_eq!(
+            batch_lock::peek_level(fx.dir.path(), &fx.cwd, "batch").unwrap(),
+            Some(SandboxPreset::ReadOnly)
+        );
+
+        let (exit, err) = start(&mut fx.db(), Some(SandboxPreset::WorkspaceWrite));
+        assert_eq!(exit, Err(SupervisorExit::Code(ExitCode::TaskFailed)));
+        assert!(err.contains("stricter sandbox level"), "{err}");
     }
 
     /// chela#652: a stricter level recorded after this run chose its own refuses the run before
@@ -2034,6 +2402,15 @@ mod tests {
             assert!(err.contains("stricter sandbox level"), "{err}");
             assert_eq!((rows(), peek()), (0, Some(SandboxPreset::WorkspaceWrite)));
         }
+        let mut rejected = fx.observer();
+        start(Some(SandboxPreset::WorkspaceWrite)).0.unwrap();
+        rejected.batch.tasks[0].key = "different".into();
+        let r = rejected.redactor.clone();
+        #[rustfmt::skip]
+        let denied = rejected.before_loop(&mut fx.db(), &fx.cwd, "in-process", &r, &mut Vec::new(), Some(SandboxPreset::ReadOnly));
+        assert!(denied.is_err());
+        assert_eq!(peek(), Some(SandboxPreset::WorkspaceWrite));
+        drop(rejected);
         assert_eq!(start(Some(SandboxPreset::ReadOnly)).0, Ok(()));
         assert_eq!((rows(), peek()), (1, Some(SandboxPreset::ReadOnly)));
     }

@@ -4665,6 +4665,7 @@ fn orchestrate_sandbox_reaches_every_parallel_worker() {
 fn orchestrate_sandbox_survives_a_resume() {
     for (extra, looser) in [
         (&[][..], false),
+        (&["--sandbox-default"][..], false),
         (&["--sandbox", "danger-full-access"][..], true),
     ] {
         let (sb, mut calls) = held_fixture();

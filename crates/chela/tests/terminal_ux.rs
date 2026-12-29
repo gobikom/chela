@@ -923,12 +923,27 @@ mod bash_notice {
         let s = Sandbox::new();
         let mut cmd = s.command(&[], true);
         cmd.arg("--interactive");
-        let (code, stdout, stderr) = super::pty_run_typed(&mut cmd, false, true, b"/exit\n", None);
+        let batch = r#"{"batch_id":"wire","tasks":[{"key":"a","spec":{"agent":{"subagent_type":"absent","description":"fixture","prompt":"one"}}}]}"#;
+        std::fs::write(s.path("ws/batch.json"), batch).unwrap();
+        let typed = b"/orchestrate --batch batch.json\n/exit\n";
+        let (code, stdout, stderr) = super::pty_run_typed(&mut cmd, false, true, typed, None);
         assert_eq!(code, Some(0), "{stdout}\n{stderr}");
         let active = format!("chela: {}", default_line());
         let dropped = format!("chela: {OFF} {COULD_NOT}: ");
         let n = stderr.matches(&active).count() + stderr.matches(&dropped).count();
         assert_eq!(n, 1, "{stderr}");
+        if stderr.contains(&active) {
+            let locks = s.path("home/.chela/orchestrate-locks");
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            #[rustfmt::skip]
+            let recorded = || std::fs::read_dir(&locks).unwrap().flatten().any(|entry| std::fs::read_to_string(entry.path()).is_ok_and(|text| text == "workspace-write\n"));
+            while !recorded() {
+                assert!(std::time::Instant::now() < until, "no batch default");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        } else {
+            eprintln!("skipping batch sandbox assertion: no filesystem sandbox");
+        }
         assert!(!stderr.contains("Start with --sandbox"), "{stderr}");
         assert!(!stdout.contains(&s.key) && !stderr.contains(&s.key));
         // The same chat with stdin a pipe is not a terminal chat: today's notice.
@@ -1697,6 +1712,7 @@ mod doctor {
         assert_eq!(report["allow_set_model"], cfg!(unix), "{report}");
         assert_eq!(report["orchestrate_no_commands"], true, "{report}");
         assert_eq!(report["orchestrate_sandbox"], true, "{report}");
+        assert_eq!(report["approval_chat_default_sandbox"], true, "{report}");
         let channel = &report["approval_channel"];
         // Available without a reason, or unavailable with one. A test build is unsigned, so
         // macOS refuses it; Linux depends on the host's ptrace_scope.

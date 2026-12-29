@@ -186,8 +186,8 @@ pub fn scrub_grant_std(command: &mut std::process::Command) {
     command.env_remove(IRREVERSIBLE_GRANT_ENV);
 }
 
-/// Scrub the startup-injection variables and the irreversible grant, and clear the signal mask
-/// on a std `Command`.
+/// Scrub startup-injection variables, the irreversible grant and terminal-client markers, and
+/// clear the signal mask on a std `Command`.
 /// tokio callers use [`startup_injection_keys`] and `pre_exec(clear_signal_mask)` directly.
 pub fn harden_std(command: &mut std::process::Command) {
     // The fixed names always, so one that is set while the spawn waits does not get through.
@@ -196,6 +196,9 @@ pub fn harden_std(command: &mut std::process::Command) {
         command.env_remove(key);
     }
     scrub_grant_std(command);
+    command
+        .env_remove("CHELA_TERMINAL_CHAT")
+        .env_remove("CHELA_INPUT_EVENTS");
     reset_signal_mask_on_exec(command);
 }
 

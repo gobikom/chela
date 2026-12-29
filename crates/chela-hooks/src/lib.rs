@@ -1645,6 +1645,8 @@ mod tests {
             "ANTHROPIC_API_KEY",
             "ANTHROPIC_AUTH_TOKEN",
             "CHELA_IRREVERSIBLE_GRANT",
+            "CHELA_TERMINAL_CHAT",
+            "CHELA_INPUT_EVENTS",
         ]);
         let control = "B49_HOOK_CONTROL";
         let saved: Vec<(&str, Option<std::ffi::OsString>)> = planted
