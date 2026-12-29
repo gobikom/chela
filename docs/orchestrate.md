@@ -140,7 +140,7 @@ JSON fields (optional values are `null`):
   `totals` (`done`, `failed`, `cancelled`, `waiting`, `stuck`, `active`, `queued`,
   `reported_usd`, `cost_partial`).
 - `tasks`: `id`, `key`, `status`, `attempt`, `max_attempts`, `dispatches`, `approval`,
-  `title` (from the stored spec), `answer` (stored summary, only for `done`),
+  `title` (issue title, then agent description, then first non-blank prompt line, otherwise null), `answer` (stored summary, only for `done`),
   `created_ms`, `started_ms` (first lease), `ended_ms` (terminal transition),
   `latest_reason` (`null` for `done`), `latest_detail` (stored summary, only for a task that failed with it),
   `latest_reported_cost`, `cost_partial`. Title, answer, reason and detail are redacted,

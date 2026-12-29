@@ -991,6 +991,30 @@ fn safe_reason(r: &SecretRedactor, s: &str) -> String {
     sanitize_reason(&r.one_line_safe(s))
 }
 
+fn report_title(r: &SecretRedactor, spec_json: &str) -> Option<String> {
+    let spec: Value = serde_json::from_str(spec_json).ok()?;
+    let agent = &spec["agent"];
+    // Mask the full source before selecting a line so a cross-line secret is not cut in two.
+    let prompt = spec["prompt"]
+        .as_str()
+        .or_else(|| agent["prompt"].as_str())
+        .map(|s| r.redact_for_display_json(s));
+    let description;
+    let source = if let Some(title) = prompt.as_deref().and_then(orchestrate_issues::prompt_title) {
+        title
+    } else if let Some(s) = agent["description"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        description = r.redact_for_display_json(s);
+        &description
+    } else {
+        prompt.as_deref()?.lines().find(|s| !s.trim().is_empty())?
+    };
+    let title = safe_reason(r, source);
+    (!title.trim().is_empty()).then_some(title)
+}
+
 fn diagnostic(
     err: &mut dyn Write,
     r: &SecretRedactor,
@@ -1127,9 +1151,7 @@ impl BatchReport {
             // result in place, and the sweep is the other writer of `failed`.
             let together = task.status == TaskStatus::Failed
                 && task.reason.as_deref() != Some("lease_exhausted");
-            let title = serde_json::from_str::<Value>(&task.spec_json)
-                .ok()
-                .and_then(|spec| spec["title"].as_str().map(|s| safe_reason(r, s)));
+            let title = report_title(r, &task.spec_json);
             let summary = stored.as_ref().and_then(|v| v["summary"].as_str());
             let answer = summary.filter(|_| task.status == TaskStatus::Done);
             let detail = summary.filter(|s| together && !s.trim().is_empty());
@@ -1544,6 +1566,59 @@ mod tests {
         sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn report_title_ignores_later_title_lines_in_handwritten_prompts() {
+        let r = SecretRedactor::new(&HashMap::new());
+        let spec = json!({"prompt": "Handwritten prompt\nTitle: x"});
+        assert_eq!(
+            report_title(&r, &spec.to_string()).as_deref(),
+            Some("Handwritten prompt")
+        );
+    }
+
+    #[test]
+    fn report_title_prefers_the_agent_description_to_the_prompt() {
+        let r = SecretRedactor::new(&HashMap::new());
+        let spec = json!({"agent": {"subagent_type": "writer", "description": "Write the docs", "prompt": "Task instructions"}});
+        assert_eq!(
+            report_title(&r, &spec.to_string()).as_deref(),
+            Some("Write the docs")
+        );
+        let mut spec = spec;
+        spec["agent"]["description"] = json!(" \t");
+        assert_eq!(
+            report_title(&r, &spec.to_string()).as_deref(),
+            Some("Task instructions")
+        );
+    }
+
+    #[test]
+    fn report_title_masks_secrets_before_selecting_a_line() {
+        let r = SecretRedactor::new(&HashMap::from([(
+            "test-secret".into(),
+            "secret-prefix\nsecret-suffix".into(),
+        )]));
+        let spec = json!({"prompt": "Work on secret-prefix\nsecret-suffix\nMore instructions"});
+        assert_eq!(
+            report_title(&r, &spec.to_string()).as_deref(),
+            Some("Work on [REDACTED:test-secret]")
+        );
+    }
+
+    #[test]
+    fn report_title_is_none_for_blank_or_malformed_input() {
+        let r = SecretRedactor::new(&HashMap::new());
+        for spec in [
+            "{",
+            "{}",
+            r#"{"prompt":"\n \t","title":"Ignore the legacy key"}"#,
+            r#"{"prompt":"\u0000"}"#,
+            r#"{"agent":{"description":" \t","prompt":"\n"}}"#,
+        ] {
+            assert_eq!(report_title(&r, spec), None, "{spec}");
+        }
+    }
 
     struct Fixture {
         dir: tempfile::TempDir,

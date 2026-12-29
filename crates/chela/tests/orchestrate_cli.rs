@@ -1447,6 +1447,19 @@ fn orchestrate_list_caps_batches_in_both_forms() {
 }
 
 #[test]
+fn orchestrate_report_uses_the_first_non_blank_batch_prompt_line() {
+    let sb = Sandbox::new();
+    sb.file(r#"{"key":"a","spec":{"prompt":"\n \t\nFirst non-blank line\nMore instructions"}}"#);
+    let (code, out, err) = sb.drive(&[]);
+    assert_eq!(code, 0, "{out}{err}");
+
+    let (code, raw, err) = sb.run(&["orchestrate", "--report", "rel", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(report["tasks"][0]["title"], "First non-blank line");
+}
+
+#[test]
 fn report_projects_task_titles_answers_and_times() {
     use serde_json::{json, Value};
 
@@ -1474,13 +1487,13 @@ fn report_projects_task_titles_answers_and_times() {
         spec_json: spec.to_string(),
         max_attempts: 3,
     };
-    for (key, extra) in [
-        ("a", json!({"title": format!("Title {secret}")})),
-        ("b", json!({"title": "Failure"})),
-        ("c", json!({})),
+    for (key, prompt) in [
+        ("a", format!("Title {secret}")),
+        ("b", "Failure".into()),
+        ("c", "Queued".into()),
     ] {
-        let mut spec = extra;
-        spec["prompt"] = json!("one");
+        let spec = json!({"prompt": prompt});
+        chela_tools::worker_exec::validate_spec_json(&spec.to_string()).unwrap();
         ledger.submit(&task(key, spec), "test").unwrap();
     }
     set_time(200);
@@ -1563,7 +1576,7 @@ fn report_projects_task_titles_answers_and_times() {
     assert_eq!(tasks[0]["latest_detail"], Value::Null);
     assert_eq!(tasks[1]["title"], "Failure");
     assert_eq!(tasks[1]["latest_detail"], "cause");
-    assert_eq!(tasks[2].get("title"), Some(&Value::Null));
+    assert_eq!(tasks[2]["title"], "Queued");
     for task in &tasks[1..] {
         assert_eq!(task.get("answer"), Some(&Value::Null));
     }
@@ -2290,6 +2303,44 @@ fn orchestrate_issues_happy_path_foreign_worker_and_external_override() {
             .count(),
         2
     );
+}
+
+#[test]
+fn orchestrate_report_uses_issue_titles_with_or_without_an_agent() {
+    for in_process in [false, true] {
+        let sb = Sandbox::new();
+        sb.issue(
+            5,
+            "Actual issue title",
+            "Title: Not the issue title",
+            "OWNER",
+        );
+        let (code, out, err) = if in_process {
+            let gate = gate_file(&sb, DENY_DISPATCH);
+            sb.issues(
+                "5",
+                &[
+                    "--worker",
+                    "in-process",
+                    "--agent",
+                    "writer",
+                    "--gate-file",
+                    gate.to_str().unwrap(),
+                ],
+            )
+        } else {
+            sb.issues("5", &[])
+        };
+        assert_eq!(code, i32::from(in_process), "{out}{err}");
+        assert_eq!(sb.gh_calls(), 1);
+        let (code, raw, err) = sb.run(&["orchestrate", "--report", "iss", "--json"]);
+        assert_eq!(code, 0, "{err}");
+        let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            report["tasks"][0]["title"], "Actual issue title",
+            "in-process: {in_process}"
+        );
+    }
 }
 
 #[test]
