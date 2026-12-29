@@ -480,6 +480,14 @@ else pass "CC14-command-like-name: the name follows fixed text"; fi
 printf 'not an index' > "$CCT/.git/index"
 cc_modes CC10-git-fails 1
 
+# CC16 (#545 668-5): ci/provision-toolchain.sh runs the refusal, so a `paths:` list that names the one
+# names the other, or a change of the refusal would not start the workflow that runs it.
+CASES=$((CASES + 1))
+CC16=$(awk '/^ *- .*ci\/provision-toolchain\.sh.?$/ { p[FILENAME]++ } /^ *- .*ci\/refuse-cargo-config\.sh.?$/ { r[FILENAME]++ }
+  END { for (f in p) { n++; if (p[f] != r[f]) printf "%s ", f }; if (!n) printf "no-list-found" }' .github/workflows/*.yml)
+if [ -z "$CC16" ]; then pass "CC16-paths: every paths: list with ci/provision-toolchain.sh has ci/refuse-cargo-config.sh"
+else fail "CC16-paths: ci/refuse-cargo-config.sh is not beside ci/provision-toolchain.sh in: $CC16"; fi
+
 # P9: the pin.
 CASES=$((CASES + 1))
 if [[ "$CHAN" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
