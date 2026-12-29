@@ -1656,6 +1656,10 @@ pub struct SkippedHits {
 }
 
 impl SkippedHits {
+    pub(crate) fn record(&mut self, kind: std::io::ErrorKind) {
+        self.kinds.push(kind);
+    }
+
     /// Number of hits skipped. A lower bound when [`Self::limit_reached`] is true.
     #[must_use]
     pub fn count(&self) -> usize {
@@ -2064,7 +2068,7 @@ fn dir_missing(stored: &str) -> bool {
 
 /// `None` for a cwd that names no directory now, and for a relative one: a stored `.` would
 /// resolve against the reader's own cwd and so match every caller (chela#528 B-L1).
-fn canonical_cwd(path: &str) -> std::io::Result<Option<std::path::PathBuf>> {
+pub(crate) fn canonical_cwd(path: &str) -> std::io::Result<Option<std::path::PathBuf>> {
     use std::io::ErrorKind::{NotADirectory, NotFound};
     if !std::path::Path::new(path).is_absolute() {
         return Ok(None);

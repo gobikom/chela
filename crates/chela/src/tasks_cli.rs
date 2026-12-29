@@ -1025,6 +1025,10 @@ pub fn run_with(
     err: &mut dyn Write,
 ) -> ExitCode {
     let say = |err: &mut dyn Write, msg: &str| say(redactor, err, msg);
+    if let Some(refused) = chela_context::store::refused_home(db_path) {
+        say(err, &format!("chela tasks: {refused}"));
+        return ExitCode::TaskFailed;
+    }
     match std::fs::metadata(db_path) {
         Ok(m) if m.is_file() => {}
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {

@@ -204,10 +204,16 @@ pub fn run_with(
     (stdin, out): (&mut dyn Read, &mut dyn Write),
     err: &mut dyn Write,
 ) -> ExitCode {
-    let (path, internal) = (db_path.display(), ExitCode::Internal);
-    let text = match db_path.is_file() {
-        true => command_text(o, db_path, (cwd, from), r, (stdin, &SystemClock)),
-        false => Err(format!("chela msg: no session store at {path}")),
+    let internal = ExitCode::Internal;
+    let text = if let Some(refused) = chela_context::store::refused_home(db_path) {
+        Err(format!("chela msg: {refused}"))
+    } else if db_path.is_file() {
+        command_text(o, db_path, (cwd, from), r, (stdin, &SystemClock, err))
+    } else {
+        Err(format!(
+            "chela msg: no session store at {}",
+            db_path.display()
+        ))
     };
     let (msg, code) = match text.map(|text| writeln!(out, "{text}")) {
         Ok(Ok(())) => return ExitCode::Clean,
@@ -223,7 +229,7 @@ fn command_text(
     db_path: &Path,
     (cwd, from): (Option<&CanonCwd>, &str),
     r: &SecretRedactor,
-    (stdin, clock): (&mut dyn Read, &dyn LedgerClock),
+    (stdin, clock, err): (&mut dyn Read, &dyn LedgerClock, &mut dyn Write),
 ) -> Result<String, String> {
     let open =
         |e: &dyn std::fmt::Display| format!("chela msg: could not open the session store: {e}");
@@ -261,8 +267,10 @@ fn command_text(
     };
     let read = |e: &dyn std::fmt::Display| format!("chela msg: could not read the mailbox: {e}");
     let db = open_read_only(db_path).map_err(|e| open(&e))?;
-    let rows = mailbox::list(&db, scope, state, id, limit).map_err(|e| read(&e))?;
     if id.is_none() {
+        let (rows, skipped) =
+            mailbox::list_with_skipped(&db, scope, state, limit).map_err(|e| read(&e))?;
+        crate::sessions::report_left_out(&skipped, ("msg", "message(s)"), r, err);
         if o.json {
             let all = rows.iter().map(|l| mail_json(l, r, None)).collect();
             return Ok(Value::Array(all).to_string());
@@ -272,6 +280,7 @@ fn command_text(
         lines.push(format!("{} messages", rows.len()));
         return Ok(lines.join("\n"));
     }
+    let rows = mailbox::list(&db, scope, state, id, limit).map_err(|e| read(&e))?;
     let miss = [ABSENT, HIDDEN][usize::from(scope.is_some())];
     let l = rows.first().ok_or_else(|| miss.to_string())?;
     let present = mailbox::delivered_message_present(&db, &l.row).map_err(|e| read(&e))?;
@@ -822,7 +831,13 @@ mod tests {
             let r = SecretRedactor::new(&Default::default());
             let o = MsgOptions::parse(&args).unwrap();
             let a = ledger::canonical_cwd(Path::new(&t.real(A))).unwrap();
-            command_text(&o, &t.1, (Some(&a), "operator"), &r, (&mut &b""[..], clock))
+            command_text(
+                &o,
+                &t.1,
+                (Some(&a), "operator"),
+                &r,
+                (&mut &b""[..], clock, &mut std::io::sink()),
+            )
         };
         for line in ["list", &format!("show {id}")] {
             let e = text(line, &BadClock).unwrap_err();
@@ -885,7 +900,7 @@ mod tests {
                 &t.1,
                 (None, "operator"),
                 &r,
-                (&mut &b""[..], &SystemClock),
+                (&mut &b""[..], &SystemClock, &mut std::io::sink()),
             );
             assert_eq!(got, Err(NO_CWD.to_string()), "{line}");
         }
@@ -1004,6 +1019,48 @@ mod tests {
             &format!("mail {third}"),
         );
         assert_eq!(ids(&t.ok(&own, "list"))[0], third);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_reports_mail_with_an_unreadable_stored_directory() {
+        let t = T::new("skipped-cwd", &[SA, SB]);
+        let visible = t.send(A, "--to sa hi");
+        let _foreign = t.send(B, "--to sb hi");
+        let looped = t.0.join("looped");
+        std::os::unix::fs::symlink(&looped, &looped).unwrap();
+        let bad = looped.to_str().unwrap();
+        t.add(&[("su", B, "active", None, false)]);
+        t.conn()
+            .execute("UPDATE sessions SET cwd=?1 WHERE id='su'", [bad])
+            .unwrap();
+        for _ in 0..2 {
+            t.send(B, "--to su --all-cwd hi");
+        }
+        // A deleted directory is only another directory: hidden, not reported.
+        let gone = t.0.join("gone");
+        t.add(&[("sg", B, "active", None, false)]);
+        t.conn()
+            .execute(
+                "UPDATE sessions SET cwd=?1 WHERE id='sg'",
+                [gone.to_str().unwrap()],
+            )
+            .unwrap();
+        t.send(B, "--to sg --all-cwd hi");
+        let kind = looped.canonicalize().unwrap_err().kind();
+        let (code, out, err) = t.run(A, "list --limit 1", b"");
+        assert_eq!(code, ExitCode::Clean);
+        assert_eq!(ids(&out), [visible]);
+        assert_eq!(
+            err,
+            format!(
+            "chela msg: skipped 2 message(s) whose stored directory could not be read ({kind:?})\n"
+        )
+        );
+        let (code, out, err) = t.run(A, "list --all-cwd", b"");
+        assert_eq!(code, ExitCode::Clean);
+        assert_eq!(ids(&out).len(), 5);
+        assert!(err.is_empty(), "{err}");
     }
 
     /// #528 B-M1, B-L1: a stored cwd that cannot be resolved (a mode-000 parent) or is relative
