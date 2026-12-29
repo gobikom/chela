@@ -39,8 +39,9 @@ use chela_transport::text::joined_keeps;
 use chela_transport::ExitCode;
 
 /// THE CUT RULE (chela#32): nothing within this many bytes of a real cut is ever shown, counted
-/// by [`clear_of_cut`] as the least over the views the redactor searches, with [`solid_bytes`]
-/// of its output as a floor. The redactor cannot know a secret whose end was cut off, and what
+/// by [`clear_of_cut`] as the least over the views the redactor searches. A cut prompt also
+/// needs a line's worth of bytes in both that measure and the [`solid_bytes`] of its output.
+/// The redactor cannot know a secret whose end was cut off, and what
 /// is left of it reaches to the cut; so its start stays out of sight. Two limits: a secret with
 /// more than this many bytes before the cut can show its start, and a long prompt that is mostly
 /// blanks, written escapes or terminal sequences is always withheld.
@@ -449,8 +450,10 @@ fn preview_of(text: &str, cut: bool, guard: usize, redactor: &SecretRedactor) ->
         let line = cap_line(whole.trim());
         let near = text.floor_char_boundary(end.min(NEAR_BYTES));
         let same = |end: usize| cap_line(safe(end).trim()) == line;
-        let clear =
-            solid_bytes(&whole) >= LINE_CAP + guard && (same(near) || (near < end && same(end)));
+        let clear = solid_bytes(&whole) >= LINE_CAP + guard
+            && (same(near) || (near < end && same(end)))
+            // The one-line output can still contain bytes from inside terminal sequences.
+            && clear_of_cut(text, LINE_CAP + guard).is_some();
         clear.then_some(line)
     });
     shown.unwrap_or_else(|| "(prompt too long to preview)".into())
@@ -3069,6 +3072,23 @@ mod tests {
             "of {GENERATED}, {joined} joined: {first:?}"
         );
         assert!(joined > GENERATED / 20, "{joined}");
+
+        // These controls leave printable payload in the one-line form, but not the fold.
+        for (open, close) in [
+            ("\u{1b}]0;", "\u{7}"),
+            ("\u{1b}P", "\u{1b}\\"),
+            ("\u{9d}0;", "\u{9c}"),
+        ] {
+            for len in [LINE_CAP, 2 * LINE_CAP, 3 * LINE_CAP] {
+                let text = format!("{open}{}{close}{}", "x".repeat(len), "word ".repeat(32));
+                assert!(old_rule_shows(&text, 28, &redactor));
+                assert!(clear_of_cut(&text, 28).is_some());
+                assert_eq!(
+                    preview_of(&text, true, 28, &redactor),
+                    "(prompt too long to preview)"
+                );
+            }
+        }
     }
 
     /// chela#545: a line that reaches past the clear part is held back, though there is clear
