@@ -185,10 +185,106 @@ impl IrreversibleGate {
 mod tests {
     use super::*;
 
-    /// No input panics or overflows a small stack: deep, short and pseudo-random UTF-8, each
-    /// as the whole tool input and as the command. A plain push is still held after them all.
+    const PUSH: &str = "git push origin feat";
+
+    fn bash(command: &str) -> String {
+        serde_json::json!({ "command": command }).to_string()
+    }
+
+    /// The grant for one `git push` command of this ledger call.
+    fn grant(call_id: &str, command: &str) -> IrreversibleGrant {
+        IrreversibleGrant {
+            v: 1,
+            call_id: call_id.into(),
+            tool: "bash".into(),
+            action: "git_push".into(),
+            sha256: format!("{:x}", Sha256::digest(command.as_bytes())),
+        }
+    }
+
+    /// A request that no person can approve does not spend a grant, not even one that names
+    /// exactly this call.
     #[test]
-    fn check_never_panics_on_a_small_stack() {
+    fn an_unapprovable_request_keeps_the_grant() {
+        for (command, reason) in [
+            ("git push origin \u{e9}", "non_ascii"),
+            ("git push origin feat ", "whitespace"),
+        ] {
+            let granted = grant("ledger-1-d", command);
+            let gate = IrreversibleGate::test_new(true, Some(granted.clone()));
+            let held = gate.check("bash", &bash(command), PolicyDecision::Allow, || None);
+            assert!(matches!(held, PolicyDecision::Deny { .. }), "{reason}");
+            assert_eq!(gate.test_grant(), Some(granted), "{reason}");
+            let requests = gate.take_requests();
+            assert_eq!(requests.len(), 1, "{reason}");
+            // The grant names this action, so only the reason keeps it from being used.
+            assert_eq!(requests[0].action, "git_push");
+            assert_eq!(requests[0].unapprovable_reason.as_deref(), Some(reason));
+        }
+    }
+
+    /// A gate takes no grant that was issued for another ledger call.
+    #[test]
+    fn a_grant_for_another_call_is_not_used() {
+        for (granted_to, runs) in [("ledger-1-d", true), ("ledger-1-e", false)] {
+            let encoded = grant(granted_to, PUSH).render();
+            let gate = IrreversibleGate::new(Some("ledger-1-d".as_ref()), Some(&encoded));
+            let decision = gate.check("bash", &bash(PUSH), PolicyDecision::Allow, || None);
+            let allowed = matches!(decision, PolicyDecision::Allow);
+            assert_eq!(allowed, runs, "{granted_to}: {decision:?}");
+            assert_eq!(gate.take_requests().len(), usize::from(!runs));
+        }
+    }
+
+    /// A panic while the slot is locked breaks neither the grant nor the refusals.
+    #[test]
+    fn a_poisoned_lock_still_spends_the_grant_once() {
+        let gate = IrreversibleGate::test_new(true, Some(grant("ledger-1-d", PUSH)));
+        std::thread::scope(|scope| {
+            let poison = scope.spawn(|| {
+                let _slot = gate.slot.lock().unwrap();
+                panic!("expected: poisons the lock");
+            });
+            assert!(poison.join().is_err());
+        });
+        assert!(gate.slot.is_poisoned());
+        let check = || gate.check("bash", &bash(PUSH), PolicyDecision::Allow, || None);
+        assert_eq!(check(), PolicyDecision::Allow);
+        assert!(matches!(check(), PolicyDecision::Deny { .. }));
+        assert_eq!(gate.take_requests().len(), 1);
+    }
+
+    /// A call that is already denied, for this call or for the run, comes back unchanged. It
+    /// spends no grant and records no request.
+    #[test]
+    fn a_final_denial_is_returned_untouched() {
+        let (policy_id, reason) = (String::from("other"), String::from("no"));
+        for denial in [
+            PolicyDecision::Deny {
+                policy_id: policy_id.clone(),
+                reason: reason.clone(),
+            },
+            PolicyDecision::DenyTerminal { policy_id, reason },
+        ] {
+            for granted in [Some(grant("ledger-1-d", PUSH)), None] {
+                let gate = IrreversibleGate::test_new(true, granted.clone());
+                let after = gate.check("bash", &bash(PUSH), denial.clone(), || None);
+                assert_eq!(after, denial);
+                assert_eq!(gate.test_grant(), granted, "{denial:?}");
+                assert!(gate.take_requests().is_empty(), "{denial:?}");
+            }
+        }
+    }
+
+    /// No input panics or overflows the stack: deep, short and pseudo-random UTF-8, each as
+    /// the whole tool input and as the command. A plain push is still held after them all.
+    ///
+    /// The stack is 2 MiB, the default of a spawned thread. Every real caller is chela's main
+    /// thread, whose stack is larger (chela#685). The JSON parser stops at 128 levels, and
+    /// this test then needs about 264 KiB in a debug build with the workspace's features.
+    /// Recursion without a limit would still overflow here on the 5,000 levels below.
+    #[test]
+    fn check_never_panics_on_a_spawned_threads_stack() {
         let run = || {
             let gate = IrreversibleGate::test_new(true, None);
             let mut inputs = vec![
@@ -218,17 +314,15 @@ mod tests {
             for input in &inputs {
                 for tool in ["bash", "monitor_start", "read_file"] {
                     gate.check(tool, input, PolicyDecision::Allow, || None);
-                    let command = serde_json::json!({ "command": input }).to_string();
-                    gate.check(tool, &command, PolicyDecision::Allow, || None);
+                    gate.check(tool, &bash(input), PolicyDecision::Allow, || None);
                 }
             }
-            let push = r#"{"command":"git push origin feat"}"#;
-            let held = gate.check("bash", push, PolicyDecision::Allow, || None);
+            let held = gate.check("bash", &bash(PUSH), PolicyDecision::Allow, || None);
             assert!(matches!(held, PolicyDecision::Deny { .. }), "{held:?}");
             assert!(gate.take_requests().len() <= 8);
         };
         std::thread::Builder::new()
-            .stack_size(256 * 1024)
+            .stack_size(2 * 1024 * 1024)
             .spawn(run)
             .unwrap()
             .join()
