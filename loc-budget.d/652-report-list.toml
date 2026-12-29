@@ -1,0 +1,6 @@
+# Refs #652: read-only batch discovery and report fields, plus the shared current-reason accessor.
+# Reuses the report snapshot and reason sanitizer; CLI and ledger changes belong at these boundaries.
+# Measured from 860a3611: chela 31009 to 31133, chela-context 14381 to 14390.
+[budgets]
+chela = 124
+chela-context = 9

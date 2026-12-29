@@ -1333,6 +1333,242 @@ fn orchestrate_report_shows_the_stored_cause() {
     assert!(!out.contains(&secret) && !raw.contains(&secret), "{out}");
 }
 
+fn list_batches(sb: &Sandbox) -> serde_json::Value {
+    let (code, raw, err) = sb.run(&["orchestrate", "--list", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    serde_json::from_str(&raw).unwrap()
+}
+
+#[test]
+fn orchestrate_list_is_empty_without_batches_and_refuses_other_flags() {
+    let sb = Sandbox::new();
+    let empty = serde_json::json!({"batches": [], "truncated": false});
+    assert_eq!(list_batches(&sb), empty);
+    assert!(!sb.db_path().exists());
+    drop(rusqlite::Connection::open(sb.db_path()).unwrap());
+    assert_eq!(list_batches(&sb), empty);
+    drop(sb.db());
+    assert_eq!(list_batches(&sb), empty);
+    for extra in ["--quiet", "--version", "--help"] {
+        let (code, out, err) = sb.run(&["orchestrate", "--list", extra]);
+        assert_eq!(code, 2, "{err}");
+        assert!(
+            out.is_empty() && err.starts_with("chela orchestrate:"),
+            "{out}{err}"
+        );
+    }
+}
+
+#[test]
+fn orchestrate_list_scopes_orders_and_isolates_a_bad_batch() {
+    use serde_json::json;
+
+    let sb = Sandbox::new();
+    let older = sb.seed(&sb.cwd, "orchestrate:older", "older");
+    let newer = sb.seed(&sb.cwd, "orchestrate:newer", "newer");
+    let other = sb.path("other");
+    fs::create_dir(&other).unwrap();
+    sb.seed(&other, "orchestrate:other", "other");
+    let bad = sb.seed(&sb.cwd, "orchestrate:bad", "bad");
+    let db = sb.db();
+    for (queue, batch_id, updated_ms) in [
+        ("orchestrate:newer", None, 100),
+        ("orchestrate:not-a-batch", None, 100),
+        ("orchestrate:newer", Some("newer"), 80),
+    ] {
+        db.execute(
+            "INSERT INTO ledger_tasks (cwd, queue, batch_id, spec_json, status, created_ms, updated_ms)
+             VALUES (?1, ?2, ?3, '{}', 'queued', 70, ?4)",
+            (sb.cwd.to_str().unwrap(), queue, batch_id, updated_ms),
+        )
+        .unwrap();
+    }
+    db.execute(
+        "UPDATE ledger_tasks SET created_ms=10, updated_ms=90 WHERE id=?1",
+        [older],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE ledger_tasks SET created_ms=20, updated_ms=30, attempt=max_attempts WHERE id=?1",
+        [newer],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE ledger_tasks SET created_ms=15, reason=x'ff' WHERE id=?1",
+        [bad],
+    )
+    .unwrap();
+    drop(db);
+    let before = fs::read(sb.db_path()).unwrap();
+    let view = list_batches(&sb);
+    let entries = view["batches"].as_array().unwrap();
+    assert_eq!(view["truncated"], false);
+    assert_eq!(entries.len(), 3, "{view}");
+    assert_eq!(
+        entries[0],
+        json!({"batch_id":"newer", "tasks":2, "created_ms":20, "updated_ms":80,
+        "counts":{"done":0,"failed":0,"cancelled":0,"waiting":0,"stuck":1,"active":0,"queued":1}})
+    );
+    assert_eq!(entries[1]["batch_id"], "bad");
+    assert!(entries[1]["error"].as_str().is_some_and(|e| !e.is_empty()));
+    assert_eq!(entries[2]["batch_id"], "older");
+    assert_eq!(entries[2]["counts"]["queued"], 1);
+    let (code, out, err) = sb.run(&["orchestrate", "--list"]);
+    assert_eq!(code, 0, "{err}");
+    let lines: Vec<_> = out.lines().collect();
+    assert!(lines[0].starts_with("newer: 2 tasks"), "{out}");
+    assert!(lines[1].starts_with("bad: error:"), "{out}");
+    assert!(lines[2].starts_with("older: 1 tasks"), "{out}");
+    assert_eq!(fs::read(sb.db_path()).unwrap(), before);
+}
+
+#[test]
+fn orchestrate_list_caps_batches_in_both_forms() {
+    let sb = Sandbox::new();
+    let db = sb.db();
+    db.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<200)
+         INSERT INTO ledger_tasks (cwd, queue, batch_id, spec_json, status, created_ms, updated_ms)
+         SELECT ?1, 'orchestrate:'||i, CAST(i AS TEXT), '{}', 'queued', i, i FROM n",
+        [sb.cwd.to_str().unwrap()],
+    )
+    .unwrap();
+    drop(db);
+    let view = list_batches(&sb);
+    let entries = view["batches"].as_array().unwrap();
+    assert_eq!(view["truncated"], true);
+    assert_eq!(entries.len(), 200);
+    assert_eq!(entries[0]["batch_id"], "200");
+    assert_eq!(entries[199]["batch_id"], "1");
+    let (code, out, err) = sb.run(&["orchestrate", "--list"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("list truncated to 200 batches"), "{out}");
+    assert_eq!(out.lines().count(), 202);
+}
+
+#[test]
+fn report_projects_task_titles_answers_and_times() {
+    use serde_json::{json, Value};
+
+    let sb = Sandbox::new();
+    let cwd = sb.cwd.to_str().unwrap();
+    let queue = "orchestrate:rel";
+    let secret = format!("sk-ant-api03-{}", "a1B2".repeat(12));
+    struct Clock(std::sync::atomic::AtomicI64);
+    use std::sync::atomic::Ordering::Relaxed;
+    impl ledger::LedgerClock for Clock {
+        fn now_ms(&self) -> Result<i64, ledger::LedgerError> {
+            Ok(self.0.load(Relaxed))
+        }
+    }
+
+    let mut db = sb.db();
+    let clock = Clock(100.into());
+    let set_time = |ms| clock.0.store(ms, Relaxed);
+    let mut ledger = Ledger::new(&mut db, &clock);
+    let task = |key, spec: Value| NewTask {
+        cwd: cwd.into(),
+        queue: queue.into(),
+        batch_id: Some("rel".into()),
+        dedupe_key: Some(String::from(key)),
+        spec_json: spec.to_string(),
+        max_attempts: 3,
+    };
+    for (key, extra) in [
+        ("a", json!({"title": format!("Title {secret}")})),
+        ("b", json!({"title": "Failure"})),
+        ("c", json!({})),
+    ] {
+        let mut spec = extra;
+        spec["prompt"] = json!("one");
+        ledger.submit(&task(key, spec), "test").unwrap();
+    }
+    set_time(200);
+    let lease = ledger
+        .lease_next(cwd, queue, "worker", 1_000)
+        .unwrap()
+        .unwrap()
+        .lease;
+    set_time(210);
+    ledger.block(&lease, "review").unwrap();
+    ledger.unblock(lease.task_id, "human:op").unwrap();
+    set_time(300);
+    let lease = ledger
+        .lease_next(cwd, queue, "worker", 1_000)
+        .unwrap()
+        .unwrap()
+        .lease;
+    assert_eq!(
+        ledger
+            .task(lease.task_id)
+            .unwrap()
+            .unwrap()
+            .reason
+            .as_deref(),
+        Some("review")
+    );
+    ledger.start(&lease).unwrap();
+    set_time(400);
+    let summary = format!("Answer: {secret} {}", "界".repeat(200));
+    ledger
+        .complete(
+            &lease,
+            ledger::Outcome::Done {
+                result_json: json!({"summary":summary}).to_string(),
+            },
+        )
+        .unwrap();
+    set_time(500);
+    let lease = ledger
+        .lease_next(cwd, queue, "worker", 1_000)
+        .unwrap()
+        .unwrap()
+        .lease;
+    set_time(600);
+    ledger
+        .complete(
+            &lease,
+            ledger::Outcome::Failed {
+                reason: "failure".into(),
+                result_json: Some(json!({"summary":"cause"}).to_string()),
+            },
+        )
+        .unwrap();
+    drop(db);
+
+    let (code, raw, err) = sb.run(&["orchestrate", "--report", "rel", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        !raw.contains(&secret),
+        "report exposed an unredacted secret"
+    );
+    let report: Value = serde_json::from_str(&raw).unwrap();
+    let tasks = report["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 3);
+    for (task, (status, started, ended)) in tasks.iter().zip([
+        ("done", Some(200), Some(400)),
+        ("failed", Some(500), Some(600)),
+        ("queued", None, None),
+    ]) {
+        assert_eq!(task["status"], status);
+        assert_eq!(task.get("created_ms"), Some(&json!(100)));
+        assert_eq!(task.get("started_ms"), Some(&json!(started)));
+        assert_eq!(task.get("ended_ms"), Some(&json!(ended)));
+    }
+    assert_eq!(tasks[0]["title"], "Title [REDACTED:api-key]");
+    let answer = tasks[0]["answer"].as_str().unwrap();
+    let prefix = "Answer: [REDACTED:api-key] ";
+    let tail = answer.strip_prefix(prefix).unwrap();
+    assert_eq!(tail, "界".repeat((200 - prefix.len()) / '界'.len_utf8()));
+    assert_eq!(tasks[0]["latest_detail"], Value::Null);
+    assert_eq!(tasks[1]["title"], "Failure");
+    assert_eq!(tasks[1]["latest_detail"], "cause");
+    assert_eq!(tasks[2].get("title"), Some(&Value::Null));
+    for task in &tasks[1..] {
+        assert_eq!(task.get("answer"), Some(&Value::Null));
+    }
+}
+
 /// chela#478: the detail is shown only when the reason was written together with the stored
 /// result (a holder's failed completion). `cancel`, a plain `block` and the lease sweep set a
 /// new reason over an earlier result: its summary is not the cause, and is not shown.
@@ -1414,6 +1650,19 @@ fn orchestrate_report_hides_a_detail_the_reason_was_not_written_with() {
     assert_eq!(code, 0, "{err}");
     let report: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let tasks = report["tasks"].as_array().unwrap();
+    let (code, raw, err) = sb.run(&["tasks", "list", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let listed: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+    for (key, reason) in [("cancel", "operator stop"), ("failed", "startup")] {
+        let row = sb
+            .rows()
+            .into_iter()
+            .find(|row| row.dedupe_key.as_deref() == Some(key))
+            .unwrap();
+        assert_eq!(row.reason.as_deref(), Some(reason));
+        let task = listed.iter().find(|t| t["id"] == row.id).unwrap();
+        assert_eq!(task["reason"], reason);
+    }
     let expected = [
         ("cancelled", "operator stop", None),
         ("stuck", "waiting for input", None),
@@ -2558,8 +2807,59 @@ fn orchestrate_gate_accept_need_human_waits_then_approve_resumes() {
     assert!(out.contains(&format!("chela tasks approve {id}")), "{out}");
     let (code, _, err) = sb.run(&["tasks", "approve", &id]);
     assert_eq!(code, 0, "{err}");
+    let queued = &sb.rows()[0];
+    let old_reason = queued.reason.as_deref().expect("approval preserves reason");
+    assert_eq!(queued.status, TaskStatus::Queued);
     let (code, out, err) = gated(&sb, &path);
     assert_eq!(code, 0, "{out}{err}");
+    let done = &sb.rows()[0];
+    assert_eq!(done.status, TaskStatus::Done);
+    assert_eq!(done.reason, None);
+    assert!(!out.contains("latest reason:"), "{out}");
+    assert!(ledger::events(&sb.db(), done.id)
+        .unwrap()
+        .iter()
+        .any(|event| {
+            event.to_status == TaskStatus::Blocked && event.detail.as_deref() == Some(old_reason)
+        }));
+    assert_done_reason_hidden(&sb, &id);
+
+    // Mimic a done row written before completion cleared the reason.
+    let db = sb.db();
+    db.execute_batch("DROP TRIGGER ledger_tasks_terminal_final")
+        .unwrap();
+    db.execute(
+        "UPDATE ledger_tasks SET reason=?1 WHERE id=?2",
+        (old_reason, done.id),
+    )
+    .unwrap();
+    drop(db);
+    assert_done_reason_hidden(&sb, &id);
+}
+
+fn assert_done_reason_hidden(sb: &Sandbox, id: &str) {
+    for (args, field) in [
+        (&["orchestrate", "--report", "rel"][..], "latest_reason"),
+        (&["tasks", "show", id][..], "reason"),
+        (&["tasks", "list"][..], "reason"),
+    ] {
+        let (code, out, err) = sb.run(args);
+        assert_eq!(code, 0, "{err}");
+        if args[0] == "orchestrate" {
+            assert!(!out.contains("latest reason:"), "{out}");
+        } else if args[1] == "show" {
+            assert!(out.lines().any(|line| line == "reason: -"), "{out}");
+        }
+        let (code, raw, err) = sb.run(&[args, &["--json"]].concat());
+        assert_eq!(code, 0, "{err}");
+        let view: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let task = match args[1] {
+            "--report" => &view["tasks"][0],
+            "show" => &view["task"],
+            _ => &view[0],
+        };
+        assert_eq!(task.get(field), Some(&serde_json::Value::Null), "{raw}");
+    }
 }
 
 #[test]
