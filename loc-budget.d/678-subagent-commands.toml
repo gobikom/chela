@@ -2,7 +2,7 @@
 # rule that says when, and the probe of the command tools with a harmless command when the set
 # frozen for sub-agents is computed. It decides what an in-process spawn grants, so it cannot
 # move to an MCP server.
-# Measured with scripts/loc-gate.sh on main c0e7e2d4 plus this change: chela 30647 to 30669,
-# total 148113 to 148135.
+# Measured with scripts/loc-gate.sh on main e8018dfd plus this change: chela 30699 to 30721,
+# total 148237 to 148259.
 [budgets]
 chela = 22
