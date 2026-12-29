@@ -1024,10 +1024,12 @@ fn framed_proposal_approval_runs_once_and_accepts_interrupt() {
 #[test]
 fn framed_hard_stop_cancels_every_approved_proposal() {
     let sandbox = Sandbox::new();
-    let mock = Mock {
-        url: "http://127.0.0.1:1".into(),
-        bodies: Arc::default(),
-    };
+    let mock = Mock::start(|body, _| {
+        if body.contains("after the stop") {
+            std::thread::sleep(Duration::from_secs(1)); // four looks of the wake thread
+        }
+        Reply::text("ok")
+    });
     let mut chat = Chat::start(
         Loop::Framed,
         &sandbox,
@@ -1037,6 +1039,10 @@ fn framed_hard_stop_cancels_every_approved_proposal() {
     chat.wait_event("process_start", "");
     chat.frame(command_frame("proposals", "list"));
     chat.wait_evidence(Evidence::Reply("proposals", "none in this session"));
+    for n in 1..=3 {
+        chat.say(&format!("seed {n}"));
+        chat.wait_turns(n);
+    }
     let db = rusqlite::Connection::open(sandbox.path("chela-home/sessions.db")).unwrap();
     let ids: Vec<i64> = (0..4)
         .map(|n| {
@@ -1063,6 +1069,12 @@ fn framed_hard_stop_cancels_every_approved_proposal() {
     std::fs::write(&stop, "hard\n").unwrap();
     assert!(!approve(&mut chat, 0), "{}", chat.report());
     assert!(!approve(&mut chat, 1), "{}", chat.report());
+    // The STOP interrupts at most one turn of the user; `/compact` then runs as in plain chat.
+    chat.say("after the stop");
+    chat.wait_turns(4);
+    chat.frame(command_frame("compact", ""));
+    chat.wait("the compact answer", |c| !codes(c, "compact").is_empty());
+    assert_eq!(codes(&chat, "compact"), ["ok"], "{}", chat.report());
     // The latch holds after the file is gone.
     std::fs::remove_file(&stop).unwrap();
     assert!(!approve(&mut chat, 2), "{}", chat.report());
