@@ -4,8 +4,8 @@
 # can start before anything is recorded, and the one rule that a worker which ended its own turn
 # is held while its recorded requests wait. It decides how this process starts its workers and
 # when a ledger task waits, so it cannot move to an MCP server.
-# Measured with scripts/loc-gate.sh on main c0e7e2d4 plus this change: chela 30647 to 30908,
-# chela-kernel 23265 to 23266, total 148113 to 148375.
+# Measured with scripts/loc-gate.sh on main c0e7e2d4 plus this change: chela 30647 to 30867,
+# chela-kernel 23265 to 23266, total 148113 to 148334.
 [budgets]
-chela = 261
+chela = 220
 chela-kernel = 1
