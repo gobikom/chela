@@ -817,7 +817,7 @@ struct Observer {
     failures: u8,
     report: Option<BatchReport>,
     /// The batch driver lock (chela#256), held until the process ends.
-    lock: Option<File>,
+    lock: Option<batch_lock::BatchLock>,
     /// #266: the `--mail-to` bridge, when the operator asked for one.
     bridge: Option<MailBridge>,
 }
@@ -857,16 +857,17 @@ impl LoopHooks for Observer {
             (bridge.check(writer, cwd))
                 .map_err(|e| diagnostic(err, r, ExitCode::PolicyBlock, &e))?;
         }
+        // Recheck both records under lock before allowing the sandbox chosen at startup.
         if let Some(lock) = &mut self.lock {
-            // Read again under the lock: another run may have asked for more since.
-            let recorded = batch_lock::read_level(lock)
+            let recorded = lock
+                .read_level()
                 .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
             if batch_lock::strictest(sandbox, recorded) != sandbox {
                 let msg = "another run asked for a stricter sandbox level; run this again";
                 return Err(diagnostic(err, r, ExitCode::TaskFailed, msg));
             }
             if recorded != sandbox {
-                batch_lock::record_level(lock, sandbox)
+                lock.record_level(sandbox)
                     .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
             }
         }
@@ -1827,7 +1828,8 @@ mod tests {
         };
         let peek = || batch_lock::peek_level(fx.dir.path(), &fx.cwd, "batch").unwrap();
         let (mut lock, _) = batch_lock::acquire(fx.dir.path(), &fx.cwd, "batch").unwrap();
-        batch_lock::record_level(&mut lock, Some(SandboxPreset::WorkspaceWrite)).unwrap();
+        lock.record_level(Some(SandboxPreset::WorkspaceWrite))
+            .unwrap();
         drop(lock);
         for looser in [None, Some(SandboxPreset::DangerFullAccess)] {
             let (exit, err) = start(looser);
