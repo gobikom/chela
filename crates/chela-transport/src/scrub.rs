@@ -3745,7 +3745,7 @@ fn joiner_split_spans(text: &str) -> Vec<Span> {
 
 /// Terminal sequences and invisible forms, including raw C1 controls, terminal tails without
 /// ESC, and HTML entities. A string body stops at the next opener to keep the scan linear.
-const HIDDEN: &str = r"\x1b(?i:[\]PX^_])[^\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c})|(?i:\\+(?:u001b|x1b|033|e)[\]PX^_])[^\\\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c}|(?i:\\+(?:u0007|x07|007|a|(?:u001b|x1b|033|e)\\+)))|(?:\x1b|(?i:\\+(?:u001b|x1b|033|e)))(?:\[[0-?]*[ -/]*[@-~]|[ -/]*[0-~])|\x{9b}[0-?]*[ -/]*[@-~]|[\x{90}\x{98}\x{9d}-\x{9f}][^\x07\x1b\x{90}\x{98}\x{9c}-\x{9f}]*(?:\x07|\x1b\\|\x{9c})|\[(?:[0-9;?]+[A-Za-z]|[mK])|(?i:\\+(?:u00|x)(?:0[0-8bcef]|1[0-9a-f]|7f|ad)|\\+u(?:00[89][0-9a-f]|200[b-f]|202[013-5789a-f]|206[0-9a-f]|03[0-6][0-9a-f]|180[b-f]|115f|1160|3164|ffa0|fe0[0-9a-f]|feff)|&(?:zwn?j|shy);|\\+(?:x0d|u000d)(?:\\+(?:n|x0a|u000a))?)";
+const HIDDEN: &str = r"\x1b(?i:[\]PX^_])[^\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c})|(?i:\\+(?:u001b|x1b|033|e)[\]PX^_])[^\\\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c}|(?i:\\+(?:u0007|x07|007|a|(?:u001b|x1b|033|e)\\+)))|(?:\x1b|(?i:\\+(?:u001b|x1b|033|e)))(?:\[[0-?]*[ -/]*[@-~]|[ -/]*[0-~])|\x{9b}[0-?]*[ -/]*[@-~]|[\x{90}\x{98}\x{9d}-\x{9f}][^\x07\x1b\x{90}\x{98}\x{9c}-\x{9f}]*(?:\x07|\x1b\\|\x{9c})|\[(?:[0-9;?]+[A-Za-z]|[mK])|(?i:\\+(?:u00|x)(?:0[0-8bcef]|1[0-9a-f]|7f|ad)|\\+u(?:00[89][0-9a-f]|200[b-f]|202[013-5789a-f]|206[0-9a-f]|03[0-6][0-9a-f]|180[b-f]|115f|1160|3164|ffa0|fe0[0-9a-f]|feff)|&(?:zwn?j|shy);|\\+(?-i:[abfv])|\\+(?:(?-i:r)|x0d|u000d)(?:\\+(?:n|x0a|u000a))?)";
 
 /// Display patterns with a vendor opener; JWTs and generic credential shapes stay out.
 const VENDOR: [usize; 11] = [0, 1, 2, 3, 4, GLUED_SK, 6, AWS_KEY_ID, 13, 14, NEW_SHAPES];
@@ -3794,7 +3794,7 @@ fn bare(text: &str, hidden: Option<&Regex>) -> (String, Vec<usize>) {
             keep(from..gap.start(), false);
             let form = gap.as_str().trim_start_matches('\\');
             if form.split_once('\\').is_some_and(|(cr, _)| {
-                cr.eq_ignore_ascii_case("x0d") || cr.eq_ignore_ascii_case("u000d")
+                cr == "r" || cr.eq_ignore_ascii_case("x0d") || cr.eq_ignore_ascii_case("u000d")
             }) {
                 // Keep every byte of the pair as a break so neither edge counts its letters.
                 keep(gap.range(), true);
@@ -6666,12 +6666,13 @@ mod tests {
         let marker = "[REDACTED:github-token]";
         let token = ["Mint", "Birch", "93"].concat();
         for form in [
-            r"\u115f", r"\u1160", r"\u3164", r"\uFFA0", r"\x0d", r"\\U000D",
+            r"\u115f", r"\u1160", r"\u3164", r"\uFFA0", r"\x0d", r"\\U000D", r"\r", r"\\r", r"\b",
+            r"\f", r"\v", r"\a",
         ] {
             let text = format!("{marker}{}{form}{}", &token[..4], &token[4..]);
             assert!(marker_split_shows(&text, &|_| false, &hidden), "{form:?}");
         }
-        for cr in [r"\x0d", r"\\U000D"] {
+        for cr in [r"\x0d", r"\\U000D", r"\r", r"\\r"] {
             for lf in [r"\n", r"\x0A", r"\\u000a"] {
                 for text in [
                     format!("{marker}{token}{cr}{lf}{token}\u{200b}"),

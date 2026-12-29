@@ -16856,6 +16856,16 @@ mod tests {
     }
 
     #[test]
+    fn final_boundaries_hide_secrets_split_by_a_json_control_escape() {
+        // A tool result is JSON text, so a raw control character reaches the rule as its escape.
+        for raw in ["\r", "\u{8}", "\u{c}"] {
+            let json = serde_json::json!(raw).to_string();
+            assert_all_secret_splits(&[raw, json.trim_matches('"')]);
+        }
+        assert_all_secret_splits(&[r"\v", r"\a"]);
+    }
+
+    #[test]
     fn final_boundaries_hide_filler_split_secrets() {
         assert_all_secret_splits(&["\u{115f}", "\u{1160}", "\u{3164}", "\u{ffa0}"]);
     }
