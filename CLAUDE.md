@@ -27,7 +27,7 @@ A session opened in this repo is the **chela-dev executor** (L1):
 For any session that implements here without the goko runner (a Claude Code cloud
 session, another machine). Each item is a gate that was first caught by CI, a reviewer
 or the merger instead of by the executor, during chela#545 and after it:
-- Before every push: `tools/prepush-fast.sh` (fmt, LOC, vendor audit, clippy,
+- Before every push: `tools/prepush-fast.sh` (cargo config refusal, fmt, LOC, vendor audit, clippy,
   touched-crate tests). It is a fast subset; the next item still applies.
 - **macOS:** `tools/local-gates.sh` does not run there. It exits 2 at once on
   `os.waitid`, which is Linux-only. Even with that shimmed, 19 steps failed on the
