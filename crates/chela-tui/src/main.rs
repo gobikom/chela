@@ -52,7 +52,7 @@ usage: chela-tui [OPTIONS] [<chela options>]
   --plain              exec `chela --interactive` with the remaining arguments (no TUI);
                        the same happens when stdin or stdout is not a terminal
   --answer-approvals   answer chela's approval requests on this screen (Linux, macOS). In this mode
-                       /steer and /retry are off, and
+                       /steer is off, and
                        commands run with --sandbox workspace-write unless you chose a sandbox or a policy
   --sara-am on|off     display-only U+0E33 -> U+0E4D U+0E32 (default on; Terminal.app fix)
   <chela options>      anything else goes to chela unchanged (for example --model X); -- also works.
@@ -1931,7 +1931,7 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
     Ok(())
 }
 
-/// chela#471: a line on the signed channel is echoed once written; a prompt and
+/// chela#471: a line on the signed channel is echoed once written; a prompt, `/retry` and
 /// `/compact` make it busy.
 /// An unwritten one goes back to the box, but not a command this mode does not have (chela#545).
 fn submit_framed(app: &mut App, stdin: Option<&mut dyn Write>, text: &str) {
@@ -1956,7 +1956,7 @@ fn submit_framed(app: &mut App, stdin: Option<&mut dyn Write>, text: &str) {
     if let Some(wire) = app.wire.as_ref().filter(|_| compact) {
         app.live.compacts.push(wire.last_id());
     }
-    app.live.busy |= frame["type"] == "prompt" || compact;
+    app.live.busy |= frame["type"] == "prompt" || compact || frame["name"] == "retry";
 }
 
 /// An older chela's row for a sent line: shown now, or with the echo it waits for.
@@ -12342,18 +12342,22 @@ mod wire_tests {
         assert_eq!(frames(&out).len(), 3);
     }
 
-    /// chela#609: `/compact` shows as work until chela answers it, also
+    /// chela#609: `/compact` and `/retry` show as work until chela answers them, `/compact` also
     /// past the end of the turn it waited for, and esc cancels it. `/goal` is only a question.
     #[test]
-    fn a_compact_is_busy_until_answered() {
+    fn a_compact_and_a_retry_are_busy_until_answered() {
         let _g = events::display_test_lock();
         let (mut app, mut out) = wired();
-        let start = json!({"type": "process_start", "commands": ["goal", "compact"]});
+        let start = json!({"type": "process_start", "commands": ["goal", "compact", "retry"]});
         let answered =
             json!({"type": "command_reply", "command": "compact", "lines": [], "code": "failed"});
         feed(&mut app, start.clone());
         type_line(&mut app, "/goal ship it", &mut out);
         assert!(!app.live.busy);
+        type_line(&mut app, "/retry now", &mut out);
+        assert!(!app.live.busy && text(&app).contains("/retry takes no argument"));
+        app.input.take();
+
         type_line(&mut app, "/compact", &mut out);
         assert!(app.live.busy);
         key(&mut app, KeyCode::Esc, KeyModifiers::NONE, &mut out);
@@ -12382,6 +12386,13 @@ mod wire_tests {
         );
         assert!(!app.live.busy);
 
+        type_line(&mut app, "/retry", &mut out);
+        assert!(app.live.busy);
+        feed(
+            &mut app,
+            json!({"type": "error", "code": "retry_failed", "fatal": false, "message": "nothing"}),
+        );
+        assert!(!app.live.busy);
         type_line(&mut app, "/compact", &mut out);
         feed(&mut app, start);
         assert!(

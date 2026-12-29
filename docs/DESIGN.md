@@ -1161,8 +1161,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     with `--allow-set-model` too): `command {name, args}` is a work frame, acked at once and run
     between turns in arrival order with prompts, as the plain REPL runs a typed line. `name` is
     one of `process_start.commands` (`status`, `bg`, `skills`, `model`, `tasks`, `orchestrate`,
-    `goal`, `compact`) and `args` a string of at most 4096 bytes in one line (no line
-    break and no control character but a tab); for `model` it is empty or `--list` (a name goes through `set_model`). Any other
+    `goal`, `compact`, `retry`) and `args` a string of at most 4096 bytes in one line (no line
+    break and no control character but a tab); for `model` it is empty or `--list` (a name goes through `set_model`), for `retry` empty. Any other
     `name` or `args` is `malformed`; other extra keys are ignored. Both loops call the same functions, so the refusals are the same
     (`tasks` and `orchestrate` in a session with CLI restrictions, such as `--sandbox` or
     `--policy`; a sandbox set only as `sandbox.preset` in `config.json` is not one, as in the
@@ -1176,8 +1176,16 @@ resume(session_id) -> session                           # reattach from SQLite s
     (the goal was not changed), `failed` (also a goal that cannot be stored), `nothing_to_compact`, `interrupted` or `blocked` (a PreCompact
     hook or an unreadable goal); no other reply has one. A turn counts as running while `compact`
     works, so an `interrupt` cancels it and leaves the history; one that comes later is refused
-    `no_turn_running`. A provider or billing error is the plain REPL's `credits_exhausted` `error`
-    event, then the reply with `failed` and no lines.
+    `no_turn_running`. A billing error is the plain REPL's `credits_exhausted` `error` event, then
+    the reply with `failed` and no lines; after another provider error the oldest messages are
+    dropped without a summary and the code is `ok`. `retry` becomes a prompt before any check of a
+    prompt runs, so it skips none. A task ends where the plain REPL ends it and the same rule picks
+    the task to resume, but this loop never archives one: the session keeps the state, marked as
+    ended, and the model still sees it. Three things differ from the plain REPL. A prompt that
+    billing refused with no goal open is sent again whole, also after a skipped duplicate or, with
+    `max_retries` 0, a transient error. After a prompt that was refused for its skill or an attachment
+    there is nothing to retry until another prompt runs. A skill that cannot be read leaves an open
+    goal open. With nothing to retry the answer is the `error` event `retry_failed` alone.
     **`--allow-set-model`** (framed interactive input only, else a usage error): accepts
     `set_model` without the approval channel, and no other frame that needs the channel. It
     changes no policy, sandbox or approval tier and is not passed to sub-agents. The frame MAC

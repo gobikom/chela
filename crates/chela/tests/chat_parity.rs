@@ -16,6 +16,7 @@
 //! row by hand.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -224,7 +225,7 @@ const ROWS: &[Row] = &[
         || command_frame("orchestrate", "status"),
         Evidence::Reply("orchestrate", "no batch was started by this session"),
     ),
-    gap(
+    both(
         "/retry",
         Setup::FailedTask,
         "/retry",
@@ -904,6 +905,230 @@ fn a_compact_reports_its_outcome_and_its_spend() {
     chat.finish();
 }
 
+/// `/retry` runs the failed task as a new turn, in queue order and also after a model switch;
+/// again after it failed again; never before a failure or after a success.
+#[test]
+fn a_retry_runs_only_after_a_failed_turn() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, n| match n {
+        0 => Reply::goal(),
+        1 | 2 => Reply::out_of_credits(),
+        _ => Reply::text("ok"),
+    });
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+    let id = chat.frame(command_frame("retry", "now"));
+    assert_eq!(chat.wait_ack(&id)["reason"], "malformed");
+    chat.frame(command_frame("retry", ""));
+    chat.wait_event("error", "no retryable failed task found");
+    chat.say("start the task");
+    chat.wait_turns(1);
+    chat.frame(json!({"type": "set_model", "model": "claude-sonnet-5"}));
+    for _ in 0..3 {
+        chat.frame(command_frame("retry", ""));
+    }
+    chat.say("go on");
+    chat.wait_turns(5);
+    // The third is the text of the second, so the kernel skips it.
+    let bodies = mock.bodies();
+    let sent = bodies
+        .iter()
+        .filter(|b| last_prompt(b).contains("[RETRY] Resume"));
+    assert_eq!(sent.count(), 2, "{}", chat.report());
+    assert!(last_prompt(&bodies[2]).contains("Goal: parity goal. 1 ACs pending:"));
+    assert!(bodies[2].contains("claude-sonnet-5") && last_prompt(&bodies[4]).contains("go on"));
+    assert!(chat.has(Evidence::Event("turn_end", "duplicate_skipped")));
+    chat.finish();
+}
+
+/// What happens before `/retry`, and what it then runs: a goal, the prompt `again`, `nothing`, or
+/// the text of the retry before, which the kernel skips as a `duplicate`. `a|b`: plain, framed.
+/// A step is the goal the prompt sets (`-` for none, or `retry` for a `/retry`) and its end.
+const RETRIES: &[(&str, &str)] = &[
+    ("A fails", "A"),
+    ("A stops", "A"),
+    ("A expires", "A"),
+    ("A talks", "nothing"),
+    // A goal that failed is resumed whatever ordinary prompts came after it.
+    ("A fails, - talks", "A"),
+    ("A fails, - talks, - fails", "A"),
+    ("A fails, B finishes", "A"),
+    // A finished goal is not resumed, and an open one is.
+    ("A finishes, - stops", "nothing"),
+    ("A talks, - fails", "A"),
+    // A new goal after a finished one, in place of an open one, and the same one again.
+    ("A finishes, B fails", "B"),
+    ("A fails, B fails", "B"),
+    ("A talks, B fails", "A"),
+    ("A talks, B stops", "B"),
+    ("A finishes, A fails", "A"),
+    // A transient error ends nothing.
+    ("A finishes, B pauses", "nothing"),
+    ("A finishes, B pauses, - fails", "B"),
+    // A retried goal is open again; only a retry that failed runs once more.
+    ("A fails, retry talks, B fails", "duplicate"),
+    ("A fails, retry talks, - fails", "duplicate"),
+    ("A finishes, B fails, retry stops", "B"),
+    // Billing refused a prompt: its goal, else the prompt itself until another one runs.
+    ("A unpaid", "A"),
+    ("- unpaid", "again"),
+    ("A fails, - unpaid", "again"),
+    ("A finishes, - unpaid", "again"),
+    ("- unpaid, - fails", "nothing"),
+    // The framed loop keeps it where no other turn ran, and says that a prompt was refused.
+    ("- unpaid, - pauses", "nothing|again"),
+    ("- talks, - unpaid, - repeats", "nothing|again"),
+    ("A fails, - unread", "A|refused"),
+    ("A fails, - detached", "A|refused"),
+    // The plain chat ends an open goal at a skill it cannot read.
+    ("A talks, - unread, - talks", "A|nothing"),
+    ("A fails, - unread, - pauses", "A"),
+    ("- talks, A fails, - unread, - repeats", "A"),
+    ("A fails, - finishes, - compacts, - fails", "A"),
+    ("A finishes, - talks, - compacts, - fails", "nothing"),
+];
+
+#[test]
+fn a_retry_runs_the_same_in_both_loops() {
+    let check = |(steps, want): &(&str, &str)| {
+        let (plain, framed) = want.split_once('|').unwrap_or((want, want));
+        for (kind, want) in [(Loop::Plain, plain), (Loop::Framed, framed)] {
+            assert_eq!(retry_after(kind, steps), want, "{steps}, {kind:?}");
+        }
+    };
+    for rows in RETRIES.chunks(6) {
+        std::thread::scope(|s| {
+            for row in rows {
+                s.spawn(|| check(row));
+            }
+        });
+    }
+}
+
+/// Runs the steps, then `/retry`: what it sent.
+fn retry_after(kind: Loop, steps: &str) -> String {
+    let steps: Vec<_> = steps.split(", ").chain(["retry talks"]).collect();
+    let sandbox = Sandbox::new();
+    // The answers of the running turn; after them the request is held or fails for now.
+    let script: Arc<Mutex<(VecDeque<Reply>, bool)>> = Arc::default();
+    let next = script.clone();
+    let mock = Mock::start(move |_, _| {
+        let (reply, held) = {
+            let mut turn = next.lock().expect("script");
+            (turn.0.pop_front(), turn.1)
+        };
+        while held && reply.is_none() && next.lock().expect("script").1 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        reply.unwrap_or_else(|| Reply::failed("503 Service Unavailable", "later"))
+    });
+    // A turn may then end in a transient error.
+    let config = r#"{"max_retries": 0}"#;
+    std::fs::write(sandbox.path("chela-home/config.json"), config).expect("config");
+    let skill = sandbox.path("ws/.claude/skills/gone");
+    std::fs::create_dir_all(&skill).expect("skill");
+    let text = "---\nname: gone\ndescription: goes\n---\nGone.";
+    std::fs::write(skill.join("SKILL.md"), text).expect("skill");
+    let mut chat = Chat::start(kind, &sandbox, &mock, &[]);
+    chat.wait_event("process_start", "");
+    let _ = std::fs::remove_file(skill.join("SKILL.md"));
+    // Of a turn, a refused `/retry` or attachment, or an unreadable skill.
+    let ends = |c: &Chat| {
+        let mut events = c.events();
+        events.retain(|e| {
+            let code = e["code"].as_str().or(e["exit_reason"].as_str());
+            let code = code.unwrap_or_default();
+            e["type"] == "turn_end"
+                || ["retry_failed", "attachment_refused"].contains(&code)
+                || code.starts_with("skill_")
+        });
+        events
+    };
+    let mut sent = 0;
+    for (n, step) in steps.iter().enumerate() {
+        let (what, end) = step.split_once(' ').expect("step");
+        let goal = json!({
+            "goal": what, "acceptance_criteria": [{"id": "ac1", "description": "pending"}]
+        });
+        let mut replies = VecDeque::new();
+        if !matches!(what, "-" | "retry") {
+            replies.push_back(Reply::tool("set_task_goal", &goal));
+        }
+        match end {
+            "fails" => replies.push_back(Reply::error("bad request")),
+            // The first request and one more after the backoff.
+            "expires" => {
+                replies.extend([1, 2].map(|_| Reply::failed("401 Unauthorized", "expired")));
+            }
+            "unpaid" => replies.push_back(Reply::out_of_credits()),
+            "finishes" => replies.extend((1..=5).map(Reply::finished_goal)),
+            "talks" | "compacts" => replies.push_back(Reply::text("ok")),
+            _ => {}
+        }
+        let answers = replies.len();
+        *script.lock().expect("script") = (replies, end == "stops");
+        sent = mock.bodies().len();
+        let ended = ends(&chat).len();
+        match (what, end, kind) {
+            ("retry", _, Loop::Framed) => drop(chat.frame(command_frame("retry", ""))),
+            ("retry", _, Loop::Plain) => chat.say("/retry"),
+            (_, "compacts", Loop::Framed) => drop(chat.frame(command_frame("compact", ""))),
+            (_, "compacts", Loop::Plain) => chat.say("/compact"),
+            (_, "unread", Loop::Plain) => chat.say("/gone"),
+            (_, "unread", _) => drop(chat.frame(json!({
+                "type": "prompt", "text": "x", "skill": "gone"
+            }))),
+            // The plain chat has no attachments.
+            (_, "detached", Loop::Plain) => continue,
+            (_, "detached", _) => drop(chat.frame(json!({
+                "type": "prompt", "text": "x", "attachments": ["none.md"]
+            }))),
+            (_, "repeats", _) => chat.say("prompt 0"),
+            _ => chat.say(&format!("prompt {n}")),
+        }
+        if end == "compacts" {
+            chat.wait_event("compact", "");
+            continue;
+        }
+        if end == "stops" {
+            chat.wait("the held request", |c| {
+                c.mock.bodies().len() > sent + answers
+            });
+            match kind {
+                Loop::Framed => drop(chat.frame(json!({"type": "interrupt"}))),
+                Loop::Plain => {
+                    let pid = i32::try_from(chat.child.id()).expect("pid");
+                    assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+                }
+            }
+        }
+        chat.wait("its end", |c| ends(c).len() > ended);
+    }
+    let (request, end) = (mock.bodies().get(sent).cloned(), ends(&chat).pop());
+    chat.finish();
+    let end = end.expect("an end").to_string();
+    let Some(text) = request.map(|body| last_prompt(&body)) else {
+        return match end {
+            _ if end.contains("refused before it ran") => "refused",
+            _ if end.contains("retry_failed") => "nothing",
+            _ => "duplicate",
+        }
+        .to_string();
+    };
+    match text.split_once("[RETRY] Resume previous task (failed: ") {
+        Some((_, task)) => {
+            let goal = task.split_once("). Goal: ").expect("goal").1;
+            assert!(goal[1..].starts_with(". 1 ACs pending:"), "{text}");
+            goal[..1].to_string()
+        }
+        None => {
+            let unpaid = steps.iter().position(|step| step.ends_with(" unpaid"));
+            let unpaid = unpaid.map(|n| text.contains(&format!("prompt {n}")));
+            assert_eq!(unpaid, Some(true), "{text}");
+            "again".to_string()
+        }
+    }
+}
+
 /// chela#673: the answers of an `agent/` model carry the names of the tools it used, and another
 /// model gets them as calls. `/compact` keeps that for the answers it keeps.
 #[test]
@@ -921,6 +1146,112 @@ fn a_compact_keeps_the_tool_calls_of_an_agent_model() {
         !next.contains("seed 1") && next.contains("chela_bridge_"),
         "{next}"
     );
+    chat.finish();
+}
+
+/// A prompt that billing refused before it saved a task is sent again whole: its skill and its
+/// attachment too, though an earlier task is finished.
+#[test]
+fn a_retry_sends_a_prompt_without_a_task_again() {
+    let sandbox = Sandbox::new();
+    std::fs::create_dir_all(sandbox.path("ws/.claude/skills/tidy")).expect("skills");
+    let skill = "---\nname: tidy\ndescription: tidies\n---\nSKILL-BODY";
+    std::fs::write(sandbox.path("ws/.claude/skills/tidy/SKILL.md"), skill).expect("skill");
+    std::fs::write(sandbox.path("ws/notes.md"), "NOTES-BODY").expect("notes");
+    // The read gate serves only a committed file.
+    for args in ["init -q", "add notes.md", "commit -qm notes"] {
+        let mut git = Command::new("git");
+        git.args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]);
+        git.args(args.split(' ')).current_dir(sandbox.path("ws"));
+        assert!(git.status().expect("git").success());
+    }
+    let mock = Mock::start(|_, n| match n {
+        0..=5 => Reply::finished_goal(n),
+        6 => Reply::out_of_credits(),
+        _ => Reply::text("ok"),
+    });
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+    chat.say("start the task");
+    chat.wait_turns(1);
+    chat.frame(json!({
+        "type": "prompt", "text": "the hall", "skill": "tidy", "attachments": ["notes.md"]
+    }));
+    chat.wait_turns(2);
+    // A `/retry` that is refused itself leaves the prompt to be sent.
+    let away = sandbox.path("ws/away.md");
+    for (file, code) in [
+        ("notes.md", "attachment_refused"),
+        (".claude/skills/tidy/SKILL.md", "skill_unreadable"),
+    ] {
+        let file = sandbox.path(&format!("ws/{file}"));
+        std::fs::rename(&file, &away).expect("rename");
+        chat.frame(command_frame("retry", ""));
+        chat.wait_event("error", code);
+        std::fs::rename(&away, &file).expect("rename");
+    }
+    chat.frame(command_frame("retry", ""));
+    chat.wait_turns(3);
+    for body in &mock.bodies()[6..8] {
+        for part in ["the hall", "SKILL-BODY", "NOTES-BODY"] {
+            assert!(body.contains(part), "{part}: {body}");
+        }
+    }
+    chat.frame(command_frame("retry", ""));
+    chat.wait_event("error", "no retryable failed task found");
+    chat.finish();
+}
+
+/// A retried turn asks before a command and stops at an interrupt, as a prompt does. A resumed
+/// session remembers no failure, as in the plain chat.
+#[test]
+fn a_retried_turn_asks_and_can_be_interrupted() {
+    let sandbox = Sandbox::new();
+    let asks = r#"{"tool_tiers":{"bash":"require_approval"}}"#;
+    std::fs::write(sandbox.path("chela-home/config.json"), asks).expect("config");
+    let mock = Mock::start(|_, n| match n {
+        0 => Reply::goal(),
+        1 => Reply::tool("task_phase", &json!({"phase": "executing"})),
+        2 => Reply::out_of_credits(),
+        _ => Reply::tool("bash", &json!({"command": "echo hi"})),
+    });
+    let args = &["--sandbox", "workspace-write"];
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, args);
+    chat.say("start the task");
+    chat.wait_turns(1);
+    chat.frame(command_frame("retry", ""));
+    chat.wait_event("approval_request", "echo hi");
+    chat.frame(json!({"type": "interrupt"}));
+    chat.wait_event("turn_end", "interrupted");
+    chat.finish();
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &["--continue"]);
+    chat.frame(command_frame("retry", ""));
+    chat.wait_event("error", "no retryable failed task found");
+    chat.finish();
+}
+
+/// `/retry` sends such a history to the model of a switch in the same way.
+#[test]
+fn a_retry_after_an_agent_model_keeps_its_tool_calls() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, n| match n {
+        3 => Reply::out_of_credits(),
+        _ => Reply::text("ok"),
+    });
+    let mut chat = agent_session(&sandbox, &mock);
+    chat.say("the hall");
+    chat.wait_turns(1);
+    chat.frame(json!({"type": "set_model", "model": "claude-sonnet-5"}));
+    chat.frame(command_frame("retry", ""));
+    chat.wait_turns(2);
+    let bodies = mock.bodies();
+    let retried = &bodies[4];
+    assert!(retried.contains("claude-sonnet-5") && last_prompt(retried).contains("the hall"));
+    assert_eq!(
+        retried.matches("chela_bridge_").count(),
+        bodies[3].matches("chela_bridge_").count(),
+        "{retried}"
+    );
+    assert!(retried.contains("chela_bridge_"), "{retried}");
     chat.finish();
 }
 
@@ -1034,6 +1365,7 @@ impl<'a> Chat<'a> {
             .env("CLAUDE_CONFIG_HOME", sandbox.path("no-claude-store"))
             .env("TMPDIR", sandbox.path("tmp"))
             .env("CHELA_MODEL", "claude-opus-5")
+            .env("CHELA_AUTH_BACKOFF_SECS", "0")
             // Plain loop only: `input_received` tells when the reader took a `/steer`.
             .env("CHELA_INPUT_EVENTS", "1")
             .env("ANTHROPIC_API_KEY", "sk-ant-mock")
@@ -1250,6 +1582,15 @@ impl Drop for Chat<'_> {
     }
 }
 
+/// The text of the last user message with text in a request.
+fn last_prompt(body: &str) -> String {
+    let body: Value = serde_json::from_str(body).expect("json");
+    let messages = body["messages"].as_array().expect("messages");
+    let texts = messages.iter().rev().filter(|m| m["role"] == "user");
+    let mut texts = texts.map(|m| m["content"].to_string());
+    texts.next().unwrap_or_default()
+}
+
 /// The parent offers the `agent` tool; the agent it starts does not.
 fn is_parent(body: &str) -> bool {
     body.contains(r#""name":"agent""#)
@@ -1303,10 +1644,31 @@ impl Reply {
         )
     }
 
+    /// The answers 0 to 5 of a turn that sets that goal and finishes it.
+    fn finished_goal(n: usize) -> Self {
+        match n {
+            0 => Self::goal(),
+            1 => Self::tool("update_task_ac", &json!({"id": "ac1", "status": "passed"})),
+            5 => Self::tool("done", &json!({"summary": "did it"})),
+            _ => {
+                let phase = ["executing", "verifying", "done"][n - 2];
+                Self::tool("task_phase", &json!({"phase": phase}))
+            }
+        }
+    }
+
     fn out_of_credits() -> Self {
+        Self::error("Your credit balance is too low to access the Anthropic API.")
+    }
+
+    fn error(message: &str) -> Self {
+        Self::failed("400 Bad Request", message)
+    }
+
+    fn failed(status: &'static str, message: &str) -> Self {
         Self {
-            status: "400 Bad Request",
-            body: json!({"type": "error", "error": {"type": "invalid_request_error", "message": "Your credit balance is too low to access the Anthropic API."}}).to_string(),
+            status,
+            body: json!({"type": "error", "error": {"type": "invalid_request_error", "message": message}}).to_string(),
         }
     }
 }

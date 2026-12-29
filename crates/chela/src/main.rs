@@ -10360,82 +10360,19 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 // archive with task_state None (set_task_goal never ran) and
                 // .last() found only the husk, blocking the recovery flow.
                 // Clone needed data up front to avoid borrow conflict.
-                let retry_info = select_retry_task(runtime.completed_tasks());
-                match retry_info {
-                    Some((outcome, Some(ts))) if is_retryable_outcome(outcome) => {
-                        let outcome_str = outcome.as_str();
-                        let pending: Vec<_> = ts
-                            .acceptance_criteria
-                            .iter()
-                            .filter(|ac| ac.status != chela_kernel::AcStatus::Passed)
-                            .map(|ac| format!("  - [{}] {}", ac.id, ac.description))
-                            .collect();
-                        let retry_prompt = format!(
-                            "{}{outcome_str}). Goal: {}. {}{}{}",
-                            sessions::RETRY_PROMPT_HEAD,
-                            ts.goal,
-                            pending.len(),
-                            sessions::RETRY_PROMPT_LIST,
-                            pending.join("\n"),
-                        );
-                        runtime.restore_task_state(ts);
-                        retry_prompt
+                match select_retry_task(runtime.completed_tasks()) {
+                    Some((outcome, state)) => {
+                        let prompt = conversation_commands::resume_prompt(outcome, &state);
+                        runtime.restore_task_state(state);
+                        prompt
                     }
-                    // Unreachable while select_retry_task filters on
-                    // task_state.is_some() — kept as the contract guard so a
-                    // helper regression still lands on the right error, not
-                    // the "not a failure" arm (review round). The Some(_)
-                    // arm below is unreachable by the same invariant
-                    // (helper only yields retryable outcomes) — both kept
-                    // defensively (dev-glm S1 review round).
-                    Some((outcome, None)) if is_retryable_outcome(outcome) => {
+                    None => {
                         // chela#518 review: /retry failures were renderer-only —
                         // silent no-ops in stream-json mode, exactly where the
                         // auth-failure `/model` + `/retry` hint sends drivers. Emit the
                         // event and keep an stderr fallback for both modes.
-                        emitter.emit_lossy(&Event::Error {
-                            code: "retry_failed".to_string(),
-                            fatal: false,
-                            message: "no failed task with saved state to restore".to_string(),
-                            class: None,
-                        });
-                        if let Some(ref renderer) = text_renderer {
-                            lock_renderer(renderer).render_error(
-                                "retry",
-                                "No failed task with saved state to restore.",
-                                true,
-                            );
-                        } else {
-                            eprintln!("[retry] no failed task with saved state to restore");
-                        }
-                        continue;
-                    }
-                    Some(_) => {
-                        emitter.emit_lossy(&Event::Error {
-                            code: "retry_failed".to_string(),
-                            fatal: false,
-                            message: "last task was not a failure — nothing to retry".to_string(),
-                            class: None,
-                        });
-                        if let Some(ref renderer) = text_renderer {
-                            lock_renderer(renderer).render_error(
-                                "retry",
-                                "Last task was not a failure. Nothing to retry.",
-                                true,
-                            );
-                        } else {
-                            eprintln!("[retry] last task was not a failure — nothing to retry");
-                        }
-                        continue;
-                    }
-                    None => {
-                        emitter.emit_lossy(&Event::Error {
-                            code: "retry_failed".to_string(),
-                            fatal: false,
-                            message: "no retryable failed task found — nothing to retry"
-                                .to_string(),
-                            class: None,
-                        });
+                        let message = conversation_commands::NOTHING_TO_RETRY;
+                        emitter.emit_lossy(&retry_failed(message));
                         if let Some(ref renderer) = text_renderer {
                             lock_renderer(renderer).render_error(
                                 "retry",
@@ -10443,7 +10380,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                                 true,
                             );
                         } else {
-                            eprintln!("[retry] no retryable failed task found — nothing to retry");
+                            eprintln!("[retry] {message}");
                         }
                         continue;
                     }
@@ -10883,18 +10820,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     context_exhausted: summary.context_exhausted,
                     usage: turn_usage,
                 });
-                // Task boundary (chela#280): a task ENDS when the turn ends without
-                // AssistantStopped (Done/DoneFailed/ContextExhausted), or (chela#624) when
-                // a delegation's callback already went out — harness-observable; archived
-                // as Replied, not Done, while its work ACs are unverified. delegation_info
-                // is required: /retry restores a passed callback without the delegation.
-                let state = runtime.task_state();
-                let callback_sent = summary.ended == TurnEnd::AssistantStopped
-                    && runtime.delegation_info().is_some()
-                    && state.is_some_and(TaskState::callback_passed);
-                let unverified = callback_sent && !state.is_some_and(TaskState::work_acs_passed);
-                let task_done =
-                    !matches!(summary.ended, TurnEnd::AssistantStopped) || callback_sent;
+                let task_outcome =
+                    conversation_commands::ended_task_outcome(summary.ended, &runtime);
+                let task_done = task_outcome.is_some();
                 let text_failed = text_renderer
                     .as_ref()
                     .is_some_and(|r| lock_renderer(r).delivery_failed());
@@ -10915,10 +10843,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     render_end(&text_renderer);
                     break;
                 }
-                if task_done {
+                if let Some(outcome_for_archive) = task_outcome {
                     // Task completed (Done/DoneFailed/ContextExhausted, or a delegation
                     // whose callback went out) — close the lifecycle pair (chela#280).
-                    let reason = if callback_sent {
+                    let reason = if summary.ended == TurnEnd::AssistantStopped {
                         "delegation_callback_sent"
                     } else {
                         stop_reason
@@ -10936,11 +10864,6 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     // chela#347 (AC3): task boundary in interactive mode —
                     // send any pending delegation callback BEFORE archive takes
                     // task_state/delegation_info.
-                    let outcome_for_archive = if unverified {
-                        TaskOutcome::Replied
-                    } else {
-                        task_outcome_for(summary.ended)
-                    };
                     send_pending_delegation_callback(&mut runtime, &Ok(summary), false);
                     runtime.archive_completed_task(outcome_for_archive);
                     if let Some(ref renderer) = text_renderer {
@@ -11137,14 +11060,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     render_end(&text_renderer);
                     break;
                 }
-                // Map error to task outcome for archival.
-                let error_outcome = match code {
-                    ExitCode::PolicyBlock => TaskOutcome::PolicyDenied,
-                    // chela#512: same archival outcome a `TurnEnd::ContextExhausted`
-                    // gets — the context is gone, not the task's logic.
-                    ExitCode::ContextExhausted => TaskOutcome::Exhausted,
-                    _ => TaskOutcome::Failed,
-                };
+                let error_outcome = conversation_commands::error_task_outcome(&error);
                 tasks_completed += 1;
                 // chela#382 L2: archive the failed task (callback before archive
                 // takes task_state/delegation_info — same ordering as success path).
@@ -11302,19 +11218,21 @@ fn is_retryable_outcome(outcome: TaskOutcome) -> bool {
     !matches!(outcome, TaskOutcome::Done | TaskOutcome::PolicyDenied)
 }
 
-/// chela#555: pick the completed task `/retry` should resume. The LAST
-/// retryable task WITH saved state, scanning backwards — 0-turn husks (state
-/// `None` because `set_task_goal` never ran) and later non-failures alike are
-/// skipped, so the recovery flow in the auth-failure hint actually works.
 fn select_retry_task(
     completed: &[chela_kernel::conversation::CompletedTask],
-) -> Option<(TaskOutcome, Option<TaskState>)> {
-    completed
-        .iter()
-        .rev()
-        .filter(|t| is_retryable_outcome(t.outcome))
-        .find(|t| t.task_state.is_some())
-        .map(|t| (t.outcome, t.task_state.clone()))
+) -> Option<(TaskOutcome, TaskState)> {
+    let ended = completed.iter().map(|t| (t.outcome, t.task_state.as_ref()));
+    conversation_commands::last_retryable(ended)
+}
+
+/// chela#609: the `error` event of a `/retry` with nothing to retry.
+fn retry_failed(message: &str) -> Event {
+    Event::Error {
+        code: "retry_failed".to_string(),
+        fatal: false,
+        message: message.to_string(),
+        class: None,
+    }
 }
 
 /// chela#844 W3-2: the operator's terminal lines for a `/compact` outcome, and in text mode
@@ -22042,6 +21960,7 @@ truncated-stream gap"
             phase: chela_kernel::TaskPhase::Executing,
             phase_step: None,
             phase_total: None,
+            ended: false,
         }
     }
 
@@ -22056,7 +21975,7 @@ truncated-stream gap"
         let tasks = vec![real, done, husk(3), husk(4), husk(5)];
         let (outcome, state) = select_retry_task(&tasks).expect("must find the real task");
         assert_eq!(outcome, TaskOutcome::Exhausted);
-        assert_eq!(state.expect("state").goal, "goal-one");
+        assert_eq!(state.goal, "goal-one");
     }
 
     #[test]
@@ -22069,7 +21988,7 @@ truncated-stream gap"
         late.task_state = Some(saved_state("late"));
         let tasks = vec![early, husk(3), late];
         let (_, state) = select_retry_task(&tasks).expect("must find late");
-        assert_eq!(state.expect("state").goal, "goal-late");
+        assert_eq!(state.goal, "goal-late");
     }
 
     #[test]
@@ -22103,7 +22022,7 @@ truncated-stream gap"
                 .take(9)
                 .collect();
         let (_, state) = select_retry_task(&tasks).expect("husks must not block");
-        assert_eq!(state.expect("state").goal, "goal-real");
+        assert_eq!(state.goal, "goal-real");
     }
 
     #[test]
@@ -22114,7 +22033,7 @@ truncated-stream gap"
         auth.task_state = Some(saved_state("auth"));
         let (outcome, state) = select_retry_task(&[auth]).expect("AuthExpired is retryable");
         assert_eq!(outcome, TaskOutcome::AuthExpired);
-        assert_eq!(state.expect("state").goal, "goal-auth");
+        assert_eq!(state.goal, "goal-auth");
         assert!(!super::is_retryable_outcome(TaskOutcome::PolicyDenied));
     }
 

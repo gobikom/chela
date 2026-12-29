@@ -538,7 +538,7 @@ fn model_shape_ok(model: &str) -> bool {
 }
 
 /// chela#609: the commands a `command` frame may name; `process_start.commands` lists them.
-pub const COMMAND_NAMES: [&str; 8] = [
+pub const COMMAND_NAMES: [&str; 9] = [
     "status",
     "bg",
     "skills",
@@ -547,10 +547,11 @@ pub const COMMAND_NAMES: [&str; 8] = [
     "orchestrate",
     "goal",
     "compact",
+    "retry",
 ];
 
 /// chela#609: `args` is one typed line ([`command_args_ok`]). `model` takes nothing or `--list`:
-/// a switch is a `set_model` frame, with its own checks and result.
+/// a switch is a `set_model` frame, with its own checks and result. `retry` takes nothing.
 fn command_shape_ok(payload: &serde_json::Map<String, serde_json::Value>) -> bool {
     let text = |key: &str| payload.get(key).and_then(serde_json::Value::as_str);
     let (Some(name), Some(args)) = (text("name"), text("args")) else {
@@ -559,6 +560,7 @@ fn command_shape_ok(payload: &serde_json::Map<String, serde_json::Value>) -> boo
     COMMAND_NAMES.contains(&name)
         && command_args_ok(args)
         && (name != "model" || matches!(args.trim(), "" | "--list"))
+        && (name != "retry" || args.trim().is_empty())
 }
 
 /// chela#609: whether a `command` frame may carry `args`. chela-tui asks before it sends one.
@@ -1412,15 +1414,15 @@ mod tests {
         for (n, name) in (2..).zip(COMMAND_NAMES) {
             f.reader.handle(command(name, n, name, ""));
         }
-        f.reader.handle(command("list", 10, "model", " --list "));
+        f.reader.handle(command("list", 11, "model", " --list "));
         f.reader
-            .handle(command("long", 11, "tasks", &"x".repeat(4096)));
+            .handle(command("long", 12, "tasks", &"x".repeat(4096)));
         assert!(acks(&f).iter().all(|(_, s, _)| *s == AckStatus::Accepted));
         let queued = f.demux.close_and_drain();
         let ids: Vec<_> = queued.iter().filter_map(|w| w.id()).collect();
         assert_eq!(ids[0], "p1");
-        assert_eq!(ids[1..9], COMMAND_NAMES);
-        assert_eq!(ids[9..], ["list", "long"]);
+        assert_eq!(ids[1..10], COMMAND_NAMES);
+        assert_eq!(ids[10..], ["list", "long"]);
         assert!(queued[1..].iter().all(|w| w.kind == FrameKind::Command));
         assert_eq!(f.interrupt.0.load(Ordering::SeqCst), 0);
     }
@@ -1439,7 +1441,7 @@ mod tests {
             ("st\u{430}tus", ""),
             ("steer", ""),
             ("exit", ""),
-            ("retry", ""),
+            ("retry", "now"),
             ("model", "codex/example"),
             ("model", "--list x"),
             ("model", "\u{200b}"),

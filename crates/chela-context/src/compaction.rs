@@ -966,6 +966,7 @@ mod tests {
             phase: crate::session::TaskPhase::Executing,
             phase_step: None,
             phase_total: None,
+            ended: false,
         });
 
         let rebuilt = rebuild_session(&previous, vec![user("summary")]);

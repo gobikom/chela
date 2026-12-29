@@ -1511,7 +1511,10 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             };
             live.last_error_code = str_of(&v, "code");
             let (code, text) = (live.last_error_code.clone(), str_of(&v, "message"));
-            if matches!(code.as_str(), "unknown_skill" | "skill_unreadable") {
+            if matches!(
+                code.as_str(),
+                "unknown_skill" | "skill_unreadable" | "retry_failed"
+            ) {
                 live.settle(); // that prompt starts no turn
             }
             live.sandbox_failed |=

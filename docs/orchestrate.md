@@ -179,7 +179,8 @@ line of such a session is JSON; in the plain REPL they are drawn as before. With
 (`--input-format stream-json`) and `--approval-channel` the same commands come as signed
 `command` frames, with the same rules and replies. There `/goal` and `/compact` answer with a
 `command_reply` too, which has a `code` (`ok`, `refused`, `failed`, `nothing_to_compact`,
-`interrupted` or `blocked`). In the `chela-tui` transcript, a row of model text that starts with a box-drawing or block character, another vertical bar, or `●` `■` `▶` `○` is shown with a leading backslash, so it cannot pass for chela-tui's own rows (in ASCII mode only `^` and its lookalikes are treated so). The `status` reply
+`interrupted` or `blocked`), and `/retry` runs a turn or answers with an `error` event, code
+`retry_failed`. In the `chela-tui` transcript, a row of model text that starts with a box-drawing or block character, another vertical bar, or `●` `■` `▶` `○` is shown with a leading backslash, so it cannot pass for chela-tui's own rows (in ASCII mode only `^` and its lookalikes are treated so). The `status` reply
 has the model, auth, policy, cost, context, skill and MCP rows (the turn count and the elapsed
 time are in the turn events), a `skills` reply lists at most 200 skills and then counts the
 rest, and a `/model <name>` switch is still its own `model_switch` event, followed by the one
