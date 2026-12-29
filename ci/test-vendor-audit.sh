@@ -1140,19 +1140,103 @@ mv "$RB_TREE/$RB_A" "$RB_TREE/$RB_B"; rb_drop 'rb legacy'; printf '%s\n' "$RB_ON
 rb_case "a row that drops a file moved onto another one" "its file was only renamed: $RB_A is now $RB_B"
 rb_git mv "$RB_A" docs/rb-c.txt; printf '%s\n' "| 2026-01-02 | docs/rb-c.txt, $RB_B | rb change | rb why |" > "$RB_FRAG"
 rb_case "a row that names the new path of a renamed file" ok
-# A base with rows whose file is not there: only a file that THIS change removes frees its row. The
-# last row names a file whose name git quotes, so a rename of it cannot be looked up.
-RB_Q='docs/rb"q.txt'; seq 200 260 > "$RB_TREE/$RB_Q"; cp "$RB_TREE/$RB_A" "$RB_TREE/docs/rb-0.txt"
+rm "$RB_TREE/$RB_A"; mkdir "$RB_TREE/$RB_A"; echo d > "$RB_TREE/$RB_A/new.txt"; rb_drop 'rb legacy'
+rb_case "a row deleted while its file became a directory" "$RB_GONE, and this change does not remove its file: $RB_A"
+rb_git mv "$RB_A" docs/rb-c.txt; printf '%s\n' "| 2026-01-02 | removed:$RB_A, $RB_B | rb change | rb why |" > "$RB_FRAG"
+rb_case "a renamed file written as removed: without its new path" "its file was only renamed: $RB_A is now docs/rb-c.txt"
+# The documented edits for a red that is not a lost record. A deleted file that git pairs with a
+# rewritten one: name both. A chain of renames: the row keeps the path that still exists.
+rm "$RB_TREE/$RB_A"; { seq 1 59; echo x; } > "$RB_TREE/$RB_B"; printf '%s\n' "| 2026-01-02 | removed:$RB_A, $RB_B | rb change | rb why |" > "$RB_FRAG"
+rb_case "a deleted file that git pairs with a rewritten one, both named" ok
+rb_git mv "$RB_B" docs/rb-c.txt; rb_git mv "$RB_A" "$RB_B"; printf '%s\n' "| 2026-01-02 | $RB_B, docs/rb-c.txt | rb change | rb why |" > "$RB_FRAG"
+rb_case "a chain of renames, the row naming what exists" ok
+ln -s . "$RB_TREE/docs/rb-link"
+printf '%s\n' '| 2026-01-07 | docs/rb-link | rb symlink | rb why |' >> "$RB_TREE/PATCHES.md"
+rb_git add -f -A; rb_git commit -q -m symlink; rb_git update-ref refs/remotes/origin/main HEAD
+rm "$RB_TREE/docs/rb-link"; mkdir "$RB_TREE/docs/rb-link"; echo d > "$RB_TREE/docs/rb-link/new.txt"; rb_drop 'rb symlink'
+rb_case "a row deleted while its symlink became a directory" "$RB_GONE, and this change does not remove its file: docs/rb-link"
+rb_git update-ref refs/remotes/origin/main "$RB_BASE"
+# #545 668-1: two changes crossed. The fragment still names RB_A, which another change deleted.
+# One way to keep the record is `removed:` with the same date, change and reason.
+rb_git rm -q "$RB_A"; rb_git commit -q -m crossed; rb_git update-ref refs/remotes/origin/main HEAD; RB_CROSS=$(rb_git rev-parse HEAD)
+rb_cross() { rb_git reset -q --hard "$RB_CROSS"; }
+RB_REMOVED="| 2026-01-02 | removed:$RB_A, $RB_B | rb change | rb why |"
+RB_WAY="its file was already gone (the one edit accepted is removed:$RB_A with"
+rb_case "a crossed main as it is" "file cell names '$RB_A', which does not exist (write removed:$RB_A"
+rb_cross; printf '%s\n' "$RB_REMOVED" > "$RB_FRAG"; rb_case "crossed: the path rewritten as removed:" ok
+rb_cross; printf '%s\n' "$RB_ONLY_B" > "$RB_FRAG";  rb_case "crossed: the path dropped" "$RB_WAY"
+rb_cross; rm "$RB_FRAG";                             rb_case "crossed: the row deleted" "$RB_WAY"
+rb_cross; printf '%s\n' "${RB_REMOVED/rb why/rb other}" > "$RB_FRAG"; rb_case "crossed: removed: with another why" "$RB_WAY"
+rb_cross; printf '%s\n' "${RB_REMOVED/01-02/01-01}" > "$RB_FRAG"; rb_case "crossed: removed: with another date" "$RB_WAY"
+rb_cross; printf '%s\n' "$RB_ONLY_B" > "$RB_FRAG"; seq 1 60 > "$RB_TREE/$RB_A"; printf '%s\n' "$RB_REMOVED" >> "$RB_TREE/PATCHES.md"
+rb_case "crossed: removed: while the file is back" "$RB_GONE, and this change does not remove its file: $RB_A"
+# One entry never stands in for two, whichever spelling each has.
+rb_cross; printf '%s\n' "$RB_REMOVED" >> "$RB_TREE/PATCHES.md"; rb_git add -f -A; rb_git commit -q -m both; rb_git update-ref refs/remotes/origin/main HEAD
+RB_BOTH=$(rb_git rev-parse HEAD)
+printf '%s\n' "$RB_ONLY_B" > "$RB_FRAG";             rb_case "crossed: the path dropped while an equal removed: entry stays" "$RB_WAY"
+rb_git reset -q --hard "$RB_BOTH"; rb_drop "removed:$RB_A"; printf '%s\n' "$RB_ONLY_B" >> "$RB_TREE/PATCHES.md"
+printf '%s\n' "$RB_ROW" > "$RB_FRAG"; seq 1 60 > "$RB_TREE/$RB_A"
+rb_case "a removed: entry dropped while an equal plain entry stays" "$RB_GONE, and this change does not remove its file: removed:$RB_A"
+rb_git update-ref refs/remotes/origin/main "$RB_BASE"
+# Two counted spellings must not overlap with the legacy double-prefix spelling.
+printf '%s\n' '| 2026-01-08 | docs/rb-absent.txt | rb overlap | rb why |' \
+  '| 2026-01-08 | removed:removed:docs/rb-absent.txt | rb overlap | rb why |' >> "$RB_TREE/PATCHES.md"
+rb_git add -f -A; rb_git commit -q -m overlap; rb_git update-ref refs/remotes/origin/main HEAD
+rb_drop 'rb overlap'
+printf '%s\n' '| 2026-01-08 | removed:docs/rb-absent.txt | rb overlap | rb why |' >> "$RB_TREE/PATCHES.md"
+rb_case "one removed: row replacing a plain and a double-prefix row" "$RB_GONE"
+rb_git update-ref refs/remotes/origin/main "$RB_BASE"
+RB_PLAIN="| 2026-01-08 | docs/rb-absent.txt | rb overlap | rb why |"
+RB_SINGLE=${RB_PLAIN/docs\//removed:docs\/}
+RB_DOUBLE=${RB_SINGLE/removed:/removed:removed:}
+printf '%s\n' "$RB_PLAIN" "$RB_DOUBLE" "$RB_DOUBLE" >> "$RB_TREE/PATCHES.md"
+rb_git add -f -A; rb_git commit -q -m overlap-twice; rb_git update-ref refs/remotes/origin/main HEAD
+rb_drop 'rb overlap'; printf '%s\n' "$RB_SINGLE" "$RB_SINGLE" >> "$RB_TREE/PATCHES.md"
+rb_case "two removed: rows replacing a plain and two equal double-prefix rows" "$RB_GONE, and this change does not remove its file: removed:removed:docs/rb-absent.txt"
+rb_git update-ref refs/remotes/origin/main "$RB_BASE"
+printf '%s\n' "$RB_DOUBLE" >> "$RB_TREE/PATCHES.md"
+rb_git add -f -A; rb_git commit -q -m double-prefix; rb_git update-ref refs/remotes/origin/main HEAD
+rb_drop 'rb overlap'; printf '%s\n' "$RB_SINGLE" >> "$RB_TREE/PATCHES.md"
+rb_case "a double-prefix row rewritten to one prefix" "$RB_GONE, and this change does not remove its file: removed:removed:docs/rb-absent.txt"
+rb_git update-ref refs/remotes/origin/main "$RB_BASE"
+# The marker spelling cannot serve as both a crossed rewrite and the destination of a rename.
+RB_OLD_PATH=docs/rb-old.txt
+seq 2000 2200 > "$RB_TREE/$RB_OLD_PATH"
+printf '%s\n' "$RB_PLAIN" "${RB_PLAIN/docs\/rb-absent.txt/$RB_OLD_PATH}" >> "$RB_TREE/PATCHES.md"
+rb_git add -f -A; rb_git commit -q -m rename-marker; rb_git update-ref refs/remotes/origin/main HEAD
+mkdir -p "$RB_TREE/removed:docs"; rb_git mv "$RB_OLD_PATH" removed:docs/rb-absent.txt
+rb_drop 'rb overlap'; printf '%s\n' "$RB_SINGLE" >> "$RB_TREE/PATCHES.md"
+rb_case "one removed: row replacing an absent path and a renamed path" \
+  "its file was only renamed: $RB_OLD_PATH is now removed:docs/rb-absent.txt (keep the row, or name the new path in it; a new path starting with removed: cannot be named)"
+rb_git update-ref refs/remotes/origin/main "$RB_BASE"
+# A legacy tab neither hides a missing entry nor makes one replacement count twice.
+RB_TAB=${RB_PLAIN/docs\//$'\t'docs\/}
+printf '%s\n' "${RB_TAB/rb overlap/rb tab absent}" \
+  "| 2026-01-08 | removed:$RB_A"$'\t'" | rb tab present | rb why |" \
+  "$RB_PLAIN" "$RB_TAB" >> "$RB_TREE/PATCHES.md"
+rb_git add -f -A; rb_git commit -q -m legacy-tabs; rb_git update-ref refs/remotes/origin/main HEAD
+RB_TABS=$(rb_git rev-parse HEAD)
+rb_drop 'rb tab absent'; rb_case "a deleted leading-tab row whose file was already absent" "its file was already gone (the one edit accepted is removed:docs/rb-absent.txt with"
+rb_git reset -q --hard "$RB_TABS"; rb_drop 'rb tab present'
+rb_case "a deleted trailing-tab removed: row whose file stayed" "$RB_GONE, and this change does not remove its file: removed:$RB_A"
+rb_git reset -q --hard "$RB_TABS"; rb_drop 'rb overlap'; printf '%s\n' "$RB_SINGLE" >> "$RB_TREE/PATCHES.md"
+rb_case "one removed: row replacing a plain and a leading-tab row" "its file was already gone (the one edit accepted is removed:docs/rb-absent.txt with"
+rb_git update-ref refs/remotes/origin/main "$RB_BASE"
+# A base with rows whose file is not there: only a file that THIS change removes frees its row.
+cp "$RB_TREE/$RB_A" "$RB_TREE/docs/rb-0.txt"
 printf '%s\n' "| 2026-01-06 | removed:docs/rb-d.txt | rb back | rb why |" "| 2026-01-06 | docs/rb-never.txt | rb never | rb why |" \
-  "| 2026-01-06 | rb-word | rb word | rb why |" "| 2026-01-06 | $RB_Q | rb quote | rb why |" >> "$RB_TREE/PATCHES.md"
+  "| 2026-01-06 | rb-word | rb word | rb why |" "| 2026-01-06 | docs/x/../rb-b.txt | rb dots | rb why |" \
+  "| 2026-01-06 | docs//rb-b.txt | rb double | rb why |" >> "$RB_TREE/PATCHES.md"
 rb_git add -f -A; rb_git commit -q -m removed; rb_git update-ref refs/remotes/origin/main HEAD
 RB_ABSENT=$(rb_git rev-parse HEAD)
 rb_absent() { rb_git reset -q --hard "$RB_ABSENT"; }
 rb_drop 'rb back';                                   rb_case "a deleted removed: row" "$RB_GONE"
 rb_absent; rb_drop 'rb never';                       rb_case "a deleted row whose path the base did not have" "$RB_GONE"
 rb_absent; rb_drop 'rb word';                        rb_case "a deleted row whose root file the base did not have" "$RB_GONE"
-rb_absent; rb_git mv "$RB_Q" docs/rb-e.txt; rb_drop 'rb quote'
-rb_case "a deleted row whose file has a quoted name and was renamed" "$RB_GONE"
+# git finds a file under another spelling of its path; the disk and the rename list do not.
+rb_absent; rb_drop 'rb dots';                        rb_case "a deleted row that spells its file with .." "$RB_GONE"
+rb_absent; rb_git mv "$RB_B" docs/rb-e.txt; rb_drop 'rb double'; sed_i 's/docs\/rb-b/docs\/rb-e/' "$RB_FRAG"
+rb_case "a deleted row that spells its renamed file with //" "$RB_GONE, and its file was already gone (the one edit accepted is removed:docs//rb-b.txt with"
 rb_absent; rb_git mv "$RB_A" docs/rb-c.txt; seq 5000 5300 > "$RB_TREE/docs/rb-0.txt"; rb_drop 'rb legacy'; printf '%s\n' "$RB_ONLY_B" > "$RB_FRAG"
 rb_case "a row that drops a renamed file while its copy is rewritten" "its file was only renamed: $RB_A is now docs/rb-c.txt"
 # A `removed:` row may name its path again once the file is back.
