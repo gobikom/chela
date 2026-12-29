@@ -3744,6 +3744,85 @@ fn approval_chat_default_confines_sub_agent_commands_under_auto() {
     }
 }
 
+/// A default sandbox can start without protecting credential paths. That is not
+/// enough to open sub-agent commands, even when chela found no credentials.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn approval_chat_downgraded_default_refuses_sub_agent_commands_under_auto() {
+    use chela_kernel::config::SandboxPreset::WorkspaceWrite;
+    if !chela_tools::bash::preset_sandbox_status(
+        &std::env::current_dir().unwrap(),
+        Some(WorkspaceWrite),
+    )
+    .filesystem_active
+    {
+        eprintln!("skipping: no filesystem sandbox");
+        return;
+    }
+    for credentials in [false, true] {
+        let tag = if credentials {
+            "c609-child-downgraded-credentials"
+        } else {
+            "c609-child-downgraded-no-credentials"
+        };
+        // As in model_commands_use_the_approval_chat_default: credential paths
+        // under HOME are now inside the workspace, so the probe is downgraded.
+        let mut env = vec![("CHELA_TERMINAL_CHAT", "1"), ("HOME", "{root}/ws")];
+        if !credentials {
+            // DeepSeek supplies the mock provider, but isn't counted by startup policy.
+            env.extend([
+                ("ANTHROPIC_API_KEY", ""),
+                ("DEEPSEEK_API_KEY", "sk-mock"),
+                ("CHELA_MODEL", "deepseek-flash"),
+            ]);
+        }
+        let child = child_call_env(
+            tag,
+            true,
+            &["--approval-commands", "auto"],
+            "{}",
+            ("bash", json!({"command": CHILD_LOG})),
+            false,
+            &env,
+        );
+        let start = child
+            .events
+            .iter()
+            .find(|e| e["type"] == "process_start")
+            .expect("process_start");
+        assert_eq!(start["sandbox_default"], true, "{tag}: {start}");
+        assert_eq!(start["sandbox"], "workspace-write", "{tag}: {start}");
+        assert_eq!(start["confinement_active"], false, "{tag}: {start}");
+        assert_eq!(
+            start["policy"],
+            if credentials { "headless" } else { "allow-all" },
+            "{tag}: {start}"
+        );
+        assert!(
+            child
+                .events
+                .iter()
+                .any(|e| e["code"] == "sandbox_confinement_downgraded"),
+            "{tag}: {:#?}",
+            child.events
+        );
+        assert!(
+            child
+                .bodies
+                .iter()
+                .any(|b| !b.contains(r#""name":"agent""#) && b.contains(r#""name":"bash""#)),
+            "{tag}: the mock never sent bash to a sub-agent: {:#?}",
+            child.bodies
+        );
+        if credentials {
+            assert!(!asked(&child.events), "{tag}: {:#?}", child.events);
+            assert!(child.ran.is_none(), "{tag}: the child ran the command");
+        } else {
+            child.assert_refused(tag, NO_HUMAN);
+        }
+    }
+}
+
 /// Start with the child's inherited sandbox and an empty frozen set. With no tier or
 /// credential policy to stop bash first, a failed probe must be refused by the launcher.
 #[cfg(any(target_os = "linux", target_os = "macos"))]

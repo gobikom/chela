@@ -234,8 +234,8 @@ OPTIONS:
         --approval-commands <ask|auto>  With --approval-channel. ask (default): each
                           command waits for approval. auto: commands run unasked unless
                           tool_tiers in the config says otherwise; every refusal stays.
-                          Sub-agents are refused commands, except with auto and a typed
-                          --policy allow-all: there they too run them unasked.
+                          Sub-agents run commands only with auto and either chela's active
+                          default workspace-write sandbox or a typed --policy allow-all.
         --allow-set-model     With --input-format stream-json: accept signed set_model
                           frames without --approval-channel; its other frames stay
                           refused. chela's memory is not protected as it is with the
@@ -14698,6 +14698,30 @@ mod tests {
             ),
             enabled
         );
+    }
+
+    fn assert_spawn_probe_ignores_command_context(tool: &str, probe_command: bool) {
+        let enabled = [tool.to_owned()].into_iter().collect();
+        let chain = super::PolicyChain::new().push(chela_policy::PhasePolicyLayer::new(Box::new(
+            super::AllowAllPolicy,
+        )));
+        // This policy would freeze either tool if the probe received this context.
+        let context = super::PolicyContext {
+            phase_tag: Some("planning".into()),
+            ..Default::default()
+        };
+        let frozen = super::spawn_approval_tools(&enabled, &chain, probe_command, Some(&context));
+        assert!(frozen.is_empty(), "unexpected frozen tools: {frozen:?}");
+    }
+
+    #[test]
+    fn spawn_approval_tools_ignores_command_context_for_non_commands() {
+        assert_spawn_probe_ignores_command_context("write_file", true);
+    }
+
+    #[test]
+    fn spawn_approval_tools_ignores_command_context_when_commands_are_closed() {
+        assert_spawn_probe_ignores_command_context("bash", false);
     }
 
     #[test]
