@@ -529,9 +529,11 @@ impl InputQueue {
                 FrameState::Sent | FrameState::Model | FrameState::Queued
             )
         });
-        let frames = std::mem::take(&mut self.frames).into_iter();
-        self.listed = frames.map(|(seq, line)| (seq, line.text)).collect();
-        let frames: Vec<_> = self.listed.values().cloned().map(Some).collect();
+        let frames = std::mem::take(&mut self.frames);
+        // An error while the quit is drawn closes the queue again.
+        let listed = frames.iter().map(|(seq, line)| (*seq, line.text.clone()));
+        self.listed.extend(listed);
+        let frames = frames.into_values().map(|line| Some(line.text));
         self.framed_waiting = None;
         self.steers.clear();
         // BUX-3 #1351: early lines first (they were typed first), then chela's queue,
@@ -559,12 +561,11 @@ impl InputQueue {
 
     /// The text of a line listed as not run that chela took all the same, before it ended.
     pub fn taken_late(&mut self, event: &Value) -> Option<String> {
-        match InputFact::parse(event)? {
-            InputFact::Taken { seq, kind, .. } if !matches!(&*kind, "skip" | "quit") => {
-                self.listed.remove(&seq)
-            }
-            _ => None,
-        }
+        let InputFact::Taken { seq, kind, .. } = InputFact::parse(event)? else {
+            return None;
+        };
+        let text = self.listed.remove(&seq);
+        text.filter(|_| !matches!(&*kind, "skip" | "quit"))
     }
 }
 

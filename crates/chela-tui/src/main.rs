@@ -1024,16 +1024,19 @@ fn run(mode: Mode, answers: Option<bool>) -> std::io::Result<()> {
 /// watchdog gives the main thread four seconds from a signal, and `signals::end` takes 1.5.
 const BATCH_WAIT: Duration = Duration::from_millis(1500);
 
-/// Prints what chela still says about its batches and, once it `ended`, which lines it took
-/// although they were listed as not run: until it said it of each, or its output ends.
+/// Prints what chela still says about its batches and which lines it took although they were
+/// listed as not run, until it said it of each batch (once it `ended`, of each line too) or its
+/// output ends.
 /// The terminal is restored by now.
 fn last_notices(rx: &Receiver<Msg>, app: &mut App, wait: Duration, ended: bool) {
     let live = &mut app.live;
     let end = Instant::now() + wait;
     while (!live.batches.is_empty() || ended && app.queue.may_be_taken()) && Instant::now() < end {
         let left = end.saturating_duration_since(Instant::now());
-        let Ok(Msg::Line(line)) = rx.recv_timeout(left) else {
-            return;
+        let line = match rx.recv_timeout(left) {
+            Ok(Msg::Line(line)) => line,
+            Ok(Msg::Note(_)) => continue,
+            _ => return,
         };
         let event: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
         if event["type"] == "command_reply" && event["command"] == "orchestrate" {
@@ -1047,7 +1050,7 @@ fn last_notices(rx: &Receiver<Msg>, app: &mut App, wait: Duration, ended: bool) 
             live.batches.retain(|batch| batch != events::ASKED);
         } else if let Some(text) = app.queue.taken_late(&event) {
             batch_row(&format!(
-                "chela took this line as it ended, so it was sent: {text}"
+                "chela took this line as it ended, so it may have run: {text}"
             ));
         }
     }
@@ -13453,20 +13456,24 @@ mod wire_tests {
         let (tx, rx) = std::sync::mpsc::channel();
         exit_drain(&mut app, &rx, 80);
         assert_eq!(text(&app).matches("not run (quit)").count(), 3);
+        let again = app.queue.closed("tui error", false);
+        assert!(again.is_empty(), "each line is listed once");
         let mut late = |fact: serde_json::Value| app.queue.taken_late(&fact);
         assert_eq!(late(taken(1, "turn", 0)), None, "it was never listed");
         assert_eq!(late(received(3, 1)), None);
         assert_eq!(late(taken(2, "command", 2)).as_deref(), Some("/model opus"));
-        assert_eq!(late(taken(4, "skip", 1)), None, "chela did not run it");
         let next = || Msg::Line(taken(3, "turn", 1).to_string());
         tx.send(next()).unwrap();
         last_notices(&rx, &mut app, Duration::from_secs(5), false);
         assert!(rx.try_recv().is_ok(), "read only once chela ended");
+        tx.send(Msg::Note("a note".into())).unwrap();
         tx.send(next()).unwrap();
-        drop(tx);
-        last_notices(&rx, &mut app, Duration::from_secs(5), true);
+        last_notices(&rx, &mut app, Duration::from_millis(50), true);
         assert_eq!(app.queue.taken_late(&taken(3, "turn", 1)), None, "told");
-        assert!(app.queue.may_be_taken(), "the last one never ran");
+        assert!(app.queue.may_be_taken(), "the last one waits");
+        let skipped = taken(4, "skip", 0);
+        assert_eq!(app.queue.taken_late(&skipped), None, "it did not run");
+        assert!(!app.queue.may_be_taken());
     }
 
     #[test]
