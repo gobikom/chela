@@ -2,10 +2,10 @@
 # signals and sweeps its command groups; one gate covers every group spawn and the exit sweep.
 # The repository owner approved the chela-tui parity plan on 2026-12-28, with no line limit for that
 # plan. Measured with scripts/loc-gate.sh before and after this change:
-# chela 30737 to 30833, chela-kernel 23279 to 23296, chela-policy 12745 to 12783,
-# chela-tools 28414 to 28435, total 148265 to 148437.
+# chela 30957 to 31050, chela-kernel 23280 to 23286, chela-policy 13315 to 13355,
+# chela-tools 28414 to 28435; chela-providers and chela-rpc get smaller, total 149085 to 149224.
 [budgets]
-chela = 96
-chela-kernel = 17
-chela-policy = 38
+chela = 93
+chela-kernel = 6
+chela-policy = 40
 chela-tools = 21
