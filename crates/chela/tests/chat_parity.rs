@@ -1531,18 +1531,22 @@ fn steers_reach_the_running_turn_as_one_message() {
     }
 }
 
+/// Steers a turn does not use run together before the next queued prompt.
 #[test]
 fn a_steer_the_turn_did_not_use_is_the_next_prompt() {
+    // The first attempt plus the provider's DEFAULT_MAX_RETRIES.
+    const FAILED_ATTEMPTS: usize = 1 + 2;
     let after_the_last_step: fn(usize) -> Reply = |_| Reply::text("ok");
     let read_and_failed: fn(usize) -> Reply = |n| match n {
         0 => Reply::goal(),
-        1 => Reply::failed("503 Service Unavailable", "later"),
+        1..=FAILED_ATTEMPTS => Reply::failed("503 Service Unavailable", "later"),
         _ => Reply::text("ok"),
     };
     for (kind, failed) in BOTH.into_iter().flat_map(|k| [(k, false), (k, true)]) {
         let sandbox = Sandbox::new();
         let script = [after_the_last_step, read_and_failed][usize::from(failed)];
         let (mock, gate) = held_mock(0, script);
+        // Let the provider retry the request, but not the runtime retry the turn.
         std::fs::write(
             sandbox.path("chela-home/config.json"),
             r#"{"max_retries":0}"#,
@@ -1572,11 +1576,12 @@ fn a_steer_the_turn_did_not_use_is_the_next_prompt() {
         let bodies = mock.bodies();
         let prompts: Vec<_> = bodies.iter().map(|b| last_prompt(b)).collect();
         let at = |text: &str| prompts.iter().position(|p| p.contains(text));
-        let leftover = &prompts[1 + usize::from(failed)];
+        let failed_attempts = if failed { FAILED_ATTEMPTS } else { 0 };
+        let leftover = &prompts[1 + failed_attempts];
         assert!(leftover.contains("go left\\n\\nthen right\""));
         assert!(!leftover.contains(STEERING));
-        assert_eq!(at("queued first"), Some(2 + usize::from(failed)));
-        assert_eq!(at("and up"), Some(3 + usize::from(failed)));
+        assert_eq!(at("queued first"), Some(2 + failed_attempts));
+        assert_eq!(at("and up"), Some(3 + failed_attempts));
     }
 }
 

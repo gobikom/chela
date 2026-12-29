@@ -86,10 +86,10 @@ impl Retry {
         result: &Result<TurnSummary, RuntimeError>,
         runtime: &mut ConversationRuntime<C, T>,
     ) {
-        if matches!(result, Ok(s) if s.ended == TurnEnd::DuplicateSkipped) {
-            return; // Nothing ran, so keep the open task and the last failure.
-        }
         self.refused = false;
+        if matches!(result, Ok(s) if s.ended == TurnEnd::DuplicateSkipped) {
+            return; // A skipped repeat leaves the task and retry targets alone.
+        }
         let outcome = match result {
             Err(error) if error.is_transient() => return,
             Err(error) => Some(error_task_outcome(error)),
@@ -256,7 +256,7 @@ mod tests {
             let mut retry = Retry {
                 failed: Some((TaskOutcome::Failed, TaskState::new("previous"))),
                 resend: Some(Payload::new()),
-                refused: false,
+                refused: true,
             };
             let skipped = Ok(TurnSummary {
                 ended: TurnEnd::DuplicateSkipped,
@@ -267,6 +267,7 @@ mod tests {
                 context_exhausted: false,
             });
             retry.turn_ended(&Payload::new(), &skipped, &mut runtime);
+            assert!(!retry.refused);
             assert!(!runtime.task_state().unwrap().ended);
             assert!(retry.resend.is_some());
             assert_eq!(retry.failed.unwrap().1.goal, "previous");
