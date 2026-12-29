@@ -118,8 +118,10 @@ impl Demux {
 
     /// Mark a turn as running. The supervisor MUST re-arm its cancellation
     /// token BEFORE setting this, so an interrupt accepted after it is never
-    /// erased by the re-arm.
+    /// erased by the re-arm. The lock makes it wait for an interrupt that the reader is
+    /// delivering, so that one never reaches the next turn.
     pub fn set_turn_running(&self, running: bool) {
+        let _queue = self.lock();
         self.turn_running.store(running, Ordering::SeqCst);
     }
 
@@ -371,8 +373,13 @@ impl Reader {
                 context.sink.attach_changed(verifier.epoch(), &nonce);
             }
             FrameKind::Interrupt => {
-                if context.demux.turn_running.load(Ordering::SeqCst) {
+                let queue = context.demux.lock();
+                let running = context.demux.turn_running.load(Ordering::SeqCst);
+                if running {
                     context.interrupt.interrupt_now();
+                }
+                drop(queue);
+                if running {
                     ack(AckStatus::Accepted, None);
                 } else {
                     ack(AckStatus::Rejected, Some(RejectReason::NoTurnRunning));
@@ -1015,6 +1022,30 @@ mod tests {
                 ("i2".to_string(), AckStatus::Accepted, None),
             ]
         );
+    }
+
+    /// The turn cannot end while its interrupt is delivered, so the next one never gets it.
+    #[test]
+    fn an_interrupt_is_delivered_before_the_turn_can_end() {
+        struct Slow(Arc<Demux>, AtomicBool);
+        impl InterruptSink for Slow {
+            fn interrupt_now(&self) {
+                let (demux, (ended, wait)) = (self.0.clone(), mpsc::channel());
+                std::thread::spawn(move || {
+                    demux.set_turn_running(false);
+                    let _ = ended.send(());
+                });
+                let ended = wait.recv_timeout(Duration::from_millis(200)).is_ok();
+                self.1.store(ended, Ordering::SeqCst);
+            }
+        }
+        let mut f = fixture();
+        let slow = Arc::new(Slow(f.demux.clone(), AtomicBool::new(true)));
+        f.reader.context.interrupt = slow.clone();
+        f.demux.set_turn_running(true);
+        f.reader.handle(work("interrupt", "i1", 1));
+        assert!(!slow.1.load(Ordering::SeqCst));
+        assert_eq!(acks(&f), [("i1".to_string(), AckStatus::Accepted, None)]);
     }
 
     /// `end` behind queued prompts is terminal for them too: the demux halts

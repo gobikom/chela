@@ -848,6 +848,9 @@ fn batch_notices(rx: &Receiver<Msg>, live: &mut events::Live, wait: Duration) {
                 batch_row(line);
                 live.batch_line(line);
             }
+        } else if event["type"] == "process_end" {
+            // It answered every command it ran.
+            live.batches.retain(|batch| batch != events::ASKED);
         }
     }
 }
@@ -1857,6 +1860,12 @@ fn send_line(app: &mut App, stdin: Option<&mut dyn Write>, line: &str) -> bool {
                 .and_then(|()| w.flush()),
         } {
             Ok(()) => {
+                let mut words = line.split_whitespace();
+                if words.next() == Some("/orchestrate")
+                    && words.next().is_some_and(|word| word.starts_with("--"))
+                {
+                    app.live.batches.push(events::ASKED.into());
+                }
                 if app.live.input_events || app.awaiting_start.is_some() {
                     app.queue.sent(line);
                 } else if !app.live.started {
@@ -5639,6 +5648,23 @@ mod queue_tests {
         let mut w = Calls(Vec::new());
         assert!(send_line(&mut app, Some(&mut w), "two\nlines"));
         assert_eq!(w.0, [b"two lines\n".to_vec()]);
+    }
+
+    /// chela#609: chela splits the line on white space, so any of it may stand before the option.
+    #[test]
+    fn an_orchestrate_that_starts_a_batch_is_remembered() {
+        let _g = events::display_test_lock();
+        for (line, asked) in [
+            ("/orchestrate --batch c.json", 1),
+            ("  /orchestrate  --batch c.json", 1),
+            ("/orchestrate\t--batch c.json", 1),
+            ("/orchestrate status --batch", 0),
+            ("/orchestrated --batch c.json", 0),
+        ] {
+            let mut app = new_app(true);
+            assert!(send_line(&mut app, Some(&mut Vec::new()), line));
+            assert_eq!(app.live.batches, vec![events::ASKED; asked], "{line}");
+        }
     }
 
     /// T5 (B5): chela exits with lines queued: each becomes a dim `not run` row.

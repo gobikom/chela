@@ -1386,6 +1386,10 @@ fn run_framed_loop(
                     }
                     None => (ledger.prompt_with_shared(field("text")), None),
                 };
+                if retry {
+                    // The plain chat resets it when the task fails; what was spent since counts there only.
+                    runtime.reset_task_budget();
+                }
                 // chela#417: held, and written by the emitter right before this prompt's
                 // first `turn_start`, so a prompt the kernel never opens a turn for
                 // (duplicate, goal-load refusal, early failure) emits no `task_start`.

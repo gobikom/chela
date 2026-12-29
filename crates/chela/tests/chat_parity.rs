@@ -776,14 +776,8 @@ fn a_batch_is_told_of_when_it_ends_and_when_it_outlives_the_session() {
         Reply::text("ok")
     });
     let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
-    for id in ["quick", "slow"] {
-        let spec = json!({"agent": {"subagent_type": "rev", "description": id, "prompt": format!("{id} work")}});
-        let batch = json!({"batch_id": id, "tasks": [{"key": "a", "spec": spec}]});
-        let file = sandbox.path(&format!("ws/{id}.json"));
-        std::fs::write(&file, batch.to_string()).expect("batch");
-        let args = format!("--batch {}", file.display());
-        chat.frame(command_frame("orchestrate", &args));
-    }
+    let _quick = Batch::start(&mut chat, &sandbox, "quick");
+    let slow = Batch::start(&mut chat, &sandbox, "slow");
     chat.wait("the slow job", |c| c.has(Evidence::Request("slow work")));
     let ended = Evidence::Reply("orchestrate", "batch quick exited 0");
     let limit = Instant::now() + WAIT;
@@ -800,6 +794,95 @@ fn a_batch_is_told_of_when_it_ends_and_when_it_outlives_the_session() {
         .as_str()
         .is_some_and(|l| l.contains("batch slow (pid ") && l.contains("still running")));
     gate.open();
+    // The command that the notice gives stops it.
+    let stop = notice["lines"][0].as_str().expect("line");
+    assert!(stop.ends_with(&format!("kill -TERM -{}", slow.0)), "{stop}");
+}
+
+/// A batch of the test: it outlives the session, so it is stopped here, also when the test fails.
+struct Batch(i32);
+
+impl Batch {
+    fn start(chat: &mut Chat, sandbox: &Sandbox, id: &str) -> Self {
+        let spec = json!({"agent": {"subagent_type": "rev", "description": id, "prompt": format!("{id} work")}});
+        let batch = json!({"batch_id": id, "tasks": [{"key": "a", "spec": spec}]});
+        let file = sandbox.path(&format!("ws/{id}.json"));
+        std::fs::write(&file, batch.to_string()).expect("batch");
+        let args = format!("--batch {}", file.display());
+        match chat.kind {
+            Loop::Plain => chat.say(&format!("/orchestrate {args}")),
+            Loop::Framed => drop(chat.frame(command_frame("orchestrate", &args))),
+        }
+        let pid = |c: &Chat| {
+            let report = c.report();
+            let pid = report.split(&format!("started batch {id} (pid ")).nth(1)?;
+            pid.split(')').next()?.parse().ok()
+        };
+        chat.wait("the batch", |c| pid(c).is_some());
+        Self(pid(chat).expect("just seen"))
+    }
+
+    /// Chela may not have looked at it yet: then it stays a zombie. On Linux `l` says that other
+    /// threads still end: until they have, no parent can reap it, so it still counts as running.
+    fn ended(&self) -> bool {
+        let mut ps = Command::new("ps");
+        ps.args(["-o", "stat=", "-p", &self.0.to_string()]);
+        let stat = ps.output().expect("ps").stdout;
+        stat.is_empty() || stat.starts_with(b"Z") && !stat.contains(&b'l')
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        let limit = Instant::now() + WAIT;
+        if !self.ended() {
+            // SAFETY: the process group of a batch this test started and that still runs.
+            unsafe { libc::kill(-self.0, libc::SIGTERM) };
+        }
+        while !self.ended() && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !self.ended() {
+            // SAFETY: as above.
+            unsafe { libc::kill(-self.0, libc::SIGKILL) };
+        }
+    }
+}
+
+/// The end of a session tells once of a batch that ended while nothing was typed, and of one that
+/// goes on: at the end of the input, and at `/exit`, which looks for ended batches before it runs.
+#[test]
+fn a_batch_that_ended_unseen_is_told_of_at_the_end() {
+    for (kind, exit) in [
+        (Loop::Plain, false),
+        (Loop::Plain, true),
+        (Loop::Framed, false),
+    ] {
+        let sandbox = Sandbox::new();
+        write_agent(&sandbox);
+        let gate = Gate::default();
+        let held = gate.clone();
+        let mock = Mock::start(move |body, _| {
+            if body.contains("slow work") {
+                held.wait();
+            }
+            Reply::text("ok")
+        });
+        let mut chat = Chat::start(kind, &sandbox, &mock, &[]);
+        let _slow = Batch::start(&mut chat, &sandbox, "slow");
+        let quick = Batch::start(&mut chat, &sandbox, "quick");
+        chat.wait("the end of the batch", |_| quick.ended());
+        if exit {
+            chat.say("/exit");
+        }
+        let events = chat.events.clone();
+        chat.finish();
+        let events = Value::from(events.lock().expect("events").clone()).to_string();
+        for said in ["batch quick exited 0", "is still running"] {
+            assert_eq!(events.matches(said).count(), 1, "{kind:?} {said}: {events}");
+        }
+        gate.open();
+    }
 }
 
 /// The `code` of each `command_reply` for `command`, oldest first.
@@ -1126,6 +1209,137 @@ fn retry_after(kind: Loop, steps: &str) -> String {
             assert_eq!(unpaid, Some(true), "{text}");
             "again".to_string()
         }
+    }
+}
+
+/// `/retry` gives the task its budget back, as the plain chat does when a task ends.
+#[test]
+fn a_retry_resets_the_task_budget() {
+    for kind in [Loop::Plain, Loop::Framed] {
+        let sandbox = Sandbox::new();
+        let caps = r#"{"paid_budget_usd_per_period":1000,"task_budget_usd":5}"#;
+        std::fs::write(sandbox.path("chela-home/config.json"), caps).expect("config");
+        let mock = Mock::start(|_, n| match n {
+            0 => {
+                let mut goal = Reply::goal();
+                let billed = "\"output_tokens\":400000";
+                goal.body = goal.body.replace("\"output_tokens\":2", billed);
+                // Only a model with a price is billed by its usage.
+                goal.body = goal.body.replace("\"mock\"", "\"claude-opus-5\"");
+                goal
+            }
+            _ => Reply::text("ok"),
+        });
+        let mut chat = Chat::start(kind, &sandbox, &mock, &[]);
+        chat.say("start the task");
+        chat.wait_event("error", "task_budget_exhausted");
+        chat.wait_turns(1);
+        assert_eq!(mock.bodies().len(), 1);
+        if kind == Loop::Framed {
+            // One that has nothing to retry gives no budget.
+            chat.frame(json!({"type": "prompt", "text": "x", "skill": "none"}));
+            chat.frame(command_frame("retry", ""));
+            chat.wait_event("error", "refused before it ran");
+            chat.say("go on");
+            chat.wait_turns(2);
+            assert_eq!(mock.bodies().len(), 1, "{}", chat.report());
+        }
+        let turns = 1 + usize::from(kind == Loop::Framed);
+        match kind {
+            Loop::Plain => chat.say("/retry"),
+            Loop::Framed => drop(chat.frame(command_frame("retry", ""))),
+        }
+        chat.wait_turns(turns + 1);
+        assert_eq!(mock.bodies().len(), 2, "{}", chat.report());
+        chat.finish();
+    }
+}
+
+/// Each answer costs 3 dollars of the 5 a task may cost. A `/retry` that is refused for its skill
+/// or its attachment gives no budget; one that runs does, also when no goal was set.
+#[test]
+fn only_a_retry_that_runs_resets_the_task_budget() {
+    let skill = ".claude/skills/tidy/SKILL.md";
+    for (extra, file, refused) in [
+        (json!({"skill": "tidy"}), skill, "skill_unreadable"),
+        (
+            json!({"attachments": ["n.md"]}),
+            "n.md",
+            "attachment_refused",
+        ),
+        (json!({}), "", ""),
+    ] {
+        let sandbox = Sandbox::new();
+        let caps = r#"{"paid_budget_usd_per_period":1000,"task_budget_usd":5}"#;
+        std::fs::write(sandbox.path("chela-home/config.json"), caps).expect("config");
+        std::fs::create_dir_all(sandbox.path("ws/.claude/skills/tidy")).expect("skills");
+        let text = "---\nname: tidy\ndescription: tidies\n---\nTidy.";
+        std::fs::write(sandbox.path("ws").join(skill), text).expect("skill");
+        std::fs::write(sandbox.path("ws/n.md"), "notes").expect("notes");
+        let mock = Mock::start(|_, n| match n {
+            1 => Reply::out_of_credits(),
+            _ => {
+                let mut answer = Reply::text("ok");
+                let billed = "\"output_tokens\":120000";
+                answer.body = answer.body.replace("\"output_tokens\":2", billed);
+                answer.body = answer.body.replace("\"mock\"", "\"claude-opus-5\"");
+                answer
+            }
+        });
+        let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+        chat.say("one");
+        chat.wait_turns(1);
+        let mut prompt = json!({"type": "prompt", "text": "two"});
+        let fields = prompt.as_object_mut().expect("an object");
+        fields.extend(extra.as_object().expect("an object").clone());
+        chat.frame(prompt);
+        chat.wait_turns(2);
+        if !file.is_empty() {
+            std::fs::remove_file(sandbox.path("ws").join(file)).expect("remove");
+        }
+        chat.frame(command_frame("retry", ""));
+        if refused.is_empty() {
+            chat.wait_turns(3);
+            chat.say("three");
+            chat.wait_turns(4);
+            assert_eq!(mock.bodies().len(), 4, "{}", chat.report());
+        } else {
+            chat.wait_event("error", refused);
+            chat.say("three");
+            chat.wait_turns(3);
+            chat.say("four");
+            chat.wait_event("error", "task_budget_exhausted");
+            assert_eq!(mock.bodies().len(), 3, "{}", chat.report());
+        }
+        chat.finish();
+    }
+}
+
+/// A continued session is rebuilt from its messages: a goal from before is not there to retry,
+/// also when a prompt fails after it.
+#[test]
+fn a_continued_session_has_no_earlier_goal_to_retry() {
+    for kind in [Loop::Plain, Loop::Framed] {
+        let sandbox = Sandbox::new();
+        let mock = Mock::start(|_, n| match n {
+            0 => Reply::goal(),
+            2 => Reply::error("bad request"),
+            _ => Reply::text("ok"),
+        });
+        let mut chat = Chat::start(kind, &sandbox, &mock, &[]);
+        chat.say("start the task");
+        chat.wait_turns(1);
+        chat.finish();
+        let mut chat = Chat::start(kind, &sandbox, &mock, &["--continue"]);
+        chat.say("go on");
+        chat.wait_turns(1);
+        match kind {
+            Loop::Plain => chat.say("/retry"),
+            Loop::Framed => drop(chat.frame(command_frame("retry", ""))),
+        }
+        chat.wait_event("error", "no retryable failed task found");
+        assert_eq!(mock.bodies().len(), 3, "{}", chat.report());
+        chat.finish();
     }
 }
 

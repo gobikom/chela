@@ -156,7 +156,7 @@ child, so the session is never blocked and nothing runs in-process.
 - `/orchestrate stop ID` sends `SIGTERM` to the process group of a batch this session started
   (never to any other pid); the batch stops after its grace period and exits `130`. A second `stop` on a batch already
   signalled sends nothing (a second signal would force the child to exit at once).
-- A finished batch prints `[orchestrate] batch ID exited N` before the next line you type; until
+- A finished batch prints `[orchestrate] batch ID exited N (pid PID)` before the next line you type, or when the session ends; until
   then it stays an unreaped process (at most one per started batch). Run files in
   `orchestrate-runs/` are not pruned.
 

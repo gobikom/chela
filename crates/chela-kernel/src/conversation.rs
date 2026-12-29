@@ -5159,6 +5159,25 @@ where
         Some(task)
     }
 
+    /// chela#47.1 (chela#149 A2): the reset is immediate; live subagents keep their carves
+    /// reserved until each is confirmed reaped, and the observer sees that at task end.
+    pub fn reset_task_budget(&mut self) {
+        match self.api_client.reset_task_budget() {
+            TaskBudgetReset::KeptLiveReserve => self.observer.on_kernel_note(
+                "budget_reset_kept_live_reserve",
+                "task budget reset: subagents still starting or running keep their carves \
+                 reserved until each is confirmed reaped",
+            ),
+            TaskBudgetReset::KeptLeakedReserve => self.observer.on_kernel_note(
+                "budget_reset_kept_live_reserve",
+                "task budget reset: a subagent was not confirmed reaped, so its reserve leaked \
+                 and stays held until the process exits; any other subagent still starting or \
+                 running keeps its carve reserved until it is confirmed reaped",
+            ),
+            TaskBudgetReset::NoBudget | TaskBudgetReset::Applied => {}
+        }
+    }
+
     /// chela#347: read-only view of the runtime task state.
     #[must_use]
     pub fn task_state(&self) -> Option<&TaskState> {
@@ -5887,22 +5906,7 @@ where
             delegation_info: self.delegation_info.take(),
         };
         self.completed_tasks.push(completed.clone());
-        // chela#47.1 (chela#149 A2): the reset is immediate; live subagents keep their carves
-        // reserved until each is confirmed reaped, and the observer sees that at task end.
-        match self.api_client.reset_task_budget() {
-            TaskBudgetReset::KeptLiveReserve => self.observer.on_kernel_note(
-                "budget_reset_kept_live_reserve",
-                "task budget reset: subagents still starting or running keep their carves \
-                 reserved until each is confirmed reaped",
-            ),
-            TaskBudgetReset::KeptLeakedReserve => self.observer.on_kernel_note(
-                "budget_reset_kept_live_reserve",
-                "task budget reset: a subagent was not confirmed reaped, so its reserve leaked \
-                 and stays held until the process exits; any other subagent still starting or \
-                 running keeps its carve reserved until it is confirmed reaped",
-            ),
-            TaskBudgetReset::NoBudget | TaskBudgetReset::Applied => {}
-        }
+        self.reset_task_budget();
 
         // chela#554 review I1: the archived task's step tracking must not
         // survive into the NEXT task — a delegation-born or restored task
@@ -21861,6 +21865,40 @@ INSTRUCTIONS:
             assert!(warned, "the retried edit must carry the warning");
             // The latch is still once per task after the rollback restored it.
             assert!(crate::conversation::WRITE_WARNED_THIS_TASK.with(std::cell::Cell::get));
+        }
+
+        /// chela#609: a failed turn that changed a task which had ended leaves it as it was.
+        #[test]
+        fn a_failed_turn_leaves_an_ended_task_as_it_was() {
+            struct MarkThenFail(u32);
+            impl ApiClient for MarkThenFail {
+                fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                    self.0 += 1;
+                    if self.0 > 1 {
+                        return Err(RuntimeError::of_known_kind("no", "turn_failed"));
+                    }
+                    Ok(finished(vec![
+                        AssistantEvent::ToolUse {
+                            id: "t1".to_string(),
+                            name: UPDATE_TASK_AC_TOOL.to_string(),
+                            input: r#"{"id":"ac1","status":"passed"}"#.to_string(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ]))
+                }
+            }
+            let mut runtime = delegation_runtime(MarkThenFail(0), StaticToolExecutor::new());
+            let mut task = TaskState::new("a");
+            task.acceptance_criteria = vec![chela_context::AcceptanceCriterion {
+                id: "ac1".to_string(),
+                description: "done".to_string(),
+                status: AcStatus::Pending,
+            }];
+            runtime.restore_task_state(task);
+            runtime.end_task().expect("a live task");
+            let ended = runtime.task_state().cloned();
+            runtime.run_turn("go on").expect_err("the turn fails");
+            assert_eq!(runtime.task_state().cloned(), ended);
         }
 
         /// Review R1: the turn-count nudge is ONCE PER TURN even when the
