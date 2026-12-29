@@ -279,8 +279,9 @@ mod tests {
     /// No input panics or overflows the stack: deep, short and pseudo-random UTF-8, each as
     /// the whole tool input and as the command. A plain push is still held after them all.
     ///
-    /// The stack is 2 MiB, the default of a spawned thread. Every real caller is chela's main
-    /// thread, whose stack is larger (chela#685). The JSON parser stops at 128 levels, and
+    /// The stack is 2 MiB, the default of a spawned thread and the smallest a real caller has:
+    /// `--self-test` runs its turn on one, every other caller is chela's main thread
+    /// (chela#685). The JSON parser stops at 128 levels, and
     /// this test then needs about 264 KiB in a debug build with the workspace's features.
     /// Recursion without a limit would still overflow here on the 5,000 levels below.
     #[test]
