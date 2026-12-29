@@ -183,6 +183,8 @@ pub enum TickOutcome {
     /// The active dispatch's terminal completion was committed (`ledger.complete` succeeded,
     /// whatever the outcome: `Done` or `Failed`).
     Completed(i64),
+    /// A worker interrupted by the stopping supervisor returned its attempt to the queue.
+    Requeued(i64),
     /// The active dispatch was blocked (`ledger.block` succeeded with the worker's reason,
     /// e.g. `awaiting_approval:<id>`).
     Blocked(i64),
@@ -249,6 +251,7 @@ enum PendingWrite {
         reason: String,
         lost: bool,
     },
+    RequeueStopped,
     Reported {
         result: Box<WorkerResult>,
         invalid: bool,
@@ -340,6 +343,7 @@ pub struct Supervisor<'a, W: Worker> {
     /// same driver (chela#338). Empty (the default) is the plain sweep.
     reclaim_exclude: Vec<i64>,
     active: Option<Active<W::Handle>>,
+    stopping: bool,
     // Observation retries may outlive the active dispatch and its terminal write.
     pending_obs: VecDeque<BudgetObservation>,
     #[cfg(test)]
@@ -525,6 +529,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             last_nudge: None,
             reclaim_exclude: Vec::new(),
             active: None,
+            stopping: false,
             pending_obs: VecDeque::new(),
             #[cfg(test)]
             observation_stderr: None,
@@ -591,7 +596,16 @@ impl<'a, W: Worker> Supervisor<'a, W> {
     /// step. [`SupervisorError::Worker`] when cancelling a worker after an ownership loss
     /// failed; the active dispatch was dropped and its result discarded.
     pub fn tick(&mut self) -> Result<TickOutcome, SupervisorError> {
+        self.tick_with_stop(false)
+    }
+
+    /// Drain an active dispatch during shutdown, without taking a new lease.
+    pub fn tick_with_stop(&mut self, stopping: bool) -> Result<TickOutcome, SupervisorError> {
+        self.stopping = stopping;
         let outcome = if self.active.is_none() {
+            if stopping {
+                return Ok(TickOutcome::Idle);
+            }
             // Sweep our own (cwd, queue) before leasing: the first tick and every idle tick.
             self.ledger
                 .reclaim_expired_excluding(
@@ -706,8 +720,12 @@ impl<'a, W: Worker> Supervisor<'a, W> {
         if active.pending.is_some() {
             return self.commit_pending();
         }
-        if matches!(active.stage, Stage::Starting { .. }) {
-            return self.dispatch_active();
+        if let Stage::Starting { .. } = active.stage {
+            return if self.stopping {
+                Ok(TickOutcome::Waiting)
+            } else {
+                self.dispatch_active()
+            };
         }
         self.poll_running()
     }
@@ -986,7 +1004,16 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             let Stage::Running { handle, .. } = &active.stage else {
                 unreachable!("poll_running runs only in the running stage");
             };
-            self.worker.heartbeat(handle)
+            let liveness = self.worker.heartbeat(handle);
+            if self.stopping && matches!(liveness, Liveness::Alive { .. }) {
+                // Exec workers use a per-call token, not the run token.
+                if let Err(error) = self.worker.cancel(handle) {
+                    chela_transport::feprintln!(
+                        "[chela] supervisor: worker stop request failed: {error}"
+                    );
+                }
+            }
+            liveness
         };
         match liveness {
             Liveness::Exited => self.collect_active(),
@@ -1190,7 +1217,16 @@ impl<'a, W: Worker> Supervisor<'a, W> {
                 // R1-8: a worker that ended its own turn may ask: with `done` (Completed), with
                 // plain text (Stopped, chela#652) or held (Blocked). Other statuses keep the
                 // validated reports in the result without entering the irreversible gate.
-                let pending = if matches!(
+                // `interrupted` is the worker protocol token for token cancellation;
+                // `Stopped` alone also covers ordinary turns that end without `done`.
+                let pending = if self.stopping
+                    && result.status == WorkerStatus::Stopped
+                    && result.exit_reason == "interrupted"
+                    && !invalid
+                    && result.irreversible_requests.is_empty()
+                {
+                    PendingWrite::RequeueStopped
+                } else if matches!(
                     result.status,
                     WorkerStatus::Completed | WorkerStatus::Stopped | WorkerStatus::Blocked
                 ) && (invalid || !result.irreversible_requests.is_empty())
@@ -1285,6 +1321,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             PendingWrite::Complete { outcome, .. } | PendingWrite::ResolvedAccept(outcome) => {
                 self.ledger.complete(&lease, outcome.clone())
             }
+            PendingWrite::RequeueStopped => self.ledger.requeue_stopped(&lease),
             PendingWrite::Block { reason, .. } => self.ledger.block(&lease, reason),
             PendingWrite::BlockWithResult {
                 reason,
@@ -1305,6 +1342,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
                     }
                     PendingWrite::Complete { refused: false, .. }
                     | PendingWrite::ResolvedAccept(_) => TickOutcome::Completed(task_id),
+                    PendingWrite::RequeueStopped => TickOutcome::Requeued(task_id),
                     PendingWrite::Block { lost: true, .. } => TickOutcome::Lost(task_id),
                     PendingWrite::Block { lost: false, .. }
                     | PendingWrite::BlockWithResult { .. } => TickOutcome::Blocked(task_id),
@@ -1474,8 +1512,20 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             .ledger
             .events(task_id)
             .map_err(SupervisorError::Ledger)?;
+        // Retry preserves audit events, not the authority of requests from an earlier cycle.
+        let cycle = history
+            .iter()
+            .rposition(|e| {
+                e.kind.is_none()
+                    && e.to_status == TaskStatus::Queued
+                    && matches!(
+                        e.from_status,
+                        Some(TaskStatus::Failed | TaskStatus::Cancelled)
+                    )
+            })
+            .map_or(&history[..], |i| &history[i + 1..]);
         let token = point_token(point);
-        let mut blocks = history
+        let mut blocks = cycle
             .iter()
             .rev()
             .filter(|e| e.kind.is_none() && e.to_status == TaskStatus::Blocked)

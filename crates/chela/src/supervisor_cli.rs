@@ -780,7 +780,7 @@ pub(crate) fn run_loop<W: Worker>(options: &SupervisorCliOptions, mut conn: rusq
     loop {
         // A cancellation arriving in tick may still leave an active lease; give it grace.
         if let Some(exit) = cancelled_signal(token, active, &mut grace_deadline, grace, stderr, redactor) { return exit; }
-        let tick = supervisor.tick();
+        let tick = supervisor.tick_with_stop(token.is_cancelled());
         if let Some((task_id, n, kind)) = supervisor.take_last_nudge() {
             say(stderr, redactor, &format!("[chela] supervisor: task {task_id} nudged (n={n}, outcome={})", kind.token()));
         }
@@ -802,6 +802,7 @@ pub(crate) fn run_loop<W: Worker>(options: &SupervisorCliOptions, mut conn: rusq
             Ok(terminal) => {
                 let (id, label) = match terminal {
                     TickOutcome::Completed(id) => (id, "finished"),
+                    TickOutcome::Requeued(id) => (id, "stopped; returned to queue"),
                     TickOutcome::Refused(id) => (id, "refused"),
                     TickOutcome::Blocked(id) => (id, "blocked"),
                     TickOutcome::Lost(id) => (id, "lost"),
@@ -1083,13 +1084,12 @@ mod tests {
         }
     }
 
-    /// Behaves like a child that sees the cancelled session token: the next heartbeat
-    /// exits and the collection is `Failed "stopped"`.
+    /// Returns the scripted result on the first heartbeat after cancelling the run token.
     struct StopsOnCancel<W: Worker> {
         inner: W,
         token: CancellationToken,
         triggered: bool,
-        taken: bool,
+        result: Option<WorkerResult>,
     }
 
     impl<W: Worker> Worker for StopsOnCancel<W> {
@@ -1122,12 +1122,9 @@ mod tests {
         }
 
         fn collect(&mut self, _h: &Self::Handle) -> Collected {
-            if self.taken {
-                Collected::AlreadyTaken
-            } else {
-                self.taken = true;
-                Collected::Result(result(WorkerStatus::Failed, "stopped", ""))
-            }
+            self.result
+                .take()
+                .map_or(Collected::AlreadyTaken, Collected::Result)
         }
     }
 
@@ -1674,7 +1671,7 @@ mod tests {
             inner: FakeWorker::new("fake").script(FakeDispatch::result(&[], completed())),
             token: token.clone(),
             triggered: false,
-            taken: false,
+            result: Some(result(WorkerStatus::Stopped, "interrupted", "")),
         };
         let clock = StepClock(AtomicU64::new(0));
         let (exit, err) = call(
@@ -1691,9 +1688,11 @@ mod tests {
         assert_eq!(exit, SupervisorExit::Signal, "{text}");
         let db = Connection::open(&path).unwrap();
         let row = get(&db, id).unwrap().unwrap();
-        assert_eq!(row.status, TaskStatus::Failed);
-        assert_eq!(row.reason.as_deref(), Some("stopped"));
-        assert!(text.contains(&format!("task {id} finished")), "{text}");
+        assert_eq!((row.status, row.attempt), (TaskStatus::Queued, 0));
+        assert!(
+            text.contains(&format!("task {id} stopped; returned to queue")),
+            "{text}"
+        );
     }
 
     // ---- T8 ----
@@ -1909,7 +1908,7 @@ mod tests {
             inner: FakeWorker::new("fake").script(FakeDispatch::result(&[], completed())),
             token: token.clone(),
             triggered: false,
-            taken: false,
+            result: Some(result(WorkerStatus::Stopped, "interrupted", "")),
         };
         let clock = StepClock(AtomicU64::new(0));
         let (exit, err) = call(
@@ -1925,7 +1924,55 @@ mod tests {
         let text = String::from_utf8(err).unwrap();
         assert_eq!(exit, SupervisorExit::Signal, "{text}");
         let db = Connection::open(&path).unwrap();
-        assert_eq!(get(&db, id).unwrap().unwrap().status, TaskStatus::Failed);
+        assert_eq!(get(&db, id).unwrap().unwrap().status, TaskStatus::Queued);
+    }
+
+    #[test]
+    fn stop_preserves_independent_worker_outcomes() {
+        for (status, reason, expected) in [
+            (WorkerStatus::Completed, "done", TaskStatus::Done),
+            (WorkerStatus::Failed, "interrupted", TaskStatus::Failed),
+            (
+                WorkerStatus::Stopped,
+                "assistant_stopped",
+                TaskStatus::Failed,
+            ),
+            (
+                WorkerStatus::Blocked,
+                "awaiting_approval:1",
+                TaskStatus::Blocked,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = db_path(&dir, "stop-outcome");
+            let cwd = cwd_for(&dir);
+            let id = submit(&mut open(&path), &cwd, "q", "{}", 1);
+            let token = CancellationToken::new();
+            let worker = StopsOnCancel {
+                inner: FakeWorker::new("fake").script(FakeDispatch::result(&[], completed())),
+                token: token.clone(),
+                triggered: false,
+                result: Some(result(status, reason, "")),
+            };
+            let (exit, err) = call(
+                &parse_line("run").unwrap(),
+                &path,
+                &cwd,
+                &ceiling(),
+                worker,
+                &token,
+                &StepClock(AtomicU64::new(0)),
+                Duration::from_secs(5),
+            );
+            assert_eq!(
+                exit,
+                SupervisorExit::Signal,
+                "{}",
+                String::from_utf8_lossy(&err)
+            );
+            let row = get(&open(&path), id).unwrap().unwrap();
+            assert_eq!((row.status, row.attempt), (expected, 1), "{row:?}");
+        }
     }
 
     // ---- T13 ----

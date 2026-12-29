@@ -60,8 +60,18 @@ batch (canonical directory and `batch_id`) is refused before intake with exit `2
 `another chela orchestrate is driving batch ID (lock PATH); not driving`. The guard is an
 advisory `flock` on `orchestrate-locks/` next to `sessions.db`, held for the life of the
 process and released by the OS on exit or crash, so no lock goes stale. It assumes a local
-filesystem; other batches and `--report` are not affected. Exactly-once evidence concerns terminal **ledger transitions**, not external
-effects: reclaiming an expired lease can run the worker again.
+filesystem; other batches and `--report` are not affected. An attempt can commit only one
+terminal ledger transition, but that does not guarantee exactly-once external effects.
+
+SIGINT, SIGTERM and SIGHUP stop new dispatches. A worker that reports interruption during the
+grace period returns to the queue without spending an attempt; a finished, failed or held task
+keeps its outcome. If the grace period expires first, normal lease expiry rules apply. The same
+stop behavior applies to `chela supervisor run`. The interrupted run still exits `130`.
+
+To rerun a failed or cancelled task, use `chela tasks retry ID [--reason TEXT]`, then rerun the
+same batch file. Retry resets the attempt counter, retains the task's sandbox and budget settings,
+and requires fresh approvals. Both a resumed interrupted task and a retried task start from the
+beginning: work they already did may be done twice.
 
 `--mail-to SESSION_ID` (with `--batch` or `--issues`) mails each accepted (`done`) result that
 this run finishes to that session. The session must exist in the run's directory; this is checked
@@ -113,7 +123,8 @@ work. Batch exit codes, in order of precedence where conditions overlap:
 A job with an eligible irreversible command request waits for approval if its worker ends with
 `done` (even with `success: false`) or text (even whitespace), including text cut off by a dropped
 stream or a length limit. An answer with no content, a provider error, or a run cut short by a
-budget limit, turn limit, or interrupt fails the job. The worker's summary is in the result that
+budget or turn limit fails the job. A supervisor stop is handled as described above. The worker's
+summary is in the result that
 `chela tasks show ID` prints. With no waiting request, `done` with `success: false` fails for a
 direct model; an `agent/` task still ends `done`.
 

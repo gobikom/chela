@@ -1,4 +1,4 @@
-//! `chela tasks list|show|approve|deny|cancel` — the task ledger view (chela#1388 P1-b) and human
+//! `chela tasks list|show|approve|deny|cancel|retry` — the task ledger view (chela#1388 P1-b) and human
 //! gate verdicts (chela#43 P5-c1).
 //!
 //! Invariant T-RO: `list` and `show` open the store read-only (never created, written or
@@ -77,6 +77,10 @@ enum Command {
         reason: Option<String>,
         force: bool,
     },
+    Retry {
+        id: i64,
+        reason: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -86,6 +90,7 @@ enum Mode {
     Approve,
     Deny,
     Cancel,
+    Retry,
 }
 
 impl TasksOptions {
@@ -97,9 +102,10 @@ impl TasksOptions {
             Some("approve") => Mode::Approve,
             Some("deny") => Mode::Deny,
             Some("cancel") => Mode::Cancel,
+            Some("retry") => Mode::Retry,
             Some(_) => return Err("unknown tasks command".to_string()),
             None => return Err(
-                "tasks requires `list`, `show <id>`, `approve <id>`, `deny <id>` or `cancel <id>`"
+                "tasks requires `list`, `show <id>`, `approve <id>`, `deny <id>`, `cancel <id>` or `retry <id>`"
                     .to_string(),
             ),
         };
@@ -131,6 +137,7 @@ impl TasksOptions {
                     "--actor" | "--expect-request" | "--expect-sha" | "--expect-point"
                 ),
                 Mode::Deny | Mode::Cancel => matches!(flag, "--actor" | "--reason"),
+                Mode::Retry => flag == "--reason",
             };
             let bool_ok = flag == "--all-cwd"
                 || (mode == Mode::Approve && flag == "--repeat")
@@ -220,6 +227,10 @@ impl TasksOptions {
                 id: id.ok_or("deny requires a task id")?,
                 actor,
                 reason: reason.unwrap_or_else(|| "denied by human".to_string()),
+            },
+            Mode::Retry => Command::Retry {
+                id: id.ok_or("retry requires a task id")?,
+                reason,
             },
             Mode::Cancel => Command::Cancel {
                 id: id.ok_or("cancel requires a task id")?,
@@ -854,14 +865,15 @@ fn run_cancel(
 ) -> ExitCode {
     use chela_context::ledger::LedgerClock;
     let say = |err: &mut dyn Write, msg: &str| say(redactor, err, msg);
-    let Command::Cancel {
-        id,
-        actor,
-        reason,
-        force,
-    } = &options.command
-    else {
-        return ExitCode::Internal;
+    let (id, actor, reason, force, retry) = match &options.command {
+        Command::Cancel {
+            id,
+            actor,
+            reason,
+            force,
+        } => (id, actor.as_deref(), reason, *force, false),
+        Command::Retry { id, reason } => (id, None, reason, false, true),
+        _ => return ExitCode::Internal,
     };
     let Some(mut db) = open_ledger_rw(db_path, redactor, err) else {
         return ExitCode::TaskFailed;
@@ -884,6 +896,40 @@ fn run_cancel(
         }
     };
     let was = row.status;
+    let by = sanitize_reason(&format!("human:{}", resolve_actor(actor, redactor)));
+    let default_reason = if retry {
+        "retried by human"
+    } else {
+        "cancelled by human"
+    };
+    let why = sanitize_reason(&redactor.one_line_safe(&sanitize_reason(
+        reason.as_deref().unwrap_or(default_reason),
+    )));
+    if retry {
+        let unavailable = |status| {
+            format!(
+                "chela tasks: task {id} is {status}; only failed or cancelled tasks can be retried"
+            )
+        };
+        if !matches!(was, TaskStatus::Failed | TaskStatus::Cancelled) {
+            say(err, &unavailable(was));
+            return ExitCode::TaskFailed;
+        }
+        if let Err(e) = Ledger::new(&mut db, &SystemClock).retry(*id, &by, &why) {
+            let msg = match e {
+                LedgerError::InvalidTransition { from, .. } => unavailable(from),
+                _ => format!("chela tasks: could not retry the task: {e}"),
+            };
+            say(err, &msg);
+            return ExitCode::TaskFailed;
+        }
+        return write_change(
+            out,
+            err,
+            redactor,
+            &format!("retried task {id} (was {was})"),
+        );
+    }
     match was {
         TaskStatus::Cancelled => {
             let line = format!("task {id} is already cancelled");
@@ -899,14 +945,8 @@ fn run_cancel(
         }
         TaskStatus::Leased | TaskStatus::Running | TaskStatus::Queued | TaskStatus::Blocked => {}
     }
-    let by = sanitize_reason(&format!(
-        "human:{}",
-        resolve_actor(actor.as_deref(), redactor)
-    ));
-    let why = reason.as_deref().unwrap_or("cancelled by human");
-    let why = sanitize_reason(&redactor.one_line_safe(&sanitize_reason(why)));
     // Liveness is decided inside the cancel's own UPDATE, not from the read above.
-    let forced = match Ledger::new(&mut db, &SystemClock).cancel_checked(*id, &by, &why, *force) {
+    let forced = match Ledger::new(&mut db, &SystemClock).cancel_checked(*id, &by, &why, force) {
         Ok(outcome) => outcome.was_live,
         Err(e) => {
             let now = read(&db).ok().flatten();
@@ -945,10 +985,20 @@ fn run_cancel(
         ")"
     };
     let line = format!("cancelled task {id} (was {was}{note}");
-    match writeln!(out, "{}", redactor.one_line_safe(&line)) {
+    write_change(out, err, redactor, &line)
+}
+
+fn write_change(
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    redactor: &SecretRedactor,
+    line: &str,
+) -> ExitCode {
+    match writeln!(out, "{}", redactor.one_line_safe(line)) {
         Ok(()) => ExitCode::Clean,
         Err(e) => {
             say(
+                redactor,
                 err,
                 &format!("chela tasks: could not write the output: {e}"),
             );
@@ -991,7 +1041,10 @@ pub fn run_with(
             return ExitCode::TaskFailed;
         }
     }
-    if matches!(&options.command, Command::Cancel { .. }) {
+    if matches!(
+        &options.command,
+        Command::Cancel { .. } | Command::Retry { .. }
+    ) {
         return run_cancel(options, db_path, cwd, redactor, out, err);
     }
     if matches!(
@@ -1034,7 +1087,8 @@ pub fn run_with(
                 Command::Show(_)
                 | Command::Approve { .. }
                 | Command::Deny { .. }
-                | Command::Cancel { .. } => return ExitCode::TaskFailed,
+                | Command::Cancel { .. }
+                | Command::Retry { .. } => return ExitCode::TaskFailed,
             }
         }
         Ok([tasks, events]) if !(tasks && events) => {
@@ -1079,7 +1133,10 @@ pub fn run_with(
                 }
                 Err(e) => Err(e),
             },
-            Command::Approve { .. } | Command::Deny { .. } | Command::Cancel { .. } => {
+            Command::Approve { .. }
+            | Command::Deny { .. }
+            | Command::Cancel { .. }
+            | Command::Retry { .. } => {
                 unreachable!("handled by run_decision or run_cancel")
             }
         },
