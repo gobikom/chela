@@ -86,15 +86,16 @@ impl Retry {
         result: &Result<TurnSummary, RuntimeError>,
         runtime: &mut ConversationRuntime<C, T>,
     ) {
+        if matches!(result, Ok(s) if s.ended == TurnEnd::DuplicateSkipped) {
+            return; // Nothing ran, so keep the open task and the last failure.
+        }
         self.refused = false;
         let outcome = match result {
             Err(error) if error.is_transient() => return,
             Err(error) => Some(error_task_outcome(error)),
             Ok(summary) => ended_task_outcome(summary.ended, runtime),
         };
-        if !matches!(result, Ok(s) if s.ended == TurnEnd::DuplicateSkipped) {
-            self.resend = None;
-        }
+        self.resend = None;
         let Some(outcome) = outcome else { return };
         let task = runtime.end_task();
         if task.is_none() && matches!(result, Err(e) if e.is_credits_exhausted()) {
@@ -252,6 +253,23 @@ mod tests {
             assert_eq!(runtime.delegation_info().is_some(), prompt == DELEGATED);
             let outcome = ended_task_outcome(TurnEnd::AssistantStopped, &runtime);
             assert_eq!(outcome, want, "{callback:?} {work:?}");
+            let mut retry = Retry {
+                failed: Some((TaskOutcome::Failed, TaskState::new("previous"))),
+                resend: Some(Payload::new()),
+                refused: false,
+            };
+            let skipped = Ok(TurnSummary {
+                ended: TurnEnd::DuplicateSkipped,
+                assistant_messages: vec![],
+                tool_results: vec![],
+                iterations: 0,
+                usage: Default::default(),
+                context_exhausted: false,
+            });
+            retry.turn_ended(&Payload::new(), &skipped, &mut runtime);
+            assert!(!runtime.task_state().unwrap().ended);
+            assert!(retry.resend.is_some());
+            assert_eq!(retry.failed.unwrap().1.goal, "previous");
         }
     }
 

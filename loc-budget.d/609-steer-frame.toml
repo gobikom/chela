@@ -1,9 +1,9 @@
 # Refs chela#609 (`/steer` in the framed loop, loc_bump): the `steer` frame, the one lock that puts
 # a steer into the turn or after it. chela-tui's side follows in its own change.
 # The repository owner approved the chela-tui parity plan on 2026-12-28, with no line limit for that
-# plan. Measured with scripts/loc-gate.sh before and after this change:
-# chela 30737 to 30767, chela-transport 12489 to 12596,
-# total 148275 to 148412.
+# plan. Production LOC from the LOC gate's counter, before and after this change:
+# chela 30737 to 30781, chela-transport 12489 to 12597,
+# total 148289 to 148441.
 [budgets]
-chela = 30
-chela-transport = 107
+chela = 44
+chela-transport = 108
