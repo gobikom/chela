@@ -114,8 +114,15 @@ impl Live {
     }
 
     /// Busy goes back to what chela still does.
-    fn settle(&mut self) {
-        self.busy = self.turn_open || !self.compacts.is_empty() || !self.promoted_steers.is_empty();
+    pub fn settle(&mut self) {
+        self.busy = self.turn_open
+            || self.input_turn
+            || !self.compacts.is_empty()
+            || !self.promoted_steers.is_empty();
+    }
+
+    pub fn input_turn_taken(&mut self) {
+        (self.busy, self.input_turn) = (true, true);
     }
 
     /// chela#871: the session's running cost — `n/a` while no turn could be priced, and
@@ -143,9 +150,7 @@ const ROW_CHARS: usize = 1000;
 /// It promises only what a new start does: no resume of the closed session. `model` is the
 /// session's model as shown (`Live::model`); it is put into the command only when it is a
 /// plain token of at most 64 chars, so the row stays one command that can be pasted.
-/// `sandboxed`: the session already ran in a sandbox (`--sandbox` or `process_start.sandbox`), so
-/// the same command would be denied again and none is given. `sandbox_failed`: the sandbox chela
-/// chose by default could not start, so `--sandbox` would fail the same way.
+/// `sandboxed`: commands could run in a sandbox. `sandbox_failed`: the sandbox could not start.
 pub fn closing_hint(
     exit: Option<i64>,
     error_code: &str,
@@ -280,6 +285,8 @@ pub struct Live {
     pub answered: Option<(String, PendingApproval)>,
     /// A turn is running, by chela's own `turn_start` and `turn_end`.
     turn_open: bool,
+    /// A framed prompt or retry was taken, but may not have opened a turn yet.
+    input_turn: bool,
     /// The ids of the `/compact` frames chela has not answered yet: it works until it has.
     pub compacts: Vec<String>,
     /// Frame number, ack id, and text for steer notices.
@@ -348,11 +355,10 @@ pub struct Live {
     /// `process_start.policy` said whether the resolved policy is allow-all; `None` while no
     /// `process_start` has come, or when it names no policy (an older chela).
     pub policy_allow_all: Option<bool>,
-    /// chela#465: `process_start.sandbox` names a confining preset (given, configured or chela's
-    /// terminal-chat default), so the closing hint must not suggest `--sandbox`.
-    pub sandboxed: bool,
-    /// The sandbox chela chose by default could not start (`bash_unavailable` says so), so
-    /// `--sandbox workspace-write` is not a way out.
+    /// Whether commands could run in a sandbox; old starts can leave this unknown.
+    pub sandboxed: Option<bool>,
+    sandbox_off: bool,
+    /// The sandbox could not start, so asking for it again would not help.
     pub sandbox_failed: bool,
     pub work: crate::ledger::Reads, // #469: the work panel's Tasks and MCP tabs
 }
@@ -862,6 +868,11 @@ pub fn check_stuck(live: &mut Live) -> Option<Logical> {
     ])
 }
 
+fn frame_number(id: &Value) -> Option<u64> {
+    let n = id.as_str()?.strip_prefix('t')?.parse().ok()?;
+    (*id == format!("t{n}")).then_some(n)
+}
+
 pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
     let v: Value = match serde_json::from_str(line) {
         Ok(v) => v,
@@ -914,7 +925,12 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 live.steers.clear();
                 live.promoted_steers.clear();
                 live.compacts.clear();
-                (live.busy, live.turn_open, live.took_leftovers) = (false, false, false);
+                (
+                    live.busy,
+                    live.turn_open,
+                    live.took_leftovers,
+                    live.input_turn,
+                ) = (false, false, false, false);
             }
             live.skills = start_list(&v, "skills");
             let commands = v["commands"].as_array().into_iter().flatten();
@@ -930,11 +946,25 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             live.agent_defs = start_list(&v, "agents");
             live.agent_runs.clear();
             (live.runs_dropped, live.called_skill, live.sandbox_failed) = (0, None, false);
-            live.sandboxed = matches!(v["sandbox"].as_str(), Some("read-only" | "workspace-write"));
-            live.policy_allow_all = v["policy"].as_str().map(|p| p == "allow-all");
-            // #468: what the resolved policy does with commands (README, `process_start`).
-            let open = v["bash_override"] == true && v["confinement_active"] != true;
-            live.unconfined = match (v["policy"] == "allow-all", open) {
+            let preset = matches!(v["sandbox"].as_str(), Some("read-only" | "workspace-write"));
+            let bash = v["bash"]
+                .as_str()
+                .filter(|_| v["confinement_active"].is_boolean());
+            live.sandboxed = match bash {
+                Some("confined") => Some(true),
+                Some("off" | "unconfined") => Some(false),
+                _ => preset.then_some(true),
+            };
+            let off = bash == Some("off");
+            live.sandbox_off = preset && off;
+            let all = v["policy"] == "allow-all";
+            live.policy_allow_all = if off {
+                Some(false)
+            } else {
+                v["policy"].as_str().map(|_| all)
+            };
+            let open = bash.map_or(v["confinement_active"] != true, |b| b == "unconfined");
+            live.unconfined = match (!off && all, open && v["bash_override"] == true) {
                 (true, true) => {
                     "no approval and unconfined: policy allow-all, and a policy override"
                 }
@@ -1191,15 +1221,20 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
         }
         "input_received" | "input_taken" => {
             let fact = input.expect("input events were parsed above");
-            if live.input_events {
+            if live.input_events && live.steers.is_empty() {
                 live.input_facts.push(fact);
                 return vec![];
+            }
+            if live.input_events {
+                live.input_facts.push(fact.clone());
             }
             let (seq, why) = match fact {
                 InputFact::Taken {
                     seq, source, kind, ..
                 } if source == "steer" && kind == "turn" => {
-                    live.took_leftovers = !live.turn_open;
+                    if !live.input_events {
+                        live.took_leftovers = !live.turn_open;
+                    }
                     (seq, "the turn ended first: what it did not read of the steers runs as the next prompt")
                 }
                 InputFact::Received {
@@ -1217,10 +1252,12 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             let Some((_, id, _)) = live.steers.iter().find(|(n, ..)| *n == seq) else {
                 return vec![];
             };
-            if kind == "input_received" && !live.promoted_steers.contains(id) {
-                live.promoted_steers.push_back(id.clone());
+            if !live.input_events {
+                if kind == "input_received" && !live.promoted_steers.contains(id) {
+                    live.promoted_steers.push_back(id.clone());
+                }
+                live.busy = true;
             }
-            live.busy = true;
             vec![crate::queue::note(why.into())]
         }
         "input_ack" => {
@@ -1228,6 +1265,14 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 .answered
                 .take_if(|(id, _)| v["input_id"] == id.as_str());
             if str_of(&v, "status") == "rejected" {
+                if live.input_events {
+                    if let Some(seq) = frame_number(&v["input_id"]) {
+                        live.input_facts.push(InputFact::Rejected {
+                            seq,
+                            not_delivered: v["reason"] == "not_delivered",
+                        });
+                    }
+                }
                 let queued = live.promoted_steers.len();
                 live.promoted_steers
                     .retain(|id| v["input_id"] != id.as_str());
@@ -1429,7 +1474,10 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             if !live.turn_open && !std::mem::take(&mut live.took_leftovers) {
                 live.promoted_steers.pop_front();
             }
-            (live.turn_open, live.answered) = (false, None);
+            (live.turn_open, live.answered, live.input_turn) = (false, None, false);
+            if live.input_events {
+                live.input_facts.push(InputFact::TurnBoundary);
+            }
             live.settle();
             live.tool = None;
             match v.get("cost_usd").and_then(Value::as_f64) {
@@ -1551,6 +1599,11 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
         }
         // The answer to `/model X` on the signed channel (chela#471): a switch has its row above.
         "model_switch_result" => {
+            if live.input_events {
+                if let Some(seq) = frame_number(&v["id"]) {
+                    live.input_facts.push(InputFact::ModelDone(seq));
+                }
+            }
             live.settle();
             match str_of(&v, "code") {
                 code if code == "switched" => vec![],
@@ -1617,11 +1670,16 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             if matches!(
                 code.as_str(),
                 "unknown_skill" | "skill_unreadable" | "retry_failed"
-            ) {
+            ) || live.input_events && code == "attachment_refused"
+            {
+                live.input_turn = false;
                 live.settle(); // that prompt starts no turn
             }
-            live.sandbox_failed |=
-                code == "bash_unavailable" && text.contains("Could not start the sandbox");
+            // A sandbox that started can still turn bash off if files are not protected.
+            live.sandbox_off &= code != "sandbox_confinement_downgraded";
+            live.sandbox_failed |= code == "sandbox_unavailable"
+                || (code == "bash_unavailable"
+                    && (live.sandbox_off || text.contains("Could not start the sandbox")));
             vec![vec![s(
                 format!("{mark} {} · {}", str_of(&v, "code"), str_of(&v, "message")),
                 fg(colour),
@@ -1688,7 +1746,9 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             notice(glyph("◇", "*"), Color::Cyan, "phase", rest)
         }
         "plan" => {
-            let row = plan_line(&v).filter(|row| *row != live.plan_row);
+            let row = plan_line(&v).filter(|row| {
+                *row != live.plan_row && (row != "cleared" || !live.plan_row.is_empty())
+            });
             live.plan_drawn = row.is_some();
             row.map_or(vec![], |row| {
                 live.plan_row.clone_from(&row);
@@ -3967,6 +4027,7 @@ mod tests {
         };
         let steps = json!([{"id":"s1","title":"read","status":"in_progress"}]);
         let row = "◇ plan 0/1 done · now: read";
+        assert_eq!(send(json!([])), "");
         assert_eq!(send(steps.clone()), row);
         assert_eq!(send(json!([])), "◇ plan cleared");
         assert_eq!(send(json!([])), "");
@@ -4573,6 +4634,45 @@ mod tests {
             "● skill hello",
             "a later call clears it"
         );
+    }
+
+    #[test]
+    fn sandbox_start_rows_follow_command_availability() {
+        #[rustfmt::skip]
+        let cases = [ // bash, policy confinement, notice, failed, ran confined, legacy override
+            (Some("confined"), Some(true), "sandbox_default", false, true, false),
+            (Some("off"), Some(false), "bash_unavailable", true, false, false),
+            (Some("confined"), Some(false), "sandbox_confinement_downgraded", false, true, false),
+            (Some("off"), Some(false), "sandbox_confinement_downgraded", false, false, false),
+            (Some("off"), Some(false), "sandbox_unavailable", true, false, false),
+            (None, Some(false), "", false, true, true),
+            (Some("off"), None, "", false, true, true),
+        ];
+        for policy in ["headless", "allow-all"] {
+            for (bash, active, notice, failed, boxed, open) in cases {
+                let start = json!({"type":"process_start", "sandbox":"workspace-write",
+                    "sandbox_default": notice != "sandbox_unavailable", "bash_override":true,
+                    "policy":policy, "confinement_active":active, "bash":bash});
+                let mut live = Live::default();
+                line(&start.to_string(), &mut live);
+                let all = policy == "allow-all" && (active.is_none() || bash != Some("off"));
+                assert_eq!(live.policy_allow_all, Some(all), "{start}");
+                assert_eq!(live.unconfined.contains("unconfined:"), open, "{start}");
+                let unasked = live.unconfined.contains("runs commands unasked");
+                assert_eq!(unasked, all && !open, "{start}");
+                let note = json!({"type":"error", "code":notice, "message":"Changed wording"});
+                line(&note.to_string(), &mut live);
+                if notice == "sandbox_confinement_downgraded" && bash == Some("off") {
+                    line(r#"{"type":"error","code":"bash_unavailable"}"#, &mut live);
+                }
+                assert_eq!(live.sandbox_failed, failed, "{start}, {note}");
+                let hint =
+                    closing_hint(Some(2), "", "m", (live.sandboxed.unwrap(), failed)).unwrap();
+                assert_eq!(live.sandboxed, Some(boxed), "{start}");
+                assert_eq!(hint.contains("ran in a sandbox"), boxed, "{start}, {note}");
+                assert_eq!(hint.contains("could not start"), failed, "{start}, {note}");
+            }
+        }
     }
 
     /// 571-a: after the default sandbox could not start, the hint does not send the user to

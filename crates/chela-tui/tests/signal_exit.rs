@@ -54,7 +54,10 @@ impl Tui {
     /// arguments say `refuse`.
     fn start_with(tag: &str, ignore_hup: bool, args: &[&str]) -> Self {
         let program = PathBuf::from(env!("CARGO_BIN_EXE_chela-tui"));
-        Self::start_program(program, tag, ignore_hup, args)
+        let plain = !args.contains(&"--answer-approvals");
+        let extra = plain.then_some("--no-answer-approvals");
+        let args: Vec<_> = extra.into_iter().chain(args.iter().copied()).collect();
+        Self::start_program(program, tag, ignore_hup, &args)
     }
 
     fn start_program(program: PathBuf, tag: &str, ignore_hup: bool, args: &[&str]) -> Self {
@@ -72,11 +75,12 @@ impl Tui {
                 "#!/bin/sh\ntrap '' HUP\nrole=session\n\
                  case \"$*\" in *stubborn) trap \"echo term >> '{at}'/terms\" TERM;; esac\n\
                  [ \"$1\" = tasks ] && role=panel\n\
-                 case \"$*\" in *--approval-channel*refuse) exit 10;; *--approval-channel*) role=wired;; esac\n\
+                 case \"$*\" in *--approval-channel*refuse) echo 'chela: --approval-channel refused: test refusal' >&2; exit 10;; *--approval-channel*) role=wired;; esac\n\
                  ulimit -Hc > '{at}'/$role.core\n\
                  echo $$ > '{at}'/$role.new\nmv '{at}'/$role.new '{at}'/$role.pid\n\
                  [ \"$2\" = list ] && [ -e '{at}'/tasks ] && exec cat '{at}'/tasks\n\
                  case \"$*\" in *batch-*) . ../batch.sh;; esac\n\
+                 case \"$*\" in *polite) while read -r _; do :; done; sleep 0.1; echo > '{at}'/freed; exit 0;; esac\n\
                  case \"$*\" in *stubborn) while :; do sleep 0.05; done;; esac\n\
                  exec sleep 60\n"
             ),
@@ -130,6 +134,21 @@ impl Tui {
     fn wrote(&self, text: &str) -> bool {
         let seen = self.seen.lock().unwrap();
         String::from_utf8_lossy(&seen.0).contains(text)
+    }
+
+    /// `wrote`, also for a word that a row ended in: the escape codes between are left out.
+    #[cfg(target_os = "macos")]
+    fn wrote_wrapped(&self, text: &str) -> bool {
+        let seen = self.seen.lock().unwrap();
+        let all = String::from_utf8_lossy(&seen.0).into_owned();
+        let mut plain = String::new();
+        for (i, part) in all.split("\x1b[").enumerate() {
+            let end = part
+                .find(|c: char| c.is_ascii_alphabetic())
+                .map_or(0, |at| at + 1);
+            plain.push_str(if i == 0 { part } else { &part[end..] });
+        }
+        plain.replace(['\r', '\n'], "").contains(text)
     }
 
     fn send(&self, bytes: &[u8]) {
@@ -453,6 +472,18 @@ fn a_quit_and_a_term_ask_chela_twice_before_they_kill_it() {
     }
 }
 
+/// An idle chela gives its session free after the end of its input, so a quit lets it do that.
+#[test]
+fn a_quit_lets_an_idle_chela_end_by_itself() {
+    let mut tui = Tui::start_with("polite", false, &["--model", "polite"]);
+    let session = tui.pid("session");
+    tui.send(b"\x03");
+    assert_eq!(tui.exit().signal(), None);
+    assert_gone(&[session]);
+    assert!(tui.dir.join("freed").exists());
+    tui.assert_restored();
+}
+
 /// A chela that started two batches, of which `b0` ended. At the end of its input it says that `b1`
 /// goes on (`runs`; `late`: only when it is told to end), or that it ended (`unseen`), or that `b2`
 /// goes on and nothing of `b1` (`half`), or nothing, or other lines without end (`flood`). In
@@ -460,6 +491,7 @@ fn a_quit_and_a_term_ask_chela_twice_before_they_kill_it() {
 /// `asked` a third batch was asked for and not answered; in `refused` it was refused, and in `never`
 /// chela ends without running it (`gone`: before the quit).
 const BATCH: &str = r#"
+if [ "$role" = wired ]; then echo '{"type":"process_start","commands":["orchestrate"]}'; fi
 say() { printf '{"type":"command_reply","command":"orchestrate","lines":["[orchestrate] %s"]}\n' "$1"; }
 say 'started batch b0 (pid 76): 1 task'
 say 'started batch b1 (pid 77): 1 task'
@@ -480,7 +512,7 @@ case "$*" in
   *runs) sleep 0.3; say 'batch b1 (pid 77) is still running; \u001b[31mstop \u202eit';;
   *half) say 'batch b2 (pid 78) is still running; stop it';;
   *flood) exec yes '{"type":"other"}';;
-  *ended) sleep 0.8; echo > ../waited;;
+  *ended) sleep 1.3; echo > ../waited;;
 esac
 "#;
 
@@ -551,7 +583,7 @@ fn a_quit_tells_of_a_batch_that_goes_on() {
 #[test]
 fn term_ends_the_chela_with_the_approval_channel_and_the_one_after_it() {
     for (role, model) in [("wired", "m"), ("session", "refuse")] {
-        let args = ["--answer-approvals", "--model", model];
+        let args = ["--model", model];
         let mut tui = Tui::start_program(may_hold_a_key(role), role, false, &args);
         let pid = tui.pid(role);
         if cfg!(target_os = "macos") {
@@ -608,7 +640,7 @@ fn a_chela_tui_signed_with_an_entitlement_starts_without_the_approval_channel() 
     std::fs::remove_file(&plist).unwrap();
     let mut tui = Tui::start_program(program, "entitled", false, &["--answer-approvals"]);
     let pid = tui.pid("session");
-    until("the reason", || tui.wrote("entitlements"));
+    until("the reason", || tui.wrote_wrapped("entitlements"));
     assert!(!tui.dir.join("wired.pid").exists());
     tui.signal(libc::SIGTERM);
     assert_eq!(tui.exit().signal(), Some(libc::SIGTERM));
@@ -621,9 +653,14 @@ fn a_chela_tui_signed_with_an_entitlement_starts_without_the_approval_channel() 
 #[cfg(target_os = "macos")]
 #[test]
 fn an_unsigned_chela_tui_starts_without_the_approval_channel() {
-    let mut tui = Tui::start_with("unsigned", false, &["--answer-approvals"]);
+    let mut tui = Tui::start_program(
+        env!("CARGO_BIN_EXE_chela-tui").into(),
+        "unsigned",
+        false,
+        &[],
+    );
     let pid = tui.pid("session");
-    until("the reason", || tui.wrote("hardened"));
+    until("the reason", || tui.wrote_wrapped("hardened"));
     assert!(!tui.dir.join("wired.pid").exists());
     tui.signal(libc::SIGTERM);
     assert_eq!(tui.exit().signal(), Some(libc::SIGTERM));

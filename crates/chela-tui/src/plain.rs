@@ -1,10 +1,11 @@
 //! `--plain` / no-TTY passthrough (AC-651-E): hand the terminal to the installed
 //! `chela --interactive` with the same arguments. Nothing is written before the exec.
 
-/// chela-tui's own options (the first two take no value, the others take one).
-const OWN: [&str; 5] = [
+/// chela-tui's own options (the first three take no value).
+const OWN: [&str; 6] = [
     "--plain",
     "--answer-approvals",
+    "--no-answer-approvals",
     "--replay",
     "--delay-ms",
     "--sara-am",
@@ -17,7 +18,7 @@ fn lead(argv: &[String]) -> usize {
     let mut i = 0;
     while let Some(a) = argv.get(i) {
         match a.as_str() {
-            "-h" | "--help" | "--plain" | "--answer-approvals" => i += 1,
+            "-h" | "--help" | "--plain" | "--answer-approvals" | "--no-answer-approvals" => i += 1,
             "--replay" | "--delay-ms" | "--sara-am" => i += 2,
             _ => break,
         }
@@ -43,9 +44,16 @@ pub fn plain_args(argv: &[String], tty: bool) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// Whether `--answer-approvals` is one of chela-tui's own arguments (chela#471).
-pub fn wants_answers(argv: &[String]) -> bool {
-    argv[..lead(argv)].iter().any(|a| a == "--answer-approvals")
+/// The last approval switch among the TUI's own options.
+pub fn wants_answers(argv: &[String]) -> Option<bool> {
+    argv[..lead(argv)]
+        .iter()
+        .rev()
+        .find_map(|a| match a.as_str() {
+            "--answer-approvals" => Some(true),
+            "--no-answer-approvals" => Some(false),
+            _ => None,
+        })
 }
 
 /// True when `-h` / `--help` comes before anything chela-tui does not own, so chela-tui's
@@ -56,7 +64,7 @@ pub fn wants_help(argv: &[String]) -> bool {
     while let Some(a) = argv.get(i) {
         match a.as_str() {
             "-h" | "--help" => return true,
-            "--plain" | "--answer-approvals" => i += 1,
+            "--plain" | "--answer-approvals" | "--no-answer-approvals" => i += 1,
             "--replay" | "--delay-ms" | "--sara-am" => i += 2,
             _ => return false,
         }

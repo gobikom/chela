@@ -1,15 +1,7 @@
-//! chela#1013 PR-B: the input queue as chela reports it (`process_start.input_events`).
-//! A line is echoed when the REPL takes it (`input_taken`), not when typed; the strip shows
-//! what still waits. chela decides what a line is (`input_received` disposition). Pairing:
-//! each written line is pushed to `sent`, and chela answers each routed line with one
-//! `input_received`, in order (`plain_input.rs` `InputEvents`). Contract (docs/DESIGN.md,
-//! chela#1058 items 4 and 6): a `steer` applied mid-turn or dropped by a stop is never
-//! taken, so `steers` is cleared by the next user take, not treated as a leak. chela writes
-//! these events under its stdin reader's lock, so a client that stops reading stdout stops
-//! chela reading stdin; the TUI reads stdout on its own thread. QUEUE-EXIT (docs/DESIGN.md):
-//! a line leaves `sent`/`strip` only in `apply`/`closed`, by one exit E1-E8 with a row naming it.
+//! Shows chela's input queue when `process_start.input_events` is true.
+//! Plain receipts pair by write order; framed receipts name the frame number.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
@@ -32,6 +24,12 @@ pub enum InputFact {
         waiting: usize,
     },
     Unpaired,
+    Rejected {
+        seq: u64,
+        not_delivered: bool,
+    },
+    ModelDone(u64),
+    TurnBoundary,
 }
 
 /// More waiting lines than anyone types: a larger `waiting` is malformed (a hostile
@@ -87,8 +85,30 @@ struct Sent {
     echoed: bool,
 }
 
+#[derive(PartialEq, Eq)]
+enum FrameState {
+    Sent,
+    Model,
+    Queued,
+    Steering,
+    Leftover,
+}
+
+struct FramedLine {
+    text: String,
+    echoed: bool,
+    starts_turn: bool,
+    steer: bool,
+    state: FrameState,
+}
+
 #[derive(Default)]
 pub struct InputQueue {
+    frames: BTreeMap<u64, FramedLine>,
+    // A count mismatch cannot tell us which framed lines to remove.
+    framed_waiting: Option<usize>,
+    /// Framed lines that `closed` listed as not run.
+    listed: BTreeMap<u64, String>,
     /// Written to chela, not yet answered by `input_received`, oldest first.
     sent: VecDeque<Sent>,
     /// BUX-3 #1351: lines echoed the old way while no `process_start` has come; listed
@@ -103,6 +123,11 @@ pub struct InputQueue {
 
 /// First 80 chars, `\n`/`\t` flattened, cut on a char boundary (mirrors chela's
 /// `ack_preview`).
+/// Typed text as a row may show it: cleaned, then masked. Shorten only the result.
+pub fn shown(text: &str) -> String {
+    crate::scrub::scrub(&crate::events::sanitize(text.to_string()))
+}
+
 pub fn preview(text: &str) -> String {
     let flat: String = text
         .trim()
@@ -137,7 +162,145 @@ fn echo(out: &mut Vec<Logical>, text: &str) {
     out.extend([echo_row(text), vec![]]);
 }
 
+fn not_run(reason: &str, text: &str) -> Logical {
+    closing_row(format!("not run ({reason}): {text}"))
+}
+
 impl InputQueue {
+    pub fn sent_frame(
+        &mut self,
+        seq: u64,
+        text: &str,
+        echoed: bool,
+        starts_turn: bool,
+        steer: bool,
+        model: bool,
+    ) {
+        let text = shown(text);
+        self.frames.insert(
+            seq,
+            FramedLine {
+                text,
+                echoed,
+                starts_turn,
+                steer,
+                state: if model {
+                    FrameState::Model
+                } else {
+                    FrameState::Sent
+                },
+            },
+        );
+    }
+
+    pub fn frames_busy(&self) -> bool {
+        self.framed_waiting.unwrap_or(0) > 0
+            || self.frames.values().any(|line| {
+                matches!(line.state, FrameState::Sent | FrameState::Queued) && line.starts_turn
+            })
+    }
+
+    pub fn apply_frame(&mut self, fact: InputFact) -> (Vec<Logical>, bool) {
+        use FrameState::*;
+        let mut rows = Vec::new();
+        let mut starts_turn = false;
+        match fact {
+            InputFact::Received {
+                seq,
+                disposition,
+                waiting,
+            } => {
+                let Some(line) = self
+                    .frames
+                    .get_mut(&seq)
+                    .filter(|line| matches!(line.state, Sent | Model))
+                else {
+                    return (rows, false);
+                };
+                line.state = match disposition.as_str() {
+                    "queue" | "steer_as_prompt" => Queued,
+                    "steer" => Steering,
+                    _ => return (rows, false),
+                };
+                self.framed_waiting = Some(waiting);
+            }
+            InputFact::Taken {
+                seq,
+                source,
+                kind,
+                waiting,
+            } => {
+                let merged = source == "steer";
+                let Some(line) = self.frames.get(&seq).filter(|line| match source.as_str() {
+                    "steer" => line.state == Steering || line.state == Sent && line.steer,
+                    "user" => matches!(line.state, Queued | Sent | Model),
+                    _ => false,
+                }) else {
+                    return (rows, false);
+                };
+                starts_turn = kind == "turn" || kind == "command" && line.starts_turn;
+                if merged {
+                    // A duplicate merged prompt is refused after the take, before turn_end.
+                    self.frames
+                        .retain(|n, line| line.state != Steering || *n >= seq);
+                    for (n, line) in &mut self.frames {
+                        if line.state == Steering || *n == seq {
+                            line.state = Leftover;
+                        }
+                    }
+                } else if let Some(line) = self.frames.remove(&seq) {
+                    self.frames.retain(|_, line| line.state != Steering);
+                    match kind.as_str() {
+                        "skip" | "quit" => rows.push(not_run(&kind, &line.text)),
+                        _ if !line.echoed => echo(&mut rows, &line.text),
+                        _ => {}
+                    }
+                }
+                self.framed_waiting = Some(waiting);
+            }
+            InputFact::Rejected { seq, not_delivered } => {
+                if let Some(line) = self.frames.remove(&seq) {
+                    self.no_longer_waits(line.state);
+                    if not_delivered || !line.echoed {
+                        rows.push(not_run(
+                            if not_delivered {
+                                "not_delivered"
+                            } else {
+                                "rejected"
+                            },
+                            &line.text,
+                        ));
+                    }
+                }
+            }
+            InputFact::ModelDone(seq) => {
+                // Its receipts can be lost, then this is the first news of it.
+                if let Some(line) = self.frames.remove(&seq) {
+                    // It runs between turns, as at a take: no steer is left by then.
+                    self.frames.retain(|_, line| line.state != Steering);
+                    self.no_longer_waits(line.state);
+                    if !line.echoed {
+                        echo(&mut rows, &line.text);
+                    }
+                }
+            }
+            InputFact::TurnBoundary => self.frames.retain(|_, line| line.state != Leftover),
+            InputFact::Unpaired => {}
+        }
+        (rows, starts_turn)
+    }
+
+    /// A frame left without a take, so no `waiting` came with it.
+    fn no_longer_waits(&mut self, was: FrameState) {
+        use FrameState::*;
+        // The rest can still wait: a line without a receipt too, and the steers left at
+        // the turn's end as one prompt.
+        let count = |state| self.frames.values().filter(|l| l.state == state).count();
+        let most = count(Queued) + count(Sent) + count(Model) + count(Steering).min(1);
+        let left = |n: usize| n.saturating_sub((was == Queued) as usize).min(most);
+        self.framed_waiting = self.framed_waiting.map(left);
+    }
+
     /// A line was written to chela's stdin (only after the write succeeded).
     pub fn sent(&mut self, text: &str) {
         let text = Some(text.replace('\n', " "));
@@ -151,6 +314,9 @@ impl InputQueue {
     /// echoed the old way and leave the pairing; returns how many there were. BUX-3
     /// #1351: their texts are kept as early lines until chela starts or the TUI closes.
     pub fn forget_sent(&mut self) -> usize {
+        for line in self.frames.values_mut() {
+            line.echoed = true;
+        }
         let n = self.sent.len();
         self.early
             .extend(self.sent.drain(..).filter_map(|s| s.text));
@@ -166,6 +332,8 @@ impl InputQueue {
     /// unknown, so none is listed as not run.
     pub fn forget_early(&mut self) {
         self.early.clear();
+        self.frames.clear();
+        self.framed_waiting = None;
     }
 
     /// BUX-2 r1: chela said it reports input only after the early lines were already
@@ -183,18 +351,46 @@ impl InputQueue {
     /// BUX-3 #1351: lines written to chela and not yet answered.
     pub fn unanswered(&self) -> usize {
         let cancel = |s: &&Sent| s.text.as_deref().is_some_and(is_cancel);
-        self.sent.iter().filter(|s| !cancel(s)).count()
+        self.frames.len() + self.sent.iter().filter(|s| !cancel(s)).count()
     }
 
     #[cfg(test)]
     pub fn waiting(&self) -> usize {
-        self.strip.len()
+        self.framed_waiting.unwrap_or(self.strip.len())
+    }
+
+    /// Whether chela may still hold a typed line that it did not start.
+    pub fn may_run_more(&self) -> bool {
+        let left = |l: &FramedLine| l.state != FrameState::Leftover;
+        self.frames.values().any(left)
+            || self.framed_waiting.is_some_and(|n| n > 0)
+            || !(self.strip.is_empty() && self.sent.is_empty())
+            || !(self.early.is_empty() && self.steers.is_empty())
     }
 
     /// The strip row: `⧗ queued (N): <oldest preview>`, or `None` when nothing waits.
     pub fn strip_text(&self) -> Option<String> {
-        let (_, front, _) = self.strip.front()?;
-        let mut row = format!("{} queued ({})", glyph("⧗", "~"), self.strip.len());
+        let (waiting, front) = if let Some(waiting) = self.framed_waiting {
+            use FrameState::*;
+            let front = self
+                .frames
+                .values()
+                .find(|line| line.state == Queued)
+                .map(|line| {
+                    if line.steer {
+                        line.text.trim_start().trim_start_matches("/steer").trim()
+                    } else {
+                        &line.text
+                    }
+                });
+            (waiting, front)
+        } else {
+            (self.strip.len(), self.strip.front()?.1.as_deref())
+        };
+        if waiting == 0 {
+            return None;
+        }
+        let mut row = format!("{} queued ({waiting})", glyph("⧗", "~"));
         if let Some(text) = front {
             row.push_str(": ");
             row.push_str(&preview(text));
@@ -208,6 +404,9 @@ impl InputQueue {
         let mut resynced = false;
         let mut dropped = Vec::new();
         let waiting = match fact {
+            InputFact::Rejected { .. } | InputFact::ModelDone(_) | InputFact::TurnBoundary => {
+                return out
+            }
             InputFact::Unpaired => {
                 let row = |t: String| note(format!("unconfirmed (malformed input_received): {t}"));
                 return self
@@ -323,6 +522,19 @@ impl InputQueue {
 
     /// E2 chela exit, E3 quit, E8 TUI error: `not run (<reason>)` rows (count-only: if asked).
     pub fn closed(&mut self, reason: &str, count_only: bool) -> Vec<Logical> {
+        // Inbox steers may already have run; only an ack can say they did not.
+        self.frames.retain(|_, line| {
+            matches!(
+                line.state,
+                FrameState::Sent | FrameState::Model | FrameState::Queued
+            )
+        });
+        let frames = std::mem::take(&mut self.frames);
+        // An error while the quit is drawn closes the queue again.
+        let listed = frames.iter().map(|(seq, line)| (*seq, line.text.clone()));
+        self.listed.extend(listed);
+        let frames = frames.into_values().map(|line| Some(line.text));
+        self.framed_waiting = None;
         self.steers.clear();
         // BUX-3 #1351: early lines first (they were typed first), then chela's queue,
         // then the lines it never answered.
@@ -332,19 +544,65 @@ impl InputQueue {
         early
             .chain(texts)
             .chain(unanswered)
-            .filter(|t| count_only || t.is_some())
             .filter(|t| !t.as_deref().is_some_and(is_cancel))
+            .chain(frames)
+            .filter(|t| count_only || t.is_some())
             .map(|t| {
                 let tail = t.map(|t| format!(": {t}")).unwrap_or_default();
                 closing_row(format!("not run ({reason}){tail}"))
             })
             .collect()
     }
+
+    /// Whether `closed` listed a line that chela can still say it took.
+    pub fn may_be_taken(&self) -> bool {
+        !self.listed.is_empty()
+    }
+
+    /// The text of a line listed as not run that chela took all the same, before it ended.
+    pub fn taken_late(&mut self, event: &Value) -> Option<String> {
+        let InputFact::Taken { seq, kind, .. } = InputFact::parse(event)? else {
+            return None;
+        };
+        let text = self.listed.remove(&seq);
+        text.filter(|_| !matches!(&*kind, "skip" | "quit"))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_queue_still_pairs_by_write_order_and_echoes_on_take() {
+        let mut queue = InputQueue::default();
+        queue.sent("first plain");
+        queue.sent("STOP");
+        queue.sent("second plain");
+        for (seq, disposition, waiting) in [(10, "queue", 1), (11, "stop", 1), (12, "queue", 2)] {
+            queue.apply(InputFact::Received {
+                seq,
+                disposition: disposition.into(),
+                waiting,
+            });
+        }
+        let rows = queue.apply(InputFact::Taken {
+            seq: 10,
+            source: "user".into(),
+            kind: "turn".into(),
+            waiting: 1,
+        });
+        assert_eq!(rows, vec![echo_row("first plain"), vec![]]);
+        assert!(queue
+            .strip_text()
+            .unwrap()
+            .ends_with("queued (1): second plain"));
+        let rows = queue.closed("quit", false);
+        assert_eq!(
+            rows,
+            vec![closing_row("not run (quit): second plain".into())]
+        );
+    }
 
     /// T15 (B15): Thai is cut on a char boundary at 80 chars; newlines and tabs flatten.
     #[test]
