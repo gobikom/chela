@@ -5576,11 +5576,33 @@ struct StateSnapshots {
     prefix: Option<(usize, [u8; 32])>,
 }
 
-fn state_history_fingerprint(items: &[impl serde::Serialize]) -> [u8; 32] {
+fn state_history_fingerprints(
+    items: &[impl serde::Serialize],
+    prefix_len: Option<usize>,
+) -> (Option<[u8; 32]>, [u8; 32]) {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    serde_json::to_writer(&mut hash, items).expect("serializable provider items");
-    hash.finalize().into()
+    hash.update(b"[");
+    let finish = |mut hash: Sha256| {
+        hash.update(b"]");
+        hash.finalize().into()
+    };
+    let mut prefix = None;
+    for (i, item) in items.iter().enumerate() {
+        // Finish a copy as a standalone JSON array at the old request boundary.
+        if prefix_len == Some(i) {
+            prefix = Some(finish(hash.clone()));
+        }
+        if i != 0 {
+            hash.update(b",");
+        }
+        serde_json::to_writer(&mut hash, item).expect("serializable provider item");
+    }
+    let full = finish(hash);
+    if prefix_len == Some(items.len()) {
+        prefix = Some(full);
+    }
+    (prefix, full)
 }
 
 impl StateSnapshots {
@@ -5594,13 +5616,18 @@ impl StateSnapshots {
         if request.system_prompt == [chela_kernel::COMPACT_SUMMARY_SYSTEM] {
             return;
         }
-        if self.prefix.is_some_and(|(len, fingerprint)| {
-            items.get(..len).map(state_history_fingerprint) != Some(fingerprint)
-        }) {
-            self.entries.clear();
-        }
         let current = request_tail_text(request)
             .map(|text| chela_kernel::wrap_task_state(&format!("{STATE_REPLACEMENT}\n{text}")));
+        if current.is_none() && self.entries.is_empty() {
+            return;
+        }
+        let (prefix, full) = state_history_fingerprints(items, self.prefix.map(|(len, _)| len));
+        if self
+            .prefix
+            .is_some_and(|(_, fingerprint)| prefix != Some(fingerprint))
+        {
+            self.entries.clear();
+        }
         let newest = self.entries.last().map(|(_, text)| text.as_str());
         let next = current.as_deref().or(newest.map(|_| STATE_REMOVED));
         let len = items.len();
@@ -5616,7 +5643,7 @@ impl StateSnapshots {
             }
             self.entries.push((len, text.to_owned()));
         }
-        self.prefix = (!self.entries.is_empty()).then(|| (len, state_history_fingerprint(items)));
+        self.prefix = (!self.entries.is_empty()).then_some((len, full));
         // Each offset was the end of a complete request, after all tool results and images.
         for (offset, text) in self.entries.iter().rev() {
             items.insert(*offset, make_item(text));
@@ -6840,6 +6867,34 @@ mod unfinished_warning_tests {
         let compacted = apply(&mut snapshots, &request, &["system", "summary"]);
         assert_eq!(compacted.len(), 3);
         assert!(snapshot_texts(&compacted)[0].ends_with("private goal C"));
+    }
+
+    #[test]
+    fn state_history_serializes_each_item_once_and_preserves_array_digests() {
+        use sha2::{Digest, Sha256};
+        use std::cell::Cell;
+
+        struct Counted<'a>(&'a str, &'a Cell<usize>);
+        impl serde::Serialize for Counted<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                self.1.set(self.1.get() + 1);
+                serializer.serialize_str(self.0)
+            }
+        }
+
+        let values = ["first \"item\"", "second\nitem"];
+        let array_hash = |values: &[&str]| -> [u8; 32] {
+            Sha256::digest(serde_json::to_vec(values).unwrap()).into()
+        };
+        let calls = Cell::new(0);
+        let items = values.map(|s| Counted(s, &calls));
+        for len in [None, Some(0), Some(1), Some(2), Some(3)] {
+            calls.set(0);
+            let (prefix, full) = state_history_fingerprints(&items, len);
+            assert_eq!(calls.get(), items.len());
+            assert_eq!(prefix, len.and_then(|n| values.get(..n)).map(array_hash));
+            assert_eq!(full, array_hash(&values));
+        }
     }
 
     #[test]
