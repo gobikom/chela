@@ -668,40 +668,21 @@ fn sweep_on_signal() -> Result<(), String> {
 fn watch_signals(
     spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
 ) -> Result<(), String> {
-    // SAFETY: plain libc signal-set calls on local sets; the mask is changed before the
-    // thread below exists, so it is inherited by it and by every thread started later.
-    let (set, old, rc) = unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        let mut old: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut set);
-        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-            libc::sigaddset(&mut set, sig);
-        }
-        let rc = libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old);
-        (set, old, rc)
-    };
-    if rc != 0 {
-        return Err(format!(
-            "cannot block signals: {}",
-            io::Error::from_raw_os_error(rc)
-        ));
-    }
-    let waiter = Box::new(move || {
-        let mut sig = 0;
-        // SAFETY: `set` is the blocked set above; `sigwait` only reads it.
-        if unsafe { libc::sigwait(&set, &mut sig) } == 0 {
+    let set = crate::interactive_signals::signal_set(
+        &[libc::SIGTERM, libc::SIGINT, libc::SIGHUP],
+        false,
+    )?;
+    crate::interactive_signals::watch_signals(
+        set,
+        |sig| {
             let _gate = EXIT_GATE.lock();
             let (failures, _spawn_gate) = chela_rpc::sweep_for_exit(SIGNAL_GRACE);
             chela_policy::process_registry::report_sweep_failures(&failures);
             // SAFETY: leaves at once, after the sweep, without running destructors.
             unsafe { libc::_exit(128 + sig) }
-        }
-    });
-    spawn(waiter).map_err(|error| {
-        // SAFETY: restores the mask saved above on this thread.
-        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut()) };
-        format!("cannot start the signal thread: {error}")
-    })
+        },
+        spawn,
+    )
 }
 
 const SIGNAL_GRACE: Duration = Duration::from_secs(2);

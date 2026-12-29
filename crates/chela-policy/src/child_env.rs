@@ -92,6 +92,11 @@ pub fn scrub_inert_child_std(command: &mut std::process::Command) {
     scrub_grant_std(command);
     scrub_credentials_std(command);
     scrub_credential_families_std(command);
+    #[cfg(unix)]
+    // SAFETY: this pre-exec hook only clears the inherited signal mask.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(command, clear_signal_mask);
+    }
 }
 
 /// The two credential names the foreign `claude -p` child consumes itself. Operator decision

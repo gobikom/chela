@@ -1385,12 +1385,14 @@ resume(session_id) -> session                           # reattach from SQLite s
     that may have accomplished nothing. Both distinctions are on the wire —
     `turn_end.stop_reason` and `turn_end.context_exhausted` — and neither is visible to a
     caller that only reads the exit code.
-- **Cancel/interrupt:** `interrupt` pre-empts the in-flight provider call and the bash
-  tool (process-group SIGTERM, 5 s grace, SIGKILL, reaped), reports a tool it cannot
-  pre-empt with `interrupt_pending {tool}` and waits for it, then emits `turn_end
-  {stop_reason: interrupted}`; the session stays alive (§7 framed sessions, chela#651) —
-  except `await_reply`, which cooperatively cancels via the same token and returns
-  `interrupted` within one poll tick rather than waiting out its timeout (chela#827 PR-C).
+- **Cancel/interrupt:** `interrupt` pre-empts the in-flight provider call, bash,
+  and sub-agents that observe the turn cancellation token. This includes running
+  background sub-agents that observe the token before the next turn resets it.
+  A stopped sub-agent also stops its command groups. The session stays open.
+  For a tool it cannot pre-empt, it reports `interrupt_pending {tool}` and waits
+  for it, then emits `turn_end {stop_reason: interrupted}` (§7 framed sessions, chela#651).
+  `await_reply` also cooperatively cancels within one poll tick instead of
+  waiting out its timeout (chela#827 PR-C).
 - **Approval/policy events:** `approval_request` surfaces 3-tier classification
   (auto_allow / require_approval / forbidden) to the caller; pool can auto-answer per
   agent config or escalate to นุด.

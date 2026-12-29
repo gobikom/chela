@@ -12,8 +12,9 @@
 //! - B1: an unknown `subagent_type` is a tool error and starts no child.
 #![cfg(unix)]
 
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -708,6 +709,412 @@ fn parent_death_takes_the_subagent(signal: libc::c_int, tag: &str) {
     }
     cleanup(&root);
     assert!(!survived, "the subagent outlived its parent");
+}
+
+// The command stays alive until released, even on a slow host. If teardown misses it,
+// the group probe catches it without waiting for the next statement to run.
+struct SignalRun {
+    child: std::process::Child,
+    root: tempfile::TempDir,
+    pgid: Option<i32>,
+    events: std::sync::mpsc::Receiver<Value>,
+    seq: u64,
+}
+
+impl SignalRun {
+    fn start(tag: &str, mode: &str, tool: &str, stubborn: bool, ignored: Option<i32>) -> Self {
+        let fixture = tempfile::Builder::new()
+            .prefix(&format!("chela-command-signal-{tag}-"))
+            .tempdir()
+            .unwrap();
+        let root = fixture.path();
+        for dir in ["home", "chela-home", "tmp", "work/.claude/agents"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(
+            root.join("work/.claude/agents/rev.md"),
+            "---\nname: rev\ndescription: runs commands\ntools: Bash, monitor_start, agent\nmodel: sonnet\n---\nRun the command.",
+        ).unwrap();
+        let command = format!(
+            "{}echo $$ > ready; while [ ! -f release ]; do sleep 0.05; done; echo ran > late",
+            if stubborn { "trap '' TERM; " } else { "" },
+        );
+        let terminal = tool_call_sse(
+            tool,
+            &json!({"command": command, "description": "command probe"}),
+        );
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let background = mode == "background";
+        let monitor = tool == "monitor_start";
+        let session = mode == "session" || background;
+        let mock_work = root.join("work");
+        std::thread::spawn(move || {
+            for incoming in listener.incoming() {
+                let Ok(mut stream) = incoming else { break };
+                let terminal = terminal.clone();
+                let work = mock_work.clone();
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let Some(body) = read_request(&mut stream) else {
+                        return;
+                    };
+                    let parent = session && body.contains(r#""name":"agent""#);
+                    let has_result = body.contains(r#""type":"tool_result""#);
+                    let reply = if parent && !has_result {
+                        tool_call_sse(
+                            "agent",
+                            &json!({"subagent_type": "rev", "description": "command probe", "prompt": "run it", "run_in_background": background}),
+                        )
+                    } else if !has_result {
+                        terminal
+                    } else {
+                        if background || monitor {
+                            let stop = Instant::now() + Duration::from_secs(25);
+                            while !work.join("release").exists() && Instant::now() < stop {
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                        }
+                        text_sse("done")
+                    };
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{reply}");
+                });
+            }
+        });
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
+        if session {
+            cmd.args(["--interactive", "--input-format", "stream-json"]);
+        } else {
+            cmd.args(["-p", "go"]);
+        }
+        match mode {
+            "sandbox" => {
+                cmd.args(["--sandbox", "workspace-write"]);
+            }
+            "deadline" => {
+                cmd.args(["--proactive", "--proactive-max-wall", "3s"]);
+            }
+            _ => {}
+        }
+        cmd.args(["--output-format", "stream-json", "--policy", "allow-all"])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", root.join("home"))
+            .env("CHELA_HOME", root.join("chela-home"))
+            .env("TMPDIR", root.join("tmp"))
+            .env("CHELA_MODEL", "claude-opus-5")
+            .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+            .env("ANTHROPIC_BASE_URL", url)
+            .current_dir(root.join("work"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .process_group(0);
+        // SAFETY: only async-signal-safe disposition changes in the forked child.
+        unsafe {
+            cmd.pre_exec(move || {
+                for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
+                    libc::signal(
+                        sig,
+                        if ignored == Some(sig) {
+                            libc::SIG_IGN
+                        } else {
+                            libc::SIG_DFL
+                        },
+                    );
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let (tx, events) = std::sync::mpsc::channel();
+        let stdout = child.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+            {
+                if let Ok(event) = serde_json::from_str(&line) {
+                    let _ = tx.send(event);
+                }
+            }
+        });
+        let mut run = Self {
+            child,
+            root: fixture,
+            pgid: None,
+            events,
+            seq: 0,
+        };
+        if session {
+            writeln!(run.child.stdin.as_mut().unwrap(), "{SIGNAL_AUTH}").unwrap();
+            run.frame("prompt");
+        }
+        run
+    }
+
+    fn frame(&mut self, kind: &str) {
+        use chela_transport::session_spool::input::{parse_auth_init_line, sign_frame};
+        self.seq += 1;
+        let mut frame =
+            json!({"type": kind, "id": format!("f{}", self.seq), "epoch": 0, "n": self.seq});
+        if kind == "prompt" {
+            frame["text"] = json!("go");
+        }
+        let key = parse_auth_init_line(SIGNAL_AUTH).unwrap();
+        writeln!(
+            self.child.stdin.as_mut().unwrap(),
+            "{}",
+            sign_frame(&key, &frame)
+        )
+        .unwrap();
+    }
+
+    fn signal(&self, sig: i32) {
+        // SAFETY: this test owns this unreaped child.
+        assert_eq!(unsafe { libc::kill(self.child.id() as i32, sig) }, 0);
+    }
+
+    fn ready(&mut self) {
+        self.wait_ready(&self.root.path().join("work/ready"));
+    }
+
+    fn wait_ready(&mut self, path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(pid) = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                .filter(|pid| *pid > 1)
+            {
+                self.pgid = Some(pid);
+                assert!(self.group_running(), "command exited before the test");
+                return;
+            }
+            assert!(
+                self.child.try_wait().unwrap().is_none(),
+                "chela exited before command startup"
+            );
+            assert!(Instant::now() < deadline, "command never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn group_running(&self) -> bool {
+        use chela_policy::process_registry::{group_state, GroupState};
+        group_state(self.pgid.unwrap()) != GroupState::Gone
+    }
+
+    fn gone(&mut self) {
+        assert!(
+            !self.group_running(),
+            "command group survived: {:?}",
+            self.pgid
+        );
+        assert!(
+            !self.root.path().join("work/late").exists(),
+            "later statement ran"
+        );
+        self.pgid = None;
+    }
+
+    fn release(&self) {
+        std::fs::write(self.root.path().join("work/release"), "").unwrap();
+    }
+
+    fn exit(&mut self, bound: Duration) -> std::process::ExitStatus {
+        let deadline = Instant::now() + bound;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "chela did not exit in {bound:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn interrupted(&self) {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while let Ok(event) = self
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            if event["type"] == "turn_end" {
+                assert_eq!(event["stop_reason"], "interrupted");
+                return;
+            }
+        }
+        panic!("no turn_end within 6 s");
+    }
+}
+
+const SIGNAL_AUTH: &str =
+    r#"{"type":"auth_init","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#;
+
+impl Drop for SignalRun {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.pgid.take() {
+            // SAFETY: this group was reported by the shell this test launched.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[test]
+fn stop_commands_on_foreground_bash_interrupt() {
+    stop_commands_on_interrupt("bash", false);
+}
+
+#[test]
+fn stop_commands_on_foreground_monitor_interrupt() {
+    stop_commands_on_interrupt("monitor_start", false);
+}
+
+#[test]
+fn stop_commands_that_ignore_term_inside_parent_grace() {
+    stop_commands_on_interrupt("bash", true);
+}
+
+fn stop_commands_on_interrupt(tool: &str, stubborn: bool) {
+    let mut run = SignalRun::start(
+        &format!("interrupt-{tool}-{stubborn}"),
+        "session",
+        tool,
+        stubborn,
+        None,
+    );
+    run.ready();
+    run.frame("interrupt");
+    run.interrupted();
+    run.gone();
+    run.frame("end");
+    run.exit(Duration::from_secs(6));
+}
+
+#[test]
+fn stop_commands_on_session_end_or_signal() {
+    for signal in [None, Some(libc::SIGTERM), Some(libc::SIGINT)] {
+        let mut run = SignalRun::start(
+            &format!("session-{signal:?}"),
+            "session",
+            "bash",
+            false,
+            None,
+        );
+        run.ready();
+        if let Some(sig) = signal {
+            run.signal(sig);
+        } else {
+            run.frame("end");
+        }
+        run.exit(Duration::from_secs(6));
+        run.gone();
+    }
+}
+
+#[test]
+fn stop_commands_on_direct_mcp_startup() {
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
+        direct_mcp_signal(sig, false);
+    }
+    direct_mcp_signal(libc::SIGTERM, true);
+}
+
+fn direct_mcp_signal(sig: i32, stubborn: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let ready = root.path().join("ready");
+    let trap = if stubborn { "trap '' TERM; " } else { "" };
+    let script = format!("{trap}echo $$ > \"$1\"; exec sleep 30");
+    let config = json!({"mcp_servers": {"probe": {
+        "command": "/bin/sh", "args": ["-c", script, "probe", &ready]
+    }}});
+    std::fs::write(root.path().join("config.json"), config.to_string()).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_chela"))
+        .args(["-p", "go", "--mcp", "probe"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", root.path())
+        .env("CHELA_HOME", root.path())
+        .env("CHELA_MODEL", "claude-opus-5")
+        .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+        .current_dir(root.path())
+        .spawn()
+        .unwrap();
+    let mut run = SignalRun {
+        child,
+        root,
+        pgid: None,
+        events: std::sync::mpsc::channel().1,
+        seq: 0,
+    };
+    run.wait_ready(&ready);
+    run.signal(sig);
+    assert_eq!(run.exit(Duration::from_secs(5)).signal(), Some(sig));
+    run.gone();
+}
+
+#[test]
+fn stop_commands_preserves_inherited_ignore() {
+    for sig in [libc::SIGHUP, libc::SIGINT] {
+        let mut run = SignalRun::start(
+            &format!("ignored-{sig}"),
+            "direct",
+            "bash",
+            false,
+            Some(sig),
+        );
+        run.ready();
+        run.signal(sig);
+        run.release();
+        assert!(run.exit(Duration::from_secs(6)).success());
+        assert!(run.root.path().join("work/late").exists());
+        run.pgid = None;
+    }
+}
+
+#[test]
+fn stop_commands_does_not_change_unsignaled_one_shot() {
+    for mode in ["direct", "sandbox"] {
+        let mut run = SignalRun::start(&format!("normal-{mode}"), mode, "bash", false, None);
+        run.ready();
+        run.release();
+        assert!(run.exit(Duration::from_secs(6)).success());
+        assert!(run.root.path().join("work/late").exists());
+        run.pgid = None;
+    }
+}
+
+#[test]
+fn stop_commands_does_not_change_proactive_deadline() {
+    let mut run = SignalRun::start("deadline", "deadline", "bash", false, None);
+    run.ready();
+    assert!(run.exit(Duration::from_secs(8)).signal().is_none());
+    run.gone();
+}
+
+#[test]
+fn stop_commands_cleans_up_background_child_when_it_observes_interrupt() {
+    let mut run = SignalRun::start("background", "background", "bash", false, None);
+    run.ready();
+    run.frame("interrupt");
+    run.interrupted();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while run.group_running() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        run.child.try_wait().unwrap().is_none(),
+        "session must stay open"
+    );
+    run.gone();
+    run.frame("end");
+    run.exit(Duration::from_secs(6));
 }
 
 fn ts(event: &Value) -> String {

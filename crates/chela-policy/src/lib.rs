@@ -291,6 +291,30 @@ pub mod process_registry {
         shutting_down: bool,
     }
 
+    /// Run a group spawn and its registration under this gate. An exit sweep
+    /// takes the same gate so it cannot leave before an in-flight spawn registers.
+    static SPAWN_GATE: Mutex<()> = Mutex::new(());
+
+    /// Hold the guard through spawn and registration, not through a wait for the child.
+    ///
+    /// # Errors
+    /// The process has already started shutting down.
+    pub fn begin_group_spawn() -> io::Result<MutexGuard<'static, ()>> {
+        let guard = SPAWN_GATE.lock().unwrap_or_else(PoisonError::into_inner);
+        if shutting_down() {
+            return Err(shutdown_refusal());
+        }
+        Ok(guard)
+    }
+
+    /// Wait for in-flight group spawns, sweep, and prevent new spawns until exit.
+    /// Hold the returned guard until the process leaves.
+    #[must_use = "hold the spawn gate until exit"]
+    pub fn sweep_for_exit(grace: Duration) -> (Vec<String>, MutexGuard<'static, ()>) {
+        let guard = SPAWN_GATE.lock().unwrap_or_else(PoisonError::into_inner);
+        (terminate_all(grace), guard)
+    }
+
     static LIVE: Mutex<Registry> = Mutex::new(Registry {
         groups: Vec::new(),
         #[cfg(windows)]
@@ -824,7 +848,7 @@ pub mod process_registry {
                 .and_then(|(_, owner)| owner.as_ref())
         };
         let pgids: Vec<i32> = groups.iter().map(|(pgid, _)| *pgid).collect();
-        term_then_kill(
+        let sweep = term_then_kill(
             &pgids,
             grace,
             &mut |pgid, sig| match owner_of(pgid) {
@@ -850,8 +874,20 @@ pub mod process_registry {
             },
             &mut Instant::now,
             &mut || std::thread::sleep(Duration::from_millis(20)),
-        )
-        .failures
+        );
+        // Delivery is not death. Give the kernel a bounded window to finish SIGKILL
+        // before the owner exits. Do not send another signal by raw pgid here.
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while sweep.killed.iter().any(|&pgid| {
+            owner_of(pgid).map_or_else(
+                || group_state(pgid) == GroupState::Live,
+                |owner| !owner.sweep_gone(),
+            )
+        }) && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        sweep.failures
     }
 
     /// Test support: [`terminate_all`]'s sweep for the one tracked group `pgid`, without

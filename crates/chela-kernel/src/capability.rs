@@ -2073,6 +2073,14 @@ impl PreparedSpawn {
         let cwd = req.cwd.as_deref().map(|c| self.check_cwd(c)).transpose()?;
 
         let mut cmd = Command::new(program);
+        #[cfg(unix)]
+        // SAFETY: this pre-exec hook only clears the inherited signal mask.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(
+                &mut cmd,
+                chela_policy::child_env::clear_signal_mask,
+            );
+        }
         cmd.args(&req.args).args(&self.argv);
         cmd.env_remove(crate::worker::IRREVERSIBLE_GRANT_ENV);
         cmd.envs(req.env);

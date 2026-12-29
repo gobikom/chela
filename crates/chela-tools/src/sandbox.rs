@@ -1250,10 +1250,23 @@ fn run_probe_if(supported: bool, mut command: Command, limit: Duration) -> Probe
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     #[cfg(test)]
     PROBE_SPAWNS.with(|n| n.set(n.get() + 1));
+    let spawn = match chela_policy::process_registry::begin_group_spawn() {
+        Ok(spawn) => spawn,
+        Err(e) => return ProbeResult::Inconclusive(e.to_string()),
+    };
+    #[cfg(unix)]
+    // SAFETY: this pre-exec hook only clears the inherited signal mask.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(
+            &mut command,
+            chela_policy::child_env::clear_signal_mask,
+        );
+    }
     match command.spawn() {
         Ok(mut child) => {
-            // chela#1062: tracked for the exit sweep while the probe runs.
-            match chela_providers::process_group::track_std_child(&mut child) {
+            let tracked = chela_providers::process_group::track_std_child(&mut child);
+            drop(spawn);
+            match tracked {
                 Ok(_group) => wait_bounded(child, limit),
                 Err(error) => ProbeResult::Inconclusive(format!(
                     "filesystem confinement probe not started: {error}"

@@ -2138,6 +2138,10 @@ impl SubagentContext {
                         .as_ref()
                         .is_some_and(|a| a.attendance.unattended()))
         };
+        let spawn = match chela_policy::process_registry::begin_group_spawn() {
+            Ok(spawn) => spawn,
+            Err(_) => return self.refused_logged(format!("{}{charged}", self.shutdown_error())),
+        };
         let spawned = launch.spawn_with(req, |s| spawn_with_retry(s, cancelled));
         // chela#149 A2 (D1): `child` holds the charged carve until this frame returns, after
         // the wait, so a task reset while it runs keeps the carve reserved.
@@ -2180,7 +2184,9 @@ impl SubagentContext {
         // chela#1010: refused once shutdown has begun — the registration killed the
         // group; reap the leader and fail the call. The refusal text is
         // `shutdown_refusal()`, so the message equals `shutdown_error()`'s (chela#1212).
-        let group = match TrackedGroup::with_owner(pid, ReapOwner::sweep_handle(&owner)) {
+        let tracked = TrackedGroup::with_owner(pid, ReapOwner::sweep_handle(&owner));
+        drop(spawn);
+        let group = match tracked {
             Ok(group) => group,
             Err(refused) => {
                 let note = owner.kill_and_reap();

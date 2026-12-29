@@ -980,6 +980,7 @@ async fn run_capped_if(
     // kill-on-close job before it runs one instruction.
     #[cfg(windows)]
     command.creation_flags(chela_policy::process_registry::CREATE_SUSPENDED);
+    let spawn = chela_policy::process_registry::begin_group_spawn()?;
     let mut child = command.spawn()?;
     #[cfg(test)]
     tests::BASH_SPAWN_COUNT.with(|n| n.set(n.get() + 1));
@@ -1011,7 +1012,9 @@ async fn run_capped_if(
     // chela#651 P1a-int: registered so a forced exit can SIGKILL it too.
     // chela#1010: refused once shutdown has begun — the registration killed the group;
     // reap the leader and fail the call, so no bash tree starts behind the exit sweep.
-    let group = match child.id().map(TrackedGroup::new).transpose() {
+    let registered = child.id().map(TrackedGroup::new).transpose();
+    drop(spawn);
+    let group = match registered {
         Ok(group) => group,
         Err(refused) => {
             let kill = child.start_kill();

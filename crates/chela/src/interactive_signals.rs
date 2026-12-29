@@ -28,19 +28,120 @@ use chela_transport::{EndReason, Event, ExitCode, StreamEmitter};
 /// isolated bash/subagent children. Blocking it here routes it through the
 /// same collector loop as SIGHUP/SIGTERM (both modes share this set).
 pub(crate) fn terminal_sigset() -> Result<libc::sigset_t, String> {
-    // SAFETY: sigset_t manipulation only.
+    signal_set(
+        &[libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT],
+        false,
+    )
+}
+
+pub(crate) fn signal_set(
+    signals: &[libc::c_int],
+    preserve_ignored: bool,
+) -> Result<libc::sigset_t, String> {
+    // SAFETY: signal-set operations and a read-only disposition query.
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         if libc::sigemptyset(&mut set) != 0 {
             return Err("sigemptyset failed".to_string());
         }
-        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
+        for &signal in signals {
+            if preserve_ignored {
+                let mut action = std::mem::zeroed::<libc::sigaction>();
+                if libc::sigaction(signal, std::ptr::null(), &mut action) != 0 {
+                    return Err(std::io::Error::last_os_error().to_string());
+                }
+                if action.sa_sigaction == libc::SIG_IGN {
+                    continue;
+                }
+            }
             if libc::sigaddset(&mut set, signal) != 0 {
                 return Err("sigaddset failed".to_string());
             }
         }
         Ok(set)
     }
+}
+
+pub(crate) fn watch_signals(
+    set: libc::sigset_t,
+    on_signal: impl FnOnce(libc::c_int) + Send + 'static,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let mut old = std::mem::MaybeUninit::uninit();
+    // SAFETY: blocks the set before spawning and saves the previous mask.
+    let rc = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, old.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(format!(
+            "cannot block signals: {}",
+            std::io::Error::from_raw_os_error(rc)
+        ));
+    }
+    spawn(Box::new(move || {
+        let mut sig = 0;
+        loop {
+            // SAFETY: `set` contains the blocked signals; `sig` is valid output storage.
+            match unsafe { libc::sigwait(&set, &mut sig) } {
+                0 => {
+                    on_signal(sig);
+                    return;
+                }
+                libc::EINTR => {}
+                _ => return,
+            }
+        }
+    }))
+    .map_err(|error| {
+        // SAFETY: the successful mask change initialized `old`.
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, old.as_ptr(), std::ptr::null_mut()) };
+        format!("cannot start the signal thread: {error}")
+    })
+}
+
+// A normal exit or the deadline watchdog must not cut a signal sweep short.
+pub(crate) fn one_shot_exit() -> std::sync::MutexGuard<'static, ()> {
+    static EXIT: Mutex<()> = Mutex::new(());
+    EXIT.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(crate) fn watch_one_shot(subagent: bool) -> Result<(), String> {
+    let signals = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT];
+    let set = signal_set(&signals, true)?;
+    // SAFETY: inspect the initialized set. sigwait on an empty set is not useful.
+    if !signals
+        .iter()
+        .any(|&sig| unsafe { libc::sigismember(&set, sig) } == 1)
+    {
+        return Ok(());
+    }
+    watch_signals(
+        set,
+        move |sig| {
+            let _exit = one_shot_exit();
+            // A direct run can own a sub-agent. Give it more time than its child,
+            // while leaving both below the parent's five-second escalation.
+            let grace = Duration::from_secs(if subagent { 1 } else { 3 });
+            let (failures, _spawn_gate) = chela_rpc::sweep_for_exit(grace);
+            chela_policy::process_registry::report_sweep_failures(&failures);
+            // SAFETY: restore the default action and deliver the original signal to this
+            // thread, not to the caller's process group. Only this thread unblocks it.
+            unsafe {
+                let mut one = std::mem::zeroed();
+                libc::sigemptyset(&mut one);
+                libc::sigaddset(&mut one, sig);
+                libc::signal(sig, libc::SIG_DFL);
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &one, std::ptr::null_mut());
+                libc::raise(sig);
+                libc::_exit(128 + sig);
+            }
+        },
+        |waiter| {
+            std::thread::Builder::new()
+                .name("chela-one-shot-signals".into())
+                .spawn(waiter)
+                .map(drop)
+        },
+    )
 }
 
 /// Process setup, run in `main`'s thread before any other thread exists:

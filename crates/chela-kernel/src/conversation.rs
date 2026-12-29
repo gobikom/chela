@@ -2593,6 +2593,20 @@ fn spawn_verify_command(
     }
     #[cfg(test)]
     VERIFY_SPAWNS.with(|n| n.set(n.get() + 1));
+    let spawn = match chela_policy::process_registry::begin_group_spawn() {
+        Ok(spawn) => spawn,
+        Err(_) => {
+            return VerifyCommandResult {
+                stdout: String::new(),
+                stderr: String::new(),
+                return_code: None,
+                timed_out: false,
+                cancelled: true,
+                refused: false,
+                notes: String::new(),
+            }
+        }
+    };
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
@@ -2625,6 +2639,7 @@ fn spawn_verify_command(
             };
         }
     };
+    drop(spawn);
     let pgid = child.id() as i32;
 
     // Drain stdout/stderr on background threads to prevent pipe-buffer

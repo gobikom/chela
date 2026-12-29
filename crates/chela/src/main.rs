@@ -201,8 +201,9 @@ OPTIONS:
                           The first stdin line must be {\"type\":\"auth_init\",\"key\":K}
                           (≤256 bytes, within 10 s); every later frame carries an
                           HMAC-SHA256 `mac` under K. An `interrupt` frame stops
-                          bash and the provider stream (≤6 s); any other running tool
-                          finishes first (`interrupt_pending`). A 2nd SIGTERM exits now.
+                          the provider stream, bash, and running sub-agents and their
+                          commands (≤6 s). A tool that cannot be stopped finishes
+                          first (`interrupt_pending`). A 2nd SIGTERM exits now.
         --session-dir <dir>   Authoritative spool session (requires --input-format
                           stream-json): events append to <dir>/events.ndjson, frames
                           are read from <dir>/input.ndjson; a spool write error fails
@@ -506,12 +507,6 @@ fn run_main() -> ProcessExitCode {
         );
         return exit(ExitCode::Internal);
     }
-    // chela#1008: a macOS subagent dies with its parent (no PR_SET_PDEATHSIG there).
-    #[cfg(target_os = "macos")]
-    if let Err(message) = chela_tools::subagent::watch_parent_from_env() {
-        chela_transport::feprintln!("chela: subagent parent watch: {message}");
-        return exit(ExitCode::Internal);
-    }
     let args = terminal_ux::launch_args();
     let recovery = Recovery::default();
     lifetime::Lifetime::panic_boundary(
@@ -522,6 +517,8 @@ fn run_main() -> ProcessExitCode {
             let fallback = || fallback_one_shot_emitter(format);
             let emitter = recovery.emitter.get().cloned().unwrap_or_else(fallback);
             let code = finish_one_shot(life, &emitter, end, format, Some(detail), || ());
+            #[cfg(unix)]
+            std::mem::forget(interactive_signals::one_shot_exit());
             #[cfg(not(target_os = "linux"))]
             chela_providers::process_group::kill_all();
             exit(code)
@@ -538,13 +535,24 @@ struct Recovery {
     emitter: std::cell::OnceCell<StreamEmitter>,
 }
 
-/// The CLI after the pre-arm setup. `main` runs it only inside its panic boundary, so
-/// every path that holds an armed lifetime (parse reads, `Err`, one-shot) is covered.
+/// Start the collector before the macOS parent watch or the proactive watchdog.
+#[cfg(unix)]
+fn prepare_one_shot_signals() -> Result<(), String> {
+    let subagent = std::env::var_os(chela_kernel::capability::SUBAGENT_ENV).is_some();
+    interactive_signals::watch_one_shot(subagent)?;
+    #[cfg(target_os = "macos")]
+    chela_tools::subagent::watch_parent_from_env()?;
+    Ok(())
+}
+
+/// The CLI runs inside the panic boundary, including parsing after a lifetime is armed.
 fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
     let mut requested_format = None;
     let mut arm_failed = false;
     let parsed = Cli::parse_with_arm(args, &mut requested_format, |wall, format| {
         arm_failed = true;
+        #[cfg(unix)]
+        prepare_one_shot_signals()?;
         let started = std::time::Instant::now();
         let home = chela_kernel::default_home().map_err(|e| e.to_string())?;
         let (agent, _) = chela_kernel::agent_config();
@@ -635,7 +643,16 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
         #[cfg(not(unix))]
         Ok(Cli::Skills(_)) => refuse_unsupported_mode("skills"),
         Ok(Cli::OneShot(options)) => {
+            #[cfg(unix)]
+            if recovery.armed.get().is_none() {
+                if let Err(message) = prepare_one_shot_signals() {
+                    stderr_line("signal setup", &message);
+                    return exit(ExitCode::Internal);
+                }
+            }
             let code = run_one_shot_bounded(options, recovery);
+            #[cfg(unix)]
+            std::mem::forget(interactive_signals::one_shot_exit());
             // chela#1008: Linux takes a still-running background subagent down with
             // PR_SET_PDEATHSIG, macOS with the child's parent watch; also signal every
             // tracked group on the way out, so a normal exit does not wait on either.
