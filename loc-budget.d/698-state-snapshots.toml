@@ -1,0 +1,5 @@
+# Refs #698: request state replay must run after provider conversion and before each send;
+# an MCP server cannot see the provider's wire items. One shared helper for both clients.
+# Production LOC: chela-tools 28414 -> 28497; total 149085 -> 149168.
+[budgets]
+chela-tools = 83
