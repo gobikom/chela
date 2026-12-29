@@ -205,22 +205,25 @@ pub fn frame_for(text: &str, skills: &[Listed], commands: Option<&[String]>) -> 
     if matches!(line, "STOP" | "/stop") {
         return Ok(json!({"type": "interrupt"}));
     }
-    let word = line.strip_prefix('/').filter(|rest| !rest.contains('\n'));
-    let (name, rest) = word.map_or(("", ""), |word| {
-        word.split_once(char::is_whitespace).unwrap_or((word, ""))
-    });
-    let rest = rest.trim();
-    if name == "steer" {
+    if let Some(rest) = line.strip_prefix("/steer").filter(|rest| {
+        rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || c.is_control())
+    }) {
         if !one_typed_line(line) {
             return Err(Error::other(
                 "/steer takes one line, without control characters",
             ));
         }
+        let rest = rest.trim();
         if rest.is_empty() {
             return Err(Error::other("/steer needs text: /steer <text>"));
         }
         return Ok(json!({"type": "steer", "text": rest}));
     }
+    let word = line.strip_prefix('/').filter(|rest| !rest.contains('\n'));
+    let (name, rest) = word.map_or(("", ""), |word| {
+        word.split_once(char::is_whitespace).unwrap_or((word, ""))
+    });
+    let rest = rest.trim();
     // The part before `rest` too: a pasted line break there is no typed command either.
     let one_line = command_args_ok(rest) && command_args_ok(&line[..line.len() - rest.len()]);
     if name == "model" && !rest.is_empty() && !rest.starts_with('-') {
@@ -415,7 +418,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn typed_steer_treats_line_breaks_like_other_commands() {
+    fn typed_steer_refuses_all_line_breaks() {
         let commands = ["tasks".into()];
         for c in [
             '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
@@ -424,7 +427,13 @@ mod tests {
                 for name in ["steer", "model", "tasks"] {
                     let text = format!("/{name}{args}");
                     let frame = frame_with(&text, &commands);
-                    if c == '\n' {
+                    if name == "steer" {
+                        assert_eq!(
+                            frame,
+                            Err("/steer takes one line, without control characters".into()),
+                            "{text:?}"
+                        );
+                    } else if c == '\n' {
                         assert_eq!(frame, Ok(json!({"type": "prompt", "text": text})));
                     } else {
                         assert!(frame.is_err(), "{text:?}: {frame:?}");
@@ -432,6 +441,12 @@ mod tests {
                 }
             }
         }
+        assert_eq!(
+            frame("/steer one\n"),
+            Ok(json!({"type": "steer", "text": "one"}))
+        );
+        let text = "/steering a\nb";
+        assert_eq!(frame(text), Ok(json!({"type": "prompt", "text": text})));
     }
 
     /// The channel comes first, chela chooses the sandbox, and a user command setting wins.

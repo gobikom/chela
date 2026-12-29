@@ -97,12 +97,14 @@ run_case "(iii) docs only" main 'PREPUSH-FAST --: test' 'cargo test'
 run_case "(iv) bad base" no-such-ref 'cargo test --locked --workspace$' ' -p '
 run_case "(iv-b) bad base reason" no-such-ref 'cannot diff against no-such-ref' ''
 # Every case still lists the fixed steps in order.
+run_case "(v) tracked .cargo refusal" main 'cargo-config: bash ci/refuse-cargo-config.sh' ''
 run_case "(v) fixed steps" main 'fmt: cargo fmt --all --check' ''
 run_case "(v) clippy" main 'clippy: cargo clippy --workspace --all-targets --locked -- -D warnings' ''
 
 # (vi) real runs with stubs: a stub cargo on PATH and untracked stub gates. Each stub exits
 # with the status named in its env var, so a failing step's own status must come back.
-mkdir -p "$WORK/bin" "$WORK/r/scripts"
+mkdir -p "$WORK/bin" "$WORK/r/scripts" "$WORK/r/ci"
+cp "$SRC/ci/refuse-cargo-config.sh" "$WORK/r/ci/"
 printf '#!/usr/bin/env bash\necho "stub cargo $1"\n[ "$1" = fmt ] && exit "${STUB_FMT:-0}"\nexit 0\n' > "$WORK/bin/cargo"
 printf '#!/usr/bin/env bash\nexit "${STUB_LOC:-0}"\n' > "$WORK/r/scripts/loc-gate.sh"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$WORK/r/scripts/vendor-audit.sh"
@@ -120,6 +122,9 @@ real_case() {  # $1 = id, $2 = expected exit, $3 = must-match, $4 = must-not-mat
 real_case "(vi) fmt fails" 7 'FAIL: fmt .*exit 7' 'loc-gate' STUB_FMT=7
 real_case "(vi-b) loc-gate fails" 3 'FAIL: loc-gate .*exit 3' 'clippy' STUB_LOC=3
 real_case "(vi-c) all pass" 0 'ok: test ' 'FAIL' STUB_FMT=0
+# (vi-d) #545 668-6: a tracked .cargo is refused by name before cargo runs at all.
+g checkout -q cfg
+real_case "(vi-d) tracked .cargo" 1 'refuse-cargo-config: tracked: \.cargo/config\.toml' 'stub cargo|loc-gate'
 
 # (vii) the toolchain pin (chela#164 b.3): with RUSTUP_TOOLCHAIN unset, every cargo step runs
 # under the version in ci/rust-toolchain.version; a caller's RUSTUP_TOOLCHAIN is kept; a

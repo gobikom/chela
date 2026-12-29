@@ -79,7 +79,9 @@ lines. `/steer` is a routing prefix, not an escape: a payload that is itself a
 REPL command (e.g. `/steer /exit`) runs as that command whenever the steer is
 routed as a prompt — while idle, or after the turn's last step. With
 approvals answered on screen, dropped steers are shown in the transcript and
-steer text that runs as a prompt is never interpreted as a command.
+steer text that runs as a prompt is never interpreted as a command. A turn that fails is taken out of
+the conversation with the steers it had read: they are shown as dropped too, although the model may
+have acted on them, so check before you send one again.
 
 Plain `--interactive` input while a turn runs (chela#876): a line typed mid-turn
 is queued — stderr acks it as `chela: queued (N): <first 80 chars>` (the ` (N)`

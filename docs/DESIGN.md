@@ -1200,8 +1200,9 @@ resume(session_id) -> session                           # reattach from SQLite s
     `no_turn_running`. A billing error is the plain REPL's `credits_exhausted` `error` event, then
     the reply with `failed` and no lines; after another provider error the oldest messages are
     dropped without a summary and the code is `ok`. `retry` becomes a prompt before any check of a
-    prompt runs, so it skips none; once its skill and attachments are read it resets the task budget,
-    as the end of a task does in the plain REPL. A skipped duplicate ends no task in either loop.
+    prompt runs, so it skips none. A retry that runs restores any saved task state and, in the
+    framed loop, resets the task budget (the plain REPL resets it at task end). A skipped
+    duplicate leaves the task state and budget alone in both loops.
     Otherwise a task ends where the plain REPL ends it and the same rule picks
     the task to resume, but this loop never archives one: the session keeps the state, marked as
     ended, and the model still sees it. Three things differ from the plain REPL. A prompt that
@@ -1220,7 +1221,9 @@ resume(session_id) -> session                           # reattach from SQLite s
     `max_retries` 0: by default, exhausting the retries is a hard error.
     A stop, session end, hard error, or exhausted context drops the leftovers;
     a duplicate check can skip the merged prompt. In either case every dropped id gets a second
-    `input_ack`, `rejected` with `not_delivered`. Missing, non-string, or blank `text`, and any
+    `input_ack`, `rejected` with `not_delivered`. A hard error takes the whole turn out of the
+    conversation, so this includes the steers which that turn had read: the model may have acted on
+    them, and sending one again may do it twice. Missing, non-string, or blank `text`, and any
     `skill`, `attachments`, or `steer_ids` key are `malformed`. A steer never answers an approval
     or runs as a slash command.
     **`--allow-set-model`** (framed interactive input only, else a usage error): accepts
