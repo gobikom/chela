@@ -87,7 +87,7 @@ pub enum InputDisposition {
     /// Enqueued for the REPL (an idle or queued line; a bare `/steer` when
     /// stderr is not a terminal).
     Queue,
-    /// A `/steer` with no running turn, enqueued as a prompt.
+    /// A steer queued as a prompt because it cannot enter the running turn.
     SteerAsPrompt,
     /// `STOP` / `/stop`: cancels the running turn, never enqueued.
     Stop,
