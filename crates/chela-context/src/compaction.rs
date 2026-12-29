@@ -346,7 +346,9 @@ pub fn compact_to(
     // messages. Whether it fits is the caller's verdict to make, and the caller
     // reporting "still over" is how exhaustion becomes reachable at all.
     if over_budget(&result) {
-        let budget_tokens = target.for_images(options.image.estimate(&result));
+        // The text allowance alone: the images may be dropped next, and text cut to a
+        // budget that counted them would then still be over (chela#10).
+        let budget_tokens = target.for_images(0);
         for message in &mut result {
             truncate_oversized_message(message, budget_tokens);
         }
@@ -666,7 +668,8 @@ mod tests {
         RESCUE_MIN_CHARS,
     };
     use crate::session::{
-        ContentBlock, ConversationMessage, MessageRole, Session, UNASSIGNED_MESSAGE_ID,
+        ContentBlock, ConversationMessage, ImageMediaType, MessageRole, Session, ToolImage,
+        UNASSIGNED_MESSAGE_ID,
     };
 
     fn session_of(messages: Vec<ConversationMessage>) -> Session {
@@ -1198,5 +1201,26 @@ mod tests {
             panic!("reasoning stays first: {:?}", message.blocks);
         };
         assert!(text.len() < 50_000 && text.contains(super::COMPACTION_TRUNCATION_NOTICE));
+    }
+
+    /// chela#10: dense text cut to a budget that still counted the images stayed over budget
+    /// once they were dropped, so the turn ended as exhausted.
+    #[test]
+    fn an_image_does_not_leave_dense_text_over_budget() {
+        let mut shot = ConversationMessage::tool_result("t1", "shot", "x".repeat(40_000), false);
+        shot.attach_tool_images(vec![ToolImage::new(
+            ImageMediaType::Png,
+            "AAAA".to_string(),
+            3,
+        )
+        .unwrap()]);
+        let options = super::EstimateOptions::standard(false);
+        let target = super::CompactionTarget::new(6_000, 2.0);
+        let result = super::compact_to(&[tool_use("t1", "shot"), shot], target, 1, options);
+        let (text, images) = options.parts(&result);
+        assert!(
+            text + images <= target.for_images(images),
+            "{text}+{images}"
+        );
     }
 }
