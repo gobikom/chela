@@ -1538,6 +1538,9 @@ fn report_only(
         cwd: cwd.as_str(),
         id,
     };
+    if let Some(e) = chela_context::store::refused_home(path) {
+        return Err(fail(e.to_string()));
+    }
     if !path.is_file() {
         let path = path.display();
         return Err(fail(format!("no session store at {path}")));
