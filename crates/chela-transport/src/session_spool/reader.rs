@@ -161,10 +161,10 @@ impl Demux {
         report(queue.len());
     }
 
-    /// Run a wake decision at the queue boundary, without admitting work ahead of it.
-    pub fn when_idle<R>(&self, decide: impl FnOnce() -> R) -> Option<R> {
-        let queue = self.lock();
-        (queue.is_empty() && !self.is_halted()).then(decide)
+    /// Check for room to start a wake without holding the lock during the decision.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        self.lock().is_empty() && !self.is_halted()
     }
 
     /// Pop the next queued work frame (supervisor side, at turn boundaries).
@@ -1629,12 +1629,11 @@ mod tests {
         let mut f = fixture();
         assert!(f.demux.pop().is_none());
         f.reader.handle(work("prompt", "p", 1));
-        let mut pending = Some("wake");
-        assert_eq!(f.demux.when_idle(|| pending.take()), None);
+        assert!(!f.demux.is_idle());
         assert!(f.demux.pop().is_some());
-        assert_eq!(f.demux.when_idle(|| pending.take()), Some(Some("wake")));
+        assert!(f.demux.is_idle());
         f.demux.halt();
-        assert_eq!(f.demux.when_idle(|| panic!("session ending")), None::<()>);
+        assert!(!f.demux.is_idle());
     }
 
     #[test]

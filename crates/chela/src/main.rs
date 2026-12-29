@@ -10451,7 +10451,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 };
                 match proactive::next_wake(
                     p,
-                    &input_rx,
+                    || proactive::waiting_input(&input_rx).map(proactive::AfterWake::Input),
                     stop,
                     &runtime,
                     &mut held_reported,

@@ -20,7 +20,8 @@ With `--proactive`, background work, timers and mail can start a turn while the 
 idle and its goal is active. Your queued input goes first. A wake is a prompt, not a command,
 and `/retry` never retries it. Use `/proactive status`, `/proactive pause 5m` or
 `/proactive off` to control wakes. A hard STOP stays in force after the file is removed;
-use `/proactive resume` to release it.
+use `/proactive resume` to release it. If a STOP file is present at startup, wakes are
+never armed in that session, even after `/proactive resume`.
 
 For framed input, this works only over stdin with `--approval-channel`, not with
 `--session-dir`, `--detach` or `--attach`. With `--unattended`, calls that need approval

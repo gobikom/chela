@@ -191,6 +191,10 @@ impl Unattended {
         }
     }
 
+    pub(crate) fn attendance(&self) -> Arc<dyn Attendance> {
+        self.clock.clone()
+    }
+
     pub(crate) fn mark_attended(&self) {
         self.clock.touch();
     }
@@ -266,22 +270,31 @@ pub(crate) fn command(
     run: impl FnOnce(i64, &str, &str) -> ApprovedOutcome,
     redact: impl Fn(&str) -> String,
 ) -> String {
+    command_reply(arg, u, run, redact).1
+}
+
+pub(crate) fn command_reply(
+    arg: &str,
+    u: &Unattended,
+    run: impl FnOnce(i64, &str, &str) -> ApprovedOutcome,
+    redact: impl Fn(&str) -> String,
+) -> (&'static str, String) {
     let mut words = arg.split_whitespace();
     let verb = words.next().unwrap_or("list");
     let raw = words.next();
     let id = raw.map(|w| w.trim_start_matches('#').parse::<i64>());
     let result = match (verb, id, words.next()) {
-        ("list", None, None) => u.sink.with(|b| list(b, &redact)),
-        ("show", Some(Ok(id)), None) => show(u, id, &redact),
+        ("list", None, None) => u.sink.with(|b| list(b, &redact)).map(|text| ("ok", text)),
+        ("show", Some(Ok(id)), None) => show(u, id, &redact).map(|text| ("ok", text)),
         ("approve", Some(Ok(id)), None) => approve(u, id, run, &redact),
-        ("reject", Some(Ok(id)), None) => u.sink.with(|b| reject(b, id)),
+        ("reject", Some(Ok(id)), None) => u.sink.with(|b| reject(b, id)).map(|text| ("ok", text)),
         ("show" | "approve" | "reject", Some(Err(_)), None) => Err(format!(
             "invalid proposal id '{}'",
             render(raw.unwrap_or_default())
         )),
         _ => Err("usage: /proposals [list] | show <id> | approve <id> | reject <id>".to_string()),
     };
-    result.unwrap_or_else(|e| format!("[proposals] {e}"))
+    result.unwrap_or_else(|e| ("failed", format!("[proposals] {e}")))
 }
 
 fn list(book: &ProposalBook, redact: &impl Fn(&str) -> String) -> Result<String, String> {
@@ -465,7 +478,7 @@ fn approve(
     id: i64,
     run: impl FnOnce(i64, &str, &str) -> ApprovedOutcome,
     redact: &impl Fn(&str) -> String,
-) -> Result<String, String> {
+) -> Result<(&'static str, String), String> {
     let row = u.sink.with(|b| get(b, id))?;
     if row.status != "open" {
         return Err(format!("proposal #{id} is {}", row.status));
@@ -528,15 +541,20 @@ fn approve(
             .map_err(|e| e.to_string())
     });
     if saved == Ok(true) {
-        return Ok(format!("[proposals] #{id} {to}{printed}"));
+        let code = match to {
+            "executed" => "ok",
+            "refused" => "refused",
+            _ => "failed",
+        };
+        return Ok((code, format!("[proposals] #{id} {to}{printed}")));
     }
     let why = saved
         .err()
         .unwrap_or_else(|| "its status had changed".to_string());
     elog!("[proposals] #{id} {to}, but its status was not saved: {why}");
-    Ok(format!(
+    Ok(("failed", format!(
         "[proposals] #{id} {to}, but its status was not saved ({why}); close it with /proposals reject {id}{printed}"
-    ))
+    )))
 }
 
 /// `open→rejected`, or closes a row stuck in `approved` as `failed`. The tool may have run
@@ -991,7 +1009,8 @@ mod tests {
                 output: "the output".into(),
             }
         };
-        let out = command(&format!("approve {id}"), &u, fault, redact);
+        let (code, out) = command_reply(&format!("approve {id}"), &u, fault, redact);
+        assert_eq!(code, "failed");
         assert!(out.contains("injected fault"), "{out}");
         assert!(
             out.contains(&format!("close it with /proposals reject {id}")),

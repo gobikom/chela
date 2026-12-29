@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::mpsc::Sender;
+#[cfg(any(unix, test))]
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -525,7 +527,13 @@ pub(crate) struct HaltControl {
 
 impl HaltControl {
     /// `/proactive resume`: lowers the latch when no STOP file says `hard` or is unreadable.
-    pub(crate) fn resume(&self) -> String {
+    #[cfg(test)]
+    fn resume(&self) -> String {
+        self.resume_reply().1
+    }
+
+    /// chela#1041: `/proactive resume` lowers the latch when the STOP files allow it.
+    fn resume_reply(&self) -> (&'static str, String) {
         let (read, path, unreadable) = stop_state(&self.home, self.session.as_deref());
         let resume = self.halt.resume(read, path, unreadable);
         if matches!(resume, Resume::FileHard(_)) {
@@ -541,7 +549,12 @@ impl HaltControl {
             HELD_HARD.store(false, Ordering::SeqCst);
             elog!("proactive: hard STOP released by /proactive resume");
         }
-        resume_line(&resume)
+        let code = match resume {
+            Resume::FileHard(_) => "refused",
+            Resume::Unreadable => "failed",
+            _ => "ok",
+        };
+        (code, resume_line(&resume))
     }
 }
 
@@ -1222,7 +1235,7 @@ pub(crate) fn stop_after_recv(
 #[cfg(unix)]
 pub(crate) fn next_wake<C, T>(
     p: &Proactive,
-    input_rx: &Receiver<PlainInput>,
+    input_waiting: impl FnOnce() -> Option<AfterWake>,
     stop: Stop,
     runtime: &ConversationRuntime<C, T>,
     held_reported: &mut Option<String>,
@@ -1238,7 +1251,7 @@ where
         runtime.goal_state(),
         runtime.goal().is_some(),
     );
-    match next_after_wake(input_rx, &p.hub, Instant::now(), stop, &goal) {
+    match decide_wake(input_waiting, &p.hub, Instant::now(), stop, &goal) {
         AfterWake::Input(next) => Wake::Input(next),
         AfterWake::Stopped | AfterWake::Nothing => Wake::Idle,
         AfterWake::Held(reason) => {
@@ -1284,6 +1297,7 @@ pub(crate) fn wake_gate(
 }
 
 /// What the REPL does with a `Wake` nudge.
+#[cfg(any(unix, test))]
 pub(crate) enum AfterWake {
     /// A queued input runs first (B3, B30); the wake stays in the hub.
     Input(PlainInput),
@@ -1295,20 +1309,44 @@ pub(crate) enum AfterWake {
     Nothing,
 }
 
-/// The REPL's `Wake` arm decision, after it cleared the nudge flag. Order: a waiting human
-/// line → STOP → goal gate (chela#999 PR-4) → hub; the caller charges the budget only after
-/// `Turn`, so a held wake is free.
-pub(crate) fn next_after_wake(
+#[cfg(any(unix, test))]
+pub(crate) fn waiting_input(rx: &Receiver<PlainInput>) -> Option<PlainInput> {
+    match rx.try_recv() {
+        Ok(PlainInput::Wake) | Err(TryRecvError::Empty) => None,
+        Ok(input) => Some(input),
+        Err(TryRecvError::Disconnected) => Some(PlainInput::Eof),
+    }
+}
+
+#[cfg(test)]
+fn next_after_wake(
     rx: &Receiver<PlainInput>,
     hub: &WakeHub,
     now: Instant,
     stop: Stop,
     goal: &Result<(), String>,
 ) -> AfterWake {
-    match rx.try_recv() {
-        Ok(PlainInput::Wake) | Err(TryRecvError::Empty) => {}
-        Ok(input) => return AfterWake::Input(input),
-        Err(TryRecvError::Disconnected) => return AfterWake::Input(PlainInput::Eof),
+    decide_wake(
+        || waiting_input(rx).map(AfterWake::Input),
+        hub,
+        now,
+        stop,
+        goal,
+    )
+}
+
+/// A waiting human wins over STOP, the goal gate, and taking the wake.
+#[cfg(any(unix, test))]
+fn decide_wake(
+    input_waiting: impl FnOnce() -> Option<AfterWake>,
+    hub: &WakeHub,
+    now: Instant,
+    stop: Stop,
+    goal: &Result<(), String>,
+) -> AfterWake {
+    // Input arriving after this check can only run after the wake; don't hold a queue lock.
+    if let Some(waiting) = input_waiting() {
+        return waiting;
     }
     if stop != Stop::None {
         return AfterWake::Stopped;
@@ -1662,30 +1700,44 @@ pub(crate) fn announce(event: &WakeEvent) -> String {
 }
 
 /// `/proactive off|pause <dur>|status` (`resume` is [`repl_command`]'s).
-pub(crate) fn command(
+#[cfg(test)]
+fn command(arg: &str, hub: &WakeHub, now: Instant, budget: Option<&ProactiveBudget>) -> String {
+    command_reply(arg, hub, now, budget).1
+}
+
+fn command_reply(
     arg: &str,
     hub: &WakeHub,
     now: Instant,
     budget: Option<&ProactiveBudget>,
-) -> String {
+) -> (&'static str, String) {
     let mut words = arg.split_whitespace();
     match (words.next(), words.next(), words.next()) {
-        (Some("status"), None, None) => match budget {
-            Some(b) => format!("{}\n{}", hub.status(now), b.status()),
-            None => hub.status(now),
-        },
+        (Some("status"), None, None) => (
+            "ok",
+            match budget {
+                Some(b) => format!("{}\n{}", hub.status(now), b.status()),
+                None => hub.status(now),
+            },
+        ),
         (Some("off"), None, None) => {
             hub.disarm();
-            "[proactive] off for this session".to_string()
+            ("ok", "[proactive] off for this session".to_string())
         }
         (Some("pause"), Some(dur), None) => match wake::parse_dur(dur) {
             Some(dur) => {
                 hub.pause(now, dur);
-                format!("[proactive] paused for {}s", dur.as_secs())
+                ("ok", format!("[proactive] paused for {}s", dur.as_secs()))
             }
-            None => "[proactive] pause takes 90, 90s, 5m or 1h (max 24h)".to_string(),
+            None => (
+                "failed",
+                "[proactive] pause takes 90, 90s, 5m or 1h (max 24h)".to_string(),
+            ),
         },
-        _ => "usage: /proactive off | pause <dur> | status | resume".to_string(),
+        _ => (
+            "failed",
+            "usage: /proactive off | pause <dur> | status | resume".to_string(),
+        ),
     }
 }
 
@@ -1698,17 +1750,55 @@ pub(crate) fn repl_command(
     halt: Option<&HaltControl>,
     now: Instant,
 ) -> Option<String> {
+    repl_command_reply(arg, armed, halt, now).map(|(_, text)| text)
+}
+
+pub(crate) fn repl_command_reply(
+    arg: &str,
+    armed: Option<&Proactive>,
+    halt: Option<&HaltControl>,
+    now: Instant,
+) -> Option<(&'static str, String)> {
     let resume = arg.split_whitespace().eq(["resume"]);
     match (armed, halt) {
-        (_, Some(h)) if resume => Some(h.resume()),
-        (Some(p), _) => Some(command(arg, &p.hub, now, p.budget.as_deref())),
-        (None, Some(_)) => Some(
+        (_, Some(h)) if resume => Some(h.resume_reply()),
+        (Some(p), _) => Some(command_reply(arg, &p.hub, now, p.budget.as_deref())),
+        (None, Some(_)) => Some((
+            "unavailable",
             "[proactive] not armed (a STOP file was present at start); only /proactive resume \
              applies"
                 .to_string(),
-        ),
+        )),
         (None, None) => None,
     }
+}
+
+#[cfg(unix)]
+pub(crate) fn framed_command_reply(
+    arg: &str,
+    armed: Option<&Proactive>,
+    halt: Option<&HaltControl>,
+    now: Instant,
+) -> Option<(&'static str, String)> {
+    let arg = if arg.trim().is_empty() { "status" } else { arg };
+    let (code, mut text) = repl_command_reply(arg, armed, halt, now)?;
+    if let ("status", Some(h)) = (arg, halt) {
+        let (stop, path, _) = StopGate {
+            home: &h.home,
+            session: h.session.as_deref(),
+            halt: &h.halt,
+        }
+        .stop_state();
+        if stop != Stop::None {
+            let path = path
+                .as_deref()
+                .map(Path::to_string_lossy)
+                .unwrap_or_default();
+            text.push('\n');
+            text.push_str(&latched_line(stop == Stop::Hard, &path));
+        }
+    }
+    Some((code, text))
 }
 
 /// The REPL's line for a reported STOP level; `path` is empty when only the latch holds.
@@ -1932,7 +2022,7 @@ mod tests {
     #[test]
     fn budget_exhausted_is_also_logged() {
         let src = include_str!("proactive.rs");
-        let prod = src.split("#[cfg(test)]").next().unwrap();
+        let prod = src.split_once("\n#[cfg(test)]\nmod tests {").unwrap().0;
         let start = prod.find("pub(crate) fn on_budget_exhausted(").expect("fn");
         let body = &prod[start..start + prod[start..].find("\n}\n").expect("fn end")];
         assert_eq!(body.matches(r#"|line| elog!("{line}")"#).count(), 1);
@@ -2804,7 +2894,7 @@ mod tests {
     #[test]
     fn every_stop_read_goes_through_observe() {
         let src = include_str!("proactive.rs");
-        let prod = src.split("#[cfg(test)]").next().unwrap();
+        let prod = src.split_once("\n#[cfg(test)]\nmod tests {").unwrap().0;
         assert_eq!(prod.matches("let hard = latch.observe(read);").count(), 1);
         assert_eq!(
             prod.matches("if self.halt.observe(stop) && stop != Stop::Hard {")
@@ -3312,21 +3402,28 @@ mod tests {
             }
             let mut held_reported = None;
             let mut reports = Vec::new();
-            let result = next_wake(&p, &rx, stop, &runtime, &mut held_reported, &mut |report| {
-                reports.push(match report {
-                    WakeReport::Stderr(line) | WakeReport::Diagnostic(line) => line.to_owned(),
-                    WakeReport::Event(Event::GoalHeld { reason }) => format!("held: {reason}"),
-                    WakeReport::Event(Event::BudgetExhausted { reason }) => {
-                        format!("exhausted: {reason}")
-                    }
-                    WakeReport::Event(Event::BudgetCharge {
-                        kind, spent, max, ..
-                    }) => {
-                        format!("charge: {kind} {spent}/{max}")
-                    }
-                    WakeReport::Event(_) => panic!("{name}: unexpected event"),
-                });
-            });
+            let result = next_wake(
+                &p,
+                || waiting_input(&rx).map(AfterWake::Input),
+                stop,
+                &runtime,
+                &mut held_reported,
+                &mut |report| {
+                    reports.push(match report {
+                        WakeReport::Stderr(line) | WakeReport::Diagnostic(line) => line.to_owned(),
+                        WakeReport::Event(Event::GoalHeld { reason }) => format!("held: {reason}"),
+                        WakeReport::Event(Event::BudgetExhausted { reason }) => {
+                            format!("exhausted: {reason}")
+                        }
+                        WakeReport::Event(Event::BudgetCharge {
+                            kind, spent, max, ..
+                        }) => {
+                            format!("charge: {kind} {spent}/{max}")
+                        }
+                        WakeReport::Event(_) => panic!("{name}: unexpected event"),
+                    });
+                },
+            );
             match (name, result) {
                 ("human line waiting", Wake::Input(PlainInput::Line(text))) => {
                     assert_eq!(text, "human")

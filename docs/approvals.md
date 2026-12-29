@@ -19,10 +19,14 @@ A marked approval chat (`--approval-channel`, framed input, `CHELA_TERMINAL_CHAT
 **Proactive sessions.** `--proactive` works with the approval channel over stdin, not
 with a session directory, detach or attach. It does not turn approvals off. With
 `--unattended`, approval-needing calls are stored as proposals while you are idle instead
-of opening approval cards. An open card keeps its original time limit. Your frames,
+of opening approval cards. When you are idle with `--sandbox workspace-write`, no
+`tool_tiers` set and the default `--approval-commands ask`, framed chat stores a `bash`
+call as a proposal, whereas plain chat runs it inside the sandbox.
+An open card keeps its original time limit. Your frames,
 including approval answers, plan answers and interrupts, reset the idle clock; wakes do not.
 A signed `/proposals approve <id>` command runs that proposal between turns and can be
-interrupted. Neither wake text nor model output can approve a proposal.
+interrupted. `/proposals approve` can run while a hard STOP file is still present, just as in plain chat.
+Neither wake text nor model output can approve a proposal.
 
 **Switching the model without the channel.** A framed client (`--interactive --input-format stream-json`) can start chela with `--allow-set-model` to have signed `set_model` frames accepted without `--approval-channel`, for example under `--policy allow-all`, or on a Mac whose chela cannot offer the channel. It opens that one frame: shell lines, file reads, sharing, plan decisions, approval answers, attachments, `command` frames (`/tasks` and so on) and `steer` frames stay refused, and policy, sandbox and sub-agents are unchanged. Know what it does not protect. The frame's signature is the only check, and chela's memory, which holds the key, is not hardened as with the channel. Commands confined by `--sandbox` cannot forge a switch. Hooks, MCP servers, verification commands and unconfined commands (no `--sandbox`, or `--allow-tmux`) run as your user, and where the machine lets such a process read another's memory it can forge one, which changes spend and can send the conversation to another provider you have a credential for. Use a new key for every session. A client asks `chela doctor --json` and reads `allow_set_model`; an older chela has no such key and refuses the flag.
 
