@@ -1218,6 +1218,7 @@ mod tests {
         let target = super::CompactionTarget::new(6_000, 2.0);
         let result = super::compact_to(&[tool_use("t1", "shot"), shot], target, 1, options);
         let (text, images) = options.parts(&result);
+        assert_eq!(images, 0, "no room for it beside the text");
         assert!(
             text + images <= target.for_images(images),
             "{text}+{images}"
