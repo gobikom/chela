@@ -948,7 +948,7 @@ impl MonitorSupervisor {
 
         #[cfg(test)]
         MONITOR_SPAWNS.with(|n| n.set(n.get() + 1));
-        let _spawn = chela_policy::process_registry::begin_group_spawn()
+        let spawn = chela_policy::process_registry::begin_group_spawn()
             .map_err(|e| format!("monitor_start: {e}"))?;
         let mut child = command
             .spawn()
@@ -958,7 +958,7 @@ impl MonitorSupervisor {
         // and reaped the leader), so no monitor starts behind the exit sweep.
         let group = chela_providers::process_group::track_std_child(&mut child)
             .map_err(|e| format!("monitor_start refused: {e}"))?;
-        drop(_spawn);
+        drop(spawn);
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();

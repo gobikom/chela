@@ -711,6 +711,17 @@ fn parent_death_takes_the_subagent(signal: libc::c_int, tag: &str) {
     assert!(!survived, "the subagent outlived its parent");
 }
 
+fn poll_until<T>(bound: Duration, mut check: impl FnMut() -> Option<T>) -> Option<T> {
+    let deadline = Instant::now() + bound;
+    loop {
+        let result = check();
+        if result.is_some() || Instant::now() >= deadline {
+            return result;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 // The command stays alive until released, even on a slow host. If teardown misses it,
 // the group probe catches it without waiting for the next statement to run.
 struct SignalRun {
@@ -721,10 +732,23 @@ struct SignalRun {
     seq: u64,
 }
 
+fn signal_command(root: &Path, chela_home: &Path, path: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
+    cmd.env_clear()
+        .env("PATH", path)
+        .env("HOME", root)
+        .env("CHELA_HOME", chela_home)
+        .env("CHELA_MODEL", "claude-opus-5")
+        .env("ANTHROPIC_API_KEY", "sk-ant-mock");
+    cmd
+}
+
 impl SignalRun {
-    fn start(tag: &str, mode: &str, tool: &str, stubborn: bool, ignored: Option<i32>) -> Self {
+    fn start(mode: &str, tool: &str, stubborn: bool, ignored: Option<i32>) -> Self {
         let fixture = tempfile::Builder::new()
-            .prefix(&format!("chela-command-signal-{tag}-"))
+            .prefix(&format!(
+                "chela-command-signal-{mode}-{tool}-{stubborn}-{ignored:?}-"
+            ))
             .tempdir()
             .unwrap();
         let root = fixture.path();
@@ -781,29 +805,23 @@ impl SignalRun {
                 });
             }
         });
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
+        let mut cmd = signal_command(
+            &root.join("home"),
+            &root.join("chela-home"),
+            std::env::var_os("PATH").unwrap_or_default(),
+        );
         if session {
             cmd.args(["--interactive", "--input-format", "stream-json"]);
         } else {
             cmd.args(["-p", "go"]);
         }
         match mode {
-            "sandbox" => {
-                cmd.args(["--sandbox", "workspace-write"]);
-            }
-            "deadline" => {
-                cmd.args(["--proactive", "--proactive-max-wall", "3s"]);
-            }
-            _ => {}
-        }
+            "sandbox" => cmd.args(["--sandbox", "workspace-write"]),
+            "deadline" => cmd.args(["--proactive", "--proactive-max-wall", "3s"]),
+            _ => &mut cmd,
+        };
         cmd.args(["--output-format", "stream-json", "--policy", "allow-all"])
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", root.join("home"))
-            .env("CHELA_HOME", root.join("chela-home"))
             .env("TMPDIR", root.join("tmp"))
-            .env("CHELA_MODEL", "claude-opus-5")
-            .env("ANTHROPIC_API_KEY", "sk-ant-mock")
             .env("ANTHROPIC_BASE_URL", url)
             .current_dir(root.join("work"))
             .stdin(Stdio::piped())
@@ -850,6 +868,7 @@ impl SignalRun {
             writeln!(run.child.stdin.as_mut().unwrap(), "{SIGNAL_AUTH}").unwrap();
             run.frame("prompt");
         }
+        run.wait_ready(&run.root.path().join("work/ready"));
         run
     }
 
@@ -875,29 +894,20 @@ impl SignalRun {
         assert_eq!(unsafe { libc::kill(self.child.id() as i32, sig) }, 0);
     }
 
-    fn ready(&mut self) {
-        self.wait_ready(&self.root.path().join("work/ready"));
-    }
-
     fn wait_ready(&mut self, path: &Path) {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(pid) = std::fs::read_to_string(path)
+        let pid = poll_until(Duration::from_secs(15), || {
+            let pid = std::fs::read_to_string(path)
                 .ok()
                 .and_then(|s| s.trim().parse::<i32>().ok())
-                .filter(|pid| *pid > 1)
-            {
-                self.pgid = Some(pid);
-                assert!(self.group_running(), "command exited before the test");
-                return;
-            }
+                .filter(|pid| *pid > 1);
             assert!(
-                self.child.try_wait().unwrap().is_none(),
+                pid.is_some() || self.child.try_wait().unwrap().is_none(),
                 "chela exited before command startup"
             );
-            assert!(Instant::now() < deadline, "command never started");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+            pid
+        });
+        self.pgid = Some(pid.expect("command never started"));
+        assert!(self.group_running(), "command exited before the test");
     }
 
     fn group_running(&self) -> bool {
@@ -918,22 +928,25 @@ impl SignalRun {
         self.pgid = None;
     }
 
-    fn release(&self) {
+    fn complete(&mut self) {
         std::fs::write(self.root.path().join("work/release"), "").unwrap();
+        assert!(self.exit(Duration::from_secs(6)).success());
+        assert!(self.root.path().join("work/late").exists());
+        self.pgid = None;
     }
 
     fn exit(&mut self, bound: Duration) -> std::process::ExitStatus {
-        let deadline = Instant::now() + bound;
-        loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                return status;
-            }
-            assert!(Instant::now() < deadline, "chela did not exit in {bound:?}");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        poll_until(bound, || self.child.try_wait().unwrap())
+            .unwrap_or_else(|| panic!("chela did not exit in {bound:?}"))
     }
 
-    fn interrupted(&self) {
+    fn end_session(&mut self) {
+        self.frame("end");
+        self.exit(Duration::from_secs(6));
+    }
+
+    fn check_interrupt(&mut self) {
+        self.frame("interrupt");
         let deadline = Instant::now() + Duration::from_secs(6);
         while let Ok(event) = self
             .events
@@ -982,38 +995,22 @@ fn stop_commands_that_ignore_term_inside_parent_grace() {
 }
 
 fn stop_commands_on_interrupt(tool: &str, stubborn: bool) {
-    let mut run = SignalRun::start(
-        &format!("interrupt-{tool}-{stubborn}"),
-        "session",
-        tool,
-        stubborn,
-        None,
-    );
-    run.ready();
-    run.frame("interrupt");
-    run.interrupted();
+    let mut run = SignalRun::start("session", tool, stubborn, None);
+    run.check_interrupt();
     run.gone();
-    run.frame("end");
-    run.exit(Duration::from_secs(6));
+    run.end_session();
 }
 
 #[test]
 fn stop_commands_on_session_end_or_signal() {
     for signal in [None, Some(libc::SIGTERM), Some(libc::SIGINT)] {
-        let mut run = SignalRun::start(
-            &format!("session-{signal:?}"),
-            "session",
-            "bash",
-            false,
-            None,
-        );
-        run.ready();
+        let mut run = SignalRun::start("session", "bash", false, None);
         if let Some(sig) = signal {
             run.signal(sig);
+            run.exit(Duration::from_secs(6));
         } else {
-            run.frame("end");
+            run.end_session();
         }
-        run.exit(Duration::from_secs(6));
         run.gone();
     }
 }
@@ -1035,14 +1032,8 @@ fn direct_mcp_signal(sig: i32, stubborn: bool) {
         "command": "/bin/sh", "args": ["-c", script, "probe", &ready]
     }}});
     std::fs::write(root.path().join("config.json"), config.to_string()).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_chela"))
+    let child = signal_command(root.path(), root.path(), "/usr/bin:/bin")
         .args(["-p", "go", "--mcp", "probe"])
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", root.path())
-        .env("CHELA_HOME", root.path())
-        .env("CHELA_MODEL", "claude-opus-5")
-        .env("ANTHROPIC_API_KEY", "sk-ant-mock")
         .current_dir(root.path())
         .spawn()
         .unwrap();
@@ -1062,59 +1053,40 @@ fn direct_mcp_signal(sig: i32, stubborn: bool) {
 #[test]
 fn stop_commands_preserves_inherited_ignore() {
     for sig in [libc::SIGHUP, libc::SIGINT] {
-        let mut run = SignalRun::start(
-            &format!("ignored-{sig}"),
-            "direct",
-            "bash",
-            false,
-            Some(sig),
-        );
-        run.ready();
+        let mut run = SignalRun::start("direct", "bash", false, Some(sig));
         run.signal(sig);
-        run.release();
-        assert!(run.exit(Duration::from_secs(6)).success());
-        assert!(run.root.path().join("work/late").exists());
-        run.pgid = None;
+        run.complete();
     }
 }
 
 #[test]
 fn stop_commands_does_not_change_unsignaled_one_shot() {
     for mode in ["direct", "sandbox"] {
-        let mut run = SignalRun::start(&format!("normal-{mode}"), mode, "bash", false, None);
-        run.ready();
-        run.release();
-        assert!(run.exit(Duration::from_secs(6)).success());
-        assert!(run.root.path().join("work/late").exists());
-        run.pgid = None;
+        let mut run = SignalRun::start(mode, "bash", false, None);
+        run.complete();
     }
 }
 
 #[test]
 fn stop_commands_does_not_change_proactive_deadline() {
-    let mut run = SignalRun::start("deadline", "deadline", "bash", false, None);
-    run.ready();
+    let mut run = SignalRun::start("deadline", "bash", false, None);
     assert!(run.exit(Duration::from_secs(8)).signal().is_none());
     run.gone();
 }
 
 #[test]
 fn stop_commands_cleans_up_background_child_when_it_observes_interrupt() {
-    let mut run = SignalRun::start("background", "background", "bash", false, None);
-    run.ready();
-    run.frame("interrupt");
-    run.interrupted();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while run.group_running() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let mut run = SignalRun::start("background", "bash", false, None);
+    run.check_interrupt();
+    let _ = poll_until(Duration::from_secs(5), || {
+        (!run.group_running()).then_some(())
+    });
     assert!(
         run.child.try_wait().unwrap().is_none(),
         "session must stay open"
     );
     run.gone();
-    run.frame("end");
-    run.exit(Duration::from_secs(6));
+    run.end_session();
 }
 
 fn ts(event: &Value) -> String {

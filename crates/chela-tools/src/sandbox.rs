@@ -1254,14 +1254,7 @@ fn run_probe_if(supported: bool, mut command: Command, limit: Duration) -> Probe
         Ok(spawn) => spawn,
         Err(e) => return ProbeResult::Inconclusive(e.to_string()),
     };
-    #[cfg(unix)]
-    // SAFETY: this pre-exec hook only clears the inherited signal mask.
-    unsafe {
-        std::os::unix::process::CommandExt::pre_exec(
-            &mut command,
-            chela_policy::child_env::clear_signal_mask,
-        );
-    }
+    chela_policy::child_env::reset_signal_mask_on_exec(&mut command);
     match command.spawn() {
         Ok(mut child) => {
             let tracked = chela_providers::process_group::track_std_child(&mut child);

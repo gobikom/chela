@@ -92,11 +92,7 @@ pub fn scrub_inert_child_std(command: &mut std::process::Command) {
     scrub_grant_std(command);
     scrub_credentials_std(command);
     scrub_credential_families_std(command);
-    #[cfg(unix)]
-    // SAFETY: this pre-exec hook only clears the inherited signal mask.
-    unsafe {
-        std::os::unix::process::CommandExt::pre_exec(command, clear_signal_mask);
-    }
+    reset_signal_mask_on_exec(command);
 }
 
 /// The two credential names the foreign `claude -p` child consumes itself. Operator decision
@@ -198,10 +194,15 @@ pub fn harden_std(command: &mut std::process::Command) {
         command.env_remove(key);
     }
     scrub_grant_std(command);
+    reset_signal_mask_on_exec(command);
+}
+
+/// Clear the inherited signal mask in the child before exec; a no-op off Unix.
+pub fn reset_signal_mask_on_exec(_command: &mut std::process::Command) {
     #[cfg(unix)]
     // SAFETY: `clear_signal_mask` makes only async-signal-safe calls.
     unsafe {
-        std::os::unix::process::CommandExt::pre_exec(command, clear_signal_mask);
+        std::os::unix::process::CommandExt::pre_exec(_command, clear_signal_mask);
     }
 }
 

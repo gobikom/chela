@@ -485,6 +485,8 @@ fn spawn_grouped_claude(
     cmd: &mut tokio::process::Command,
 ) -> io::Result<(tokio::process::Child, io::Result<Option<TrackedGroup>>)> {
     use chela_policy::process_registry::{begin_group_spawn, process_tree_supervision_supported};
+    #[cfg(unix)]
+    cmd.process_group(0);
     let _spawn = begin_group_spawn()?;
     let child = spawn_claude(process_tree_supervision_supported(), cmd)?;
     let registered = child.id().map(TrackedGroup::new).transpose();
@@ -657,8 +659,6 @@ pub async fn stream(
         .kill_on_drop(true);
     // Track the CLI in both session and one-shot mode so a signal sweep can stop it.
     let session = chela_kernel::interrupt::session_token();
-    #[cfg(unix)]
-    cmd.process_group(0);
 
     let (mut child, registered) = spawn_grouped_claude(&mut cmd)
         .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude: {e}")))?;
@@ -1341,9 +1341,6 @@ impl AgentSession {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        // Track the CLI even in one-shot mode for the exit sweep.
-        #[cfg(unix)]
-        cmd.process_group(0);
 
         let (mut child, registered) = spawn_grouped_claude(&mut cmd)
             .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude (bridge): {e}")))?;
