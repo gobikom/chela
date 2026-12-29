@@ -1020,6 +1020,58 @@ fn framed_proposal_approval_runs_once_and_accepts_interrupt() {
     chat.finish();
 }
 
+/// Plain chat keeps its cancelled token, so under a hard STOP no approved action runs to its end.
+#[test]
+fn framed_hard_stop_cancels_every_approved_proposal() {
+    let sandbox = Sandbox::new();
+    let mock = Mock {
+        url: "http://127.0.0.1:1".into(),
+        bodies: Arc::default(),
+    };
+    let mut chat = Chat::start(
+        Loop::Framed,
+        &sandbox,
+        &mock,
+        &["--policy", "allow-all", "--proactive", "--unattended"],
+    );
+    chat.wait_event("process_start", "");
+    chat.frame(command_frame("proposals", "list"));
+    chat.wait_evidence(Evidence::Reply("proposals", "none in this session"));
+    let db = rusqlite::Connection::open(sandbox.path("chela-home/sessions.db")).unwrap();
+    let ids: Vec<i64> = (0..4)
+        .map(|n| {
+            let input = json!({"command": format!("sleep 2; echo ran >> done-{n}")}).to_string();
+            db.execute(
+                "INSERT INTO proposals (session_id, tool, input, reason, risk, status, created_at)
+             SELECT id, 'bash', ?1, 'test', 'test', 'open', 'test' FROM sessions",
+                [&input],
+            )
+            .unwrap();
+            db.last_insert_rowid()
+        })
+        .collect();
+    let approve = |chat: &mut Chat<'_>, n: usize| {
+        for word in ["show", "approve"] {
+            let before = codes(chat, "proposals").len();
+            chat.frame(command_frame("proposals", &format!("{word} {}", ids[n])));
+            chat.wait("proposals reply", |c| codes(c, "proposals").len() > before);
+        }
+        sandbox.path(&format!("ws/done-{n}")).exists()
+    };
+    let stop = sandbox.path("chela-home/proactive/STOP");
+    std::fs::create_dir_all(stop.parent().unwrap()).unwrap();
+    std::fs::write(&stop, "hard\n").unwrap();
+    assert!(!approve(&mut chat, 0), "{}", chat.report());
+    assert!(!approve(&mut chat, 1), "{}", chat.report());
+    // The latch holds after the file is gone.
+    std::fs::remove_file(&stop).unwrap();
+    assert!(!approve(&mut chat, 2), "{}", chat.report());
+    chat.frame(command_frame("proactive", "resume"));
+    chat.wait_evidence(Evidence::Reply("proactive", "hard STOP released"));
+    assert!(approve(&mut chat, 3), "{}", chat.report());
+    chat.finish();
+}
+
 fn continue_session(kind: Loop, pick: Pick) -> Seen {
     let sandbox = Sandbox::new();
     let mock = Mock::start(|_, _| Reply::text("ok"));

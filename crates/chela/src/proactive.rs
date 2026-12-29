@@ -526,6 +526,11 @@ pub(crate) struct HaltControl {
 }
 
 impl HaltControl {
+    /// A hard STOP is latched, with or without its file.
+    pub(crate) fn held(&self) -> bool {
+        self.halt.hard()
+    }
+
     /// `/proactive resume`: lowers the latch when no STOP file says `hard` or is unreadable.
     #[cfg(test)]
     fn resume(&self) -> String {

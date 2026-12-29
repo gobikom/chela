@@ -1207,6 +1207,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     proactive approval session over stdin, wake turns use the plain loop's wake gate after
     queued frames have run. A wake opens normal steering but does not update `/retry` or
     the human idle clock. A signed `proposals approve` runs with interrupts enabled.
+    While a hard STOP is in force, each approved action is cancelled as soon as it starts.
     A `tasks` command holds the next turn for up to about 34 s, while the
     reader goes on. A client sends the frame only when `commands` lists the name.
     `goal`, `compact`, `proactive` and `proposals` answer with one `command_reply` each, which has a

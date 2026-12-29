@@ -1259,12 +1259,17 @@ fn run_framed_loop(
                         .unwrap_or_default()
                 };
                 let command = (frame.kind == FrameKind::Command).then(|| field("name"));
-                if goal_check
-                    && command_runs_turn(command, field("args"), unattended.is_some())
-                    && !begin_turn(&token, &demux, &emitter, signals, &session_dir, last_work)
-                {
-                    not_delivered(&*sink, [&frame]);
-                    continue 'session;
+                if goal_check && command_runs_turn(command, field("args"), unattended.is_some()) {
+                    if !begin_turn(&token, &demux, &emitter, signals, &session_dir, last_work) {
+                        not_delivered(&*sink, [&frame]);
+                        continue 'session;
+                    }
+                    // A hard STOP cancels one turn; the re-arm must not let a later approval run.
+                    if command == Some("proposals")
+                        && halt_control.as_ref().is_some_and(|halt| halt.held())
+                    {
+                        token.cancel();
+                    }
                 }
                 // chela#651 P1c: user requests run here, between turns, never as a turn.
                 if !matches!(frame.kind, FrameKind::Prompt | FrameKind::Steer) {
