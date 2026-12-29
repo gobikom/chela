@@ -100,7 +100,8 @@ between cannot turn it into a forced cancel; the loser of a concurrent double ca
 cancel's cwd scope (`--all-cwd` opts out) and records the human actor and reason (default
 `retried by human`). It resets the attempt counter and clears the old reason and result, but
 keeps the task's batch, sandbox and budget settings. The task starts again from the beginning,
-with fresh approvals, so work it already did may be done twice. For a batch, rerun the same
+with fresh approvals, so work it already did may be done twice. The irreversible block limit
+also starts again at zero for the new cycle. For a batch, rerun the same
 `chela orchestrate --batch FILE` command.
 
 ภาษาไทย — `chela tasks list` และ `show` อ่าน task ledger ใน `sessions.db` แบบอ่านอย่างเดียว (ไม่สร้าง ไม่เขียน

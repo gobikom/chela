@@ -1,9 +1,10 @@
 # Refs #652: guarded requeue and retry, approval isolation, and the operator CLI.
 # Reuses the ledger transition helper and cancel's scoped read/output; these guards
 # belong with the ledger and supervisor, not across a process boundary.
-# Measured against current caps: context 14399 -> 14422, kernel 23305 -> 23354,
-# chela 31302 -> 31361 (combined cap increase 131).
+# The cycle cut is one helper shared by human_verdict and the irreversible block limit.
+# Measured against current caps: context 14399 -> 14422, kernel 23305 -> 23377,
+# chela 31302 -> 31361 (combined cap increase 154).
 [budgets]
 chela-context = 23
-chela-kernel = 49
+chela-kernel = 72
 chela = 59

@@ -59,7 +59,9 @@ use crate::worker::{
     CadenceClock, Collected, DispatchId, IrreversibleGrant, Job, Liveness, NudgeCtx, NudgeOutcome,
     Worker, WorkerError, WorkerResult,
 };
-use chela_context::ledger::{Appended, EventKind, Lease, Ledger, LedgerError, Outcome, TaskStatus};
+use chela_context::ledger::{
+    Appended, EventKind, EventRow, Lease, Ledger, LedgerError, Outcome, TaskStatus,
+};
 use chela_context::worker_result::IrreversibleRequest;
 use chela_context::WorkerStatus;
 use std::collections::{HashSet, VecDeque};
@@ -388,6 +390,23 @@ fn point_token(point: GatePoint) -> &'static str {
 
 /// The prefix of a supervisor gate block reason.
 const GATE_BLOCK_PREFIX: &str = "awaiting_approval:gate:";
+
+/// The event id of the last `failed`/`cancelled` → `queued` transition in `history`, if
+/// any. A `retry` starts a new cycle there: audit events stay, but authority from an
+/// earlier cycle does not carry over.
+fn cycle_start_id(history: &[EventRow]) -> Option<i64> {
+    history
+        .iter()
+        .rposition(|e| {
+            e.kind.is_none()
+                && e.to_status == TaskStatus::Queued
+                && matches!(
+                    e.from_status,
+                    Some(TaskStatus::Failed | TaskStatus::Cancelled)
+                )
+        })
+        .map(|i| history[i].id)
+}
 
 /// `awaiting_approval:gate:<point>:<dispatch_id>` -> `(point, dispatch_id)`.
 fn parse_gate_block_reason(reason: &str) -> Option<(&str, &str)> {
@@ -1513,17 +1532,11 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             .events(task_id)
             .map_err(SupervisorError::Ledger)?;
         // Retry preserves audit events, not the authority of requests from an earlier cycle.
-        let cycle = history
+        let cycle_start = cycle_start_id(&history);
+        let cycle: Vec<&EventRow> = history
             .iter()
-            .rposition(|e| {
-                e.kind.is_none()
-                    && e.to_status == TaskStatus::Queued
-                    && matches!(
-                        e.from_status,
-                        Some(TaskStatus::Failed | TaskStatus::Cancelled)
-                    )
-            })
-            .map_or(&history[..], |i| &history[i + 1..]);
+            .filter(|e| cycle_start.is_none_or(|start| e.id > start))
+            .collect();
         let token = point_token(point);
         let mut blocks = cycle
             .iter()
@@ -1688,13 +1701,15 @@ impl<'a, W: Worker> Supervisor<'a, W> {
     ) -> Result<PendingWrite, SupervisorError> {
         let active = self.active.as_ref().expect("active");
         let dispatch = active.job.dispatch_id.as_str().to_owned();
+        let task_id = active.job.task_id;
         let limit = if result.irreversible_requests.is_empty() {
             false
         } else {
-            self.ledger
-                .events_for(active.job.task_id, EventKind::GateDecision)
+            let held: Vec<i64> = self
+                .ledger
+                .events_for(task_id, EventKind::GateDecision)
                 .map_err(SupervisorError::Ledger)?
-                .iter()
+                .into_iter()
                 .filter(|row| {
                     serde_json::from_str::<serde_json::Value>(&row.payload_json).is_ok_and(|p| {
                         p["point"] == "irreversible"
@@ -1703,9 +1718,22 @@ impl<'a, W: Worker> Supervisor<'a, W> {
                             && p["dispatch_id"] != dispatch
                     })
                 })
-                .take(3)
-                .count()
-                == 3
+                .map(|row| row.id)
+                .collect();
+            if held.len() < 3 {
+                false
+            } else {
+                // Retry preserves audit events, not the authority of requests from an earlier cycle.
+                let history = self
+                    .ledger
+                    .events(task_id)
+                    .map_err(SupervisorError::Ledger)?;
+                let cycle_start = cycle_start_id(&history);
+                held.iter()
+                    .filter(|id| cycle_start.is_none_or(|start| **id > start))
+                    .count()
+                    >= 3
+            }
         };
         let request = result.irreversible_requests.first();
         let verdict = self.record_gate(GatePoint::Irreversible, request, invalid, limit)?;
@@ -6721,6 +6749,149 @@ pub(crate) mod tests {
             && p["approvable"] == false
             && p["unapprovable_reason"] == "child_did_not_mark_approvable"));
         assert_eq!(asks[3]["decision"], "deny");
+    }
+
+    #[test]
+    fn p5c2b2a_t23_retry_restarts_the_irreversible_block_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "p5c2b2a-limit-retry");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let mut wire =
+            serde_json::to_value(result(WorkerStatus::Blocked, "worker reason", "ok")).unwrap();
+        wire["irreversible_requests"] = serde_json::json!([
+            {"tool":"bash", "action":"git_push", "command":"git push origin topic"}
+        ]);
+        let mut worker = FakeWorker::new("fake");
+        for _ in 0..8 {
+            worker = worker.script(FakeDispatch::result(
+                &[],
+                serde_json::from_value(wire.clone()).unwrap(),
+            ));
+        }
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        let mut observer = open(&path);
+        for _ in 0..3 {
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+            Ledger::new(&mut observer, &clock)
+                .unblock(id, "retry")
+                .unwrap();
+        }
+        Ledger::new(&mut observer, &clock)
+            .cancel(id, "operator", "cancel")
+            .unwrap();
+        Ledger::new(&mut observer, &clock)
+            .retry(id, "operator", "retry")
+            .unwrap();
+        // A retry starts a new cycle: the first hold in it asks again instead of failing.
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        let row = ledger::get(&observer, id).unwrap().unwrap();
+        assert!(row
+            .reason
+            .unwrap()
+            .starts_with("awaiting_approval:gate:irreversible:"));
+        for _ in 0..2 {
+            Ledger::new(&mut observer, &clock)
+                .unblock(id, "retry")
+                .unwrap();
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        }
+        Ledger::new(&mut observer, &clock)
+            .unblock(id, "retry")
+            .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Completed(id));
+        let row = ledger::get(&observer, id).unwrap().unwrap();
+        assert_eq!(row.status, TaskStatus::Failed);
+        assert_eq!(row.reason.as_deref(), Some("irreversible_block_limit"));
+        Ledger::new(&mut observer, &clock)
+            .retry(id, "operator", "retry")
+            .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        let row = ledger::get(&observer, id).unwrap().unwrap();
+        assert!(row
+            .reason
+            .unwrap()
+            .starts_with("awaiting_approval:gate:irreversible:"));
+    }
+
+    #[test]
+    fn p5c2b2a_t23_requeue_stopped_is_not_a_new_irreversible_cycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "p5c2b2a-limit-requeue");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let mut wire =
+            serde_json::to_value(result(WorkerStatus::Blocked, "worker reason", "ok")).unwrap();
+        wire["irreversible_requests"] = serde_json::json!([
+            {"tool":"bash", "action":"git_push", "command":"git push origin topic"}
+        ]);
+        let held: WorkerResult = serde_json::from_value(wire).unwrap();
+        let stopped = result(WorkerStatus::Stopped, "interrupted", "stopped");
+        let worker = FakeWorker::new("fake")
+            .script(FakeDispatch::result(&[], held.clone()))
+            .script(FakeDispatch::result(&[], held.clone()))
+            .script(FakeDispatch::result(&[], stopped))
+            .script(FakeDispatch::result(&[], held.clone()))
+            .script(FakeDispatch::result(&[], held));
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        let mut observer = open(&path);
+        for _ in 0..2 {
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+            assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+            let row = ledger::get(&observer, id).unwrap().unwrap();
+            assert!(row
+                .reason
+                .unwrap()
+                .starts_with("awaiting_approval:gate:irreversible:"));
+            Ledger::new(&mut observer, &clock)
+                .unblock(id, "retry")
+                .unwrap();
+        }
+        // A stop that puts the task back in the queue is not a new cycle.
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        assert_eq!(sup.tick_with_stop(true).unwrap(), TickOutcome::Requeued(id));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Blocked(id));
+        let row = ledger::get(&observer, id).unwrap().unwrap();
+        assert!(row
+            .reason
+            .unwrap()
+            .starts_with("awaiting_approval:gate:irreversible:"));
+        Ledger::new(&mut observer, &clock)
+            .unblock(id, "retry")
+            .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Completed(id));
+        let row = ledger::get(&observer, id).unwrap().unwrap();
+        assert_eq!(row.status, TaskStatus::Failed);
+        assert_eq!(row.reason.as_deref(), Some("irreversible_block_limit"));
     }
 
     #[test]
