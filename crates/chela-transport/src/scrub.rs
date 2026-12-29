@@ -8074,11 +8074,13 @@ mod tests {
         );
     }
 
-    /// Rule A scrubs in linear time: many short `token=` values on one line. chela#545: the
-    /// bytes its value readers look at are counted, 2 KiB against 16 KiB: 8x the text, under
-    /// 16x the bytes (a quadratic is 64x).
+    /// Check Rule A with many short `token=` values on one line. chela#545: count bytes
+    /// recorded by the instrumented value readers across both scrub calls at 2 KiB and
+    /// 16 KiB: 8x the input must cost under 16x the count. In release, also require both
+    /// scrub calls together to finish in under 3 seconds on 1 MiB per unit.
     #[test]
     fn a44_rule_a_scrubs_in_linear_time() {
+        use std::time::Instant;
         // Round 2 (review A I1): units whose value is exempt or ends in no terminator, so a
         // scan that does not advance past an exempt value would re-read the run per match.
         for unit in [
@@ -8130,6 +8132,18 @@ mod tests {
                 big < small * 16,
                 "{unit:?}: {big} bytes read at 16 KiB against {small} at 2 KiB"
             );
+            // The 1 MiB ceiling is a release-gate check (debug is 10-100x slower).
+            if !cfg!(debug_assertions) {
+                let text = unit.repeat((1 << 20) / unit.len());
+                let t0 = Instant::now();
+                let _ = pattern_scrub(&text);
+                let _ = scrub_one_line(&text);
+                assert!(
+                    t0.elapsed() < Duration::from_secs(3),
+                    "{unit:?} 1 MiB: {:?}",
+                    t0.elapsed()
+                );
+            }
         }
     }
 
