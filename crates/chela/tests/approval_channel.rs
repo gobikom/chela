@@ -29,6 +29,22 @@ fn channel_chat(
     args: &[&str],
     frames: &[serde_json::Value],
 ) -> Vec<serde_json::Value> {
+    let (events, stderr) =
+        channel_chat_output(marker, credentials, probe, downgrade, args, frames, |_| {});
+    assert_sandbox_stderr(&stderr, probe, downgrade);
+    events
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn channel_chat_output(
+    marker: Option<&str>,
+    credentials: bool,
+    probe: bool,
+    downgrade: bool,
+    args: &[&str],
+    frames: &[serde_json::Value],
+    setup: impl FnOnce(&mut Command),
+) -> (Vec<serde_json::Value>, String) {
     use chela_transport::session_spool::input::{parse_auth_init_line, sign_frame};
     use serde_json::json;
 
@@ -71,6 +87,7 @@ fn channel_chat(
             .env("CHELA_MODEL", "gpt-5.5")
             .env("OPENAI_API_KEY", "sk-mock");
     }
+    setup(&mut command);
     let mut child = command.spawn().expect("spawn chela");
     let mut stderr = child.stderr.take().expect("stderr");
     let drain = std::thread::spawn(move || {
@@ -100,10 +117,10 @@ fn channel_chat(
     let mut events = Vec::new();
     for (i, frame) in frames.iter().enumerate() {
         send(&mut stdin, frame.clone(), i + 1);
-        let (kind, field, value) = if frame["type"] == "command" {
-            ("command_reply", "command", &frame["name"])
-        } else {
-            ("user_shell_result", "id", &frame["id"])
+        let (kind, field, value) = match frame["type"].as_str() {
+            Some("command") => ("command_reply", "command", &frame["name"]),
+            Some("prompt") => ("turn_end", "type", &serde_json::Value::from("turn_end")),
+            _ => ("user_shell_result", "id", &frame["id"]),
         };
         loop {
             let event = match rx.recv_timeout(std::time::Duration::from_secs(60)) {
@@ -147,11 +164,20 @@ fn channel_chat(
     let stderr = drain.join().expect("stderr reader");
     events.extend(rx);
     assert!(status.success(), "{events:#?}\nstderr:\n{stderr}");
+    assert!(!path("ws/ran.marker").exists(), "command ran: {events:#?}");
+    (events, stderr)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_sandbox_stderr(stderr: &str, probe: bool, downgrade: bool) {
     if downgrade {
         assert!(!stderr.contains("secrets.json"), "{stderr}");
+        assert_eq!(
+            stderr.contains("WARNING: the secrets config failed to load"),
+            !probe,
+            "{stderr}"
+        );
     }
-    assert!(!path("ws/ran.marker").exists(), "command ran: {events:#?}");
-    events
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -199,12 +225,12 @@ fn terminal_channel_defaults_without_restricting_slash_commands() {
         if default && supported {
             assert_eq!(start["confinement_active"], true, "{start}");
             assert_eq!(start["bash"], "confined", "{start}");
+        } else if default {
+            eprintln!("skipping confinement assertions: no filesystem sandbox");
         }
         assert_eq!(notice.is_some(), default && supported, "{events:#?}");
         if let Some(notice) = notice {
-            assert!(notice["message"].as_str().unwrap().contains(
-                "To opt out, start with --sandbox danger-full-access or --policy allow-all."
-            ));
+            assert!(!notice["message"].to_string().contains("danger-full-access"));
         }
         for (name, expected) in [
             ("tasks", "0 tasks"),
@@ -232,11 +258,12 @@ fn terminal_channel_defaults_without_restricting_slash_commands() {
 fn terminal_channel_reports_unavailable_or_downgraded_sandbox() {
     for (probe, downgrade) in [(false, false), (false, true), (true, true)] {
         if probe && !sandbox_supported() {
+            eprintln!("skipping downgrade row: no filesystem sandbox");
             continue;
         }
         for credentials in [false, true] {
             let frame = serde_json::json!({"type":"user_shell","id":"s1","command":"echo ran > ran.marker"});
-            let frames = if downgrade {
+            let frames = if probe {
                 &[][..]
             } else {
                 std::slice::from_ref(&frame)
@@ -272,6 +299,24 @@ fn terminal_channel_reports_unavailable_or_downgraded_sandbox() {
             assert_eq!(notices.len(), 1, "{events:#?}");
             assert_eq!(notices[0]["code"], code);
             assert_eq!(notices[0]["message"], message);
+            let secret_notices: Vec<_> = events
+                .iter()
+                .filter(|e| e["code"] == "secrets_config_failed")
+                .collect();
+            assert_eq!(
+                secret_notices.len(),
+                usize::from(!probe && downgrade),
+                "{events:#?}"
+            );
+            for notice in secret_notices {
+                assert_eq!(notice["message"], "The secrets config failed to load.");
+                assert_eq!(notice["fatal"], false);
+            }
+            if !frames.is_empty() {
+                #[rustfmt::skip]
+                let output = events.iter().find(|e| e["type"] == "user_shell_result").unwrap();
+                assert_eq!(output["output"], message);
+            }
         }
     }
 }
@@ -287,6 +332,7 @@ fn sandbox_supported() -> bool {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
+#[rustfmt::skip]
 fn failed_preset_reports_off_and_allow_all_opts_out() {
     for (args, want) in [
         (&["--sandbox", "workspace-write"][..], "off"),
@@ -296,15 +342,69 @@ fn failed_preset_reports_off_and_allow_all_opts_out() {
         let events = channel_chat(Some("1"), true, false, false, args, &[]);
         assert_eq!(events[0]["bash"], want, "{events:#?}");
     }
-    let events = channel_chat(
+    for (credentials, mode) in [(false, "ask"), (false, "auto"), (true, "ask"), (true, "auto")] {
+        let frame = serde_json::json!({"type":"user_shell","id":"s1","command":"echo ran > ran.marker"});
+        let events = channel_chat(Some("1"), credentials, false, false, &["--sandbox", "workspace-write", "--approval-commands", mode], &[frame]);
+        assert_eq!(events[0]["bash"], "off", "{events:#?}");
+        let result = events.iter().find(|e| e["type"] == "user_shell_result").unwrap();
+        assert_eq!(result["blocked"], "sandbox.startup", "{result}");
+        assert_eq!(result["output"], "Could not start the sandbox: filesystem confinement is not available here. Commands are off.");
+        let notice = events.iter().find(|e| e["code"] == "sandbox_unavailable").unwrap();
+        assert!(notice["message"].as_str().unwrap().starts_with("operator sandbox preset 'workspace-write' requires filesystem confinement: "), "{notice}");
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn agent_bridge_refuses_bash_after_a_failed_sandbox_start() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let claude = dir.path().join("claude");
+    std::fs::write(&claude, r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"control_request"'*) echo '{"type":"control_response","success":true}' ;;
+    *'"type":"user"'*)
+      echo '{"type":"control_request","request_id":"bash","request":{"subtype":"mcp_message","server_name":"chela","message":{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bash","arguments":{"command":"echo ran > ran.marker"}}}}}'
+      IFS= read -r answer
+      echo '{"type":"result","session_id":"s","num_turns":1}' ;;
+  esac
+done
+"#).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let prompt = serde_json::json!({"type":"prompt","id":"p1","text":"run a command"});
+    let (events, stderr) = channel_chat_output(
         Some("1"),
         false,
         false,
         false,
-        &["--sandbox", "workspace-write"],
-        &[],
+        &["--approval-commands", "auto"],
+        &[prompt],
+        |cmd| {
+            cmd.env("CHELA_MODEL", "agent/claude-sonnet-5-5")
+                .env("CLAUDE_BIN", &claude);
+        },
     );
-    assert_eq!(events[0]["bash"], "off", "{events:#?}");
+    let notice = events
+        .iter()
+        .find(|e| e["code"] == "bash_unavailable")
+        .unwrap();
+    let refusal = events
+        .iter()
+        .find(|e| e["code"] == "turn_error")
+        .unwrap_or_else(|| panic!("{events:#?}\n{stderr}"));
+    assert_eq!(refusal["kind"], "policy_capability_denied", "{refusal}");
+    assert_eq!(refusal["message"], notice["message"], "{refusal}");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[rustfmt::skip]
+fn approval_chat_refuses_external_workers() {
+    let frame = serde_json::json!({"type":"command","id":"o","name":"orchestrate","args":"--batch missing.json --worker exec-claude --claude-bin /bin/sh"});
+    let events = channel_chat(Some("1"), false, false, false, &[], &[frame]);
+    let reply = events.iter().find(|e| e["type"] == "command_reply").unwrap();
+    assert_eq!(reply["lines"], serde_json::json!(["[orchestrate] an external worker cannot be confined; run chela orchestrate from a shell"]));
 }
 
 /// Start a framed session, wait for `process_start`, and return the owner uid of

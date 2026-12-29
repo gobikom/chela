@@ -205,8 +205,9 @@ OPTIONS:
                           The first stdin line must be {\"type\":\"auth_init\",\"key\":K}
                           (≤256 bytes, within 10 s); every later frame carries an
                           HMAC-SHA256 `mac` under K. An `interrupt` frame stops
-                          bash and the provider stream (≤6 s); any other running tool
-                          finishes first (`interrupt_pending`). A 2nd SIGTERM exits now.
+                          the provider stream, bash, and running sub-agents and their
+                          commands (≤6 s). A tool that cannot be stopped finishes
+                          first (`interrupt_pending`). A 2nd SIGTERM exits now.
         --session-dir <dir>   Authoritative spool session (requires --input-format
                           stream-json): events append to <dir>/events.ndjson, frames
                           are read from <dir>/input.ndjson; a spool write error fails
@@ -233,6 +234,8 @@ OPTIONS:
         --approval-commands <ask|auto>  With --approval-channel. ask (default): each
                           command waits for approval. auto: commands run unasked unless
                           tool_tiers in the config says otherwise; every refusal stays.
+                          Sub-agents run commands only with auto and either chela's active
+                          default workspace-write sandbox or a typed --policy allow-all.
         --allow-set-model     With --input-format stream-json: accept signed set_model
                           frames without --approval-channel; its other frames stay
                           refused. chela's memory is not protected as it is with the
@@ -295,7 +298,9 @@ EXIT CODES:
 
     A 401/403 mid-run is retried on the same model after 30s/60s/120s (credentials
     reloaded); then -p exits 3, and --interactive keeps the session (/model, then
-    /retry) — exiting 3 at the end if that auth failure was never resolved.
+    /retry) — exiting 3 at an otherwise clean end if that auth failure was never
+    resolved. Framed sessions do this only with --approval-channel and
+    CHELA_TERMINAL_CHAT=1; a signal-ended framed session still exits 0.
 
     With --result: $? is authoritative; file exit_code matches $?. Missing file +
     non-zero $? is the signal. SQLite row is best-effort (may lag on write failure).
@@ -460,10 +465,24 @@ fn main() -> ProcessExitCode {
     // thread or runtime exists, and remove it from the process env so no grandchild (the
     // agent tool, an exec kind) inherits the parent's session-id file path.
     session_id_file_env_once();
-    let code = run_main();
+    let recovery = Recovery::default();
+    let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_main(&recovery)));
+    let code = match code {
+        Ok(code) => code,
+        #[cfg(unix)]
+        Err(_) if recovery.watching_signals.get() => ProcessExitCode::from(101),
+        Err(payload) => std::panic::resume_unwind(payload),
+    };
     // chela#1120: a credential warning no stream carried (a fallback candidate that never
     // ran, a failed login) still reaches the user before exit.
     chela_providers::codex_auth::flush_pending_warnings_to_stderr();
+    #[cfg(unix)]
+    if recovery.watching_signals.get() {
+        std::mem::forget(interactive_signals::one_shot_exit());
+        interactive_signals::sweep_on_exit();
+    }
+    #[cfg(not(unix))]
+    chela_providers::process_group::kill_all();
     code
 }
 
@@ -500,7 +519,7 @@ fn session_id_file_env_once() {
         SESSION_ID_FILE.get_or_init(|| take_session_id_file_env().map(std::path::PathBuf::from));
 }
 
-fn run_main() -> ProcessExitCode {
+fn run_main(recovery: &Recovery) -> ProcessExitCode {
     #[cfg(not(target_os = "macos"))]
     close_inherited_fds();
     #[cfg(target_os = "macos")]
@@ -510,24 +529,20 @@ fn run_main() -> ProcessExitCode {
         );
         return exit(ExitCode::Internal);
     }
-    // chela#1008: a macOS subagent dies with its parent (no PR_SET_PDEATHSIG there).
     #[cfg(target_os = "macos")]
     if let Err(message) = chela_tools::subagent::watch_parent_from_env() {
         chela_transport::feprintln!("chela: subagent parent watch: {message}");
         return exit(ExitCode::Internal);
     }
     let args = terminal_ux::launch_args();
-    let recovery = Recovery::default();
     lifetime::Lifetime::panic_boundary(
         || recovery.armed.get().map(|(life, format)| (life, *format)),
-        || run_cli(&args, &recovery),
+        || run_cli(&args, recovery),
         |life, format, end, detail| {
             stderr_line("panic", detail);
             let fallback = || fallback_one_shot_emitter(format);
             let emitter = recovery.emitter.get().cloned().unwrap_or_else(fallback);
             let code = finish_one_shot(life, &emitter, end, format, Some(detail), || ());
-            #[cfg(not(target_os = "linux"))]
-            chela_providers::process_group::kill_all();
             exit(code)
         },
     )
@@ -538,17 +553,29 @@ fn run_main() -> ProcessExitCode {
 /// one-shot emitter is built.
 #[derive(Default)]
 struct Recovery {
+    #[cfg(unix)]
+    watching_signals: std::cell::Cell<bool>,
     armed: std::cell::OnceCell<(lifetime::Lifetime, OutputFormat)>,
     emitter: std::cell::OnceCell<StreamEmitter>,
 }
 
-/// The CLI after the pre-arm setup. `main` runs it only inside its panic boundary, so
-/// every path that holds an armed lifetime (parse reads, `Err`, one-shot) is covered.
+/// Start the collector before the proactive watchdog.
+#[cfg(unix)]
+fn prepare_one_shot_signals(recovery: &Recovery) -> Result<(), String> {
+    let subagent = std::env::var_os(chela_kernel::capability::SUBAGENT_ENV).is_some();
+    interactive_signals::watch_one_shot(subagent)?;
+    recovery.watching_signals.set(true);
+    Ok(())
+}
+
+/// The CLI runs inside the panic boundary, including parsing after a lifetime is armed.
 fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
     let mut requested_format = None;
     let mut arm_failed = false;
     let parsed = Cli::parse_with_arm(args, &mut requested_format, |wall, format| {
         arm_failed = true;
+        #[cfg(unix)]
+        prepare_one_shot_signals(recovery)?;
         let started = std::time::Instant::now();
         let home = chela_kernel::default_home().map_err(|e| e.to_string())?;
         let (agent, _) = chela_kernel::agent_config();
@@ -639,13 +666,14 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
         #[cfg(not(unix))]
         Ok(Cli::Skills(_)) => refuse_unsupported_mode("skills"),
         Ok(Cli::OneShot(options)) => {
-            let code = run_one_shot_bounded(options, recovery);
-            // chela#1008: Linux takes a still-running background subagent down with
-            // PR_SET_PDEATHSIG, macOS with the child's parent watch; also signal every
-            // tracked group on the way out, so a normal exit does not wait on either.
-            #[cfg(not(target_os = "linux"))]
-            chela_providers::process_group::kill_all();
-            exit(code)
+            #[cfg(unix)]
+            if recovery.armed.get().is_none() {
+                if let Err(message) = prepare_one_shot_signals(recovery) {
+                    stderr_line("signal setup", &message);
+                    return exit(ExitCode::Internal);
+                }
+            }
+            exit(run_one_shot_bounded(options, recovery))
         }
         Ok(Cli::Interactive(options)) => {
             // chela#651 P1b: harden before any thread or child exists; a refusal is a
@@ -4897,7 +4925,10 @@ fn build_subagent_context(
     legacy: LegacyRoots,
     gh: &SandboxGh,
     tmux: &SandboxTmux,
-    approval_tools: BTreeSet<String>,
+    policy_chain: &PolicyChain,
+    run_commands: bool,
+    command_context: Option<&PolicyContext>,
+    startup_denial: Option<&str>,
     session: Option<&SessionStore>,
     subagent_budget: Option<&std::sync::Arc<chela_context::paid_budget::TaskGuard>>,
     chela_bin: Result<std::path::PathBuf, std::io::Error>,
@@ -4911,10 +4942,17 @@ fn build_subagent_context(
     background: Arc<chela_tools::subagent::Background>,
     budget: Option<Arc<chela_tools::budget::ProactiveBudget>>,
 ) -> Result<chela_tools::subagent::SubagentContext, SubagentContextError> {
+    // A child must not retry a sandbox that failed in the parent.
+    let mut allowed = allowed.clone();
+    if startup_denial.is_some() {
+        allowed.retain(|tool| !chela_policy::COMMAND_TOOLS.contains(&tool.as_str()));
+    }
+    let approval_tools =
+        spawn_approval_tools(&allowed, policy_chain, run_commands, command_context);
     let ceiling = subagent_ceiling(
         options,
         config,
-        allowed,
+        &allowed,
         policy,
         confinement,
         legacy,
@@ -5161,7 +5199,6 @@ fn supervisor_subagent_context(
     let ResolvedTools { agent_registry, allowed, .. } = resolve_tools(&options, cwd, is_agent_model, secret_redactor, &BTreeSet::new());
     let approval_tiers = approval_tiers_for(options.approval_parent_tools.as_ref(), options.approval_channel, config.tool_tiers());
     let chain = base_policy_chain(&options, &config, approval_tiers, selected_policy(policy_choice));
-    let approval_tools = spawn_approval_tools(&allowed, &chain);
     let store = SessionStore::open_or_create(&SessionStore::default_path(), &model, &cwd.to_string_lossy()).map_err(|error| format!("session store: {error}"))?;
     let paid_budget = config.paid_budget_ledger().map_err(|error| format!("paid budget: {error}"))?;
     let subagent_budget = paid_budget.map(|ledger| Arc::new(chela_context::paid_budget::TaskGuard::new(ledger, None, config.paid_budget().task_cap_micros)));
@@ -5170,7 +5207,7 @@ fn supervisor_subagent_context(
     let (max, queue) = chela_tools::subagent::background_limits(std::env::var_os("CHELA_AGENT_MAX_BACKGROUND").as_deref(), std::env::var_os("CHELA_AGENT_BACKGROUND_QUEUE").as_deref());
     let background = Arc::new(chela_tools::subagent::Background::with_limits(max, queue));
     let (parent_agent_id, _) = chela_kernel::agent_config();
-    let ctx = build_subagent_context(&options, &config, &allowed, policy_choice, &confinement, legacy, &sandbox_gh, &sandbox_tmux, approval_tools, Some(&store), subagent_budget.as_ref(), std::env::current_exe(), model, parent_agent_id, agent_registry, &emitter, None, secret_redactor, None, background, None).map_err(|error| error.to_string())?;
+    let ctx = build_subagent_context(&options, &config, &allowed, policy_choice, &confinement, legacy, &sandbox_gh, &sandbox_tmux, &chain, false, None, None, Some(&store), subagent_budget.as_ref(), std::env::current_exe(), model, parent_agent_id, agent_registry, &emitter, None, secret_redactor, None, background, None).map_err(|error| error.to_string())?;
     Ok((ctx, store, options.sandbox_preset))
 }
 
@@ -5751,15 +5788,39 @@ fn policy_base_chain(
     chain.push_boxed(selected)
 }
 
+/// A resolved allow-all is not a typed opt-out. The chat default counts only if it confines.
+fn children_run_commands(
+    options: &CommonOptions,
+    confinement_active: bool,
+    startup_denial: Option<&str>,
+) -> bool {
+    options.approval_channel
+        && options.approval_commands_auto
+        && (options.policy == Some(PolicyChoice::AllowAll)
+            || (options.sandbox_default.get().is_some()
+                && confinement_active
+                && startup_denial.is_none()))
+}
+
+/// The enabled tools `chain` does not simply allow, frozen for sub-agents. Git safety refuses a
+/// command tool probed without a command. Probe opened commands with a harmless command, and
+/// give headless the measured context for the confined default; leave other probes unchanged.
 fn spawn_approval_tools(
     enabled: &std::collections::BTreeSet<String>,
     chain: &PolicyChain,
+    probe_command: bool,
+    command_context: Option<&PolicyContext>,
 ) -> std::collections::BTreeSet<String> {
+    let harmless = serde_json::json!({"command": "true"});
     enabled
         .iter()
         .filter(|tool| {
+            let (input, context) = match probe_command && chela_policy::is_command_tool(tool) {
+                true => (&harmless, command_context),
+                false => (&serde_json::Value::Null, None),
+            };
             !matches!(
-                chain.check(tool, &serde_json::Value::Null, None),
+                chain.check(tool, input, context),
                 chela_policy::PolicyDecision::Allow
             )
         })
@@ -5839,9 +5900,10 @@ fn unconfined_line(can_start: bool) -> String {
     format!("this chat has no sandbox: commands (bash) run without asking and without a sandbox. {remedy}")
 }
 
-fn sandbox_default_line(macos: bool) -> String {
+fn sandbox_default_line(macos: bool, approval_channel: bool) -> String {
     let net = if macos { " and have no network" } else { "" };
-    format!("this chat runs sandboxed (workspace-write): commands write only inside the work folder{net}. To opt out, start with --sandbox danger-full-access or --policy allow-all.")
+    let choice = ["--sandbox danger-full-access or ", ""][usize::from(approval_channel)];
+    format!("this chat runs sandboxed (workspace-write): commands write only inside the work folder{net}. To opt out, start with {choice}--policy allow-all.")
 }
 
 /// True when a sandbox preset was set on the CLI or in config. The notice uses this.
@@ -5955,6 +6017,7 @@ fn bash_remedy(approval_channel: bool, lifted: bool, asked: bool, note: Option<&
     let note = note.filter(|note| !note.is_empty());
     match (approval_channel, asked, note.and_then(sandbox_reason_words)) {
         (true, true, _) => (inactive, note.map(str::to_string)),
+        (true, false, Some(words)) if words != "filesystem confinement is not available here" => ("The sandbox cannot protect credential and secret files".into(), Some(words.into())),
         // A sandbox that already has a warning should not be recommended again.
         (_, false, words) if note.is_some() => ("Could not start the sandbox".into(), words.or(Some("the reason is not known")).map(str::to_string)),
         (true, false, _) => ("Start with --sandbox <preset> to make bash approvable".into(), None),
@@ -5975,10 +6038,16 @@ fn bash_denial_remedy(approval_channel: bool, lifted: bool, asked: bool, note: O
 
 /// Outermost on the direct path and the agent/ bridge: a measured `headless.bash-capability`
 /// deny names this run's [`bash_denial_remedy`] before the `--policy allow-all` opt-out.
-struct BashRemedy(Box<dyn PolicyEngine>, String);
+struct BashRemedy(Box<dyn PolicyEngine>, String, Option<String>);
 
 #[rustfmt::skip] // compact: chela crate LOC budget
 impl BashRemedy {
+    fn startup_denial(&self, tool: &str) -> Option<chela_policy::PolicyDecision> {
+        self.2.as_ref().filter(|_| chela_policy::COMMAND_TOOLS.contains(&tool)).map(|reason| {
+            chela_policy::PolicyDecision::DenyTerminal { policy_id: "sandbox.startup".into(), reason: reason.clone() }
+        })
+    }
+
     fn name(&self, decision: chela_policy::PolicyDecision, ctx: Option<&PolicyContext>) -> chela_policy::PolicyDecision {
         use chela_policy::PolicyDecision::DenyTerminal;
         match decision {
@@ -5994,10 +6063,13 @@ impl BashRemedy {
 #[rustfmt::skip] // compact: chela crate LOC budget
 impl PolicyEngine for BashRemedy {
     fn check(&self, tool: &str, input: &serde_json::Value, ctx: Option<&PolicyContext>) -> chela_policy::PolicyDecision {
-        self.name(self.0.check(tool, input, ctx), ctx)
+        self.startup_denial(tool).unwrap_or_else(|| self.name(self.0.check(tool, input, ctx), ctx))
     }
     fn policy_id(&self) -> &'static str { self.0.policy_id() }
     fn check_with_approval(&self, tool: &str, input: &serde_json::Value, ctx: Option<&PolicyContext>) -> chela_policy::Approval {
+        if let Some(denial) = self.startup_denial(tool) {
+            return chela_policy::Approval::Decided(denial);
+        }
         match self.0.check_with_approval(tool, input, ctx) {
             chela_policy::Approval::Decided(d) => chela_policy::Approval::Decided(self.name(d, ctx)),
             ask => ask,
@@ -7386,7 +7458,7 @@ fn build_runtime_with_emitter(
         _ => None,
     };
     if confinement_active && options.sandbox_default.get().is_some() {
-        let message = sandbox_default_line(cfg!(target_os = "macos"));
+        let message = sandbox_default_line(cfg!(target_os = "macos"), options.approval_channel);
         if options.output_format == OutputFormat::Text {
             elog!("chela: {message}");
         }
@@ -7420,10 +7492,11 @@ fn build_runtime_with_emitter(
         Some(SandboxPreset::ReadOnly | SandboxPreset::WorkspaceWrite)
     ) && !sandbox_status.filesystem_active;
     let default_warning = options.sandbox_default.get().is_some() && warning.is_some();
+    let mut startup_denial = None;
     if let Some(mut warning) = warning {
-        if default_warning {
-            if let Event::Error { code, message, .. } = &mut warning {
-                let why = sandbox_reason_words(message).unwrap_or("the reason is not known");
+        if let Event::Error { code, message, .. } = &mut warning {
+            let why = sandbox_reason_words(message).unwrap_or("the reason is not known");
+            if default_warning {
                 let off = "Commands are off. To opt out, start with --policy allow-all.";
                 *message = if preset_failed {
                     *code = "bash_unavailable".into();
@@ -7439,8 +7512,24 @@ fn build_runtime_with_emitter(
                     )
                 };
             }
+            if options.approval_channel && preset_failed {
+                startup_denial = Some(if default_warning {
+                    message.clone()
+                } else {
+                    format!("Could not start the sandbox: {why}. Commands are off.")
+                });
+            }
         }
         emitter.emit_lossy(&warning);
+    }
+    if default_warning && preset_failed && loaded_secrets.is_none() {
+        chela_transport::feprintln!("[chela] WARNING: the secrets config failed to load");
+        emitter.emit_lossy(&Event::Error {
+            code: "secrets_config_failed".into(),
+            fatal: false,
+            message: "The secrets config failed to load.".into(),
+            class: None,
+        });
     }
     // On the approval path no override lifts the refusal (see `bash_fact`).
     let lifted =
@@ -7534,9 +7623,10 @@ fn build_runtime_with_emitter(
     };
     // The bridge's policy chain: the direct path's base chain (GitSafety → Budget →
     // [profile Tier] → [config Tier] → selected, PR #990 review), its overrides, PhasePolicyLayer.
-    let bridge_remedy = remedy.clone();
-    let agent_bridge_policy =
-        move || -> Box<dyn PolicyEngine> { Box::new(BashRemedy(bridge_stack(), bridge_remedy)) };
+    let (bridge_remedy, bridge_denial) = (remedy.clone(), startup_denial.clone());
+    let agent_bridge_policy = move || -> Box<dyn PolicyEngine> {
+        Box::new(BashRemedy(bridge_stack(), bridge_remedy, bridge_denial))
+    };
     let (bridge, executor, mcp_runtime) = select_agent_bridge(
         mcp_registry,
         is_agent_model,
@@ -8080,9 +8170,6 @@ fn build_runtime_with_emitter(
             if session_store.is_none() {
                 eprintln!("[agents] note: this session has no session store (--no-persist or it could not open), so sub-agents get no mailbox to send to");
             }
-            // chela#1202: computed once; the spawn gate and the child's argv carry the same set.
-            let approval_tools =
-                spawn_approval_tools(&allowed, &base_chain_for(selected_policy(policy_choice)));
             match build_subagent_context(
                 &options,
                 &config,
@@ -8092,7 +8179,10 @@ fn build_runtime_with_emitter(
                 legacy,
                 &sandbox_gh,
                 &sandbox_tmux,
-                approval_tools,
+                &base_chain_for(selected_policy(policy_choice)),
+                children_run_commands(&options, confinement_active, startup_denial.as_deref()),
+                options.sandbox_default.get().map(|_| &policy_context),
+                startup_denial.as_deref(),
                 session_store.as_ref(),
                 subagent_budget.as_ref(),
                 std::env::current_exe(),
@@ -8134,7 +8224,7 @@ fn build_runtime_with_emitter(
         initial_session,
         api_client,
         executor,
-        Box::new(BashRemedy(policy_engine, remedy)) as Box<dyn PolicyEngine>,
+        Box::new(BashRemedy(policy_engine, remedy, startup_denial)) as Box<dyn PolicyEngine>,
         system_prompt,
     )
     .with_policy_context(policy_context)
@@ -9932,7 +10022,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         ledger_watch: ledger_watch_mode,
         start_cwd,
     } = bundle;
-    // chela#832 (AC-B5): runs `kill_all()` on every exit from here on — EOF,
+    // chela#832 (AC-B5): sweeps tracked groups on every exit from here on — EOF,
     // `/exit`, a stdin error, or an uncaught panic unwind.
     //
     // chela#832 review round 2 (Important, security-reviewer): this MUST be
@@ -9946,11 +10036,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // whole interactive session, not just one tool call.
     // `TrackedGroup::drop` only unregisters a pgid from the live set — it
     // never kills it — so if `runtime` dropped first, that bridge's pgid
-    // would already be gone from the live set by the time `kill_all()`
-    // ran, and `kill_all()` would silently find nothing to kill, orphaning
+    // would already be gone from the live set by the time the sweep
+    // ran, and the sweep would silently find nothing to kill, orphaning
     // the bridge subprocess (and anything IT spawned under the same pgid).
     // Declaring `_exit_guard` after `runtime` instead keeps the group
-    // registered until `kill_all()` has had a chance to signal it; the
+    // registered until the sweep has had a chance to signal it; the
     // `TrackedGroup::drop` that follows afterwards is then a no-op on an
     // already-dead pgid, which is harmless. `build_runtime` above creates
     // no `TrackedGroup` itself (verified: no `process_group`/`TrackedGroup`
@@ -10311,7 +10401,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // chela#1349: lines the REPL received but never dispatched because `/exit` was typed
     // during the turn; reported once after the loop.
     let mut not_run: Vec<String> = Vec::new();
-    let mut orchestrate_runs = orchestrate_repl::Runs::new(orchestrate_restricted, sandbox_default);
+    let mut orchestrate_runs =
+        orchestrate_repl::Runs::new(orchestrate_restricted, sandbox_default, false);
     // chela#281 PR-281b: stream-json mode (no text renderer) shows command replies as events.
     let reply_json = text_renderer.is_none();
     loop {
@@ -11305,9 +11396,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         &Err(chela_kernel::RuntimeError::new("session ended")),
         false,
     );
-    if auth_unresolved && final_code == ExitCode::Clean {
-        final_code = ExitCode::ProviderAuth;
-    }
+    final_code = auth_exit_code(final_code, auth_unresolved);
     // Process-level close: exactly one ProcessEnd per process, on every exit
     // path (loop breaks land here) — chela#280.
     let (process_usage, total_cost_usd) = usage_ledger.process();
@@ -12624,6 +12713,14 @@ fn delegation_callback_outcome(
     }
 }
 
+fn auth_exit_code(code: ExitCode, unresolved: bool) -> ExitCode {
+    if unresolved && code == ExitCode::Clean {
+        ExitCode::ProviderAuth
+    } else {
+        code
+    }
+}
+
 fn exit_outcome_for_turn_error(error: &chela_kernel::RuntimeError) -> (ExitCode, &'static str) {
     if error.policy_id().is_some() {
         (ExitCode::PolicyBlock, "policy_capability_denied")
@@ -13920,6 +14017,15 @@ mod tests {
     /// `Ceiling` caps as the direct `subagent_ceiling` call for the same inputs.
     #[test]
     fn build_subagent_context_parity_with_subagent_ceiling() {
+        check_subagent_ceiling(None);
+    }
+
+    #[test]
+    fn subagent_ceiling_omits_command_tools_after_a_failed_sandbox_start() {
+        check_subagent_ceiling(Some("sandbox could not start"));
+    }
+
+    fn check_subagent_ceiling(startup_denial: Option<&str>) {
         use super::{
             build_emitter, build_subagent_context, subagent_ceiling, EmitterConfig, OutputFormat,
             SandboxGh, SandboxTmux,
@@ -13931,7 +14037,7 @@ mod tests {
         let base = dir.path().canonicalize().unwrap();
         let ts = base.join("ts");
         std::fs::create_dir_all(&ts).unwrap();
-        let allowed: BTreeSet<String> = ["bash", "read_file"]
+        let allowed: BTreeSet<String> = ["bash", "monitor_start", "read_file"]
             .iter()
             .map(|t| (*t).to_owned())
             .collect();
@@ -13969,7 +14075,10 @@ mod tests {
             crate::LegacyRoots::Include,
             &gh,
             &tmux,
-            approval,
+            &chela_policy::PolicyChain::new().push(chela_policy::AllowAllPolicy),
+            false,
+            None,
+            startup_denial,
             None,
             None,
             std::env::current_exe(),
@@ -13985,6 +14094,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ctx.parent_model, "model-parity");
+        if startup_denial.is_some() {
+            let granted = ctx.ceiling.admit(&Request::default()).unwrap();
+            assert_eq!(granted.tools(), &BTreeSet::from(["read_file".into()]));
+            return;
+        }
         assert_eq!(ctx.ceiling.tools(), direct.tools());
         assert_eq!(ctx.ceiling.dropped_tools(), direct.dropped_tools());
         assert_eq!(ctx.ceiling.approval_tools(), direct.approval_tools());
@@ -14578,10 +14692,36 @@ mod tests {
         assert_eq!(
             super::spawn_approval_tools(
                 &enabled,
-                &super::policy_base_chain(profile, tiers, Box::new(super::AllowAllPolicy), None)
+                &super::policy_base_chain(profile, tiers, Box::new(super::AllowAllPolicy), None),
+                false,
+                None,
             ),
             enabled
         );
+    }
+
+    fn assert_spawn_probe_ignores_command_context(tool: &str, probe_command: bool) {
+        let enabled = [tool.to_owned()].into_iter().collect();
+        let chain = super::PolicyChain::new().push(chela_policy::PhasePolicyLayer::new(Box::new(
+            super::AllowAllPolicy,
+        )));
+        // This policy would freeze either tool if the probe received this context.
+        let context = super::PolicyContext {
+            phase_tag: Some("planning".into()),
+            ..Default::default()
+        };
+        let frozen = super::spawn_approval_tools(&enabled, &chain, probe_command, Some(&context));
+        assert!(frozen.is_empty(), "unexpected frozen tools: {frozen:?}");
+    }
+
+    #[test]
+    fn spawn_approval_tools_ignores_command_context_for_non_commands() {
+        assert_spawn_probe_ignores_command_context("write_file", true);
+    }
+
+    #[test]
+    fn spawn_approval_tools_ignores_command_context_when_commands_are_closed() {
+        assert_spawn_probe_ignores_command_context("bash", false);
     }
 
     #[test]
@@ -15034,6 +15174,7 @@ mod tests {
                 (false, Some(false), true, Some(raw), inactive.into()),
                 (true, None, true, Some(raw), inactive.into()),
                 (true, None, false, Some(raw), "Could not start the sandbox".into()),
+                (true, None, false, Some("secrets config failed to load"), "The sandbox cannot protect credential and secret files".into()),
                 (true, None, false, Some("unknown warning"), "Could not start the sandbox".into()),
                 (false, Some(false), true, None, format!("{inactive}: use --sandbox workspace-write or read-only")),
                 (false, Some(false), false, Some(raw), "Could not start the sandbox".into()),
@@ -15043,10 +15184,13 @@ mod tests {
                 let notice = bash_unavailable_notice(channel, chat, headless, &c, asked, note);
                 let notice = notice.expect("notice");
                 assert!(notice.contains(&remedy), "{notice}");
+                if note == Some("unknown warning") {
+                    assert!(notice.contains("the reason is not known"), "{notice}");
+                }
                 // The same remedy; "them" (the notice's commands) is named in the denial.
                 let remedy = remedy.replace(" them ", " commands ");
                 let named = crate::bash_denial_remedy(channel, chat == Some(true), asked, note);
-                let engine = crate::BashRemedy(crate::selected_policy(headless), named);
+                let engine = crate::BashRemedy(crate::selected_policy(headless), named, None);
                 let decided = match engine.check_with_approval("bash", &ls(), Some(&c)) {
                     Approval::Decided(decision) => decision,
                     ask => panic!("{ask:?}"),
@@ -15063,7 +15207,7 @@ mod tests {
                 }
             }
             // An unmeasured run is not given a remedy it may not have.
-            let engine = crate::BashRemedy(crate::selected_policy(headless), "X".into());
+            let engine = crate::BashRemedy(crate::selected_policy(headless), "X".into(), None);
             let PolicyDecision::DenyTerminal { reason, .. } = engine.check("bash", &ls(), None)
             else {
                 panic!("expected a terminal denial");
@@ -19807,17 +19951,29 @@ mod tests {
             let start = prod.find(name).expect("fn exists");
             &prod[start..start + prod[start..].find("\n}\n").expect("fn end")]
         };
-        // chela#999 sync: main 1.49.1 split `main` into a wrapper (`run_main`, then the final
-        // warning flush) and `run_main`, which now holds the boundary.
-        assert!(fn_body("\nfn main() -> ProcessExitCode {").contains("run_main()"));
-        let main = fn_body("\nfn run_main() -> ProcessExitCode {");
+        let wrapper = fn_body("\nfn main() -> ProcessExitCode {");
+        assert!(wrapper.contains("run_main(&recovery)"));
+        assert!(
+            wrapper.find("flush_pending_warnings_to_stderr()").unwrap()
+                < wrapper.find("one_shot_exit()").unwrap()
+        );
+        assert_eq!(prod.matches("one_shot_exit()").count(), 1);
+        assert!(wrapper.contains("std::mem::forget(interactive_signals::one_shot_exit());"));
+        assert!(
+            wrapper.find("one_shot_exit()").unwrap()
+                < wrapper
+                    .find("interactive_signals::sweep_on_exit();")
+                    .unwrap()
+        );
+        assert!(wrapper.contains("Err(_) if recovery.watching_signals.get()"));
+        let main = fn_body("\nfn run_main(");
         let call = main
             .find("lifetime::Lifetime::panic_boundary(")
             .expect("main calls the boundary");
         let open = call + main[call..].find('(').unwrap();
         let close = matching_delimiter(main.as_bytes(), open, b'(', b')').unwrap();
         let (inside, outside) = (&main[open..close], [&main[..call], &main[close..]].concat());
-        assert!(inside.contains("|| run_cli(&args, &recovery)"));
+        assert!(inside.contains("|| run_cli(&args, recovery)"));
         for needle in ["life", "recovery.", "parse_with_arm", "Cli::"] {
             assert!(
                 !outside.contains(needle),
@@ -27998,6 +28154,8 @@ mod t1202_tests {
                 Box::new(AllowAllPolicy),
                 frozen_approval_tiers(&s),
             ),
+            false,
+            None,
         );
         assert!(own.is_superset(&s), "{own:?}");
         assert!(!own.contains("read_file"));
@@ -28020,6 +28178,146 @@ mod t1202_tests {
         let main = approval_tiers_for(None, true, &none).unwrap();
         assert_eq!(main.get("bash"), Some(&ToolTier::RequireApproval));
         assert!(approval_tiers_for(None, false, &none).is_none());
+    }
+
+    /// Only typed allow-all or an active, undenied chat default opens the command probe
+    /// with the channel and `auto`. The frozen set still respects tiers and profiles.
+    #[test]
+    fn t678_frozen_set_opens_commands_only_for_allow_all_or_confined_default() {
+        use ToolTier::{AutoAllow, Forbidden, RequireApproval};
+        let enabled = set(&["agent", "bash", "monitor_start", "read_file", "write_file"]);
+        let commands = set(&["bash", "monitor_start"]);
+        type Row<'a> = (&'a [(&'a str, ToolTier)], ToolTier, &'a [&'a str]);
+        // Tiers, default tier, and the command tools they name.
+        let tier_rows: [Row; 9] = [
+            (&[], AutoAllow, &[]),
+            (&[("bash", AutoAllow)], AutoAllow, &[]),
+            (&[("write_file", RequireApproval)], AutoAllow, &[]),
+            (
+                &[("bash", RequireApproval)],
+                AutoAllow,
+                &["bash", "monitor_start"],
+            ),
+            (
+                &[("bash", Forbidden)],
+                AutoAllow,
+                &["bash", "monitor_start"],
+            ),
+            (
+                &[("monitor_start", RequireApproval)],
+                AutoAllow,
+                &["monitor_start"],
+            ),
+            (
+                &[("monitor_start", Forbidden)],
+                AutoAllow,
+                &["monitor_start"],
+            ),
+            (
+                &[("bash", RequireApproval), ("monitor_start", AutoAllow)],
+                AutoAllow,
+                &["bash"],
+            ),
+            (&[], RequireApproval, &["bash", "monitor_start"]),
+        ];
+        let policies = [
+            (None, PolicyChoice::AllowAll),
+            (None, PolicyChoice::Headless),
+            (Some(PolicyChoice::Headless), PolicyChoice::Headless),
+            (Some(PolicyChoice::AllowAll), PolicyChoice::AllowAll),
+        ];
+        let mut opened = 0;
+        for (typed, choice) in policies {
+            for (channel, auto, parent) in [
+                (false, false, None),
+                (true, false, None),
+                (true, true, None),
+                (false, false, Some(set(&[]))),
+                (false, false, Some(set(&["bash"]))),
+                // Refused by the parser; the rule itself must not open on `auto` alone.
+                (false, true, None),
+            ] {
+                for (defaulted, active, denied) in [
+                    (false, false, false),
+                    (false, false, true),
+                    (false, true, false),
+                    (false, true, true),
+                    (true, false, false),
+                    (true, false, true),
+                    (true, true, false),
+                    (true, true, true),
+                ] {
+                    if defaulted && (typed.is_some() || parent.is_some()) {
+                        continue;
+                    }
+                    let ctx = PolicyContext {
+                        confinement_active: active,
+                        has_credentials: choice == PolicyChoice::Headless,
+                        ..Default::default()
+                    };
+                    let denial = denied.then_some("sandbox startup denied");
+                    let mut o = crate::supervisor_default_options();
+                    (o.policy, o.approval_channel) = (typed, channel);
+                    (o.approval_commands_auto, o.approval_parent_tools) = (auto, parent.clone());
+                    o.sandbox_default
+                        .set(defaulted.then_some(crate::SandboxPreset::WorkspaceWrite));
+                    let open = crate::children_run_commands(&o, active, denial);
+                    let want_open = (channel, auto) == (true, true)
+                        && (typed == Some(PolicyChoice::AllowAll)
+                            || (defaulted, active, denied) == (true, true, false));
+                    let state = (defaulted, active, denied);
+                    assert_eq!(
+                        open, want_open,
+                        "{typed:?} {channel} {auto} {parent:?} {state:?}"
+                    );
+                    for (tiers, default, named) in tier_rows {
+                        for profile in [None, Some("implement"), Some("review"), Some("plan")] {
+                            let tiers: HashMap<String, ToolTier> =
+                                tiers.iter().map(|(k, v)| ((*k).into(), *v)).collect();
+                            let approval =
+                                approval_tiers_for(parent.as_ref(), channel && !auto, &tiers);
+                            let chain = policy_base_chain(
+                                profile,
+                                chela_policy::TierPolicy::new(tiers, default),
+                                selected_policy(choice),
+                                approval,
+                            );
+                            let before: BTreeSet<String> = enabled
+                                .iter()
+                                .filter(|t| {
+                                    let d = chain.check(t, &serde_json::Value::Null, None);
+                                    !matches!(d, PolicyDecision::Allow)
+                                })
+                                .cloned()
+                                .collect();
+                            assert!(before.is_superset(&commands), "{before:?}");
+                            let now = spawn_approval_tools(
+                                &enabled,
+                                &chain,
+                                open,
+                                defaulted.then_some(&ctx),
+                            );
+                            let row = format!("{typed:?} {choice:?} {channel} {auto} {state:?} {profile:?} {named:?}");
+                            if !want_open {
+                                assert_eq!(now, before, "{row}");
+                                continue;
+                            }
+                            opened += 1;
+                            let by_profile = matches!(profile, Some("review" | "plan"));
+                            let named = if by_profile {
+                                commands.clone()
+                            } else {
+                                set(named)
+                            };
+                            let rest: BTreeSet<String> =
+                                before.difference(&commands).cloned().collect();
+                            assert_eq!(now, &rest | &named, "{row}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(opened, 216);
     }
 
     /// chela#1349: queued prompts are reported once as not run; control lines (commands
@@ -28573,16 +28871,14 @@ mod sandbox_default_465 {
     }
 
     #[test]
+    #[rustfmt::skip]
     fn startup_line_is_exact() {
         let tail = "To opt out, start with --sandbox danger-full-access or --policy allow-all.";
         assert_eq!(
-            sandbox_default_line(true),
+            sandbox_default_line(true, false),
             format!("this chat runs sandboxed (workspace-write): commands write only inside the work folder and have no network. {tail}")
         );
-        assert_eq!(
-            sandbox_default_line(false),
-            format!("this chat runs sandboxed (workspace-write): commands write only inside the work folder. {tail}")
-        );
+        assert_eq!(sandbox_default_line(false, true), "this chat runs sandboxed (workspace-write): commands write only inside the work folder. To opt out, start with --policy allow-all.");
     }
 
     fn ctx() -> PolicyContext {
@@ -29075,40 +29371,71 @@ mod p3b1b_ceiling_tests {
         }
     }
 
-    /// chela#465: a sub-agent of a chat that runs under the default gets the same preset, so
-    /// its bash is confined rather than refused; with no default it gets no `--sandbox`.
+    /// An open command grant from the default approval chat always carries its preset.
     #[test]
     fn subagent_ceiling_passes_the_defaulted_preset() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ts = tmp.path().canonicalize().unwrap();
-        let o = interactive(&[]);
-        let roots = confinement(&ts, &o.trusted_paths);
-        let tools = set(&["bash"]);
-        let ceiling = |o: &CommonOptions| {
-            let c = subagent_ceiling(
+        use chela_kernel::capability::CeilingViolation;
+        let mut o = interactive(&[]);
+        o.approval_channel = true;
+        o.approval_commands_auto = true;
+        let roots = ConfinementContext::workspace_only().unwrap();
+        let tools = set(&["agent", "bash", "monitor_start"]);
+        let ceiling = |o: &CommonOptions, frozen| {
+            subagent_ceiling(
                 o,
                 &config(),
                 &tools,
                 PolicyChoice::Headless,
                 &roots,
-                crate::LegacyRoots::Include,
+                crate::LegacyRoots::Exclude,
                 &SandboxGh::default(),
                 &SandboxTmux::default(),
-                BTreeSet::new(),
+                frozen,
                 None,
                 None,
             )
-            .unwrap();
-            rendered(c, &dump_script(&ts), None)
+            .unwrap()
         };
-        assert!(!ceiling(&o).iter().any(|a| a == "--sandbox"));
+        let plain = ceiling(&o, tools.clone());
+        let plain = plain.admit(&Request::default()).unwrap().render();
+        assert!(!plain.argv().iter().any(|a| a == "--sandbox"));
         o.sandbox_default.set(Some(SandboxPreset::WorkspaceWrite));
-        let argv = ceiling(&o);
-        let at = argv
+        let ctx = crate::PolicyContext {
+            confinement_active: true,
+            has_credentials: true,
+            ..Default::default()
+        };
+        let chain =
+            crate::base_policy_chain(&o, &config(), None, Box::new(chela_policy::HeadlessPolicy));
+        let open = crate::children_run_commands(&o, ctx.confinement_active, None);
+        let frozen = crate::spawn_approval_tools(&tools, &chain, open, Some(&ctx));
+        let ceiling = ceiling(&o, frozen);
+        let argv = ceiling.admit(&Request::default()).unwrap().render();
+        let argv = argv.argv();
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--tools", "bash,monitor_start"]),
+            "{argv:?}"
+        );
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--sandbox", "workspace-write"]),
+            "{argv:?}"
+        );
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--approval-parent-tools", ""]),
+            "{argv:?}"
+        );
+        assert!(!argv
             .iter()
-            .position(|a| a == "--sandbox")
-            .expect("--sandbox");
-        assert_eq!(argv[at + 1], "workspace-write", "{argv:?}");
+            .any(|a| a == "--approval-channel" || a == "--approval-commands"));
+        let without =
+            Request::from_json(&serde_json::json!({"sandbox":"danger-full-access"})).unwrap();
+        assert!(matches!(
+            ceiling.admit(&without),
+            Err(CeilingViolation::Sandbox)
+        ));
     }
 
     /// chela#157 item 248: a child's `--tools` carries an MCP tool only from a server with

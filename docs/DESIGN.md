@@ -736,8 +736,10 @@ resume(session_id) -> session                           # reattach from SQLite s
     dropped because the turn was stopped, are never taken. `kind: command` can still start a
     task (`/retry`). A `--proactive` wake turn is not an input line: it emits no `input_taken`
     and does not change `waiting`; it is identified by `task_start.wake_source`. Plain
-    `--interactive` with `CHELA_INPUT_EVENTS=1` and stream-json; framed sessions instead
-    report steers as described below, without that flag.
+    `--interactive` emits these events only with the flag and stream-json. With
+    `--approval-channel` and `CHELA_INPUT_EVENTS=1`, framed sessions also advertise
+    `process_start.input_events: true` and report queued work as described below.
+    Framed steer receipts do not need the environment flag.
     A steer applied mid-turn gets `input_received` and never `input_taken`; that is not a
     leak. These events are written under the stdin reader's lock, so a client must keep draining
     stdout: one that stops reading also stops chela reading stdin, a typed `STOP` included
@@ -1039,7 +1041,16 @@ resume(session_id) -> session                           # reattach from SQLite s
     the flag nothing changes. `--approval-commands auto` (chela#609; default `ask`, refused
     without the channel) leaves out this default tier only: explicit tiers and every deny stay,
     and the set frozen for sub-agents still names the command tools, so a child is refused them
-    as under `ask`. This only adds an Ask: when credentials are on disk and no
+    as under `ask`. With `auto` and a typed `--policy allow-all` (chela#678), or with `auto`
+    and chela's own active default `workspace-write` sandbox, the set instead respects the
+    tiers and `--profile` for command tools. The child can then run allowed commands without
+    asking. It cannot spawn further children, and git-safety, the credential-command rule and
+    the parent's sandbox hold in it. Hooks hold only while `config.json` is unchanged: a child
+    reads them when it starts, and the session keeps those it started with, so a hook removed
+    during the session does not bind a later child (`--sandbox workspace-write` keeps commands
+    from writing chela's config, as long as chela's home is outside the workspace and
+    `--allow-tmux` is not used).
+    The default tier only adds an Ask: when credentials are on disk and no
     `--sandbox` confinement is active, headless denies `bash` terminally (chela#24) and that
     deny is never turned into a request. chela says so once at startup as
     `error {code: "bash_unavailable", fatal: false}` (held after `process_start` like
@@ -1210,12 +1221,24 @@ resume(session_id) -> session                           # reattach from SQLite s
     `max_retries` 0, a transient error. A prompt refused for its skill or an attachment blocks
     `/retry` until another prompt runs or is skipped as a duplicate. A skill that cannot be read leaves an open
     goal open. With nothing to retry the answer is the `error` event `retry_failed` alone.
+    **Work queue receipts** (chela#609, `--approval-channel` and `CHELA_INPUT_EVENTS=1`):
+    `process_start.input_events` is `true`. After its accepted `input_ack`, each ordinary
+    queued work frame gets `input_received {input_seq, disposition: queue, waiting}` under
+    the same lock. Before running it, the loop emits `input_taken {input_seq, source: user,
+    kind, waiting}`. `input_seq` is the frame's `n`; `kind` is `turn` for a prompt,
+    `command` for chat commands (including `/retry` and `/compact`), or `skip` for work
+    that starts neither. `waiting` counts queued work after the event, including a frame
+    popped but not yet reported taken or `not_delivered`. It counts steers that became
+    prompts (a merged prompt counts once), but not steers in the running turn's inbox.
+    Dropped queued work gets `input_ack` with `not_delivered`, not an `input_taken`.
+    Without either opt-in, ordinary work has no queue receipts and
+    `process_start.input_events` is absent. The environment flag is not passed to children.
     **steer** (chela#609, `--approval-channel` only, refused `no_human_channel` otherwise):
     The reader decides and acks under the same lock that ends the turn. A running turn reads the
     text at its next step; otherwise (idle, `compact`, or past 64 steers in one turn) it is queued
-    as a prompt, or refused `queue_full` if the work queue is full. Without `CHELA_INPUT_EVENTS`,
-    an accepted steer still emits `input_received {input_seq, disposition, waiting}` (`steer` or
-    `steer_as_prompt`), numbered by the frame's `n`. `process_start.input_events` stays absent.
+    as a prompt, or refused `queue_full` if the work queue is full. An accepted steer always
+    gets its existing `input_received` (`steer` or `steer_as_prompt`), numbered by the frame's `n`.
+    A steer queued as a prompt also gets a take with `source: user` when work receipts are enabled.
     Leftovers run in arrival order as one prompt before queued work, emitting `input_taken` with
     `source: steer` and the first frame's `n`. After a transient failure this only happens with
     `max_retries` 0: by default, exhausting the retries is a hard error.
@@ -1316,21 +1339,12 @@ resume(session_id) -> session                           # reattach from SQLite s
     answers an accepted hello (followed by the latest `plan` snapshot as a replay when one
     was emitted); `process_end.reason` (only when not a user `end`) is one of
     `input_spool_overflow`, `idle_timeout`, `signal`, `reader_dead`, `signal_thread_dead`,
-    `startup_failed`, `delivery_failed`. The `--session-dir` spool (`<dir>/events.ndjson`)
+    `startup_failed`, `delivery_failed`. Only `--session-dir` sessions end after 24 h
+    without work (`idle_timeout`). Stdin sessions have no idle limit; closing stdin still
+    ends the session (`reader_dead`). The `--session-dir` spool (`<dir>/events.ndjson`)
     is then the authoritative sink and stdout is unused. **Interrupt** (P1a + P1a-int) ends
-    the turn `interrupted` and the session stays alive. Per operation class
-    (`chela-kernel/src/interrupt.rs` is the source of truth): the direct-API provider stream
-    is dropped at once (its request future is raced against a 100 ms token check, which
-    closes the connection; ≤ 6 s); the `agent/` subprocess provider and the bash tool are
-    torn down as a process group — SIGTERM, 5 s, SIGKILL, reaped (≤ 6 s); every other tool
-    (MCP stdio calls, file Read/Write/Edit, fetch, tmux/agent control) is NOT pre-empted —
-    `interrupt_pending {tool}` is emitted at once and the turn ends when the call returns
-    (MCP stays bounded by chela-rpc's request timeout; a blocked syscall has no bound).
-    `await_reply` is the one exception: also not pre-empted (no process group to tear
-    down), but its poll loop checks the same token and returns an `interrupted` result
-    within one ~100 ms poll tick instead of waiting out its timeout (default 300 s,
-    uncapped — chela#827 PR-C). A
-    second terminal signal exits the process at once with `128 + signal`. Tier 3 (chela-tui) remains
+    the turn `interrupted` and the session stays alive. See §7 for which operations it stops.
+    A second terminal signal exits the process at once with `128 + signal`. Tier 3 (chela-tui) remains
     an add-on client per §5, on P1b–P1d plumbing.
     On Linux and macOS the terminal UI can answer approvals by default when supported.
     `--answer-approvals` also asks before commands that would otherwise run without asking;
@@ -1370,7 +1384,10 @@ resume(session_id) -> session                           # reattach from SQLite s
     merely measured over threshold still reports `done` or `assistant_stopped` with the
     boolean set, exactly as chela#35 left it.
 - **Exit/error codes:** 0 = clean, 1 = task failed, 2 = policy fail-closed block unresolved,
-  3 = credential could not be resolved at startup, 4 = context exhausted after compaction,
+  3 = provider authentication failure (credential resolution failed at startup, or an otherwise
+  clean plain chat or framed `--approval-channel` chat with `CHELA_TERMINAL_CHAT=1` ends
+  after an authentication failure with no successful turn since; a signal-ended framed
+  session is not upgraded to 3), 4 = context exhausted after compaction,
   10 = internal error (in a framed session also the fail-closed exit: spool write error,
   reader or signal-thread death, input-spool overflow, a failed `auth_init`/detach
   bootstrap — named by `process_end.reason` when the spool is still writable; plain
@@ -1427,12 +1444,19 @@ resume(session_id) -> session                           # reattach from SQLite s
     that may have accomplished nothing. Both distinctions are on the wire —
     `turn_end.stop_reason` and `turn_end.context_exhausted` — and neither is visible to a
     caller that only reads the exit code.
-- **Cancel/interrupt:** `interrupt` pre-empts the in-flight provider call and the bash
-  tool (process-group SIGTERM, 5 s grace, SIGKILL, reaped), reports a tool it cannot
-  pre-empt with `interrupt_pending {tool}` and waits for it, then emits `turn_end
-  {stop_reason: interrupted}`; the session stays alive (§7 framed sessions, chela#651) —
-  except `await_reply`, which cooperatively cancels via the same token and returns
-  `interrupted` within one poll tick rather than waiting out its timeout (chela#827 PR-C).
+- **Cancel/interrupt:** `interrupt` drops the in-flight direct API request on the next token
+  check (about 100 ms) and tears down `agent/` provider and bash groups with TERM, then KILL
+  after up to 5 s. It also stops sub-agents that observe the turn token, including background
+  sub-agents that see it before the next turn resets it. A stopped sub-agent sweeps its groups,
+  including monitors. Other tools finish before `turn_end {stop_reason: interrupted}`;
+  `interrupt_pending {tool}` reports the wait (MCP has a request timeout; a blocked syscall
+  has no bound). `await_reply` checks the token on each ~100 ms poll instead.
+- **One-shot signals:** TERM, INT, HUP and QUIT sweep tracked groups before exiting by the signal.
+  A process's own thread can still reap an unowned group leader while the sweep holds its group number.
+  A nested `chela -p` started by a command gets the same signal grace as the outer one-shot,
+  so a TERM-ignoring command inside it can outlive both.
+  In a one-shot run the `claude` CLI has no controlling terminal (`/dev/tty` does not open).
+- **Forced framed exit:** A second TERM still kills tracked groups immediately.
 - **Approval/policy events:** `approval_request` surfaces 3-tier classification
   (auto_allow / require_approval / forbidden) to the caller; pool can auto-answer per
   agent config or escalate to นุด.

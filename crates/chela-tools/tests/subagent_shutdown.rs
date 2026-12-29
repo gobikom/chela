@@ -282,7 +282,10 @@ fn t_sync_shutdown_stops_attendance_retry() {
     let started = ctx.dispatch("toolu_1", BG_CALL).expect("accepted");
     assert!(started.contains("running"), "{started}");
     let notices = drain(&ctx);
-    assert_eq!(seam.log(), ["subagent-spawn-attempt"]);
+    assert_eq!(
+        seam.log(),
+        ["subagent-before-gate", "subagent-spawn-attempt"]
+    );
     assert_eq!(
         notices,
         [format!(
@@ -309,10 +312,59 @@ fn t_sync_shutdown_refuses_tracking_race() {
         .expect_err("refused")
         .to_string();
     assert_eq!(error, refusal_text(&f));
-    assert_eq!(seam.log(), ["subagent-spawn-attempt", "subagent-spawned"]);
+    assert_eq!(
+        seam.log(),
+        [
+            "subagent-before-gate",
+            "subagent-spawn-attempt",
+            "subagent-spawned"
+        ]
+    );
     assert_eq!(f.ends(), 1, "exactly one End(error)");
     assert_eq!(f.starts_noted(), 1);
     assert_eq!(f.decisions("toolu_1"), 1);
+}
+
+#[test]
+fn exit_sweep_waits_for_subagent_registration() {
+    use chela_policy::process_registry::{set_seam_for_tests, shutting_down, sweep_for_exit};
+    let _turn = Turn::take();
+    let f = Fixture::new("gate", "exec sleep 30");
+    let (spawned, wait_spawned) = std::sync::mpsc::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    set_seam_for_tests(Some(Box::new(move |point| {
+        if point == "subagent-spawned" {
+            spawned.send(()).unwrap();
+            let _ = paused.recv_timeout(Duration::from_secs(10));
+        }
+    })));
+    let _seam = SeamGuard(Arc::default());
+    let ctx = f.ctx(Background::default(), None, |_| {});
+    let child = std::thread::spawn(move || ctx.run_blocking("toolu_1", CALL));
+    wait_spawned.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (done, swept) = std::sync::mpsc::channel();
+    let sweep = std::thread::spawn(move || {
+        let (failures, _gate) = sweep_for_exit(Duration::ZERO);
+        done.send(failures).unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !shutting_down() {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let before_registration = swept.recv_timeout(Duration::from_millis(100));
+    resume.send(()).unwrap();
+    let result = child.join().unwrap();
+    sweep.join().unwrap();
+    assert!(matches!(
+        before_registration,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+    assert!(swept
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap()
+        .is_empty());
+    assert_eq!(result.unwrap_err().to_string(), refusal_text(&f));
 }
 
 /// T-SYNC-3: a queued background call reaches the slot wait after shutdown → refused, the

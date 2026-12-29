@@ -76,7 +76,7 @@ pub(crate) struct Runs;
 
 #[cfg(not(unix))]
 impl Runs {
-    pub(crate) fn new(_restricted: bool, _sandbox_default: bool) -> Self {
+    pub(crate) fn new(_restricted: bool, _sandbox_default: bool, _approval_channel: bool) -> Self {
         Self
     }
     pub(crate) fn poll(&mut self) -> Vec<String> {
@@ -136,6 +136,7 @@ mod imp {
     pub(crate) struct Runs {
         restricted: bool,
         sandbox_default: bool,
+        approval_channel: bool,
         runs: Vec<Run>,
     }
 
@@ -170,11 +171,12 @@ mod imp {
                     worker: crate::supervisor_cli::WorkerChoice::InProcess,
                     no_commands: false,
                     sandbox: None,
+                    sandbox_default: false,
                     ..
                 }
             )
         {
-            cmd.args(["--sandbox", "workspace-write"]);
+            cmd.arg("--sandbox-default");
         }
         cmd
     }
@@ -328,10 +330,11 @@ mod imp {
             }
         }
 
-        pub(crate) fn new(restricted: bool, sandbox_default: bool) -> Self {
+        pub(crate) fn new(restricted: bool, sandbox_default: bool, approval_channel: bool) -> Self {
             Self {
                 restricted,
                 sandbox_default,
+                approval_channel,
                 runs: Vec::new(),
             }
         }
@@ -437,6 +440,15 @@ mod imp {
 
         fn start(&mut self, words: &[String]) -> Result<String, String> {
             let options = OrchestrateOptions::parse(words)?;
+            if self.approval_channel
+                && self.sandbox_default
+                && matches!(&options, OrchestrateOptions::Batch { worker, .. } if *worker != crate::supervisor_cli::WorkerChoice::InProcess)
+            {
+                return Err(
+                    "an external worker cannot be confined; run chela orchestrate from a shell"
+                        .into(),
+                );
+            }
             let (id, summary) = options.start_summary()?;
             self.refresh();
             if let Some(run) = self.runs.iter().find(|r| r.id == id && r.exit.is_none()) {
@@ -532,6 +544,7 @@ mod imp {
             let mut expect: Vec<String> = chela_policy::child_env::startup_injection_keys()
                 .iter()
                 .map(|k| k.to_string_lossy().into_owned())
+                .chain(chela_policy::child_env::STARTUP_INJECTION_KEYS.map(String::from))
                 .chain([
                     "CHELA_IRREVERSIBLE_GRANT".into(),
                     "CHELA_INPUT_EVENTS".into(),
@@ -553,6 +566,7 @@ mod imp {
                 (false, "", false),
                 (true, "--sandbox read-only", false),
                 (true, "--no-commands", false),
+                (true, "--sandbox-default", false),
                 (true, "--worker other", false),
             ] {
                 let words = argv(&format!("--batch file.json {flags}"));
@@ -561,10 +575,26 @@ mod imp {
                 let mut want = vec!["orchestrate"];
                 want.extend(words.iter().map(String::as_str));
                 if added {
-                    want.extend(["--sandbox", "workspace-write"]);
+                    want.push("--sandbox-default");
                 }
                 assert_eq!(cmd.get_args().collect::<Vec<_>>(), want, "{flags}");
             }
+        }
+
+        #[test]
+        fn plain_chat_checks_the_batch_for_an_external_worker() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("missing.json");
+            let words = vec![
+                "--batch".into(),
+                path.display().to_string(),
+                "--worker".into(),
+                "exec-claude".into(),
+                "--claude-bin".into(),
+                "/bin/sh".into(),
+            ];
+            let error = Runs::new(false, true, false).start(&words).unwrap_err();
+            assert_eq!(error, format!("{}: not a regular file", path.display()));
         }
 
         /// T4: the child leads a new session of its own (pid == sid != the REPL's sid).
@@ -779,13 +809,17 @@ mod imp {
         #[test]
         fn tasks_refused_in_a_restricted_session() {
             for arg in ["list", "approve 1", ""] {
-                assert_eq!(Runs::new(true, true).tasks(arg), TASKS_RESTRICTED, "{arg}");
+                assert_eq!(
+                    Runs::new(true, true, false).tasks(arg),
+                    TASKS_RESTRICTED,
+                    "{arg}"
+                );
             }
         }
 
         #[test]
         fn restricted_sessions_refuse_every_form() {
-            let mut runs = Runs::new(true, true);
+            let mut runs = Runs::new(true, true, false);
             let r = SecretRedactor::new(&Default::default());
             for arg in ["status", "stop x", "--batch f.json"] {
                 assert_eq!(runs.command(arg, &r), RESTRICTED);

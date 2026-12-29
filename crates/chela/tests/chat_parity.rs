@@ -1790,6 +1790,169 @@ fn a_steer_is_reported_at_the_end_and_refused_without_the_channel() {
     assert_eq!(mock.bodies().len(), 1);
 }
 
+#[test]
+fn framed_work_receipts_precede_dispatch_and_do_not_take_dropped_work() {
+    let sandbox = Sandbox::new();
+    let (mock, first) = held_mock(0, |n| match n {
+        0 => Reply::out_of_credits(),
+        _ => Reply::text("ok"),
+    });
+    let mut chat = Chat::start_with_env(
+        Loop::Framed,
+        &sandbox,
+        &mock,
+        &["--approval-channel"],
+        Some("1"),
+        None,
+    );
+    chat.wait_event("process_start", "");
+    assert_eq!(chat.events()[0]["input_events"], true);
+    chat.say("hold the first request");
+    chat.wait("the held request", |c| c.mock.bodies().len() == 1);
+    let retry = chat.frame(command_frame("retry", ""));
+    let edit = chat.frame(json!({"type": "external_edit", "path": "changed"}));
+    let compact = chat.frame(command_frame("compact", ""));
+    for id in [&retry, &edit, &compact] {
+        assert_eq!(chat.wait_ack(id)["status"], "accepted");
+    }
+    first.open();
+    chat.wait_turns(2);
+    chat.wait_event("command_reply", "compact");
+    let events = chat.events();
+    let event = |ty: &str, n: u64| {
+        let rows: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == ty && e["input_seq"] == n)
+            .collect();
+        assert_eq!(rows.len(), 1, "{ty} {n}: {}", chat.report());
+        rows[0]
+    };
+    for (n, kind, waiting_before, waiting_after) in [
+        (1, "turn", 1, 0),
+        (2, "command", 1, 2),
+        (3, "skip", 2, 1),
+        (4, "command", 3, 0),
+    ] {
+        let ack = events
+            .iter()
+            .find(|e| e["type"] == "input_ack" && e["input_id"] == format!("f{n}"))
+            .unwrap();
+        let received = event("input_received", n);
+        let taken = event("input_taken", n);
+        assert_eq!(received["disposition"], "queue");
+        assert_eq!(received["waiting"], waiting_before);
+        assert_eq!(taken["source"], "user");
+        assert_eq!(taken["kind"], kind);
+        assert_eq!(taken["waiting"], waiting_after);
+        assert!(ack["seq"].as_u64() < received["seq"].as_u64());
+        assert!(received["seq"].as_u64() < taken["seq"].as_u64());
+    }
+    for (n, start) in (1..=2).zip(events.iter().filter(|e| e["type"] == "task_start")) {
+        assert!(event("input_taken", n)["seq"].as_u64() < start["seq"].as_u64());
+    }
+    assert_eq!(
+        events.iter().filter(|e| e["type"] == "task_start").count(),
+        2
+    );
+    chat.finish();
+
+    let sandbox = Sandbox::new();
+    let (mock, gate) = held_mock(0, |_| Reply::text("ok"));
+    let mut chat = Chat::start_with_env(
+        Loop::Framed,
+        &sandbox,
+        &mock,
+        &["--approval-channel"],
+        Some("1"),
+        None,
+    );
+    chat.say("hold");
+    chat.wait("the held request", |c| c.mock.bodies().len() == 1);
+    chat.say("do not run this");
+    let steer = chat.steer_ack("do not steer either");
+    let events = chat.events.clone();
+    chat.finish();
+    gate.open();
+    let events = events.lock().unwrap();
+    for (n, id, disposition) in [(2, "f2", "queue"), (3, steer.as_str().unwrap(), "steer")] {
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["type"] == "input_received"
+                    && e["input_seq"] == n
+                    && e["disposition"] == disposition
+                    && e["waiting"] == 1)
+                .count(),
+            1
+        );
+        assert!(events.iter().any(|e| e["type"] == "input_ack"
+            && e["input_id"] == id
+            && e["reason"] == "not_delivered"));
+        assert!(!events
+            .iter()
+            .any(|e| e["type"] == "input_taken" && e["input_seq"] == n));
+    }
+}
+
+#[test]
+fn framed_terminal_chat_exit_reports_unresolved_provider_auth() {
+    for (channel, marker, recover, exit) in [
+        (true, Some("1"), false, 3),
+        (true, Some("1"), true, 0),
+        (true, None, false, 0),
+        (false, Some("1"), false, 0),
+    ] {
+        let sandbox = Sandbox::new();
+        let mock = Mock::start(|body, _| {
+            if last_prompt(body).contains("expired login") {
+                Reply::failed("401 Unauthorized", "expired")
+            } else {
+                Reply::text("ok")
+            }
+        });
+        let args = if channel {
+            &["--approval-channel"][..]
+        } else {
+            &[]
+        };
+        let mut chat = Chat::start_with_env(Loop::Framed, &sandbox, &mock, args, None, marker);
+        chat.say("expired login");
+        chat.wait_event("error", "provider_auth");
+        chat.wait_turns(1);
+        if recover {
+            chat.say("credentials repaired");
+            chat.wait_turns(2);
+            chat.wait_event("turn_end", "assistant_stopped");
+        }
+        chat.finish_with_code(exit);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn framed_terminal_chat_sigterm_keeps_exit_zero_after_provider_auth() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, _| Reply::failed("401 Unauthorized", "expired"));
+    let mut chat = Chat::start_with_env(
+        Loop::Framed,
+        &sandbox,
+        &mock,
+        &["--approval-channel"],
+        Some("1"),
+        Some("1"),
+    );
+    chat.say("expired login");
+    chat.wait_event("error", "provider_auth");
+    chat.wait_turns(1);
+    // SAFETY: this is the PID of the live child owned by `chat`.
+    assert_eq!(
+        unsafe { libc::kill(chat.child.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    // Leave stdin open so EOF cannot race the signal as the cause of shutdown.
+    chat.assert_exit(0, Some("signal"));
+}
+
 // ---- harness ----
 
 /// A backstop for an expected event, not a pacing (see `EVENT_WAIT` in approval_e2e.rs).
@@ -1866,6 +2029,18 @@ impl<'a> Chat<'a> {
 
     /// The same, where a framed session has the human channel only if `args` asks for it.
     fn start_as(kind: Loop, sandbox: &Sandbox, mock: &'a Mock, args: &[&str]) -> Self {
+        let input_events = (kind == Loop::Plain).then_some("1");
+        Self::start_with_env(kind, sandbox, mock, args, input_events, None)
+    }
+
+    fn start_with_env(
+        kind: Loop,
+        sandbox: &Sandbox,
+        mock: &'a Mock,
+        args: &[&str],
+        input_events: Option<&str>,
+        terminal_chat: Option<&str>,
+    ) -> Self {
         let mut cmd = Command::new(common::chela_bin(kind == Loop::Framed));
         cmd.arg("--interactive");
         cmd.args(match kind {
@@ -1876,6 +2051,8 @@ impl<'a> Chat<'a> {
             .args(args)
             .current_dir(sandbox.path("ws"))
             .env_clear()
+            .envs(input_events.map(|value| ("CHELA_INPUT_EVENTS", value)))
+            .envs(terminal_chat.map(|value| ("CHELA_TERMINAL_CHAT", value)))
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", sandbox.path("home"))
             .env("CHELA_HOME", sandbox.path("chela-home"))
@@ -1883,11 +2060,6 @@ impl<'a> Chat<'a> {
             .env("TMPDIR", sandbox.path("tmp"))
             .env("CHELA_MODEL", "claude-opus-5")
             .env("CHELA_AUTH_BACKOFF_SECS", "0")
-            // Plain loop only: the framed loop always reports what it did with a `steer`.
-            .env(
-                "CHELA_INPUT_EVENTS",
-                if kind == Loop::Plain { "1" } else { "" },
-            )
             .env("ANTHROPIC_API_KEY", "sk-ant-mock")
             .env("ANTHROPIC_BASE_URL", &mock.url)
             .stdin(Stdio::piped())
@@ -2125,13 +2297,27 @@ impl<'a> Chat<'a> {
     }
 
     /// Ends the session the way a client does, and expects a clean exit.
-    fn finish(mut self) {
+    fn finish(self) {
+        self.finish_with_code(0);
+    }
+
+    fn finish_with_code(mut self, expected: i32) {
         if self.kind == Loop::Framed {
             self.frame(json!({"type": "end"}));
         }
         self.stdin.take();
+        self.assert_exit(expected, None);
+    }
+
+    fn assert_exit(&mut self, expected: i32, reason: Option<&str>) {
         self.poll(WAIT, |_| false);
-        assert_eq!(self.exit_code(), Some(0), "{}", self.report());
+        assert_eq!(self.exit_code(), Some(expected), "{}", self.report());
+        let events = self.events();
+        let end = events.iter().find(|e| e["type"] == "process_end").unwrap();
+        assert_eq!(end["exit_code"], expected);
+        if let Some(reason) = reason {
+            assert_eq!(end["reason"], reason);
+        }
     }
 }
 

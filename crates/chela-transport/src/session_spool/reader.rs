@@ -62,8 +62,8 @@ pub trait ReaderEventSink: Send + Sync {
     fn input_ack(&self, id: &str, status: AckStatus, reason: Option<RejectReason>);
     /// `attach_changed {epoch, nonce_c}`.
     fn attach_changed(&self, epoch: u64, nonce_c: &str);
-    /// `input_received` for the accepted `steer` with frame number `n`.
-    fn steer_received(&self, n: u64, disposition: InputDisposition, waiting: usize);
+    /// `input_received` for accepted work with frame number `n`.
+    fn input_received(&self, n: u64, disposition: InputDisposition, waiting: usize);
 }
 
 /// The reader's handle on "cancel the running turn now" — a tiny trait, not a
@@ -155,20 +155,26 @@ impl Demux {
         None
     }
 
-    /// Counts queued work.
-    #[must_use]
-    pub fn waiting(&self) -> usize {
-        self.lock().len()
+    /// Resolve the popped frame as taken or `not_delivered` without letting a receipt overtake it.
+    pub fn with_waiting(&self, report: impl FnOnce(usize)) {
+        let mut queue = self.lock();
+        queue.in_flight = false;
+        report(queue.len());
     }
 
     /// Pop the next queued work frame (supervisor side, at turn boundaries).
+    /// With receipts enabled, the caller must resolve it with [`Self::with_waiting`].
     /// `None` once halted: no queued work starts after `end` or a spool
     /// failure; the remainder is drained and acked `not_delivered`.
-    pub fn pop(&self) -> Option<Frame> {
+    pub fn pop(&self, input_events: bool) -> Option<Frame> {
         if self.is_halted() {
             return None;
         }
-        self.lock().pop()
+        let mut queue = self.lock();
+        debug_assert!(!queue.in_flight);
+        let frame = queue.pop()?;
+        queue.in_flight = input_events;
+        Some(frame)
     }
 
     /// Stop the session's input side: no more work is admitted or started,
@@ -259,6 +265,8 @@ pub struct ReaderContext {
     /// chela#651 P1b: the session started with `--approval-channel`. Without it,
     /// frames that carry the user's authority are refused `no_human_channel`.
     pub human_channel: bool,
+    /// Report ordinary work receipts, in addition to the always-on steer receipts.
+    pub input_events: bool,
     /// The session started with `--allow-set-model`: `set_model`, and no other
     /// frame, is accepted without the human channel.
     pub allow_set_model: bool,
@@ -471,13 +479,27 @@ impl Reader {
                 // End is terminal for EVERYTHING: halt first (no queued
                 // prompt starts after this), cancel the running turn, ack,
                 // and answer every still-queued prompt not_delivered.
-                let undelivered = context.demux.close_and_drain();
+                let undelivered = if context.human_channel && context.input_events {
+                    context.demux.halt();
+                    None
+                } else {
+                    Some(context.demux.close_and_drain())
+                };
                 // chela#651 P1d B19: a pending proposal ends no_human, before
                 // the cancel could let the gate expire it interrupted.
                 context.plans.close();
                 context.interrupt.interrupt_now();
                 ack(AckStatus::Accepted, None);
-                not_delivered(&*context.sink, &undelivered);
+                if let Some(undelivered) = undelivered {
+                    not_delivered(&*context.sink, &undelivered);
+                } else {
+                    // A take already in flight may still report waiting. Keep queued work
+                    // in that count until its rejections are on the wire.
+                    let mut queue = context.demux.lock();
+                    queue.closed = true;
+                    not_delivered(&*context.sink, &queue.queue);
+                    queue.queue.clear();
+                }
                 // Trailing flush BEFORE End: the supervisor stops reading
                 // messages at End, so a later aggregate would be lost.
                 self.aggregate.flush(&self.sender);
@@ -589,7 +611,7 @@ impl Reader {
                     {
                         queue.steers.push(frame);
                         ack(AckStatus::Accepted, None);
-                        (context.sink).steer_received(n, InputDisposition::Steer, queue.len());
+                        (context.sink).input_received(n, InputDisposition::Steer, queue.len());
                         return true;
                     }
                     frame.kind = FrameKind::Prompt;
@@ -600,9 +622,13 @@ impl Reader {
                     // Ack while still holding the queue lock, so a concurrent
                     // close_and_drain cannot ack this frame not_delivered first.
                     ack(AckStatus::Accepted, None);
-                    if steer {
-                        let used = InputDisposition::SteerAsPrompt;
-                        context.sink.steer_received(n, used, queue.len());
+                    if steer || (context.human_channel && context.input_events) {
+                        let disposition = if steer {
+                            InputDisposition::SteerAsPrompt
+                        } else {
+                            InputDisposition::Queue
+                        };
+                        context.sink.input_received(n, disposition, queue.len());
                     }
                     let _ = self.sender.send(ReaderMessage::WorkQueued);
                 }
@@ -720,6 +746,8 @@ fn attachments_shape_ok(value: &serde_json::Value) -> bool {
 pub struct WorkQueue {
     queue: std::collections::VecDeque<Frame>,
     closed: bool,
+    /// The supervisor popped one frame but has not reported its disposition yet.
+    in_flight: bool,
     /// The steers the running turn accepted, oldest first.
     steers: Vec<Frame>,
 }
@@ -743,12 +771,12 @@ impl WorkQueue {
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.queue.len()
+        self.queue.len() + usize::from(self.in_flight)
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.queue.is_empty()
+        self.len() == 0
     }
 }
 
@@ -822,7 +850,7 @@ mod tests {
         steers: Mutex<Vec<(u64, InputDisposition, usize)>>,
     }
     impl ReaderEventSink for RecordingSink {
-        fn steer_received(&self, n: u64, disposition: InputDisposition, waiting: usize) {
+        fn input_received(&self, n: u64, disposition: InputDisposition, waiting: usize) {
             self.steers.lock().unwrap().push((n, disposition, waiting));
         }
         fn input_ack(&self, id: &str, status: AckStatus, reason: Option<RejectReason>) {
@@ -868,6 +896,7 @@ mod tests {
                 interrupt: interrupt.clone(),
                 demux: demux.clone(),
                 human_channel,
+                input_events: false,
                 allow_set_model: false,
                 approvals: Arc::new(super::super::approvals::Approvals::default()),
                 plans: Arc::new(super::super::plans::Plans::new(
@@ -952,7 +981,7 @@ mod tests {
                 Some(RejectReason::Malformed)
             )]
         );
-        assert!(f.demux.pop().is_none());
+        assert!(f.demux.pop(false).is_none());
     }
 
     /// chela#1330 (T20): a prompt's `attachments` must be 1 to 10 distinct,
@@ -991,7 +1020,7 @@ mod tests {
                 )],
                 "bad shape #{at}: {attachments}"
             );
-            assert!(f.demux.pop().is_none(), "bad shape #{at} was queued");
+            assert!(f.demux.pop(false).is_none(), "bad shape #{at} was queued");
         }
         let ten: Vec<String> = (0..10).map(|i| format!("f{i}")).collect();
         for attachments in [
@@ -1005,7 +1034,7 @@ mod tests {
                 "epoch": 0, "n": 1,
             })));
             assert_eq!(acks(&f), vec![("p".to_string(), AckStatus::Accepted, None)]);
-            assert!(f.demux.pop().is_some(), "a valid shape is queued");
+            assert!(f.demux.pop(false).is_some(), "a valid shape is queued");
         }
     }
 
@@ -1034,7 +1063,10 @@ mod tests {
                 vec![("p".to_string(), AckStatus::Accepted, None)],
                 "accepted #{at}"
             );
-            assert!(f.demux.pop().is_some(), "accepted #{at} was not queued");
+            assert!(
+                f.demux.pop(false).is_some(),
+                "accepted #{at} was not queued"
+            );
         }
         let rejected = [
             serde_json::json!({"skill": 5, "text": "hi"}),
@@ -1068,7 +1100,7 @@ mod tests {
                 )],
                 "rejected #{at}: {members}"
             );
-            assert!(f.demux.pop().is_none(), "rejected #{at} was queued");
+            assert!(f.demux.pop(false).is_none(), "rejected #{at} was queued");
         }
     }
 
@@ -1102,7 +1134,7 @@ mod tests {
                 AckStatus::Accepted
             };
             assert_eq!(acks(&f), vec![("p".to_string(), status, expected)]);
-            assert_eq!(f.demux.pop().is_some(), attachments.is_none());
+            assert_eq!(f.demux.pop(false).is_some(), attachments.is_none());
         }
     }
 
@@ -1172,7 +1204,7 @@ mod tests {
         assert!(!f.reader.handle(work("end", "e1", 3)));
         assert!(f.demux.is_halted());
         assert!(
-            f.demux.pop().is_none(),
+            f.demux.pop(false).is_none(),
             "no queued turn may start after end"
         );
         let tail: Vec<_> = acks(&f).into_iter().skip(2).collect();
@@ -1737,6 +1769,7 @@ mod tests {
     #[test]
     fn leftover_steers_are_the_next_prompt_or_are_all_reported() {
         let (mut f, inbox) = steered();
+        f.reader.context.input_events = true;
         f.reader.handle(work("prompt", "p1", 1));
         f.reader.handle(steer("read", 2));
         inbox.0.lock().unwrap().1.clear(); // the turn read it
@@ -1748,16 +1781,17 @@ mod tests {
         assert_eq!(
             *f.sink.steers.lock().unwrap(),
             [
+                (1, InputDisposition::Queue, 1),
                 (2, used, 1),
                 (3, used, 1),
                 (4, used, 1),
                 (5, InputDisposition::SteerAsPrompt, 3)
             ]
         );
-        let next = f.demux.pop().expect("the leftovers");
+        let next = f.demux.pop(false).expect("the leftovers");
         assert_eq!((next.kind, next.n()), (FrameKind::Steer, 3));
         assert_eq!(next.payload["text"], "a\n\nb");
-        let mut prompt = f.demux.pop().unwrap();
+        let mut prompt = f.demux.pop(false).unwrap();
         prompt
             .payload
             .insert(STEER_IDS.into(), serde_json::json!(["not-p1"]));
@@ -1800,7 +1834,7 @@ mod tests {
             f.reader.handle(steer(&format!("s{n}"), n));
         }
         assert_eq!(inbox.close(), WORK_QUEUE_CAPACITY);
-        let first = f.demux.pop().unwrap();
+        let first = f.demux.pop(false).unwrap();
         assert_eq!((first.kind, first.n()), (FrameKind::Prompt, cap + 1));
         let receipts = f.sink.steers.lock().unwrap();
         assert_eq!(
@@ -1843,7 +1877,92 @@ mod tests {
     }
 
     #[test]
-    fn a_steer_is_decided_and_acked_before_the_turn_can_end() {
+    fn waiting_includes_a_popped_prompt_until_taken() {
+        let mut f = fixture();
+        f.reader.context.input_events = true;
+        f.reader.handle(work("prompt", "p1", 1));
+        assert_eq!(f.demux.pop(true).unwrap().n(), 1);
+        f.reader.handle(work("prompt", "p2", 2));
+        assert_eq!(
+            *f.sink.steers.lock().unwrap(),
+            [
+                (1, InputDisposition::Queue, 1),
+                (2, InputDisposition::Queue, 2)
+            ]
+        );
+        f.demux.with_waiting(|waiting| assert_eq!(waiting, 1));
+        assert_eq!(f.demux.pop(true).unwrap().n(), 2);
+        f.demux.with_waiting(|waiting| assert_eq!(waiting, 0));
+    }
+
+    #[test]
+    fn waiting_drops_a_popped_prompt_when_not_delivered() {
+        let mut f = fixture();
+        f.reader.context.input_events = true;
+        f.reader.handle(work("prompt", "p1", 1));
+        let dropped = f.demux.pop(true).unwrap();
+        f.reader.handle(work("prompt", "p2", 2));
+        f.demux
+            .with_waiting(|_| not_delivered(&*f.sink, [&dropped]));
+        assert_eq!(acks(&f)[2].2, Some(RejectReason::NotDelivered));
+        f.reader.handle(work("prompt", "p3", 3));
+        assert_eq!(
+            *f.sink.steers.lock().unwrap(),
+            [
+                (1, InputDisposition::Queue, 1),
+                (2, InputDisposition::Queue, 2),
+                (3, InputDisposition::Queue, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn waiting_counts_popped_merged_steers_as_one_until_taken() {
+        let (mut f, _) = steered();
+        f.reader.context.input_events = true;
+        f.reader.handle(steer("a", 1));
+        f.reader.handle(steer("b", 2));
+        assert!(f.demux.end_turn(|| false).is_none());
+        let merged = f.demux.pop(true).unwrap();
+        assert_eq!((merged.kind, merged.n()), (FrameKind::Steer, 1));
+        assert_eq!(merged.payload[STEER_IDS], serde_json::json!(["a", "b"]));
+        f.reader.handle(work("prompt", "p3", 3));
+        assert_eq!(
+            *f.sink.steers.lock().unwrap(),
+            [
+                (1, InputDisposition::Steer, 0),
+                (2, InputDisposition::Steer, 0),
+                (3, InputDisposition::Queue, 2),
+            ]
+        );
+        f.demux.with_waiting(|waiting| assert_eq!(waiting, 1));
+    }
+
+    #[test]
+    fn waiting_keeps_queued_work_until_end_rejects_it() {
+        struct AtEndAck(Arc<Demux>);
+        impl ReaderEventSink for AtEndAck {
+            fn input_ack(&self, id: &str, _: AckStatus, _: Option<RejectReason>) {
+                if id == "end" {
+                    // The supervisor passed its start check before end and can still report a take.
+                    self.0.with_waiting(|waiting| assert_eq!(waiting, 1));
+                }
+            }
+            fn attach_changed(&self, _: u64, _: &str) {}
+            fn input_received(&self, _: u64, _: InputDisposition, _: usize) {}
+        }
+        let mut f = fixture();
+        f.reader.context.input_events = true;
+        f.reader.handle(work("prompt", "p1", 1));
+        assert_eq!(f.demux.pop(true).unwrap().n(), 1);
+        f.reader.handle(work("prompt", "p2", 2));
+        f.reader.context.sink = Arc::new(AtEndAck(f.demux.clone()));
+        assert!(!f.reader.handle(work("end", "end", 3)));
+        assert!(f.demux.lock().is_empty());
+    }
+
+    #[test]
+    fn queued_work_receipts_follow_ack_under_the_queue_lock() {
         struct AtAck(Arc<Demux>, InputDisposition, AtomicUsize);
         impl ReaderEventSink for AtAck {
             fn input_ack(&self, _: &str, status: AckStatus, reason: Option<RejectReason>) {
@@ -1852,27 +1971,37 @@ mod tests {
                 assert_eq!(self.2.fetch_add(1, Ordering::SeqCst), 0);
             }
             fn attach_changed(&self, _: u64, _: &str) {}
-            fn steer_received(&self, n: u64, disposition: InputDisposition, waiting: usize) {
+            fn input_received(&self, n: u64, disposition: InputDisposition, waiting: usize) {
                 assert_eq!(n, 1);
-                assert_eq!(
-                    waiting,
-                    usize::from(self.1 == InputDisposition::SteerAsPrompt)
-                );
+                assert_eq!(waiting, usize::from(self.1 != InputDisposition::Steer));
                 assert_eq!(disposition, self.1);
                 assert!(self.0.queue.try_lock().is_err());
                 assert_eq!(self.2.fetch_add(1, Ordering::SeqCst), 1);
             }
         }
-        for disposition in [InputDisposition::Steer, InputDisposition::SteerAsPrompt] {
-            let running = disposition == InputDisposition::Steer;
+        use InputDisposition::{Queue, Steer, SteerAsPrompt};
+        for (disposition, channel, opt_in, expected) in [
+            (Steer, true, true, 2),
+            (SteerAsPrompt, true, true, 2),
+            (Queue, true, true, 2),
+            (Queue, true, false, 1),
+            (Queue, false, true, 1),
+        ] {
+            let running = disposition == Steer;
             let (mut f, _) = steered();
+            f.reader.context.human_channel = channel;
+            f.reader.context.input_events = opt_in;
             if !running {
                 assert!(f.demux.end_turn(|| false).is_none());
             }
             let sink = Arc::new(AtAck(f.demux.clone(), disposition, AtomicUsize::new(0)));
             f.reader.context.sink = sink.clone();
-            f.reader.handle(steer("a", 1));
-            assert_eq!(sink.2.load(Ordering::SeqCst), 2);
+            f.reader.handle(match disposition {
+                Queue if channel => command("a", 1, "compact", ""),
+                Queue => work("prompt", "a", 1),
+                _ => steer("a", 1),
+            });
+            assert_eq!(sink.2.load(Ordering::SeqCst), expected);
             assert_eq!(f.demux.end_turn(|| true).is_some(), running);
         }
     }

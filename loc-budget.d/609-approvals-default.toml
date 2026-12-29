@@ -2,7 +2,6 @@
 # chosen from the arguments, typed lines wait for the session, and a refusal at startup is told apart
 # from a real error before chela is started once more without the channel. It is the client's own
 # startup, so it cannot move elsewhere. The repository owner approved the chela-tui parity plan on
-# 2026-12-28, with no line limit for that plan. chela-tui: 7513 to 7735 (HEAD 7643).
-# Round two measured with scripts/loc-count.py (macOS sandbox could not run scripts/loc-gate.sh).
+# 2026-12-28, with no line limit for that plan. chela-tui: 7537 to 7759.
 [budgets]
 chela-tui = 222
