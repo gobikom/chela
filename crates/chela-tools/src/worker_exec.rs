@@ -369,11 +369,10 @@ fn read_session_id(path: &Path) -> Result<String, &'static str> {
 /// group SIGKILL first (the zombie still pins the group id), then is reaped, so no signal
 /// follows the reap. `Err` with ECHILD once something else reaped it.
 fn poll_exit(owner: &ReapOwner) -> std::io::Result<Option<ExitStatus>> {
-    if owner.kill_exited_group()? {
+    owner.poll_reap(|| {
         #[cfg(test)]
         chela_policy::process_registry::seam("exec-worker-before-reap");
-    }
-    owner.try_reap()
+    })
 }
 
 /// `waitid`/`waitpid` ECHILD: the leader is no longer this process's child.
@@ -532,35 +531,40 @@ fn run_dispatch<K: ExecKind>(run: Run<K>) -> WorkerResult {
                 subagent::Progress::new(id.to_str()?, std::time::SystemTime::now()),
             ))
         });
-    let spawned = prepared.spawn_with(request, |spawner| {
-        subagent::spawn_with_retry(spawner, || cancel.is_cancelled() || shutdown())
-    });
-    let child = match spawned {
-        Ok(child) => {
-            let _ = dispatched.send(Ok(()));
-            child
-        }
+    let registry_shutdown = || shutdown() || chela_policy::process_registry::shutting_down();
+    let spawn = chela_policy::process_registry::begin_group_spawn();
+    let try_spawn = |spawner: &mut chela_kernel::capability::Spawner| {
+        subagent::spawn_with_retry(spawner, || cancel.is_cancelled() || registry_shutdown())
+    };
+    let child = match spawn
+        .as_ref()
+        .map_err(|_| SpawnError::Cancelled)
+        .and_then(|_| prepared.spawn_with(request, try_spawn))
+    {
+        Ok(child) => child,
         Err(error) => {
-            let message = spawn_failure(&error, || shutdown());
+            drop(spawn);
+            let message = spawn_failure(&error, registry_shutdown);
             let _ = dispatched.send(Err(message));
-            // Discarded: `dispatch` returns the spawn error and never stores this result.
             return synthetic_result(&job, WorkerStatus::Error, "spawn_failed", String::new());
         }
     };
-    drop(dispatched);
     let pid = child.id();
-    // chela#328, #59: from the spawn on, ONE owner signals and reaps the leader, and holds the
-    // launch's task-budget carve until the reap is confirmed (chela#145 item 8).
+    // One owner signals and reaps the leader and holds the task-budget carve until reap.
     let owner = ReapOwner::new(child);
     let mut guard = ReapGuard::new(&owner);
+    let tracked = TrackedGroup::with_owner(pid, ReapOwner::sweep_handle(&owner));
+    drop(spawn);
+    let _ = dispatched.send(Ok(()));
+    drop(dispatched);
     #[cfg(test)]
     chela_policy::process_registry::seam("exec-worker-spawned");
-    let ended = match TrackedGroup::with_owner(pid, ReapOwner::sweep_handle(&owner)) {
+    let ended = match tracked {
         Ok(group) => supervise(
             &owner, &job, &paths, &logs, &cancel, &progress, stall, events, group,
         ),
         Err(refused) => {
-            let note = stop(&owner);
+            let note = owner.kill_and_reap();
             stopped(
                 &job,
                 WorkerStatus::Stopped,
@@ -900,11 +904,10 @@ mod tests {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
 
-    /// chela#212, chela#328: a leader that exited is group-killed while it is still unreaped (the
-    /// zombie pins the group id), and once the owner has reaped it a sweep sends nothing.
+    /// A normal finish keeps the leader pinned until the reap and needs no grace poll.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn f212_group_is_killed_before_the_reap_and_nothing_follows_it() {
+    fn a_normal_finish_reaps_without_signalling_an_empty_group() {
         use chela_policy::process_registry::{
             kill_group_for_tests, recorded_signals_for_tests, set_seam_for_tests,
         };
@@ -956,8 +959,8 @@ mod tests {
         assert_eq!(status.code(), Some(7));
         assert_eq!(
             *observed.lock().unwrap(),
-            Some((true, true)),
-            "group SIGKILL sent while the leader was still unreaped"
+            Some((false, true)),
+            "an empty group needs no kill, and the leader still pins it before the reap"
         );
         let sent = recorded_signals_for_tests(pgid).len();
         assert!(kill_group_for_tests(pgid).is_empty());
@@ -2092,6 +2095,15 @@ mod tests {
     /// its cause; only the retry's own cancel under shutdown is the shutdown refusal.
     #[test]
     fn an_os_interrupt_during_shutdown_keeps_its_cause() {
+        let source = include_str!("worker_exec.rs");
+        let production = source.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        assert!(
+            production.contains("let spawn = chela_policy::process_registry::begin_group_spawn();")
+        );
+        let refusal_path = production.split_once("Err(refused) => {").unwrap().1;
+        assert!(refusal_path
+            .trim_start()
+            .starts_with("let note = owner.kill_and_reap();"));
         let refusal = chela_providers::process_group::shutdown_refusal().to_string();
         let eintr = SpawnError::Io(std::io::Error::from_raw_os_error(libc::EINTR));
         let text = spawn_failure(&eintr, || true);

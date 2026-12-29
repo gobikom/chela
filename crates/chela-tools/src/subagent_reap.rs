@@ -10,9 +10,8 @@
 //!
 //! LOCK ORDER: registry, then owner. The sweeps call into the owner while holding (or after
 //! releasing) the registry lock; the owner never takes the registry lock while it holds its
-//! own (no `TrackedGroup` create or drop, no sweep, from inside a locked section). Every
-//! locked section makes non-blocking syscalls only (`try_wait`, `waitid(WNOHANG)`, `kill`)
-//! and writes nothing to stderr; every sleep happens with the lock released.
+//! own (no `TrackedGroup` create or drop, no sweep, from inside a locked section). The
+//! lock also pins the group during member scans. All sleeps happen with the lock released.
 
 use std::process::{Child, ExitStatus};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -23,9 +22,11 @@ use std::time::Instant;
 use chela_kernel::capability::{ReapReserve, SpawnedChild};
 #[cfg(unix)]
 use chela_kernel::interrupt::TERM_GRACE;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use chela_policy::process_registry::inspect_group;
 use chela_policy::process_registry::SweepTarget;
 #[cfg(unix)]
-use chela_policy::process_registry::{seam, signal};
+use chela_policy::process_registry::{group_state, seam, signal, signal_group, GroupState};
 
 #[cfg(unix)]
 use super::POLL;
@@ -88,6 +89,8 @@ impl Held {
 struct Inner {
     child: Held,
     state: LeaderState,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    group_killed_at: Option<Instant>,
 }
 
 pub(crate) struct ReapOwner {
@@ -316,6 +319,8 @@ impl ReapOwner {
             inner: Mutex::new(Inner {
                 child,
                 state: LeaderState::Live,
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                group_killed_at: None,
             }),
         })
     }
@@ -428,23 +433,47 @@ impl ReapOwner {
         reap_bounded(&mut OwnerPoll(self), grace)
     }
 
-    /// A leader that has exited but is still unreaped (a zombie pins the pgid) gets the group
-    /// SIGKILL here, ahead of its reap, so a descendant is killed while the group id is still
-    /// ours and no signal follows the reap. Nothing is sent while the leader still runs or once
-    /// it is gone. EPERM and ESRCH are what a group whose only member is the zombie leader
-    /// answers, so they are not errors. `true` when the leader was found exited. For callers
-    /// (the exec worker) that reap by polling.
-    pub(crate) fn kill_exited_group(&self) -> std::io::Result<bool> {
-        #[cfg(unix)]
-        if self.live().is_ok() && matches!(self.peek_leader(), Peek::Exited) {
-            if let Err(errno) = self.signal_live(libc::SIGKILL) {
-                if !matches!(errno, libc::ESRCH | libc::EPERM) {
-                    return Err(std::io::Error::from_raw_os_error(errno));
+    /// Reap after the group is empty, keeping its number pinned until then.
+    pub(crate) fn poll_reap(
+        &self,
+        before_reap: impl FnOnce(),
+    ) -> std::io::Result<Option<ExitStatus>> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let mut inner = self.lock();
+            if inner.state != LeaderState::Live {
+                return inner.reap_step();
+            }
+            match self.peek_leader() {
+                Peek::Running => return Ok(None),
+                Peek::Gone => {
+                    inner.state = LeaderState::ReapedElsewhere;
+                    return Err(echild());
+                }
+                Peek::Exited => {}
+            }
+            let state = inspect_group(self.pgid);
+            if state != GroupState::Gone {
+                if inner.group_killed_at.is_none() {
+                    match signal_group(self.pgid, libc::SIGKILL) {
+                        Ok(()) | Err(libc::ESRCH | libc::EPERM) => {}
+                        Err(errno) => return Err(std::io::Error::from_raw_os_error(errno)),
+                    }
+                    inner.group_killed_at = Some(Instant::now());
+                }
+                // Do not wait forever if the member list cannot be read.
+                if state == GroupState::Live
+                    || inner.group_killed_at.unwrap().elapsed() < REAP_GRACE
+                {
+                    return Ok(None);
                 }
             }
-            return Ok(true);
+            drop(inner);
+            before_reap();
         }
-        Ok(false)
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = before_reap;
+        self.try_reap()
     }
 
     /// SIGKILL the leader (a refused spawn: the group was killed by the registration) and
@@ -465,18 +494,17 @@ impl ReapOwner {
         }
     }
 
-    /// Sends `sig` to the group while the leader is unreaped; `Ok` also when nothing was
-    /// sent. Errors: the errno of an undelivered signal.
+    /// Sends `sig` while the leader still pins the group; ESRCH if already reaped.
     #[cfg(unix)]
     fn signal_live(&self, sig: libc::c_int) -> Result<(), i32> {
-        let Ok(_inner) = self.live() else {
-            return Ok(());
+        let Ok(mut inner) = self.live() else {
+            return Err(libc::ESRCH);
         };
-        if signal(self.pgid, sig) {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
-        }
+        signal_group(self.pgid, sig).inspect_err(|&errno| {
+            if errno == libc::ESRCH {
+                let _ = inner.reap_step();
+            }
+        })
     }
 
     /// SIGTERM the group, [`TERM_GRACE`] for the leader to exit, then SIGKILL the group if it
@@ -622,20 +650,27 @@ impl SweepTarget for ReapOwner {
 
     /// Whether the sweep is finished with this group. It never reaps a leader that left
     /// members behind: a leader that has exited but is still unreaped (a zombie pins the
-    /// pgid) gets the group SIGKILL first, and only then is reaped, so a descendant that
-    /// ignored the group SIGTERM is killed too and no signal follows the reap. A leader
+    /// pgid) gets the group SIGKILL first. Reap only after the group is gone. A leader
     /// still running is not gone: the sweep escalates to `sweep_kill` after its grace.
     fn sweep_gone(&self) -> bool {
         #[cfg(unix)]
-        if self.live().is_ok() {
+        let status = {
+            let Ok(mut inner) = self.live() else {
+                return true;
+            };
             if !matches!(self.peek_leader(), Peek::Exited) {
                 return false;
             }
-            // Errors are not reported here: EPERM is what macOS answers for a group whose
-            // only member is the zombie leader.
-            let _ = self.signal_live(libc::SIGKILL);
-        }
-        match self.try_reap() {
+            // Keep the leader pinned until its last descendant dies.
+            if group_state(self.pgid) != GroupState::Gone {
+                signal(self.pgid, libc::SIGKILL);
+                return false;
+            }
+            inner.reap_step()
+        };
+        #[cfg(not(unix))]
+        let status = self.try_reap();
+        match status {
             Ok(status) => status.is_some(),
             Err(error) => is_echild(&error),
         }
@@ -753,6 +788,66 @@ mod tests {
         });
         rx.recv_timeout(Duration::from_secs(2))
             .expect("deadlock: the call did not return within 2 s")
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sweep_signal_on_zombie_group_reaps_without_a_failure() {
+        for sig in [libc::SIGTERM, libc::SIGKILL] {
+            let (owner, _group, pgid) = owned("exit 7");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !matches!(peek(owner.pid()), Peek::Exited) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(POLL);
+            }
+            assert_eq!(owner.signal_live(sig), Err(libc::ESRCH));
+            assert!(
+                matches!(owner.state(), LeaderState::Reaped(status) if status.code() == Some(7))
+            );
+            assert!(kill_group_for_tests(pgid).is_empty());
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn exited_owned_leader_stays_pinned_until_killed_members_are_gone() {
+        for sweep in [false, true] {
+            let (owner, _group, pgid) = owned("trap '' TERM; sleep 30 & exit 7");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !matches!(peek(owner.pid()), Peek::Exited) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(POLL);
+            }
+            assert_eq!(group_state(pgid), GroupState::Live);
+            let poll = || {
+                if sweep {
+                    owner.sweep_gone()
+                } else {
+                    owner.poll_reap(|| {}).unwrap().is_some()
+                }
+            };
+            let done = poll();
+            let first = owner.state();
+            let signals = recorded_signals_for_tests(pgid);
+            // Clean up even if the first poll reaped too soon.
+            if !signals.contains(&libc::SIGKILL) {
+                signal(pgid, libc::SIGKILL);
+            }
+            while !poll() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(POLL);
+            }
+            assert!(
+                !done,
+                "reaped on the same poll that sent SIGKILL (sweep={sweep})"
+            );
+            assert_eq!(first, LeaderState::Live);
+            assert!(signals.contains(&libc::SIGKILL));
+            assert_eq!(group_state(pgid), GroupState::Gone);
+            assert!(
+                matches!(owner.state(), LeaderState::Reaped(status) if status.code() == Some(7))
+            );
+        }
     }
 
     /// R1: the exit sweep runs after `terminate` reaped the leader but before the
@@ -1133,13 +1228,8 @@ mod tests {
             .parse()
             .unwrap();
         let failures = terminate_group_for_tests(pgid, Duration::from_millis(500));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        // SAFETY: signal 0 probes the sleeper this test started.
-        while unsafe { libc::kill(descendant, 0) } == 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        // SAFETY: cleanup of the test's own sleeper, if the assertion below fails.
-        let survived = unsafe { libc::kill(descendant, 0) } == 0;
+        let survived = chela_policy::process_registry::group_state(pgid)
+            == chela_policy::process_registry::GroupState::Live;
         if survived {
             unsafe { libc::kill(descendant, libc::SIGKILL) };
         }
@@ -1157,6 +1247,8 @@ mod tests {
         let (owner, group, pgid) = owned("exit 0");
         assert!(owner.reap_within(Duration::from_secs(5)).expect("reap"));
         assert!(matches!(owner.state(), LeaderState::Reaped(_)));
+        assert_eq!(owner.sweep_term(), Err(libc::ESRCH));
+        assert_eq!(owner.sweep_kill(), Err(libc::ESRCH));
         assert!(terminate_group_for_tests(pgid, Duration::from_millis(200)).is_empty());
         assert!(
             recorded_signals_for_tests(pgid).is_empty(),

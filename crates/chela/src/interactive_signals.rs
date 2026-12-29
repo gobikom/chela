@@ -18,29 +18,104 @@ use chela_kernel::interrupt::CancellationToken;
 use chela_transport::text::TextRenderer;
 use chela_transport::{EndReason, Event, ExitCode, StreamEmitter};
 
-/// The terminal-signal set (SIGTERM/SIGINT/SIGHUP/SIGQUIT).
-///
-/// chela#827 PR-A review (High, security-reviewer): SIGQUIT was missing here
-/// while `reset_terminal_signals_to_default` resets it to `SIG_DFL` along
-/// with the other three — the mismatch let a plain Ctrl-\ bypass `sigwait`
-/// entirely and hit the OS default action directly, which never runs
-/// `process_group::kill_all()`, orphaning this PR's newly process-group-
-/// isolated bash/subagent children. Blocking it here routes it through the
-/// same collector loop as SIGHUP/SIGTERM (both modes share this set).
+/// Collect all four terminal signals, including Ctrl-\ (SIGQUIT), so their default
+/// actions do not bypass cleanup of isolated child process groups.
 pub(crate) fn terminal_sigset() -> Result<libc::sigset_t, String> {
-    // SAFETY: sigset_t manipulation only.
+    terminal_sigset_with_ignores(false)
+}
+
+fn terminal_sigset_with_ignores(preserve_ignored: bool) -> Result<libc::sigset_t, String> {
+    // SAFETY: signal-set operations and a read-only disposition query.
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         if libc::sigemptyset(&mut set) != 0 {
             return Err("sigemptyset failed".to_string());
         }
         for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
+            if preserve_ignored {
+                let mut action = std::mem::zeroed::<libc::sigaction>();
+                if libc::sigaction(signal, std::ptr::null(), &mut action) != 0 {
+                    return Err(std::io::Error::last_os_error().to_string());
+                }
+                if action.sa_sigaction == libc::SIG_IGN {
+                    continue;
+                }
+            }
             if libc::sigaddset(&mut set, signal) != 0 {
                 return Err("sigaddset failed".to_string());
             }
         }
         Ok(set)
     }
+}
+
+// A normal exit or the deadline watchdog must not cut a signal sweep short.
+pub(crate) fn one_shot_exit() -> std::sync::MutexGuard<'static, ()> {
+    static EXIT: Mutex<()> = Mutex::new(());
+    EXIT.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+const EXIT_GRACE: Duration = Duration::from_secs(2);
+
+pub(crate) fn sweep_on_exit() {
+    let (failures, _gate) = chela_rpc::sweep_for_exit(EXIT_GRACE);
+    chela_policy::process_registry::report_sweep_failures(&failures);
+}
+
+fn one_shot_sigset() -> Result<libc::sigset_t, String> {
+    terminal_sigset_with_ignores(true)
+}
+
+fn one_shot_grace(subagent: bool) -> Duration {
+    Duration::from_secs(if subagent { 1 } else { 3 })
+}
+
+pub(crate) fn watch_one_shot(subagent: bool) -> Result<(), String> {
+    let set = one_shot_sigset()?;
+    // SAFETY: set was initialized above. Do not start a waiter for an empty set.
+    if ![libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT]
+        .into_iter()
+        .any(|sig| unsafe { libc::sigismember(&set, sig) == 1 })
+    {
+        return Ok(());
+    }
+    let mut old = std::mem::MaybeUninit::uninit();
+    // SAFETY: mask operations touch only the calling thread and local sets.
+    let rc = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, old.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(std::io::Error::from_raw_os_error(rc).to_string());
+    }
+    std::thread::Builder::new()
+        .name("chela-one-shot-signals".into())
+        .spawn(move || {
+            let mut sig = 0;
+            // SAFETY: sigwait reads the blocked set and writes one signal number.
+            while match unsafe { libc::sigwait(&set, &mut sig) } {
+                0 => false,
+                libc::EINTR => true,
+                _ => return,
+            } {}
+            let _exit = one_shot_exit();
+            let (failures, _spawn_gate) = chela_rpc::sweep_for_exit(one_shot_grace(subagent));
+            chela_policy::process_registry::report_sweep_failures(&failures);
+            // SAFETY: re-deliver the original signal to this thread with its default action.
+            unsafe {
+                let mut one = std::mem::zeroed();
+                libc::sigemptyset(&mut one);
+                libc::sigaddset(&mut one, sig);
+                libc::signal(sig, libc::SIG_DFL);
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &one, std::ptr::null_mut());
+                libc::raise(sig);
+                libc::_exit(128 + sig);
+            }
+        })
+        .map(drop)
+        .map_err(|error| {
+            // SAFETY: the successful mask change initialized `old`.
+            unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, old.as_ptr(), std::ptr::null_mut()) };
+            format!("cannot start the signal thread: {error}")
+        })
 }
 
 /// Process setup, run in `main`'s thread before any other thread exists:
@@ -516,7 +591,11 @@ fn flush_force_exit_notes() {
 /// sequence is too (chela#1438, chela#1444 I1). Separate so a test can run it for real.
 fn plain_force_exit_sequence() {
     plain_force_exit_sequence_with(
-        &chela_policy::process_registry::kill_all_failures,
+        &|| {
+            let (failures, gate) = chela_rpc::sweep_for_exit(EXIT_GRACE);
+            std::mem::forget(gate);
+            failures
+        },
         &crate::plain_input::restore_tty_forced,
     );
 }
@@ -529,16 +608,14 @@ fn plain_force_exit_sequence() {
 /// written by the caller), then here the renderer flush, the group sweep, the tty restore
 /// and last the sweep report. So on this path the signal line and the flush are waited on
 /// BEFORE the restore; what is promised is only that the restore never waits on the sweep
-/// report, and that no step is unbounded.
+/// report, and that no step is unbounded once in-flight spawns register.
 ///
 /// Worst case from the forced-exit decision to `_exit` (chela#60 M1), each step bounded:
 /// the signal line 200 ms, the renderer flush 200 ms plus one missed-flush line 200 ms (a
 /// stalled writer or a busy renderer; chela#80 item 11), the restore 600 ms (TTY_LOCK wait
 /// 100 + escape write 200 + TTY_LOCK wait 100 + ONE report line 200, which carries both
 /// the lock-less and the failed-apply report) and the sweep report 200 ms: 1.4 s in all,
-/// with a stalled stderr, a busy renderer, a contended TTY_LOCK and a failed tcsetattr
-/// together (a lock held throughout skips the second wait: 1.3 s). A stalled stderr with no queued
-/// notes costs 800 ms. The sweep itself sends signals only and does not wait. The forced
+/// plus up to 2.3 s for the sweep (TERM grace and the wait after SIGKILL). The forced
 /// `tcsetattr` runs under TTY_LOCK without a timeout: it never blocks (TCSANOW), an
 /// assumption inherited from chela#78.
 fn plain_force_exit_sequence_with(sweep: &dyn Fn() -> Vec<String>, restore: &dyn Fn()) {
@@ -671,7 +748,7 @@ fn plain_signal_loop_with(
     }
 }
 
-/// Runs `process_group::kill_all()` on every exit from `run_interactive` —
+/// Sweeps groups on every exit from `run_interactive`, giving sub-agents time to clean up.
 /// EOF, `/exit`, a stdin error, or an uncaught panic unwind (chela#832,
 /// AC-B5). Every `break` in the REPL loop falls through to the same return
 /// point, and a panic during a turn is already caught before it unwinds
@@ -681,7 +758,7 @@ pub(crate) struct ExitGuard;
 
 impl Drop for ExitGuard {
     fn drop(&mut self) {
-        chela_providers::process_group::kill_all();
+        sweep_on_exit();
     }
 }
 
@@ -766,6 +843,27 @@ fn report_watchdog_outcome(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_shot_signal_set_excludes_inherited_ignore() {
+        // SAFETY: restore both dispositions before asserting.
+        unsafe {
+            let term = libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            let hup = libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            let set = one_shot_sigset();
+            libc::signal(libc::SIGHUP, hup);
+            libc::signal(libc::SIGTERM, term);
+            let set = set.unwrap();
+            assert_eq!(libc::sigismember(&set, libc::SIGHUP), 0);
+            assert_eq!(libc::sigismember(&set, libc::SIGTERM), 1);
+        }
+    }
+
+    #[test]
+    fn one_shot_grace_is_shorter_for_subagents() {
+        assert_eq!(one_shot_grace(true), Duration::from_secs(1));
+        assert_eq!(one_shot_grace(false), Duration::from_secs(3));
+    }
+
     use super::*;
     use std::cell::Cell;
 
@@ -1259,11 +1357,10 @@ mod tests {
         // not refused (chela#1010).
         chela_policy::process_registry::reset_shutdown_for_tests();
         let group = group.expect("registered before the sweep");
-        drop(group);
-        let status = child.wait().expect("wait on SIGKILLed child");
+        let _ = child.wait();
         assert!(
-            !status.success(),
-            "ExitGuard::drop must kill_all() the tracked group, got status {status:?}"
+            chela_policy::process_registry::recorded_signals_for_tests(group.pgid())
+                .contains(&libc::SIGTERM)
         );
     }
 

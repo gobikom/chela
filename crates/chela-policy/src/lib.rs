@@ -250,12 +250,12 @@ pub mod process_registry {
         /// # Errors
         /// The errno of an undelivered signal (ESRCH counts as gone for the caller).
         fn sweep_term(&self) -> Result<(), i32>;
-        /// SIGKILL the group unless the leader is reaped. `Ok` when nothing was sent.
+        /// SIGKILL the group unless the leader is reaped (in which case return ESRCH).
         ///
         /// # Errors
         /// The errno of an undelivered signal.
         fn sweep_kill(&self) -> Result<(), i32>;
-        /// Whether the leader has been reaped (it is reaped here when it has exited).
+        /// Whether the group is gone; reap the leader only when no member lives.
         fn sweep_gone(&self) -> bool;
     }
 
@@ -285,14 +285,72 @@ pub mod process_registry {
     /// (and is killed by it) or sees the flag (and is killed by its own registration).
     struct Registry {
         groups: Vec<Entry>,
+        #[cfg(unix)]
+        refused: Vec<Result<i32, String>>,
+        #[cfg(unix)]
+        sweep_pending: bool,
         /// Windows: the job handle of each group (chela#1178 T4 PR-3), by leader pid.
         #[cfg(windows)]
         jobs: Vec<(i32, usize)>,
         shutting_down: bool,
     }
 
+    #[cfg(unix)]
+    impl Registry {
+        fn refuse_group(&mut self, pgid: i32, killed: Result<(), i32>) -> (io::Error, bool) {
+            let failure = killed.err().and_then(|errno| kill_failure(false, errno));
+            let stopped = failure.is_none();
+            let mut error = shutdown_refusal();
+            if self.sweep_pending {
+                self.refused.extend(killed.is_ok().then_some(Ok(pgid)));
+                self.refused
+                    .extend(failure.map(|why| Err(format!("group {pgid}: {why}"))));
+            } else if let Some(why) = failure {
+                error = io::Error::other(format!("{error}; {why}"));
+            }
+            (error, stopped)
+        }
+    }
+
+    /// Run a group spawn and its registration under this gate. An exit sweep
+    /// takes the same gate so it cannot leave before an in-flight spawn registers.
+    static SPAWN_GATE: Mutex<()> = Mutex::new(());
+
+    /// Hold the guard through spawn and registration, not through a wait for the child.
+    ///
+    /// # Errors
+    /// The process has already started shutting down.
+    pub fn begin_group_spawn() -> io::Result<MutexGuard<'static, ()>> {
+        if shutting_down() {
+            return Err(shutdown_refusal());
+        }
+        let guard = SPAWN_GATE.lock().unwrap_or_else(PoisonError::into_inner);
+        (!shutting_down())
+            .then_some(guard)
+            .ok_or_else(shutdown_refusal)
+    }
+
+    /// Publish shutdown, wait for in-flight spawns, and sweep. Hold the guard until exit.
+    #[must_use = "hold the spawn gate until exit"]
+    pub fn sweep_for_exit(grace: Duration) -> (Vec<String>, MutexGuard<'static, ()>) {
+        {
+            let mut registry = live();
+            registry.shutting_down = true;
+            #[cfg(unix)]
+            {
+                registry.sweep_pending = true;
+            }
+        }
+        let guard = SPAWN_GATE.lock().unwrap_or_else(PoisonError::into_inner);
+        (terminate_all(grace), guard)
+    }
+
     static LIVE: Mutex<Registry> = Mutex::new(Registry {
         groups: Vec::new(),
+        #[cfg(unix)]
+        refused: Vec::new(),
+        #[cfg(unix)]
+        sweep_pending: false,
         #[cfg(windows)]
         jobs: Vec::new(),
         shutting_down: false,
@@ -349,7 +407,13 @@ pub mod process_registry {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn reset_shutdown_for_tests() {
-        live().shutting_down = false;
+        let mut registry = live();
+        registry.shutting_down = false;
+        #[cfg(unix)]
+        {
+            registry.refused.clear();
+            registry.sweep_pending = false;
+        }
     }
 
     /// A live process group (`process_group(0)`, so pgid == leader pid),
@@ -402,19 +466,12 @@ pub mod process_registry {
         ) -> Result<Self, (io::Error, bool)> {
             let pgid = leader_pid as i32;
             let mut registry = live();
+            if pgid <= 1 {
+                return Err((io::ErrorKind::InvalidInput.into(), false));
+            }
             if registry.shutting_down {
-                // The leader was just spawned and is unreaped, so its pgid is pinned and a
-                // raw kill is safe here. A SIGKILL that failed for a reason other than "already gone" is said in the
-                // error (chela#1062), not dropped.
-                let failure = kill_failure(signal(pgid, libc::SIGKILL), last_errno());
-                let killed = failure.is_none();
-                return Err((
-                    match failure {
-                        Some(why) => io::Error::other(format!("{}; {why}", shutdown_refusal())),
-                        None => shutdown_refusal(),
-                    },
-                    killed,
-                ));
+                // The just-spawned leader still pins the group number.
+                return Err(registry.refuse_group(pgid, signal_group(pgid, libc::SIGKILL)));
             }
             registry.groups.push((pgid, owner));
             Ok(Self { pgid })
@@ -517,13 +574,16 @@ pub mod process_registry {
     ///
     /// # Errors
     /// Shutdown has begun; the message adds what could not be done to the leader.
-    pub fn track_std_child(child: &mut std::process::Child) -> io::Result<TrackedGroup> {
-        TrackedGroup::register(child.id(), None).map_err(
-            |(error, killed)| match reap_after_refusal(child, killed) {
-                Some(why) => io::Error::other(format!("{error}; {why}")),
-                None => error,
-            },
-        )
+    pub fn track_std_child(
+        child: &mut std::process::Child,
+        gate: MutexGuard<'static, ()>,
+    ) -> io::Result<TrackedGroup> {
+        let registered = TrackedGroup::register(child.id(), None);
+        drop(gate);
+        registered.map_err(|(error, killed)| match reap_after_refusal(child, killed) {
+            Some(why) => io::Error::other(format!("{error}; {why}")),
+            None => error,
+        })
     }
 
     /// `None` once the leader is reaped. `killed`: SIGKILL landed, so `wait` is bounded; else
@@ -568,6 +628,9 @@ pub mod process_registry {
     /// `kill(-pgid, signal)`; false when it was not delivered (errno says why).
     #[cfg(unix)]
     pub fn signal(pgid: i32, signal: libc::c_int) -> bool {
+        if pgid <= 1 {
+            return false;
+        }
         #[cfg(any(test, feature = "test-support"))]
         SIGNALS
             .lock()
@@ -578,7 +641,7 @@ pub mod process_registry {
     }
 
     #[cfg(unix)]
-    pub use crate::group_liveness::{group_state, GroupState};
+    pub use crate::group_liveness::{group_state, inspect_group, GroupState};
 
     /// chela#372: [`signal`] for a sweep: `Err(errno)` when undelivered, where an EPERM from a
     /// group [`group_state`] finds gone (macOS answers EPERM for a zombie-only group) is ESRCH.
@@ -662,6 +725,8 @@ pub mod process_registry {
             }
         }
         #[cfg(unix)]
+        failures.extend(registry.refused.drain(..).filter_map(Result::err));
+        #[cfg(unix)]
         for entry in &registry.groups {
             failures.extend(kill_entry(entry));
         }
@@ -674,6 +739,9 @@ pub mod process_registry {
     /// lock (registry, then owner).
     #[cfg(unix)]
     fn kill_entry((pgid, owner): &Entry) -> Option<String> {
+        if *pgid <= 1 {
+            return None;
+        }
         let delivered = match owner {
             None => signal_group(*pgid, libc::SIGKILL)
                 .map_or_else(|errno| (false, errno), |()| (true, 0)),
@@ -777,12 +845,14 @@ pub mod process_registry {
     pub fn terminate_all(grace: Duration) -> Vec<String> {
         #[cfg(unix)]
         {
-            let groups = {
+            let (groups, refused) = {
                 let mut registry = live();
                 registry.shutting_down = true;
-                swept_groups(&registry, None)
+                registry.sweep_pending = false;
+                let refused = std::mem::take(&mut registry.refused);
+                (swept_groups(&registry, None), refused)
             };
-            terminate_groups(&groups, grace)
+            terminate_groups(&groups, grace, refused)
         }
         #[cfg(not(unix))]
         {
@@ -816,6 +886,7 @@ pub mod process_registry {
     fn terminate_groups(
         groups: &[(i32, Option<Arc<dyn SweepTarget>>)],
         grace: Duration,
+        refused: Vec<Result<i32, String>>,
     ) -> Vec<String> {
         let owner_of = |pgid: i32| {
             groups
@@ -824,7 +895,27 @@ pub mod process_registry {
                 .and_then(|(_, owner)| owner.as_ref())
         };
         let pgids: Vec<i32> = groups.iter().map(|(pgid, _)| *pgid).collect();
-        term_then_kill(
+        let mut gone = |pgid| match owner_of(pgid) {
+            Some(owner) => owner.sweep_gone(),
+            None => {
+                let state = group_state(pgid);
+                seam("sweep-probed");
+                if state == GroupState::Gone {
+                    reap_leader_nohang(pgid);
+                }
+                state == GroupState::Gone
+            }
+        };
+        // Callers reap their refused leaders. Check these group numbers before they go stale.
+        let (mut pending, mut failures) = (Vec::new(), Vec::new());
+        for result in refused {
+            match result {
+                Ok(pgid) => pending.push(pgid),
+                Err(failure) => failures.push(failure),
+            }
+        }
+        wait_for_groups(&mut pending, |pgid| group_state(pgid) == GroupState::Gone);
+        let mut sweep = term_then_kill(
             &pgids,
             grace,
             &mut |pgid, sig| match owner_of(pgid) {
@@ -837,21 +928,26 @@ pub mod process_registry {
                     }
                 }),
             },
-            &mut |pgid| match owner_of(pgid) {
-                Some(owner) => owner.sweep_gone(),
-                None => {
-                    // Probe, then reap: "gone" says the leader has exited, so this reap (or
-                    // an earlier one) collected it. The other order can leave it a zombie.
-                    let state = group_state(pgid);
-                    seam("sweep-probed");
-                    reap_leader_nohang(pgid);
-                    state == GroupState::Gone
-                }
-            },
+            &mut gone,
             &mut Instant::now,
             &mut || std::thread::sleep(Duration::from_millis(20)),
-        )
-        .failures
+        );
+        wait_for_groups(&mut sweep.killed, gone);
+        failures.extend(sweep.failures);
+        failures
+    }
+
+    #[cfg(unix)]
+    fn wait_for_groups(pending: &mut Vec<i32>, mut gone: impl FnMut(i32) -> bool) {
+        // Delivery is not death. Let the kernel finish SIGKILL without signalling again.
+        let deadline = Instant::now() + Duration::from_millis(300);
+        loop {
+            pending.retain(|&pgid| !gone(pgid));
+            if pending.is_empty() || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Test support: [`terminate_all`]'s sweep for the one tracked group `pgid`, without
@@ -861,7 +957,7 @@ pub mod process_registry {
     #[must_use]
     pub fn terminate_group_for_tests(pgid: i32, grace: Duration) -> Vec<String> {
         let groups = swept_groups(&live(), Some(pgid));
-        terminate_groups(&groups, grace)
+        terminate_groups(&groups, grace, Vec::new())
     }
 
     /// Reaps the group leader `pgid` if it has exited (a zombie leader keeps `kill(-pgid, 0)`
@@ -1176,62 +1272,38 @@ pub mod process_registry {
             }
         }
 
-        /// `kill(pid, 0)` under a bound: the errno once `pid` no longer exists.
-        fn pid_gone_errno(pid: i32, bound: Duration) -> Option<i32> {
-            let start = Instant::now();
-            loop {
-                // SAFETY: probe only (signal 0), on a pid this test created.
-                if unsafe { libc::kill(pid, 0) } != 0 {
-                    return Some(last_errno());
-                }
-                if start.elapsed() >= bound {
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-
-        /// Reaps `child` within `bound` (polling, never blocking past it).
-        fn reap_within(
-            child: &mut std::process::Child,
-            bound: Duration,
-        ) -> std::process::ExitStatus {
-            let start = Instant::now();
-            loop {
-                if let Some(status) = child.try_wait().expect("try_wait") {
-                    return status;
-                }
-                assert!(start.elapsed() < bound, "the leader was not reaped");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-
         /// B10/B11 (chela#1156): a TERM-ignoring tree, grandchild included, is SIGKILLed.
         #[test]
         fn terminate_all_kills_a_term_ignoring_tree() {
             let _serial = serial();
             let _reset = ShutdownReset;
             let ready = ready_path();
-            let (mut child, grandchild) = spawn_ready(
+            let (mut child, _) = spawn_ready(
                 r#"trap "" TERM; sleep 30 & echo $! > "$READY.tmp"; mv "$READY.tmp" "$READY"; wait"#,
                 &ready,
             );
             let pgid = child.id() as i32;
             let group = TrackedGroup::new(child.id()).expect("registered");
-            let _failures = terminate_all(Duration::from_millis(300));
+            let failures = terminate_all(Duration::from_millis(300));
+            assert!(failures.is_empty(), "{failures:?}");
             assert!(shutting_down());
-            // The leader is this test's child: reap it, as the process exit that follows the
-            // real sweep would (Linux counts a zombie leader in kill(-pgid, 0)). Its status is
-            // SIGKILL, or 0 when macOS kills `sleep` first and `wait` returns before sh's own
-            // SIGKILL lands; either way the tree, which would otherwise run 30 s, is gone.
-            reap_within(&mut child, Duration::from_secs(5));
+            // Depending on when the kernel reports group liveness, the sweep may
+            // already have reaped the leader. Otherwise collect it here, bounded.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Err(e) if e.raw_os_error() == Some(libc::ECHILD) => break,
+                    Err(e) => panic!("try_wait: {e}"),
+                    Ok(None) => {
+                        assert!(Instant::now() < deadline, "the leader survived");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
             assert!(
                 group_gone_within(pgid, Duration::from_secs(5)),
-                "group {pgid} survived"
-            );
-            assert_eq!(
-                pid_gone_errno(grandchild, Duration::from_secs(5)),
-                Some(libc::ESRCH)
+                "the tree survived"
             );
             drop(group);
             let _ = std::fs::remove_file(ready);
@@ -1269,6 +1341,8 @@ pub mod process_registry {
             use std::os::unix::process::CommandExt as _;
             let _serial = serial();
             let _reset = ShutdownReset;
+            assert!(TrackedGroup::new(0).is_err());
+            assert!(!signal(0, 0));
             let _failures = terminate_all(Duration::from_millis(10));
             let mut child = std::process::Command::new("sleep")
                 .arg("30")
@@ -1278,11 +1352,92 @@ pub mod process_registry {
             let pgid = child.id() as i32;
             assert!(TrackedGroup::new(child.id()).is_err());
             assert!(!is_tracked_for_tests(pgid));
+            assert!(
+                live().refused.is_empty(),
+                "no sweep is waiting for this refusal"
+            );
             let status = child.wait().expect("reap");
             assert_eq!(
                 std::os::unix::process::ExitStatusExt::signal(&status),
                 Some(libc::SIGKILL)
             );
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn refusing_a_zombie_group_is_not_a_kill_failure() {
+            use std::os::unix::process::CommandExt as _;
+            let _serial = serial();
+            let _reset = ShutdownReset;
+            assert!(kill_all_failures().is_empty());
+            let mut child = std::process::Command::new("true")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            wait_zombie(child.id() as i32);
+            let Err((error, stopped)) = TrackedGroup::register(child.id(), None) else {
+                panic!("shutdown did not refuse registration");
+            };
+            assert!(child.wait().unwrap().success());
+            assert_eq!(error.to_string(), shutdown_refusal().to_string());
+            assert!(stopped);
+            assert!(live().refused.is_empty());
+        }
+
+        #[test]
+        fn refused_groups_are_drained_and_waited_for_before_other_groups() {
+            use std::io::Write as _;
+            struct CheckOrder(i32);
+            impl SweepTarget for CheckOrder {
+                fn sweep_term(&self) -> Result<(), i32> {
+                    assert_eq!(group_state(self.0), GroupState::Gone);
+                    Err(libc::ESRCH)
+                }
+                fn sweep_kill(&self) -> Result<(), i32> {
+                    unreachable!()
+                }
+                fn sweep_gone(&self) -> bool {
+                    unreachable!()
+                }
+            }
+
+            let _serial = serial();
+            let _reset = ShutdownReset;
+            let mut child = spawn_term_ignoring_reader();
+            let pgid = child.id() as i32;
+            let other: Arc<dyn SweepTarget> = Arc::new(CheckOrder(pgid));
+            let _group = TrackedGroup::with_owner(i32::MAX as u32, Arc::downgrade(&other)).unwrap();
+            {
+                let mut registry = live();
+                registry.shutting_down = true;
+                registry.sweep_pending = true;
+                // Simulate delivery without instant death, and a separate failed kill.
+                assert!(registry.refuse_group(pgid, Ok(())).1);
+                let (error, stopped) = registry.refuse_group(pgid, Err(libc::EPERM));
+                assert!(!stopped);
+                assert_eq!(error.to_string(), shutdown_refusal().to_string());
+            }
+            let mut stdin = child.stdin.take().unwrap();
+            let exit = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                stdin.write_all(b"go\n").unwrap();
+                child.wait().unwrap()
+            });
+            let failures = terminate_all(Duration::ZERO);
+            assert!(exit.join().unwrap().success());
+            assert_eq!(
+                failures,
+                [format!(
+                    "group {pgid}: {}",
+                    kill_failure(false, libc::EPERM).unwrap()
+                )]
+            );
+            let mut registry = live();
+            assert!(!registry.sweep_pending);
+            assert!(registry.refused.is_empty());
+            let (error, _) = registry.refuse_group(pgid, Err(libc::EPERM));
+            assert!(error.to_string().contains("SIGKILL"));
+            assert!(registry.refused.is_empty());
         }
 
         /// chela#1212: an installed seam hook sees each point; cleared, nothing runs.
@@ -1335,7 +1490,8 @@ pub mod process_registry {
                 .spawn()
                 .expect("spawn");
             let pgid = child.id() as i32;
-            let group = track_std_child(&mut child).expect("registered");
+            let group =
+                track_std_child(&mut child, begin_group_spawn().unwrap()).expect("registered");
             assert!(is_tracked_for_tests(pgid));
             drop(group);
             assert!(!is_tracked_for_tests(pgid));
@@ -1532,6 +1688,58 @@ pub mod process_registry {
             let _ = child.wait();
             assert!(failures.is_empty(), "{failures:?}");
             assert!(reaped, "the sweep left its own zombie leader {pgid}");
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[test]
+        fn sweep_keeps_unowned_leader_unreaped_while_a_member_lives() {
+            use std::os::unix::process::CommandExt as _;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let _serial = serial();
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", "trap '' TERM; sleep 30 & exit 0"])
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let pgid = pid as i32;
+            let _group = TrackedGroup::new(pid).unwrap();
+            wait_zombie(pgid);
+            assert_eq!(group_state(pgid), GroupState::Live);
+            let polls = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&polls);
+            let thread = std::thread::current().id();
+            set_seam_for_tests(Some(Box::new(move |point| {
+                if point == "sweep-probed"
+                    && std::thread::current().id() == thread
+                    && group_state(pgid) == GroupState::Live
+                {
+                    // SAFETY: inspect our child's wait status without consuming it.
+                    let rc = unsafe {
+                        let mut info: libc::siginfo_t = std::mem::zeroed();
+                        libc::waitid(
+                            libc::P_PID,
+                            pid as libc::id_t,
+                            &mut info,
+                            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                        )
+                    };
+                    if rc == 0 {
+                        seen.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            })));
+            let failures = terminate_group_for_tests(pgid, Duration::from_millis(60));
+            set_seam_for_tests(None);
+            let reaped = already_reaped(pgid);
+            let _ = child.wait();
+            assert!(failures.is_empty(), "{failures:?}");
+            assert!(
+                polls.load(Ordering::Relaxed) >= 2,
+                "leader reaped while its member lived"
+            );
+            assert!(reaped);
+            assert_eq!(group_state(pgid), GroupState::Gone);
         }
 
         /// chela#372: a leader that is a zombie before the sweep's first signal is reaped too
