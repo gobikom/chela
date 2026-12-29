@@ -33,12 +33,80 @@ const RESCUE_MIN_CHARS: usize = 1024;
 /// Chars of a tool result carried into the summarisation prompt.
 const SUMMARY_RESULT_PREVIEW: usize = 500;
 
-/// Estimated tokens of one image (chela#10). The wire sends no pixel size to measure, so this
-/// is the most Anthropic bills for one: 4,784 visual tokens, the high-resolution tier of
-/// Claude 4.7 and later (platform.claude.com/docs/en/build-with-claude/vision, "Resolution
-/// and token cost"). The standard tier stops near 1,600 and OpenAI's `gpt-4o` tiles near
-/// 1,445; some OpenAI models can bill more (`gpt-5.5` at `original` detail up to 12,000).
+/// Default per-image estimate: the high-resolution tier of Claude 4.7 and later.
 pub const IMAGE_ESTIMATE_TOKENS: usize = 4_784;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ImageEstimate {
+    pub tokens: usize,
+    pub limit: usize,
+}
+
+pub const DEFAULT_IMAGE_ESTIMATE: ImageEstimate = ImageEstimate {
+    tokens: IMAGE_ESTIMATE_TOKENS,
+    limit: MAX_ESTIMATED_IMAGES,
+};
+
+impl ImageEstimate {
+    pub fn estimate(self, messages: &[ConversationMessage]) -> usize {
+        messages
+            .iter()
+            .map(image_count)
+            .sum::<usize>()
+            .min(self.limit)
+            * self.tokens
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct EstimateOptions {
+    pub echo_reasoning: bool,
+    pub image: ImageEstimate,
+}
+
+impl EstimateOptions {
+    pub fn parts(self, messages: &[ConversationMessage]) -> (usize, usize) {
+        (
+            estimate_text_tokens(messages, self.echo_reasoning),
+            self.image.estimate(messages),
+        )
+    }
+
+    pub fn estimate(self, messages: &[ConversationMessage]) -> usize {
+        let (text, image) = self.parts(messages);
+        text + image
+    }
+
+    pub const fn standard(echo_reasoning: bool) -> Self {
+        Self {
+            echo_reasoning,
+            image: DEFAULT_IMAGE_ESTIMATE,
+        }
+    }
+}
+
+pub const MAX_ESTIMATE_RATIO: f64 = 4.0;
+
+#[derive(Clone, Copy)]
+pub struct CompactionTarget {
+    raw: usize,
+    ratio: f64,
+}
+
+impl CompactionTarget {
+    pub fn new(raw: usize, ratio: f64) -> Self {
+        Self {
+            raw,
+            ratio: ratio.clamp(1.0, MAX_ESTIMATE_RATIO),
+        }
+    }
+
+    /// Reserve the image cost, then convert the remaining budget to text-estimate units.
+    pub fn for_images(self, images: usize) -> usize {
+        let fixed = images.min(self.raw);
+        fixed + ((self.raw - fixed) as f64 / self.ratio) as usize
+    }
+}
 
 /// Only the newest images are sent, so only this many are counted. Equals
 /// `chela_providers::types::MAX_REQUEST_IMAGES`.
@@ -58,6 +126,9 @@ pub const IMAGE_DROPPED_NOTE: &str = "[chela: an image of this result was droppe
 /// something the user actually said.
 pub const SUMMARY_PREFIX: &str = "[Conversation summary — earlier messages were compacted]";
 
+pub const FALLBACK_NOTICE: &str = "[Compaction ran without a summary. Earlier messages may have \
+been dropped or truncated — treat anything you cannot see as unknown rather than as done.]";
+
 /// Index of the first message whose reasoning goes back on the wire: the one after the last
 /// user prompt (the current tool loop; `MessageOrigin::Injected` messages do not count, chela#1288
 /// F2; the compaction summary stays a prompt). Earlier turns send `""`. No user prompt: all echo.
@@ -73,6 +144,11 @@ pub fn echoed_reasoning_start(messages: &[ConversationMessage]) -> usize {
 /// are not in `plain_text` (never shown or searched) but are sent back by an echoing provider.
 #[must_use]
 pub fn estimate_message_tokens(message: &ConversationMessage, count_reasoning: bool) -> usize {
+    estimate_message_text_tokens(message, count_reasoning)
+        + image_count(message) * IMAGE_ESTIMATE_TOKENS
+}
+
+fn estimate_message_text_tokens(message: &ConversationMessage, count_reasoning: bool) -> usize {
     let reasoning: usize = message
         .blocks
         .iter()
@@ -83,7 +159,6 @@ pub fn estimate_message_tokens(message: &ConversationMessage, count_reasoning: b
         .sum();
     (message.plain_text().chars().count() + reasoning) / CHARS_PER_TOKEN
         + 1
-        + image_count(message) * IMAGE_ESTIMATE_TOKENS
         + bridge_call_tokens(&message.bridge_tools)
 }
 
@@ -159,32 +234,42 @@ pub(crate) fn cap_session_images(messages: &mut [ConversationMessage]) {
 /// reasoning, so the current loop's `Reasoning` blocks count (older turns send `""`).
 #[must_use]
 pub fn estimate_messages_tokens(messages: &[ConversationMessage], echo_reasoning: bool) -> usize {
+    EstimateOptions::standard(echo_reasoning).estimate(messages)
+}
+
+fn estimate_text_tokens(messages: &[ConversationMessage], echo_reasoning: bool) -> usize {
     let from = if echo_reasoning {
         echoed_reasoning_start(messages)
     } else {
         messages.len()
     };
-    let total: usize = messages
+    messages
         .iter()
         .enumerate()
-        .map(|(i, m)| estimate_message_tokens(m, i >= from))
-        .sum();
-    let images: usize = messages.iter().map(image_count).sum();
-    total - images.saturating_sub(MAX_ESTIMATED_IMAGES) * IMAGE_ESTIMATE_TOKENS
+        .map(|(i, m)| estimate_message_text_tokens(m, i >= from))
+        .sum()
 }
 
-/// While `messages` is over budget, drop old images, keeping the newest one: each already has
-/// its placeholder in text, so this costs less than dropping a message.
-fn shed_images(messages: &mut [ConversationMessage], budget_tokens: usize, echo_reasoning: bool) {
+fn shed_images(
+    messages: &mut [ConversationMessage],
+    target: CompactionTarget,
+    options: EstimateOptions,
+) {
     loop {
         let images: usize = messages.iter().map(image_count).sum();
-        let estimate = estimate_messages_tokens(messages, echo_reasoning);
-        if images <= 1 || estimate <= budget_tokens {
+        if images <= 1 {
             return;
         }
-        let uncounted = images.saturating_sub(MAX_ESTIMATED_IMAGES);
-        let excess = (estimate - budget_tokens).div_ceil(IMAGE_ESTIMATE_TOKENS);
-        drop_oldest_images(messages, (uncounted + excess).min(images - 1));
+        let text = estimate_text_tokens(messages, options.echo_reasoning);
+        let text = (text as f64 * target.ratio).ceil() as usize;
+        let available = target.raw.saturating_sub(text);
+        let fits = available
+            .checked_div(options.image.tokens)
+            .unwrap_or(usize::MAX);
+        if images.min(options.image.limit) <= fits {
+            return;
+        }
+        drop_oldest_images(messages, (images - fits).min(images - 1));
     }
 }
 
@@ -214,19 +299,36 @@ pub fn compact(
     keep_recent: usize,
     echo_reasoning: bool,
 ) -> Vec<ConversationMessage> {
+    compact_to(
+        messages,
+        CompactionTarget::new(budget_tokens, 1.0),
+        keep_recent,
+        EstimateOptions::standard(echo_reasoning),
+    )
+}
+
+#[must_use]
+pub fn compact_to(
+    messages: &[ConversationMessage],
+    target: CompactionTarget,
+    keep_recent: usize,
+    options: EstimateOptions,
+) -> Vec<ConversationMessage> {
     if messages.is_empty() {
         return Vec::new();
     }
+    let over_budget = |messages: &[ConversationMessage]| {
+        let (text, images) = options.parts(messages);
+        text + images > target.for_images(images)
+    };
     let mut owned = messages.to_vec();
-    shed_images(&mut owned, budget_tokens, echo_reasoning);
+    shed_images(&mut owned, target, options);
     let messages = owned.as_slice();
     let floor = keep_recent.max(1).min(messages.len());
     let last_droppable = messages.len() - floor;
 
     let mut start = 0;
-    while start < last_droppable
-        && estimate_messages_tokens(&messages[start..], echo_reasoning) > budget_tokens
-    {
+    while start < last_droppable && over_budget(&messages[start..]) {
         start += 1;
     }
     let mut result = messages[first_paired_index(messages, start)..].to_vec();
@@ -240,14 +342,15 @@ pub fn compact(
     // `RESCUE_MIN_CHARS` at minimum, and there may be several blocks in several
     // messages. Whether it fits is the caller's verdict to make, and the caller
     // reporting "still over" is how exhaustion becomes reachable at all.
-    if estimate_messages_tokens(&result, echo_reasoning) > budget_tokens {
+    if over_budget(&result) {
+        let budget_tokens = target.for_images(options.image.estimate(&result));
         for message in &mut result {
             truncate_oversized_message(message, budget_tokens);
         }
     }
     // Held images must never be what reports exhaustion: an image is not scaled down
     // like the target is for dense text. A budget of 0 (unknown window) exhausts nothing.
-    if budget_tokens > 0 && estimate_messages_tokens(&result, echo_reasoning) > budget_tokens {
+    if target.raw > 0 && over_budget(&result) {
         drop_oldest_images(&mut result, usize::MAX);
     }
     result

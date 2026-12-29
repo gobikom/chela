@@ -4716,6 +4716,14 @@ fn block_on_interruptible<T>(
 }
 
 impl ApiClient for AnthropicRuntimeClient {
+    fn image_estimate(&self) -> chela_context::compaction::ImageEstimate {
+        chela_providers::types::image_estimate(
+            chela_providers::ProviderKind::Anthropic,
+            self.model
+                .strip_prefix(chela_providers::CHELA_MODEL_PREFIX)
+                .unwrap_or(&self.model),
+        )
+    }
     fn set_send_guard(
         &mut self,
         guard: Option<std::sync::Arc<dyn chela_context::paid_budget::SendGuard>>,
@@ -6017,6 +6025,14 @@ impl ApiClient for OpenAIRuntimeClient {
         self.thinking_enabled()
     }
 
+    fn image_estimate(&self) -> chela_context::compaction::ImageEstimate {
+        let kind = chela_providers::ProviderKind::detect(&self.model);
+        chela_providers::types::image_estimate(
+            kind,
+            kind.wire_model(&self.model.replace("[1m]", "")),
+        )
+    }
+
     fn flat_rate(&self) -> bool {
         self.client
             .is_flat_rate(chela_providers::ProviderKind::detect(&self.model))
@@ -6311,6 +6327,12 @@ fn file_auth_reload_error(error: chela_providers::ApiError, which: &str) -> Runt
 }
 
 impl ApiClient for ChatGptCodexRuntimeClient {
+    fn image_estimate(&self) -> chela_context::compaction::ImageEstimate {
+        chela_providers::types::image_estimate(
+            chela_providers::ProviderKind::detect(&self.model),
+            chela_providers::responses_api::wire_model(&self.model),
+        )
+    }
     fn set_attempt_deadline(&mut self, deadline: Option<std::time::Instant>) {
         self.client.attempt_deadline = deadline;
     }
@@ -10125,6 +10147,43 @@ mod tests {
         for model in ["opencode/glm-5.2", "gpt-5", "glm-5.2"] {
             assert_eq!(estimate(model), off, "{model} never echoes reasoning");
         }
+    }
+
+    #[test]
+    fn image_session_estimate_follows_the_active_model() {
+        use chela_context::session::{ImageMediaType, ToolImage};
+        use chela_kernel::compact::estimate_options;
+        use chela_providers::{fallback::FallbackApiClient, openai::OpenAIClient, Credential};
+        let client = |model| {
+            let api = OpenAIClient::new(Credential::new("test-key"));
+            let config = LoopConfig::default();
+            let tools = BTreeSet::new();
+            Box::new(
+                super::OpenAIRuntimeClient::new_from_client(api, model, config, tools).unwrap(),
+            )
+        };
+        let mut chain =
+            FallbackApiClient::new("openai".into(), client("gpt-5.2"), "gpt-5.2".into())
+                .add_model(client("gpt-5.5"), "gpt-5.5".into())
+                .add_provider(
+                    "deepseek".into(),
+                    client("deepseek-flash"),
+                    "deepseek-flash".into(),
+                );
+        let mut shot = ConversationMessage::tool_result("id", "shot", "shot", false);
+        let image = ToolImage::new(ImageMediaType::Png, "AAAA".into(), 3).unwrap();
+        shot.attach_tool_images(vec![image; 2]);
+        let mut session = chela_context::Session::new();
+        session.push(shot);
+        for (group, model, cost) in [(0, 0, 4_784), (0, 1, 12_000), (1, 0, 13)] {
+            chain.set_active(group, model).unwrap();
+            assert_eq!(
+                estimate_options(&chain).parts(&session.messages).1,
+                2 * cost
+            );
+        }
+        let boxed: Box<dyn chela_kernel::ApiClient> = Box::new(chain);
+        assert_eq!(estimate_options(&boxed).parts(&session.messages).1, 26);
     }
 
     /// chela#10: an MCP image joins its tool result for a vision model, a note otherwise.
