@@ -1133,13 +1133,8 @@ mod tests {
             .parse()
             .unwrap();
         let failures = terminate_group_for_tests(pgid, Duration::from_millis(500));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        // SAFETY: signal 0 probes the sleeper this test started.
-        while unsafe { libc::kill(descendant, 0) } == 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        // SAFETY: cleanup of the test's own sleeper, if the assertion below fails.
-        let survived = unsafe { libc::kill(descendant, 0) } == 0;
+        let survived = chela_policy::process_registry::group_state(pgid)
+            == chela_policy::process_registry::GroupState::Live;
         if survived {
             unsafe { libc::kill(descendant, libc::SIGKILL) };
         }

@@ -457,10 +457,21 @@ fn main() -> ProcessExitCode {
     // thread or runtime exists, and remove it from the process env so no grandchild (the
     // agent tool, an exec kind) inherits the parent's session-id file path.
     session_id_file_env_once();
-    let code = run_main();
+    let recovery = Recovery::default();
+    let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_main(&recovery)));
+    let code = match code {
+        Ok(code) => code,
+        #[cfg(unix)]
+        Err(_) if recovery.watching_signals.get() => ProcessExitCode::from(101),
+        Err(payload) => std::panic::resume_unwind(payload),
+    };
     // chela#1120: a credential warning no stream carried (a fallback candidate that never
     // ran, a failed login) still reaches the user before exit.
     chela_providers::codex_auth::flush_pending_warnings_to_stderr();
+    #[cfg(unix)]
+    if recovery.watching_signals.get() {
+        std::mem::forget(interactive_signals::one_shot_exit());
+    }
     code
 }
 
@@ -497,7 +508,7 @@ fn session_id_file_env_once() {
         SESSION_ID_FILE.get_or_init(|| take_session_id_file_env().map(std::path::PathBuf::from));
 }
 
-fn run_main() -> ProcessExitCode {
+fn run_main(recovery: &Recovery) -> ProcessExitCode {
     #[cfg(not(target_os = "macos"))]
     close_inherited_fds();
     #[cfg(target_os = "macos")]
@@ -508,17 +519,14 @@ fn run_main() -> ProcessExitCode {
         return exit(ExitCode::Internal);
     }
     let args = terminal_ux::launch_args();
-    let recovery = Recovery::default();
     lifetime::Lifetime::panic_boundary(
         || recovery.armed.get().map(|(life, format)| (life, *format)),
-        || run_cli(&args, &recovery),
+        || run_cli(&args, recovery),
         |life, format, end, detail| {
             stderr_line("panic", detail);
             let fallback = || fallback_one_shot_emitter(format);
             let emitter = recovery.emitter.get().cloned().unwrap_or_else(fallback);
             let code = finish_one_shot(life, &emitter, end, format, Some(detail), || ());
-            #[cfg(unix)]
-            std::mem::forget(interactive_signals::one_shot_exit());
             #[cfg(not(target_os = "linux"))]
             chela_providers::process_group::kill_all();
             exit(code)
@@ -531,17 +539,24 @@ fn run_main() -> ProcessExitCode {
 /// one-shot emitter is built.
 #[derive(Default)]
 struct Recovery {
+    #[cfg(unix)]
+    watching_signals: std::cell::Cell<bool>,
     armed: std::cell::OnceCell<(lifetime::Lifetime, OutputFormat)>,
     emitter: std::cell::OnceCell<StreamEmitter>,
 }
 
 /// Start the collector before the macOS parent watch or the proactive watchdog.
 #[cfg(unix)]
-fn prepare_one_shot_signals() -> Result<(), String> {
+fn prepare_one_shot_signals(recovery: &Recovery) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let parent = chela_tools::subagent::take_parent_pid()?;
     let subagent = std::env::var_os(chela_kernel::capability::SUBAGENT_ENV).is_some();
     interactive_signals::watch_one_shot(subagent)?;
+    recovery.watching_signals.set(true);
     #[cfg(target_os = "macos")]
-    chela_tools::subagent::watch_parent_from_env()?;
+    if let Some(parent) = parent {
+        chela_tools::subagent::watch_parent(parent)?;
+    }
     Ok(())
 }
 
@@ -552,7 +567,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
     let parsed = Cli::parse_with_arm(args, &mut requested_format, |wall, format| {
         arm_failed = true;
         #[cfg(unix)]
-        prepare_one_shot_signals()?;
+        prepare_one_shot_signals(recovery)?;
         let started = std::time::Instant::now();
         let home = chela_kernel::default_home().map_err(|e| e.to_string())?;
         let (agent, _) = chela_kernel::agent_config();
@@ -645,14 +660,12 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
         Ok(Cli::OneShot(options)) => {
             #[cfg(unix)]
             if recovery.armed.get().is_none() {
-                if let Err(message) = prepare_one_shot_signals() {
+                if let Err(message) = prepare_one_shot_signals(recovery) {
                     stderr_line("signal setup", &message);
                     return exit(ExitCode::Internal);
                 }
             }
             let code = run_one_shot_bounded(options, recovery);
-            #[cfg(unix)]
-            std::mem::forget(interactive_signals::one_shot_exit());
             // chela#1008: Linux takes a still-running background subagent down with
             // PR_SET_PDEATHSIG, macOS with the child's parent watch; also signal every
             // tracked group on the way out, so a normal exit does not wait on either.
@@ -19677,17 +19690,22 @@ mod tests {
             let start = prod.find(name).expect("fn exists");
             &prod[start..start + prod[start..].find("\n}\n").expect("fn end")]
         };
-        // chela#999 sync: main 1.49.1 split `main` into a wrapper (`run_main`, then the final
-        // warning flush) and `run_main`, which now holds the boundary.
-        assert!(fn_body("\nfn main() -> ProcessExitCode {").contains("run_main()"));
-        let main = fn_body("\nfn run_main() -> ProcessExitCode {");
+        let wrapper = fn_body("\nfn main() -> ProcessExitCode {");
+        assert!(wrapper.contains("run_main(&recovery)"));
+        assert!(
+            wrapper.find("flush_pending_warnings_to_stderr()").unwrap()
+                < wrapper.find("one_shot_exit()").unwrap()
+        );
+        assert_eq!(prod.matches("one_shot_exit()").count(), 1);
+        assert!(wrapper.contains("Err(_) if recovery.watching_signals.get()"));
+        let main = fn_body("\nfn run_main(");
         let call = main
             .find("lifetime::Lifetime::panic_boundary(")
             .expect("main calls the boundary");
         let open = call + main[call..].find('(').unwrap();
         let close = matching_delimiter(main.as_bytes(), open, b'(', b')').unwrap();
         let (inside, outside) = (&main[open..close], [&main[..call], &main[close..]].concat());
-        assert!(inside.contains("|| run_cli(&args, &recovery)"));
+        assert!(inside.contains("|| run_cli(&args, recovery)"));
         for needle in ["life", "recovery.", "parse_with_arm", "Cli::"] {
             assert!(
                 !outside.contains(needle),

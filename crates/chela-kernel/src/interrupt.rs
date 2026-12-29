@@ -49,8 +49,8 @@
 //! the token before each turn); operation sites only ever POLL it. Session
 //! mode and plain `--interactive` (chela#827 PR-A) both install it as the
 //! process-wide [`session_token`] so tools and providers reach it without a
-//! new trait method on every executor and client wrapper. A one-shot run
-//! (`-p`) installs no token, and no operation site changes behaviour there.
+//! new trait method on every executor and client wrapper. A one-shot (`-p`)
+//! uses a process-group sweep on terminal signals rather than turn cancellation.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};

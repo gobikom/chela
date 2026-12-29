@@ -2602,6 +2602,10 @@ mod tests {
         }
         // SAFETY: plain libc query.
         let parent_sid = unsafe { libc::getsid(0) };
+        assert!(include_str!("bash.rs").contains(concat!(
+            "let spawn = chela_policy::process_registry::begin_group_spawn()?;",
+            "\n    let mut child = command.spawn()?;"
+        )));
         let output = execute_bash(input(&format!(
             "python3 -c 'import os; print(os.getsid(0) == os.getpgid(0), os.getsid(0) != {parent_sid})'"
         )))

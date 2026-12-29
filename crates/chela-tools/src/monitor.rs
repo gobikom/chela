@@ -956,9 +956,8 @@ impl MonitorSupervisor {
         let pgid = child.id() as i32;
         // chela#1062: refused once shutdown has begun (the registration killed the group
         // and reaped the leader), so no monitor starts behind the exit sweep.
-        let group = chela_providers::process_group::track_std_child(&mut child)
+        let group = chela_providers::process_group::track_std_child(&mut child, spawn)
             .map_err(|e| format!("monitor_start refused: {e}"))?;
-        drop(spawn);
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();

@@ -2122,11 +2122,12 @@ impl SubagentContext {
                 child_log,
             });
         };
-        // chela#1010 + chela#999 sync: shutdown refuses the start. The one gate decision
-        // stands; this is a run failure with exactly one End note.
-        if chela_providers::process_group::shutting_down() {
+        let shutdown_refusal = || {
             end("error", None, None);
-            return self.refused_logged(format!("{}{charged}{refunded}", self.shutdown_error()));
+            self.refused_logged(format!("{}{charged}{refunded}", self.shutdown_error()))
+        };
+        if chela_providers::process_group::shutting_down() {
+            return shutdown_refusal();
         }
         let cancelled = || {
             self.launch_refusal(per_call).is_some()
@@ -2138,16 +2139,17 @@ impl SubagentContext {
                         .as_ref()
                         .is_some_and(|a| a.attendance.unattended()))
         };
+        chela_policy::process_registry::seam("subagent-before-gate");
         let spawn = match chela_policy::process_registry::begin_group_spawn() {
             Ok(spawn) => spawn,
-            Err(_) => return self.refused_logged(format!("{}{charged}", self.shutdown_error())),
+            Err(_) => return shutdown_refusal(),
         };
         let spawned = launch.spawn_with(req, |s| spawn_with_retry(s, cancelled));
-        // chela#149 A2 (D1): `child` holds the charged carve until this frame returns, after
-        // the wait, so a task reset while it runs keeps the carve reserved.
+        // chela#149 A2: keep the carve reserved through the wait, even across task resets.
         let child = match spawned {
             Ok(child) => child,
             Err(e) => {
+                drop(spawn);
                 end("error", None, None);
                 let stop = || match chela_providers::process_group::shutting_down() {
                     true => Some(self.shutdown_error().to_string()),
@@ -2859,26 +2861,23 @@ enum Wait {
 #[cfg(target_os = "macos")]
 pub const PARENT_PID_ENV: &str = "CHELA_SUBAGENT_PARENT_PID";
 
-/// chela#1008: the child half of the kernel's macOS `die_with_parent`. With [`PARENT_PID_ENV`]
-/// set, a kqueue `EVFILT_PROC`/`NOTE_EXIT` watch on that pid SIGKILLs this process's
-/// tracked groups and its own group when the parent exits; a parent already gone (or a
-/// watch that breaks) does the same. Call before any thread exists (it removes the var)
-/// and after the inherited-fd sweep (it keeps a kqueue fd).
-///
-/// # Errors
-/// The watch could not be armed: the caller must not run.
+/// Removes the parent-watch variable before any other thread starts.
 #[cfg(target_os = "macos")]
-pub fn watch_parent_from_env() -> Result<(), String> {
+pub fn take_parent_pid() -> Result<Option<libc::pid_t>, String> {
     let Some(raw) = std::env::var_os(PARENT_PID_ENV) else {
-        return Ok(());
+        return Ok(None);
     };
-    // A bash command or a nested subagent has a parent of its own.
     std::env::remove_var(PARENT_PID_ENV);
-    let parent = raw
-        .to_str()
+    raw.to_str()
         .and_then(|s| s.parse::<libc::pid_t>().ok())
         .filter(|pid| *pid > 1)
-        .ok_or_else(|| format!("{PARENT_PID_ENV} is not a process id: {raw:?}"))?;
+        .map(Some)
+        .ok_or_else(|| format!("{PARENT_PID_ENV} is not a process id: {raw:?}"))
+}
+
+/// chela#1008: arm the macOS parent-exit watch after fd cleanup and signal blocking.
+#[cfg(target_os = "macos")]
+pub fn watch_parent(parent: libc::pid_t) -> Result<(), String> {
     // SAFETY: kqueue takes no arguments.
     let kq = unsafe { libc::kqueue() };
     if kq < 0 {
@@ -7091,10 +7090,33 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
 
     #[test]
     fn a_failed_spawn_still_closes_the_audit_pair() {
+        isolated("a_failed_spawn_still_closes_the_audit_pair", || {
+            for shutdown in [false, true] {
+                failed_spawn_audit(shutdown);
+            }
+        });
+    }
+
+    fn failed_spawn_audit(shutdown: bool) {
+        use chela_context::paid_budget::{BudgetLedger, TaskGuard};
         let f = Fixture::new("nospawn", "exit 0");
         let seen: Arc<Mutex<Vec<SubagentNote>>> = Arc::default();
         let mut ctx = f.ctx();
-        ctx.chela_bin = f.dir.join("does-not-exist");
+        let guard = Arc::new(TaskGuard::new(
+            BudgetLedger::new(f.dir.join("budget.db"), 100),
+            None,
+            Some(100),
+        ));
+        ctx.ceiling = fixture_ceiling(&f.dir, |_| {}).with_budget(guard, 0.5).0;
+        if shutdown {
+            chela_policy::process_registry::set_seam_for_tests(Some(Box::new(|point| {
+                if point == "subagent-before-gate" {
+                    chela_providers::process_group::kill_all();
+                }
+            })));
+        } else {
+            ctx.chela_bin = f.dir.join("does-not-exist");
+        }
         let sink = Arc::clone(&seen);
         ctx.on_note = Some(Arc::new(move |n| {
             sink.lock().expect("lock").push(n);
@@ -7104,7 +7126,14 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
             .run_blocking("toolu_8", CALL)
             .expect_err("no spawn")
             .to_string();
-        assert!(error.contains("cannot start"), "{error}");
+        assert!(
+            error.contains(if shutdown {
+                "task budget carve 0.000050 refunded"
+            } else {
+                "cannot start"
+            }),
+            "{error}"
+        );
         let notes = seen.lock().expect("lock");
         assert!(
             matches!(notes.as_slice(), [SubagentNote::Decision { attempt_id, .. }, SubagentNote::Start { call_id: start, .. }, SubagentNote::End { call_id: end, status: "error", .. }] if attempt_id == "toolu_8" && start == attempt_id && end == attempt_id),

@@ -532,30 +532,35 @@ fn run_dispatch<K: ExecKind>(run: Run<K>) -> WorkerResult {
                 subagent::Progress::new(id.to_str()?, std::time::SystemTime::now()),
             ))
         });
-    let spawned = prepared.spawn_with(request, |spawner| {
-        subagent::spawn_with_retry(spawner, || cancel.is_cancelled() || shutdown())
-    });
-    let child = match spawned {
-        Ok(child) => {
-            let _ = dispatched.send(Ok(()));
-            child
-        }
+    let registry_shutdown = || shutdown() || chela_policy::process_registry::shutting_down();
+    let spawn = chela_policy::process_registry::begin_group_spawn();
+    let try_spawn = |spawner: &mut chela_kernel::capability::Spawner| {
+        subagent::spawn_with_retry(spawner, || cancel.is_cancelled() || registry_shutdown())
+    };
+    let child = match spawn
+        .as_ref()
+        .map_err(|_| SpawnError::Cancelled)
+        .and_then(|_| prepared.spawn_with(request, try_spawn))
+    {
+        Ok(child) => child,
         Err(error) => {
-            let message = spawn_failure(&error, || shutdown());
+            drop(spawn);
+            let message = spawn_failure(&error, registry_shutdown);
             let _ = dispatched.send(Err(message));
-            // Discarded: `dispatch` returns the spawn error and never stores this result.
             return synthetic_result(&job, WorkerStatus::Error, "spawn_failed", String::new());
         }
     };
-    drop(dispatched);
     let pid = child.id();
-    // chela#328, #59: from the spawn on, ONE owner signals and reaps the leader, and holds the
-    // launch's task-budget carve until the reap is confirmed (chela#145 item 8).
+    // One owner signals and reaps the leader and holds the task-budget carve until reap.
     let owner = ReapOwner::new(child);
     let mut guard = ReapGuard::new(&owner);
+    let tracked = TrackedGroup::with_owner(pid, ReapOwner::sweep_handle(&owner));
+    drop(spawn);
+    let _ = dispatched.send(Ok(()));
+    drop(dispatched);
     #[cfg(test)]
     chela_policy::process_registry::seam("exec-worker-spawned");
-    let ended = match TrackedGroup::with_owner(pid, ReapOwner::sweep_handle(&owner)) {
+    let ended = match tracked {
         Ok(group) => supervise(
             &owner, &job, &paths, &logs, &cancel, &progress, stall, events, group,
         ),
@@ -2092,6 +2097,8 @@ mod tests {
     /// its cause; only the retry's own cancel under shutdown is the shutdown refusal.
     #[test]
     fn an_os_interrupt_during_shutdown_keeps_its_cause() {
+        assert!(include_str!("worker_exec.rs")
+            .contains("let spawn = chela_policy::process_registry::begin_group_spawn();"));
         let refusal = chela_providers::process_group::shutdown_refusal().to_string();
         let eintr = SpawnError::Io(std::io::Error::from_raw_os_error(libc::EINTR));
         let text = spawn_failure(&eintr, || true);

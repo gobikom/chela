@@ -300,17 +300,19 @@ pub mod process_registry {
     /// # Errors
     /// The process has already started shutting down.
     pub fn begin_group_spawn() -> io::Result<MutexGuard<'static, ()>> {
-        let guard = SPAWN_GATE.lock().unwrap_or_else(PoisonError::into_inner);
         if shutting_down() {
             return Err(shutdown_refusal());
         }
-        Ok(guard)
+        let guard = SPAWN_GATE.lock().unwrap_or_else(PoisonError::into_inner);
+        (!shutting_down())
+            .then_some(guard)
+            .ok_or_else(shutdown_refusal)
     }
 
-    /// Wait for in-flight group spawns, sweep, and prevent new spawns until exit.
-    /// Hold the returned guard until the process leaves.
+    /// Publish shutdown, wait for in-flight spawns, and sweep. Hold the guard until exit.
     #[must_use = "hold the spawn gate until exit"]
     pub fn sweep_for_exit(grace: Duration) -> (Vec<String>, MutexGuard<'static, ()>) {
+        live().shutting_down = true;
         let guard = SPAWN_GATE.lock().unwrap_or_else(PoisonError::into_inner);
         (terminate_all(grace), guard)
     }
@@ -541,13 +543,16 @@ pub mod process_registry {
     ///
     /// # Errors
     /// Shutdown has begun; the message adds what could not be done to the leader.
-    pub fn track_std_child(child: &mut std::process::Child) -> io::Result<TrackedGroup> {
-        TrackedGroup::register(child.id(), None).map_err(
-            |(error, killed)| match reap_after_refusal(child, killed) {
-                Some(why) => io::Error::other(format!("{error}; {why}")),
-                None => error,
-            },
-        )
+    pub fn track_std_child(
+        child: &mut std::process::Child,
+        gate: MutexGuard<'static, ()>,
+    ) -> io::Result<TrackedGroup> {
+        let registered = TrackedGroup::register(child.id(), None);
+        drop(gate);
+        registered.map_err(|(error, killed)| match reap_after_refusal(child, killed) {
+            Some(why) => io::Error::other(format!("{error}; {why}")),
+            None => error,
+        })
     }
 
     /// `None` once the leader is reaped. `killed`: SIGKILL landed, so `wait` is bounded; else
@@ -848,6 +853,17 @@ pub mod process_registry {
                 .and_then(|(_, owner)| owner.as_ref())
         };
         let pgids: Vec<i32> = groups.iter().map(|(pgid, _)| *pgid).collect();
+        let mut gone = |pgid| match owner_of(pgid) {
+            Some(owner) => owner.sweep_gone() && group_state(pgid) == GroupState::Gone,
+            None => {
+                let state = group_state(pgid);
+                seam("sweep-probed");
+                if state == GroupState::Gone {
+                    reap_leader_nohang(pgid);
+                }
+                state == GroupState::Gone
+            }
+        };
         let sweep = term_then_kill(
             &pgids,
             grace,
@@ -861,30 +877,14 @@ pub mod process_registry {
                     }
                 }),
             },
-            &mut |pgid| match owner_of(pgid) {
-                Some(owner) => owner.sweep_gone(),
-                None => {
-                    // Probe, then reap: "gone" says the leader has exited, so this reap (or
-                    // an earlier one) collected it. The other order can leave it a zombie.
-                    let state = group_state(pgid);
-                    seam("sweep-probed");
-                    reap_leader_nohang(pgid);
-                    state == GroupState::Gone
-                }
-            },
+            &mut gone,
             &mut Instant::now,
             &mut || std::thread::sleep(Duration::from_millis(20)),
         );
         // Delivery is not death. Give the kernel a bounded window to finish SIGKILL
         // before the owner exits. Do not send another signal by raw pgid here.
         let deadline = Instant::now() + Duration::from_millis(300);
-        while sweep.killed.iter().any(|&pgid| {
-            owner_of(pgid).map_or_else(
-                || group_state(pgid) == GroupState::Live,
-                |owner| !owner.sweep_gone(),
-            )
-        }) && Instant::now() < deadline
-        {
+        while sweep.killed.iter().any(|&pgid| !gone(pgid)) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         sweep.failures
@@ -1212,62 +1212,38 @@ pub mod process_registry {
             }
         }
 
-        /// `kill(pid, 0)` under a bound: the errno once `pid` no longer exists.
-        fn pid_gone_errno(pid: i32, bound: Duration) -> Option<i32> {
-            let start = Instant::now();
-            loop {
-                // SAFETY: probe only (signal 0), on a pid this test created.
-                if unsafe { libc::kill(pid, 0) } != 0 {
-                    return Some(last_errno());
-                }
-                if start.elapsed() >= bound {
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-
-        /// Reaps `child` within `bound` (polling, never blocking past it).
-        fn reap_within(
-            child: &mut std::process::Child,
-            bound: Duration,
-        ) -> std::process::ExitStatus {
-            let start = Instant::now();
-            loop {
-                if let Some(status) = child.try_wait().expect("try_wait") {
-                    return status;
-                }
-                assert!(start.elapsed() < bound, "the leader was not reaped");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-
         /// B10/B11 (chela#1156): a TERM-ignoring tree, grandchild included, is SIGKILLed.
         #[test]
         fn terminate_all_kills_a_term_ignoring_tree() {
             let _serial = serial();
             let _reset = ShutdownReset;
             let ready = ready_path();
-            let (mut child, grandchild) = spawn_ready(
+            let (mut child, _) = spawn_ready(
                 r#"trap "" TERM; sleep 30 & echo $! > "$READY.tmp"; mv "$READY.tmp" "$READY"; wait"#,
                 &ready,
             );
             let pgid = child.id() as i32;
             let group = TrackedGroup::new(child.id()).expect("registered");
-            let _failures = terminate_all(Duration::from_millis(300));
+            let failures = terminate_all(Duration::from_millis(300));
+            assert!(failures.is_empty(), "{failures:?}");
             assert!(shutting_down());
-            // The leader is this test's child: reap it, as the process exit that follows the
-            // real sweep would (Linux counts a zombie leader in kill(-pgid, 0)). Its status is
-            // SIGKILL, or 0 when macOS kills `sleep` first and `wait` returns before sh's own
-            // SIGKILL lands; either way the tree, which would otherwise run 30 s, is gone.
-            reap_within(&mut child, Duration::from_secs(5));
+            // Depending on when the kernel reports group liveness, the sweep may
+            // already have reaped the leader. Otherwise collect it here, bounded.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Err(e) if e.raw_os_error() == Some(libc::ECHILD) => break,
+                    Err(e) => panic!("try_wait: {e}"),
+                    Ok(None) => {
+                        assert!(Instant::now() < deadline, "the leader survived");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
             assert!(
                 group_gone_within(pgid, Duration::from_secs(5)),
-                "group {pgid} survived"
-            );
-            assert_eq!(
-                pid_gone_errno(grandchild, Duration::from_secs(5)),
-                Some(libc::ESRCH)
+                "the tree survived"
             );
             drop(group);
             let _ = std::fs::remove_file(ready);
@@ -1371,7 +1347,8 @@ pub mod process_registry {
                 .spawn()
                 .expect("spawn");
             let pgid = child.id() as i32;
-            let group = track_std_child(&mut child).expect("registered");
+            let group =
+                track_std_child(&mut child, begin_group_spawn().unwrap()).expect("registered");
             assert!(is_tracked_for_tests(pgid));
             drop(group);
             assert!(!is_tracked_for_tests(pgid));

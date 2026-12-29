@@ -129,7 +129,7 @@ const DENIED_CHILD_ENV: [&str; 5] = [
     "CHELA_BIN",
     PARENT_PID_ENV,
 ];
-/// The pid a macOS child watches to die with its parent (chela-tools `watch_parent_from_env`).
+/// The pid a macOS child watches to die with its parent (chela-tools `watch_parent`).
 const PARENT_PID_ENV: &str = "CHELA_SUBAGENT_PARENT_PID";
 const DENIED_CHILD_ENV_PREFIX: &str = "CHELA_INNER_";
 
@@ -2270,7 +2270,7 @@ fn still_parent(ppid: libc::pid_t, parent: libc::pid_t) -> std::io::Result<()> {
 }
 
 /// macOS has no `PR_SET_PDEATHSIG`: the child watches this pid itself (chela-tools
-/// `watch_parent_from_env`, chela#1008). Only the kernel sets the key, and a foreign child
+/// `watch_parent`, chela#1008). Only the kernel sets the key, and a foreign child
 /// gets none (chela#43 P4-c3, #196 M2: it never sees a chela capability env).
 #[cfg(target_os = "macos")]
 fn die_with_parent(cmd: &mut Command, foreign: bool) -> Result<(), SpawnError> {

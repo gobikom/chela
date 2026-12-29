@@ -486,7 +486,15 @@ fn spawn_grouped_claude(
 ) -> io::Result<(tokio::process::Child, io::Result<Option<TrackedGroup>>)> {
     use chela_policy::process_registry::{begin_group_spawn, process_tree_supervision_supported};
     #[cfg(unix)]
-    cmd.process_group(0);
+    // SAFETY: setsid is async-signal-safe and gives the CLI no controlling terminal.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let _spawn = begin_group_spawn()?;
     let child = spawn_claude(process_tree_supervision_supported(), cmd)?;
     let registered = child.id().map(TrackedGroup::new).transpose();
@@ -2343,8 +2351,14 @@ mod tests {
         assert_eq!(super::CLAUDE_SPAWNS.with(std::cell::Cell::get), before);
         #[cfg(unix)]
         {
-            let mut child = super::spawn_claude(true, &mut cmd).expect("spawns");
-            let _ = child.wait().await;
+            cmd = tokio::process::Command::new("sleep");
+            cmd.arg("30");
+            let (mut child, group) = super::spawn_grouped_claude(&mut cmd).expect("spawns");
+            let pid = group.unwrap().unwrap().pgid();
+            // SAFETY: queries our live child.
+            let ids = unsafe { (libc::getsid(pid), libc::getpgid(pid)) };
+            child.kill().await.unwrap();
+            assert_eq!(ids, (pid, pid));
             assert_eq!(super::CLAUDE_SPAWNS.with(std::cell::Cell::get), before + 1);
         }
     }
