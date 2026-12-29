@@ -153,7 +153,8 @@ value keeps it on, with a warning at startup.
 
 In session events, a final assistant message, tool result, or paired error text can be
 replaced with one redaction marker when ordinary redaction would still show a registered
-value or vendor-prefix token split by hidden characters. The text error line keeps its prefix
+value or vendor-prefix token split by hidden characters, or when a long run of token characters
+with a hidden form touches a redaction marker (rules: `docs/events.md`). The text error line keeps its prefix
 and replaces only the message. Streaming previews keep ordinary redaction; use the final message
 as the transcript. Session approval text has the same check, but `/tasks` uses the same
 approval check as standalone `chela tasks`. Whole-text withholding is off when

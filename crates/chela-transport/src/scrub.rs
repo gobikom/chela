@@ -3830,11 +3830,10 @@ fn marker_split_shows(out: &str, known_label: &dyn Fn(&str) -> bool, hidden: &Re
             let bytes = view.as_bytes();
             let head = bytes.iter().take_while(|&&b| token(b)).count();
             let tail = bytes.iter().rev().take_while(|&&b| token(b)).count();
-            // A run has hidden bytes if its original extent exceeds its visible length.
-            if prev_end != 0 && head >= 8 && at.get(head).copied().unwrap_or(gap.len()) > head
-                || mark.is_some()
-                    && tail >= 8
-                    && gap.len() - at[..at.len() - tail].last().map_or(0, |i| i + 1) > tail
+            // From the marker to the far end of the run, hidden bytes make the original extent
+            // exceed the visible length. A form past that end (a color reset) splits nothing.
+            if prev_end != 0 && head >= 8 && at[head - 1] + 1 > head
+                || mark.is_some() && tail >= 8 && gap.len() - at[at.len() - tail] > tail
             {
                 return true;
             }
@@ -3851,7 +3850,8 @@ fn marker_split_shows(out: &str, known_label: &dyn Fn(&str) -> bool, hidden: &Re
 pub type FindKnown<'a> = &'a dyn Fn(&str, &[usize]) -> Vec<Span>;
 
 /// chela#601: Return `sink(text)` or withhold all of it if a split registered value or vendor
-/// token still shows, or if a run beside a mask has a hidden form and at least eight token characters.
+/// token still shows, if a run beside a recognized mask has at least eight token characters and
+/// a hidden form before its far end, or if a text with a split value holds a mask we did not write.
 #[must_use]
 pub fn withhold_split(
     text: &str,
@@ -6711,6 +6711,49 @@ mod tests {
             format!("A7-_\u{200b}b2-X{marker}"),
         ] {
             assert!(marker_split_shows(&text, &|_| false, &hidden));
+        }
+    }
+
+    #[test]
+    fn whole_text_ignores_hidden_forms_past_the_far_end_of_a_run() {
+        let hidden = Regex::new(HIDDEN).unwrap();
+        let marker = "[REDACTED:github-token]";
+        for form in ["\x1b[0m", "\\x1b[0m", "\u{200b}", "\\u200b"] {
+            for (lead, rest) in [("", ""), ("done ", " done")] {
+                let after = format!("{marker}CobaltOrchid{form}{rest}");
+                let before = format!("{lead}{form}CobaltOrchid{marker}");
+                for text in [after, before] {
+                    assert!(!marker_split_shows(&text, &|_| false, &hidden), "{text:?}");
+                }
+                let after = format!("{marker}{form}CobaltOrchid{rest}");
+                let before = format!("{lead}CobaltOrchid{form}{marker}");
+                let inside = format!("{marker}CobaltOrchi{form}d{form}{rest}");
+                let within = format!("{lead}{form}C{form}obaltOrchid{marker}");
+                for text in [after, before, inside, within] {
+                    assert!(marker_split_shows(&text, &|_| false, &hidden), "{text:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn whole_text_keeps_a_masked_split_value_beside_a_final_or_pem_label() {
+        let text = format!("ghp_K7\u{200b}{} done", "q9".repeat(17));
+        for (marker, kept) in [
+            ("[REDACTED:square-token]", true),
+            (PEM_NO_END_MARKER, true),
+            ("[REDACTED:never-written]", false),
+        ] {
+            let shown = format!("{marker} done");
+            let out = whole_text(|| {
+                withhold_split(&text, &|_| shown.clone(), &|_, _| vec![], &|_| false)
+            });
+            let want = if kept {
+                &*shown
+            } else {
+                "[REDACTED:unaligned]"
+            };
+            assert_eq!(out, want, "{marker}");
         }
     }
 

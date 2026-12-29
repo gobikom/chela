@@ -68,8 +68,9 @@ replace the final `message.text`, `tool_result.output`, or the paired error text
 `[REDACTED:unaligned]` (chela#601). The text error line keeps its `✗ [<code>] ` prefix and
 replaces only the message. A run touching a recognized redaction marker withholds the text
 if it contains only ASCII letters, digits, underscores, hyphens and hidden forms, with at
-least eight token characters and one hidden form. A `[REDACTED:…]` marker chela did not
-write beside a split value also withholds the text. An error can be withheld even if
+least eight token characters and one hidden form before the end farther from the marker. A
+`[REDACTED:…]` marker chela did not write, in a text that also holds a split value, withholds
+the text too. An error can be withheld even if
 shortening removed the credential.
 A withheld tool result is plain text, not the tool's usual JSON. The final `message` supersedes
 its `message_delta` previews, which keep their ordinary redaction. The same rule applies to
