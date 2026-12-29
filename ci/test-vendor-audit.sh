@@ -1140,6 +1140,75 @@ mv "$RB_TREE/$RB_A" "$RB_TREE/$RB_B"; rb_drop 'rb legacy'; printf '%s\n' "$RB_ON
 rb_case "a row that drops a file moved onto another one" "its file was only renamed: $RB_A is now $RB_B"
 rb_git mv "$RB_A" docs/rb-c.txt; printf '%s\n' "| 2026-01-02 | docs/rb-c.txt, $RB_B | rb change | rb why |" > "$RB_FRAG"
 rb_case "a row that names the new path of a renamed file" ok
+# #545 668-2: "gone" is what git says too: a file replaced by a directory, or renamed in letter case only
+# on a disk that folds case (there the old name still opens the file; elsewhere this is a plain rename).
+rm "$RB_FRAG" "$RB_TREE/$RB_A" "$RB_TREE/$RB_B"; rb_drop 'rb legacy'; mkdir "$RB_TREE/$RB_A"; echo d > "$RB_TREE/$RB_A/new.txt"
+rb_case "rows deleted with their files, one now a directory" ok
+rb_git mv "$RB_A" docs/rb-t; mkdir "$RB_TREE/$RB_A"; rb_git mv docs/rb-t "$RB_A/in.txt"
+rb_drop 'rb legacy'; printf '%s\n' "$RB_ONLY_B" > "$RB_FRAG"
+rb_case "a row that drops a file moved into a directory of its own name" "its file was only renamed: $RB_A is now $RB_A/in.txt"
+rb_git mv "$RB_A" docs/RB-A.txt; printf '%s\n' "| 2026-01-02 | docs/RB-A.txt, $RB_B | rb change | rb why |" > "$RB_FRAG"
+rb_case "a row that names the new letter case of its file" ok
+rb_git mv "$RB_A" docs/RB-A.txt; rb_drop 'rb legacy'; printf '%s\n' "$RB_ONLY_B" > "$RB_FRAG"
+rb_case "a row that drops a file renamed in letter case only" "its file was only renamed: $RB_A is now docs/RB-A.txt"
+rb_git mv "$RB_A" docs/rb-c.txt; printf '%s\n' "| 2026-01-02 | removed:$RB_A, $RB_B | rb change | rb why |" > "$RB_FRAG"
+rb_case "a renamed file written as removed: without its new path" "its file was only renamed: $RB_A is now docs/rb-c.txt"
+# The documented edits for a red that is not a lost record. A deleted file that git pairs with a
+# rewritten one: name both. A chain of renames: the row keeps the path that still exists.
+rm "$RB_TREE/$RB_A"; { seq 1 59; echo x; } > "$RB_TREE/$RB_B"; printf '%s\n' "| 2026-01-02 | removed:$RB_A, $RB_B | rb change | rb why |" > "$RB_FRAG"
+rb_case "a deleted file that git pairs with a rewritten one, both named" ok
+rb_git mv "$RB_B" docs/rb-c.txt; rb_git mv "$RB_A" "$RB_B"; printf '%s\n' "| 2026-01-02 | $RB_B, docs/rb-c.txt | rb change | rb why |" > "$RB_FRAG"
+rb_case "a chain of renames, the row naming what exists" ok
+# #545 668-3: a row in an HTML comment or a code fence is not part of the rendered log.
+RB_HID="a dated row inside a code fence or an HTML comment"
+rb_wrap() { # $1 = line above, $2 = line below, $3 = text of the row: PATCHES.md with the row wrapped
+  awk -v a="$1" -v b="$2" -v r="$3" 'index($0, r) { print a; print; print b; next } { print }' "$RB_TREE/PATCHES.md" > "$RB_TREE/P.new"
+  mv "$RB_TREE/P.new" "$RB_TREE/PATCHES.md"
+}
+rb_wrap '<!--' '-->' 'rb legacy';                    rb_case "a row in an HTML comment" "$RB_HID"
+rb_wrap 'x <!-- a --> <!-- b' 'c -->' 'rb legacy';   rb_case "a row in the second comment of a line" "$RB_HID"
+rb_wrap '```text' '```' 'rb legacy';                 rb_case "a row in a code fence" "$RB_HID"
+rb_wrap '  ~~~~' '~~~~' 'rb legacy';                 rb_case "a row in a tilde fence" "$RB_HID"
+printf '%s\n' '````' '```' '~~~~' '```` x' "$RB_OLD" '````' >> "$RB_TREE/PATCHES.md"
+rb_case "a row after lines that do not close its fence" "$RB_HID"
+printf '%s\n' '<!-- a -->' '```' '<!--' '```' '`<!-- b -->`' '```a``` b' '<!--' '```' '-->' "$RB_OLD" >> "$RB_TREE/PATCHES.md"
+rb_case "a row after closed comments and fences" ok
+# A directory token follows a rename of the directory as a file token follows its file.
+mkdir "$RB_TREE/docs/rb-dir"; seq 7000 7060 > "$RB_TREE/docs/rb-dir/one.txt"; seq 8000 8060 > "$RB_TREE/docs/rb-dir/two.txt"
+printf '%s\n' "| 2026-01-07 | docs/rb-dir | rb folder | rb why |" >> "$RB_TREE/PATCHES.md"
+rb_git add -f -A; rb_git commit -q -m dir; rb_git update-ref refs/remotes/origin/main HEAD; RB_DIR=$(rb_git rev-parse HEAD)
+rb_dir() { rb_git reset -q --hard "$RB_DIR"; }
+rb_git mv docs/rb-dir docs/rb-moved; rb_drop 'rb folder'
+rb_case "a row that drops a renamed directory" "its file was only renamed: docs/rb-dir is now docs/rb-moved ("
+rb_dir; rb_git mv docs/rb-dir docs/rb-moved; sed_i 's/docs\/rb-dir/docs\/rb-moved/' "$RB_TREE/PATCHES.md"
+rb_case "a row that names the new path of a renamed directory" ok
+rb_dir; rb_git mv docs/rb-dir docs/rb-moved;         rb_case "a row that keeps the old path of a renamed directory" ok
+rb_dir; rb_git mv docs/rb-dir/one.txt docs/other-name.txt; rb_git rm -q docs/rb-dir/two.txt; sed_i 's/docs\/rb-dir/docs\/other-name.txt/' "$RB_TREE/PATCHES.md"
+rb_case "a row that names the one file kept from a deleted directory" ok
+rb_dir; rb_git rm -q -r docs/rb-dir; rb_drop 'rb folder'
+rb_case "a row deleted with its directory" ok
+# #545 668-1: two changes crossed. The base names RB_A, which another change deleted: main is red, and
+# the one accepted edit is `removed:` with the same date, change and reason.
+rb_git rm -q "$RB_A"; rb_git commit -q -m crossed; rb_git update-ref refs/remotes/origin/main HEAD; RB_CROSS=$(rb_git rev-parse HEAD)
+rb_cross() { rb_git reset -q --hard "$RB_CROSS"; }
+RB_REMOVED="| 2026-01-02 | removed:$RB_A, $RB_B | rb change | rb why |"
+RB_WAY="its file was already gone (the one edit accepted is removed:$RB_A with"
+rb_case "a crossed main as it is" "file cell names '$RB_A', which does not exist (write removed:$RB_A"
+rb_cross; printf '%s\n' "$RB_REMOVED" > "$RB_FRAG"; rb_case "crossed: the path rewritten as removed:" ok
+rb_cross; printf '%s\n' "$RB_ONLY_B" > "$RB_FRAG";  rb_case "crossed: the path dropped" "$RB_WAY"
+rb_cross; rm "$RB_FRAG";                             rb_case "crossed: the row deleted" "$RB_WAY"
+rb_cross; printf '%s\n' "${RB_REMOVED/rb why/rb other}" > "$RB_FRAG"; rb_case "crossed: removed: with another why" "$RB_WAY"
+rb_cross; printf '%s\n' "${RB_REMOVED/01-02/01-01}" > "$RB_FRAG"; rb_case "crossed: removed: with another date" "$RB_WAY"
+rb_cross; printf '%s\n' "$RB_ONLY_B" > "$RB_FRAG"; seq 1 60 > "$RB_TREE/$RB_A"; printf '%s\n' "$RB_REMOVED" >> "$RB_TREE/PATCHES.md"
+rb_case "crossed: removed: while the file is back" "$RB_GONE, and this change does not remove its file: $RB_A"
+# One entry never stands in for two, whichever spelling each has.
+rb_cross; printf '%s\n' "$RB_REMOVED" >> "$RB_TREE/PATCHES.md"; rb_git add -f -A; rb_git commit -q -m both; rb_git update-ref refs/remotes/origin/main HEAD
+RB_BOTH=$(rb_git rev-parse HEAD)
+printf '%s\n' "$RB_ONLY_B" > "$RB_FRAG";             rb_case "crossed: the path dropped while an equal removed: entry stays" "$RB_WAY"
+rb_git reset -q --hard "$RB_BOTH"; rb_drop "removed:$RB_A"; printf '%s\n' "$RB_ONLY_B" >> "$RB_TREE/PATCHES.md"
+printf '%s\n' "$RB_ROW" > "$RB_FRAG"; seq 1 60 > "$RB_TREE/$RB_A"
+rb_case "a removed: entry dropped while an equal plain entry stays" "$RB_GONE, and this change does not remove its file: removed:$RB_A"
+rb_git update-ref refs/remotes/origin/main "$RB_BASE"
 # A base with rows whose file is not there: only a file that THIS change removes frees its row. The
 # last row names a file whose name git quotes, so a rename of it cannot be looked up.
 RB_Q='docs/rb"q.txt'; seq 200 260 > "$RB_TREE/$RB_Q"; cp "$RB_TREE/$RB_A" "$RB_TREE/docs/rb-0.txt"

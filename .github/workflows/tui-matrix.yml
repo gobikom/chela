@@ -38,6 +38,7 @@ on:
       - 'Cargo.lock'
       - 'ci/rust-toolchain.version'
       - 'ci/provision-toolchain.sh'
+      - 'ci/refuse-cargo-config.sh'
       - '.github/workflows/tui-matrix.yml'
   push:
     branches: [main]
@@ -48,6 +49,7 @@ on:
       - 'Cargo.lock'
       - 'ci/rust-toolchain.version'
       - 'ci/provision-toolchain.sh'
+      - 'ci/refuse-cargo-config.sh'
       - '.github/workflows/tui-matrix.yml'
   schedule:
     # Weekly, Sunday 03:00 BKK (UTC+7) (was daily; Actions-cost batch, นุด 2026-11-25: macOS
