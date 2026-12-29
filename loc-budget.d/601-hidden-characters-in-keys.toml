@@ -3,8 +3,8 @@
 # value or a vendor token found there would still show. What a parent joins and cleans again keeps
 # the old reading. The repository owner delegated the decision on this raise; these are the exact
 # measured numbers, with no slack. Measured with scripts/loc-gate.sh against origin/main:
-# chela-context 14363 to 14385, chela-transport 12480 to 12618, chela-kernel 23265 to 23277,
-# chela-providers 13597 to 13598, chela 30647 to 30667.
+# chela-context 14367 to 14389, chela-transport 12489 to 12627, chela-kernel 23279 to 23291,
+# chela-providers 13597 to 13598, chela 30699 to 30719.
 [budgets]
 chela-context = 22
 chela-transport = 138
