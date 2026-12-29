@@ -902,7 +902,10 @@ JSON
             let row = get(&db, task_id).unwrap().unwrap();
             let saved: WorkerResult =
                 serde_json::from_str(row.result_json.as_deref().unwrap()).unwrap();
-            let blocks = matches!(expected, WorkerStatus::Blocked | WorkerStatus::Completed);
+            let blocks = matches!(
+                expected,
+                WorkerStatus::Blocked | WorkerStatus::Completed | WorkerStatus::Stopped
+            );
             assert_eq!(
                 outcome,
                 if blocks {

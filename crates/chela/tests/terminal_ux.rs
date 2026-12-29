@@ -1696,6 +1696,7 @@ mod doctor {
         assert!(report["version"].is_string(), "{report}");
         assert_eq!(report["allow_set_model"], cfg!(unix), "{report}");
         assert_eq!(report["orchestrate_no_commands"], true, "{report}");
+        assert_eq!(report["orchestrate_sandbox"], true, "{report}");
         let channel = &report["approval_channel"];
         // Available without a reason, or unavailable with one. A test build is unsigned, so
         // macOS refuses it; Linux depends on the host's ptrace_scope.
