@@ -13347,6 +13347,32 @@ mod wire_tests {
     }
 
     #[test]
+    fn framed_queue_model_without_receipts_leaves_no_steer_counted() {
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        type_line(&mut app, "work", &mut out);
+        feed(&mut app, received(1, 1));
+        feed(&mut app, taken(1, "turn", 0));
+        for line in ["/model opus", "/steer hi"] {
+            type_line(&mut app, line, &mut out);
+        }
+        feed(
+            &mut app,
+            json!({"type": "input_received", "input_seq": 3, "disposition": "steer", "waiting": 1}),
+        );
+        feed(
+            &mut app,
+            json!({"type": "turn_end", "stop_reason": "end_turn", "cost_usd": 0.0}),
+        );
+        feed(
+            &mut app,
+            json!({"type": "model_switch_result", "id": "t2", "code": "switched"}),
+        );
+        assert_eq!(app.queue.waiting(), 0);
+        assert!(!app.queue.frames_busy());
+    }
+
+    #[test]
     fn framed_queue_refused_model_keeps_the_count_of_other_lines() {
         let (mut app, mut out) = starting();
         queue_start(&mut app);

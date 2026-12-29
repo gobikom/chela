@@ -274,6 +274,8 @@ impl InputQueue {
             InputFact::ModelDone(seq) => {
                 // Its receipts can be lost, then this is the first news of it.
                 if let Some(line) = self.frames.remove(&seq) {
+                    // It runs between turns, as at a take: no steer is left by then.
+                    self.frames.retain(|_, line| line.state != Steering);
                     self.no_longer_waits(line.state);
                     if !line.echoed {
                         echo(&mut rows, &line.text);
