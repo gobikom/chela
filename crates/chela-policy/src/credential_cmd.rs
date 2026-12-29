@@ -533,12 +533,22 @@ impl<'a> Lexer<'a> {
                 self.cur.herestrings.push(w.clone());
                 self.cur.stdin.push(w);
             }
-            Redir::Heredoc { strip } => self.pending.push(Heredoc {
-                cmd: self.cmds.len(),
-                delim: w,
-                strip,
-                quoted,
-            }),
+            Redir::Heredoc { strip } => {
+                let before_cr = w.trim_end_matches('\r').len();
+                // Main strips trailing CRs from the body line, not from quoted or escaped
+                // end words. It cannot close a heredoc if that end word still ends in a CR.
+                self.failed |= if let Some(&(at, _)) = bare.iter().find(|(_, ch)| *ch == '\r') {
+                    before_cr != at
+                } else {
+                    before_cr < w.len()
+                };
+                self.pending.push(Heredoc {
+                    cmd: self.cmds.len(),
+                    delim: w,
+                    strip,
+                    quoted,
+                });
+            }
         }
     }
 
@@ -648,10 +658,21 @@ impl<'a> Lexer<'a> {
                 self.shifts = end.unwrap_or(self.c.len());
             }
             match ch {
-                // chela#545: to the shell a carriage return is part of the end word.
+                // Main ends the word at an unquoted CR. Keep the CRLF case, but never
+                // let it absorb a suffix that Main would lex outside the end word.
                 '\r' if matches!(self.redir, Redir::Heredoc { .. }) => {
-                    self.push(ch);
-                    self.i += 1;
+                    if !self.in_word {
+                        return Err(LexError);
+                    }
+                    let start = self.i;
+                    while self.at(0) == Some('\r') {
+                        self.i += 1;
+                    }
+                    if !heredoc_boundary(self.c.get(past_joined(self.c, self.i))) {
+                        return Err(LexError);
+                    }
+                    self.bare.push((self.word.len(), ch));
+                    self.word.extend(&self.c[start..self.i]);
                 }
                 ' ' | '\t' | '\r' => {
                     self.finish_word();
@@ -1294,6 +1315,51 @@ fn input_path(word: &str) -> bool {
         }
 }
 
+/// `<<` end words use the same unquoted boundaries in both readers.
+fn heredoc_boundary(ch: Option<&char>) -> bool {
+    ch.is_none_or(|ch| " \t\n;|&<>()".contains(*ch))
+}
+
+/// Quote removal for the far lookahead. The lexer also checks substitutions and other
+/// ambiguous syntax; when this scan cannot model a form, it must not guess a closing line.
+fn heredoc_end_word(c: &[char], mut k: usize) -> Option<(Vec<char>, usize)> {
+    loop {
+        k = past_joined(c, k);
+        if !matches!(c.get(k), Some(' ' | '\t')) {
+            break;
+        }
+        k += 1;
+    }
+    let start = k;
+    let mut end = Vec::new();
+    let mut quote = None;
+    loop {
+        let ch = c.get(k);
+        if quote.is_none() && heredoc_boundary(ch) {
+            return (k > start).then_some((end, k));
+        }
+        match (*ch?, quote) {
+            (ch, Some(q)) if ch == q => quote = None,
+            (ch @ ('\'' | '"'), None) => quote = Some(ch),
+            ('\\', None | Some('"')) => {
+                let next = *c.get(k + 1)?;
+                if quote.is_none() || "\\\"$`\n".contains(next) {
+                    k += 1;
+                    if next != '\n' {
+                        end.push(next);
+                    }
+                } else {
+                    end.push('\\');
+                }
+            }
+            ('#', None) if k == start => return None,
+            ('$' | '`', None | Some('"')) => return None,
+            (ch, _) => end.push(ch),
+        }
+        k += 1;
+    }
+}
+
 /// Index of the `close` for the `open` just before `from`; quotes and nested pairs count, and
 /// with `whole` any `$(..)` and `${..}` too (at worst the answer is then too far on).
 /// Nested `$(` recursion is capped at `MAX_DEPTH`: past it there is no answer (unparsable).
@@ -1304,18 +1370,42 @@ fn matching(c: &[char], from: usize, pair: (char, char), whole: bool, nest: u8) 
     let mut depth = 1usize;
     let mut k = from;
     let mut docs = Vec::new();
+    let mut word_start = true;
     while k < c.len() {
-        match c[k] {
+        let ch = c[k];
+        match ch {
+            '#' if word_start && pair == ('(', ')') && whole && fifth_reading() => {
+                // Only change the far reading when a comment could arm a heredoc. Otherwise
+                // keep the existing interpretation of any quote or closing parenthesis in it.
+                let len = c[k..].iter().take_while(|&&ch| ch != '\n').count();
+                spend(len + 1).ok()?;
+                if c[k..k + len].windows(2).any(|s| s == ['<', '<']) {
+                    k += len;
+                    continue;
+                }
+            }
             '<' if whole && c.get(k + 1) == Some(&'<') && fifth_reading() => {
                 let next = c.get(k + 2);
-                let tabs = next == Some(&'-');
-                // `<<<` starts no text.
-                if next != Some(&'<') {
-                    docs.push((k + 2 + usize::from(tabs), tabs));
+                if next == Some(&'<') {
+                    k += 2;
+                } else {
+                    let tabs = next == Some(&'-');
+                    let word = k + 2 + usize::from(tabs);
+                    if let Some((end, after)) = heredoc_end_word(c, word) {
+                        docs.push((end, tabs));
+                        word_start = false;
+                        k = after;
+                        continue;
+                    }
+                    // An apparent operator that has no end word can be an arithmetic shift.
+                    k += 1;
                 }
-                k += 1;
             }
             '\n' if !docs.is_empty() => k = past_bodies(c, k, std::mem::take(&mut docs))?,
+            '\\' if c.get(k + 1) == Some(&'\n') => {
+                k += 2;
+                continue;
+            }
             '\\' => k += 1,
             '\'' => k = (k + 1..c.len()).find(|&j| c[j] == '\'')?,
             '"' => k = quoted_end(c, k + 1, '"', whole, nest)?,
@@ -1337,20 +1427,18 @@ fn matching(c: &[char], from: usize, pair: (char, char), whole: bool, nest: u8) 
             }
             _ => {}
         }
+        word_start = heredoc_boundary(Some(&ch));
         k += 1;
     }
     None
 }
 
 /// chela#545: past the text of heredocs that starts after the line end `c[k]`: the last index of
-/// their last line. `docs`: where their end words are, and whether tabs before it count not.
+/// their last line. `docs`: the end words and whether to strip tabs.
 /// `k` if an end is missing: then it was no heredoc.
-fn past_bodies(c: &[char], k: usize, docs: Vec<(usize, bool)>) -> Option<usize> {
+fn past_bodies(c: &[char], k: usize, docs: Vec<(Vec<char>, bool)>) -> Option<usize> {
     let mut at = k;
-    for (word, tabs) in docs {
-        let word = c[word..k].iter().skip_while(|c| matches!(c, ' ' | '\t'));
-        let end = word.take_while(|c| !" \t;|&<>()".contains(**c));
-        let end: Vec<&char> = end.filter(|c| !"'\"\\".contains(**c)).collect();
+    for (end, tabs) in docs {
         loop {
             let line = c.get(at + 1..).unwrap_or(&[]);
             if line.is_empty() {
@@ -1358,10 +1446,10 @@ fn past_bodies(c: &[char], k: usize, docs: Vec<(usize, bool)>) -> Option<usize> 
             }
             let len = line.iter().take_while(|c| **c != '\n').count();
             // Past the budget the check refuses, whatever is found.
-            spend(len).ok()?;
+            spend(len + 1).ok()?;
             at += len + 1;
             let mut text = line[..len].iter().skip_while(|c| tabs && **c == '\t');
-            if end.iter().all(|e| text.next() == Some(*e)) {
+            if end.iter().all(|e| text.next() == Some(e)) {
                 match text.next() {
                     None => break,
                     // `EOF)`: the `)` is code.
@@ -2092,7 +2180,7 @@ fn is_shell(base: &str) -> bool {
 
 /// A shell's script: `-c STRING`, a script file (unknown), or stdin (`None`, then read from `stdin`).
 fn shell_script(args: &[String]) -> Option<Option<&str>> {
-    let (c_flag, stdin_flag, i) = shell_options(args);
+    let (c_flag, stdin_flag, i) = shell_options(args, |_| {});
     if c_flag {
         // chela#435: `xargs sh -c` takes its script from stdin; alone it is an error.
         return Some(args.get(i).map(String::as_str));
@@ -2102,15 +2190,11 @@ fn shell_script(args: &[String]) -> Option<Option<&str>> {
 
 /// chela#545: whether a shell reads its stdin as a file: its script or a start file names it.
 /// What an option of another kind takes, and what comes after the script, are no files.
-fn reads_input(args: &[String]) -> bool {
-    let (c_flag, _, i) = shell_options(args);
-    let script = args.get(i).filter(|_| !c_flag);
-    let start = |w: &&[String]| matches!(w[0].as_str(), "--rcfile" | "--init-file");
-    let starts = args[..i.min(args.len())].windows(2).filter(start);
-    script
-        .into_iter()
-        .chain(starts.map(|w| &w[1]))
-        .any(|f| input_path(f))
+fn shell_files(args: &[String], mut file: impl FnMut(&str)) {
+    let (c_flag, stdin_flag, i) = shell_options(args, &mut file);
+    if let Some(script) = args.get(i).filter(|_| !c_flag && !stdin_flag) {
+        file(script);
+    }
 }
 
 /// chela#545: how many words the shell options `a` take: one for each `o` (`-euo pipefail`).
@@ -2120,7 +2204,7 @@ fn option_names(a: &str) -> usize {
 }
 
 /// A shell's options: `-c`, `-s`, and the index of its first operand.
-fn shell_options(args: &[String]) -> (bool, bool, usize) {
+fn shell_options(args: &[String], mut startup: impl FnMut(&str)) -> (bool, bool, usize) {
     let mut c_flag = false;
     let mut stdin_flag = false;
     let mut i = 0;
@@ -2128,7 +2212,13 @@ fn shell_options(args: &[String]) -> (bool, bool, usize) {
         i += 1;
         match a.as_str() {
             "--" => break,
-            "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file" => i += 1,
+            "--rcfile" | "--init-file" => {
+                if let Some(file) = args.get(i) {
+                    startup(file);
+                }
+                i += 1;
+            }
+            "-o" | "+o" | "-O" | "+O" => i += 1,
             _ if a.starts_with('-') && !a.starts_with("--") => {
                 c_flag |= a.contains('c');
                 stdin_flag |= a.contains('s');
@@ -2148,14 +2238,6 @@ fn shell_options(args: &[String]) -> (bool, bool, usize) {
 /// chela#435: what a shell reads as its script on stdin: heredocs and here-strings, the pipe,
 /// and a `< <(..)` nobody can read ahead of time (refused).
 fn stdin_script(cmd: &Cmd, depth: u8) -> Result<Option<&'static str>, LexError> {
-    // chela#545: `sh /dev/fd/3`: what an earlier `exec` opened there is not known.
-    let other_fd = |w: &String| {
-        let fd = w.rsplit_once("fd/").map_or("0", |(_, fd)| fd);
-        fd.bytes().all(|b| b.is_ascii_digit()) && fd.bytes().any(|b| b != b'0')
-    };
-    if cmd.stdin.is_empty() && cmd.words.iter().any(other_fd) {
-        return Err(LexError);
-    }
     for s in &cmd.stdin {
         if let Some(class) = scan(s, depth + 1)? {
             return Ok(Some(class));
@@ -4460,16 +4542,37 @@ fn classify(
     if matches!(base, "." | "source") && unseen(args.first()) {
         return Err(LexError);
     }
-    if is_shell(base) && shell_script(args).is_none() && unseen(args.get(shell_options(args).2)) {
+    if is_shell(base)
+        && shell_script(args).is_none()
+        && unseen(args.get(shell_options(args, |_| {}).2))
+    {
         return Err(LexError);
     }
-    // chela#545: `. /dev/stdin`, and the file a shell reads before its script.
-    let starts = |w: &String| {
-        assignment(w).is_some_and(|(n, v)| matches!(n, "ENV" | "BASH_ENV") && input_path(v))
+    // chela#545: the script and startup files can refer to the shell's own input.
+    let mut reads_input = false;
+    let mut other_fd = false;
+    let mut file = |path: &str| {
+        reads_input |= input_path(path);
+        if let Some((_, fd)) = path.rsplit_once("fd/") {
+            other_fd |= fd.bytes().all(|b| b.is_ascii_digit()) && fd.bytes().any(|b| b != b'0');
+        }
     };
-    if (matches!(base, "." | "source") && args.iter().take(2).any(|a| input_path(a)))
-        || (is_shell(base) && (reads_input(args) || cmd.words.iter().any(starts)))
-    {
+    if matches!(base, "." | "source") {
+        if let Some(script) = args.first() {
+            file(script);
+        }
+    } else if is_shell(base) {
+        shell_files(args, &mut file);
+        for (name, value) in env_words(&cmd.words)?.iter().filter_map(|w| assignment(w)) {
+            if matches!(name, "ENV" | "BASH_ENV") {
+                file(value);
+            }
+        }
+    }
+    if other_fd && cmd.stdin.is_empty() {
+        return Err(LexError);
+    }
+    if reads_input {
         if let Some(class) = stdin_script(cmd, depth)? {
             return Ok(Some(class));
         }
@@ -12371,6 +12474,75 @@ mod tests {
             "cat <<'E' >f\na\r\nb\r\nE\n",
             "cat <<E\na\nE\nls",
         ]);
+    }
+
+    #[test]
+    fn r545_ambiguous_carriage_returns_in_end_words() {
+        denied(
+            UNPARSABLE,
+            &[
+                "cat <<LEFT\rRIGHT\ntext\nLEFT\n'\nLEFT\rRIGHT\n",
+                "cat <<LEFT\r\\\nRIGHT\ntext\nLEFT\n'\nLEFT\rRIGHT\n",
+                "cat <<'E\r'\ntext\nE\r\n",
+                "cat <<E\\\r\ntext\nE\r\n",
+            ],
+        );
+        // A quoted or escaped interior CR is part of the word in both readers.
+        allowed(&["cat <<'E\rF'\ntext\nE\rF\n", "cat <<E\\\rF\ntext\nE\rF\n"]);
+    }
+
+    #[test]
+    fn r545_quoted_escaped_and_continued_end_words() {
+        for (word, end) in [
+            ("'COMMIT MESSAGE'", "COMMIT MESSAGE"),
+            ("-'COMMIT MESSAGE'", "\tCOMMIT MESSAGE"),
+            ("\"PR BODY\"", "PR BODY"),
+            ("'END;MESSAGE'", "END;MESSAGE"),
+            ("END\\ MESSAGE", "END MESSAGE"),
+            ("'END'\\\nMESSAGE", "ENDMESSAGE"),
+            ("\\\n'EOF'", "EOF"),
+            ("'E' # mention << another delimiter", "E"),
+        ] {
+            let text = format!("git commit -m \"$(cat <<{word}\ndocs: the ${{ form\n{end}\n)\"");
+            allowed(&[&text]);
+        }
+    }
+
+    #[test]
+    fn r545_shell_positionals_are_not_script_files() {
+        allowed(&[
+            "bash -s -- /dev/fd/3",
+            "sh -s -- build/output-fd/3",
+            "su -s /bin/sh demo /dev/fd/3",
+            "bash /dev/stdin /dev/fd/3",
+            "bash -s BASH_ENV=/dev/fd/3",
+        ]);
+        denied(
+            UNPARSABLE,
+            &[
+                "bash /dev/fd/3",
+                "bash --rcfile /dev/fd/3 -s -- x",
+                "BASH_ENV=/dev/fd/3 bash -s",
+                "env BASH_ENV=/dev/fd/3 bash -s",
+                "bash --rcfile /dev/fd/3 ./script.sh",
+            ],
+        );
+    }
+
+    #[test]
+    fn r545_blank_heredoc_lines_cost_work() {
+        let text: Vec<_> = "cat <<E\n\nE\n)".chars().collect();
+        READING.set((4, None));
+        WORK.set(MAX_WORK - 2 * WORK_STEP - 2);
+        assert_eq!(matching(&text, 0, ('(', ')'), true, 0), None);
+    }
+
+    #[test]
+    fn r545_leading_assignments_count_as_steps() {
+        let words = ["A=1".into(), "B=2".into(), "true".into()];
+        STEPS.set(0);
+        let _ = command_start(&words);
+        assert_eq!(STEPS.get(), 3);
     }
 
     /// chela#545 687-5: a `)` inside `${..}` does not end a quoted `$(..)` in most shells, and
