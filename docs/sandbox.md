@@ -143,7 +143,7 @@ chela --sandbox workspace-write --allow-tmux /tmp/tmux-$(id -u)/worker ...
 ## Session approval display
 
 A session approval action that cannot be displayed verbatim is refused, including when
-whole-text redaction withholds it because of a split credential. A withheld reason shows
+whole-text redaction withholds it because of a split registered value or vendor-prefix token. A withheld reason shows
 one marker in the display copy. This display check does not change confinement or the
 standalone `chela tasks` approval check. Whole-text withholding is off when
 `CHELA_SUBAGENT` is set.
