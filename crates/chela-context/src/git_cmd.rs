@@ -99,14 +99,6 @@ fn plain_git() -> Command {
     cmd
 }
 
-fn git_version() -> Option<(u32, u32)> {
-    static VERSION: OnceLock<Option<(u32, u32)>> = OnceLock::new();
-    *VERSION.get_or_init(|| {
-        let out = plain_git().arg("--version").output().ok()?;
-        parse_git_version(&String::from_utf8_lossy(&out.stdout))
-    })
-}
-
 fn parse_git_version(text: &str) -> Option<(u32, u32)> {
     let mut parts = text.trim().strip_prefix("git version ")?.split('.');
     let major = parts.next()?.parse().ok()?;
@@ -119,10 +111,27 @@ fn parse_git_version(text: &str) -> Option<(u32, u32)> {
 /// Whether this git accepts `--attr-source` (2.40+); warns ONCE per process when not.
 pub fn attr_source_supported() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        let ok = matches!(git_version(), Some(v) if v >= (2, 40));
+    attr_source_with(&SUPPORTED, plain_git)
+}
+
+fn attr_source_with(cache: &OnceLock<bool>, git: impl FnOnce() -> Command) -> bool {
+    if let Some(ok) = cache.get() {
+        return *ok;
+    }
+    let out = git().arg("--version").output().ok();
+    // Ctrl-C is not evidence that git is missing.
+    #[cfg(unix)]
+    if out
+        .as_ref()
+        .is_some_and(|o| std::os::unix::process::ExitStatusExt::signal(&o.status).is_some())
+    {
+        return false;
+    }
+    let version = out.and_then(|o| parse_git_version(&String::from_utf8_lossy(&o.stdout)));
+    *cache.get_or_init(|| {
+        let ok = version.is_some_and(|v| v >= (2, 40));
         if !ok {
-            let why = match git_version() {
+            let why = match version {
                 None => "git not found on PATH".to_string(),
                 Some((a, b)) => format!("git {a}.{b} lacks --attr-source (needs 2.40+)"),
             };
@@ -296,6 +305,25 @@ fn sum_numstat(text: &str) -> (u64, usize) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_git_version_is_retried() {
+        let cache = std::sync::OnceLock::new();
+        let dir = Repo::new("interrupted-version");
+        let git = || {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.current_dir(&dir.0).args([
+                "-c",
+                "if [ ! -f tried ]; then touch tried; kill -INT $$; fi; echo git version 2.40.0",
+            ]);
+            chela_policy::child_env::scrub_inert_child_std(&mut cmd);
+            cmd
+        };
+        assert!(!super::attr_source_with(&cache, git));
+        assert!(cache.get().is_none());
+        assert!(super::attr_source_with(&cache, git));
+    }
+
     /// chela#294: every harness git child drops the supervisor's one-shot grant.
     #[test]
     fn harness_git_children_drop_the_grant() {

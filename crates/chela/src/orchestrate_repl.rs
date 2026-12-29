@@ -510,6 +510,7 @@ mod imp {
             let mut expect: Vec<String> = chela_policy::child_env::startup_injection_keys()
                 .iter()
                 .map(|k| k.to_string_lossy().into_owned())
+                .chain(chela_policy::child_env::STARTUP_INJECTION_KEYS.map(String::from))
                 .chain([
                     "CHELA_IRREVERSIBLE_GRANT".into(),
                     "CHELA_INPUT_EVENTS".into(),
