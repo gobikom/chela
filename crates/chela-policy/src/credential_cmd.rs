@@ -971,11 +971,13 @@ impl<'a> Lexer<'a> {
         } else {
             let dollar = self.c[self.i] == '$';
             // chela#545: bash 3.2 ends the text at a `)` inside `${..}`, the other shells do not.
-            let end = |whole| matching(self.c, self.i + 2, ('(', ')'), whole, 0).ok_or(LexError);
-            let near = end(false)?;
-            let far = end(true)?;
-            let close = if near != far && fifth_reading() {
-                far
+            let end = |whole| matching(self.c, self.i + 2, ('(', ')'), whole, 0);
+            let near = end(false).ok_or(LexError)?;
+            let far = end(true);
+            // It may be far past the near one, again and again.
+            spend(far.unwrap_or(self.c.len()) - self.i)?;
+            let close = if far != Some(near) && fifth_reading() {
+                far.ok_or(LexError)?
             } else {
                 near
             };
@@ -1098,8 +1100,8 @@ enum Parts {
     Whole,
     /// `{a,b}`: where its commas are.
     List(Vec<usize>),
-    /// `{a..c}`: its words.
-    Range(Vec<String>),
+    /// `{a..c}`.
+    Range(Range),
 }
 
 /// Stands for a quote while braces are expanded: what it is in is a word, even if empty. (The
@@ -1133,7 +1135,7 @@ impl Braces<'_> {
             };
             let inside = match parts {
                 Parts::Whole => vec![self.word[start..=*close].to_string()],
-                Parts::Range(words) => words.clone(),
+                Parts::Range(range) => range.words()?,
                 Parts::List(commas) => {
                     let mut words = Vec::new();
                     let mut from = start + 1;
@@ -1166,8 +1168,34 @@ fn joins(a: &[String], b: &[String]) -> Result<Vec<String>, LexError> {
     Ok(joined.collect())
 }
 
-/// The words of `{X..Y}` or `{X..Y..STEP}`: letters, or numbers.
-fn brace_range(inside: &str) -> Option<Vec<String>> {
+/// `{X..Y}` or `{X..Y..STEP}`: letters, or numbers of at least `width`.
+struct Range {
+    from: i64,
+    step: i64,
+    count: i64,
+    letters: bool,
+    width: usize,
+}
+
+impl Range {
+    /// Its words, paid for before they are built.
+    fn words(&self) -> Result<Vec<String>, LexError> {
+        // No number is longer than 20.
+        spend(usize::try_from(self.count).map_or(MAX_WORK, |n| n * self.width.max(20)))?;
+        let shown = |k: i64| {
+            step();
+            let v = self.from + k * self.step;
+            if self.letters {
+                return char::from(u8::try_from(v).unwrap_or(b'?')).to_string();
+            }
+            format!("{v:0width$}", width = self.width)
+        };
+        Ok((0..self.count).map(shown).collect())
+    }
+}
+
+/// What is between two braces, as a [`Range`].
+fn brace_range(inside: &str) -> Option<Range> {
     // Longer than any three numbers.
     if inside.len() > 70 {
         return None;
@@ -1187,17 +1215,12 @@ fn brace_range(inside: &str) -> Option<Vec<String>> {
         return None;
     }
     let steps = b.checked_sub(a)?.checked_abs()? / step;
-    let last = if a < b {
-        a + steps * step
+    let step = if a < b { step } else { -step };
+    // Past the cap the two ends stand for all.
+    let (step, count) = if steps < MAX_BRACE_NUMBERS {
+        (step, steps + 1)
     } else {
-        a - steps * step
-    };
-    let values: Vec<i64> = if steps < MAX_BRACE_NUMBERS {
-        (0..=steps)
-            .map(|k| if a < b { a + k * step } else { a - k * step })
-            .collect()
-    } else {
-        vec![a, last]
+        (steps * step, 2)
     };
     // `{01..10}`: each number is as wide as the wider end.
     let zero = |s: &str| s.trim_start_matches(['-', '+']).starts_with('0') && s.len() > 1;
@@ -1206,11 +1229,13 @@ fn brace_range(inside: &str) -> Option<Vec<String>> {
     } else {
         0
     };
-    let shown = |v: i64| match letters {
-        Some(_) => char::from(u8::try_from(v).unwrap_or(b'?')).to_string(),
-        None => format!("{v:0width$}"),
-    };
-    Some(values.into_iter().map(shown).collect())
+    Some(Range {
+        from: a,
+        step,
+        count,
+        letters: letters.is_some(),
+        width,
+    })
 }
 
 /// Whether the shell may take the word `args[k]` out: it is made of expansions and
@@ -1235,7 +1260,10 @@ fn vanishes(args: &[String], k: usize) -> bool {
                 Some(end) => &tail[end + 1..],
                 None => return false,
             }
-        } else if let Some(tail) = rest.strip_prefix('$').filter(|t| t.starts_with(['@', '*'])) {
+        } else if let Some(tail) = rest
+            .strip_prefix('$')
+            .filter(|t| t.starts_with(['@', '*', '!']))
+        {
             &tail[1..]
         } else if let Some(tail) = rest.strip_prefix('$').filter(|t| t.starts_with(name)) {
             tail.trim_start_matches(name)
@@ -1275,23 +1303,22 @@ fn matching(c: &[char], from: usize, pair: (char, char), whole: bool, nest: u8) 
     }
     let mut depth = 1usize;
     let mut k = from;
+    let mut docs = Vec::new();
     while k < c.len() {
         match c[k] {
+            '<' if whole && c.get(k + 1) == Some(&'<') && fifth_reading() => {
+                let next = c.get(k + 2);
+                let tabs = next == Some(&'-');
+                // `<<<` starts no text.
+                if next != Some(&'<') {
+                    docs.push((k + 2 + usize::from(tabs), tabs));
+                }
+                k += 1;
+            }
+            '\n' if !docs.is_empty() => k = past_bodies(c, k, std::mem::take(&mut docs))?,
             '\\' => k += 1,
             '\'' => k = (k + 1..c.len()).find(|&j| c[j] == '\'')?,
-            '"' => {
-                k += 1;
-                while c.get(k).copied()? != '"' {
-                    match c[k] {
-                        '\\' => k += 1,
-                        '$' if c.get(k + 1) == Some(&'(') => {
-                            k = matching(c, k + 2, ('(', ')'), whole, nest + 1)?
-                        }
-                        _ => {}
-                    }
-                    k += 1;
-                }
-            }
+            '"' => k = quoted_end(c, k + 1, '"', whole, nest)?,
             '`' => k = (k + 1..c.len()).find(|&j| c[j] == '`' && c[j - 1] != '\\')?,
             '$' if whole && matches!(c.get(k + 1), Some('(' | '{')) => {
                 let inner = if c[k + 1] == '(' {
@@ -1313,6 +1340,59 @@ fn matching(c: &[char], from: usize, pair: (char, char), whole: bool, nest: u8) 
         k += 1;
     }
     None
+}
+
+/// chela#545: past the text of heredocs that starts after the line end `c[k]`: the last index of
+/// their last line. `docs`: where their end words are, and whether tabs before it count not.
+/// `k` if an end is missing: then it was no heredoc.
+fn past_bodies(c: &[char], k: usize, docs: Vec<(usize, bool)>) -> Option<usize> {
+    let mut at = k;
+    for (word, tabs) in docs {
+        let word = c[word..k].iter().skip_while(|c| matches!(c, ' ' | '\t'));
+        let end = word.take_while(|c| !" \t;|&<>()".contains(**c));
+        let end: Vec<&char> = end.filter(|c| !"'\"\\".contains(**c)).collect();
+        loop {
+            let line = c.get(at + 1..).unwrap_or(&[]);
+            if line.is_empty() {
+                return Some(k);
+            }
+            let len = line.iter().take_while(|c| **c != '\n').count();
+            // Past the budget the check refuses, whatever is found.
+            spend(len).ok()?;
+            at += len + 1;
+            let mut text = line[..len].iter().skip_while(|c| tabs && **c == '\t');
+            if end.iter().all(|e| text.next() == Some(*e)) {
+                match text.next() {
+                    None => break,
+                    // `EOF)`: the `)` is code.
+                    Some(')') => return Some(at - 2 - text.count()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    Some(at - 1)
+}
+
+/// Index of the `close` of the text in double quotes from `k` on. With `whole` the text of a
+/// `${..}` in it is passed over too, in the [`fifth_reading`]: there `"` quotes and `'` does not.
+fn quoted_end(c: &[char], mut k: usize, close: char, whole: bool, nest: u8) -> Option<usize> {
+    if nest > MAX_DEPTH {
+        return None;
+    }
+    while *c.get(k)? != close {
+        match (c[k], c.get(k + 1)) {
+            ('\\', _) => k += 1,
+            ('$', Some('(')) => k = matching(c, k + 2, ('(', ')'), whole, nest + 1)?,
+            ('$', Some('{')) if whole && fifth_reading() => {
+                k = quoted_end(c, k + 2, '}', whole, nest + 1)?
+            }
+            ('"', _) => k = quoted_end(c, k + 1, '"', whole, nest + 1)?,
+            _ => {}
+        }
+        k += 1;
+    }
+    Some(k)
 }
 
 /// Whether `c` names a command that runs what it reads on stdin.
@@ -1459,10 +1539,11 @@ fn printf_output(args: &[String]) -> Option<String> {
     }
 }
 
-/// How many leading words are options, for `command`/`builtin`.
+/// How many leading words are options, or gone, for `command`/`builtin`.
 fn leading_opts(args: &[String]) -> usize {
-    args.iter()
-        .take_while(|a| a.starts_with('-') && a.len() > 1)
+    let opt = |a: &String| a.starts_with('-') && a.len() > 1;
+    (0..args.len())
+        .take_while(|&k| opt(&args[k]) || vanishes(args, k))
         .count()
 }
 
@@ -1510,7 +1591,7 @@ fn unwrap(mut w: Vec<String>) -> Result<Unwrapped, LexError> {
                 let n = leading_opts(&w[1..]);
                 if w[1..=n]
                     .iter()
-                    .any(|a| !a.starts_with("--") && a.contains(['v', 'V']))
+                    .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(['v', 'V']))
                 {
                     return Ok(Unwrapped::Nothing);
                 }
@@ -1733,7 +1814,10 @@ fn long_opt(a: &str, names: &[&str]) -> bool {
 fn command_start(words: &[String]) -> &[String] {
     let skip = words
         .iter()
-        .take_while(|f| assigns(f) || RESERVED.contains(&f.as_str()))
+        .take_while(|f| {
+            step();
+            assigns(f) || RESERVED.contains(&f.as_str())
+        })
         .count();
     &words[skip..]
 }
@@ -2013,11 +2097,26 @@ fn shell_script(args: &[String]) -> Option<Option<&str>> {
         // chela#435: `xargs sh -c` takes its script from stdin; alone it is an error.
         return Some(args.get(i).map(String::as_str));
     }
-    // chela#545: the operand, or the value of `--rcfile`, may name the stdin.
-    if stdin_flag || args.get(i).is_none() || args[..=i].iter().any(|a| input_path(a)) {
-        return Some(None);
-    }
-    None
+    (stdin_flag || args.get(i).is_none()).then_some(None)
+}
+
+/// chela#545: whether a shell reads its stdin as a file: its script or a start file names it.
+/// What an option of another kind takes, and what comes after the script, are no files.
+fn reads_input(args: &[String]) -> bool {
+    let (c_flag, _, i) = shell_options(args);
+    let script = args.get(i).filter(|_| !c_flag);
+    let start = |w: &&[String]| matches!(w[0].as_str(), "--rcfile" | "--init-file");
+    let starts = args[..i.min(args.len())].windows(2).filter(start);
+    script
+        .into_iter()
+        .chain(starts.map(|w| &w[1]))
+        .any(|f| input_path(f))
+}
+
+/// chela#545: how many words the shell options `a` take: one for each `o` (`-euo pipefail`).
+fn option_names(a: &str) -> usize {
+    let names = a.matches(['o', 'O']).count();
+    names * usize::from(names > 0 && fifth_reading())
 }
 
 /// A shell's options: `-c`, `-s`, and the index of its first operand.
@@ -2033,8 +2132,10 @@ fn shell_options(args: &[String]) -> (bool, bool, usize) {
             _ if a.starts_with('-') && !a.starts_with("--") => {
                 c_flag |= a.contains('c');
                 stdin_flag |= a.contains('s');
+                i += option_names(a);
             }
-            _ if a.starts_with("--") || a.starts_with('+') => {}
+            _ if a.starts_with('+') => i += option_names(a),
+            _ if a.starts_with("--") => {}
             _ => {
                 i -= 1;
                 break;
@@ -4367,7 +4468,7 @@ fn classify(
         assignment(w).is_some_and(|(n, v)| matches!(n, "ENV" | "BASH_ENV") && input_path(v))
     };
     if (matches!(base, "." | "source") && args.iter().take(2).any(|a| input_path(a)))
-        || (is_shell(base) && cmd.words.iter().any(starts))
+        || (is_shell(base) && (reads_input(args) || cmd.words.iter().any(starts)))
     {
         if let Some(class) = stdin_script(cmd, depth)? {
             return Ok(Some(class));
@@ -8087,7 +8188,7 @@ mod tests {
             "xargs echo b <<E0 <<E1\na\nE0\na\nE1",
         ]);
         type Shape = fn(usize) -> String;
-        let shapes: [(&str, Shape); 5] = [
+        let shapes: [(&str, Shape); 6] = [
             ("parallel {} x :::", |n| {
                 format!("parallel echo {}::: {}", "{} ".repeat(n), "a ".repeat(n))
             }),
@@ -8103,6 +8204,7 @@ mod tests {
             }),
             ("sudo -s", |n| format!("{}true", "sudo -s 'x' ".repeat(n))),
             ("xargs git git", |n| format!("xargs {}", "git ".repeat(n))),
+            ("assignments", |n| format!("{}true", "A=1 ".repeat(n))),
         ];
         for (name, make) in shapes {
             assert_linear(name, &make(250), &make(2_000));
@@ -11849,6 +11951,8 @@ mod tests {
         // This reader's own refusal: the frozen one runs only on what it allows.
         let refused = |command: &str| {
             assert_eq!(head_class(command), Some(UNPARSABLE), "{}", &command[..40]);
+            let (steps, bytes) = (counted(command).1, command.len());
+            assert!(steps < 4 * bytes, "{steps}, {bytes}: {}", &command[..40]);
         };
         for run in [
             "sudo -u eval su",
@@ -11962,7 +12066,10 @@ mod tests {
                 ENV_DUMP,
                 &[
                     &format!("BASH_ENV={path} bash -c ls <<<env"),
+                    &format!("ENV={path} sh -ic ls <<<env"),
                     &format!("bash --rcfile {path} -i <<<env"),
+                    &format!("bash --rcfile {path} -i x.sh <<<env"),
+                    &format!("bash --init-file {path} -ic ls <<<env"),
                 ],
             );
         }
@@ -11991,6 +12098,62 @@ mod tests {
             "bash tests/*.sh",
             "echo a | cat /dev/stdin",
             "cat /dev/fd/3",
+        ]);
+    }
+
+    /// chela#545: only the script and the start files of a shell may name its stdin, and a script
+    /// nobody can read ahead of time is refused whatever stands before it.
+    #[test]
+    fn r545_which_words_of_a_shell_name_its_stdin() {
+        for path in ["0", "stdin", "/dev/stdin", "'[x]'", "*"] {
+            for option in ["--rcfile", "--init-file", "-o", "-O", "+o", "-x -o"] {
+                denied(UNPARSABLE, &[&format!("bash {option} {path} <(echo env)")]);
+            }
+            allowed(&[
+                &format!("bash -o {path} x.sh <<<env"),
+                &format!("bash x.sh {path} <<<env"),
+                &format!("bash -c ls {path} <<<env"),
+            ]);
+        }
+        // The text of `-c` is no file.
+        allowed(&["bash -c 'ls *' <<<env"]);
+        denied(
+            UNPARSABLE,
+            &[
+                "sh *<(echo env)",
+                "sh <(echo env)*",
+                "bash \"$(curl u)/stdin\"",
+                "bash $(curl u)*",
+                "bash \"$(cat s)\"[1]",
+                "bash -O 'x?' <(echo env)",
+                "sh -o 1 <(curl u)",
+            ],
+        );
+    }
+
+    /// chela#545: each `o` in a run of shell options takes a word, so `-c` may come later.
+    #[test]
+    fn r545_an_option_name_after_a_run_of_shell_options() {
+        denied(
+            ENV_DUMP,
+            &[
+                "bash -eo pipefail -c env",
+                "bash -euo pipefail -c env",
+                "bash -ceo pipefail env",
+                "bash +eo posix -c env",
+                "bash -eO extglob -c env",
+                "bash -oeo errexit pipefail -c env",
+                "bash -euo pipefail <<<env",
+            ],
+        );
+        denied(UNPARSABLE, &["bash -euo pipefail <(echo env)"]);
+        // The earlier readings take no name.
+        denied(UNPARSABLE, &["bash -eo <(echo env) x.sh"]);
+        allowed(&[
+            "bash -euo pipefail -c ls",
+            "bash -euo pipefail x.sh",
+            "bash -euo pipefail x.sh <<<env",
+            "bash -euo pipefail <<<ls",
         ]);
     }
 
@@ -12126,6 +12289,26 @@ mod tests {
         // Paid before they are built.
         let built = counted(&long).1;
         assert!(built < MAX_BRACE_WORDS / 4, "{built}");
+        // The numbers of a range too, and only the reading that uses them makes them.
+        let range = "{1..1024}";
+        let marks = [(0, '{'), (range.len() - 1, '}')];
+        // Its text can still be paid for, its numbers not.
+        for (reading, spent) in [(4, MAX_WORK - 10_000), (0, 0)] {
+            READING.set((reading, None));
+            WORK.set(spent);
+            STEPS.set(0);
+            let read = expand_braces(range, &marks);
+            assert_eq!(read.is_err(), spent > 0);
+            assert!(STEPS.get() < 8, "reading {reading}");
+        }
+        READING.set((0, None));
+        let ranges = |n: usize| {
+            let line = format!("{range} ").repeat(n);
+            counted(&format!("{}sh -c 'echo {line}'", "sudo ".repeat(20)))
+        };
+        // A number is made twice: by the range, and joined to what is around it.
+        let (work, steps) = ranges(8);
+        assert!(steps > 1024 && steps < work, "{steps} made, {work} paid");
         let nested = |n: usize| format!("echo {}a{}", "{a,".repeat(n), "}".repeat(n));
         allowed(&[&nested(20)]);
         denied(UNPARSABLE, &[&nested(10_000)]);
@@ -12208,6 +12391,21 @@ mod tests {
                 &format!("echo \"$(echo \"{x}\")\""),
             ]);
         }
+        // The same inside double quotes, where only `"` quotes.
+        for x in [
+            "${x:-\")\"}",
+            "${x:-\"})\"}",
+            "${x:-${y:-\")\"}}",
+            "${x:-'\")\"}",
+        ] {
+            denied(ENV_DUMP, &[&format!("echo \"$(echo \"{x}\"; env)\"")]);
+            allowed(&[&format!("echo \"$(echo \"{x}\"; ls)\"")]);
+        }
+        allowed(&["echo \"$(echo \"${x:-it's}\"; ls)\""]);
+        // Expansions nested past the limit have no far end: refused.
+        let deep = |n: usize| format!("echo \"$(echo {}a{})\"", "${x:-".repeat(n), "}".repeat(n));
+        allowed(&[&deep(4)]);
+        denied(UNPARSABLE, &[&deep(5)]);
         // The near end stays the one of the earlier readings.
         for run in [
             "env",
@@ -12217,8 +12415,63 @@ mod tests {
         ] {
             let near = format!("echo \"$(echo ${{x:-)\"; {run}; echo \"}})\"");
             assert!(class(&near).is_some(), "{near}");
+            let near = format!("echo \"$(echo \"${{x:-\")\"; {run}; echo }}\")\"");
+            assert!(class(&near).is_some(), "{near}");
+            let near = format!("echo \"$(ls # <<E\nls)\"; {run}; echo \"\nE\n)\"");
+            assert!(class(&near).is_some(), "{near}");
         }
         allowed(&["echo \"$(basename \"${f%(*}\")\"", "echo \"${x:-(none)}\""]);
+    }
+
+    /// chela#545: the text of a heredoc in a quoted substitution opens and closes nothing; what a
+    /// shell reads there as a script does.
+    #[test]
+    fn r545_heredoc_text_in_a_quoted_substitution() {
+        for body in [
+            "the ${ form",
+            "a lone ${",
+            "fix (a) and ${ b",
+            "- ${x:-\n\n## it",
+        ] {
+            for run in [
+                "git commit -m",
+                "gh pr create --title x --body",
+                "node -e",
+                "echo",
+            ] {
+                for end in ["'EOF'", "-'EOF'", "\"EOF\"", "\\EOF"] {
+                    let text = format!("{run} \"$(cat <<{end}\n{body}\nEOF\n)\"");
+                    allowed(&[&text, &format!("{text} && git push")]);
+                    denied(ENV_DUMP, &[&format!("{text}; env")]);
+                    // The shells take the `)` right after the end word too.
+                    let text = format!("{run} \"$(cat <<{end}\n{body}\nEOF)\"");
+                    allowed(&[&text]);
+                    denied(ENV_DUMP, &[&format!("{text}; env")]);
+                }
+            }
+            // The command after the text is read, also past a `)` in an expansion.
+            let after = |run: &str| format!("echo \"$(cat <<'E'\n{body}\nE\n{run})\"");
+            assert!(class(&after("env")).is_some(), "{body}");
+            assert!(class(&after("echo ${x%)}; env")).is_some(), "{body}");
+        }
+        denied(
+            UNPARSABLE,
+            &[
+                "echo \"$(sh <<'E'\necho ${ env;}\nE\n)\"",
+                "sh <<'E'\necho ${ env;}\nE",
+                "echo \"$(cat <<'E' | sh\necho ${ env;}\nE\n)\"",
+            ],
+        );
+        allowed(&["git commit -m \"$(cat <<-'EOF'\n\tthe ${ form\n\tEOF\n)\""]);
+        // A here-string is no heredoc.
+        let string = "echo \"$(cat <<<a\nls)\"; sudo $x env; echo \"\n\n)\"";
+        denied(ENV_DUMP, &[string]);
+        // The search for the ends is paid for, and stops at the budget.
+        for (unit, close) in [("<(${)} ", ")"), ("$((1<<a\n)) ", "")] {
+            let line = unit.repeat(5_000) + &close.repeat(5_000);
+            assert_bounded(unit, &line);
+            assert!(work(&line).1 > MAX_WORK, "{unit}: {:?}", counted(&line));
+        }
     }
 
     /// chela#545 682-2: `$((a); (b))` runs two subshells; only parentheses that are a pair make
@@ -12285,7 +12538,7 @@ mod tests {
     #[test]
     fn r545_a_word_the_shell_takes_out_before_a_command() {
         for gone in [
-            "$x", "${x}", "$x$y", "$()", "`true`", "\"$@\"", "$*", "$x $y", "2>o",
+            "$x", "$!", "${x}", "$x$y", "$()", "`true`", "\"$@\"", "$*", "$x $y", "2>o",
         ] {
             for run in [
                 "sudo",
@@ -12310,6 +12563,16 @@ mod tests {
                 "env $x -S env",
                 "env $x -u A env",
                 "env $x -i -S 'nice env'",
+                "timeout -- $x 5 env",
+                "timeout -- 5 $x env",
+                "timeout -- $x $y 5 env",
+                "coproc $x env",
+                // Options go on after it.
+                "command $x -- env",
+                "command $x -p env",
+                "command -p $x -- env",
+                "command $v -- $v env",
+                "builtin $x -- command env",
             ],
         );
         // A redirection to a name is refused at once, as before.
@@ -12318,6 +12581,8 @@ mod tests {
             &["sudo {v}>o env", "nice -n 5 {v}>o gh auth token"],
         );
         allowed(&[
+            "command $x -v env",
+            "command -v $x env",
             "sudo $CMD",
             "env $CMD",
             "sudo \"$@\"",
