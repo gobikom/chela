@@ -300,7 +300,9 @@ EXIT CODES:
 
     A 401/403 mid-run is retried on the same model after 30s/60s/120s (credentials
     reloaded); then -p exits 3, and --interactive keeps the session (/model, then
-    /retry) — exiting 3 at the end if that auth failure was never resolved.
+    /retry) — exiting 3 at an otherwise clean end if that auth failure was never
+    resolved. Framed sessions do this only with --approval-channel and
+    CHELA_TERMINAL_CHAT=1; a signal-ended framed session still exits 0.
 
     With --result: $? is authoritative; file exit_code matches $?. Missing file +
     non-zero $? is the signal. SQLite row is best-effort (may lag on write failure).
@@ -11392,9 +11394,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         &Err(chela_kernel::RuntimeError::new("session ended")),
         false,
     );
-    if auth_unresolved && final_code == ExitCode::Clean {
-        final_code = ExitCode::ProviderAuth;
-    }
+    final_code = auth_exit_code(final_code, auth_unresolved);
     // Process-level close: exactly one ProcessEnd per process, on every exit
     // path (loop breaks land here) — chela#280.
     let (process_usage, total_cost_usd) = usage_ledger.process();
@@ -12708,6 +12708,14 @@ fn delegation_callback_outcome(
         Ok(summary) if summary.ended == TurnEnd::Done => ("DONE", format!("phase={phase}")),
         Ok(_) => ("BLOCKED", format!("phase={phase}")),
         Err(error) => ("BLOCKED", format!("reason=runtime-error:{}", error.kind())),
+    }
+}
+
+fn auth_exit_code(code: ExitCode, unresolved: bool) -> ExitCode {
+    if unresolved && code == ExitCode::Clean {
+        ExitCode::ProviderAuth
+    } else {
+        code
     }
 }
 

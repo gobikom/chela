@@ -59,7 +59,7 @@ macro_rules! elog {
 const FAIL_CLOSED: ExitCode = ExitCode::Internal;
 /// The `auth_init` handshake and the detach readiness wait (plan: 10 s each).
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// The session ends cleanly after this long with no work frame (plan: 24 h).
+/// The session directory expires after this long with no work frame.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 /// How often the supervisor re-checks its terminal conditions.
 const TICK: Duration = Duration::from_millis(250);
@@ -89,7 +89,7 @@ impl ReaderEventSink for EmitterSink {
         // chela#34: a client that attaches or reconnects gets the latest plan again.
         self.emitter.replay_plan();
     }
-    fn steer_received(&self, n: u64, disposition: InputDisposition, waiting: usize) {
+    fn input_received(&self, n: u64, disposition: InputDisposition, waiting: usize) {
         self.emitter.emit_lossy(&Event::InputReceived {
             input_seq: n,
             disposition,
@@ -921,6 +921,14 @@ fn run_framed_loop(
     let (agent_id, _) = chela_kernel::agent_config();
     let session_dir = options.session_dir.clone();
     let human_channel = options.approval_channel;
+    let input_events = channel_opt_in(
+        human_channel,
+        std::env::var("CHELA_INPUT_EVENTS").as_deref().ok(),
+    );
+    let terminal_chat = channel_opt_in(
+        human_channel,
+        std::env::var("CHELA_TERMINAL_CHAT").as_deref().ok(),
+    );
     let allow_set_model = options.allow_set_model;
     let orchestrate_restricted = crate::orchestrate_restricted(&options);
     let emitter = match &session_dir {
@@ -958,6 +966,7 @@ fn run_framed_loop(
             emitter.emit_lossy(&process_start(ProcessStartInfo {
                 provider: Some(chela_providers::provider_name_for_model(&requested_model).into()),
                 model: requested_model,
+                input_events,
                 ..Default::default()
             }));
             // The build's fail() only QUEUED its error during the hold, so it
@@ -1018,10 +1027,12 @@ fn run_framed_loop(
         mcp_servers: std::mem::take(&mut bundle.mcp_servers),
         mcp_servers_unlisted: bundle.mcp_servers_unlisted,
         facts: std::mem::take(&mut bundle.start_facts),
+        input_events,
     }));
     // chela#758: the observer fills it per response; each turn_end and process_end drains it.
     let usage_ledger = bundle.usage_ledger.clone();
     let mut last_failed = Retry::default();
+    let mut auth_unresolved = false;
     let runtime = &mut bundle.runtime;
     let restored = crate::restored_unknown(&runtime.spend());
     let mut orchestrate_runs =
@@ -1079,6 +1090,7 @@ fn run_framed_loop(
             }),
             demux: demux.clone(),
             human_channel,
+            input_events,
             allow_set_model,
             approvals: approvals.clone(),
             plans: plans.clone(),
@@ -1147,19 +1159,17 @@ fn run_framed_loop(
             // `demux.halted` / the signal outcome, which no reset clears, and
             // is re-checked right after the re-arm — so a cancel that landed
             // before the reset still stops the session before this turn runs.
-            while let Some(mut frame) = demux.pop() {
+            while let Some(mut frame) = demux.pop(input_events) {
                 if !begin_turn(&token, &demux, &emitter, signals, &session_dir, last_work) {
-                    not_delivered(&*sink, [&frame]);
+                    let reject = || not_delivered(&*sink, [&frame]);
+                    if input_events {
+                        demux.with_waiting(|_| reject());
+                    } else {
+                        reject();
+                    }
                     continue 'session;
                 }
-                if frame.kind == FrameKind::Steer {
-                    emitter.emit_lossy(&Event::InputTaken {
-                        input_seq: frame.n(),
-                        source: chela_transport::InputSource::Steer,
-                        kind: InputKind::Turn,
-                        waiting: demux.waiting(),
-                    });
-                }
+                report_input_taken(&emitter, &demux, &frame, input_events);
                 show_batches(orchestrate_runs.poll());
                 // chela#609: `/retry` runs as a prompt, with every check a prompt goes through.
                 let retry = frame.kind == FrameKind::Command && frame.payload["name"] == "retry";
@@ -1451,6 +1461,9 @@ fn run_framed_loop(
                         errno: note.errno,
                     });
                 }
+                if terminal_chat {
+                    auth_unresolved = unresolved_auth_after_turn(auth_unresolved, &result);
+                }
                 last_failed.turn_ended(&frame.payload, &result, runtime);
                 tasks_completed += finish_turn(&emitter, &result, usage_ledger.end_turn());
                 if let Some(end) = terminal_condition(&emitter, signals, &session_dir, last_work) {
@@ -1481,7 +1494,7 @@ fn run_framed_loop(
         &session_dir,
         tasks_completed,
         started,
-        code,
+        framed_exit_code(code, reason, auth_unresolved),
         reason,
         usage_ledger.process(),
     );
@@ -1631,6 +1644,51 @@ struct ProcessStartInfo {
     skills: Vec<chela_transport::SkillEntry>,
     instructions: Vec<chela_transport::InstructionLayer>,
     facts: chela_transport::StartFacts,
+    input_events: bool,
+}
+
+fn channel_opt_in(human_channel: bool, marker: Option<&str>) -> bool {
+    human_channel && marker == Some("1")
+}
+
+fn report_input_taken(emitter: &StreamEmitter, demux: &Demux, frame: &Frame, input_events: bool) {
+    use chela_transport::InputSource::{Steer, User};
+    let (source, kind) = match frame.kind {
+        FrameKind::Steer => (Steer, InputKind::Turn),
+        _ if !input_events => return,
+        FrameKind::Prompt => (User, InputKind::Turn),
+        // Like the plain REPL, /retry is a command even when it runs a turn.
+        FrameKind::Command | FrameKind::SetModel => (User, InputKind::Command),
+        _ => (User, InputKind::Skip),
+    };
+    demux.with_waiting(|waiting| {
+        emitter.emit_lossy(&Event::InputTaken {
+            input_seq: frame.n(),
+            source,
+            kind,
+            waiting,
+        })
+    });
+}
+
+/// The framed session's exit status before delivery failures are checked.
+fn framed_exit_code(code: ExitCode, reason: Option<EndReason>, auth_unresolved: bool) -> ExitCode {
+    // A signal keeps the framed session's historical exit status even after an auth error.
+    crate::auth_exit_code(code, auth_unresolved && reason != Some(EndReason::Signal))
+}
+
+fn unresolved_auth_after_turn(
+    unresolved: bool,
+    result: &Result<TurnSummary, RuntimeError>,
+) -> bool {
+    match result {
+        Ok(_) => false,
+        Err(error) => {
+            unresolved
+                || (!error.is_transient()
+                    && crate::exit_outcome_for_turn_error(error).0 == ExitCode::ProviderAuth)
+        }
+    }
 }
 
 fn process_start(info: ProcessStartInfo) -> Event {
@@ -1647,7 +1705,7 @@ fn process_start(info: ProcessStartInfo) -> Event {
         skills: info.skills,
         instructions: info.instructions,
         parent_call_id: None,
-        input_events: false,
+        input_events: info.input_events,
         facts: info.facts,
     }
 }
@@ -1851,7 +1909,7 @@ fn terminal_condition(
     if session_dir.as_deref().is_some_and(input_spool_overflowed) {
         return Some((FAIL_CLOSED, Some(EndReason::InputSpoolOverflow)));
     }
-    if last_work.elapsed() >= IDLE_TIMEOUT {
+    if session_dir.is_some() && last_work.elapsed() >= IDLE_TIMEOUT {
         return Some((ExitCode::Clean, Some(EndReason::IdleTimeout)));
     }
     None
@@ -2468,6 +2526,141 @@ mod tests {
         SignalThread {
             exited: Arc::new(AtomicBool::new(false)),
             collected: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn idle_timeout_only_ends_session_directories() {
+        let emitter = StreamEmitter::new(Box::new(std::io::sink()), "t");
+        let signals = quiet_signals();
+        let dir = Some(PathBuf::from("."));
+        let now = Instant::now();
+        assert_eq!(terminal_condition(&emitter, &signals, &dir, now), None);
+        let expired = now - Duration::from_secs(24 * 60 * 60);
+        assert_eq!(terminal_condition(&emitter, &signals, &None, expired), None);
+        assert_eq!(
+            terminal_condition(&emitter, &signals, &dir, expired),
+            Some((ExitCode::Clean, Some(EndReason::IdleTimeout)))
+        );
+    }
+
+    #[test]
+    fn framed_work_input_events_require_both_opt_ins() {
+        use chela_transport::session_spool::input::FrameHeader;
+        for (channel, marker, enabled) in [
+            (true, Some("1"), true),
+            (true, None, false),
+            (true, Some("0"), false),
+            (false, Some("1"), false),
+        ] {
+            let capture = approval_gate::Shared::default();
+            let emitter = StreamEmitter::new(Box::new(capture.clone()), "t");
+            let input_events = channel_opt_in(channel, marker);
+            emitter.emit_lossy(&process_start(ProcessStartInfo {
+                input_events,
+                ..Default::default()
+            }));
+            let demux = Demux::default();
+            for (n, kind) in (1..).zip([
+                FrameKind::Prompt,
+                FrameKind::Command,
+                FrameKind::ExternalEdit,
+                FrameKind::Steer,
+            ]) {
+                report_input_taken(
+                    &emitter,
+                    &demux,
+                    &Frame {
+                        kind,
+                        header: FrameHeader::Work {
+                            id: format!("f{n}"),
+                            epoch: 0,
+                            n,
+                        },
+                        payload: serde_json::Map::new(),
+                    },
+                    input_events,
+                );
+            }
+            let events = capture.events();
+            assert_eq!(
+                events[0].get("input_events"),
+                enabled.then_some(&serde_json::Value::Bool(true))
+            );
+            let takes: Vec<_> = events[1..]
+                .iter()
+                .map(|e| {
+                    assert_eq!(e["type"], "input_taken");
+                    assert_eq!(e["waiting"], 0);
+                    (
+                        e["input_seq"].as_u64().unwrap(),
+                        e["source"].as_str().unwrap(),
+                        e["kind"].as_str().unwrap(),
+                    )
+                })
+                .collect();
+            let expected = [
+                (1, "user", "turn"),
+                (2, "user", "command"),
+                (3, "user", "skip"),
+                (4, "steer", "turn"),
+            ];
+            assert_eq!(
+                takes,
+                if enabled {
+                    &expected[..]
+                } else {
+                    &expected[3..]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn unresolved_framed_auth_only_changes_a_clean_exit() {
+        let auth = Err(RuntimeError::auth("expired"));
+        let other = Err(RuntimeError::transient("later"));
+        let ok = Ok(TurnSummary {
+            ended: TurnEnd::AssistantStopped,
+            assistant_messages: vec![],
+            tool_results: vec![],
+            iterations: 0,
+            usage: Default::default(),
+            context_exhausted: false,
+        });
+        let unresolved = unresolved_auth_after_turn(false, &auth);
+        assert!(unresolved);
+        assert!(unresolved_auth_after_turn(unresolved, &other));
+        assert!(!unresolved_auth_after_turn(false, &other));
+        let recovered = unresolved_auth_after_turn(unresolved, &ok);
+        for (code, pending, reason, expected) in [
+            (ExitCode::Clean, unresolved, None, ExitCode::ProviderAuth),
+            (ExitCode::Clean, recovered, None, ExitCode::Clean),
+            (FAIL_CLOSED, unresolved, None, FAIL_CLOSED),
+            (
+                ExitCode::Clean,
+                unresolved,
+                Some(EndReason::Signal),
+                ExitCode::Clean,
+            ),
+        ] {
+            let capture = approval_gate::Shared::default();
+            let emitter = StreamEmitter::new(Box::new(capture.clone()), "t");
+            let status = end_session(
+                &emitter,
+                &None,
+                0,
+                Instant::now(),
+                framed_exit_code(code, reason, pending),
+                reason,
+                (None, None),
+            );
+            assert_eq!(status, expected);
+            let events = capture.events();
+            assert_eq!(events[0]["exit_code"], expected.code());
+            if reason == Some(EndReason::Signal) {
+                assert_eq!(events[0]["reason"], "signal");
+            }
         }
     }
 

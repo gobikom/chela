@@ -1,0 +1,9 @@
+# Refs chela#609 (framed terminal chat parity, loc_bump): queue receipts, idle expiry and the
+# terminal chat's exit status use the running session, so they cannot move to an MCP server.
+# The repository owner approved the chela-tui parity plan on 2026-12-28, with no line limit.
+# Production LOC measured with scripts/loc-count.py: chela 31613 to 31674,
+# chela-transport 12596 to 12624, chela-tui 7537 to 7539.
+[budgets]
+chela = 61
+chela-transport = 28
+chela-tui = 2

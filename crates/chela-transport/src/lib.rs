@@ -79,7 +79,7 @@ pub enum AckStatus {
     Rejected,
 }
 
-/// What the reader did with a plain `--interactive` line or framed `steer`
+/// What the reader did with a plain `--interactive` line or an accepted framed input
 /// (`input_received.disposition`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -130,7 +130,7 @@ pub enum InputKind {
 pub enum EndReason {
     /// The input spool crossed 64 MiB.
     InputSpoolOverflow,
-    /// 24 h with no input frame.
+    /// 24 h with no work in a session directory.
     IdleTimeout,
     /// SIGTERM/SIGINT/SIGHUP (the running turn ends `interrupted` first).
     Signal,
@@ -476,17 +476,17 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<session_spool::input::RejectReason>,
     },
-    /// Routed a plain input line (stream-json with `CHELA_INPUT_EVENTS=1`), or an
-    /// accepted framed `steer` (no env flag). `input_seq` identifies the input;
+    /// Routed a plain input line, accepted framed work (with `CHELA_INPUT_EVENTS=1`),
+    /// or an accepted framed `steer` (no env flag). `input_seq` identifies the input;
     /// `waiting` counts queued work. No text is sent.
     InputReceived {
         input_seq: u64,
         disposition: InputDisposition,
         waiting: usize,
     },
-    /// Taken before the task starts: a plain input line (same gate as
-    /// `InputReceived`), or merged leftover framed steers (`source: steer`,
-    /// numbered by the first steer, no env flag).
+    /// Taken before the task starts: a plain input line, framed work with queue
+    /// receipts enabled, or leftover framed steers (`source: steer`, numbered
+    /// by the first steer, no env flag).
     InputTaken {
         input_seq: u64,
         source: InputSource,

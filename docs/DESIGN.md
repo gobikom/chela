@@ -736,8 +736,10 @@ resume(session_id) -> session                           # reattach from SQLite s
     dropped because the turn was stopped, are never taken. `kind: command` can still start a
     task (`/retry`). A `--proactive` wake turn is not an input line: it emits no `input_taken`
     and does not change `waiting`; it is identified by `task_start.wake_source`. Plain
-    `--interactive` with `CHELA_INPUT_EVENTS=1` and stream-json; framed sessions instead
-    report steers as described below, without that flag.
+    `--interactive` emits these events only with the flag and stream-json. With
+    `--approval-channel` and `CHELA_INPUT_EVENTS=1`, framed sessions also advertise
+    `process_start.input_events: true` and report queued work as described below.
+    Framed steer receipts do not need the environment flag.
     A steer applied mid-turn gets `input_received` and never `input_taken`; that is not a
     leak. These events are written under the stdin reader's lock, so a client must keep draining
     stdout: one that stops reading also stops chela reading stdin, a typed `STOP` included
@@ -1218,12 +1220,24 @@ resume(session_id) -> session                           # reattach from SQLite s
     `max_retries` 0, a transient error. A prompt refused for its skill or an attachment blocks
     `/retry` until another prompt runs or is skipped as a duplicate. A skill that cannot be read leaves an open
     goal open. With nothing to retry the answer is the `error` event `retry_failed` alone.
+    **Work queue receipts** (chela#609, `--approval-channel` and `CHELA_INPUT_EVENTS=1`):
+    `process_start.input_events` is `true`. After its accepted `input_ack`, each ordinary
+    queued work frame gets `input_received {input_seq, disposition: queue, waiting}` under
+    the same lock. Before running it, the loop emits `input_taken {input_seq, source: user,
+    kind, waiting}`. `input_seq` is the frame's `n`; `kind` is `turn` for a prompt,
+    `command` for chat commands (including `/retry` and `/compact`), or `skip` for work
+    that starts neither. `waiting` counts queued work after the event, including a frame
+    popped but not yet reported taken or `not_delivered`. It counts steers that became
+    prompts (a merged prompt counts once), but not steers in the running turn's inbox.
+    Dropped queued work gets `input_ack` with `not_delivered`, not an `input_taken`.
+    Without either opt-in, ordinary work has no queue receipts and
+    `process_start.input_events` is absent. The environment flag is not passed to children.
     **steer** (chela#609, `--approval-channel` only, refused `no_human_channel` otherwise):
     The reader decides and acks under the same lock that ends the turn. A running turn reads the
     text at its next step; otherwise (idle, `compact`, or past 64 steers in one turn) it is queued
-    as a prompt, or refused `queue_full` if the work queue is full. Without `CHELA_INPUT_EVENTS`,
-    an accepted steer still emits `input_received {input_seq, disposition, waiting}` (`steer` or
-    `steer_as_prompt`), numbered by the frame's `n`. `process_start.input_events` stays absent.
+    as a prompt, or refused `queue_full` if the work queue is full. An accepted steer always
+    gets its existing `input_received` (`steer` or `steer_as_prompt`), numbered by the frame's `n`.
+    A steer queued as a prompt also gets a take with `source: user` when work receipts are enabled.
     Leftovers run in arrival order as one prompt before queued work, emitting `input_taken` with
     `source: steer` and the first frame's `n`. After a transient failure this only happens with
     `max_retries` 0: by default, exhausting the retries is a hard error.
@@ -1324,7 +1338,9 @@ resume(session_id) -> session                           # reattach from SQLite s
     answers an accepted hello (followed by the latest `plan` snapshot as a replay when one
     was emitted); `process_end.reason` (only when not a user `end`) is one of
     `input_spool_overflow`, `idle_timeout`, `signal`, `reader_dead`, `signal_thread_dead`,
-    `startup_failed`, `delivery_failed`. The `--session-dir` spool (`<dir>/events.ndjson`)
+    `startup_failed`, `delivery_failed`. Only `--session-dir` sessions end after 24 h
+    without work (`idle_timeout`). Stdin sessions have no idle limit; closing stdin still
+    ends the session (`reader_dead`). The `--session-dir` spool (`<dir>/events.ndjson`)
     is then the authoritative sink and stdout is unused. **Interrupt** (P1a + P1a-int) ends
     the turn `interrupted` and the session stays alive. See §7 for which operations it stops.
     A second terminal signal exits the process at once with `128 + signal`. Tier 3 (chela-tui) remains
@@ -1364,7 +1380,10 @@ resume(session_id) -> session                           # reattach from SQLite s
     merely measured over threshold still reports `done` or `assistant_stopped` with the
     boolean set, exactly as chela#35 left it.
 - **Exit/error codes:** 0 = clean, 1 = task failed, 2 = policy fail-closed block unresolved,
-  3 = credential could not be resolved at startup, 4 = context exhausted after compaction,
+  3 = provider authentication failure (credential resolution failed at startup, or an otherwise
+  clean plain chat or framed `--approval-channel` chat with `CHELA_TERMINAL_CHAT=1` ends
+  after an authentication failure with no successful turn since; a signal-ended framed
+  session is not upgraded to 3), 4 = context exhausted after compaction,
   10 = internal error (in a framed session also the fail-closed exit: spool write error,
   reader or signal-thread death, input-spool overflow, a failed `auth_init`/detach
   bootstrap — named by `process_end.reason` when the spool is still writable; plain
