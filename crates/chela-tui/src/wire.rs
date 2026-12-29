@@ -372,13 +372,19 @@ mod tests {
     #[test]
     fn before_the_start_only_what_may_come_is_put_off() {
         let frame = |line: &str| frame_for(line, &[], None).map_err(|e| e.to_string());
-        for line in ["/model", "/model --list", "/tasks list", "/compact"] {
+        for line in [
+            "/model",
+            "/model --list",
+            "/tasks list",
+            "/compact",
+            "/proposals",
+        ] {
             assert!(
                 frame(line).unwrap_err().contains("still starting"),
                 "{line}"
             );
         }
-        for line in ["/queue", "/proposals", "/", "/Status"] {
+        for line in ["/queue", "/", "/Status"] {
             assert!(frame(line).unwrap_err().ends_with(NOT_HERE), "{line}");
         }
         for line in ["/model opus", "/nope", "/steer x"] {
