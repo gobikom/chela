@@ -1333,7 +1333,8 @@ fn list_scope(db: &Connection, cwd: Option<&CanonCwd>) -> Result<Option<String>,
     .transpose()
 }
 
-/// List and count out-of-scope rows whose sender or recipient cwd could not be resolved.
+/// List and count out-of-scope rows whose sender or recipient cwd could not be read. A cwd that
+/// is gone is another directory, as in mail routing, so it is not counted.
 /// The count honors the state filter, not the display limit; an unscoped list hides none.
 pub fn list_with_skipped(
     db: &Connection,
@@ -1363,11 +1364,7 @@ pub fn list_with_skipped(
                 }
                 let cause = match cell.as_str() {
                     Ok(path) => *checked.entry(path.to_string()).or_insert_with(|| {
-                        let path = std::path::Path::new(path);
-                        if !path.is_absolute() {
-                            return Some(ErrorKind::InvalidInput);
-                        }
-                        path.canonicalize().err().map(|e| e.kind())
+                        crate::store::canonical_cwd(path).err().map(|e| e.kind())
                     }),
                     Err(_) => Some(ErrorKind::InvalidData),
                 };

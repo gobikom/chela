@@ -375,13 +375,13 @@ fn own_tmux_pane() -> Option<String> {
 }
 
 /// Pin the active pane before loading the buffer. Unlike display-message, list-panes
-/// fails when the exact target is gone instead of falling back to another pane.
+/// fails when the exact target is gone instead of falling back to another pane. The active
+/// pane is picked here: `list-panes -f` is missing in older tmux.
 fn callback_pane(target: &str) -> Result<String, String> {
     let exact = exact_tmux_target(target);
-    let format = ["-f", "#{pane_active}", "-F", "#{pane_id}"];
     let out = tmux_command()
         .args(["list-panes", "-t", &exact])
-        .args(format)
+        .args(["-F", "#{pane_active} #{pane_id}"])
         .stderr(std::process::Stdio::null())
         .output()
         .map_err(|e| format!("tmux unavailable for list-panes ({:?})", e.kind()))?;
@@ -393,7 +393,7 @@ fn callback_pane(target: &str) -> Result<String, String> {
         ));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut active = stdout.lines();
+    let mut active = stdout.lines().filter_map(|l| l.strip_prefix("1 "));
     let pane = active
         .next()
         .filter(|pane| {
@@ -1395,7 +1395,7 @@ mod tests {
     fn recording_tmux(home: &TempHome, capture: &Path) -> std::path::PathBuf {
         let script = home.path().join("fake-tmux");
         let body = format!(
-            "#!/bin/sh\ncase \"$1\" in\n  list-panes) echo %7 ;;\n  load-buffer) cat > '{}' ;;\nesac\nexit 0\n",
+            "#!/bin/sh\ncase \"$1\" in\n  list-panes) echo '1 %7' ;;\n  load-buffer) cat > '{}' ;;\nesac\nexit 0\n",
             capture.display()
         );
         crate::exec_support::write_executable(&script, body);
@@ -2130,7 +2130,7 @@ mod tests {
         let _env = crate::test_env_lock();
         let home = TempHome::new("tmux-enter-fail");
         let script = home.path().join("fake-tmux");
-        crate::exec_support::write_executable(&script, "#!/bin/sh\ncase \"$1\" in\n  list-panes) echo %7 ;;\n  send-keys) exit 1 ;;\n  load-buffer) cat >/dev/null ;;\nesac\nexit 0\n");
+        crate::exec_support::write_executable(&script, "#!/bin/sh\ncase \"$1\" in\n  list-panes) echo '1 %7' ;;\n  send-keys) exit 1 ;;\n  load-buffer) cat >/dev/null ;;\nesac\nexit 0\n");
         let _fake = FakeTmux::new(&script);
         let mut deleg = delegation_with_reply("unused");
         deleg.reply_path = None;
@@ -2330,7 +2330,7 @@ mod tests {
             "{err}"
         );
         let err = send(
-            "#!/bin/sh\ncase \"$1\" in\n  list-panes) echo %7 ;;\n  paste-buffer) exit 2 ;;\n  load-buffer) cat >/dev/null ;;\nesac\nexit 0\n",
+            "#!/bin/sh\ncase \"$1\" in\n  list-panes) echo '1 %7' ;;\n  paste-buffer) exit 2 ;;\n  load-buffer) cat >/dev/null ;;\nesac\nexit 0\n",
         );
         assert!(
             err.ends_with("tmux paste-buffer failed (exit status: 2)"),
@@ -2812,7 +2812,7 @@ mod tests {
         worker.join().expect("no panic");
     }
 
-    /// A fake tmux that logs each call and returns the supplied active pane rows.
+    /// A fake tmux that logs each call and returns the supplied pane rows.
     #[cfg(unix)]
     fn argv_tmux(home: &TempHome, log: &Path, pane: &str) -> std::path::PathBuf {
         let script = home.path().join("fake-tmux");
@@ -2843,8 +2843,7 @@ mod tests {
             let sent = inject_tmux_message_if(true, target, "x");
             (sent, std::fs::read_to_string(&log).expect("argv"))
         };
-        let request =
-            |exact| format!("list-panes -t {exact} -f #{{pane_active}} -F #{{pane_id}}\n");
+        let request = |exact| format!("list-panes -t {exact} -F #{{pane_active}} #{{pane_id}}\n");
         let delivery = "load-buffer -\npaste-buffer -t %7\nsend-keys -t %7 Enter\n";
         for (target, exact, own, child) in [
             ("dev", "=dev:", false, false),
@@ -2852,15 +2851,15 @@ mod tests {
             ("dev:3", "=dev:=3", true, true),
         ] {
             assert_eq!(
-                run(target, "%7", own, child),
+                run(target, "0 %6\n1 %7", own, child),
                 (Ok(()), request(exact) + delivery)
             );
         }
         let asked = request("=dev:=3");
-        let (sent, argv) = run("dev:3", "%7", true, false);
+        let (sent, argv) = run("dev:3", "1 %7", true, false);
         assert!(sent.is_err_and(|err| err.contains("own pane")));
         assert_eq!(argv, asked);
-        for answer in ["", "%", "7", "%7x", "%7\n%8"] {
+        for answer in ["", "0 %7", "1 %", "1 7", "1 %7x", "1 %7\n1 %8"] {
             let (sent, argv) = run("dev:3", answer, false, false);
             assert!(sent.is_err_and(|err| err.contains("cannot resolve one active target pane")));
             assert_eq!(argv, asked, "{answer:?}");

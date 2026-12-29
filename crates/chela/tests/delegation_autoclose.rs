@@ -384,7 +384,7 @@ fn accepting_tmux_path(sandbox: &Sandbox) -> std::ffi::OsString {
     std::fs::create_dir_all(&bin).expect("wrapper dir");
     exec_support::write_executable(
         &bin.join("tmux"),
-        "#!/bin/sh\ncase \"$1\" in list-panes) echo %7 ;; load-buffer) cat >/dev/null ;; esac\nexit 0\n",
+        "#!/bin/sh\ncase \"$1\" in list-panes) echo '1 %7' ;; load-buffer) cat >/dev/null ;; esac\nexit 0\n",
     );
     let mut path = bin.into_os_string();
     path.push(":");

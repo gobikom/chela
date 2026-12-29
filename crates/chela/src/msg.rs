@@ -1037,6 +1037,16 @@ mod tests {
         for _ in 0..2 {
             t.send(B, "--to su --all-cwd hi");
         }
+        // A deleted directory is only another directory: hidden, not reported.
+        let gone = t.0.join("gone");
+        t.add(&[("sg", B, "active", None, false)]);
+        t.conn()
+            .execute(
+                "UPDATE sessions SET cwd=?1 WHERE id='sg'",
+                [gone.to_str().unwrap()],
+            )
+            .unwrap();
+        t.send(B, "--to sg --all-cwd hi");
         let kind = looped.canonicalize().unwrap_err().kind();
         let (code, out, err) = t.run(A, "list --limit 1", b"");
         assert_eq!(code, ExitCode::Clean);
@@ -1049,7 +1059,7 @@ mod tests {
         );
         let (code, out, err) = t.run(A, "list --all-cwd", b"");
         assert_eq!(code, ExitCode::Clean);
-        assert_eq!(ids(&out).len(), 4);
+        assert_eq!(ids(&out).len(), 5);
         assert!(err.is_empty(), "{err}");
     }
 
