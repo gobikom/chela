@@ -68,6 +68,16 @@ batch busy. The guard assumes a local filesystem and does not affect `--report`.
 evidence concerns terminal **ledger transitions**, not external effects: reclaiming an expired
 lease can run the worker again.
 
+SIGINT, SIGTERM and SIGHUP stop new dispatches. A worker that reports interruption during the
+grace period returns to the queue without spending an attempt; a finished, failed or held task
+keeps its outcome. If the grace period expires first, normal lease expiry rules apply. The same
+stop behavior applies to `chela supervisor run`. The interrupted run still exits `130`.
+
+To rerun a failed or cancelled task, use `chela tasks retry ID [--reason TEXT]`, then rerun the
+same batch file. Retry resets the attempt counter, retains the task's sandbox and budget settings,
+and requires fresh approvals. Both a resumed interrupted task and a retried task start from the
+beginning: work they already did may be done twice.
+
 `--mail-to SESSION_ID` (with `--batch` or `--issues`) mails each accepted (`done`) result that
 this run finishes to that session. The session must exist in the run's directory; this is checked
 before any task is submitted, and a bad id exits 2. The mail is labelled and fenced as untrusted
@@ -118,7 +128,8 @@ work. Batch exit codes, in order of precedence where conditions overlap:
 A job with an eligible irreversible command request waits for approval if its worker ends with
 `done` (even with `success: false`) or text (even whitespace), including text cut off by a dropped
 stream or a length limit. An answer with no content, a provider error, or a run cut short by a
-budget limit, turn limit, or interrupt fails the job. The worker's summary is in the result that
+budget or turn limit fails the job. A supervisor stop is handled as described above. The worker's
+summary is in the result that
 `chela tasks show ID` prints. With no waiting request, `done` with `success: false` fails for a
 direct model; an `agent/` task still ends `done`.
 
@@ -197,13 +208,18 @@ child, so the session is never blocked and nothing runs in-process.
   `orchestrate-runs/` are not pruned.
 
 The child runs in its own session, with this session's environment minus the same startup and
-grant keys every supervised child loses, and no `CHELA_INPUT_EVENTS`; nothing is added. Its
+grant keys every supervised child loses, and without `CHELA_INPUT_EVENTS` or `CHELA_TERMINAL_CHAT`. Its
 stdout and stderr go to `orchestrate-runs/` next to `sessions.db` (directory `0700`, files
 `0600`). It outlives `/exit`: `/exit` lists the running batches (`chela-tui` too, on every quit) and `kill -TERM -PID` stops one.
 A session started with `--sandbox`, `--policy`, `--profile`, `--mcp`, `--no-gh`,
 `--no-user-instructions`, `--proactive` or under an attended parent refuses `/orchestrate`, because the batch builds its worker context from
 configuration defaults and would be wider than the session; run `chela orchestrate` from a
 shell instead. A sandbox set only as `sandbox.preset` in `config.json` refuses nothing here.
+The chat's sandbox default applies to in-process batches without a recorded level unless the line sets
+`--sandbox` or `--no-commands`. In an approval chat with the default, every external worker is
+refused regardless of `--sandbox`, because external workers cannot be confined. Run
+`chela orchestrate` from a shell instead.
+Commands in a batch using the chat default run inside the sandbox without asking, even when credentials are present.
 The workers of a batch that `/orchestrate` starts run their commands **without asking through the
 approvals of this session**, also when the session itself asks before every command. The one
 exception is an irreversible command such as `git push`: it is refused, and the job waits for

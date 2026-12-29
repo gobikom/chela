@@ -165,7 +165,7 @@ pub(crate) fn run_pool<W: Worker>(
                 continue;
             }
             ticked = true;
-            let tick = slot.sup.tick();
+            let tick = slot.sup.tick_with_stop(token.is_cancelled());
             if let Some((task_id, n, kind)) = slot.sup.take_last_nudge() {
                 say(
                     stderr,
@@ -193,6 +193,7 @@ pub(crate) fn run_pool<W: Worker>(
                 Ok(terminal) => {
                     let (id, word) = match terminal {
                         TickOutcome::Completed(id) => (id, "finished"),
+                        TickOutcome::Requeued(id) => (id, "stopped; returned to queue"),
                         TickOutcome::Refused(id) => (id, "refused"),
                         TickOutcome::Blocked(id) => (id, "blocked"),
                         TickOutcome::Lost(id) => (id, "lost"),

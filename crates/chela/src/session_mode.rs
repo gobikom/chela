@@ -999,6 +999,7 @@ fn run_framed_loop(
             elog!("chela: a read_file pin was already installed; this session keeps it");
         }
     }
+    let sandbox_default = bundle.start_facts.sandbox_default;
     let status_policy = bundle.start_facts.policy;
     if human_channel {
         bundle.start_facts.commands = COMMAND_NAMES.to_vec();
@@ -1024,7 +1025,8 @@ fn run_framed_loop(
     let mut last_failed = Retry::default();
     let runtime = &mut bundle.runtime;
     let restored = crate::restored_unknown(&runtime.spend());
-    let mut orchestrate_runs = crate::orchestrate_repl::Runs::new(orchestrate_restricted);
+    let mut orchestrate_runs =
+        crate::orchestrate_repl::Runs::new(orchestrate_restricted, sandbox_default, human_channel);
     let show_batches = |notices: Vec<String>| {
         for notice in notices {
             let redactor = &bundle.secret_redactor;

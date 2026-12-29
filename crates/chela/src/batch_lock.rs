@@ -3,7 +3,8 @@
 //! held for the life of the process, so a crashed driver never leaves a stale lock.
 //! The std `File` opens close-on-exec, so a worker child never inherits it.
 //! The file also holds the batch's sandbox level (chela#652), so a resume keeps it: one preset
-//! name per line, each stricter than the one before, written only by the lock's holder.
+//! name per line, each stricter than the one before, written only by the lock's holder: appended
+//! before submission, removed on refusal only if both ledger reads succeed and the rows match.
 //! Uppercase ids use a case-safe path and also hold any legacy lock, read-only.
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
@@ -55,8 +56,8 @@ fn legacy_path(path: &Path, cwd: &str, batch_id: &str) -> Option<PathBuf> {
 }
 
 pub(crate) struct BatchLock {
-    current: File,
-    legacy: Option<File>,
+    pub(crate) current: File,
+    pub(crate) legacy: Option<File>,
 }
 
 /// Most bytes a level record may hold: it only ever gets stricter, so three short lines.
@@ -149,18 +150,30 @@ impl BatchLock {
         ))
     }
 
-    /// Add a stricter level to the current record only.
-    pub(crate) fn record_level(&mut self, level: Option<SandboxPreset>) -> Result<(), String> {
+    /// Add a stricter level to the current record only. Return the old length if a line was
+    /// appended, so it can be removed without rewriting the older levels.
+    pub(crate) fn record_level(
+        &mut self,
+        level: Option<SandboxPreset>,
+    ) -> Result<Option<u64>, String> {
         let recorded = read_level(&mut self.current)?;
         if strictest(recorded, level) == recorded {
-            return Ok(());
+            return Ok(None);
         }
+        let len = (self.current)
+            .stream_position()
+            .map_err(|e| format!("locate the batch's sandbox record: {e}"))?;
         let line = format!("{}\n", level.map_or("", SandboxPreset::as_str));
         (self
             .current
             .write_all(line.as_bytes())
             .and_then(|()| self.current.sync_all()))
-        .map_err(|e| format!("write the batch's sandbox record: {e}"))
+        .map_err(|e| format!("write the batch's sandbox record: {e}"))?;
+        Ok(Some(len))
+    }
+
+    pub(crate) fn restore_record(&self, len: u64) -> io::Result<()> {
+        (self.current.set_len(len)).and_then(|()| self.current.sync_all())
     }
 }
 

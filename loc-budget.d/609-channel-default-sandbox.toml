@@ -1,0 +1,10 @@
+# chela#609 P5 part 1: choose and hold the approval chat's preset in the process that uses it,
+# say what a failed one leaves, and keep the terminal client's markers out of every child.
+# The repository owner approved the chela-tui parity plan on 2026-12-28, with no line limit for that
+# plan. Measured with scripts/loc-count.py before and after this change:
+# chela 31374 to 31538, chela-kernel 23305 to 23307, chela-policy 13430 to 13433,
+# total 150037 to 150206.
+[budgets]
+chela = 164
+chela-kernel = 2
+chela-policy = 3

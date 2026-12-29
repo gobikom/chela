@@ -2,41 +2,38 @@
 
 ## Sandbox configuration
 
-**What counts as a credential.** Only these turn on the default sandbox described below:
+**What counts as a credential.** These affect command policy and the plain-chat default:
 
 - a sign-in file that chela reads: `credentials.json`, `codex-auth/default.json` or `grok-auth/default.json` under `$CHELA_HOME` (default `~/.chela`);
 - Claude Code's `.credentials.json` or `credentials.json` under `~/.claude` (or `$CLAUDE_CONFIG_HOME`);
 - Codex CLI's `~/.codex/auth.json`;
 - a non-empty `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`.
 
-Nothing else counts: not `OPENAI_API_KEY` or another provider's key, not a Grok CLI sign-in, and not a sign-in kept only in a keychain. With none of these, a run that is given no `--policy` uses `--policy allow-all`: **commands run unasked and, without `--sandbox`, unconfined.** Pass `--sandbox workspace-write` to confine them. With one of them, `-p` refuses commands unless a confining preset is active, or `--policy allow-all` is given, which turns commands on, unconfined.
+With none of these, command policy defaults to `allow-all`: commands run unasked and unconfined only when neither approval tiers nor a sandbox apply. With credentials, `-p` refuses commands unless confinement is active or you pass `--policy allow-all`.
 
 A terminal chat that has none of them, and would otherwise have got the default sandbox, says so in one line when it starts (chela#545): on stderr as `chela: this chat has no sandbox: …` in text mode, and as a non-fatal `error` event with the code `commands_unconfined`. The line names `--sandbox workspace-write`, or, where no sandbox can start, says that the option would refuse commands. It is not said when you chose a sandbox, policy, GitHub token file or tmux socket, when commands are not offered or need approval, when `CHELA_REQUIRE_CONFINEMENT` refuses them (macOS, Windows), or for `-p`, `orchestrate` and the supervisor. With `--sandbox workspace-write`, chela also refuses commands when the start folder holds a `gh` credential store (for example HOME after `gh auth login`).
 
 Set `sandbox.preset` in `config.json`, for example `{"sandbox":{"preset":"workspace-write"}}`.
 The `--sandbox` flag overrides this setting. The available presets are `read-only`,
-`workspace-write`, and `danger-full-access`. Without the setting a run has no preset, with one
-exception: a terminal chat (the plain prompt on a terminal, or `chela-tui`) that finds a credential
-and is given no `--sandbox`, no `--policy`, no gh token file (`sandbox.gh_token_file` or
+`workspace-write`, and `danger-full-access`. Without a preset or an explicit choice below,
+`workspace-write` is the default for a plain terminal chat that finds a credential and for a
+framed chat with `--approval-channel` and `CHELA_TERMINAL_CHAT=1`, even without credentials.
+The default applies only if the chat has no `--sandbox`, no `--policy`, no gh token file (`sandbox.gh_token_file` or
 `--gh-token-file`) and no tmux socket (`sandbox.tmux` or `--allow-tmux`: a granted socket runs
-commands on the host, outside any sandbox) runs under `workspace-write` (chela#465). It says so
+commands on the host, outside any sandbox). It says so
 in one start-up line (`this chat runs sandboxed (workspace-write): …`), and `process_start`
 carries `"sandbox":"workspace-write","sandbox_default":true`. Commands may then write only inside
 the work folder (operator verify commands excepted, see below), and on macOS they have no network and cannot read the home directory outside
-the work folder. **On Linux, commands under the presets (the default included) keep network access.** To opt out, start with `--sandbox danger-full-access` or `--policy allow-all`:
-`--sandbox danger-full-access` turns the default off, but commands then stay refused as without
-it; only `--policy allow-all` gives unconfined commands. Under it chela still refuses the pushes to
-`main`/`master` it recognises, but that check reads command text and can be missed: protect
-important branches on the server (branch protection) before you use it. A policy override of
-`headless.bash-capability` (the committed file or `CHELA_POLICY_OVERRIDE`) does not turn the
-default off: under it commands stay confined.
-Where that sandbox cannot start (Windows, no user namespaces or no trusted `sandbox-exec`, a
-credential inside the work folder, a secrets config that failed to load), the default is
-dropped: the run is the same as without it, and the startup notice says why
-(`Could not start the sandbox: <reason>`). Like a config preset, the default leaves `/orchestrate`
-on, and sub-agents of the chat get the same preset. `-p`, stream-json without the `chela-tui`
-marker (also on a terminal), framed sessions, `--proactive --unattended`, orchestrate and the
-supervisor never get it.
+the work folder. **On Linux, commands under the presets (the default included) keep network access.** To opt out, start with `--policy allow-all` for unconfined commands (`--sandbox danger-full-access` disables only the preset).
+A plain chat drops a failed or downgraded default and says why. With `--approval-channel`,
+if a restricting preset cannot start, command tools and signed shell lines stay off for the session.
+Only runs without the channel can retry a failed probe (at least 30 seconds later).
+If the sandbox starts but cannot protect credential or secret files, commands without credentials
+still run inside it and can read those files; with credentials commands stay off.
+`/orchestrate` uses the chat default for in-process batches without a recorded level unless the line sets `--sandbox` or `--no-commands`.
+Commands in a batch using this default run inside the sandbox without asking, even when credentials are present.
+Sub-agents get the same preset. `-p`, unmarked stream-json, framed sessions without the channel,
+`--proactive --unattended`, standalone orchestrate and the supervisor never get the chat default.
 Operator verify commands (`verify_commands` and `test_after_edit`) run outside the sandbox,
 even with a confining preset. They receive no provider API keys; `GH_TOKEN`/`GITHUB_TOKEN` are
 passed so a verify command can run `gh`.
