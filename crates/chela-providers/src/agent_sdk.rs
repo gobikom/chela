@@ -35,18 +35,13 @@ fn sanitize_diag(s: &str) -> String {
     out
 }
 
-/// Registers the child's own process group (session mode only). A registration refused
-/// because shutdown has begun (chela#1010) killed the group: the leader is reaped here
-/// and the spawn is reported as refused.
+/// Finish registration, reaping a child refused during shutdown.
 async fn register_group(
     child: &mut tokio::process::Child,
-    own_group: bool,
+    registered: std::io::Result<Option<TrackedGroup>>,
 ) -> std::io::Result<Option<TrackedGroup>> {
-    let Some(pid) = child.id().filter(|_| own_group) else {
-        return Ok(None);
-    };
-    match TrackedGroup::new(pid) {
-        Ok(group) => Ok(Some(group)),
+    match registered {
+        Ok(group) => Ok(group),
         Err(refused) => {
             let _ = child.start_kill();
             let _ = tokio::time::timeout(crate::process_group::REAP_GRACE, child.wait()).await;
@@ -482,7 +477,28 @@ fn spawn_claude(
     }
     #[cfg(test)]
     CLAUDE_SPAWNS.with(|n| n.set(n.get() + 1));
+    chela_policy::child_env::harden_std(cmd.as_std_mut());
     cmd.spawn()
+}
+
+fn spawn_grouped_claude(
+    cmd: &mut tokio::process::Command,
+) -> io::Result<(tokio::process::Child, io::Result<Option<TrackedGroup>>)> {
+    use chela_policy::process_registry::{begin_group_spawn, process_tree_supervision_supported};
+    #[cfg(unix)]
+    // SAFETY: setsid is async-signal-safe and gives the CLI no controlling terminal.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let _spawn = begin_group_spawn()?;
+    let child = spawn_claude(process_tree_supervision_supported(), cmd)?;
+    let registered = child.id().map(TrackedGroup::new).transpose();
+    Ok((child, registered))
 }
 
 /// Read one `usage` object off the claude CLI's stream-json wire.
@@ -649,23 +665,12 @@ pub async fn stream(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    // chela#651 P1a-int: whenever a process-wide token is installed — session
-    // mode, and plain `--interactive` since chela#827 PR-A — its own process
-    // group, so an interrupt can tear the whole tree down (AC-A6 depends on
-    // this for plain mode's subagent teardown). A one-shot `-p` run installs
-    // no token and keeps sharing chela's foreground group.
+    // Track the CLI in both session and one-shot mode so a signal sweep can stop it.
     let session = chela_kernel::interrupt::session_token();
-    #[cfg(unix)]
-    if session.is_some() {
-        cmd.process_group(0);
-    }
 
-    let mut child = spawn_claude(
-        chela_policy::process_registry::process_tree_supervision_supported(),
-        &mut cmd,
-    )
-    .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude: {e}")))?;
-    let group = register_group(&mut child, session.is_some())
+    let (mut child, registered) = spawn_grouped_claude(&mut cmd)
+        .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude: {e}")))?;
+    let group = register_group(&mut child, registered)
         .await
         .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude: {e}")))?;
     let drive = async {
@@ -1026,9 +1031,7 @@ fn interrupted(
 /// `send_turn()` calls write a new user message on the existing stdin.
 pub struct AgentSession {
     child: tokio::process::Child,
-    /// chela#651 P1a-int: the subprocess's own process group, installed
-    /// whenever a process-wide interrupt token is present — session mode or
-    /// plain `--interactive` (chela#827 PR-A).
+    /// The subprocess group, tracked in both one-shot and interactive mode.
     group: Option<TrackedGroup>,
     stdin: tokio::process::ChildStdin,
     reader: BufReader<tokio::process::ChildStdout>,
@@ -1346,20 +1349,10 @@ impl AgentSession {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        // chela#651 P1a-int: session mode and plain `--interactive` alike
-        // (chela#827 PR-A) — see the comment on the other call site above.
-        let in_session = chela_kernel::interrupt::session_token().is_some();
-        #[cfg(unix)]
-        if in_session {
-            cmd.process_group(0);
-        }
 
-        let mut child = spawn_claude(
-            chela_policy::process_registry::process_tree_supervision_supported(),
-            &mut cmd,
-        )
-        .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude (bridge): {e}")))?;
-        let group = register_group(&mut child, in_session)
+        let (mut child, registered) = spawn_grouped_claude(&mut cmd)
+            .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude (bridge): {e}")))?;
+        let group = register_group(&mut child, registered)
             .await
             .map_err(|e| RuntimeError::new(format!("agent_sdk: spawn claude (bridge): {e}")))?;
 
@@ -1454,7 +1447,7 @@ impl AgentSession {
             Some(group) => crate::process_group::terminate(&mut self.child, group)
                 .await
                 .map(|_| ()),
-            None => self.child.kill().await, // not a session: no group was made
+            None => self.child.kill().await, // no live leader to register
         }
     }
 
@@ -2358,10 +2351,50 @@ mod tests {
         assert_eq!(super::CLAUDE_SPAWNS.with(std::cell::Cell::get), before);
         #[cfg(unix)]
         {
-            let mut child = super::spawn_claude(true, &mut cmd).expect("spawns");
-            let _ = child.wait().await;
+            cmd = tokio::process::Command::new("sleep");
+            cmd.arg("30");
+            let (mut child, group) = super::spawn_grouped_claude(&mut cmd).expect("spawns");
+            let pid = group.unwrap().unwrap().pgid();
+            // SAFETY: queries our live child.
+            let ids = unsafe { (libc::getsid(pid), libc::getpgid(pid)) };
+            child.kill().await.unwrap();
+            assert_eq!(ids, (pid, pid));
             assert_eq!(super::CLAUDE_SPAWNS.with(std::cell::Cell::get), before + 1);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_claude_clears_signal_mask_and_bash_env() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "test -z \"${BASH_ENV+x}\" || exit 41; kill -TERM $$; exit 42",
+        ]);
+        cmd.env("BASH_ENV", "poison");
+        // SAFETY: mask changes affect only this thread, and the old mask is restored before await.
+        let child = unsafe {
+            let mut set = std::mem::zeroed();
+            let mut old = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old), 0);
+            let child = super::spawn_grouped_claude(&mut cmd);
+            assert_eq!(
+                libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut()),
+                0
+            );
+            child
+        };
+        let (mut child, group) = child.unwrap();
+        let _group = group.unwrap().unwrap();
+        let status = child.wait().await.unwrap();
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGTERM),
+            "41 means BASH_ENV was inherited; 42 means SIGTERM was blocked: {status}"
+        );
     }
 
     /// chela#1014 addendum E (codex QA r1 #5): SDK stderr is credential-scrubbed and

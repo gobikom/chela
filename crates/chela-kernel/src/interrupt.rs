@@ -11,6 +11,7 @@
 //! | `agent/` subprocess provider | process-group SIGTERM → 5 s → SIGKILL, then the leader is reaped | ≤ 6 s |
 //! | Bash tool (and its whole process tree) | process-group SIGTERM → 5 s → SIGKILL, then reaped | ≤ 6 s |
 //! | Kernel verification commands (`verify_commands` on `done`, `test_after_edit`) | own process group; the token is polled in the command's wait loop; on cancel: group SIGTERM → 5 s → SIGKILL (only if the group still exists), then reaped within 500 ms, and the result reports `cancelled` and — when the leader survived SIGKILL — a teardown-incomplete note (chela#675); the output pipes are each collected with a 2 s deadline and a 10 MiB capture cap (chunk deltas, linear memory, decoded whole so UTF-8 survives chunk seams), and the poll-driven drain re-checks its stop flag every 100 ms so an abandoned thread exits bounded even when a `setsid` escapee holds a pipe end — the turn cannot hang, every marker reaches the model on every result arm that presents output (a passing command's caveats ride along as `[verify passed with caveats]` without flipping the pass), and partial or capped output says so | ≤ 10 s + the 100 ms poll |
+//! | `agent` sub-agent | The turn token stops waiting children, including running background children that observe it. Each child sweeps its command groups before exiting. | ≤ 6 s for the foreground turn |
 //! | Every other tool: MCP stdio calls, file Read/Write/Edit, fetch, tmux/agent control | not pre-empted. `interrupt_pending {tool}` is emitted at once; the turn ends `interrupted` when the call returns (an MCP call is still bounded by chela-rpc's request timeout) | the tool's own bound; none for a blocked syscall |
 //!
 //! An uninterruptible blocked syscall (hung NFS, a D-state process) has no
@@ -48,8 +49,8 @@
 //! the token before each turn); operation sites only ever POLL it. Session
 //! mode and plain `--interactive` (chela#827 PR-A) both install it as the
 //! process-wide [`session_token`] so tools and providers reach it without a
-//! new trait method on every executor and client wrapper. A one-shot run
-//! (`-p`) installs no token, and no operation site changes behaviour there.
+//! new trait method on every executor and client wrapper. A one-shot (`-p`)
+//! uses a process-group sweep on terminal signals rather than turn cancellation.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};

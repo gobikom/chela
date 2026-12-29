@@ -689,13 +689,16 @@ fn watch_signals(
     let waiter = Box::new(move || {
         let mut sig = 0;
         // SAFETY: `set` is the blocked set above; `sigwait` only reads it.
-        if unsafe { libc::sigwait(&set, &mut sig) } == 0 {
-            let _gate = EXIT_GATE.lock();
-            let (failures, _spawn_gate) = chela_rpc::sweep_for_exit(SIGNAL_GRACE);
-            chela_policy::process_registry::report_sweep_failures(&failures);
-            // SAFETY: leaves at once, after the sweep, without running destructors.
-            unsafe { libc::_exit(128 + sig) }
-        }
+        while match unsafe { libc::sigwait(&set, &mut sig) } {
+            0 => false,
+            libc::EINTR => true,
+            _ => return,
+        } {}
+        let _gate = EXIT_GATE.lock();
+        let (failures, _spawn_gate) = chela_rpc::sweep_for_exit(SIGNAL_GRACE);
+        chela_policy::process_registry::report_sweep_failures(&failures);
+        // SAFETY: leaves at once, after the sweep, without running destructors.
+        unsafe { libc::_exit(128 + sig) }
     });
     spawn(waiter).map_err(|error| {
         // SAFETY: restores the mask saved above on this thread.
