@@ -260,7 +260,7 @@ impl Unattended {
 pub(crate) fn stopped() -> ApprovedOutcome {
     ApprovedOutcome::Refused {
         policy_id: "proactive.hard_stop".into(),
-        reason: "a hard STOP is in force; `/proactive resume` releases it".into(),
+        reason: "a hard STOP is in force; remove its file, then `/proactive resume`".into(),
     }
 }
 
