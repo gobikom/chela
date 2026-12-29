@@ -1184,7 +1184,9 @@ chela-tools = 26198
 # 12857 -> 12987 (chela#50 part C, Refs #65): the login progress observer, the run_login_with wrapper and the split bind and store errors. Measured via scripts/loc-gate.sh.
 # 12987 -> 12966 (chela#609): 21 unused lines move to the chela crate (loc-budget.d/609-chat-commands-run.toml),
 # so the sum of the caps stays the same.
-chela-providers = 12966
+# 12966 -> 12894 (chela#609): 72 unused lines go, so the cap is the size scripts/loc-gate.sh measures
+# (13597 with the fragments). The sum of the caps falls from 148185 to 148113.
+chela-providers = 12894
 # 3500 -> 3580 (chela#412 P1): WorkerResult module — schema struct, atomic write, size caps,
 # git_state, task_id, sanitize (~270 prod LOC post-rustfmt; plan estimated ~155).
 # Approved bump: นุด 2026-09-04 (revised from 3500 after trim pass).
