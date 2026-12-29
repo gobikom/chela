@@ -1206,7 +1206,21 @@ printf '%s\n' "$RB_PLAIN" "${RB_PLAIN/docs\/rb-absent.txt/$RB_OLD_PATH}" >> "$RB
 rb_git add -f -A; rb_git commit -q -m rename-marker; rb_git update-ref refs/remotes/origin/main HEAD
 mkdir -p "$RB_TREE/removed:docs"; rb_git mv "$RB_OLD_PATH" removed:docs/rb-absent.txt
 rb_drop 'rb overlap'; printf '%s\n' "$RB_SINGLE" >> "$RB_TREE/PATCHES.md"
-rb_case "one removed: row replacing an absent path and a renamed path" "its file was only renamed: $RB_OLD_PATH is now removed:docs/rb-absent.txt"
+rb_case "one removed: row replacing an absent path and a renamed path" \
+  "its file was only renamed: $RB_OLD_PATH is now removed:docs/rb-absent.txt (keep the row, or name the new path in it; a new path starting with removed: cannot be named)"
+rb_git update-ref refs/remotes/origin/main "$RB_BASE"
+# A legacy tab neither hides a missing entry nor makes one replacement count twice.
+RB_TAB=${RB_PLAIN/docs\//$'\t'docs\/}
+printf '%s\n' "${RB_TAB/rb overlap/rb tab absent}" \
+  "| 2026-01-08 | removed:$RB_A"$'\t'" | rb tab present | rb why |" \
+  "$RB_PLAIN" "$RB_TAB" >> "$RB_TREE/PATCHES.md"
+rb_git add -f -A; rb_git commit -q -m legacy-tabs; rb_git update-ref refs/remotes/origin/main HEAD
+RB_TABS=$(rb_git rev-parse HEAD)
+rb_drop 'rb tab absent'; rb_case "a deleted leading-tab row whose file was already absent" "its file was already gone (the one edit accepted is removed:docs/rb-absent.txt with"
+rb_git reset -q --hard "$RB_TABS"; rb_drop 'rb tab present'
+rb_case "a deleted trailing-tab removed: row whose file stayed" "$RB_GONE, and this change does not remove its file: removed:$RB_A"
+rb_git reset -q --hard "$RB_TABS"; rb_drop 'rb overlap'; printf '%s\n' "$RB_SINGLE" >> "$RB_TREE/PATCHES.md"
+rb_case "one removed: row replacing a plain and a leading-tab row" "its file was already gone (the one edit accepted is removed:docs/rb-absent.txt with"
 rb_git update-ref refs/remotes/origin/main "$RB_BASE"
 # A base with rows whose file is not there: only a file that THIS change removes frees its row.
 cp "$RB_TREE/$RB_A" "$RB_TREE/docs/rb-0.txt"

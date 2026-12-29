@@ -694,6 +694,7 @@ records_base() { # sets R_BASE, or R_WHY and returns 1
 record_entries() { # stdin: rows; prints `token<TAB>date | change | why |` per file-cell token of a dated row
   local l rest cell tok toks
   while IFS= read -r l || [ -n "$l" ]; do
+    l=${l//$'\t'/ } # The entry separator is a tab.
     [[ "$l" =~ ^\|\ 20[0-9]{2}-[0-9]{2}-[0-9]{2}\ \|\ .*\ \|\  ]] || continue
     rest=${l:15}; cell=${rest%% | *}; rest="${l:2:10} | ${rest#* | }"
     IFS=',' read -ra toks <<<"$cell"
@@ -714,6 +715,11 @@ base_rows() { # the rows of PATCHES.md and of every fragment at R_BASE; fails if
 record_count() { # $1 = entries, $2 = path, $3 = date | change | why |: how many, `removed:` or not
   grep -cxF -e "$2"$'\t'"$3" -e "removed:$2"$'\t'"$3" <<<"$1"
 }
+record_count_kept() { # $1 = base, $2 = head, $3 = path, $4 = rest
+  local count
+  count=$(record_count "$1" "$3" "$4")
+  [ "$count" -gt 0 ] && [ "$(record_count "$2" "$3" "$4")" -ge "$count" ]
+}
 check_records() {
   local rows base head renames missing tok rest path new n
   rows=$(base_rows 2>/dev/null) || { fail "records: cannot read $PATCHES and $PATCHES_DIR/ at the base $R_BASE"; return; }
@@ -730,13 +736,12 @@ check_records() {
   while IFS=$'\t' read -r tok rest; do
     [ -n "$tok" ] || continue
     path=${tok#removed:}
-    if [[ "$path" != "$tok" && "$path" != removed:* ]] \
-      && [ "$(record_count "$head" "$path" "$rest")" -ge "$(record_count "$base" "$path" "$rest")" ]; then
+    if [[ "$path" != "$tok" && "$path" != removed:* ]] && record_count_kept "$base" "$head" "$path" "$rest"; then
       continue
     fi
     if [ "$path" = "$tok" ] && [[ "$path" =~ ^[A-Za-z0-9_.][A-Za-z0-9_./-]*$ ]] \
       && [ ! -e "$path" ] && [ ! -L "$path" ] && ! git cat-file -e "$R_BASE:$path" 2>/dev/null; then
-      if [ "$(record_count "$head" "$path" "$rest")" -ge "$(record_count "$base" "$path" "$rest")" ]; then continue; fi
+      if record_count_kept "$base" "$head" "$path" "$rest"; then continue; fi
       fail "a dated record of the base is gone or was edited, and its file was already gone (the one edit accepted is removed:$path with the same date, change and reason): $tok: ${rest:0:90}"
       continue
     fi
@@ -745,7 +750,7 @@ check_records() {
       new=$(awk -F'\t' -v p="$path" '$2 == p { print $3; exit }' <<<"$renames")
       [ -n "$new" ] || continue
       if [[ "$new" != removed:* ]] && grep -qxF -- "$new"$'\t'"$rest" <<<"$head"; then continue; fi
-      fail "a dated record is gone, but its file was only renamed: $path is now $new (keep the row, or name the new path in it): ${rest:0:90}"
+      fail "a dated record is gone, but its file was only renamed: $path is now $new (keep the row, or name the new path in it; a new path starting with removed: cannot be named): ${rest:0:90}"
       continue
     fi
     fail "a dated record of the base is gone or was edited, and this change does not remove its file: $tok: ${rest:0:90}"
