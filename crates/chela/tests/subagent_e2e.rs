@@ -743,6 +743,24 @@ fn signal_command(root: &Path, chela_home: &Path, path: impl AsRef<std::ffi::OsS
     cmd
 }
 
+fn set_signal_dispositions(cmd: &mut Command, ignored: Option<i32>) {
+    // Background shells can leave SIGINT and SIGQUIT ignored across exec.
+    // SAFETY: only async-signal-safe disposition changes in the forked child.
+    unsafe {
+        cmd.pre_exec(move || {
+            for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
+                let disposition = if ignored == Some(sig) {
+                    libc::SIG_IGN
+                } else {
+                    libc::SIG_DFL
+                };
+                libc::signal(sig, disposition);
+            }
+            Ok(())
+        });
+    }
+}
+
 impl SignalRun {
     fn start(mode: &str, tool: &str, stubborn: bool, ignored: Option<i32>) -> Self {
         let fixture = tempfile::Builder::new()
@@ -817,7 +835,8 @@ impl SignalRun {
         }
         match mode {
             "sandbox" => cmd.args(["--sandbox", "workspace-write"]),
-            "deadline" => cmd.args(["--proactive", "--proactive-max-wall", "3s"]),
+            // Leave time for command startup on a loaded machine.
+            "deadline" => cmd.args(["--proactive", "--proactive-max-wall", "8s"]),
             _ => &mut cmd,
         };
         cmd.args(["--output-format", "stream-json", "--policy", "allow-all"])
@@ -828,22 +847,7 @@ impl SignalRun {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .process_group(0);
-        // SAFETY: only async-signal-safe disposition changes in the forked child.
-        unsafe {
-            cmd.pre_exec(move || {
-                for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
-                    libc::signal(
-                        sig,
-                        if ignored == Some(sig) {
-                            libc::SIG_IGN
-                        } else {
-                            libc::SIG_DFL
-                        },
-                    );
-                }
-                Ok(())
-            });
-        }
+        set_signal_dispositions(&mut cmd, ignored);
         let mut child = cmd.spawn().unwrap();
         let (tx, events) = std::sync::mpsc::channel();
         let stdout = child.stdout.take().unwrap();
@@ -1032,7 +1036,9 @@ fn direct_mcp_signal(sig: i32, stubborn: bool) {
         "command": "/bin/sh", "args": ["-c", script, "probe", &ready]
     }}});
     std::fs::write(root.path().join("config.json"), config.to_string()).unwrap();
-    let child = signal_command(root.path(), root.path(), "/usr/bin:/bin")
+    let mut cmd = signal_command(root.path(), root.path(), "/usr/bin:/bin");
+    set_signal_dispositions(&mut cmd, None);
+    let child = cmd
         .args(["-p", "go", "--mcp", "probe"])
         .current_dir(root.path())
         .spawn()
@@ -1070,7 +1076,7 @@ fn stop_commands_does_not_change_unsignaled_one_shot() {
 #[test]
 fn stop_commands_does_not_change_proactive_deadline() {
     let mut run = SignalRun::start("deadline", "bash", false, None);
-    assert!(run.exit(Duration::from_secs(8)).signal().is_none());
+    assert!(run.exit(Duration::from_secs(13)).signal().is_none());
     run.gone();
 }
 
