@@ -202,6 +202,12 @@ thread_local! {
     /// Bytes asked of the allocator: a copy made for each item shows here, wherever it is
     /// written.
     static ALLOCATED: Cell<usize> = const { Cell::new(0) };
+    /// Bytes the folded-form scans read, and the bytes [`lone_opener`] skipped over.
+    static FOLD_READ: Cell<usize> = const { Cell::new(0) };
+    /// The [`FOLD_READ`] of the stream's own scans, not of the redactions it asks for.
+    static STREAM_READ: Cell<usize> = const { Cell::new(0) };
+    /// Value prefixes [`held_value_start`] tried.
+    static HOLD_TRIES: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -397,6 +403,8 @@ fn lone_opener(
                     _ => break,
                 }
             }
+            #[cfg(test)]
+            FOLD_READ.set(FOLD_READ.get() + (k - j));
             *next = Some((j, k));
             k
         }
@@ -531,6 +539,8 @@ fn held_value_start(
         // Longest first, trying only the lengths whose last byte is the fold's last byte.
         while let Some(i) = vb[..len - 1].iter().rposition(|c| *c == last) {
             len = i + 1;
+            #[cfg(test)]
+            HOLD_TRIES.set(HOLD_TRIES.get() + 1);
             let from = fb.len() - len;
             if !form.is_char_boundary(len)
                 || !fold.is_char_boundary(from)
@@ -661,6 +671,8 @@ impl FoldScan {
             }
             i += len;
         }
+        #[cfg(test)]
+        FOLD_READ.set(FOLD_READ.get() + (i - self.pos));
         (self.pos, self.open) = (i, open);
         stop
     }
@@ -1847,7 +1859,11 @@ impl StreamingRedactor {
         if self.latched {
             return None;
         }
+        #[cfg(test)]
+        let read = FOLD_READ.get();
         let (end, forced) = self.safe_end();
+        #[cfg(test)]
+        STREAM_READ.set(STREAM_READ.get() + (FOLD_READ.get() - read));
         if forced {
             // chela#436: the 4 KiB bound read an unfinished sequence as finished, but its end
             // can still join a token across it: mask its line on and stop (fail closed).
@@ -4475,58 +4491,55 @@ mod tests {
 
     // ---- chela#436 round 2: bounded work, hold-back order, open sequences, keyword cut ----
 
-    /// The CPU time this thread has used: a busy machine delays a thread, it does not make
-    /// it use more CPU, so a ratio of two such times holds under load (chela#485).
-    #[cfg(unix)]
-    fn thread_cpu() -> std::time::Duration {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `ts` is a valid, writable timespec for the call.
-        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-        assert_eq!(rc, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID)");
-        std::time::Duration::new(
-            u64::try_from(ts.tv_sec).unwrap_or(0),
-            u32::try_from(ts.tv_nsec).unwrap_or(0),
-        )
+    /// What one run did, counted on this thread (chela#545: cost is counted, not timed).
+    #[derive(Debug)]
+    struct Work {
+        passes: usize,
+        bytes: usize,
+        read: usize,
+        stream_read: usize,
+        tries: usize,
     }
 
-    /// Wall time where no thread CPU clock is read.
-    #[cfg(not(unix))]
-    fn thread_cpu() -> std::time::Duration {
-        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-        START.get_or_init(std::time::Instant::now).elapsed()
-    }
-
-    /// Whether `test` stays under `bound` times `reference`, both timed here on this thread's
-    /// CPU clock ([`thread_cpu`]; chela#485: wall time flaked under machine load); minimums
-    /// over up to 9 interleaved rounds (more samples can only lower them). A test run over
-    /// `ceiling` of wall time fails at once.
-    fn within_ratio(
-        mut test: impl FnMut(),
-        mut reference: impl FnMut(),
-        bound: f64,
-        ceiling: std::time::Duration,
-    ) -> Result<(), String> {
-        let time = |f: &mut dyn FnMut()| {
-            let (wall, cpu) = (std::time::Instant::now(), thread_cpu());
-            f();
-            (thread_cpu().saturating_sub(cpu), wall.elapsed())
-        };
-        let (mut t, mut r) = (std::time::Duration::MAX, std::time::Duration::MAX);
-        for _ in 0..9 {
-            r = r.min(time(&mut reference).0);
-            let (cpu, wall) = time(&mut test);
-            t = t.min(cpu);
-            if wall > ceiling {
-                break;
-            }
-            if t.as_secs_f64() < bound * r.as_secs_f64() {
-                return Ok(());
-            }
+    /// `run` with a cold opener memo, so that a second run counts what the first did.
+    fn counted_work(run: impl FnOnce()) -> Work {
+        OPENER_MEMO.with(|m| m.borrow_mut().clear());
+        LAST_OPENER.set(None);
+        for count in [
+            &MATCHER_PASSES,
+            &ALLOCATED,
+            &FOLD_READ,
+            &STREAM_READ,
+            &HOLD_TRIES,
+        ] {
+            count.set(0);
         }
-        Err(format!("test {t:?} vs reference {r:?} (bound {bound}x)"))
+        run();
+        Work {
+            passes: MATCHER_PASSES.get(),
+            bytes: ALLOCATED.get(),
+            read: FOLD_READ.get(),
+            stream_read: STREAM_READ.get(),
+            tries: HOLD_TRIES.get(),
+        }
+    }
+
+    /// `test`'s work and `reference`'s. Both run once first, so that what is built once per
+    /// process is not counted; `test`'s bytes are the least seen under `limit` of the
+    /// reference's bytes (see [`counted::least_until`]).
+    fn against(
+        test: impl Fn(),
+        reference: impl Fn(),
+        limit: impl Fn(usize) -> usize,
+    ) -> (Work, Work) {
+        test();
+        reference();
+        let (mut t, mut r) = (counted_work(&test), counted_work(&reference));
+        for _ in 0..2 {
+            r.bytes = r.bytes.min(counted_work(&reference).bytes);
+        }
+        t.bytes = counted::least_until(limit(r.bytes), || counted_work(&test).bytes).min(t.bytes);
+        (t, r)
     }
 
     /// Stream `text` in `delta`-byte pieces; the emitted text.
@@ -4580,9 +4593,10 @@ mod tests {
     }
 
     /// I1 (round 2): a stream reads each delta's folded form once: a stream of credential
-    /// openers, in 32-byte and 4 KiB deltas, and markdown in 24-byte deltas, cost about what
-    /// main's per-delta work costs (821b1cd0 refolded the whole buffer up to 16 times a delta:
-    /// 600x on the openers).
+    /// openers, in 32-byte and 4 KiB deltas, and markdown in 24-byte deltas (821b1cd0
+    /// refolded the whole buffer up to 16 times a delta: 600x on the openers). chela#545: the
+    /// bytes its own scans read are counted, and its matcher passes and bytes allocated are
+    /// held to 3x those of main's per-delta work.
     #[test]
     fn streaming_work_is_bounded_by_the_new_text() {
         let r = SecretRedactor::new(&secrets(&[("DB", "Zq9vLm3Xr7Wp2Ks8")]));
@@ -4595,29 +4609,36 @@ mod tests {
             ("openers/4096", &big, 4096),
             ("markdown/24", &md, 24),
         ] {
-            let verdict = within_ratio(
+            let (work, main) = against(
                 || {
                     std::hint::black_box(stream(&r, text, delta));
                 },
                 || stream_reference(&r, text, delta),
-                3.0,
-                std::time::Duration::from_secs(30),
+                |main| 3 * main,
             );
-            if let Err(why) = verdict {
-                failed.push(format!("{name}: {why}"));
+            // Four scans, each reading a byte once, and the partial last line folded again.
+            let read = text.len()..6 * text.len();
+            if !read.contains(&work.stream_read)
+                || work.passes > 3 * main.passes
+                || work.bytes >= 3 * main.bytes
+            {
+                failed.push(format!(
+                    "{name}: {} bytes of text, {work:?} against main's {main:?}",
+                    text.len()
+                ));
             }
         }
         assert!(failed.is_empty(), "{failed:#?}");
     }
 
     /// I2 (round 2): the cut at an invisible char bisects and is budgeted, so text of short
-    /// tokens split by NULs costs about what main's rules cost (821b1cd0 re-ran the matcher
-    /// up to 64 times a span: ~360x).
+    /// tokens split by NULs costs a bounded amount (821b1cd0 re-ran the matcher up to 64
+    /// times a span: ~360x main's rules). chela#545: counted, not timed: the matcher passes
+    /// do not grow with the spans, and 4x the text reads and allocates under 6x the bytes.
     #[test]
     fn fold_cut_work_is_bounded() {
         let r = SecretRedactor::new(&HashMap::new());
         let unit = format!("ghp_{} ", "A\0".repeat(24));
-        let text = unit.repeat(64 * 1024 / unit.len());
         for (name, sink) in [
             (
                 "redact_for_display",
@@ -4625,17 +4646,28 @@ mod tests {
             ),
             ("display_safe", &|t: &str| r.display_safe(t)),
         ] {
-            let verdict = within_ratio(
-                || {
+            let work = |size: usize| {
+                let text = unit.repeat(size / unit.len());
+                let run = || {
                     std::hint::black_box(sink(&text));
-                },
-                || {
-                    std::hint::black_box(only_rules(Only::Main, || sink(&text)));
-                },
-                8.0,
-                std::time::Duration::from_secs(30),
+                };
+                against(run, run, |bytes| bytes.saturating_add(1)).0
+            };
+            // The small size is checked first: a matcher pass a cut fails before the large run.
+            let small = work(8 * 1024);
+            assert!(
+                small.read >= 8_000 && (1..=64).contains(&small.passes),
+                "{name}: {small:?} at 8 KiB"
             );
-            assert!(verdict.is_ok(), "{name}: {verdict:?}");
+            let mut large = work(32 * 1024);
+            large.bytes =
+                counted::least_until(6 * small.bytes, || work(32 * 1024).bytes).min(large.bytes);
+            assert!(
+                (1..=64).contains(&large.passes)
+                    && large.read < 6 * small.read
+                    && large.bytes < 6 * small.bytes,
+                "{name}: {large:?} at 32 KiB against {small:?} at 8 KiB"
+            );
         }
     }
 
@@ -4771,8 +4803,10 @@ mod tests {
         }
     }
 
-    /// I1 (round 3): known-value holds cost what main's per-delta overlap check costs: many
-    /// values, long values, 1-byte deltas (5a1d5208: 15x to 18x).
+    /// I1 (round 3): known-value holds cost about what main's per-delta overlap check costs:
+    /// many values, long values, 1-byte deltas (5a1d5208: 15x to 18x). chela#545: the value
+    /// prefixes tried and the bytes the stream's scans read are counted, and its matcher
+    /// passes and bytes allocated are held to 3x main's.
     #[test]
     fn known_value_holds_cost_what_main_s_do() {
         let mut failed = Vec::new();
@@ -4783,16 +4817,28 @@ mod tests {
         ] {
             let r = SecretRedactor::new(&sk_values(count, len));
             let text = listing(size);
-            let verdict = within_ratio(
+            let (work, main) = against(
                 || {
                     std::hint::black_box(stream(&r, &text, delta));
                 },
                 || stream_reference(&r, &text, delta),
-                3.0,
-                std::time::Duration::from_secs(30),
+                |main| 3 * main,
             );
-            if let Err(why) = verdict {
-                failed.push(format!("{name}: {why}"));
+            let deltas = text.len().div_ceil(delta);
+            // A delta tries, for each value, only the prefixes that end in the last byte: a
+            // few, or about one in 50 of a long value's.
+            let tries = 1..=deltas * count * (4 + len / 16);
+            // Four scans, and the partial last line (under 48 bytes) folded again, a delta.
+            let read = text.len()..6 * text.len() + 48 * deltas;
+            if !tries.contains(&work.tries)
+                || !read.contains(&work.stream_read)
+                || work.passes > 3 * main.passes
+                || work.bytes >= 3 * main.bytes
+            {
+                failed.push(format!(
+                    "{name}: {} bytes of text, {work:?} against main's {main:?}",
+                    text.len()
+                ));
             }
         }
         assert!(failed.is_empty(), "{failed:#?}");
@@ -5015,14 +5061,14 @@ mod tests {
 
     /// chela#485 (PR #566 review I1): a run of line breaks after a word costs one pass, not
     /// one per break: one-shot and streamed text with 40k breaks in a row cost about what
-    /// main's sinks cost (b27ddb40: seconds against milliseconds).
+    /// main's sinks cost (b27ddb40: seconds against milliseconds). chela#545: the bytes
+    /// read, the matcher passes and the bytes allocated are counted.
     #[test]
     fn a_run_of_breaks_costs_one_pass() {
         let r = SecretRedactor::new(&HashMap::new());
-        let mut failed = Vec::new();
         for unit in ["\n", "\r\n", "\u{1b}[0m\n"] {
             for lead in ["g", "running"] {
-                let text = format!("{lead}{}hp_x hello world", unit.repeat(40_000));
+                let text = format!("{lead}{}hp_x hello world", unit.repeat(8_000));
                 for (sink, f) in [
                     (
                         "display",
@@ -5030,7 +5076,7 @@ mod tests {
                     ),
                     ("display_safe", SecretRedactor::display_safe),
                 ] {
-                    let verdict = within_ratio(
+                    let (work, main) = against(
                         || {
                             std::hint::black_box(f(&r, &text));
                         },
@@ -5038,28 +5084,35 @@ mod tests {
                         || {
                             std::hint::black_box(only_rules(Only::Main, || f(&r, &text)));
                         },
-                        10.0,
-                        std::time::Duration::from_secs(30),
+                        |main| 2 * main + 40 * text.len(),
                     );
-                    if let Err(why) = verdict {
-                        failed.push(format!("{sink} {lead} {unit:?}: {why}"));
-                    }
+                    // `display_safe` sanitizes first: its folds may read less than the text.
+                    // Asserted per case: a cost a break fails on the first one.
+                    assert!(
+                        (text.len() / 2..16 * text.len()).contains(&work.read)
+                            && work.passes <= main.passes + 32
+                            && work.bytes < 2 * main.bytes + 40 * text.len(),
+                        "{sink} {lead} {unit:?}: {} bytes of text, {work:?} against main's {main:?}",
+                        text.len()
+                    );
                 }
             }
         }
         let text = format!("running{}hello world\n", "\n".repeat(4_000));
-        let verdict = within_ratio(
+        let (work, main) = against(
             || {
                 std::hint::black_box(stream(&r, &text, 64));
             },
             || only_rules(Only::Main, || stream_reference(&r, &text, 64)),
-            6.0,
-            std::time::Duration::from_secs(30),
+            |main| 6 * main,
         );
-        if let Err(why) = verdict {
-            failed.push(format!("stream: {why}"));
-        }
-        assert!(failed.is_empty(), "{failed:#?}");
+        assert!(
+            (text.len()..8 * text.len()).contains(&work.stream_read)
+                && work.passes <= 3 * main.passes
+                && work.bytes < 6 * main.bytes,
+            "stream: {} bytes of text, {work:?} against main's {main:?}",
+            text.len()
+        );
     }
 
     /// chela#485 (PR #566 review M1): the stream holds a known value split by a BEL-ended
