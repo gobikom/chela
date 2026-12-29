@@ -3156,6 +3156,24 @@ fn canon_run(text: &str) -> Vec<Option<char>> {
     out
 }
 
+/// Marker-shaped brackets in byte order, without pairing a forged opener with a later one.
+fn marker_ranges(out: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    const MARK: &str = "[REDACTED:";
+    let mut openers = out.match_indices(MARK).map(|(i, _)| i).peekable();
+    let mut closes = out.match_indices(']').map(|(i, _)| i).peekable();
+    std::iter::from_fn(move || {
+        while let Some(start) = openers.next() {
+            let body = start + MARK.len();
+            while closes.next_if(|&end| end < body).is_some() {}
+            let &end = closes.peek()?;
+            if end > body && !openers.peek().is_some_and(|&next| next < end) {
+                return Some(start..end + 1);
+            }
+        }
+        None
+    })
+}
+
 /// chela#66 round 2: the origin of each byte of `out`, a multi-stage sink's output for
 /// `original`, found by alignment: the text between markers is main's text read in order
 /// (dropped and folded chars aside), and a marker covers what lies between two of those
@@ -3167,7 +3185,6 @@ fn align_origin(
     out: &str,
     ends_at: impl Fn(u32) -> bool,
 ) -> (Org, Vec<Range<usize>>) {
-    const MARK: &str = "[REDACTED:";
     let src: Vec<(char, u32, u32)> = original
         .char_indices()
         .zip(canon_run(original))
@@ -3183,18 +3200,7 @@ fn align_origin(
         });
     let unknown = (0, u32::MAX);
     let mut org: Org = Vec::with_capacity(out.len());
-    let mut markers = Vec::new();
-    // Marker ranges of `out`, in order.
-    let mut openers = out.match_indices(MARK).map(|(i, _)| i).peekable();
-    let mut closes = out.match_indices(']').map(|(i, _)| i).peekable();
-    while let Some(start) = openers.next() {
-        let body = start + MARK.len();
-        while closes.next_if(|&end| end < body).is_some() {}
-        let Some(&end) = closes.peek() else { break };
-        if end > body && !openers.peek().is_some_and(|&next| next < end) {
-            markers.push(start..end + 1);
-        }
-    }
+    let markers: Vec<_> = marker_ranges(out).collect();
     let (mut cursor, mut work, budget) = (0usize, 0usize, 64 * (out.len() + src.len() + 1));
     let mut pos = 0;
     let mut failed = false;
@@ -3739,7 +3745,7 @@ fn joiner_split_spans(text: &str) -> Vec<Span> {
 
 /// Terminal sequences and invisible forms, including raw C1 controls, terminal tails without
 /// ESC, and HTML entities. A string body stops at the next opener to keep the scan linear.
-const HIDDEN: &str = r"\x1b(?i:[\]PX^_])[^\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c})|(?i:\\+(?:u001b|x1b|033|e)[\]PX^_])[^\\\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c}|(?i:\\+(?:u0007|x07|007|a|(?:u001b|x1b|033|e)\\+)))|(?:\x1b|(?i:\\+(?:u001b|x1b|033|e)))(?:\[[0-?]*[ -/]*[@-~]|[ -/]*[0-~])|\x{9b}[0-?]*[ -/]*[@-~]|[\x{90}\x{98}\x{9d}-\x{9f}][^\x07\x1b\x{90}\x{98}\x{9c}-\x{9f}]*(?:\x07|\x1b\\|\x{9c})|\[(?:[0-9;?]+[A-Za-z]|[mK])|(?i:\\+(?:u00|x)(?:0[0-8bcef]|1[0-9a-f]|7f|ad)|\\+u(?:00[89][0-9a-f]|200[b-f]|202[013-5789a-f]|206[0-9a-f]|03[0-6][0-9a-f]|180[b-f]|3164|fe0[0-9a-f]|feff)|&(?:zwn?j|shy);)";
+const HIDDEN: &str = r"\x1b(?i:[\]PX^_])[^\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c})|(?i:\\+(?:u001b|x1b|033|e)[\]PX^_])[^\\\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c}|(?i:\\+(?:u0007|x07|007|a|(?:u001b|x1b|033|e)\\+)))|(?:\x1b|(?i:\\+(?:u001b|x1b|033|e)))(?:\[[0-?]*[ -/]*[@-~]|[ -/]*[0-~])|\x{9b}[0-?]*[ -/]*[@-~]|[\x{90}\x{98}\x{9d}-\x{9f}][^\x07\x1b\x{90}\x{98}\x{9c}-\x{9f}]*(?:\x07|\x1b\\|\x{9c})|\[(?:[0-9;?]+[A-Za-z]|[mK])|(?i:\\+(?:u00|x)(?:0[0-8bcef]|1[0-9a-f]|7f|ad)|\\+u(?:00[89][0-9a-f]|200[b-f]|202[013-5789a-f]|206[0-9a-f]|03[0-6][0-9a-f]|180[b-f]|115f|1160|3164|ffa0|fe0[0-9a-f]|feff)|&(?:zwn?j|shy);)";
 
 /// Display patterns with a vendor opener; JWTs and generic credential shapes stay out.
 const VENDOR: [usize; 11] = [0, 1, 2, 3, 4, GLUED_SK, 6, AWS_KEY_ID, 13, 14, NEW_SHAPES];
@@ -3766,15 +3772,22 @@ fn vendor_runs(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     })
 }
 
-/// `text` without the chars [`crate::text::shown_or_break`] refuses and, if given, the
-/// sequences `hidden` reads; and the byte of `text` each byte came from.
+fn whole_text_hidden(c: char) -> bool {
+    matches!(c, '\r' | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}')
+        || !crate::text::shown_or_break(c)
+}
+
+/// `text` without hidden characters and, if given, the sequences `hidden` reads;
+/// and the byte of `text` each byte came from. CRLF stays a break.
 fn bare(text: &str, hidden: Option<&Regex>) -> (String, Vec<usize>) {
     let (mut view, mut at, mut from) = (String::new(), Vec::new(), 0);
     let mut keep = |part: Range<usize>| {
-        let chars = text[part.clone()].char_indices();
-        for (i, c) in chars.filter(|(_, c)| crate::text::shown_or_break(*c)) {
-            view.push(c);
-            at.extend((0..c.len_utf8()).map(|k| part.start + i + k));
+        for (offset, c) in text[part.clone()].char_indices() {
+            let i = part.start + offset;
+            if !whole_text_hidden(c) || (c == '\r' && text.as_bytes().get(i + 1) == Some(&b'\n')) {
+                view.push(c);
+                at.extend(i..i + c.len_utf8());
+            }
         }
     };
     if let Some(hidden) = hidden {
@@ -3785,6 +3798,49 @@ fn bare(text: &str, hidden: Option<&Regex>) -> (String, Vec<usize>) {
     }
     keep(from..text.len());
     (view, at)
+}
+
+fn marker_split_shows(out: &str, known_label: &dyn Fn(&str) -> bool, hidden: &Regex) -> bool {
+    let token = |at: &[usize], gap: &[u8]| {
+        let i = at[0];
+        let j = at[7];
+        j == i + 7
+            && gap[i..=j]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    };
+    let mut marks = marker_ranges(out)
+        .filter(|m| genuine_marker_len(&out[m.clone()], known_label).is_some())
+        .peekable();
+    if marks.peek().is_none() {
+        return false;
+    }
+    // A marker bounds the hidden run (a bare ESC must not consume the marker's `[`).
+    // Each gap is scanned at most once, even if both ends meet a marker.
+    let mut prev_end = 0;
+    for mark in marks.map(Some).chain([None]) {
+        let end = mark.as_ref().map_or(out.len(), |m| m.start);
+        let gap = &out[prev_end..end];
+        if gap.len() > 8 {
+            let (_, at) = bare(gap, Some(hidden));
+            let bytes = gap.as_bytes();
+            if prev_end != 0
+                && at
+                    .get(..8)
+                    .is_some_and(|head| head[0] > 0 && token(head, bytes))
+                || mark.is_some()
+                    && at.len() >= 8
+                    && at[at.len() - 1] + 1 < gap.len()
+                    && token(&at[at.len() - 8..], bytes)
+            {
+                return true;
+            }
+        }
+        if let Some(mark) = mark {
+            prev_end = mark.end;
+        }
+    }
+    false
 }
 
 /// The known values a caller finds on a view of a text (its bytes' places in the text are the
@@ -3808,13 +3864,22 @@ pub fn withhold_split(
     }
     // Intermediate sinks must produce their ordinary text for the whole-text decision.
     let out = with_withholds(false, || sink(text));
-    let hides = |c| matches!(c, '\\' | '[' | '&') || !crate::text::shown_or_break(c);
-    if current_only().is_some() || !text.contains(hides) {
+    if current_only().is_some() {
+        return out;
+    }
+    let has_hidden = text.contains(|c| matches!(c, '\\' | '[' | '&') || whole_text_hidden(c));
+    if !has_hidden && !out.contains("[REDACTED:") {
         return out;
     }
     static HIDDEN_RE: OnceLock<Regex> = OnceLock::new();
     static BARE_ESC_RE: OnceLock<Regex> = OnceLock::new();
     let hidden = HIDDEN_RE.get_or_init(|| Regex::new(HIDDEN).expect("hidden forms compile"));
+    if marker_split_shows(&out, known_label, hidden) {
+        return "[REDACTED:unaligned]".into();
+    }
+    if !has_hidden {
+        return out;
+    }
     // An escaped ESC can stand alone or be followed by a terminal sequence.
     let esc = BARE_ESC_RE.get_or_init(|| Regex::new(r"\\+(?i:u001b|x1b)").unwrap());
     let mut views = vec![
@@ -6575,6 +6640,26 @@ mod tests {
         let source = format!("{source}_");
         let shown = "[REDACTED:github-token]_";
         assert_eq!(apply(&source, shown), shown);
+    }
+
+    #[test]
+    fn whole_text_checks_marks_even_when_the_source_has_no_hidden_forms() {
+        let shown = "[REDACTED:github-token]\rSynthetic";
+        assert_eq!(
+            whole_text(|| withhold_split("plain", &|_| shown.into(), &|_, _| vec![], &|_| false)),
+            "[REDACTED:unaligned]"
+        );
+    }
+
+    #[test]
+    fn whole_text_scans_many_markers_and_a_long_hidden_run() {
+        let hidden = Regex::new(HIDDEN).unwrap();
+        let mut shown = "[REDACTED:github-token]\x1b[0m short ".repeat(10_000);
+        shown.push_str("[REDACTED:github-token]");
+        shown.push_str(&"\u{200b}".repeat(100_000));
+        assert!(!marker_split_shows(&shown, &|_| false, &hidden));
+        shown.push_str("Longword");
+        assert!(marker_split_shows(&shown, &|_| false, &hidden));
     }
 
     #[test]

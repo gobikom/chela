@@ -16743,6 +16743,75 @@ mod tests {
         assert_eq!(events[2]["output"], mark);
     }
 
+    fn assert_all_secret_splits(hidden_forms: &[&str]) {
+        use chela_kernel::TurnObserver;
+        let body = ["Q7w9C4v8N2", "a5J6s3F7d1", "B8y4K2m9P6", "z3H5t7"].concat();
+        let registered = ["Qa7Synthetic", "BlueCedar7174"].concat();
+        let mut leaks = Vec::new();
+        for (family, value) in [
+            ("github", format!("ghp_{body}")),
+            ("openai", format!("sk-proj-{body}")),
+            ("slack", format!("xoxb-{body}")),
+            ("registered", registered.clone()),
+        ] {
+            for &hidden in hidden_forms {
+                for i in 1..value.len() {
+                    let split = format!("sample {}{hidden}{} end", &value[..i], &value[i..]);
+                    // Generic tool results are known-value masked before the observer. Also
+                    // exercise the already display-masked spelling (including vendor markers).
+                    let secrets = [
+                        ("SECRET", registered.as_str()),
+                        ("PREFIX", &registered[..12]),
+                    ];
+                    // Register the exact first piece in one case so the ordinary tool mask
+                    // can consume it before the final boundary sees the rest.
+                    let known = if family == "registered" && i == 12 {
+                        &secrets[..]
+                    } else {
+                        &secrets[..1]
+                    };
+                    let (mut stream, recorder) = redacting_stream_observer(known, None);
+                    let tool = stream.redactor.redact(&split);
+                    let pre_masked = stream.redactor.redact_for_display_json(&tool);
+                    stream.on_tool_result("raw", &tool, false);
+                    stream.on_tool_result("masked", &pre_masked, false);
+                    stream.on_assistant_text(&split);
+                    let [event, line] =
+                        super::error_texts(&split, "turn_error", Some(&stream.redactor));
+                    let events: Vec<_> = recorder.events().collect();
+                    assert_eq!(events.len(), 3);
+                    for (sink, shown) in [
+                        ("tool", events[0]["output"].as_str().unwrap()),
+                        ("pre-masked tool", events[1]["output"].as_str().unwrap()),
+                        ("message", events[2]["text"].as_str().unwrap()),
+                        ("error event", &event),
+                        ("error line", &line),
+                    ] {
+                        if (0..=value.len() - 8).any(|j| shown.contains(&value[j..j + 8])) {
+                            leaks.push((family, hidden, i, sink));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            leaks.is_empty(),
+            "{} leaks; first cases: {:?}",
+            leaks.len(),
+            &leaks[..leaks.len().min(12)]
+        );
+    }
+
+    #[test]
+    fn final_boundaries_hide_control_split_secrets() {
+        assert_all_secret_splits(&["\x1b[0m", "\u{200b}", "\r"]);
+    }
+
+    #[test]
+    fn final_boundaries_hide_filler_split_secrets() {
+        assert_all_secret_splits(&["\u{115f}", "\u{1160}", "\u{3164}", "\u{ffa0}"]);
+    }
+
     #[test]
     fn error_withholding_uses_the_whole_error() {
         let (head, tail) = ("Qa7Synthetic", "BlueCedar7174");

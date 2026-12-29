@@ -132,6 +132,45 @@ fn whole_text_skips_registered_masks() {
 }
 
 #[test]
+fn marker_adjacent_to_hidden_and_a_token() {
+    let r = SecretRedactor::new(&[("K".into(), ["Qa7Synthetic", "BlueCedar7174"].concat())].into());
+    let boundary = |text: &str| whole_text(|| r.redact_for_display_json(text));
+    let token = "Q7w9-_C4";
+    for marker in ["[REDACTED:github-token]", "[REDACTED:K]"] {
+        for hidden in ["\x1b[0m", "\u{200b}", "\r", "\x1b[0m\u{200b}\r", "\u{ffa0}"] {
+            for text in [
+                format!("{marker}{hidden}{token}"),
+                format!("{token}{hidden}{marker}"),
+            ] {
+                assert_eq!(r.redact_for_display_json(&text), text);
+                assert_eq!(boundary(&text), "[REDACTED:unaligned]", "{text:?}");
+            }
+        }
+        for suffix in [
+            "\x1b[0m longword",
+            "\x1b[0m\nlongword",
+            "\x1b[0m\tlongword",
+            "\x1b[0m.longword",
+            "\x1b[0mshorter",
+            "\r\nlongword",
+            "longword",
+        ] {
+            let text = format!("{marker}{suffix}");
+            assert_eq!(boundary(&text), text);
+        }
+    }
+    let no_marker = "ordinary\u{200b}longword";
+    assert_eq!(boundary(no_marker), no_marker);
+    let forged = "[REDACTED:never-written][0mordinarylongword";
+    assert_eq!(whole_text(|| scrub_one_line(forged)), forged);
+    let genuine = forged.replace("never-written", "github-token");
+    assert_eq!(
+        whole_text(|| scrub_one_line(&genuine)),
+        "[REDACTED:unaligned]"
+    );
+}
+
+#[test]
 fn consecutive_sinks_keep_the_scope() {
     let split = format!("ghp_{}[1;31m{}", "K7".repeat(4), "q9".repeat(14));
     whole_text(|| {

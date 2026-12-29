@@ -1080,8 +1080,10 @@ resume(session_id) -> session                           # reattach from SQLite s
     back until a newline, before an unclosed `-----BEGIN`, and before a tail that could still become a known
     value — so the deltas since the last `message_delta_reset` (or the call start), concatenated, are
     a prefix of the display-redacted `message` text of a call that has one text block, unless that
-    `message` is withheld: it is then only `[REDACTED:unaligned]` (chela#601). Whole-text
-    withholding applies only to final message text, tool result output, the paired error message
+    `message` is withheld: it is then only `[REDACTED:unaligned]` (chela#601). Withholding
+    also covers a possible token fragment of at least eight characters separated from an
+    existing redaction marker only by hidden characters. Whole-text withholding applies
+    only to final message text, tool result output, the paired error message
     and line, and session approval display text. It is off when `CHELA_SUBAGENT` is set.
     Other output, including streaming previews, keeps its ordinary redaction. A tool call
     ends a text block: the held tail is released and the next block is redacted on its own, as its
