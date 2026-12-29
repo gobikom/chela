@@ -237,7 +237,7 @@ pub fn frame_for(text: &str, skills: &[Listed], commands: Option<&[String]>) -> 
     let announced = commands.iter().any(|command| command == name);
     if name == "model" && !(announced && matches!(rest, "" | "--list")) {
         if announced && rest.starts_with('-') {
-            let given = crate::queue::preview(rest);
+            let given = crate::queue::preview(&crate::queue::shown(rest));
             return Err(Error::other(format!(
                 "unknown option `{given}` — use /model, /model --list, or /model <name>"
             )));

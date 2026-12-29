@@ -121,6 +121,11 @@ pub struct InputQueue {
 
 /// First 80 chars, `\n`/`\t` flattened, cut on a char boundary (mirrors chela's
 /// `ack_preview`).
+/// Typed text as a row may show it: cleaned, then masked. Shorten only the result.
+pub fn shown(text: &str) -> String {
+    crate::scrub::scrub(&crate::events::sanitize(text.to_string()))
+}
+
 pub fn preview(text: &str) -> String {
     let flat: String = text
         .trim()
@@ -169,7 +174,7 @@ impl InputQueue {
         steer: bool,
         model: bool,
     ) {
-        let text = crate::scrub::scrub(&crate::events::sanitize(text.to_string()));
+        let text = shown(text);
         self.frames.insert(
             seq,
             FramedLine {
@@ -257,9 +262,11 @@ impl InputQueue {
                         self.framed_waiting = self.framed_waiting.map(|n| n.saturating_sub(1));
                     }
                     // Steers left at the turn's end wait in chela as one prompt, without a receipt.
-                    let count = |state| self.frames.values().filter(|l| l.state == state).count();
-                    let most = count(Queued) + count(Steering).min(1);
-                    self.framed_waiting = self.framed_waiting.map(|n| n.min(most));
+                    if line.state == Steering {
+                        let count = |s| self.frames.values().filter(|l| l.state == s).count();
+                        let most = count(Queued) + count(Steering).min(1);
+                        self.framed_waiting = self.framed_waiting.map(|n| n.min(most));
+                    }
                     if not_delivered || !line.echoed {
                         rows.push(not_run(
                             if not_delivered {

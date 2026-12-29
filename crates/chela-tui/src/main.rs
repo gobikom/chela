@@ -2073,7 +2073,7 @@ fn send_input(app: &mut App, stdin: Option<&mut dyn Write>, line: &str, typed: b
                             .sent_frame(seq, line, echoed, starts_turn, text.is_some(), model);
                     }
                     if typed && (!app.live.input_events || immediate) {
-                        let rows = [queue::echo_row(line), vec![]];
+                        let rows = [queue::echo_row(&queue::shown(line)), vec![]];
                         if app.awaiting_start.is_some() {
                             app.deferred.extend(rows.map(|row| (immediate, row)));
                         } else {
@@ -2123,8 +2123,7 @@ fn send_input(app: &mut App, stdin: Option<&mut dyn Write>, line: &str, typed: b
         None => "replay: prompt not sent".to_string(),
     };
     let tail = if app.live.input_events || app.awaiting_start.is_some() || app.closed {
-        let line = scrub::scrub(&events::sanitize(line.to_string()));
-        format!(": {}", queue::preview(&line))
+        format!(": {}", queue::preview(&queue::shown(line)))
     } else {
         String::new()
     };
@@ -2152,7 +2151,7 @@ fn send_startup_lines(app: &mut App, mut stdin: Option<&mut dyn Write>) -> std::
                 submit(app, stdin.as_mut().map(|w| &mut **w as &mut dyn Write))?;
                 let unsent = app.input.take();
                 if !unsent.is_empty() {
-                    let unsent = scrub::scrub(&events::sanitize(unsent));
+                    let unsent = queue::shown(&unsent);
                     app.pending
                         .push(events::closing_row(format!("not sent: {unsent}")));
                 }
@@ -13302,6 +13301,40 @@ mod wire_tests {
             json!({"type": "error", "code": "attachment_refused"}),
         );
         assert!(!app.live.busy);
+    }
+
+    #[test]
+    fn framed_queue_refused_model_keeps_the_count_of_other_lines() {
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        for line in ["its receipt is lost", "second", "/model opus"] {
+            type_line(&mut app, line, &mut out);
+        }
+        feed(&mut app, received(2, 2));
+        feed(&mut app, rejected("t3", "not_delivered"));
+        assert_eq!(app.queue.waiting(), 2);
+    }
+
+    #[test]
+    fn framed_echo_and_refused_option_are_masked() {
+        let secret = "example-secret-token";
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        feed(&mut app, json!({"type": "turn_start"}));
+        type_line(&mut app, &format!("/steer Bearer {secret}"), &mut out);
+        assert!(
+            String::from_utf8_lossy(&out).contains(secret),
+            "sent as typed"
+        );
+        app.live.commands = vec!["model".into()];
+        for pad in [0, 50] {
+            let line = format!("/model --{} Bearer {secret}", "a".repeat(pad));
+            type_line(&mut app, &line, &mut out);
+        }
+        let rows = text(&app);
+        assert!(!rows.contains("example-"), "{rows}");
+        assert!(rows.contains("/steer Bearer [REDACTED:auth]"), "{rows}");
+        assert_eq!(rows.matches("unknown option").count(), 2, "{rows}");
     }
 
     #[test]
