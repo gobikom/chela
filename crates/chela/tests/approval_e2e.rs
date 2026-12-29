@@ -732,10 +732,6 @@ done
     assert_held(last, "bash", &err);
 }
 
-fn openai_bash_sse(command: &str) -> String {
-    openai_tool_sse("bash", &json!({"command": command}))
-}
-
 fn openai_tool_sse(tool: &str, input: &Value) -> String {
     let arguments = input.to_string();
     let call = json!({"index":0,"id":"call_1","type":"function",
