@@ -171,6 +171,35 @@ fn marker_adjacent_to_hidden_and_a_token() {
 }
 
 #[test]
+fn registered_prefix_leaves_a_split_run_at_any_offset() {
+    let prefix = ["Cobalt", "Orchid", "74"].concat();
+    let rest = ["Mint", "Birch", "93", "Lavender"].concat();
+    let r = SecretRedactor::new(
+        &[
+            ("PREFIX".into(), prefix.clone()),
+            ("WHOLE".into(), format!("{prefix}{rest}")),
+        ]
+        .into(),
+    );
+    for offset in [0, 1, 4, 10] {
+        let (head, tail) = rest.split_at(offset);
+        let source = format!("{prefix}{head}\\x0b{tail}");
+        let shown = format!("[REDACTED:PREFIX]{head}\\x0b{tail}");
+        assert_eq!(r.redact_for_display_json(&source), shown, "{offset}");
+        assert_eq!(
+            whole_text(|| r.withhold("plain", &|_| shown.clone())),
+            "[REDACTED:unaligned]",
+            "marker run at offset {offset}",
+        );
+        assert_eq!(
+            whole_text(|| r.redact_for_display_json(&source)),
+            "[REDACTED:unaligned]",
+            "final sink at offset {offset}",
+        );
+    }
+}
+
+#[test]
 fn consecutive_sinks_keep_the_scope() {
     let split = format!("ghp_{}[1;31m{}", "K7".repeat(4), "q9".repeat(14));
     whole_text(|| {
