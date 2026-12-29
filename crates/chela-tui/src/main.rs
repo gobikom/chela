@@ -13396,6 +13396,45 @@ mod wire_tests {
     }
 
     #[test]
+    fn framed_queue_quit_waits_only_when_chela_holds_no_line() {
+        for (case, facts, nothing_left) in [
+            ("no receipt yet", vec![], false),
+            (
+                "one line waits",
+                vec![received(1, 1), received(2, 2), taken(1, "turn", 1)],
+                false,
+            ),
+            (
+                "both ran",
+                vec![
+                    received(1, 1),
+                    received(2, 2),
+                    taken(1, "turn", 1),
+                    taken(2, "command", 0),
+                ],
+                true,
+            ),
+            (
+                "one was refused",
+                vec![received(1, 1), taken(1, "turn", 0), rejected("t2", "busy")],
+                true,
+            ),
+        ] {
+            let (mut app, mut out) = starting();
+            queue_start(&mut app);
+            for line in ["work", "/model opus"] {
+                type_line(&mut app, line, &mut out);
+            }
+            for fact in facts {
+                feed(&mut app, fact);
+            }
+            let (_tx, rx) = std::sync::mpsc::channel();
+            exit_drain(&mut app, &rx, 80);
+            assert_eq!(app.nothing_left, nothing_left, "{case}");
+        }
+    }
+
+    #[test]
     fn framed_queue_model_without_receipts_leaves_no_steer_counted() {
         let (mut app, mut out) = starting();
         queue_start(&mut app);
