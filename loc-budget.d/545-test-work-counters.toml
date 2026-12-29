@@ -1,0 +1,9 @@
+# Refs chela#545 (tests that measured time now count work): the cfg(test) counter hooks sit
+# inside product functions, where the gate counts the attributed code. No product behaviour
+# changes. The other counted lines of these hooks are test attributes it excludes.
+# Measured with scripts/loc-gate.sh on main c0e7e2d4 plus this branch: chela-context 14363 to
+# 14377, chela-transport 12480 to 12485, total 148113 to 148132. The fold lookup follow-up
+# accounts for 9 of the chela-context lines (14368 to 14377).
+[budgets]
+chela-context = 14
+chela-transport = 5
