@@ -8466,10 +8466,10 @@ fn status_for(ended: chela_kernel::TurnEnd) -> chela_context::WorkerStatus {
     }
 }
 
-/// chela#651, chela#652: whether a worker that ended its own turn is held: it left requests that
-/// wait for a person. One rule for a direct model, which ends with `done` or an ordinary stop,
-/// and an `agent/` one, where the kernel only sees the stop. `success: false` is held too: the
-/// refusal is a likely cause. A run cut short (no room, an interrupt, a skipped input) is not.
+/// chela#651, chela#652: Hold a worker with pending requests after `done` (even with
+/// `success: false`) or an ordinary stop, the only ending the kernel sees for `agent/`.
+/// A run cut short (no room, interrupt, skipped input) is not held.
+/// A stream cut after text arrives here as `AssistantStopped`.
 fn is_held(ended: TurnEnd, has_requests: bool) -> bool {
     match ended {
         TurnEnd::Done | TurnEnd::DoneFailed | TurnEnd::AssistantStopped => has_requests,
