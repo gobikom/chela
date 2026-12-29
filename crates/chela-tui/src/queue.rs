@@ -225,7 +225,7 @@ impl InputQueue {
             } => {
                 let merged = source == "steer";
                 let Some(line) = self.frames.get(&seq).filter(|line| match source.as_str() {
-                    "steer" => line.state == Steering,
+                    "steer" => line.state == Steering || line.state == Sent && line.steer,
                     "user" => matches!(line.state, Queued | Sent | Model),
                     _ => false,
                 }) else {
@@ -236,12 +236,10 @@ impl InputQueue {
                     // A duplicate merged prompt is refused after the take, before turn_end.
                     self.frames
                         .retain(|n, line| line.state != Steering || *n >= seq);
-                    for line in self
-                        .frames
-                        .values_mut()
-                        .filter(|line| line.state == Steering)
-                    {
-                        line.state = Leftover;
+                    for (n, line) in &mut self.frames {
+                        if line.state == Steering || *n == seq {
+                            line.state = Leftover;
+                        }
                     }
                 } else if let Some(line) = self.frames.remove(&seq) {
                     self.frames.retain(|_, line| line.state != Steering);
@@ -258,6 +256,10 @@ impl InputQueue {
                     if line.state == Queued {
                         self.framed_waiting = self.framed_waiting.map(|n| n.saturating_sub(1));
                     }
+                    // Steers left at the turn's end wait in chela as one prompt, without a receipt.
+                    let count = |state| self.frames.values().filter(|l| l.state == state).count();
+                    let most = count(Queued) + count(Steering).min(1);
+                    self.framed_waiting = self.framed_waiting.map(|n| n.min(most));
                     if not_delivered || !line.echoed {
                         rows.push(not_run(
                             if not_delivered {

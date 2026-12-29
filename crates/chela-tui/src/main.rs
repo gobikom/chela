@@ -2123,7 +2123,8 @@ fn send_input(app: &mut App, stdin: Option<&mut dyn Write>, line: &str, typed: b
         None => "replay: prompt not sent".to_string(),
     };
     let tail = if app.live.input_events || app.awaiting_start.is_some() || app.closed {
-        format!(": {}", queue::preview(line))
+        let line = scrub::scrub(&events::sanitize(line.to_string()));
+        format!(": {}", queue::preview(&line))
     } else {
         String::new()
     };
@@ -2151,6 +2152,7 @@ fn send_startup_lines(app: &mut App, mut stdin: Option<&mut dyn Write>) -> std::
                 submit(app, stdin.as_mut().map(|w| &mut **w as &mut dyn Write))?;
                 let unsent = app.input.take();
                 if !unsent.is_empty() {
+                    let unsent = scrub::scrub(&events::sanitize(unsent));
                     app.pending
                         .push(events::closing_row(format!("not sent: {unsent}")));
                 }
@@ -13239,6 +13241,96 @@ mod wire_tests {
         for line in ["/compact", "/retry"] {
             assert_eq!(text(&app).matches(&format!("❯ {line}")).count(), 1);
         }
+    }
+
+    #[test]
+    fn framed_queue_refused_leftover_steer_leaves_nothing_waiting() {
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        feed(&mut app, json!({"type": "turn_start"}));
+        for (n, line) in [(1, "/steer one"), (2, "/steer two")] {
+            type_line(&mut app, line, &mut out);
+            feed(
+                &mut app,
+                json!({"type": "input_received", "input_seq": n, "disposition": "steer", "waiting": 0}),
+            );
+        }
+        feed(&mut app, json!({"type": "turn_end"}));
+        // The leftover steers now wait as one prompt; only the next count says so.
+        type_line(&mut app, "next", &mut out);
+        feed(&mut app, received(3, 2));
+        feed(&mut app, rejected("t3", "not_delivered"));
+        assert_eq!(app.queue.waiting(), 1);
+        feed(&mut app, rejected("t1", "not_delivered"));
+        assert!(app.live.busy && app.queue.waiting() == 1);
+        feed(&mut app, rejected("t2", "not_delivered"));
+        assert!(!app.live.busy && app.queue.strip_text().is_none());
+    }
+
+    #[test]
+    fn framed_queue_takes_a_steer_whose_receipt_was_lost() {
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        feed(&mut app, json!({"type": "turn_start"}));
+        type_line(&mut app, "a prompt", &mut out);
+        type_line(&mut app, "/steer go left", &mut out);
+        for (n, source) in [(1, "steer"), (2, "steer")] {
+            feed(
+                &mut app,
+                json!({"type": "input_taken", "input_seq": n, "source": source, "kind": "turn", "waiting": 0}),
+            );
+        }
+        assert_eq!(app.queue.unanswered(), 2);
+        feed(&mut app, json!({"type": "turn_end"}));
+        assert_eq!(app.queue.unanswered(), 1, "the merged steer is done");
+        on_closed(&mut app, "child gone".into());
+        let rows = text(&app);
+        assert!(!rows.contains("not run (chela exited): /steer go left"));
+        assert!(rows.contains("not run (chela exited): a prompt"));
+    }
+
+    #[test]
+    fn framed_queue_refused_attachment_ends_the_wait() {
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        type_line(&mut app, "look at this", &mut out);
+        feed(&mut app, received(1, 1));
+        feed(&mut app, taken(1, "turn", 0));
+        assert!(app.live.busy);
+        feed(
+            &mut app,
+            json!({"type": "error", "code": "attachment_refused"}),
+        );
+        assert!(!app.live.busy);
+    }
+
+    #[test]
+    fn unsent_startup_line_is_masked() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mode = Mode::Live(Vec::new());
+        let mut app =
+            setup(&mode, Some(true), || Ok(wired().0.wire.unwrap())).app(Default::default());
+        type_line(
+            &mut app,
+            "early Bearer example-secret-token",
+            &mut Vec::new(),
+        );
+        queue_start(&mut app);
+        send_startup_lines(&mut app, Some(&mut Broken)).unwrap();
+        let rows = text(&app);
+        assert!(!rows.contains("example-secret-token"), "{rows}");
+        assert!(
+            rows.contains("not sent: early Bearer [REDACTED:auth]"),
+            "{rows}"
+        );
     }
 
     #[test]
