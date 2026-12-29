@@ -644,35 +644,30 @@ ok "patches: $(printf '%s\n' "$modified_dests" | grep -c .) modified files each 
 # split into one entry per file-cell token: the token, plus the row's date, change and why. Each
 # entry must still be there, in either place and at least as often. The exceptions follow the file:
 #   - the path is in the base and gone from this tree: the entry may go too, or become `removed:<path>`;
-#   - git sees the path as renamed: the entry stays as it is or names the new path (a directory: the
-#     new directory, or the new path of a file that was in it);
+#   - git sees the path as renamed: the entry stays as it is or names the new path;
 #   - an entry written `removed:<path>` may name the path again;
 #   - the path is neither in the base nor in this tree: the entry may become `removed:<path>`, with the
 #     same date, change and reason. This is the way out when two changes cross, one adding a row that
 #     names a file and the other deleting that file: main is then red until a change writes `removed:`.
-# "Gone" is what git says as well as what the disk says: a file replaced by a directory, or renamed in
-# letter case only on a disk that folds case, is gone. A directory replaced by a file of the same
-# name is still there: keep its entry.
-# A path ending in a slash is not looked up as a file or directory of the base: keep the entry,
-# except for the same `removed:<path>` rewrite allowed above when the path is absent from both trees.
 # Any other entry has to stay: a `removed:<path>`, a path that was gone before, a token that is not a
 # plain path (old rows hold some). Editing the text of a row counts as deleting it: the log is
-# append-only. A dated row of PATCHES.md inside a code fence, or an HTML comment that starts its line, is
-# refused: nobody sees it in the rendered log. Limits: a comment that opens later in a line, or in a
-# list or a quote, is not seen (telling it from a code span takes a Markdown parser); a fence opened
-# inside a list item is taken to run on past the list, and `<!-->` is read as an opened comment
-# (move the row or the fence); a new name that git quotes (a quote or control character in it) is
-# refused as a rename edit (keep the old row); a file moved with more than half of it rewritten is
-# not seen as a rename (a MODIFIED destination still needs its own dated entry, above), nor is a move
-# onto a path of the base whose old content was small or similar;
-# other HTML that hides text is not looked for; and only dated rows are compared: the verdict table and
-# the MANIFEST have their own checks.
+# append-only. Limits: a file moved with more than half of it rewritten is not seen as a rename (a
+# MODIFIED destination still needs its own dated entry, above), nor is a move onto a path of the base
+# whose old content was small or similar; a directory token is not followed through a rename;
+# a new name that git quotes, or a letter-case-only rename on a disk that folds case, is refused as
+# a rename edit (keep the old row); a file replaced by a directory is still there (keep the row).
+# A dated row of PATCHES.md inside a code fence, or an HTML comment that starts its line, is refused:
+# nobody sees it in the rendered log. A comment that opens later in a line, or in a list or a quote,
+# is not seen (telling it from a code span takes a Markdown parser). Other HTML that hides text is
+# not looked for. Only dated rows are compared: the verdict table and the MANIFEST have their own checks.
 #
 # False reds, and the edit that passes. All of them keep the record, so none hides a removal:
 #   - a file is deleted and a similar one is added or rewritten, so git reports a rename: name both, the
 #     old path as `removed:<old>` in a fragment (`removed:<old>, <new>`);
 #   - a chain (b becomes c, a becomes b): the row of b keeps b, which still exists, and may add c;
-#   - a dated row of PATCHES.md after an HTML comment that is never closed: close the comment.
+#   - a dated row of PATCHES.md after an HTML comment that is never closed: close the comment;
+#   - a fence opened inside a list item is taken to run on past the list, and `<!-->` is read as an
+#     opened comment: move the row or the fence.
 #
 # The base in GitHub Actions is HEAD^1 of the commit under test: for a pull request (a fork's too)
 # the base branch, as HEAD is GitHub's merge commit; for a push to main, main before its last commit;
@@ -745,15 +740,14 @@ record_count() { # $1 = entries, $2 = path, $3 = date | change | why |: how many
   grep -cxF -e "$2"$'\t'"$3" -e "removed:$2"$'\t'"$3" <<<"$1"
 }
 check_records() {
-  local rows base head renames deleted missing tok rest path file new news n at_base
+  local rows base head renames missing tok rest path new n
   rows=$(base_rows 2>/dev/null) || { fail "records: cannot read $PATCHES and $PATCHES_DIR/ at the base $R_BASE"; return; }
   base=$(record_entries <<<"$rows" | LC_ALL=C sort)
   [ -n "$base" ] || { fail "records: the base $R_BASE holds no dated row, so nothing can be compared"; return; }
   head=$(record_entries <<<"$PATCHES_LOG"$'\n'"$PATCHES_FRAG_ROWS" | LC_ALL=C sort)
   # Twice: -B also sees a move onto a path that existed, but may pair a plain rename differently.
-  renames=$(git -c core.quotePath=false diff --no-ext-diff -M -l0 --diff-filter=R --name-status "$R_BASE" -- \
-    && git -c core.quotePath=false diff --no-ext-diff -B -M -l0 --diff-filter=R --name-status "$R_BASE" --) \
-    && deleted=$(git -c core.quotePath=false diff --no-ext-diff --no-renames --diff-filter=D --name-only "$R_BASE" --) \
+  renames=$(git diff --no-ext-diff -M -l0 --diff-filter=R --name-status "$R_BASE" -- \
+    && git diff --no-ext-diff -B -M -l0 --diff-filter=R --name-status "$R_BASE" --) \
     || { fail "records: git cannot compare this tree with the base $R_BASE"; return; }
   missing=$(LC_ALL=C comm -23 <(printf '%s\n' "$base") <(printf '%s\n' "$head")) \
     || { fail "records: comm cannot compare the rows with the base $R_BASE"; return; }
@@ -763,32 +757,19 @@ check_records() {
     path=${tok#removed:}
     # The same record with `removed:` taken off. Counted, so one entry cannot stand in for two.
     if [ "$path" != "$tok" ] && [ "$(record_count "$head" "$path" "$rest")" -ge "$(record_count "$base" "$path" "$rest")" ]; then continue; fi
-    if [[ "$path" =~ ^[A-Za-z0-9_.][A-Za-z0-9_./-]*$ ]]; then
-      file=$path
-      at_base=$(git ls-tree --name-only "$R_BASE" -- "$file") || { fail "records: git cannot look up $path at the base $R_BASE"; continue; }
-      # git normalises the path (`..`, `//`); the disk and the rename list below take it as written.
-      [ "$at_base" = "$file" ] || at_base=""
-      if [ -z "$at_base" ] && [ "$path" = "$tok" ] && [ ! -e "$file" ] && [ ! -L "$file" ]; then
-        if [ "$(record_count "$head" "$path" "$rest")" -ge "$(record_count "$base" "$path" "$rest")" ]; then continue; fi
-        fail "a dated record of the base is gone or was edited, and its file was already gone (the one edit accepted is removed:$path with the same date, change and reason): $tok: ${rest:0:90}"
-        continue
-      fi
-      if [ -n "$at_base" ] && { { [ ! -e "$file" ] && [ ! -L "$file" ]; } || grep -qxF -- "$file" <<<"$deleted"; }; then
-        # The new path of a file; for a directory, one line per new directory (or new path of a file in it).
-        news=$(awk -F'\t' -v p="$file" '
-          { sub(/^"/, "", $2); sub(/^"/, "", $3) } # git quotes a name with a quote or a control character in it
-          $2 == p { print $3; exit }
-          index($2, p "/") == 1 {
-            tail = substr($2, length(p) + 1); at = length($3) - length(tail)
-            print ((at > 0 && substr($3, at + 1) == tail) ? substr($3, 1, at) : $3)
-          }' <<<"$renames")
-        [ -n "$news" ] || continue
-        while IFS= read -r new; do
-          if grep -qxF -e "$new"$'\t'"$rest" <<<"$head"; then continue 2; fi
-        done <<<"$news"
-        fail "a dated record is gone, but its file was only renamed: $file is now ${news%%$'\n'*} (keep the row, or name the new path in it): ${rest:0:90}"
-        continue
-      fi
+    if [ "$path" = "$tok" ] && [[ "$path" =~ ^[A-Za-z0-9_.][A-Za-z0-9_./-]*$ ]] \
+      && [ ! -e "$path" ] && [ ! -L "$path" ] && ! git cat-file -e "$R_BASE:$path" 2>/dev/null; then
+      if [ "$(record_count "$head" "$path" "$rest")" -ge "$(record_count "$base" "$path" "$rest")" ]; then continue; fi
+      fail "a dated record of the base is gone or was edited, and its file was already gone (the one edit accepted is removed:$path with the same date, change and reason): $tok: ${rest:0:90}"
+      continue
+    fi
+    if [[ "$path" =~ ^[A-Za-z0-9_.][A-Za-z0-9_./-]*$ ]] && [ ! -e "$path" ] && [ ! -L "$path" ] \
+      && git cat-file -e "$R_BASE:$path" 2>/dev/null; then
+      new=$(awk -F'\t' -v p="$path" '$2 == p { print $3; exit }' <<<"$renames")
+      [ -n "$new" ] || continue
+      if grep -qxF -- "$new"$'\t'"$rest" <<<"$head"; then continue; fi
+      fail "a dated record is gone, but its file was only renamed: $path is now $new (keep the row, or name the new path in it): ${rest:0:90}"
+      continue
     fi
     fail "a dated record of the base is gone or was edited, and this change does not remove its file: $tok: ${rest:0:90}"
   done <<<"$missing"
