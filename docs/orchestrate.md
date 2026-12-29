@@ -145,8 +145,11 @@ JSON fields (optional values are `null`):
   `totals` (`done`, `failed`, `cancelled`, `waiting`, `stuck`, `active`, `queued`,
   `reported_usd`, `cost_partial`).
 - `tasks`: `id`, `key`, `status`, `attempt`, `max_attempts`, `dispatches`, `approval`,
-  `latest_reason`, `latest_detail` (the stored one-line summary of the latest result, redacted; only for a task that failed with it, else `null`),
-  `latest_reported_cost`, `cost_partial`. Cost contains `usd`,
+  `title` (issue title, then agent description, then first non-blank prompt line, otherwise null), `answer` (stored summary, only for `done`),
+  `created_ms`, `started_ms` (first lease), `ended_ms` (terminal transition),
+  `latest_reason` (`null` for `done`), `latest_detail` (stored summary, only for a task that failed with it),
+  `latest_reported_cost`, `cost_partial`. Title, answer, reason and detail are redacted,
+  made single-line and cut to 200 bytes at a UTF-8 character boundary. Cost contains `usd`,
   `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens`,
   `unpriced_calls`, and `usage_missing_calls`. Zero-valued cache and call counters
   are omitted.
@@ -161,6 +164,14 @@ JSON fields (optional values are `null`):
 - `approval`: `review`, `approve`, `deny`, `not_approvable`, and `verdict`. A missing
   command is not an offered action. Raw specs, results, event payloads and lease tokens
   are not part of this report.
+
+Read-only `chela orchestrate --list [--json]` shows batches in the current canonical
+working directory, newest by creation time first. It succeeds with an empty list if
+there is no store, ledger, or batch. Only tasks with a batch ID are counted. JSON has a
+`batches` array and a `truncated` boolean; both forms indicate when the 200-batch limit
+leaves entries out. Each entry has `batch_id`, `tasks` (count), the seven state counts
+under `counts` (same as report totals), `created_ms` (earliest task creation), and
+`updated_ms` (latest task update). An unreadable batch has only `batch_id` and `error`.
 
 **Gate scope.** For `in-process`, chela gates dispatch, result acceptance, and recognized Git/GitHub CLI commands in `bash`/`monitor_start` (a command-text check); it checks agent launches lexically in `bash`, `monitor_start`, and skill `run`, and refuses native delegation tools in supervised children (see [Irreversible actions in supervised children](supervisor.md#irreversible-actions-in-supervised-children)). For `exec-claude` and named foreign workers, chela gates dispatch and result acceptance only, not tool calls inside Claude.
 
