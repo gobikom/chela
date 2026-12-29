@@ -14,6 +14,10 @@ When a credential is present and no sandbox is active, the policy refuses comman
 
 A script or a pipe is unaffected: `chela` with no arguments, or with only those options, there still prints the usage error and exits 10.
 
+An otherwise clean end to a marked approval chat exits 3 if a provider authentication failure
+is still unresolved. If a signal ends the framed session, it keeps exit 0 and reports
+`process_end` with `reason: "signal"` and `exit_code: 0` (delivery failures still fail closed).
+
 ## Commands
 
 `/compact [instructions]` (chela#844) summarises the conversation on demand. It runs

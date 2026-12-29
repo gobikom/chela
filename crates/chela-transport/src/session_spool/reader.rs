@@ -155,20 +155,26 @@ impl Demux {
         None
     }
 
-    /// Report the queue depth without letting another receipt overtake it.
+    /// Resolve the popped frame as taken or `not_delivered` without letting a receipt overtake it.
     pub fn with_waiting(&self, report: impl FnOnce(usize)) {
-        let queue = self.lock();
+        let mut queue = self.lock();
+        queue.in_flight = false;
         report(queue.len());
     }
 
     /// Pop the next queued work frame (supervisor side, at turn boundaries).
+    /// With receipts enabled, the caller must resolve it with [`Self::with_waiting`].
     /// `None` once halted: no queued work starts after `end` or a spool
     /// failure; the remainder is drained and acked `not_delivered`.
-    pub fn pop(&self) -> Option<Frame> {
+    pub fn pop(&self, input_events: bool) -> Option<Frame> {
         if self.is_halted() {
             return None;
         }
-        self.lock().pop()
+        let mut queue = self.lock();
+        debug_assert!(!queue.in_flight);
+        let frame = queue.pop()?;
+        queue.in_flight = input_events;
+        Some(frame)
     }
 
     /// Stop the session's input side: no more work is admitted or started,
@@ -473,13 +479,27 @@ impl Reader {
                 // End is terminal for EVERYTHING: halt first (no queued
                 // prompt starts after this), cancel the running turn, ack,
                 // and answer every still-queued prompt not_delivered.
-                let undelivered = context.demux.close_and_drain();
+                let undelivered = if context.human_channel && context.input_events {
+                    context.demux.halt();
+                    None
+                } else {
+                    Some(context.demux.close_and_drain())
+                };
                 // chela#651 P1d B19: a pending proposal ends no_human, before
                 // the cancel could let the gate expire it interrupted.
                 context.plans.close();
                 context.interrupt.interrupt_now();
                 ack(AckStatus::Accepted, None);
-                not_delivered(&*context.sink, &undelivered);
+                if let Some(undelivered) = undelivered {
+                    not_delivered(&*context.sink, &undelivered);
+                } else {
+                    // A take already in flight may still report waiting. Keep queued work
+                    // in that count until its rejections are on the wire.
+                    let mut queue = context.demux.lock();
+                    queue.closed = true;
+                    not_delivered(&*context.sink, &queue.queue);
+                    queue.queue.clear();
+                }
                 // Trailing flush BEFORE End: the supervisor stops reading
                 // messages at End, so a later aggregate would be lost.
                 self.aggregate.flush(&self.sender);
@@ -726,6 +746,8 @@ fn attachments_shape_ok(value: &serde_json::Value) -> bool {
 pub struct WorkQueue {
     queue: std::collections::VecDeque<Frame>,
     closed: bool,
+    /// The supervisor popped one frame but has not reported its disposition yet.
+    in_flight: bool,
     /// The steers the running turn accepted, oldest first.
     steers: Vec<Frame>,
 }
@@ -749,12 +771,12 @@ impl WorkQueue {
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.queue.len()
+        self.queue.len() + usize::from(self.in_flight)
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.queue.is_empty()
+        self.len() == 0
     }
 }
 
@@ -959,7 +981,7 @@ mod tests {
                 Some(RejectReason::Malformed)
             )]
         );
-        assert!(f.demux.pop().is_none());
+        assert!(f.demux.pop(false).is_none());
     }
 
     /// chela#1330 (T20): a prompt's `attachments` must be 1 to 10 distinct,
@@ -998,7 +1020,7 @@ mod tests {
                 )],
                 "bad shape #{at}: {attachments}"
             );
-            assert!(f.demux.pop().is_none(), "bad shape #{at} was queued");
+            assert!(f.demux.pop(false).is_none(), "bad shape #{at} was queued");
         }
         let ten: Vec<String> = (0..10).map(|i| format!("f{i}")).collect();
         for attachments in [
@@ -1012,7 +1034,7 @@ mod tests {
                 "epoch": 0, "n": 1,
             })));
             assert_eq!(acks(&f), vec![("p".to_string(), AckStatus::Accepted, None)]);
-            assert!(f.demux.pop().is_some(), "a valid shape is queued");
+            assert!(f.demux.pop(false).is_some(), "a valid shape is queued");
         }
     }
 
@@ -1041,7 +1063,10 @@ mod tests {
                 vec![("p".to_string(), AckStatus::Accepted, None)],
                 "accepted #{at}"
             );
-            assert!(f.demux.pop().is_some(), "accepted #{at} was not queued");
+            assert!(
+                f.demux.pop(false).is_some(),
+                "accepted #{at} was not queued"
+            );
         }
         let rejected = [
             serde_json::json!({"skill": 5, "text": "hi"}),
@@ -1075,7 +1100,7 @@ mod tests {
                 )],
                 "rejected #{at}: {members}"
             );
-            assert!(f.demux.pop().is_none(), "rejected #{at} was queued");
+            assert!(f.demux.pop(false).is_none(), "rejected #{at} was queued");
         }
     }
 
@@ -1109,7 +1134,7 @@ mod tests {
                 AckStatus::Accepted
             };
             assert_eq!(acks(&f), vec![("p".to_string(), status, expected)]);
-            assert_eq!(f.demux.pop().is_some(), attachments.is_none());
+            assert_eq!(f.demux.pop(false).is_some(), attachments.is_none());
         }
     }
 
@@ -1179,7 +1204,7 @@ mod tests {
         assert!(!f.reader.handle(work("end", "e1", 3)));
         assert!(f.demux.is_halted());
         assert!(
-            f.demux.pop().is_none(),
+            f.demux.pop(false).is_none(),
             "no queued turn may start after end"
         );
         let tail: Vec<_> = acks(&f).into_iter().skip(2).collect();
@@ -1763,10 +1788,10 @@ mod tests {
                 (5, InputDisposition::SteerAsPrompt, 3)
             ]
         );
-        let next = f.demux.pop().expect("the leftovers");
+        let next = f.demux.pop(false).expect("the leftovers");
         assert_eq!((next.kind, next.n()), (FrameKind::Steer, 3));
         assert_eq!(next.payload["text"], "a\n\nb");
-        let mut prompt = f.demux.pop().unwrap();
+        let mut prompt = f.demux.pop(false).unwrap();
         prompt
             .payload
             .insert(STEER_IDS.into(), serde_json::json!(["not-p1"]));
@@ -1809,7 +1834,7 @@ mod tests {
             f.reader.handle(steer(&format!("s{n}"), n));
         }
         assert_eq!(inbox.close(), WORK_QUEUE_CAPACITY);
-        let first = f.demux.pop().unwrap();
+        let first = f.demux.pop(false).unwrap();
         assert_eq!((first.kind, first.n()), (FrameKind::Prompt, cap + 1));
         let receipts = f.sink.steers.lock().unwrap();
         assert_eq!(
@@ -1849,6 +1874,91 @@ mod tests {
         }
         assert_eq!(inbox.close(), 0);
         assert!(f.demux.close_and_drain().is_empty());
+    }
+
+    #[test]
+    fn waiting_includes_a_popped_prompt_until_taken() {
+        let mut f = fixture();
+        f.reader.context.input_events = true;
+        f.reader.handle(work("prompt", "p1", 1));
+        assert_eq!(f.demux.pop(true).unwrap().n(), 1);
+        f.reader.handle(work("prompt", "p2", 2));
+        assert_eq!(
+            *f.sink.steers.lock().unwrap(),
+            [
+                (1, InputDisposition::Queue, 1),
+                (2, InputDisposition::Queue, 2)
+            ]
+        );
+        f.demux.with_waiting(|waiting| assert_eq!(waiting, 1));
+        assert_eq!(f.demux.pop(true).unwrap().n(), 2);
+        f.demux.with_waiting(|waiting| assert_eq!(waiting, 0));
+    }
+
+    #[test]
+    fn waiting_drops_a_popped_prompt_when_not_delivered() {
+        let mut f = fixture();
+        f.reader.context.input_events = true;
+        f.reader.handle(work("prompt", "p1", 1));
+        let dropped = f.demux.pop(true).unwrap();
+        f.reader.handle(work("prompt", "p2", 2));
+        f.demux
+            .with_waiting(|_| not_delivered(&*f.sink, [&dropped]));
+        assert_eq!(acks(&f)[2].2, Some(RejectReason::NotDelivered));
+        f.reader.handle(work("prompt", "p3", 3));
+        assert_eq!(
+            *f.sink.steers.lock().unwrap(),
+            [
+                (1, InputDisposition::Queue, 1),
+                (2, InputDisposition::Queue, 2),
+                (3, InputDisposition::Queue, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn waiting_counts_popped_merged_steers_as_one_until_taken() {
+        let (mut f, _) = steered();
+        f.reader.context.input_events = true;
+        f.reader.handle(steer("a", 1));
+        f.reader.handle(steer("b", 2));
+        assert!(f.demux.end_turn(|| false).is_none());
+        let merged = f.demux.pop(true).unwrap();
+        assert_eq!((merged.kind, merged.n()), (FrameKind::Steer, 1));
+        assert_eq!(merged.payload[STEER_IDS], serde_json::json!(["a", "b"]));
+        f.reader.handle(work("prompt", "p3", 3));
+        assert_eq!(
+            *f.sink.steers.lock().unwrap(),
+            [
+                (1, InputDisposition::Steer, 0),
+                (2, InputDisposition::Steer, 0),
+                (3, InputDisposition::Queue, 2),
+            ]
+        );
+        f.demux.with_waiting(|waiting| assert_eq!(waiting, 1));
+    }
+
+    #[test]
+    fn waiting_keeps_queued_work_until_end_rejects_it() {
+        struct AtEndAck(Arc<Demux>);
+        impl ReaderEventSink for AtEndAck {
+            fn input_ack(&self, id: &str, _: AckStatus, _: Option<RejectReason>) {
+                if id == "end" {
+                    // The supervisor passed its start check before end and can still report a take.
+                    self.0.with_waiting(|waiting| assert_eq!(waiting, 1));
+                }
+            }
+            fn attach_changed(&self, _: u64, _: &str) {}
+            fn input_received(&self, _: u64, _: InputDisposition, _: usize) {}
+        }
+        let mut f = fixture();
+        f.reader.context.input_events = true;
+        f.reader.handle(work("prompt", "p1", 1));
+        assert_eq!(f.demux.pop(true).unwrap().n(), 1);
+        f.reader.handle(work("prompt", "p2", 2));
+        f.reader.context.sink = Arc::new(AtEndAck(f.demux.clone()));
+        assert!(!f.reader.handle(work("end", "end", 3)));
+        assert!(f.demux.lock().is_empty());
     }
 
     #[test]
