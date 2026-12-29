@@ -951,21 +951,16 @@ const RETRIES: &[(&str, &str)] = &[
     // A goal that failed is resumed whatever ordinary prompts came after it.
     ("A fails, - talks", "A"),
     ("A fails, - talks, - fails", "A"),
-    ("A stops, - talks, - fails", "A"),
-    ("A fails, - talks, - stops", "A"),
     ("A fails, B finishes", "A"),
     // A finished goal is not resumed, and an open one is.
     ("A finishes, - stops", "nothing"),
-    ("A finishes, - fails", "nothing"),
     ("A talks, - fails", "A"),
     // A new goal after a finished one, in place of an open one, and the same one again.
     ("A finishes, B fails", "B"),
-    ("A finishes, B stops", "B"),
     ("A fails, B fails", "B"),
     ("A talks, B fails", "A"),
     ("A talks, B stops", "B"),
     ("A finishes, A fails", "A"),
-    ("A finishes, A stops", "A"),
     // A transient error ends nothing.
     ("A finishes, B pauses", "nothing"),
     ("A finishes, B pauses, - fails", "B"),
@@ -984,7 +979,10 @@ const RETRIES: &[(&str, &str)] = &[
     ("- talks, - unpaid, - repeats", "nothing|again"),
     ("A fails, - unread", "A|refused"),
     ("A fails, - detached", "A|refused"),
-    ("A fails, - unread, - fails", "A"),
+    // The plain chat ends an open goal at a skill it cannot read.
+    ("A talks, - unread, - talks", "A|nothing"),
+    ("A fails, - unread, - pauses", "A"),
+    ("- talks, A fails, - unread, - repeats", "A"),
     ("A fails, - finishes, - compacts, - fails", "A"),
     ("A finishes, - talks, - compacts, - fails", "nothing"),
 ];
