@@ -1051,6 +1051,11 @@ const RETRIES: &[(&str, &str)] = &[
     ("A talks, - repeats, - fails", "A"),
     ("A fails, retry talks, B fails", "duplicate"),
     ("A fails, retry talks, - fails", "duplicate"),
+    ("A fails, retry talks, B talks, retry repeats, - fails", "B"),
+    (
+        "A fails, retry talks, B finishes, retry repeats, - unrelated",
+        "duplicate",
+    ),
     ("A finishes, B fails, retry stops", "B"),
     // Billing refused a prompt: its goal, else the prompt itself until another one runs.
     ("A unpaid", "A"),
@@ -1079,8 +1084,6 @@ fn a_retry_runs_the_same_in_both_loops() {
             assert_eq!(retry_after(kind, steps), want, "{steps}, {kind:?}");
         }
     };
-    let steps = "A fails, retry talks, B talks, retry repeats, - fails";
-    assert_eq!(retry_after(Loop::Framed, steps), "B");
     for rows in RETRIES.chunks(6) {
         std::thread::scope(|s| {
             for row in rows {
@@ -1147,7 +1150,7 @@ fn retry_after(kind: Loop, steps: &str) -> String {
             }
             "unpaid" => replies.push_back(Reply::out_of_credits()),
             "finishes" => replies.extend((1..=5).map(Reply::finished_goal)),
-            "talks" | "compacts" => replies.push_back(Reply::text("ok")),
+            "talks" | "compacts" | "unrelated" => replies.push_back(Reply::text("ok")),
             _ => {}
         }
         let answers = replies.len();
@@ -1169,6 +1172,7 @@ fn retry_after(kind: Loop, steps: &str) -> String {
                 "type": "prompt", "text": "x", "attachments": ["none.md"]
             }))),
             (_, "repeats", _) => chat.say("prompt 0"),
+            (_, "unrelated", _) => chat.say("unrelated work"),
             _ => chat.say(&format!("prompt {n}")),
         }
         if end == "compacts" {
@@ -1188,6 +1192,20 @@ fn retry_after(kind: Loop, steps: &str) -> String {
             }
         }
         chat.wait("its end", |c| ends(c).len() > ended);
+        if what == "retry" && end == "repeats" {
+            assert_eq!(ends(&chat)[ended]["stop_reason"], "duplicate_skipped");
+            assert_eq!(mock.bodies().len(), sent);
+        }
+        if end == "unrelated" {
+            let prompt = last_prompt(&mock.bodies()[sent]);
+            assert!(prompt.contains("unrelated work"), "{prompt}");
+            // A's retry prompt is still in history, but its task state must not be live.
+            assert!(!prompt.contains(r"Goal: A\n"), "{kind:?}: {prompt}");
+            match kind {
+                Loop::Plain => assert!(!prompt.contains("# Current Task State"), "{prompt}"),
+                Loop::Framed => assert!(prompt.contains(r"Phase: done\nGoal: B\n"), "{prompt}"),
+            }
+        }
     }
     let (request, end) = (mock.bodies().get(sent).cloned(), ends(&chat).pop());
     chat.finish();
@@ -1621,7 +1639,11 @@ fn framed_leftovers_run_or_are_reported_per_id() {
         assert_eq!(taken["kind"], "turn");
         let ids = if duplicate { &ids[..] } else { &[] };
         assert_eq!(chat.undelivered(), ids);
+        let events = chat.events.clone();
         chat.finish();
+        let events = events.lock().expect("events");
+        let end = events.iter().find(|e| e["type"] == "process_end").unwrap();
+        assert_eq!(end["tasks_completed"], 2, "duplicate seed: {duplicate}");
         let bodies = mock.bodies();
         assert_eq!(bodies.len(), 2);
         assert!(last_prompt(&bodies[usize::from(!duplicate)]).contains("/exit\\n\\nthen right"));

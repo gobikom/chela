@@ -1416,16 +1416,6 @@ fn run_framed_loop(
                     }
                     None => (ledger.prompt_with_shared(field("text")), None),
                 };
-                let previous_task = retry_state.and_then(|state| {
-                    // This loop retains even ended tasks, so a saved task has one to replace.
-                    let previous = runtime.task_state().cloned();
-                    runtime.restore_task_state(state);
-                    previous
-                });
-                if retry {
-                    // The plain chat resets it when the task fails; what was spent since counts there only.
-                    runtime.reset_task_budget();
-                }
                 // chela#417: held, and written by the emitter right before this prompt's
                 // first `turn_start`, so a prompt the kernel never opens a turn for
                 // (duplicate, goal-load refusal, early failure) emits no `task_start`.
@@ -1437,17 +1427,15 @@ fn run_framed_loop(
                     &bundle.secret_redactor,
                 ));
                 demux.open_steering();
+                if retry {
+                    runtime.retry_with(retry_state, true);
+                }
                 let result = match skill {
                     Some(skill_context) => runtime.run_turn_with_skill(&input, &skill_context),
                     None => runtime.run_turn(input),
                 };
                 emitter.discard_deferred_task_start();
                 let dropped = demux.end_turn(|| discard_steers(&token, &result));
-                if let (Ok(turn), Some(previous)) = (&result, previous_task) {
-                    if turn.ended == TurnEnd::DuplicateSkipped {
-                        runtime.restore_task_state(previous);
-                    }
-                }
                 not_delivered(&*sink, &dropped);
                 ack_skipped_steer(&*sink, &frame, &result);
                 last_work = Instant::now();
