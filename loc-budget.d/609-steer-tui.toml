@@ -1,6 +1,6 @@
 # Refs chela#609 (`/steer` in the framed loop, loc_bump): chela-tui's `/steer` and alt+enter.
 # The repository owner approved the chela-tui parity plan on 2026-12-28, with no line limit for that
 # plan. Production LOC measured with scripts/loc-count.py (the LOC gate's counter):
-# chela-tui 7428 to 7513, total 148431 to 148516.
+# chela-tui 7428 to 7515, total 149341 to 149428.
 [budgets]
-chela-tui = 85
+chela-tui = 87
