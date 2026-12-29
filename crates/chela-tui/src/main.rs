@@ -1153,6 +1153,8 @@ fn on_line(app: &mut App, line: &str, width: u16) {
     let started = app.live.started;
     let lines = events::apply(line, &mut app.live, width);
     app.pending.extend(lines);
+    // chela#609: a framed line is echoed when it is written, not when chela takes it.
+    app.live.input_events &= app.wire.is_none();
     if !started && app.live.started {
         on_start(app);
     }
@@ -12750,6 +12752,33 @@ mod wire_tests {
 
     fn steer_prompt(n: u64) -> Value {
         json!({"type": "input_received", "input_seq": n, "disposition": "steer_as_prompt", "waiting": 1})
+    }
+
+    /// chela#609: chela reports its work queue to a framed client too. This screen echoes a
+    /// framed line when it is written, so a receipt must not show it again.
+    #[test]
+    fn work_queue_receipts_do_not_echo_a_framed_line_again() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = starting();
+        feed(
+            &mut app,
+            json!({"type": "process_start", "input_events": true}),
+        );
+        type_line(&mut app, "hello there", &mut out);
+        feed(
+            &mut app,
+            json!({"type": "input_received", "input_seq": 1, "disposition": "queue", "waiting": 1}),
+        );
+        feed(
+            &mut app,
+            json!({"type": "input_taken", "input_seq": 1, "source": "user", "kind": "turn", "waiting": 0}),
+        );
+        assert_eq!(text(&app).matches("hello there").count(), 1);
+        feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+        type_line(&mut app, "/steer go left", &mut out);
+        assert_eq!(text(&app).matches("/steer go left").count(), 1);
+        feed(&mut app, rejected("t2", "not_delivered"));
+        assert!(text(&app).contains("steer dropped (not_delivered"));
     }
 
     #[test]
