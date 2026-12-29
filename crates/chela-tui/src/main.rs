@@ -2020,7 +2020,7 @@ fn steer(app: &mut App, stdin: Option<&mut dyn Write>) {
             app,
             queue::note(format!(
                 "steer: {}",
-                queue::preview(&scrub::scrub(&events::sanitize(text)))
+                queue::shorten(scrub::scrub(&events::sanitize(text)).trim().to_string())
             )),
         );
     }
@@ -6130,7 +6130,7 @@ mod queue_tests {
         let (mut app, mut w) = (new_app(false), Vec::new());
         app.live.busy = true;
         let prefix = "x".repeat(80 - 1 - "[REDACTED:github-token]".len());
-        let draft = format!("{prefix} ghp_{} tail", "F".repeat(36));
+        let draft = format!("{prefix}\tghp_{} tail", "F".repeat(36));
         app.input.set(&draft);
         press(&mut app, KeyCode::Enter, KeyModifiers::ALT, Some(&mut w));
         assert_eq!(written(&w), format!("/steer {draft}\n"));
@@ -12878,18 +12878,34 @@ mod wire_tests {
 
     #[test]
     fn first_start_keeps_a_sent_prompt_but_restart_resets_busy_and_the_open_turn() {
-        let (mut app, mut out) = starting();
-        type_line(&mut app, "early prompt", &mut out);
-        feed(&mut app, json!({"type": "process_start"}));
-        assert!(app.live.busy, "the first child still has the prompt");
-        feed(&mut app, json!({"type": "turn_start"}));
-        type_line(&mut app, "/steer old work", &mut out);
-        feed(&mut app, steer_prompt(2));
-        feed(&mut app, json!({"type": "process_end"}));
-        feed(&mut app, json!({"type": "process_start"}));
-        assert!(!app.live.busy, "the new child has no work yet");
-        feed(&mut app, rejected("t1", "queue_full"));
-        assert!(!app.live.busy, "settling finds no old open turn or steer");
+        for took_leftovers in [false, true] {
+            let (mut app, mut out) = starting();
+            type_line(&mut app, "early prompt", &mut out);
+            feed(&mut app, json!({"type": "process_start"}));
+            assert!(app.live.busy, "the first child still has the prompt");
+            feed(&mut app, json!({"type": "turn_start"}));
+            type_line(&mut app, "/steer old work", &mut out);
+            if took_leftovers {
+                feed(&mut app, json!({"type": "turn_end"}));
+                feed(
+                    &mut app,
+                    json!({"type": "input_taken", "input_seq": 2, "source": "steer", "kind": "turn", "waiting": 0}),
+                );
+            } else {
+                feed(&mut app, steer_prompt(2));
+            }
+            feed(&mut app, json!({"type": "process_end"}));
+            feed(&mut app, json!({"type": "process_start"}));
+            assert!(!app.live.busy, "the new child has no work yet");
+            feed(&mut app, rejected("t1", "queue_full"));
+            assert!(!app.live.busy, "settling finds no old open turn or steer");
+            type_line(&mut app, "/steer new work", &mut out);
+            feed(&mut app, steer_prompt(3));
+            assert!(app.live.busy, "the new steer is queued");
+            feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+            feed(&mut app, json!({"type": "turn_end"}));
+            assert!(!app.live.busy, "the first turn consumed the new steer");
+        }
     }
 
     #[test]
@@ -12930,6 +12946,29 @@ mod wire_tests {
             app.pending.clear();
             feed(&mut app, event);
             assert!(!app.live.busy && app.pending.is_empty());
+        }
+    }
+
+    #[test]
+    fn typed_steer_with_line_feeds_keeps_the_draft() {
+        for parts in [
+            ["/steer one", "two"].as_slice(),
+            &["/steer", "one"],
+            &["/steer one", "", "two"],
+        ] {
+            let (mut app, mut out) = wired();
+            let hello_len = out.len();
+            for (i, part) in parts.iter().enumerate() {
+                if i > 0 {
+                    key(&mut app, KeyCode::Enter, KeyModifiers::SHIFT, &mut out);
+                }
+                typed(&mut app, part, &mut out);
+            }
+            key(&mut app, KeyCode::Enter, KeyModifiers::NONE, &mut out);
+            let draft = parts.join("\n");
+            assert_eq!(out.len(), hello_len, "{draft:?} was sent");
+            assert_eq!(app.input.text(), draft);
+            assert!(text(&app).contains("/steer takes one line, without control characters"));
         }
     }
 
