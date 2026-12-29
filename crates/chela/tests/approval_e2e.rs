@@ -3411,21 +3411,46 @@ fn approval_commands_auto_with_allow_all_reaches_sub_agents() {
     let agent = |b: &&String| b.contains(r#""name":"agent""#);
     assert_eq!(auto.bodies.iter().filter(agent).count(), 2);
     child_call("c678bg", true, &ALL_AUTO, "{}", bash(), true).assert_ran("background");
-    let monitor = json!({"command": CHILD_LOG, "description": "d"});
-    let monitor = child_call(
-        "c678mon",
-        true,
-        &ALL_AUTO,
-        "{}",
-        ("monitor_start", monitor),
-        false,
-    );
-    assert!(!asked(&monitor.events), "{:#?}", monitor.events);
-    assert!(
-        !monitor.bodies.iter().any(|b| b.contains(NO_HUMAN)),
-        "{:#?}",
-        monitor.bodies
-    );
+    // A monitor runs on its own and stops with the child, so a hook holds the child after the
+    // call until the command has left its line (at most 60 s).
+    let log = Path::new(&ws_of("c678mon")).join("ran.log");
+    let wait = r#"for _ in $(seq 600); do [ -s "$0" ] && exit 0; sleep 0.1; done; exit 1"#;
+    let hook = json!({"tool": "monitor_start", "command": ["sh", "-c", wait, log],
+        "timeout_secs": 90});
+    let hold = json!({"hooks": {"PostToolUse": [hook]}}).to_string();
+    child_call("c678mon", true, &ALL_AUTO, &hold, monitor(), false).assert_ran("monitor_start");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn monitor() -> (&'static str, Value) {
+    let input = json!({"command": CHILD_LOG, "description": "d"});
+    ("monitor_start", input)
+}
+
+/// `bash` asks and `monitor_start` is let through: the session runs a monitor unasked, and its
+/// sub-agent is refused one, because the set it gets names `bash` and binds both tools.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_bash_tier_also_keeps_monitor_start_from_the_sub_agent() {
+    let tiers = r#"{"tool_tiers":{"bash":"require_approval","monitor_start":"auto_allow"}}"#;
+    child_call("c678monb", true, &ALL_AUTO, tiers, monitor(), false)
+        .assert_refused("bash asks, monitor_start does not", NO_HUMAN);
+
+    let ws = ws_of("c678mono");
+    let args = [&ALL_AUTO[..], &["--cwd", &ws]].concat();
+    let (tool, input) = monitor();
+    let call = |_: &Path| tool_call_sse(tool, &input);
+    let mut own = Session::start_full("c678mono", call, true, &[], &args, tiers);
+    own.send(json!({"type": "prompt", "id": "p1", "text": "run it"}));
+    own.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let deadline = Instant::now() + EVENT_WAIT;
+    while !Path::new(&ws).join("ran.log").exists() {
+        assert!(Instant::now() < deadline, "the session's monitor never ran");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (events, _, root) = own.finish();
+    assert!(!asked(&events), "{events:#?}");
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// Every other start keeps refusing the sub-agent's commands: `ask` (default or typed), `auto`

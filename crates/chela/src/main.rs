@@ -27956,7 +27956,7 @@ mod t1202_tests {
         let commands = set(&["bash", "monitor_start"]);
         type Row<'a> = (&'a [(&'a str, ToolTier)], ToolTier, &'a [&'a str]);
         // Tiers, default tier, and the command tools they name.
-        let tier_rows: [Row; 8] = [
+        let tier_rows: [Row; 9] = [
             (&[], AutoAllow, &[]),
             (&[("bash", AutoAllow)], AutoAllow, &[]),
             (&[("write_file", RequireApproval)], AutoAllow, &[]),
@@ -27979,6 +27979,11 @@ mod t1202_tests {
                 &[("monitor_start", Forbidden)],
                 AutoAllow,
                 &["monitor_start"],
+            ),
+            (
+                &[("bash", RequireApproval), ("monitor_start", AutoAllow)],
+                AutoAllow,
+                &["bash"],
             ),
             (&[], RequireApproval, &["bash", "monitor_start"]),
         ];
@@ -28045,7 +28050,7 @@ mod t1202_tests {
                 }
             }
         }
-        assert_eq!(opened, 32);
+        assert_eq!(opened, 36);
     }
 
     /// chela#1349: queued prompts are reported once as not run; control lines (commands
