@@ -1,5 +1,10 @@
-# chela#609 P5 part 1: choose and hold the approval chat's preset in the process that uses it.
-# Measured on main 832db0b7 plus this change with the LOC gate's scripts/loc-count.py:
-# chela 30957 to 30958, total 148515 to 148516.
+# chela#609 P5 part 1: choose and hold the approval chat's preset in the process that uses it,
+# say what a failed one leaves, and keep the terminal client's markers out of every child.
+# The repository owner approved the chela-tui parity plan on 2026-12-28, with no line limit for that
+# plan. Measured with scripts/loc-gate.sh before and after this change:
+# chela 30957 to 31040, chela-kernel 23280 to 23282, chela-policy 13315 to 13318,
+# total 149085 to 149173.
 [budgets]
-chela = 1
+chela = 83
+chela-kernel = 2
+chela-policy = 3
