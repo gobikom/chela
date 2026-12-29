@@ -10537,6 +10537,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             let sink = reply_json.then_some(&emitter);
             orchestrate_repl::say(&secret_redactor, sink, "orchestrate", &notice);
         }
+        let mut retry_state = None;
         let prompt = match action {
             LineAction::Skip => continue,
             LineAction::Quit => {
@@ -10562,7 +10563,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 match select_retry_task(runtime.completed_tasks()) {
                     Some((outcome, state)) => {
                         let prompt = conversation_commands::resume_prompt(outcome, &state);
-                        runtime.restore_task_state(state);
+                        retry_state = Some(state);
                         prompt
                     }
                     None => {
@@ -10950,6 +10951,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     } else {
                         None
                     };
+                    if let Some(state) = retry_state {
+                        runtime.retry_with(Some(state), false);
+                    }
                     runtime.run_turn(&prompt)
                 },
             )

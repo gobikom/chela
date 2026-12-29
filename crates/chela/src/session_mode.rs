@@ -19,15 +19,16 @@ use chela_kernel::approval::{
     StepStatus,
 };
 use chela_kernel::interrupt::CancellationToken;
-use chela_kernel::{UserShellLedger, UserShellOutcome};
+use chela_kernel::steering::SteeringInbox;
+use chela_kernel::{RuntimeError, TurnEnd, TurnSummary, UserShellLedger, UserShellOutcome};
 use chela_transport::session_spool::approvals::{action_hash, Approvals, Decision};
 use chela_transport::session_spool::input::{
-    read_auth_init, wait_readable, FrameKind, FrameVerifier, RejectReason, SessionKey,
+    read_auth_init, wait_readable, Frame, FrameKind, FrameVerifier, RejectReason, SessionKey,
 };
 use chela_transport::session_spool::plans::{self, Cause, Plans, Resolution};
 use chela_transport::session_spool::reader::{
-    spawn_reader, Demux, InputSource, InterruptSink, ReaderContext, ReaderEventSink, ReaderMessage,
-    COMMAND_NAMES,
+    not_delivered, spawn_reader, Demux, InputSource, InterruptSink, ReaderContext, ReaderEventSink,
+    ReaderMessage, SteerInbox, COMMAND_NAMES,
 };
 use chela_transport::session_spool::session::{
     create_private_file, open_session_file, pid_alive, validate_private_session_dir,
@@ -35,7 +36,9 @@ use chela_transport::session_spool::session::{
     EVENTS_SPOOL, INPUT_SPOOL, KERNEL_LOG, PID_FILE,
 };
 use chela_transport::session_spool::INPUT_SPOOL_MAX_BYTES;
-use chela_transport::{AckStatus, EndReason, Event, ExitCode, StreamEmitter};
+use chela_transport::{
+    AckStatus, EndReason, Event, ExitCode, InputDisposition, InputKind, StreamEmitter,
+};
 
 use crate::conversation_commands::{compact_reply, goal_code, Retry};
 use crate::orchestrate_repl::say_coded;
@@ -85,6 +88,28 @@ impl ReaderEventSink for EmitterSink {
         });
         // chela#34: a client that attaches or reconnects gets the latest plan again.
         self.emitter.replay_plan();
+    }
+    fn steer_received(&self, n: u64, disposition: InputDisposition, waiting: usize) {
+        self.emitter.emit_lossy(&Event::InputReceived {
+            input_seq: n,
+            disposition,
+            waiting,
+        });
+    }
+}
+
+/// The kernel's inbox behind the reader's `SteerInbox`.
+struct KernelInbox(Arc<SteeringInbox>);
+
+impl SteerInbox for KernelInbox {
+    fn open(&self) {
+        self.0.open();
+    }
+    fn offer(&self, text: &str) -> bool {
+        self.0.offer(text.to_string()).is_ok()
+    }
+    fn close(&self) -> usize {
+        self.0.close().len()
     }
 }
 
@@ -1016,7 +1041,9 @@ fn run_framed_loop(
     }
 
     let verifier = Arc::new(Mutex::new(FrameVerifier::new(key)));
-    let demux = Arc::new(Demux::default());
+    let steering = Arc::new(SteeringInbox::default());
+    runtime.with_steering_inbox(steering.clone());
+    let demux = Arc::new(Demux::with_steering(Arc::new(KernelInbox(steering))));
     let approvals = Arc::new(Approvals::default());
     let plans = Arc::new(Plans::new(emitter.plan_event_sink(Box::new(|line| {
         let _ = writeln!(
@@ -1112,7 +1139,7 @@ fn run_framed_loop(
                     break (FAIL_CLOSED, Some(EndReason::ReaderDead));
                 }
             }
-            // Turn boundary: queued work in arrival order. The token is
+            // Turn boundary: leftover steers first, then queued work in arrival order. The token is
             // re-armed BEFORE the turn is marked running, so an interrupt the
             // reader accepts for this turn is never erased. A SESSION-ENDING
             // cancel (end, signal, spool latch) is sticky instead: it lives in
@@ -1121,23 +1148,26 @@ fn run_framed_loop(
             // before the reset still stops the session before this turn runs.
             while let Some(mut frame) = demux.pop() {
                 if !begin_turn(&token, &demux, &emitter, signals, &session_dir, last_work) {
-                    sink.input_ack(
-                        frame.id().unwrap_or(""),
-                        AckStatus::Rejected,
-                        Some(RejectReason::NotDelivered),
-                    );
+                    not_delivered(&*sink, [&frame]);
                     continue 'session;
+                }
+                if frame.kind == FrameKind::Steer {
+                    emitter.emit_lossy(&Event::InputTaken {
+                        input_seq: frame.n(),
+                        source: chela_transport::InputSource::Steer,
+                        kind: InputKind::Turn,
+                        waiting: demux.waiting(),
+                    });
                 }
                 show_batches(orchestrate_runs.poll());
                 // chela#609: `/retry` runs as a prompt, with every check a prompt goes through.
                 let retry = frame.kind == FrameKind::Command && frame.payload["name"] == "retry";
                 let mut nothing_to_retry = None;
+                let mut retry_state = None;
                 if retry {
                     match last_failed.prompt() {
                         Ok((payload, state)) => {
-                            if let Some(state) = state {
-                                runtime.restore_task_state(state);
-                            }
+                            retry_state = state;
                             (frame.kind, frame.payload) = (FrameKind::Prompt, payload);
                         }
                         Err(message) => nothing_to_retry = Some(message),
@@ -1151,7 +1181,7 @@ fn run_framed_loop(
                         .unwrap_or_default()
                 };
                 // chela#651 P1c: user requests run here, between turns, never as a turn.
-                if frame.kind != FrameKind::Prompt {
+                if !matches!(frame.kind, FrameKind::Prompt | FrameKind::Steer) {
                     // The turn flag stays on for `/compact`: an interrupt stops the summariser.
                     let compact = (frame.kind == FrameKind::Command && field("name") == "compact")
                         .then(|| {
@@ -1388,10 +1418,6 @@ fn run_framed_loop(
                     }
                     None => (ledger.prompt_with_shared(field("text")), None),
                 };
-                if retry {
-                    // The plain chat resets it when the task fails; what was spent since counts there only.
-                    runtime.reset_task_budget();
-                }
                 // chela#417: held, and written by the emitter right before this prompt's
                 // first `turn_start`, so a prompt the kernel never opens a turn for
                 // (duplicate, goal-load refusal, early failure) emits no `task_start`.
@@ -1402,13 +1428,18 @@ fn run_framed_loop(
                     &bundle.model_for_pricing,
                     &bundle.secret_redactor,
                 ));
+                demux.open_steering();
+                if retry {
+                    runtime.retry_with(retry_state, true);
+                }
                 let result = match skill {
                     Some(skill_context) => runtime.run_turn_with_skill(&input, &skill_context),
                     None => runtime.run_turn(input),
                 };
                 emitter.discard_deferred_task_start();
-                demux.set_turn_running(false);
-                tasks_completed += 1;
+                let dropped = demux.end_turn(|| discard_steers(&token, &result));
+                not_delivered(&*sink, &dropped);
+                ack_skipped_steer(&*sink, &frame, &result);
                 last_work = Instant::now();
                 // P1c 3b: what Edit/Write wrote but could not record, so the
                 // client can explain a later read_file refusal.
@@ -1420,7 +1451,7 @@ fn run_framed_loop(
                     });
                 }
                 last_failed.turn_ended(&frame.payload, &result, runtime);
-                finish_turn(&emitter, &result, usage_ledger.end_turn());
+                tasks_completed += finish_turn(&emitter, &result, usage_ledger.end_turn());
                 if let Some(end) = terminal_condition(&emitter, signals, &session_dir, last_work) {
                     break 'session end;
                 }
@@ -1442,13 +1473,7 @@ fn run_framed_loop(
     if discarded > 0 {
         elog!("chela: {discarded} plan note(s) discarded at teardown");
     }
-    for frame in undelivered {
-        sink.input_ack(
-            frame.id().unwrap_or(""),
-            AckStatus::Rejected,
-            Some(RejectReason::NotDelivered),
-        );
-    }
+    not_delivered(&*sink, &undelivered);
     show_batches(orchestrate_runs.exit_notice());
     let code = end_session(
         &emitter,
@@ -1689,14 +1714,33 @@ fn task_start_event(
     }
 }
 
+fn discard_steers(token: &CancellationToken, result: &Result<TurnSummary, RuntimeError>) -> bool {
+    // A stop can arrive after the kernel's last check.
+    token.is_cancelled()
+        || matches!(result, Ok(turn) if matches!(turn.ended, TurnEnd::Interrupted | TurnEnd::ContextExhausted))
+        || matches!(result, Err(error) if !error.is_transient() || error.is_context_overflow())
+}
+
+fn ack_skipped_steer(
+    sink: &dyn ReaderEventSink,
+    frame: &Frame,
+    result: &Result<TurnSummary, RuntimeError>,
+) {
+    if frame.kind == FrameKind::Steer
+        && matches!(result, Ok(turn) if turn.ended == TurnEnd::DuplicateSkipped)
+    {
+        not_delivered(sink, [frame]);
+    }
+}
+
 /// Report a finished turn. `emit_lossy` records a stdout delivery failure,
 /// which `terminal_condition` (checked right after) and `final_exit_code`
-/// act on — so an undelivered `turn_end` ends the session with exit 10.
+/// act on — so an undelivered `turn_end` ends the session with exit 10. Returns the count of turns run.
 fn finish_turn(
     emitter: &StreamEmitter,
     result: &Result<chela_kernel::TurnSummary, chela_kernel::RuntimeError>,
     (usage, cost_usd): crate::TurnSpend,
-) {
+) -> u32 {
     match result {
         Ok(summary) => emitter.emit_lossy(&Event::TurnEnd {
             stop_reason: crate::stop_reason_for(summary).to_string(),
@@ -1721,6 +1765,7 @@ fn finish_turn(
             });
         }
     }
+    u32::from(!matches!(result, Ok(turn) if turn.ended == TurnEnd::DuplicateSkipped))
 }
 
 /// The sticky re-check after the supervisor re-arms the token: a queued turn
@@ -2560,6 +2605,54 @@ mod tests {
         assert_eq!(forced.get(), None);
     }
 
+    #[test]
+    fn framed_steer_disposition() {
+        use chela_transport::session_spool::input::FrameHeader;
+        let token = CancellationToken::new();
+        let hard = Err(RuntimeError::new("hard failure"));
+        let transient = Err(RuntimeError::transient("later"));
+        assert!(discard_steers(&token, &hard));
+        assert!(!discard_steers(&token, &transient));
+        let ok = |ended| {
+            Ok(chela_kernel::TurnSummary {
+                ended,
+                assistant_messages: vec![],
+                tool_results: vec![],
+                iterations: 0,
+                usage: Default::default(),
+                context_exhausted: false,
+            })
+        };
+        assert!(discard_steers(&token, &ok(TurnEnd::ContextExhausted)));
+        let overflow = RuntimeError::transient("502: context length exceeded");
+        assert!(discard_steers(&token, &Err(overflow)));
+        token.cancel();
+        assert!(discard_steers(&token, &ok(TurnEnd::AssistantStopped)));
+        let capture = approval_gate::Shared::default();
+        let sink = EmitterSink {
+            emitter: StreamEmitter::new(Box::new(capture.clone()), "t"),
+        };
+        let frame = Frame {
+            kind: FrameKind::Steer,
+            header: FrameHeader::Hello { epoch_seen: 0 },
+            payload: serde_json::from_str(r#"{"steer_ids":["a","b"]}"#).unwrap(),
+        };
+        let skipped = ok(TurnEnd::DuplicateSkipped);
+        ack_skipped_steer(&sink, &frame, &skipped);
+        let events = capture.events();
+        assert_eq!(events.len(), 2);
+        for (event, id) in events.iter().zip(["a", "b"]) {
+            assert_eq!(event["input_id"], id);
+            assert_eq!(event["status"], "rejected");
+            assert_eq!(event["reason"], "not_delivered");
+        }
+        assert_eq!(finish_turn(&sink.emitter, &skipped, (None, None)), 0);
+        assert_eq!(
+            finish_turn(&sink.emitter, &ok(TurnEnd::AssistantStopped), (None, None)),
+            1
+        );
+    }
+
     /// A failed turn closes its lifecycle pair: `error{turn_error}` THEN
     /// `turn_end{stop_reason: "error"}` — a framed client waiting for the
     /// turn's `turn_end` is never left hanging (chela#280, L2 round B).
@@ -2939,7 +3032,7 @@ mod tests {
         }
 
         #[derive(Clone, Default)]
-        struct Shared(Arc<Mutex<Vec<u8>>>);
+        pub(super) struct Shared(Arc<Mutex<Vec<u8>>>);
         impl Write for Shared {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
                 self.0.lock().unwrap().extend_from_slice(buf);
@@ -2950,7 +3043,7 @@ mod tests {
             }
         }
         impl Shared {
-            fn events(&self) -> Vec<serde_json::Value> {
+            pub(super) fn events(&self) -> Vec<serde_json::Value> {
                 String::from_utf8(self.0.lock().unwrap().clone())
                     .unwrap()
                     .lines()
