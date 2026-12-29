@@ -1246,6 +1246,33 @@ fn orchestrate_failed_dispatch_progress_says_finished() {
     );
 }
 
+#[test]
+fn retry_exhausted_task_runs_same_batch_from_attempt_one() {
+    let sb = Sandbox::new();
+    sb.file(r#"{"key":"a","spec":{"prompt":"one"},"max_attempts":1}"#);
+    let success = fs::read_to_string(&sb.bin).unwrap();
+    fs::write(&sb.bin, "#!/bin/sh\nexit 1\n").unwrap();
+    assert_eq!(sb.drive(&[]).0, 1);
+    let failed = sb.rows().remove(0);
+    assert_eq!((failed.status, failed.attempt), (TaskStatus::Failed, 1));
+    assert_eq!(sb.run(&["tasks", "retry", &failed.id.to_string()]).0, 0);
+    fs::write(&sb.bin, success).unwrap();
+    let (code, out, err) = sb.drive(&[]);
+    assert_eq!(code, 0, "{out}{err}");
+    let done = sb.rows().remove(0);
+    assert_eq!(
+        (done.id, done.status, done.attempt),
+        (failed.id, TaskStatus::Done, 1)
+    );
+    let events = ledger::events(&sb.db(), done.id).unwrap();
+    let terminal: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind.is_none() && e.to_status.is_terminal())
+        .map(|e| e.to_status)
+        .collect();
+    assert_eq!(terminal, [TaskStatus::Failed, TaskStatus::Done]);
+}
+
 /// chela#461: the unknown argument is echoed on one line: a newline or an escape sequence in
 /// it does not start a second line or reach the terminal raw.
 #[test]
@@ -3373,6 +3400,71 @@ esac"#,
     }
 }
 
+#[test]
+fn orchestrate_signal_requeues_without_spending_an_attempt() {
+    for parallel in ["1", "2"] {
+        let sb = Sandbox::new();
+        let tasks = ["t1", "t2"];
+        let active = &tasks[..parallel.parse::<usize>().unwrap()];
+        sb.file(
+            r#"{"key":"t1","spec":{"prompt":"t1"},"max_attempts":1},
+                    {"key":"t2","spec":{"prompt":"t2"},"max_attempts":1}"#,
+        );
+        let script = fs::read_to_string(&sb.bin).unwrap().replace(
+            "/bin/cat >/dev/null",
+            r#"prompt=$(/bin/cat)
+d=${0%/*}
+if [ ! -e "$d/pid.$prompt" ]; then
+    printf '%s\n' "$$" > "$d/pid.$prompt.tmp" || exit 1
+    /bin/mv "$d/pid.$prompt.tmp" "$d/pid.$prompt" || exit 1
+    exec /bin/sleep 60
+fi"#,
+        );
+        fs::write(&sb.bin, &script).unwrap();
+        let stubs = HeldStubs(&sb, &["t1", "t2"]);
+        let mut driver = Driver::spawn(&sb, sb.command().args(parallel_args(&sb, parallel)));
+        wait_for("workers running", &mut driver, || {
+            active
+                .iter()
+                .all(|key| sb.path(&format!("pid.{key}")).exists())
+        });
+        assert_eq!(
+            unsafe { libc::kill(driver.child.id() as i32, libc::SIGTERM) },
+            0
+        );
+        let (code, _, err) = driver.finish(Instant::now() + Duration::from_secs(15));
+        assert_eq!(code, 130, "{err}");
+        assert_eq!(
+            err.matches("stopped; returned to queue").count(),
+            active.len(),
+            "{err}"
+        );
+        for row in sb.rows() {
+            assert_eq!(
+                (row.status, row.attempt),
+                (TaskStatus::Queued, 0),
+                "{row:?}"
+            );
+            assert!(row.lease_owner.is_none());
+            if active.contains(&row.dedupe_key.as_deref().unwrap()) {
+                let events = ledger::events(&sb.db(), row.id).unwrap();
+                assert_eq!(
+                    events.last().unwrap().detail.as_deref(),
+                    Some("stopped by supervisor signal")
+                );
+            }
+        }
+        // The previously idle task need not sleep on the second run.
+        fs::write(&sb.bin, script.replace("exec /bin/sleep 60", ":")).unwrap();
+        let (code, out, err) = sb.drive(&["--max-parallel", parallel]);
+        assert_eq!(code, 0, "{out}{err}");
+        for row in sb.rows() {
+            assert_eq!((row.status, row.attempt), (TaskStatus::Done, 1));
+        }
+        drop(stubs);
+    }
+}
+
 /// Decision 3A: at `--max-parallel > 1` inside a git work tree one warning line is printed; it
 /// stays when `--quiet` hides the info line, and is absent for the default and outside git.
 #[test]
@@ -4214,6 +4306,32 @@ fn orchestrate_held_task_waits_however_the_worker_ends() {
         assert_eq!(sb.rows()[0].status, status, "{ending}");
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n---\n"));
+}
+
+#[test]
+fn retry_does_not_reuse_unspent_irreversible_approval() {
+    let (sb, calls) = held_fixture();
+    let answer = text_sse("The push was refused, so I stopped here.");
+    let ((code, out, err), _) = run_calls_then(&sb, &calls, answer.clone(), &[]);
+    assert_eq!(code, 7, "{out}{err}");
+    let before = sb.rows().remove(0);
+    let id = before.id.to_string();
+    assert_eq!(sb.run(&["tasks", "approve", &id]).0, 0);
+    // Cancel after approval but before a worker can consume it.
+    assert_eq!(sb.run(&["tasks", "cancel", &id]).0, 0);
+    assert_eq!(sb.run(&["tasks", "retry", &id]).0, 0);
+    let ((code, out, err), bodies) = run_calls_then(&sb, &calls, answer.clone(), &[]);
+    assert_eq!(code, 7, "{out}{err}");
+    assert_eq!(runs(&sb), 0);
+    assert!(tool_result(&bodies, "bash").contains("irreversible_requires_human"));
+    let after = sb.rows().remove(0);
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.status, TaskStatus::Blocked);
+    assert_ne!(after.reason, before.reason);
+    assert_eq!(sb.run(&["tasks", "approve", &id]).0, 0);
+    let ((code, out, err), _) = run_calls_then(&sb, &calls, answer, &[]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(runs(&sb), 1);
 }
 
 /// chela#652: the same for an `agent/` model, whose turn never ends in `done`: its external

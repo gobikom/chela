@@ -4,6 +4,7 @@
 chela tasks list [--status S] [--batch B] [--queue Q] [--limit 1..1000] [--all-cwd] [--json]
 chela tasks show <id> [--all-cwd] [--json]
 chela tasks cancel <id> [--reason TEXT] [--actor NAME] [--force] [--all-cwd]
+chela tasks retry <id> [--reason TEXT] [--all-cwd]
 ```
 
 `chela tasks list` and `chela tasks show` read the task ledger in `sessions.db` read-only
@@ -94,6 +95,14 @@ cancelling a `cancelled` task is a no-op (exit 0). The same cwd scope as `approv
 The liveness check is part of the cancel's own SQL statement, so a heartbeat or re-lease in
 between cannot turn it into a forced cancel; the loser of a concurrent double cancel reports
 `already cancelled` and exits 0. Usage errors exit 10 like the other `tasks` commands.
+
+`chela tasks retry <id> [--reason TEXT]` requeues only `failed` or `cancelled` tasks. It uses
+cancel's cwd scope (`--all-cwd` opts out) and records the human actor and reason (default
+`retried by human`). It resets the attempt counter and clears the old reason and result, but
+keeps the task's batch, sandbox and budget settings. The task starts again from the beginning,
+with fresh approvals, so work it already did may be done twice. The irreversible block limit
+also starts again at zero for the new cycle. For a batch, rerun the same
+`chela orchestrate --batch FILE` command.
 
 ภาษาไทย — `chela tasks list` และ `show` อ่าน task ledger ใน `sessions.db` แบบอ่านอย่างเดียว (ไม่สร้าง ไม่เขียน
 ไม่ล็อก) `list` แสดงงานละบรรทัด ใหม่สุดก่อน (ค่าเริ่มต้น 50) `show` เพิ่ม spec ผลลัพธ์ และ event

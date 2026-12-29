@@ -308,6 +308,111 @@ fn cancel_loser_of_a_double_cancel_exits_zero() {
 }
 
 #[test]
+fn retry_accepts_only_failed_and_cancelled_in_scope() {
+    for (status, allowed) in [
+        ("queued", false),
+        ("leased", false),
+        ("running", false),
+        ("blocked", false),
+        ("done", false),
+        ("failed", true),
+        ("cancelled", true),
+    ] {
+        let sb = Sandbox::new();
+        let id = sb.submit();
+        sb.db()
+            .execute(
+                "UPDATE ledger_tasks SET status=?2, attempt=max_attempts, reason='old',
+             terminal_ms=10, result_json='{}' WHERE id=?1",
+                rusqlite::params![id, status],
+            )
+            .unwrap();
+        let before = (sb.row(id), sb.events(id));
+        if status == "failed" {
+            // The CLI must work when it is the first writer after upgrade.
+            sb.db()
+                .execute_batch(
+                    "DROP TRIGGER ledger_tasks_terminal_final;
+                 CREATE TRIGGER ledger_tasks_terminal_final BEFORE UPDATE ON ledger_tasks
+                 WHEN OLD.status IN ('done','failed','cancelled')
+                 BEGIN SELECT RAISE(ABORT, 'ledger: terminal task is final (update)'); END",
+                )
+                .unwrap();
+        }
+        let (code, out, err) =
+            sb.run(&["tasks", "retry", &id.to_string(), "--reason", "try again"]);
+        if allowed {
+            assert_eq!(code, 0, "{err}");
+            assert_eq!(out.trim(), format!("retried task {id} (was {status})"));
+            let row = sb.row(id);
+            assert_eq!((row.status, row.attempt), (TaskStatus::Queued, 0));
+            assert_eq!(
+                (row.reason, row.result_json, row.terminal_ms),
+                (None, None, None)
+            );
+            assert!(row.lease_owner.is_none());
+            assert_eq!(
+                (row.spec_json, row.max_attempts),
+                (before.0.spec_json, before.0.max_attempts)
+            );
+            let events = ledger::events(&sb.db(), id).unwrap();
+            assert_eq!(events.len(), before.1 + 1);
+            let event = events.last().unwrap();
+            assert_eq!(event.actor, "human:operator");
+            assert_eq!(event.detail.as_deref(), Some("try again"));
+        } else {
+            assert_eq!(code, 1, "{err}");
+            assert!(
+                err.contains(&format!("is {status}; only failed or cancelled")),
+                "{err}"
+            );
+            assert_eq!((sb.row(id), sb.events(id)), before);
+        }
+    }
+    let sb = Sandbox::new();
+    let foreign = sb.submit_in(&sb.path("other"));
+    Ledger::new(&mut sb.db(), &SystemClock)
+        .cancel(foreign, "test", "fixture")
+        .unwrap();
+    let (code, _, err) = sb.run(&["tasks", "retry", &foreign.to_string()]);
+    assert_eq!(code, 1);
+    assert!(err.contains("no such task"), "{err}");
+    assert_eq!(sb.row(foreign).status, TaskStatus::Cancelled);
+    assert_eq!(
+        sb.run(&["tasks", "retry", &foreign.to_string(), "--all-cwd"])
+            .0,
+        0
+    );
+}
+
+#[test]
+fn concurrent_retries_have_one_winner() {
+    let sb = Sandbox::new();
+    let id = sb.submit();
+    Ledger::new(&mut sb.db(), &SystemClock)
+        .cancel(id, "test", "fixture")
+        .unwrap();
+    let before = sb.events(id);
+    let id_arg = id.to_string();
+    let args = ["tasks", "retry", &id_arg];
+    let mut db = sb.db();
+    let lock = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| sb.run(&args));
+        let b = scope.spawn(|| sb.run(&args));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        lock.commit().unwrap();
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    let (winner, loser) = if a.0 == 0 { (a, b) } else { (b, a) };
+    assert_eq!((winner.0, loser.0), (0, 1), "{winner:?}, {loser:?}");
+    assert!(loser.2.contains("is queued"), "{loser:?}");
+    assert_eq!(sb.events(id), before + 1);
+}
+
+#[test]
 fn cancel_force_without_expiry_is_labelled() {
     let sb = Sandbox::new();
     let (id, _) = sb.running(60_000);
