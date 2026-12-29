@@ -357,6 +357,15 @@ impl InputQueue {
         self.framed_waiting.unwrap_or(self.strip.len())
     }
 
+    /// Whether chela may still hold a typed line that it did not start.
+    pub fn may_run_more(&self) -> bool {
+        let left = |l: &FramedLine| l.state != FrameState::Leftover;
+        self.frames.values().any(left)
+            || self.framed_waiting.is_some_and(|n| n > 0)
+            || !(self.strip.is_empty() && self.sent.is_empty())
+            || !(self.early.is_empty() && self.steers.is_empty())
+    }
+
     /// The strip row: `⧗ queued (N): <oldest preview>`, or `None` when nothing waits.
     pub fn strip_text(&self) -> Option<String> {
         let (waiting, front) = if let Some(waiting) = self.framed_waiting {

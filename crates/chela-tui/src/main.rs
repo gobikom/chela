@@ -600,6 +600,7 @@ struct App {
     width: u16,         // the terminal's columns at the last loop turn, for /help
     emoji_len: Option<usize>, // draft length while it holds U+FE0F, as of the last frame
     cancelled_quit: bool, // quit by a second ctrl+c while a turn ran
+    nothing_left: bool, // at the quit chela held no line it could still run
     /// The connection used to answer approvals on this screen.
     wire: Option<wire::Wire>,
     /// Startup input waits until we know which session will read it.
@@ -708,6 +709,7 @@ fn start_app(mode: &Mode, work: ledger::Reads) -> App {
         width: 80,
         emoji_len: None,
         cancelled_quit: false,
+        nothing_left: false,
         wire: None,
         startup_lines: None,
         unwire: None,
@@ -985,9 +987,10 @@ fn run(mode: Mode, answers: Option<bool>) -> std::io::Result<()> {
         batch_notices(&rx, &mut app.live, BATCH_WAIT);
         // Idle, or with its turn just cancelled, chela ends by itself once its input ends, and
         // only then is its session free for `--continue`: a TERM would keep it taken for two
-        // minutes.
+        // minutes. With a line left it would run that line, which was just shown as not run.
         let limit = Instant::now() + Duration::from_secs(1);
-        while !app.live.busy
+        while app.nothing_left
+            && !app.live.busy
             && signals::pending().is_none()
             && Instant::now() < limit
             && matches!(c.try_wait(), Ok(None))
@@ -1245,6 +1248,9 @@ fn quit(app: &mut App) {
 /// lines still queued after it are listed as not run (BUX-2 review r1).
 fn exit_drain(app: &mut App, rx: &Receiver<Msg>, width: u16) {
     drain(app, rx, width, None);
+    // A chela without input events does not say what it still holds.
+    let known = app.live.input_events || !app.live.started;
+    app.nothing_left = known && !app.queue.may_run_more();
     let rows = app.queue.closed("quit", false);
     app.pending.extend(rows);
     close_startup_lines(app, "quit");
@@ -3190,6 +3196,7 @@ mod approval_card_tests {
             width: 80,
             emoji_len: None,
             cancelled_quit: false,
+            nothing_left: false,
             wire: None,
             startup_lines: None,
             unwire: None,
@@ -5244,6 +5251,48 @@ mod queue_tests {
             frames.push(frame);
         }
         assert_eq!(frames[0], frames[1]);
+    }
+
+    /// A quit gives chela time to end by itself only when it cannot use that time to run a line
+    /// that the screen lists as not run.
+    #[test]
+    fn a_quit_waits_only_when_chela_holds_no_line() {
+        use serde_json::{json, Value};
+        let fact = |kind: &str, rest: Value| {
+            let mut event = json!({"type": kind, "input_seq": 1, "waiting": 0});
+            let map = event.as_object_mut().unwrap();
+            map.extend(rest.as_object().unwrap().clone());
+            event.to_string()
+        };
+        let queued = || {
+            fact(
+                "input_received",
+                json!({"disposition": "queue", "waiting": 1}),
+            )
+        };
+        let steer = || fact("input_received", json!({"disposition": "steer"}));
+        let taken = || fact("input_taken", json!({"source": "user", "kind": "turn"}));
+        for (case, events, typed, facts, nothing_left) in [
+            ("idle", true, false, vec![], true),
+            ("no receipt yet", true, true, vec![], false),
+            ("still queued", true, true, vec![queued()], false),
+            ("its turn runs", true, true, vec![queued(), taken()], true),
+            ("a steer waits", true, true, vec![steer()], false),
+            ("no input events", false, true, vec![], false),
+        ] {
+            let mut app = new_app(true);
+            let start = json!({"type": "process_start", "input_events": events});
+            on_line(&mut app, &start.to_string(), 80);
+            if typed && events {
+                app.queue.sent("a line");
+            }
+            for line in facts {
+                on_line(&mut app, &line, 80);
+            }
+            let (_tx, rx) = std::sync::mpsc::channel();
+            exit_drain(&mut app, &rx, 80);
+            assert_eq!(app.nothing_left, nothing_left, "{case}");
+        }
     }
 
     /// 514-17: one ctrl+c, and a quit that was not a second ctrl+c in a turn, settle nothing.
