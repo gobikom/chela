@@ -234,6 +234,8 @@ OPTIONS:
         --approval-commands <ask|auto>  With --approval-channel. ask (default): each
                           command waits for approval. auto: commands run unasked unless
                           tool_tiers in the config says otherwise; every refusal stays.
+                          Sub-agents are refused commands, except with auto and a typed
+                          --policy allow-all: there they too run them unasked.
         --allow-set-model     With --input-format stream-json: accept signed set_model
                           frames without --approval-channel; its other frames stay
                           refused. chela's memory is not protected as it is with the
@@ -5184,7 +5186,7 @@ fn supervisor_subagent_context(
     let ResolvedTools { agent_registry, allowed, .. } = resolve_tools(&options, cwd, is_agent_model, secret_redactor, &BTreeSet::new());
     let approval_tiers = approval_tiers_for(options.approval_parent_tools.as_ref(), options.approval_channel, config.tool_tiers());
     let chain = base_policy_chain(&options, &config, approval_tiers, selected_policy(policy_choice));
-    let approval_tools = spawn_approval_tools(&allowed, &chain);
+    let approval_tools = spawn_approval_tools(&allowed, &chain, false);
     let store = SessionStore::open_or_create(&SessionStore::default_path(), &model, &cwd.to_string_lossy()).map_err(|error| format!("session store: {error}"))?;
     let paid_budget = config.paid_budget_ledger().map_err(|error| format!("paid budget: {error}"))?;
     let subagent_budget = paid_budget.map(|ledger| Arc::new(chela_context::paid_budget::TaskGuard::new(ledger, None, config.paid_budget().task_cap_micros)));
@@ -5774,15 +5776,33 @@ fn policy_base_chain(
     chain.push_boxed(selected)
 }
 
+/// chela#678: sub-agents run commands unasked only when the operator typed `--policy allow-all`
+/// (a policy resolved by default does not count) and chose `--approval-commands auto`.
+fn children_run_commands(options: &CommonOptions) -> bool {
+    options.policy == Some(PolicyChoice::AllowAll)
+        && options.approval_channel
+        && options.approval_commands_auto
+}
+
+/// The enabled tools `chain` does not simply allow, frozen for sub-agents. Git safety refuses a
+/// command tool probed without a command, whatever the tiers say, so the set always names the
+/// command tools, unless `probe_command` (see [`children_run_commands`]): then they are probed
+/// with a harmless command, and only a tier or profile rule still names them.
 fn spawn_approval_tools(
     enabled: &std::collections::BTreeSet<String>,
     chain: &PolicyChain,
+    probe_command: bool,
 ) -> std::collections::BTreeSet<String> {
+    let harmless = serde_json::json!({"command": "true"});
     enabled
         .iter()
         .filter(|tool| {
+            let input = match probe_command && chela_policy::is_command_tool(tool) {
+                true => &harmless,
+                false => &serde_json::Value::Null,
+            };
             !matches!(
-                chain.check(tool, &serde_json::Value::Null, None),
+                chain.check(tool, input, None),
                 chela_policy::PolicyDecision::Allow
             )
         })
@@ -8046,8 +8066,11 @@ fn build_runtime_with_emitter(
                 eprintln!("[agents] note: this session has no session store (--no-persist or it could not open), so sub-agents get no mailbox to send to");
             }
             // chela#1202: computed once; the spawn gate and the child's argv carry the same set.
-            let approval_tools =
-                spawn_approval_tools(&allowed, &base_chain_for(selected_policy(policy_choice)));
+            let approval_tools = spawn_approval_tools(
+                &allowed,
+                &base_chain_for(selected_policy(policy_choice)),
+                children_run_commands(&options),
+            );
             match build_subagent_context(
                 &options,
                 &config,
@@ -14542,7 +14565,8 @@ mod tests {
         assert_eq!(
             super::spawn_approval_tools(
                 &enabled,
-                &super::policy_base_chain(profile, tiers, Box::new(super::AllowAllPolicy), None)
+                &super::policy_base_chain(profile, tiers, Box::new(super::AllowAllPolicy), None),
+                false,
             ),
             enabled
         );
@@ -27972,6 +27996,7 @@ mod t1202_tests {
                 Box::new(AllowAllPolicy),
                 frozen_approval_tiers(&s),
             ),
+            false,
         );
         assert!(own.is_superset(&s), "{own:?}");
         assert!(!own.contains("read_file"));
@@ -27994,6 +28019,114 @@ mod t1202_tests {
         let main = approval_tiers_for(None, true, &none).unwrap();
         assert_eq!(main.get("bash"), Some(&ToolTier::RequireApproval));
         assert!(approval_tiers_for(None, false, &none).is_none());
+    }
+
+    /// chela#678: over policy x `ask`/`auto` x channel x tiers x profile, the frozen set is the
+    /// one computed before (every tool the chain does not allow without an input), except for a
+    /// typed allow-all with the channel and `auto`: there only the tiers and the profile name a
+    /// command tool. A child itself (`--approval-parent-tools`) is never that exception.
+    #[test]
+    fn t678_frozen_set_differs_only_for_typed_allow_all_with_auto() {
+        use ToolTier::{AutoAllow, Forbidden, RequireApproval};
+        let enabled = set(&["agent", "bash", "monitor_start", "read_file", "write_file"]);
+        let commands = set(&["bash", "monitor_start"]);
+        type Row<'a> = (&'a [(&'a str, ToolTier)], ToolTier, &'a [&'a str]);
+        // Tiers, default tier, and the command tools they name.
+        let tier_rows: [Row; 9] = [
+            (&[], AutoAllow, &[]),
+            (&[("bash", AutoAllow)], AutoAllow, &[]),
+            (&[("write_file", RequireApproval)], AutoAllow, &[]),
+            (
+                &[("bash", RequireApproval)],
+                AutoAllow,
+                &["bash", "monitor_start"],
+            ),
+            (
+                &[("bash", Forbidden)],
+                AutoAllow,
+                &["bash", "monitor_start"],
+            ),
+            (
+                &[("monitor_start", RequireApproval)],
+                AutoAllow,
+                &["monitor_start"],
+            ),
+            (
+                &[("monitor_start", Forbidden)],
+                AutoAllow,
+                &["monitor_start"],
+            ),
+            (
+                &[("bash", RequireApproval), ("monitor_start", AutoAllow)],
+                AutoAllow,
+                &["bash"],
+            ),
+            (&[], RequireApproval, &["bash", "monitor_start"]),
+        ];
+        let policies = [
+            (None, PolicyChoice::AllowAll),
+            (None, PolicyChoice::Headless),
+            (Some(PolicyChoice::Headless), PolicyChoice::Headless),
+            (Some(PolicyChoice::AllowAll), PolicyChoice::AllowAll),
+        ];
+        let mut opened = 0;
+        for (typed, choice) in policies {
+            for (channel, auto, parent) in [
+                (false, false, None),
+                (true, false, None),
+                (true, true, None),
+                (false, false, Some(set(&[]))),
+                (false, false, Some(set(&["bash"]))),
+                // Refused by the parser; the rule itself must not open on `auto` alone.
+                (false, true, None),
+            ] {
+                for (tiers, default, named) in tier_rows {
+                    for profile in [None, Some("implement"), Some("review"), Some("plan")] {
+                        let mut o = crate::supervisor_default_options();
+                        (o.policy, o.approval_channel) = (typed, channel);
+                        (o.approval_commands_auto, o.approval_parent_tools) =
+                            (auto, parent.clone());
+                        let tiers: HashMap<String, ToolTier> =
+                            tiers.iter().map(|(k, v)| ((*k).into(), *v)).collect();
+                        let approval =
+                            approval_tiers_for(parent.as_ref(), channel && !auto, &tiers);
+                        let chain = policy_base_chain(
+                            profile,
+                            chela_policy::TierPolicy::new(tiers, default),
+                            selected_policy(choice),
+                            approval,
+                        );
+                        let before: BTreeSet<String> = enabled
+                            .iter()
+                            .filter(|t| {
+                                let d = chain.check(t, &serde_json::Value::Null, None);
+                                !matches!(d, PolicyDecision::Allow)
+                            })
+                            .cloned()
+                            .collect();
+                        assert!(before.is_superset(&commands), "{before:?}");
+                        let open = crate::children_run_commands(&o);
+                        let now = spawn_approval_tools(&enabled, &chain, open);
+                        let row = format!("{typed:?} {channel} {auto} {profile:?} {named:?}");
+                        if (typed, channel, auto) != (Some(PolicyChoice::AllowAll), true, true) {
+                            assert_eq!(now, before, "{row}");
+                            continue;
+                        }
+                        opened += 1;
+                        let by_profile = matches!(profile, Some("review" | "plan"));
+                        let named = if by_profile {
+                            commands.clone()
+                        } else {
+                            set(named)
+                        };
+                        let rest: BTreeSet<String> =
+                            before.difference(&commands).cloned().collect();
+                        assert_eq!(now, &rest | &named, "{row}");
+                    }
+                }
+            }
+        }
+        assert_eq!(opened, 36);
     }
 
     /// chela#1349: queued prompts are reported once as not run; control lines (commands
