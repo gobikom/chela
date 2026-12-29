@@ -526,9 +526,14 @@ pub(crate) struct HaltControl {
 }
 
 impl HaltControl {
-    /// A hard STOP is latched, with or without its file.
+    /// A hard STOP holds: its file says so now, or it is latched without the file.
     pub(crate) fn held(&self) -> bool {
-        self.halt.hard()
+        let gate = StopGate {
+            home: &self.home,
+            session: self.session.as_deref(),
+            halt: &self.halt,
+        };
+        gate.stop_state().0 == Stop::Hard
     }
 
     /// `/proactive resume`: lowers the latch when no STOP file says `hard` or is unreadable.
@@ -3201,6 +3206,25 @@ mod tests {
         write_stop(home.path(), "STOP", "hard");
         std::fs::create_dir_all(home.path().join("proactive/STOP-a")).expect("dir");
         assert_eq!(stop_state(home.path(), Some("a")).0, Stop::Hard);
+    }
+
+    /// chela#609: `held` reads the files itself, so an approval cannot slip in before a poll.
+    #[test]
+    fn held_reads_the_stop_file_before_any_poll() {
+        let home = tempfile::tempdir().expect("home");
+        let (p, _background) = halting(home.path());
+        let control = p.control();
+        let stop = home.path().join("proactive/STOP");
+        std::fs::create_dir_all(stop.parent().unwrap()).expect("dir");
+        assert!(!control.held());
+        std::fs::write(&stop, "soft\n").expect("soft");
+        assert!(!control.held());
+        std::fs::write(&stop, "hard\n").expect("hard");
+        assert!(control.held(), "no wake tick has run");
+        std::fs::remove_file(&stop).expect("remove");
+        assert!(control.held(), "latched");
+        control.resume();
+        assert!(!control.held());
     }
 
     /// K4, K5: a read error (polled as Soft) keeps Hard, however many polls it lasts.
