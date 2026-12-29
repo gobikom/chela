@@ -9,7 +9,9 @@
 - Codex CLI's `~/.codex/auth.json`;
 - a non-empty `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`.
 
-Nothing else counts: not `OPENAI_API_KEY` or another provider's key, not a Grok CLI sign-in, and not a sign-in kept only in a keychain. With none of these, a run that is given no `--policy` uses `--policy allow-all`: **commands run unasked and, without `--sandbox`, unconfined.** Pass `--sandbox workspace-write` to confine them. With one of them, `-p` refuses commands unless a confining preset is active.
+Nothing else counts: not `OPENAI_API_KEY` or another provider's key, not a Grok CLI sign-in, and not a sign-in kept only in a keychain. With none of these, a run that is given no `--policy` uses `--policy allow-all`: **commands run unasked and, without `--sandbox`, unconfined.** Pass `--sandbox workspace-write` to confine them. With one of them, `-p` refuses commands unless a confining preset is active, or `--policy allow-all` is given, which turns commands on, unconfined.
+
+A terminal chat that has none of them, and would otherwise have got the default sandbox, says so in one line when it starts (chela#545): on stderr as `chela: this chat has no sandbox: …` in text mode, and as a non-fatal `error` event with the code `commands_unconfined`. The line names `--sandbox workspace-write`, or, where no sandbox can start, says that the option would refuse commands. It is not said when you chose a sandbox, policy, GitHub token file or tmux socket, when commands are not offered or need approval, when `CHELA_REQUIRE_CONFINEMENT` refuses them (macOS, Windows), or for `-p`, `orchestrate` and the supervisor.
 
 Set `sandbox.preset` in `config.json`, for example `{"sandbox":{"preset":"workspace-write"}}`.
 The `--sandbox` flag overrides this setting. The available presets are `read-only`,

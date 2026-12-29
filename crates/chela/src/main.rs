@@ -5735,6 +5735,22 @@ fn default_sandbox(o: &CommonOptions, interactive: bool, ttys: bool, marker: Opt
     (chat && has_credentials && !chosen).then_some(SandboxPreset::WorkspaceWrite)
 }
 
+/// chela#545: a chat that goes without the default sandbox only for want of a credential.
+#[rustfmt::skip] // compact: chela crate LOC budget
+fn unconfined_chat(o: &CommonOptions, interactive: bool, ttys: bool, marker: Option<&str>, has_credentials: bool, config: Option<SandboxPreset>, grants: (&SandboxGh, &SandboxTmux)) -> bool {
+    !has_credentials && default_sandbox(o, interactive, ttys, marker, true, config, grants).is_some()
+}
+
+/// chela#545: that chat's start-up line; `can_start` is whether `workspace-write` confines here.
+fn unconfined_line(can_start: bool) -> String {
+    let remedy = if can_start {
+        "To turn the sandbox on, start with --sandbox workspace-write."
+    } else {
+        "No sandbox can start here, so --sandbox workspace-write would refuse commands."
+    };
+    format!("this chat has no sandbox: commands (bash) run without asking and without a sandbox. {remedy}")
+}
+
 fn sandbox_default_line(macos: bool) -> String {
     let net = if macos { " and have no network" } else { "" };
     format!("this chat runs sandboxed (workspace-write): commands write only inside the work folder{net}. To opt out, start with --sandbox danger-full-access or --policy allow-all.")
@@ -7224,7 +7240,9 @@ fn build_runtime_with_emitter(
         }
     };
     #[rustfmt::skip] // compact: chela crate LOC budget
-    let default = default_sandbox(&options, interactive, std::io::stdin().is_terminal() && std::io::stdout().is_terminal(), std::env::var("CHELA_TERMINAL_CHAT").ok().as_deref(), has_credentials, config.sandbox_preset(), (&sandbox_gh, &sandbox_tmux));
+    let (ttys, marker) = (std::io::stdin().is_terminal() && std::io::stdout().is_terminal(), std::env::var("CHELA_TERMINAL_CHAT").ok());
+    #[rustfmt::skip] // compact: chela crate LOC budget
+    let default = default_sandbox(&options, interactive, ttys, marker.as_deref(), has_credentials, config.sandbox_preset(), (&sandbox_gh, &sandbox_tmux));
     options.sandbox_default.set(default);
     let mut sandbox_preset = sandbox_preset(&options, &config);
     let mut policy_context = build_policy_context(
@@ -7283,6 +7301,28 @@ fn build_runtime_with_emitter(
         }
         #[rustfmt::skip] // compact: chela crate LOC budget
         emitter.emit_lossy(&Event::Error { code: "sandbox_default".into(), fatal: false, message, class: None });
+    }
+    // chela#545: only where a command really runs unasked: offered, allowed by the whole policy
+    // stack, and not refused by CHELA_REQUIRE_CONFINEMENT (which Linux ignores without a preset).
+    #[rustfmt::skip] // compact: chela crate LOC budget
+    let unconfined = unconfined_chat(&options, interactive, ttys, marker.as_deref(), has_credentials, config.sandbox_preset(), (&sandbox_gh, &sandbox_tmux))
+        && (allowed.contains("bash") || allowed.contains("monitor_start"))
+        && (cfg!(target_os = "linux") || !chela_tools::sandbox::confinement_required_by_env())
+        && matches!(policy_engine.check("bash", &serde_json::json!({"command": "true"}), Some(&policy_context)), chela_policy::PolicyDecision::Allow);
+    if unconfined {
+        let can_start =
+            chela_tools::bash::preset_sandbox_status(&cwd, Some(SandboxPreset::WorkspaceWrite))
+                .filesystem_active;
+        let message = unconfined_line(can_start);
+        if options.output_format == OutputFormat::Text {
+            elog!("chela: {message}");
+        }
+        emitter.emit_lossy(&Event::Error {
+            code: "commands_unconfined".into(),
+            fatal: false,
+            message,
+            class: None,
+        });
     }
     if let Some(warning) = warning {
         emitter.emit_lossy(&warning);
@@ -28136,8 +28176,8 @@ mod t1202_tests {
 mod sandbox_default_465 {
     use super::{
         bash_unavailable_notice, default_sandbox, orchestrate_restricted, sandbox_default_line,
-        sandbox_preset, Cli, CommonOptions, InputFormat, PolicyChoice, PolicyContext, SandboxGh,
-        SandboxPreset, SandboxTmux, BASH_OFF,
+        sandbox_preset, unconfined_chat, unconfined_line, Cli, CommonOptions, InputFormat,
+        PolicyChoice, PolicyContext, SandboxGh, SandboxPreset, SandboxTmux, BASH_OFF,
     };
 
     const NO_GH: SandboxGh = SandboxGh {
@@ -28301,6 +28341,67 @@ mod sandbox_default_465 {
         assert_eq!(
             default_sandbox(&attended, true, true, None, true, None, NONE),
             ww
+        );
+    }
+
+    /// chela#545: the same inputs, for the chat that gets no default only for want of a
+    /// credential: exactly where the default would have applied, and nowhere else.
+    #[test]
+    fn unconfined_chat_table() {
+        let choosers: [(&[&str], Option<SandboxPreset>); 6] = [
+            (&[], None),
+            (&["--sandbox", "workspace-write"], None),
+            (&["--sandbox", "danger-full-access"], None),
+            (&["--policy", "allow-all"], None),
+            (&["--policy", "headless"], None),
+            (&[], Some(SandboxPreset::DangerFullAccess)),
+        ];
+        let tmux = SandboxTmux {
+            socket: Some("/run/tmux/s".to_string()),
+        };
+        for (entry, interactive, ttys, marker, framed) in ENTRIES {
+            let chat = interactive && !framed && (ttys || marker == Some("1"));
+            for creds in [true, false] {
+                for (flags, config) in choosers {
+                    for (grant, grants) in [NONE, (&GH, &NO_TMUX), (&NO_GH, &tmux)]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let mut o = opts(flags);
+                        if framed {
+                            o.input_format = Some(InputFormat::StreamJson);
+                        }
+                        let got =
+                            unconfined_chat(&o, interactive, ttys, marker, creds, config, grants);
+                        let bare = flags.is_empty() && config.is_none() && grant == 0;
+                        assert_eq!(
+                            got,
+                            chat && !creds && bare,
+                            "{entry} / credentials {creds} / {flags:?} {config:?} / grant {grant}"
+                        );
+                    }
+                }
+            }
+        }
+        let unattended = opts(&["--proactive", "--unattended"]);
+        assert!(!unconfined_chat(
+            &unattended,
+            true,
+            true,
+            None,
+            false,
+            None,
+            NONE
+        ));
+        let line =
+            "this chat has no sandbox: commands (bash) run without asking and without a sandbox.";
+        assert_eq!(
+            unconfined_line(true),
+            format!("{line} To turn the sandbox on, start with --sandbox workspace-write.")
+        );
+        assert_eq!(
+            unconfined_line(false),
+            format!("{line} No sandbox can start here, so --sandbox workspace-write would refuse commands.")
         );
     }
 

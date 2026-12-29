@@ -1,0 +1,7 @@
+# chela#545: a terminal chat that gets no default sandbox only because it has no credential (another
+# provider's key only) says once at start that commands run unasked and unsandboxed, and names
+# --sandbox workspace-write, or that no sandbox can start here. Start-up text of the chela binary,
+# so it cannot move to an MCP server.
+# Measured with scripts/loc-gate.sh on main c0e7e2d4 plus this change: chela 30647 to 30685.
+[budgets]
+chela = 38
