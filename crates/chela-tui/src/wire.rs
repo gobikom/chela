@@ -4,7 +4,6 @@
 //! prints can become a frame. All of it but the key itself is built on every OS.
 
 use std::io::{Error, Result, Write};
-use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
@@ -14,7 +13,7 @@ use crate::{events::Listed, slash};
 /// without an answer, so none is sent.
 const LINE_MAX: usize = 64 * 1024;
 const NOT_HERE: &str =
-    "is not available while approvals are answered here; restart without --answer-approvals";
+    "is not available while approvals are answered here; restart with --no-answer-approvals";
 
 #[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
 pub use chela_transport::session_spool::reader::one_typed_line;
@@ -197,6 +196,12 @@ pub fn may_come(name: &str) -> bool {
 /// other chela commands use `process_start.commands` (`None` before startup).
 pub fn frame_for(text: &str, skills: &[Listed], commands: Option<&[String]>) -> Result<Value> {
     let line = text.trim();
+    let line =
+        if line == "/" && commands.is_some_and(|names| names.iter().any(|name| name == "skills")) {
+            "/skills"
+        } else {
+            line
+        };
     if matches!(line, "STOP" | "/stop") {
         return Ok(json!({"type": "interrupt"}));
     }
@@ -261,31 +266,16 @@ pub fn frame_for(text: &str, skills: &[Listed], commands: Option<&[String]>) -> 
     Ok(json!({"type": "prompt", "text": line}))
 }
 
-/// chela's arguments with the channel on. Framed input has no default sandbox, and without one
-/// chela refuses commands instead of asking, so `workspace-write` is added unless the user chose
-/// a sandbox or a policy: in `extra`, or (`configured`) in chela's config.
-pub fn args(extra: &[String], configured: bool) -> Vec<String> {
-    let mut out = vec!["--input-format", "stream-json", "--approval-channel"];
-    let chosen = |a: &String| matches!(a.split('=').next(), Some("--sandbox" | "--policy"));
-    if !configured && !extra.iter().any(chosen) {
-        out.extend(["--sandbox", "workspace-write"]);
+/// Let chela choose the sandbox. An explicit command setting takes precedence.
+pub fn args(extra: &[String], auto: bool) -> Vec<String> {
+    let mut out = vec!["--approval-channel", "--input-format", "stream-json"];
+    if auto && !extra.iter().any(|arg| arg == "--approval-commands") {
+        out.extend(["--approval-commands", "auto"]);
     }
-    let out = out.into_iter().map(String::from);
-    out.chain(extra.iter().cloned()).collect()
-}
-
-/// The folder of chela's config file: its own `chela` folder, else `~/.chela`. A relative one is
-/// refused, as chela does: a file of the work folder would decide about the sandbox.
-pub fn config_home(chela: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
-    let dir = chela.or_else(|| home.map(|home| home.join(".chela")));
-    dir.filter(|dir| dir.is_absolute())
-}
-
-/// Whether the config file in `home` names a sandbox preset.
-pub fn configured(home: Option<PathBuf>) -> bool {
-    let text = home.and_then(|home| std::fs::read_to_string(home.join("config.json")).ok());
-    let config = text.and_then(|text| serde_json::from_str::<Value>(&text).ok());
-    config.is_some_and(|config| config["sandbox"]["preset"].is_string())
+    out.into_iter()
+        .map(String::from)
+        .chain(extra.iter().cloned())
+        .collect()
 }
 
 #[cfg(test)]
@@ -388,7 +378,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_announced_command_becomes_a_command_frame() {
-        let commands = ["status", "model", "tasks"].map(String::from);
+        let commands = ["status", "model", "tasks", "skills"].map(String::from);
         let frame = |line: &str| frame_with(line, &commands);
         let command = |name, args| Ok(json!({"type": "command", "name": name, "args": args}));
         assert_eq!(frame(" /status "), command("status", ""));
@@ -402,7 +392,8 @@ mod tests {
                 format!("unknown option `{given}` — use /model, /model --list, or /model <name>");
             assert_eq!(frame(line), Err(why));
         }
-        for line in ["/bg", "/Status", "/compact", "/"] {
+        assert_eq!(frame("/"), command("skills", ""));
+        for line in ["/bg", "/Status", "/compact"] {
             assert!(frame(line).unwrap_err().ends_with(NOT_HERE), "{line}");
         }
         let text = "/status\nof the build";
@@ -443,55 +434,23 @@ mod tests {
         }
     }
 
-    /// D2: the channel comes first, the user's arguments stay whole and last, and a sandbox is
-    /// added only when neither the arguments nor chela's config chose one.
+    /// The channel comes first, chela chooses the sandbox, and a user command setting wins.
     #[test]
-    fn the_sandbox_is_added_only_when_none_was_chosen() {
+    fn args_leave_the_sandbox_to_chela() {
         let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let on = ["--input-format", "stream-json", "--approval-channel"];
-        let boxed = ["--sandbox", "workspace-write"];
-        let model = ["--model", "m"];
-        assert_eq!(
-            args(&v(&model), false),
-            v(&[&on[..], &boxed, &model].concat())
-        );
-        assert_eq!(args(&v(&model), true), v(&[&on[..], &model].concat()));
-        for own in [
-            &["--sandbox", "read-only"][..],
-            &["--sandbox=read-only"],
-            &["--policy", "allow-all"],
-            &["--policy=p.json"],
+        let on = ["--approval-channel", "--input-format", "stream-json"];
+        for (extra, auto, add) in [
+            (&["--model", "m"][..], false, &[][..]),
+            (
+                &["--policy", "allow-all"][..],
+                true,
+                &["--approval-commands", "auto"][..],
+            ),
+            (&["--approval-commands", "ask"][..], true, &[][..]),
+            (&["--sandbox", "read-only"][..], false, &[][..]),
         ] {
-            assert_eq!(args(&v(own), false), v(&[&on[..], own].concat()));
+            assert_eq!(args(&v(extra), auto), v(&[&on[..], add, extra].concat()));
         }
-    }
-
-    #[test]
-    fn a_preset_in_the_config_file_counts_as_chosen() {
-        let dir = std::env::temp_dir().join(format!("chela-471-config-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        assert!(!configured(None) && !configured(Some(dir.clone())));
-        for (text, want) in [
-            (r#"{"sandbox":{"preset":"read-only"}}"#, true),
-            (r#"{"sandbox":{}}"#, false),
-            ("not json", false),
-        ] {
-            std::fs::write(dir.join("config.json"), text).unwrap();
-            assert_eq!(configured(Some(dir.clone())), want, "{text}");
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// A relative folder is refused, as chela does: it would be one of the work folder.
-    #[test]
-    fn a_relative_config_folder_is_not_read() {
-        let dir = |p: &str| Some(std::env::temp_dir().join(p));
-        let rel = || Some(PathBuf::from("rel"));
-        assert_eq!(config_home(rel(), dir("h")), None);
-        assert_eq!(config_home(None, rel()), None);
-        assert_eq!(config_home(dir("c"), dir("h")), dir("c"));
-        assert_eq!(config_home(None, dir("h")), dir("h/.chela"));
-        assert_eq!(config_home(None, None), None);
     }
 
     /// chela#609: only a valid signature with hardened runtime and no entitlement, on a program

@@ -1669,7 +1669,9 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             notice(glyph("◇", "*"), Color::Cyan, "phase", rest)
         }
         "plan" => {
-            let row = plan_line(&v).filter(|row| *row != live.plan_row);
+            let row = plan_line(&v).filter(|row| {
+                *row != live.plan_row && (row != "cleared" || !live.plan_row.is_empty())
+            });
             live.plan_drawn = row.is_some();
             row.map_or(vec![], |row| {
                 live.plan_row.clone_from(&row);
@@ -3932,6 +3934,7 @@ mod tests {
         };
         let steps = json!([{"id":"s1","title":"read","status":"in_progress"}]);
         let row = "◇ plan 0/1 done · now: read";
+        assert_eq!(send(json!([])), "");
         assert_eq!(send(steps.clone()), row);
         assert_eq!(send(json!([])), "◇ plan cleared");
         assert_eq!(send(json!([])), "");

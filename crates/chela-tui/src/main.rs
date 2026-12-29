@@ -51,10 +51,11 @@ usage: chela-tui [OPTIONS] [<chela options>]
   --replay <file>      replay recorded stream-json (zero cost) [--delay-ms N]
   --plain              exec `chela --interactive` with the remaining arguments (no TUI);
                        the same happens when stdin or stdout is not a terminal
-  --answer-approvals   answer chela's approval requests on this screen (Linux, macOS). In this mode
-                       commands run with --sandbox workspace-write unless you chose a sandbox or a policy
+  Approvals can be answered here by default on Linux and macOS, when supported.
+  --answer-approvals   also ask before commands that would otherwise run without asking
+  --no-answer-approvals  turn off answering approvals here
   --sara-am on|off     display-only U+0E33 -> U+0E4D U+0E32 (default on; Terminal.app fix)
-  <chela options>      anything else goes to chela unchanged (for example --model X); -- also works.
+  <chela options>      pass options to chela (for example --model X); -- also works.
                        The first one starts the pass-through: put chela-tui's own options before it.
 env:
   CHELA_BIN            chela binary (default: chela on PATH)
@@ -86,19 +87,18 @@ const HELP_ROWS: &[&str] = &[
     "  /model [--list|<name>]   /retry   /compact [text]   /goal [text]   /skills [prefix]",
     "  /status   /bg   /tasks   /steer <text>   /stop   /orchestrate [text]   /exit   /quit",
     "approvals:",
-    "  approvals can be answered here only on Linux and macOS, with --answer-approvals. Otherwise restart with --sandbox workspace-write, or with --policy allow-all.",
+    "  On Linux and macOS, answer requests here when supported. Restart with --no-answer-approvals to turn this off. If you cannot answer here: Restart with --sandbox workspace-write, or with --policy allow-all (runs commands without asking).",
 ];
-/// What the approvals row advises, and the same without `--sandbox` once a sandbox is on.
-const APPROVALS_OPEN: &str =
-    "Otherwise restart with --sandbox workspace-write, or with --policy allow-all.";
-const APPROVALS_BOXED: &str = "Otherwise restart with --policy allow-all.";
+/// What to try if approvals cannot be answered on this screen.
+const APPROVALS_OPEN: &str = "Restart with --sandbox workspace-write, or with --policy allow-all (runs commands without asking).";
+const APPROVALS_BOXED: &str = "Restart with --policy allow-all to run commands without asking.";
 
-/// The rows after the keys with `--answer-approvals` (chela#471).
+/// The rows after the keys when approvals can be answered here.
 const WIRED_ROWS: &[&str] = &[
-    "commands (the others are off with --answer-approvals):",
+    "commands available in this session:",
     "  /model <name>   /steer <text>   /stop   /help   /exit   /quit   and skills",
     "approvals and plans:",
-    "  answer on the card: y allow, a allow for the session, e edit, n or d deny",
+    "  answer on the card: y allow, a allow for the session, e edit, n or d deny; restart with --no-answer-approvals to turn this off",
 ];
 
 /// The commands chela takes on the signed channel; none when it is not on.
@@ -271,6 +271,7 @@ enum Msg {
     Note(String),
     /// chela's stdout ended (exit, crash or read error): the session is over.
     Closed(String),
+    ApprovalRefused(String),
 }
 
 #[derive(Clone)]
@@ -280,11 +281,11 @@ enum Mode {
 }
 
 fn parse_args(args: Vec<String>) -> Result<(Mode, Option<bool>), String> {
+    let answers = plain::wants_answers(&args);
     let mut it = args.into_iter();
     let mut mode = Mode::Live(Vec::new());
     let mut sara = None;
     let mut delay = 250u64;
-    let mut answers = false; // read by `plain::wants_answers`
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--replay" => mode = Mode::Replay(it.next().ok_or("--replay needs a file")?, 0),
@@ -304,7 +305,7 @@ fn parse_args(args: Vec<String>) -> Result<(Mode, Option<bool>), String> {
                 Mode::Replay(..) => return Err("`--` does not follow --replay".into()),
             },
             "-h" | "--help" => return Err(String::new()),
-            "--answer-approvals" => answers = true,
+            "--answer-approvals" | "--no-answer-approvals" => (),
             // #453: the first argument chela-tui does not own starts the pass-through;
             // it and everything after it reach chela unchanged, in order.
             other => match mode {
@@ -317,10 +318,19 @@ fn parse_args(args: Vec<String>) -> Result<(Mode, Option<bool>), String> {
         }
     }
     if let Mode::Replay(_, ref mut d) = mode {
-        if answers {
+        if answers == Some(true) {
             return Err("--answer-approvals does not go with --replay".into());
         }
         *d = delay;
+    }
+    if let Mode::Live(extra) = &mut mode {
+        *extra = extra
+            .drain(..)
+            .flat_map(|arg| match arg.strip_prefix("--policy=") {
+                Some(value) => vec!["--policy".into(), value.into()],
+                None => vec![arg],
+            })
+            .collect();
     }
     Ok((mode, sara))
 }
@@ -430,19 +440,52 @@ fn spawn_source(
                 let _ = wire.hello(&mut stdin); // it fails only when chela is gone: `Closed` says so
             }
             let shown = log.display().to_string();
+            let (wired, read_log) = (wire.is_some(), log.clone());
             std::thread::spawn(move || {
-                let (mut r, mut buf) = (BufReader::new(stdout), Vec::new());
+                let mut reader = BufReader::new(stdout);
+                let mut buf = Vec::new();
+                let mut early = Vec::new();
+                let mut starting = wired;
                 let why = loop {
-                    match read_line_lossy(&mut r, &mut buf) {
+                    match read_line_lossy(&mut reader, &mut buf) {
                         Ok(Some(line)) => {
-                            if tx.send(Msg::Line(line)).is_err() {
+                            if starting && startup_refusal_line(&early, &line) {
+                                early.push(line);
+                                continue;
+                            }
+                            starting = false;
+                            for line in early.drain(..).chain([line]) {
+                                if tx.send(Msg::Line(line)).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Ok(None) if starting => {
+                            let reason = early
+                                .first()
+                                .and_then(|line| approval_refusal(line))
+                                .or_else(|| {
+                                    let file = File::open(read_log).ok()?;
+                                    let mut text = String::new();
+                                    BufReader::new(std::io::Read::take(file, 8192))
+                                        .read_line(&mut text)
+                                        .ok()?;
+                                    let reason = text.trim_end().strip_prefix("chela: ")?;
+                                    refusal_reason(reason).then(|| reason.to_owned())
+                                });
+                            if let Some(reason) = reason {
+                                let _ = tx.send(Msg::ApprovalRefused(reason));
                                 return;
                             }
+                            break "output closed".to_string();
                         }
                         Ok(None) => break "output closed".to_string(),
                         Err(e) => break format!("read error: {e}"),
                     }
                 };
+                for line in early {
+                    let _ = tx.send(Msg::Line(line));
+                }
                 let _ = tx.send(Msg::Closed(format!(
                     "chela is no longer running ({why}); stderr: {shown} — ctrl+c to quit"
                 )));
@@ -532,10 +575,11 @@ struct App {
     width: u16,         // the terminal's columns at the last loop turn, for /help
     emoji_len: Option<usize>, // draft length while it holds U+FE0F, as of the last frame
     cancelled_quit: bool, // quit by a second ctrl+c while a turn ran
-    /// chela#471: the signed channel of `--answer-approvals`; `None` in the default mode.
+    /// The connection used to answer approvals on this screen.
     wire: Option<wire::Wire>,
-    /// chela ended before `process_start` with that channel: start it again without (`run`).
-    unwire: bool,
+    /// Startup input waits until we know which session will read it.
+    startup_lines: Option<Vec<String>>,
+    unwire: Option<String>,
 }
 
 fn main() {
@@ -559,7 +603,7 @@ fn main() {
     }
     let answers = plain::wants_answers(&argv);
     if let Some(plain_args) = plain::plain_args(&argv, tty) {
-        if answers {
+        if answers == Some(true) {
             eprintln!("chela-tui: --answer-approvals is off: it needs the terminal UI");
         }
         let err = plain::exec_chela(&plain_args);
@@ -640,36 +684,58 @@ fn start_app(mode: &Mode, work: ledger::Reads) -> App {
         emoji_len: None,
         cancelled_quit: false,
         wire: None,
-        unwire: false,
+        startup_lines: None,
+        unwire: None,
     };
     app.live.work = work;
     app
 }
 
-/// Why `--answer-approvals` is not in use, once, where the session starts (chela#471).
-fn unwired_row(why: &str) -> events::Logical {
-    events::closing_row(format!("--answer-approvals is off for this session: {why}"))
+fn refusal_reason(reason: &str) -> bool {
+    reason.starts_with("--approval-channel refused:")
+        || matches!(
+            reason,
+            "unrecognised argument: --approval-channel"
+                | "unrecognised argument: --approval-commands"
+        )
 }
 
-/// chela#471: chela did not start with the approval channel. The state of a new session, with the
-/// rows owed and the draft kept, and the lines sent so far listed as not run.
+fn approval_refusal(line: &str) -> Option<String> {
+    let event: serde_json::Value = serde_json::from_str(line).ok()?;
+    let reason = event["message"].as_str()?;
+    (event["type"] == "error"
+        && event["code"] == "usage"
+        && event["fatal"] == true
+        && refusal_reason(reason))
+    .then(|| reason.to_owned())
+}
+
+// A usage error can end with a synthetic failed turn, not a real turn.
+fn startup_refusal_line(early: &[String], line: &str) -> bool {
+    if early.is_empty() {
+        return approval_refusal(line).is_some();
+    }
+    let event: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
+    early.len() == 1 && event["type"] == "turn_end" && event["stop_reason"] == "error"
+}
+
+fn unwired_row(why: &str) -> events::Logical {
+    events::closing_row(format!("Approvals cannot be answered here: {why}"))
+}
+
 fn unwire(app: &mut App, mode: &Mode, why: &str) {
-    let rows = app.queue.closed("chela restarted", false);
     let work = std::mem::take(&mut app.live.work);
     let old = std::mem::replace(app, start_app(mode, work));
-    (app.pending, app.input, app.width) = (old.pending, old.input, old.width);
-    app.pending.extend(rows);
+    (app.pending, app.input, app.width, app.startup_lines) =
+        (old.pending, old.input, old.width, old.startup_lines);
     app.pending.push(unwired_row(why));
 }
 
-/// Ends a chela that refused the channel; returns the first line of its error output.
-fn refusal((mut child, stdin, log): Spawned) -> String {
+fn reap_refused((mut child, stdin, log): Spawned) {
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
-    let said = std::fs::read(&log).unwrap_or_default();
     let _ = std::fs::remove_file(&log); // the next chela logs to the same name
-    format!("chela did not start with it{}", ledger::reason(&said))
 }
 
 /// How the first chela starts: with the channel when `wire` has it, else as `mode` says.
@@ -679,17 +745,49 @@ struct Setup {
     refused: Option<String>,
 }
 
-fn setup(mode: &Mode, wire: Option<std::io::Result<wire::Wire>>) -> Setup {
-    let (wire, refused) = match wire {
+fn approval_start(mode: &Mode, answers: Option<bool>) -> Option<bool> {
+    let Mode::Live(extra) = mode else { return None };
+    if let Some(answers) = answers {
+        return answers.then_some(false);
+    }
+    (cfg!(any(target_os = "linux", target_os = "macos"))
+        && !extra.iter().any(|arg| {
+            let flag = arg.split('=').next().unwrap_or(arg);
+            flag.starts_with("--proactive-")
+                || flag.starts_with("--unattended")
+                || matches!(
+                    flag,
+                    "--proactive"
+                        | "--idle-min"
+                        | "--run-budget"
+                        | "--input-format"
+                        | "--approval-channel"
+                        | "--approval-parent-tools"
+                        | "--orchestrate"
+                        | "--supervise"
+                        | "--result"
+                        | "--attach"
+                        | "--session-dir"
+                        | "--detach"
+                        | "--from-seq"
+                        | "--steal"
+                )
+        }))
+    .then_some(true)
+}
+
+fn setup(
+    mode: &Mode,
+    start: Option<bool>,
+    open: impl FnOnce() -> std::io::Result<wire::Wire>,
+) -> Setup {
+    let (wire, refused) = match start.map(|_| open()) {
         Some(Ok(wire)) => (Some(wire), None),
         Some(Err(why)) => (None, Some(why.to_string())),
         None => (None, None),
     };
     let mode = match mode {
-        Mode::Live(extra) if wire.is_some() => {
-            let home = wire::config_home(chela_home(), env_dir("HOME"));
-            Mode::Live(wire::args(extra, wire::configured(home)))
-        }
+        Mode::Live(extra) if wire.is_some() => Mode::Live(wire::args(extra, start == Some(true))),
         mode => mode.clone(),
     };
     Setup {
@@ -706,6 +804,7 @@ impl Setup {
 
     fn app(self, work: ledger::Reads) -> App {
         let mut app = start_app(&self.mode, work);
+        app.startup_lines = self.wire.as_ref().map(|_| Vec::new());
         app.wire = self.wire;
         app.pending
             .extend(self.refused.map(|why| unwired_row(&why)));
@@ -724,12 +823,12 @@ fn sessions(
     loop {
         let stdin = child.as_mut().map(|(_, stdin, _)| stdin);
         let result = guarded(|| step(app, rx, stdin));
-        if result.is_err() || !app.unwire || signals::pending().is_some() {
+        if result.is_err() || app.unwire.is_none() || signals::pending().is_some() {
             return result;
         }
         let _counted = claim_child();
-        // Once: the new state has no wire, so nothing sets `unwire` again.
-        let why = child.take().map(refusal).unwrap_or_default();
+        let why = app.unwire.take().unwrap();
+        reap_refused(child.take().expect("chela refused approvals"));
         unwire(app, mode, &why);
         let (tx, next) = mpsc::channel();
         *rx = next;
@@ -749,12 +848,12 @@ fn claim_child() -> signals::PanelChild {
     counted
 }
 
-fn run(mode: Mode, answers: bool) -> std::io::Result<()> {
+fn run(mode: Mode, answers: Option<bool>) -> std::io::Result<()> {
     let (tx, mut rx) = mpsc::channel();
     let bin = plain::chela_bin();
     let work = work_reads(&mode, &bin, std::env::var_os("PATH"));
     signals::install(); // before there is a child to leave behind
-    let first = setup(&mode, answers.then(wire::Wire::open));
+    let first = setup(&mode, approval_start(&mode, answers), wire::Wire::open);
     let mut child = first.spawn(&bin, tx)?;
     let mut terminal = ratatui::init_with_options(TerminalOptions {
         viewport: Viewport::Inline(VIEWPORT_ROWS),
@@ -872,7 +971,8 @@ fn apply_msg(app: &mut App, msg: Msg, width: u16) {
     match msg {
         Msg::Line(l) => on_line(app, &l, width),
         Msg::Note(n) => app.pending.push(vec![Span::styled(n, events::dim())]),
-        Msg::Closed(_) if app.wire.is_some() && !app.live.started && !app.quit => app.unwire = true,
+        Msg::ApprovalRefused(why) if !app.quit => app.unwire = Some(why),
+        Msg::ApprovalRefused(why) => on_closed(app, why),
         Msg::Closed(n) => on_closed(app, n),
     }
 }
@@ -887,7 +987,7 @@ fn drain(app: &mut App, rx: &Receiver<Msg>, width: u16, cap: Option<usize>) {
     let rows: Vec<_> = work.failed.drain(..).chain(ran).collect();
     rows.iter().for_each(|row| notice(app, row));
     let mut applied = 0;
-    while !app.unwire && cap.is_none_or(|cap| applied < cap) {
+    while app.unwire.is_none() && cap.is_none_or(|cap| applied < cap) {
         match rx.try_recv() {
             Ok(msg) => apply_msg(app, msg, width),
             Err(TryRecvError::Empty) => return,
@@ -913,9 +1013,10 @@ fn event_loop(
         let width = terminal.size()?.width;
         app.width = width;
         drain(app, rx, width, Some(500));
-        if app.unwire {
+        if app.unwire.is_some() {
             return Ok(());
         }
+        send_startup_lines(app, stdin.as_mut().map(|w| w as &mut dyn Write))?;
         flush(terminal, app)?;
         if last_tick.elapsed() >= Duration::from_millis(100) {
             app.tick += 1;
@@ -1054,6 +1155,7 @@ fn exit_drain(app: &mut App, rx: &Receiver<Msg>, width: u16) {
     drain(app, rx, width, None);
     let rows = app.queue.closed("quit", false);
     app.pending.extend(rows);
+    close_startup_lines(app, "quit");
     // A turn cancelled by ctrl+c twice ends the same way whether or not chela's answer came
     // first: no spinner, the idle footer, and a cancelled row in the transcript.
     if std::mem::take(&mut app.cancelled_quit) && app.live.busy {
@@ -1116,6 +1218,7 @@ fn drain_failure(f: impl FnOnce() -> std::io::Result<()>) -> Option<String> {
 }
 
 fn leftover(app: &mut App) -> Vec<String> {
+    close_startup_lines(app, "tui error");
     let rows = app.queue.closed("tui error", false);
     let r = app.pending.drain(..).chain(rows);
     r.map(|l| l.iter().map(|s| &*s.content).collect()).collect()
@@ -1132,6 +1235,7 @@ fn on_closed(app: &mut App, why: String) {
     app.live.agent_runs.retain(|run| !run.running);
     let rows = app.queue.closed("chela exited", true);
     app.pending.extend(rows);
+    close_startup_lines(app, "chela exited");
     app.pending.push(events::closing_row(why));
     // #457: what the exit means and the next command, when it is known.
     let (live, boxed) = (&app.live, app.sandboxed || app.live.sandboxed);
@@ -1770,7 +1874,7 @@ fn send_approval_answer(
                 }
             },
             _ => format!(
-                "not sent: approvals can be answered only on Linux and macOS, with --answer-approvals. {}",
+                "not sent: approvals cannot be answered in this session. {}",
                 if app.sandboxed || app.live.sandboxed {
                     APPROVALS_BOXED
                 } else {
@@ -1902,6 +2006,32 @@ fn send_line(app: &mut App, stdin: Option<&mut dyn Write>, line: &str) -> bool {
     false
 }
 
+fn close_startup_lines(app: &mut App, reason: &str) {
+    for line in app.startup_lines.take().into_iter().flatten() {
+        app.pending
+            .push(events::closing_row(format!("not run ({reason}): {line}")));
+    }
+}
+
+fn send_startup_lines(app: &mut App, mut stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
+    if !app.closed && (app.live.started || app.wire.is_none()) {
+        if let Some(lines) = app.startup_lines.take() {
+            let draft = std::mem::take(&mut app.input);
+            for line in lines {
+                app.input.insert(&line);
+                submit(app, stdin.as_mut().map(|w| &mut **w as &mut dyn Write))?;
+                let unsent = app.input.take();
+                if !unsent.is_empty() {
+                    app.pending
+                        .push(events::closing_row(format!("not sent: {unsent}")));
+                }
+            }
+            app.input = draft;
+        }
+    }
+    Ok(())
+}
+
 fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
     if app.input.is_empty() {
         return Ok(());
@@ -1921,6 +2051,10 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
             let more = "  chela is still starting; it may take more commands once it has started";
             app.pending.push(vec![Span::styled(more, events::dim())]);
         }
+        return Ok(());
+    }
+    if let Some(lines) = app.startup_lines.as_mut().filter(|_| !app.closed) {
+        lines.push(text);
         return Ok(());
     }
     if app.wire.is_some() {
@@ -2925,7 +3059,8 @@ mod approval_card_tests {
             emoji_len: None,
             cancelled_quit: false,
             wire: None,
-            unwire: false,
+            startup_lines: None,
+            unwire: None,
             card_shown: Some((
                 key,
                 Instant::now()
@@ -11719,10 +11854,7 @@ mod startup_tests {
                 boxed.contains("not sent") && !boxed.contains("--sandbox"),
                 "{boxed}"
             );
-            assert!(
-                boxed.contains("Otherwise restart with --policy allow-all."),
-                "{boxed}"
-            );
+            assert!(boxed.contains(APPROVALS_BOXED), "{boxed}");
         }
     }
 
@@ -12640,7 +12772,7 @@ mod wire_tests {
         app.live.pending_approval = None;
         let long = "x".repeat(70_000);
         for (line, why) in [
-            ("/status", "/status is not available while approvals are answered here; restart without --answer-approvals"),
+            ("/status", "/status is not available while approvals are answered here; restart with --no-answer-approvals"),
             ("/steer", "/steer needs text"),
             (&long, "too long"),
         ] {
@@ -12892,52 +13024,29 @@ mod wire_tests {
         assert!(!app.live.busy, "a model switch is no turn");
     }
 
-    /// D4: chela gone before its start line, with the channel on, asks for a start without it:
-    /// the draft and the rows stay, the sent lines are listed, and it happens once.
     #[test]
-    fn a_refused_channel_asks_for_one_start_without_it() {
+    fn startup_input_waits_for_the_session_and_survives_fallback() {
         let _g = events::display_test_lock();
-        let start = || {
-            let mut app = queue_tests::unstarted_app();
-            app.wire = wired().0.wire;
-            app
-        };
-        let mut app = start();
-        type_line(&mut app, "first", &mut Vec::new());
-        app.input.insert("draft");
-        let (tx, rx) = mpsc::channel();
-        tx.send(Msg::Line(
-            json!({"type": "error", "code": "usage", "message": "m"}).to_string(),
-        ))
-        .unwrap();
-        tx.send(Msg::Closed("gone".into())).unwrap();
-        drop(tx);
-        drain(&mut app, &rx, 80, None);
-        assert!(app.unwire && !app.closed);
         let mode = Mode::Live(Vec::new());
-        unwire(&mut app, &mode, "chela did not start with it: refused");
-        assert!(app.wire.is_none() && !app.unwire && app.awaiting_start.is_some());
+        let mut app =
+            setup(&mode, Some(true), || Ok(wired().0.wire.unwrap())).app(Default::default());
+        let mut out = Vec::new();
+        type_line(&mut app, "first", &mut out);
+        type_line(&mut app, "second", &mut out);
+        app.input.insert("draft");
+        send_startup_lines(&mut app, Some(&mut out)).unwrap();
+        assert!(out.is_empty());
+        unwire(&mut app, &mode, "not supported");
+        send_startup_lines(&mut app, Some(&mut out)).unwrap();
+        send_startup_lines(&mut app, Some(&mut out)).unwrap();
+        assert_eq!(out, b"first\nsecond\n");
         assert_eq!(app.input.text(), "draft");
-        assert!(app.live.last_error_code.is_empty());
-        let rows = text(&app);
-        assert!(rows.contains("not run (chela restarted): first"), "{rows}");
-        assert!(
-            rows.ends_with(
-                "--answer-approvals is off for this session: chela did not start with it: refused"
-            ),
-            "{rows}"
+        assert_eq!(
+            text(&app)
+                .matches("Approvals cannot be answered here")
+                .count(),
+            1
         );
-        // The second chela ends too: it is reported as every exit is.
-        apply_msg(&mut app, Msg::Closed("gone".into()), 80);
-        assert!(app.closed && !app.unwire);
-        // A session that had started, or that the user quits, is not started again.
-        let (mut app, _) = wired();
-        apply_msg(&mut app, Msg::Closed("gone".into()), 80);
-        assert!(app.closed && !app.unwire);
-        let mut app = start();
-        app.quit = true;
-        apply_msg(&mut app, Msg::Closed("gone".into()), 80);
-        assert!(app.closed && !app.unwire);
     }
 
     /// A real child: its first stdin line is the key, which is in neither its arguments nor its
@@ -12979,24 +13088,86 @@ mod wire_tests {
             assert!(parse_auth_init_line(&said[0]).is_ok(), "round {round}");
             let first: Value = serde_json::from_str(&said[0]).unwrap();
             let secret = first["key"].as_str().unwrap();
-            assert!(said[1].contains("--approval-channel --sandbox workspace-write"));
+            assert!(said[1].contains("--approval-channel --input-format stream-json"));
             assert!(said[1..].iter().all(|line| !line.contains(secret)));
-            let why = refusal(child.unwrap());
-            assert_eq!(why, "chela did not start with it: channel refused");
+            reap_refused(child.unwrap());
         }
+        no_fallback_for_a_real_error(&dir);
         one_start_without_the_channel(&dir);
+    }
+
+    fn no_fallback_for_a_real_error(dir: &std::path::Path) {
+        let bin = dir.join("real-error");
+        for (prefix, code, why) in [
+            ("", "usage", "unrecognised argument: --bad-flag"),
+            ("", "config", "invalid config"),
+            ("", "model", "unknown model"),
+            (
+                "{\"type\":\"process_start\"}",
+                "session-select-failed",
+                "unknown session",
+            ),
+            (
+                "{\"type\":\"input_ack\",\"status\":\"accepted\"}",
+                "usage",
+                "--approval-channel refused: too late",
+            ),
+            (
+                "{\"type\":\"turn_start\"}",
+                "usage",
+                "--approval-channel refused: too late",
+            ),
+        ] {
+            let error = json!({"type":"error", "fatal":true, "code":code, "message":why});
+            let prefix = if prefix.is_empty() {
+                String::new()
+            } else {
+                format!("echo '{prefix}'\n")
+            };
+            exec_support::write_executable(
+                &bin,
+                format!("#!/bin/sh\n{prefix}echo '{error}'\nexit 2\n"),
+            );
+            let mode = Mode::Live(vec!["--continue".into(), "missing".into()]);
+            let first = setup(&mode, Some(true), || Ok(wired().0.wire.unwrap()));
+            let mut app = first.app(Default::default());
+            let (tx, rx) = mpsc::channel();
+            let (mut child, _, log) =
+                spawn_source(&mode, bin.to_str().unwrap(), tx, app.wire.as_ref())
+                    .unwrap()
+                    .unwrap();
+            while !app.closed && app.unwire.is_none() {
+                apply_msg(
+                    &mut app,
+                    rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+                    80,
+                );
+            }
+            assert_eq!(child.wait().unwrap().code(), Some(2));
+            std::fs::remove_file(log).unwrap();
+            assert!(app.closed && app.unwire.is_none() && text(&app).contains(why));
+        }
     }
 
     /// The whole start of `run` but the terminal: `setup` puts the channel into chela's arguments
     /// and the wire into the app; the chela that refuses it is replaced once, by one without.
     fn one_start_without_the_channel(dir: &std::path::Path) {
         let bin = dir.join("refuses");
-        let script = "#!/bin/sh\necho \"$@\" >> \"$TUI_TEST_471_DIR/starts\"\ncase \"$*\" in *--approval-channel*) read -r key; echo \"$key\" > \"$TUI_TEST_471_DIR/key\"; echo 'no channel' >&2; exit 10;; esac\necho '{\"type\":\"process_start\"}'\nread -r line\n";
+        let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$TUI_TEST_471_DIR/starts"
+case "$*" in *--approval-channel*)
+    read -r key; printf '%s\n' "$key" > "$TUI_TEST_471_DIR/key"
+    echo '{"type":"error","code":"usage","fatal":true,"message":"unrecognised argument: --approval-commands"}'
+    echo '{"type":"turn_end","stop_reason":"error"}'; exit 2;;
+esac
+echo '{"type":"process_start"}'
+read -r line
+"#;
         exec_support::write_executable(&bin, script);
         let bin = bin.to_str().unwrap();
-        let mode = Mode::Live(vec!["--model".into(), "m".into()]);
+        let mode = Mode::Live(vec!["--continue".into(), "saved".into()]);
         let wire = wire::Wire::new(Box::new(SessionKey::generate().unwrap()));
-        let first = setup(&mode, Some(Ok(wire)));
+        let first = setup(&mode, Some(true), || Ok(wire));
         let (tx, mut rx) = mpsc::channel();
         let mut child = first.spawn(bin, tx).unwrap();
         let mut app = first.app(Default::default());
@@ -13010,7 +13181,7 @@ mod wire_tests {
             |app, rx, stdin| {
                 assert!(stdin.is_some());
                 wired.push(app.wire.is_some());
-                while !app.unwire && !app.live.started {
+                while app.unwire.is_none() && !app.live.started {
                     let msg = rx.recv_timeout(Duration::from_secs(30)).unwrap();
                     apply_msg(app, msg, 80);
                 }
@@ -13020,15 +13191,19 @@ mod wire_tests {
         .unwrap();
         assert_eq!(wired, [true, false]);
         assert!(app.wire.is_none() && app.live.started);
-        let why = "is off for this session: chela did not start with it: no channel";
-        assert!(text(&app).contains(why), "{}", text(&app));
+        let why = "Approvals cannot be answered here: unrecognised argument: --approval-commands";
+        assert_eq!(text(&app).matches(why).count(), 1);
+        assert!(!text(&app).contains("turn end"));
         let starts = std::fs::read_to_string(dir.join("starts")).unwrap();
         let starts: Vec<_> = starts.lines().collect();
         assert_eq!(starts.len(), 2);
-        assert!(starts[0].contains("--approval-channel --sandbox workspace-write --model m"));
+        assert!(starts[0].ends_with("--approval-commands auto --continue saved"));
         let key = std::fs::read_to_string(dir.join("key")).unwrap();
         assert!(parse_auth_init_line(key.trim_end()).is_ok());
-        assert!(starts[1].ends_with("--model m") && !starts[1].contains("--approval-channel"));
+        assert_eq!(
+            starts[1],
+            "--interactive --output-format stream-json --continue saved"
+        );
         let (mut child, stdin, _) = child.unwrap();
         drop(stdin);
         child.wait().unwrap();
@@ -13046,17 +13221,17 @@ mod wire_tests {
             let _ = std::fs::remove_file(dir.join(log));
             let bin = dir.join("goes");
             // It removes itself, so that a second start fails.
-            exec_support::write_executable(&bin, "#!/bin/sh\nrm \"$0\"\nexit 10\n");
+            exec_support::write_executable(&bin, "#!/bin/sh\nrm \"$0\"\necho 'chela: unrecognised argument: --approval-channel' >&2\nexit 10\n");
             let bin = bin.to_str().unwrap();
             let mode = Mode::Live(Vec::new());
             let wire = wire::Wire::new(Box::new(SessionKey::generate().unwrap()));
-            let first = setup(&mode, Some(Ok(wire)));
+            let first = setup(&mode, Some(false), || Ok(wire));
             let (tx, mut rx) = mpsc::channel();
             let mut child = first.spawn(bin, tx).unwrap();
             let pid = child.as_ref().unwrap().0.id() as i32;
             let mut app = first.app(Default::default());
             let step = |app: &mut App, rx: &Receiver<Msg>, _: Option<&mut ChildStdin>| {
-                while !app.unwire {
+                while app.unwire.is_none() {
                     let msg = rx.recv_timeout(Duration::from_secs(30)).unwrap();
                     apply_msg(app, msg, 80);
                 }
@@ -13069,7 +13244,7 @@ mod wire_tests {
                 assert!(end.unwrap_err().to_string().contains("cannot start"));
                 assert_eq!((left, child.is_none()), (None, true));
             } else {
-                assert!(end.is_ok() && app.unwire && app.wire.is_some());
+                assert!(end.is_ok() && app.unwire.is_some() && app.wire.is_some());
                 assert_eq!(left, Some(pid), "`run` has it to claim and to reap");
                 child.unwrap().0.wait().unwrap();
             }
@@ -13082,20 +13257,70 @@ mod wire_tests {
     fn without_a_key_the_session_starts_as_without_the_option() {
         let mode = Mode::Live(vec!["--model".into(), "m".into()]);
         let refused = std::io::Error::other("no key");
-        let first = setup(&mode, Some(Err(refused)));
+        let first = setup(&mode, Some(true), || Err(refused));
         assert!(matches!(&first.mode, Mode::Live(args) if args[..] == ["--model", "m"]));
         let app = first.app(Default::default());
         assert!(app.wire.is_none());
         assert_eq!(
             text(&app)
-                .matches("is off for this session: no key")
+                .matches("Approvals cannot be answered here: no key")
                 .count(),
             1
         );
-        assert!(setup(&mode, None)
+        assert!(setup(&mode, None, || panic!("no key needed"))
             .app(Default::default())
             .pending
             .is_empty());
+    }
+
+    #[test]
+    fn approval_switches_and_policy_spelling_choose_startup_mode() {
+        let v = |args: &[&str]| args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let off = "--no-answer-approvals";
+        let on = "--answer-approvals";
+        let default = cfg!(any(target_os = "linux", target_os = "macos")).then_some(true);
+        for (argv, expected) in [
+            (&[][..], default),
+            (&[on][..], Some(false)),
+            (&[on, off][..], None),
+            (&[off, on][..], Some(false)),
+            (&["--replay", "f"][..], None),
+            (&["--proactive"][..], None),
+            (&["--unattended"][..], None),
+            (&["--input-format", "stream-json"][..], None),
+            (&["--approval-parent-tools", "bash"][..], None),
+            (&["--orchestrate"][..], None),
+            (&["--supervise"][..], None),
+            (&["--continue", "saved"][..], default),
+            (&["--continue"][..], default),
+            (&["--policy", "allow-all"][..], default),
+            (&["--policy=allow-all"][..], default),
+        ] {
+            let args = v(argv);
+            let (mode, _) = parse_args(args.clone()).unwrap();
+            assert_eq!(
+                approval_start(&mode, plain::wants_answers(&args)),
+                expected,
+                "{argv:?}"
+            );
+            if argv.first().is_some_and(|a| a.starts_with("--policy")) {
+                assert!(
+                    matches!(mode, Mode::Live(extra) if extra == v(&["--policy", "allow-all"]))
+                );
+            }
+        }
+        assert!(plain::wants_help(&v(&[off, "--help"])));
+        assert_eq!(
+            plain::plain_args(&v(&[on, off, "--plain"]), true),
+            Some(v(&["--interactive"]))
+        );
+        assert!(plain::mistyped_option(&v(&["--no-answer-approvals=x"])).is_some());
+        assert!(
+            plain::mistyped_option(&v(&["--model", "m", off]))
+                .unwrap()
+                .2
+        );
+        assert!(parse_args(v(&[on, off, "--replay", "f"])).is_ok());
     }
 
     /// The option is chela-tui's own: found, never passed on, and not for a replay.
@@ -13103,7 +13328,7 @@ mod wire_tests {
     fn the_option_is_read_here_and_never_passed_on() {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let on = args(&["--answer-approvals", "--model", "m"]);
-        assert!(plain::wants_answers(&on));
+        assert_eq!(plain::wants_answers(&on), Some(true));
         let extra = match parse_args(on.clone()) {
             Ok((Mode::Live(extra), _)) => extra,
             _ => panic!("a live session"),
@@ -13111,11 +13336,11 @@ mod wire_tests {
         assert_eq!(extra, args(&["--model", "m"]));
         let rest = args(&["--interactive", "--model", "m"]);
         assert_eq!(plain::plain_args(&on, false), Some(rest));
-        assert!(!plain::wants_answers(&args(&["--model", "m"])));
+        assert_eq!(plain::wants_answers(&args(&["--model", "m"])), None);
         // After an option of chela it is chela's.
         let later = args(&["--model", "m", "--answer-approvals"]);
-        assert!(!plain::wants_answers(&later));
+        assert_eq!(plain::wants_answers(&later), None);
         assert!(parse_args(args(&["--answer-approvals", "--replay", "f"])).is_err());
-        assert!(HELP.contains("--answer-approvals") && HELP.contains("(Linux, macOS)"));
+        assert!(HELP.contains("--answer-approvals") && HELP.contains("--no-answer-approvals"));
     }
 }

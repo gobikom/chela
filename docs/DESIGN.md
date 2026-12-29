@@ -1306,14 +1306,17 @@ resume(session_id) -> session                           # reattach from SQLite s
     uncapped — chela#827 PR-C). A
     second terminal signal exits the process at once with `128 + signal`. Tier 3 (chela-tui) remains
     an add-on client per §5, on P1b–P1d plumbing.
-    With `chela-tui --answer-approvals` (chela#471, opt-in, Linux and macOS) it writes the framed input
+    On Linux and macOS the terminal UI can answer approvals by default when supported.
+    `--answer-approvals` also asks before commands that would otherwise run without asking;
+    `--no-answer-approvals` turns off answering here. With approvals enabled, it writes the framed input
     itself (`crates/chela-tui/src/wire.rs`): the `auth_init` line first, then one signed frame per
     user input, with ids `t<n>`. It sends `prompt`, `set_model`, `interrupt`, `approval_answer`,
     `plan_decision` (a plan whole: every step approved, or `cancel`) and, for the names in
     `process_start.commands`, `command`, and refuses the other slash commands locally. A card takes a key only 750 ms after both its first draw and the last key or
     paste, and never a ctrl or alt chord. An edit starts from the `command` of the action, and the
-    answer carries the text of the edit box as it is. When the channel cannot be opened, or chela ends
-    before `process_start`, it says why and starts chela again without the channel.
+    answer carries the text of the edit box as it is. If chela refuses to enable approvals at startup,
+    the UI says why and tries once without them, keeping typed input and the requested resume.
+    Other startup errors are shown without retrying.
     chela-tui holds the same key as chela, so it hardens itself before it makes one: on Linux it
     stops being dumpable; on macOS (chela#609) it must be signed with hardened runtime and no
     entitlements, then sets `PT_DENY_ATTACH` and a zero core limit. System Integrity Protection is

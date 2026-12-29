@@ -8,7 +8,7 @@ Here a credential means one of these: a sign-in file from `chela login` (any pro
 
 Without the approval channel, a run with no credential and no `--policy` uses `allow-all`: **commands run unasked and, without `--sandbox`, unconfined.** That is the case for a reader who has only set `OPENAI_API_KEY` for the default model. Start with `chela --sandbox workspace-write` to confine them. A chat in this state says so once when it starts; [Sandbox configuration](sandbox.md#sandbox-configuration) says when.
 
-A chat that finds a credential and is given no `--sandbox`, `--policy`, `sandbox.preset` or other sandbox grant runs its commands under `--sandbox workspace-write` by default and says so once when it starts (see [Sandbox configuration](sandbox.md#sandbox-configuration)). A framed terminal client using `--approval-channel` and `CHELA_TERMINAL_CHAT=1` gets this default even without a credential.
+A chat that finds a credential and is given no `--sandbox`, `--policy`, `sandbox.preset` or other sandbox grant runs its commands under `--sandbox workspace-write` by default and says so once when it starts (see [Sandbox configuration](sandbox.md#sandbox-configuration)). The terminal UI can answer [approval requests](approvals.md) by default where supported on Linux and macOS. In that mode chela chooses the same sandbox even without a credential. Run `chela-tui --no-answer-approvals` to turn off answering on screen; use `chela-tui --answer-approvals` to also ask before commands that would otherwise run without asking.
 
 When a credential is present and no sandbox is active, the policy refuses commands (`bash`) for the whole session. A chat says so once when it starts and names the option that turns them on (`--sandbox workspace-write`), or, when the default sandbox could not start, the reason.
 
@@ -78,7 +78,7 @@ dropped that way is warned on stderr. `/steering` and `/steerx` are ordinary
 lines. `/steer` is a routing prefix, not an escape: a payload that is itself a
 REPL command (e.g. `/steer /exit`) runs as that command whenever the steer is
 routed as a prompt — while idle, or after the turn's last step. With
-`chela-tui --answer-approvals`, dropped steers are shown in the transcript and
+approvals answered on screen, dropped steers are shown in the transcript and
 steer text that runs as a prompt is never interpreted as a command.
 
 Plain `--interactive` input while a turn runs (chela#876): a line typed mid-turn

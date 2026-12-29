@@ -1,0 +1,8 @@
+# Refs chela#609 (chela-tui answers approval requests by default, loc_bump): the approval mode is
+# chosen from the arguments, typed lines wait for the session, and a refusal at startup is told apart
+# from a real error before chela is started once more without the channel. It is the client's own
+# startup, so it cannot move elsewhere. The repository owner approved the chela-tui parity plan on
+# 2026-12-28, with no line limit for that plan. Measured with scripts/loc-gate.sh before and after
+# this change: chela-tui 7513 to 7643.
+[budgets]
+chela-tui = 130
