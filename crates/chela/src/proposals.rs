@@ -256,6 +256,14 @@ impl Unattended {
     }
 }
 
+/// The outcome of an approval while a hard STOP is in force: nothing runs.
+pub(crate) fn stopped() -> ApprovedOutcome {
+    ApprovedOutcome::Refused {
+        policy_id: "proactive.hard_stop".into(),
+        reason: "a hard STOP is in force; `/proactive resume` releases it".into(),
+    }
+}
+
 /// The argument of a one-line `/proposals[ <arg>]`.
 pub(crate) fn proposals_arg(trimmed: &str) -> Option<&str> {
     let rest = trimmed.strip_prefix("/proposals")?;

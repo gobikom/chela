@@ -1022,7 +1022,7 @@ fn framed_proposal_approval_runs_once_and_accepts_interrupt() {
 
 /// Under a hard STOP no approved action runs to its end, also not after another turn.
 #[test]
-fn framed_hard_stop_cancels_every_approved_proposal() {
+fn framed_hard_stop_refuses_every_approval() {
     let sandbox = Sandbox::new();
     let mock = Mock::start(|body, _| {
         if body.contains("after the stop") {
@@ -1046,11 +1046,14 @@ fn framed_hard_stop_cancels_every_approved_proposal() {
     let db = rusqlite::Connection::open(sandbox.path("chela-home/sessions.db")).unwrap();
     let ids: Vec<i64> = (0..4)
         .map(|n| {
-            let input = json!({"command": format!("sleep 2; echo ran >> done-{n}")}).to_string();
+            let (tool, input) = match n {
+                1 => ("write_file", json!({"path": "done-1", "content": "ran"})),
+                _ => ("bash", json!({"command": format!("echo ran >> done-{n}")})),
+            };
             db.execute(
                 "INSERT INTO proposals (session_id, tool, input, reason, risk, status, created_at)
-             SELECT id, 'bash', ?1, 'test', 'test', 'open', 'test' FROM sessions",
-                [&input],
+             SELECT id, ?1, ?2, 'test', 'test', 'open', 'test' FROM sessions",
+                [tool, &input.to_string()],
             )
             .unwrap();
             db.last_insert_rowid()
@@ -1078,6 +1081,11 @@ fn framed_hard_stop_cancels_every_approved_proposal() {
     // The latch holds after the file is gone.
     std::fs::remove_file(&stop).unwrap();
     assert!(!approve(&mut chat, 2), "{}", chat.report());
+    let refused = codes(&chat, "proposals")
+        .iter()
+        .filter(|c| *c == "refused")
+        .count();
+    assert_eq!(refused, 3, "{}", chat.report());
     chat.frame(command_frame("proactive", "resume"));
     chat.wait_evidence(Evidence::Reply("proactive", "hard STOP released"));
     assert!(approve(&mut chat, 3), "{}", chat.report());
