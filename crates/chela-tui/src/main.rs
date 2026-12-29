@@ -984,7 +984,7 @@ fn run(mode: Mode, answers: Option<bool>) -> std::io::Result<()> {
                 ));
             }
         }
-        batch_notices(&rx, &mut app.live, BATCH_WAIT);
+        last_notices(&rx, &mut app, BATCH_WAIT, false);
         // Idle, or with its turn just cancelled, chela ends by itself once its input ends, and
         // only then is its session free for `--continue`: a TERM would keep it taken for two
         // minutes. With a line left it would run that line, which was just shown as not run.
@@ -1001,7 +1001,7 @@ fn run(mode: Mode, answers: Option<bool>) -> std::io::Result<()> {
         let _ = c.kill();
         let _ = c.wait();
         // The rest of what it wrote: with the channel on, a TERM lets it end in order.
-        batch_notices(&rx, &mut app.live, Duration::from_millis(500));
+        last_notices(&rx, &mut app, Duration::from_millis(500), true);
         for batch in &app.live.batches {
             batch_row(&format!("[orchestrate] batch {batch} may still be running"));
         }
@@ -1024,11 +1024,13 @@ fn run(mode: Mode, answers: Option<bool>) -> std::io::Result<()> {
 /// watchdog gives the main thread four seconds from a signal, and `signals::end` takes 1.5.
 const BATCH_WAIT: Duration = Duration::from_millis(1500);
 
-/// Prints what chela still says about its batches, until it said it of each or its output ends.
+/// Prints what chela still says about its batches and, once it `ended`, which lines it took
+/// although they were listed as not run: until it said it of each, or its output ends.
 /// The terminal is restored by now.
-fn batch_notices(rx: &Receiver<Msg>, live: &mut events::Live, wait: Duration) {
+fn last_notices(rx: &Receiver<Msg>, app: &mut App, wait: Duration, ended: bool) {
+    let live = &mut app.live;
     let end = Instant::now() + wait;
-    while !live.batches.is_empty() && Instant::now() < end {
+    while (!live.batches.is_empty() || ended && app.queue.may_be_taken()) && Instant::now() < end {
         let left = end.saturating_duration_since(Instant::now());
         let Ok(Msg::Line(line)) = rx.recv_timeout(left) else {
             return;
@@ -1043,6 +1045,10 @@ fn batch_notices(rx: &Receiver<Msg>, live: &mut events::Live, wait: Duration) {
         } else if event["type"] == "process_end" {
             // It answered every command it ran.
             live.batches.retain(|batch| batch != events::ASKED);
+        } else if let Some(text) = app.queue.taken_late(&event) {
+            batch_row(&format!(
+                "chela took this line as it ended, so it was sent: {text}"
+            ));
         }
     }
 }
@@ -13432,6 +13438,35 @@ mod wire_tests {
             exit_drain(&mut app, &rx, 80);
             assert_eq!(app.nothing_left, nothing_left, "{case}");
         }
+    }
+
+    /// chela can take a line between the last look at its events and its end.
+    #[test]
+    fn framed_queue_names_a_line_taken_after_it_was_listed_as_not_run() {
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        for line in ["work", "/model opus", "next", "last"] {
+            type_line(&mut app, line, &mut out);
+        }
+        feed(&mut app, received(1, 1));
+        feed(&mut app, taken(1, "turn", 0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        exit_drain(&mut app, &rx, 80);
+        assert_eq!(text(&app).matches("not run (quit)").count(), 3);
+        let mut late = |fact: serde_json::Value| app.queue.taken_late(&fact);
+        assert_eq!(late(taken(1, "turn", 0)), None, "it was never listed");
+        assert_eq!(late(received(3, 1)), None);
+        assert_eq!(late(taken(2, "command", 2)).as_deref(), Some("/model opus"));
+        assert_eq!(late(taken(4, "skip", 1)), None, "chela did not run it");
+        let next = || Msg::Line(taken(3, "turn", 1).to_string());
+        tx.send(next()).unwrap();
+        last_notices(&rx, &mut app, Duration::from_secs(5), false);
+        assert!(rx.try_recv().is_ok(), "read only once chela ended");
+        tx.send(next()).unwrap();
+        drop(tx);
+        last_notices(&rx, &mut app, Duration::from_secs(5), true);
+        assert_eq!(app.queue.taken_late(&taken(3, "turn", 1)), None, "told");
+        assert!(app.queue.may_be_taken(), "the last one never ran");
     }
 
     #[test]

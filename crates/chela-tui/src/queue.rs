@@ -107,6 +107,8 @@ pub struct InputQueue {
     frames: BTreeMap<u64, FramedLine>,
     // A count mismatch cannot tell us which framed lines to remove.
     framed_waiting: Option<usize>,
+    /// Framed lines that `closed` listed as not run.
+    listed: BTreeMap<u64, String>,
     /// Written to chela, not yet answered by `input_received`, oldest first.
     sent: VecDeque<Sent>,
     /// BUX-3 #1351: lines echoed the old way while no `process_start` has come; listed
@@ -520,16 +522,16 @@ impl InputQueue {
 
     /// E2 chela exit, E3 quit, E8 TUI error: `not run (<reason>)` rows (count-only: if asked).
     pub fn closed(&mut self, reason: &str, count_only: bool) -> Vec<Logical> {
-        let frames = std::mem::take(&mut self.frames)
-            .into_values()
-            // Inbox steers may already have run; only an ack can say they did not.
-            .filter(|line| {
-                matches!(
-                    line.state,
-                    FrameState::Sent | FrameState::Model | FrameState::Queued
-                )
-            })
-            .map(|line| Some(line.text));
+        // Inbox steers may already have run; only an ack can say they did not.
+        self.frames.retain(|_, line| {
+            matches!(
+                line.state,
+                FrameState::Sent | FrameState::Model | FrameState::Queued
+            )
+        });
+        let frames = std::mem::take(&mut self.frames).into_iter();
+        self.listed = frames.map(|(seq, line)| (seq, line.text)).collect();
+        let frames: Vec<_> = self.listed.values().cloned().map(Some).collect();
         self.framed_waiting = None;
         self.steers.clear();
         // BUX-3 #1351: early lines first (they were typed first), then chela's queue,
@@ -548,6 +550,21 @@ impl InputQueue {
                 closing_row(format!("not run ({reason}){tail}"))
             })
             .collect()
+    }
+
+    /// Whether `closed` listed a line that chela can still say it took.
+    pub fn may_be_taken(&self) -> bool {
+        !self.listed.is_empty()
+    }
+
+    /// The text of a line listed as not run that chela took all the same, before it ended.
+    pub fn taken_late(&mut self, event: &Value) -> Option<String> {
+        match InputFact::parse(event)? {
+            InputFact::Taken { seq, kind, .. } if !matches!(&*kind, "skip" | "quit") => {
+                self.listed.remove(&seq)
+            }
+            _ => None,
+        }
     }
 }
 
