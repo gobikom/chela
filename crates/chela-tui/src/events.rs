@@ -282,6 +282,8 @@ pub struct Live {
     turn_open: bool,
     /// The ids of the `/compact` frames chela has not answered yet: it works until it has.
     pub compacts: Vec<String>,
+    /// The steer frames of this session, id and preview, to say when one runs otherwise or not.
+    pub steers: Vec<(String, String)>,
     /// The batches `/orchestrate` started, until chela says that one ended or that it leaves it
     /// running: `ID (pid N)`.
     pub batches: Vec<String>,
@@ -903,6 +905,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             live.agent_defs = start_list(&v, "agents");
             live.agent_runs.clear();
             live.compacts.clear();
+            live.steers.clear();
             (live.runs_dropped, live.called_skill, live.sandbox_failed) = (0, None, false);
             live.sandboxed = matches!(v["sandbox"].as_str(), Some("read-only" | "workspace-write"));
             live.policy_allow_all = v["policy"].as_str().map(|p| p == "allow-all");
@@ -1158,6 +1161,20 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 .map(|l| vec![s(crate::scrub::scrub(&sanitize(l.to_string())), dim())])
                 .collect()
         }
+        // chela#609: a framed session tells this of a steer only, by the number of its frame.
+        "input_received" | "input_taken"
+            if !live.input_events
+                && (v["disposition"] == "steer_as_prompt" || v["source"] == "steer")
+                && (live.steers.iter()).any(|(id, _)| *id == format!("t{}", v["input_seq"])) =>
+        {
+            live.busy = true;
+            let why = if v["source"] == "steer" {
+                "the turn ended first: what it did not read of the steers runs as the next prompt"
+            } else {
+                "no turn is running: the steer runs as a prompt"
+            };
+            vec![crate::queue::note(why.into())]
+        }
         "input_received" if live.input_events && InputFact::parse(&v).is_none() => {
             live.input_facts.push(InputFact::Unpaired);
             let g = glyph("·", "-");
@@ -1186,6 +1203,14 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                 live.settle(); // a refused prompt starts no turn
                 if let Some((_, card)) = answered {
                     return vec![answer_refused(live, card, &str_of(&v, "reason"))];
+                }
+                if let Some((_, text)) = live.steers.iter().find(|(id, _)| v["input_id"] == **id) {
+                    let mut why = str_of(&v, "reason");
+                    if why == "malformed" {
+                        why += "; an older chela has no /steer";
+                    }
+                    let row = crate::queue::note(format!("steer dropped ({why}): {text}"));
+                    return vec![row];
                 }
                 vec![vec![s(
                     format!(
