@@ -2,8 +2,8 @@
 # a steer into the turn or after it, and chela-tui's `/steer` and alt+enter.
 # The repository owner approved the chela-tui parity plan on 2026-12-28, with no line limit for that
 # plan. Measured with scripts/loc-gate.sh before and after this change:
-# chela 30699 to 30729, chela-transport 12489 to 12596, chela-tui 7428 to 7460,
-# total 148237 to 148406.
+# chela 30737 to 30767, chela-transport 12489 to 12596, chela-tui 7428 to 7460,
+# total 148275 to 148444.
 [budgets]
 chela = 30
 chela-transport = 107
