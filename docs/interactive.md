@@ -69,15 +69,17 @@ compacts instead of declining on every step.
 - Only direct-API providers measure a ratio. The agent-SDK subprocess path does not (the
   provider counts a different request there); it keeps whatever was last measured.
 
-`/steer <text>` typed while a turn runs is injected into that turn as ONE user
-message at its next step boundary (chela#839) — the model sees a mid-turn
+In plain `--interactive`, `/steer <text>` typed while a turn runs is injected into
+that turn as one user message at its next step boundary (chela#839) — the model sees a mid-turn
 redirect, not a new task. While idle it runs as an ordinary prompt; a steer
 that arrives after the turn's last step runs as the next prompt, ahead of
 already-queued lines. `STOP`/Ctrl-C still win within one step, and a steer
 dropped that way is warned on stderr. `/steering` and `/steerx` are ordinary
 lines. `/steer` is a routing prefix, not an escape: a payload that is itself a
 REPL command (e.g. `/steer /exit`) runs as that command whenever the steer is
-routed as a prompt — while idle, or after the turn's last step.
+routed as a prompt — while idle, or after the turn's last step. With
+`chela-tui --answer-approvals`, dropped steers are shown in the transcript and
+steer text that runs as a prompt is never interpreted as a command.
 
 Plain `--interactive` input while a turn runs (chela#876): a line typed mid-turn
 is queued — stderr acks it as `chela: queued (N): <first 80 chars>` (the ` (N)`

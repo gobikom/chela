@@ -1852,11 +1852,16 @@ fn send_line(app: &mut App, stdin: Option<&mut dyn Write>, line: &str) -> bool {
         Some(w) => match match &mut app.wire {
             Some(wire) => {
                 wire::frame_for(line, &app.live.skills, announced(&app.live)).and_then(|frame| {
-                    let steer = frame["type"] == "steer";
+                    let text = (frame["type"] == "steer")
+                        .then(|| frame["text"].as_str().unwrap().to_owned());
                     let id = wire.send(w, frame)?;
-                    if steer {
-                        let text = line.trim().trim_start_matches("/steer");
-                        app.live.steers.push((id, queue::preview(text)));
+                    if let Some(text) = text {
+                        // A steer can still be dropped after it was accepted.
+                        let steers = &mut app.live.steers;
+                        if steers.len() == 256 {
+                            steers.pop_front();
+                        }
+                        steers.push_back((wire.last_number(), id, text));
                     }
                     Ok(())
                 })
@@ -1971,7 +1976,10 @@ fn submit_framed(app: &mut App, stdin: Option<&mut dyn Write>, text: &str) {
     if let Some(wire) = app.wire.as_ref().filter(|_| compact) {
         app.live.compacts.push(wire.last_id());
     }
-    app.live.busy |= frame["type"] == "prompt" || compact || frame["name"] == "retry";
+    if frame["type"] == "prompt" || compact || frame["name"] == "retry" {
+        app.live.steer_busy = None;
+        app.live.busy = true;
+    }
 }
 
 /// An older chela's row for a sent line: shown now, or with the echo it waits for.
@@ -1997,7 +2005,7 @@ fn steer(app: &mut App, stdin: Option<&mut dyn Write>) {
     if app.input.is_empty() {
         return;
     }
-    if app.input.view().0.len() > 1 {
+    if !wire::one_typed_line(app.input.text()) {
         app.pending.push(vec![Span::styled(
             "  (steer is one line; draft kept — enter queues it instead)",
             events::dim(),
@@ -2011,7 +2019,10 @@ fn steer(app: &mut App, stdin: Option<&mut dyn Write>) {
     } else if !app.live.input_events {
         legacy_row(
             app,
-            queue::note(format!("steer: {}", queue::preview(&text))),
+            queue::note(format!(
+                "steer: {}",
+                queue::preview(&scrub::scrub(&events::sanitize(text)))
+            )),
         );
     }
 }
@@ -11841,14 +11852,19 @@ mod wire_tests {
         key(app, KeyCode::Enter, KeyModifiers::NONE, out);
     }
 
-    /// A started session with the channel on; what it wrote so far is the `auth_init` line.
-    fn wired() -> (App, Vec<u8>) {
+    /// A wired session before the child announces itself.
+    fn starting() -> (App, Vec<u8>) {
         let mut app = approval_card_tests::app_with_pending("ls");
         (app.live.pending_approval, app.card_shown) = (None, None);
         let wire = wire::Wire::new(Box::new(SessionKey::generate().unwrap()));
         let mut out = Vec::new();
         wire.hello(&mut out).unwrap();
         app.wire = Some(wire);
+        (app, out)
+    }
+
+    fn wired() -> (App, Vec<u8>) {
+        let (mut app, out) = starting();
         let skills = json!([{"name": "deploy", "description": "d"}]);
         feed(
             &mut app,
@@ -12681,24 +12697,147 @@ mod wire_tests {
         let prompt = |n: u64| json!({"type": "input_received", "input_seq": n, "disposition": "steer_as_prompt", "waiting": 1});
         for (event, row) in [
             (taken(1), "the turn ended first"),
-            (prompt(2), "no turn is running"),
+            (
+                prompt(2),
+                "the turn takes no more steers: the steer runs as a prompt",
+            ),
         ] {
-            (app.live.busy, app.pending) = (false, vec![]);
+            app.pending.clear();
             feed(&mut app, event);
             assert!(app.live.busy && text(&app).contains(row), "{}", text(&app));
         }
-        for (reason, row) in [
-            ("not_delivered", "steer dropped (not_delivered): then right"),
-            ("malformed", "an older chela has no /steer): then right"),
+        for (id, reason, row) in [
+            (
+                "t2",
+                "not_delivered",
+                "steer dropped (not_delivered): then right",
+            ),
+            ("t1", "malformed", "an older chela has no /steer): go left"),
         ] {
             app.pending.clear();
-            feed(&mut app, rejected("t2", reason));
-            assert!(text(&app).contains(row), "{}", text(&app));
+            feed(&mut app, rejected(id, reason));
+            assert!(app.live.busy && text(&app).contains(row), "{}", text(&app));
         }
-        // An event about a frame that was no steer of this session changes nothing.
-        (app.live.busy, app.pending) = (false, vec![]);
-        feed(&mut app, taken(9));
-        assert!(!app.live.busy && app.pending.is_empty());
+        assert!(app.live.steers.is_empty());
+    }
+
+    fn steer_prompt(n: u64) -> Value {
+        json!({"type": "input_received", "input_seq": n, "disposition": "steer_as_prompt", "waiting": 1})
+    }
+
+    #[test]
+    fn first_start_keeps_its_early_steers_and_idle_waits_for_promotion() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = starting();
+        type_line(&mut app, "/steer go left", &mut out);
+        assert!(!app.live.busy);
+        feed(&mut app, json!({"type": "process_start"}));
+        feed(&mut app, steer_prompt(1));
+        assert!(app.live.busy && text(&app).contains("no turn is running"));
+        feed(&mut app, rejected("t1", "not_delivered"));
+        assert!(!app.live.busy && text(&app).contains("steer dropped (not_delivered): go left"));
+    }
+
+    #[test]
+    fn a_restart_forgets_steers_before_frame_numbers_are_reused() {
+        let (mut app, mut out) = wired();
+        type_line(&mut app, "/steer previous child", &mut out);
+        feed(&mut app, json!({"type": "process_start"}));
+        app.pending.clear();
+        feed(&mut app, steer_prompt(1));
+        assert!(!app.live.busy && app.pending.is_empty() && app.live.steers.is_empty());
+    }
+
+    #[test]
+    fn a_refused_steer_does_not_settle_a_pending_prompt() {
+        let (mut app, mut out) = wired();
+        type_line(&mut app, "prompt awaiting turn_start", &mut out);
+        type_line(&mut app, "/steer go left", &mut out);
+        feed(&mut app, rejected("t2", "queue_full"));
+        assert!(app.live.busy);
+        feed(&mut app, rejected("t1", "queue_full"));
+        assert!(!app.live.busy);
+    }
+
+    #[test]
+    fn framed_steer_events_use_only_their_parsed_fields() {
+        let (mut app, mut out) = wired();
+        type_line(&mut app, "/steer left", &mut out);
+        for event in [
+            json!({"type":"input_received","input_seq":1,"disposition":"steer_as_prompt"}),
+            json!({"type":"input_taken","input_seq":1,"source":"steer","waiting":0}),
+            json!({"type":"input_received","input_seq":"1","disposition":"steer_as_prompt","waiting":1}),
+        ] {
+            app.pending.clear();
+            let events = app.live.events;
+            let row = format!(
+                "malformed {} event ignored",
+                event["type"].as_str().unwrap()
+            );
+            feed(&mut app, event);
+            assert!(text(&app).contains(&row));
+            assert!(!app.live.busy && app.live.events == events && app.live.steers.len() == 1);
+        }
+        for event in [
+            json!({"type":"input_received","input_seq":1,"disposition":"steer","source":"steer","waiting":0}),
+            json!({"type":"input_taken","input_seq":1,"source":"prompt","disposition":"steer_as_prompt","kind":"turn","waiting":0}),
+            steer_prompt(9),
+        ] {
+            app.pending.clear();
+            feed(&mut app, event);
+            assert!(!app.live.busy && app.pending.is_empty());
+        }
+    }
+
+    #[test]
+    fn alt_enter_keeps_a_draft_with_any_line_break() {
+        let (mut app, mut out) = wired();
+        app.live.busy = true;
+        for c in [
+            '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+        ] {
+            for draft in [format!("left{c}right"), format!("{c}left")] {
+                app.input.set(&draft);
+                app.pending.clear();
+                key(&mut app, KeyCode::Enter, KeyModifiers::ALT, &mut out);
+                assert_eq!(app.input.text(), draft);
+                assert!(text(&app).contains("steer is one line; draft kept"));
+            }
+        }
+        assert!(frames(&out).is_empty());
+    }
+
+    #[test]
+    fn dropped_steer_shows_full_safe_frame_text_in_one_entry() {
+        let (mut app, mut out) = wired();
+        app.live.busy = true;
+        let token = format!("ghp_{}", "F".repeat(36));
+        let long = "x".repeat(5000);
+        let draft = format!("{long}\t{token} tail");
+        app.input.set(&draft);
+        key(&mut app, KeyCode::Enter, KeyModifiers::ALT, &mut out);
+        assert!(app.input.is_empty());
+        assert_eq!(frames(&out)[0].1["text"], draft);
+        app.pending.clear();
+        feed(&mut app, rejected("t1", "not_delivered\u{2028}ignored"));
+        assert_eq!(app.pending.len(), 1);
+        assert!(text(&app).ends_with(&format!(
+            "steer dropped (not_delivered): {long} [REDACTED:github-token] tail"
+        )));
+        app.pending.clear();
+        feed(&mut app, rejected("t1", "not_delivered"));
+        assert!(!text(&app).contains("steer dropped"));
+    }
+
+    #[test]
+    fn steer_history_keeps_only_the_newest_entries() {
+        let (mut app, mut out) = wired();
+        for _ in 0..257 {
+            assert!(send_line(&mut app, Some(&mut out), "/steer left"));
+        }
+        assert_eq!(app.live.steers.len(), 256);
+        assert_eq!(app.live.steers.front().unwrap().0, 2);
+        assert_eq!(app.live.steers.back().unwrap().0, 257);
     }
 
     /// A line that starts no turn never leaves the session busy.

@@ -17,7 +17,15 @@ const NOT_HERE: &str =
     "is not available while approvals are answered here; restart without --answer-approvals";
 
 #[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
+pub use chela_transport::session_spool::reader::one_typed_line;
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
 use chela_transport::session_spool::reader::{command_args_ok, COMMAND_NAMES};
+#[cfg(not(any(target_os = "linux", target_os = "macos", all(test, unix))))]
+pub fn one_typed_line(text: &str) -> bool {
+    !text
+        .chars()
+        .any(|c| c.is_control() && c != '\t' || matches!(c, '\u{2028}' | '\u{2029}'))
+}
 /// No session has the channel on another system.
 #[cfg(not(any(target_os = "linux", target_os = "macos", all(test, unix))))]
 const COMMAND_NAMES: [&str; 0] = [];
@@ -161,6 +169,10 @@ impl Wire {
         Ok(id)
     }
 
+    pub fn last_number(&self) -> u64 {
+        self.n
+    }
+
     /// The id of the last frame.
     pub fn last_id(&self) -> String {
         format!("t{}", self.n)
@@ -181,9 +193,8 @@ pub fn may_come(name: &str) -> bool {
     COMMAND_NAMES.contains(&name)
 }
 
-/// The frame for one line the user sent, or why there is none. `STOP` and `/stop` cancel, as in
-/// the plain chat; another chela command has a frame when chela announced it (`commands`,
-/// chela#609; `None` before `process_start`). A draft of several lines is a prompt.
+/// `STOP` and `/stop` cancel. `/steer` and `/model <name>` need no announcement;
+/// other chela commands use `process_start.commands` (`None` before startup).
 pub fn frame_for(text: &str, skills: &[Listed], commands: Option<&[String]>) -> Result<Value> {
     let line = text.trim();
     if matches!(line, "STOP" | "/stop") {
@@ -195,6 +206,11 @@ pub fn frame_for(text: &str, skills: &[Listed], commands: Option<&[String]>) -> 
     });
     let rest = rest.trim();
     if name == "steer" {
+        if !one_typed_line(line) {
+            return Err(Error::other(
+                "/steer takes one line, without control characters",
+            ));
+        }
         if rest.is_empty() {
             return Err(Error::other("/steer needs text: /steer <text>"));
         }
@@ -403,6 +419,27 @@ mod tests {
         ] {
             let why = frame(&format!("/tasks {bad}")).unwrap_err();
             assert!(why.starts_with("/tasks takes one line of at most 4096 bytes"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn typed_steer_treats_line_breaks_like_other_commands() {
+        let commands = ["tasks".into()];
+        for c in [
+            '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+        ] {
+            for args in [format!("{c}left"), format!(" left{c}right")] {
+                for name in ["steer", "model", "tasks"] {
+                    let text = format!("/{name}{args}");
+                    let frame = frame_with(&text, &commands);
+                    if c == '\n' {
+                        assert_eq!(frame, Ok(json!({"type": "prompt", "text": text})));
+                    } else {
+                        assert!(frame.is_err(), "{text:?}: {frame:?}");
+                    }
+                }
+            }
         }
     }
 
