@@ -300,7 +300,7 @@ EXIT CODES:
     reloaded); then -p exits 3, and --interactive keeps the session (/model, then
     /retry) — exiting 3 at an otherwise clean end if that auth failure was never
     resolved. Framed sessions do this only with --approval-channel and
-    CHELA_TERMINAL_CHAT=1.
+    CHELA_TERMINAL_CHAT=1; a signal-ended framed session still exits 0.
 
     With --result: $? is authoritative; file exit_code matches $?. Missing file +
     non-zero $? is the signal. SQLite row is best-effort (may lag on write failure).

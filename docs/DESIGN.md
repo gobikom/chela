@@ -1227,9 +1227,11 @@ resume(session_id) -> session                           # reattach from SQLite s
     the same lock. Before running it, the loop emits `input_taken {input_seq, source: user,
     kind, waiting}`. `input_seq` is the frame's `n`; `kind` is `turn` for a prompt,
     `command` for chat commands (including `/retry` and `/compact`), or `skip` for work
-    that starts neither. Both kinds of receipt count the same queue, including steers that
-    became prompts, in `waiting`. Dropped work gets `input_ack` with `not_delivered`,
-    not an `input_taken`. Without either opt-in, ordinary work has no queue receipts and
+    that starts neither. `waiting` counts queued work after the event, including a frame
+    popped but not yet reported taken or `not_delivered`. It counts steers that became
+    prompts (a merged prompt counts once), but not steers in the running turn's inbox.
+    Dropped queued work gets `input_ack` with `not_delivered`, not an `input_taken`.
+    Without either opt-in, ordinary work has no queue receipts and
     `process_start.input_events` is absent. The environment flag is not passed to children.
     **steer** (chela#609, `--approval-channel` only, refused `no_human_channel` otherwise):
     The reader decides and acks under the same lock that ends the turn. A running turn reads the
@@ -1381,7 +1383,8 @@ resume(session_id) -> session                           # reattach from SQLite s
 - **Exit/error codes:** 0 = clean, 1 = task failed, 2 = policy fail-closed block unresolved,
   3 = provider authentication failure (credential resolution failed at startup, or an otherwise
   clean plain chat or framed `--approval-channel` chat with `CHELA_TERMINAL_CHAT=1` ends
-  after an authentication failure with no successful turn since), 4 = context exhausted after compaction,
+  after an authentication failure with no successful turn since; a signal-ended framed
+  session is not upgraded to 3), 4 = context exhausted after compaction,
   10 = internal error (in a framed session also the fail-closed exit: spool write error,
   reader or signal-thread death, input-spool overflow, a failed `auth_init`/detach
   bootstrap — named by `process_end.reason` when the spool is still writable; plain
