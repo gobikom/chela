@@ -712,13 +712,16 @@ fn parent_death_takes_the_subagent(signal: libc::c_int, tag: &str) {
 }
 
 fn signal_command(root: &Path, url: &str, ignored: Option<i32>) -> Command {
+    // Not inside CHELA_HOME: a sub-agent's result file is refused there.
     let tmp = root.join("tmp");
     std::fs::create_dir(&tmp).unwrap();
+    let home = root.join("chela-home");
+    std::fs::create_dir_all(&home).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
     cmd.env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", root)
-        .env("CHELA_HOME", root)
+        .env("CHELA_HOME", home)
         .env("TMPDIR", tmp)
         .env("CHELA_MODEL", "claude-opus-5")
         .env("ANTHROPIC_API_KEY", "sk-ant-mock")
@@ -866,7 +869,8 @@ impl SignalRun {
 
     fn ready(&mut self, file: &str, host_pid: bool) {
         let path = self.root.path().join(file);
-        let pid = wait(15, || {
+        // Only the start is allowed to be slow: a loaded machine needs many seconds for it.
+        let pid = wait(60, || {
             std::fs::read_to_string(&path).ok()?.trim().parse().ok()
         })
         .expect("command never started");
@@ -883,7 +887,9 @@ impl SignalRun {
     }
 
     fn gone(&mut self) {
-        assert!(!self.running(), "group {:?} survived", self.pgid);
+        // A killed process can need a moment to exit; a missed one never ends by itself.
+        let ended = wait(2, || (!self.running()).then_some(()));
+        assert!(ended.is_some(), "group {:?} survived", self.pgid);
         self.pgid = None;
         assert!(!self.root.path().join("work/late").exists());
     }
@@ -965,7 +971,9 @@ fn stop_commands_on_direct_mcp_startup() {
         let script = format!("{trap}echo $$ > ready; exec sleep 30");
         let config =
             json!({"mcp_servers": {"probe": {"command": "/bin/sh", "args": ["-c", script]}}});
-        std::fs::write(root.path().join("config.json"), config.to_string()).unwrap();
+        let home = root.path().join("chela-home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join("config.json"), config.to_string()).unwrap();
         let mut cmd = signal_command(root.path(), "http://127.0.0.1:1", None);
         cmd.args(["-p", "go", "--mcp", "probe"]);
         let mut run = SignalRun::spawn(root, cmd);

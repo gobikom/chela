@@ -190,7 +190,9 @@ pub fn scrub_grant_std(command: &mut std::process::Command) {
 /// on a std `Command`.
 /// tokio callers use [`startup_injection_keys`] and `pre_exec(clear_signal_mask)` directly.
 pub fn harden_std(command: &mut std::process::Command) {
-    for key in startup_injection_keys() {
+    // The fixed names always, so one that is set while the spawn waits does not get through.
+    let fixed = STARTUP_INJECTION_KEYS.map(OsString::from);
+    for key in fixed.into_iter().chain(startup_injection_keys()) {
         command.env_remove(key);
     }
     scrub_grant_std(command);
