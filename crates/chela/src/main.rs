@@ -122,13 +122,17 @@ USAGE:
     chela tasks approve <id> [--actor NAME] [--all-cwd] [--repeat] [--expect-request ID [--expect-sha SHA256] [--expect-point POINT]]  # approve a gate-blocked task (re-queues it); --expect-* refuse when the request is not the one named
     chela tasks deny <id> [--reason TEXT] [--actor NAME] [--all-cwd]  # deny a gate-blocked task (re-queues it)
     chela tasks cancel <id> [--reason TEXT] [--actor NAME] [--force] [--all-cwd]  # cancel a stuck task (live lease needs --force)
-    chela orchestrate --batch FILE [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--no-commands] [--mail-to SESSION_ID] [--quiet]
-    chela orchestrate --issues N,N --repo OWNER/NAME --batch-id ID --gh-bin ABS [--agent NAME] [--allow-external-author] [--worker ...] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--no-commands] [--mail-to SESSION_ID] [--quiet]
+    chela orchestrate --batch FILE [--worker in-process|exec-claude|NAME] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--no-commands] [--sandbox PRESET] [--mail-to SESSION_ID] [--quiet]
+    chela orchestrate --issues N,N --repo OWNER/NAME --batch-id ID --gh-bin ABS [--agent NAME] [--allow-external-author] [--worker ...] [--claude-bin ABS] [--gate-file ABS] [--max-parallel 1..8] [--no-commands] [--sandbox PRESET] [--mail-to SESSION_ID] [--quiet]
     chela orchestrate --report BATCH_ID [--json]
         --no-commands: this run's jobs get no tool that runs a command or drives another
         session (no bash, monitor_*, agent_*, ping_reply or MCP tools) and no configured
         verify commands. In-process worker only. Per run: pass it again to resume. Your
         hooks and MCP servers still run.
+        --sandbox read-only|workspace-write|danger-full-access: the sandbox level of every
+        job. The batch keeps it: a resume needs no flag and cannot loosen it. A stricter
+        `sandbox.preset` wins. The batch does not start when the sandbox cannot. In-process
+        worker only.
     chela supervisor run [--cwd DIR] [--queue NAME] [--worker in-process|exec-claude] [--claude-bin <abs path>] [--once] [--max-tasks N] [--idle-exit-secs S] [--poll-ms MS] [--nudge-after-secs S --nudge-max N] [--mail-to SESSION_ID]
                           # fail-closed child ceiling: no MCP-discovered tools, no msg_send
                           # exec-claude runs claude -p unconfined with AllowAll, regardless of startup policy; chela gates dispatch and accept only (I6). Refuses foreign budget/run caps and confinement.
@@ -2978,6 +2982,7 @@ fn run_doctor(json: bool) -> i32 {
             "approval_channel": {"available": refused.is_none(), "reason": refused},
             "allow_set_model": cfg!(unix),
             "orchestrate_no_commands": true,
+            "orchestrate_sandbox": true,
         }));
         return if written == 0 {
             i32::from(!ready)
@@ -5135,10 +5140,19 @@ fn base_policy_chain(
 fn supervisor_subagent_context(
     cwd: &std::path::Path,
     secret_redactor: &chela_context::redactor::SecretRedactor,
+    asked: Option<SandboxPreset>,
 ) -> Result<(chela_tools::subagent::SubagentContext, SessionStore), String> {
-    let options = supervisor_default_options();
+    let mut options = supervisor_default_options();
     let config = chela_kernel::ChelaConfig::load().map_err(|error| format!("config: {error}"))?;
-    let policy_choice = resolve_startup_policy(options.policy).policy_choice;
+    let startup = resolve_startup_policy(options.policy);
+    let policy_choice = startup.policy_choice;
+    // chela#652: an asked level never loosens the config's, and starts nothing it cannot hold.
+    if let Some(level) = batch_lock::strictest(asked, config.sandbox_preset()).filter(|_| asked.is_some()) {
+        options.sandbox_preset = Some(level);
+        supervisor_sandbox_ready(cwd, &config, startup, level)?;
+        let why = if asked == Some(level) { "" } else { " (from the config, stricter than the level asked)" };
+        eprintln!("[chela] orchestrate: every job runs with --sandbox {}{why}", level.as_str());
+    }
     let ResolvedSandbox { gh: sandbox_gh, tmux: sandbox_tmux } = resolve_sandbox(&options, &config).map_err(|(code, error)| format!("{code}: {error}"))?;
     let legacy = LegacyRoots::Exclude;
     let ResolvedConfinement { confinement, .. } = resolve_startup_confinement(&options, &config, legacy, secret_redactor)?;
@@ -5157,6 +5171,58 @@ fn supervisor_subagent_context(
     let (parent_agent_id, _) = chela_kernel::agent_config();
     let ctx = build_subagent_context(&options, &config, &allowed, policy_choice, &confinement, legacy, &sandbox_gh, &sandbox_tmux, approval_tools, Some(&store), subagent_budget.as_ref(), std::env::current_exe(), model, parent_agent_id, agent_registry, &emitter, None, secret_redactor, None, background, None).map_err(|error| error.to_string())?;
     Ok((ctx, store))
+}
+
+/// chela#652: the check a chat makes at startup, before a batch with a sandbox level records or
+/// starts anything: `Err` when a job could not be confined, in fixed words that name no path.
+fn supervisor_sandbox_ready(
+    cwd: &Path,
+    config: &chela_kernel::ChelaConfig,
+    startup: StartupPolicy,
+    level: SandboxPreset,
+) -> Result<(), String> {
+    if !level.restricts_filesystem() {
+        return Ok(());
+    }
+    let secrets = chela_kernel::secrets::load_secrets(None).ok();
+    let under = |paths: &[std::path::PathBuf]| paths.iter().map(|path| cwd.join(path)).collect();
+    let (dirs, sources) = secrets.as_ref().map_or_else(Default::default, |s| {
+        (under(&s.secret_dirs), under(&s.source_paths))
+    });
+    let ctx = build_policy_context(
+        cwd,
+        startup.credential_paths,
+        startup.has_credentials,
+        None,
+        dirs,
+        sources,
+    );
+    let state = match secrets {
+        Some(_) => SecretsState::Known,
+        None => SecretsState::Unknown,
+    };
+    let status = chela_tools::bash::preset_sandbox_status(cwd, Some(level));
+    let (active, note) = preset_confinement_active(
+        &ctx,
+        &cwd.join(config.home()),
+        Some(cwd),
+        std::env::var_os("HOME").as_deref().map(Path::new),
+        state,
+        Some(level),
+        &status,
+    );
+    if active {
+        return Ok(());
+    }
+    let why = match &note {
+        Some(Event::Error { message, .. }) => sandbox_reason_words(message),
+        _ => None,
+    };
+    Err(format!(
+        "the {} sandbox cannot start: {}; nothing was started",
+        level.as_str(),
+        why.unwrap_or("the reason is not known")
+    ))
 }
 
 /// chela#43 P4-c3 / #196: the dedicated ceiling for `chela supervisor run --worker
@@ -8451,13 +8517,19 @@ fn error_result(
     cost: chela_context::worker_result::CostSummary,
     start: std::time::Instant,
     prompt: &str,
+    held: Vec<chela_context::worker_result::IrreversibleRequest>,
 ) -> Option<ExitCode> {
     use chela_context::worker_result::{NewResult, WorkerResult};
     let Ok(cwd) = current_cwd_string().map_err(|line| chela_transport::feprintln!("{line}")) else {
         return Some(ExitCode::Internal);
     };
-    let r = WorkerResult::new_capped(NewResult {
-        status: chela_context::WorkerStatus::Error,
+    let status = if held.is_empty() {
+        chela_context::WorkerStatus::Error
+    } else {
+        chela_context::WorkerStatus::Blocked
+    };
+    let mut r = WorkerResult::new_capped(NewResult {
+        status,
         exit_reason,
         exit_code: code.code(),
         summary,
@@ -8469,6 +8541,7 @@ fn error_result(
         prompt,
         cwd: &cwd,
     });
+    r.irreversible_requests = held;
     write_result_or_fail(&r, rp)
 }
 
@@ -8814,6 +8887,7 @@ fn run_one_shot_with_lifetime(
                     zero,
                     start,
                     &prompt_for_result,
+                    Vec::new(),
                 ) {
                     return c;
                 }
@@ -8901,6 +8975,7 @@ fn run_one_shot_with_lifetime(
                     zero,
                     start,
                     &prompt_for_result,
+                    Vec::new(),
                 )
             })
             .unwrap_or(code)
@@ -9438,6 +9513,7 @@ fn run_one_shot_with_lifetime(
                 else {
                     return ExitCode::Internal;
                 };
+                let held = requests_waiting(&mut runtime);
                 let mut result = WorkerResult::new_capped(NewResult {
                     status: result_status,
                     exit_reason: result_exit_reason,
@@ -9450,7 +9526,15 @@ fn run_one_shot_with_lifetime(
                                 "[chela] WARNING: no summary extractable from turn (ended={:?})",
                                 summary.ended
                             );
-                            String::new()
+                            // chela#652: a parent refuses an empty summary before the ledger
+                            // supervisor sees the requests. This line is for people to read;
+                            // the supervisor holds the task on the requests alone.
+                            let none = if held.is_empty() {
+                                ""
+                            } else {
+                                HELD_WITHOUT_ANSWER
+                            };
+                            none.to_string()
                         }),
                     session_id: runtime.session_store_id().map(str::to_string),
                     pending,
@@ -9460,7 +9544,7 @@ fn run_one_shot_with_lifetime(
                     prompt: &prompt_for_result,
                     cwd: &cwd_now,
                 });
-                result.irreversible_requests = runtime.take_irreversible_requests();
+                result.irreversible_requests = held;
                 result.status = held_agent_status(
                     summary.ended,
                     result.status,
@@ -9496,6 +9580,18 @@ fn run_one_shot_with_lifetime(
         }
         Err(error) => {
             let (code, error_code) = exit_outcome_for_turn_error(&error);
+            // chela#652: a supervised child that ends with an empty answer while requests wait
+            // for a person is held, not failed. Only the irreversible gate fills the list.
+            let held = if ended_with_empty_answer(&error) {
+                requests_waiting(&mut runtime)
+            } else {
+                Vec::new()
+            };
+            let code = if held.is_empty() {
+                code
+            } else {
+                ExitCode::Blocked
+            };
             // chela#758: a failed turn's responses were still billed, so its turn_end (from
             // fail_aware) carries them and closes before the task and process ends.
             let returned = fail_aware(
@@ -9547,6 +9643,7 @@ fn run_one_shot_with_lifetime(
                     worker_cost,
                     process_start_for_result,
                     &prompt_for_result,
+                    held,
                 ) {
                     return c;
                 }
@@ -12555,6 +12652,30 @@ fn exit_outcome_for_turn_error(error: &chela_kernel::RuntimeError) -> (ExitCode,
     }
 }
 
+/// chela#652: the summary of a held worker that wrote no text of its own.
+const HELD_WITHOUT_ANSWER: &str = "stopped without an answer; a command waits for approval";
+
+/// chela#652: the commands of this run that still wait for a person, the one source of "held".
+/// Only the irreversible gate of a supervised child fills the list. A command that spent its
+/// approval is not on it, and a denied task never starts a run.
+fn requests_waiting<C, T>(
+    runtime: &mut ConversationRuntime<C, T>,
+) -> Vec<chela_context::worker_result::IrreversibleRequest>
+where
+    C: chela_kernel::ApiClient,
+    T: chela_kernel::ToolExecutor + chela_kernel::SkillPreparer,
+{
+    runtime.take_irreversible_requests()
+}
+
+/// chela#652: whether the turn ended because the model's last answer held nothing. The text is
+/// the one `build_assistant_message` in chela-kernel's conversation.rs makes; that error has no
+/// kind of its own yet. The whole text must match, so a provider's or a worker's message that
+/// only holds these words does not.
+fn ended_with_empty_answer(error: &chela_kernel::RuntimeError) -> bool {
+    error.kind() == "internal" && error.to_string() == "assistant stream produced no content"
+}
+
 /// chela#1299: the structured class a turn-failure `error` event carries — the exit-outcome
 /// code, and whether re-sending unchanged may succeed (transient or rate limited; a context
 /// overflow needs `/clear` first).
@@ -13692,7 +13813,7 @@ mod tests {
         let _home = EnvVarGuard::set("HOME", dir.path());
         let _chela_home = EnvVarGuard::set("CHELA_HOME", &dir.path().join(".chela"));
         let redactor = chela_context::redactor::SecretRedactor::new(&Default::default());
-        let (ctx, _) = super::supervisor_subagent_context(dir.path(), &redactor).unwrap();
+        let (ctx, _) = super::supervisor_subagent_context(dir.path(), &redactor, None).unwrap();
         let rendered = ctx.ceiling.admit(&Request::default()).unwrap().render();
         for key in [TASK_STATE_ROOT_ENV, PING_REPLY_ROOT_ENV] {
             assert!(
@@ -25681,6 +25802,24 @@ truncated-stream gap"
         assert!(err.unwrap_err().contains("requires -p"));
     }
 
+    /// chela#652: only the kernel's own whole error text is an empty ending; the real text is
+    /// pinned end to end by `orchestrate_held_task_waits_however_the_worker_ends`.
+    #[test]
+    fn only_the_whole_kernel_error_is_an_empty_ending() {
+        let text = "assistant stream produced no content";
+        assert!(super::ended_with_empty_answer(&RuntimeError::new(text)));
+        for error in [
+            RuntimeError::new(format!("provider said: {text}")),
+            RuntimeError::new(format!("{text}: retry later")),
+            RuntimeError::new("assistant stream ended without a message stop event"),
+            RuntimeError::transient(text),
+            RuntimeError::auth(text),
+            RuntimeError::of_known_kind(text, "model_unavailable"),
+        ] {
+            assert!(!super::ended_with_empty_answer(&error), "{error}");
+        }
+    }
+
     /// chela#651: only an ordinary stop on the `agent/` path that left requests is `Blocked`.
     #[test]
     fn p94_only_a_held_agent_stop_reports_blocked() {
@@ -25794,6 +25933,7 @@ truncated-stream gap"
             zero.clone(),
             start,
             "p",
+            Vec::new(),
         );
         assert_eq!(wrote, None);
         let v = read();
@@ -25814,7 +25954,8 @@ truncated-stream gap"
                 0,
                 zero,
                 start,
-                "p"
+                "p",
+                Vec::new(),
             ),
             None
         );
@@ -25833,7 +25974,8 @@ truncated-stream gap"
                 0,
                 chela_context::worker_result::CostSummary::ZERO,
                 start,
-                "p"
+                "p",
+                Vec::new(),
             ),
             Some(ExitCode::Internal)
         );

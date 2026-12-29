@@ -120,7 +120,9 @@ and its configuration runs on `git -C <dir> fetch` or `ls-remote`. A follow-up c
 hardens the Git environment of supervised children against some of these configuration paths (#233).
 Ordinary sessions, non-command tools, and foreign workers (`exec-claude`) are not covered.
 Hooks, verify commands and MCP servers that the operator configures run outside this check.
-For an eligible request such as `git push`, the supervisor blocks the task. Inspect the
+For an eligible request such as `git push`, the supervisor blocks the task, whether the worker
+then ends with `done`, with text or with an empty answer; the recorded request decides, not what the
+worker writes. Another failure, or `done` with `success: false`, still fails the task. Inspect the
 exact command with `chela tasks show <id>`, then run `chela tasks approve <id>` or
 `chela tasks deny <id> --reason ...`. `--actor` is recorded, not authenticated. Approval is
 one-shot and bound to the new dispatch, tool, action and SHA-256 of the exact command.

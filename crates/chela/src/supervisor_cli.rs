@@ -17,6 +17,7 @@ use chela_context::ledger::{Ledger, SystemClock};
 use chela_context::redactor::SecretRedactor;
 use chela_context::SessionStore;
 use chela_kernel::capability::{Ceiling, Enforces, Granted, Request};
+use chela_kernel::config::SandboxPreset;
 use chela_kernel::gate::Composed;
 use chela_kernel::interrupt::CancellationToken;
 use chela_kernel::supervisor::{
@@ -79,7 +80,7 @@ pub(crate) enum WorkerChoice {
 /// The parsed `chela supervisor run` flags.
 #[derive(Debug, PartialEq, Clone)]
 #[rustfmt::skip] // compact: chela crate LOC budget
-pub(crate) struct SupervisorCliOptions { cwd: Option<String>, queue: String, worker: WorkerChoice, claude_bin: Option<PathBuf>, once: bool, max_tasks: Option<u32>, idle_exit_secs: Option<u64>, pub(crate) poll_ms: u64, pub(crate) nudge_after_secs: Option<u64>, pub(crate) nudge_max: Option<u32>, pub(crate) gate: Option<chela_kernel::gate_rules::RuleGate>, parallel: u8, mail_to: Option<Box<str>> }
+pub(crate) struct SupervisorCliOptions { cwd: Option<String>, queue: String, worker: WorkerChoice, claude_bin: Option<PathBuf>, once: bool, max_tasks: Option<u32>, idle_exit_secs: Option<u64>, pub(crate) poll_ms: u64, pub(crate) nudge_after_secs: Option<u64>, pub(crate) nudge_max: Option<u32>, pub(crate) gate: Option<chela_kernel::gate_rules::RuleGate>, parallel: u8, mail_to: Option<Box<str>>, sandbox: Option<SandboxPreset> }
 
 #[rustfmt::skip] // compact: chela crate LOC budget
 impl SupervisorCliOptions {
@@ -123,7 +124,7 @@ impl SupervisorCliOptions {
         if nudge_after_secs.is_some() != nudge_max.is_some() { return Err("--nudge-after-secs and --nudge-max must be given together".to_string()); }
         if queue.starts_with(ORCHESTRATE_PREFIX) { return Err("chela supervisor: queue prefix orchestrate: is reserved for chela orchestrate".into()); }
         worker.validate_bin(claude_bin.is_some())?;
-        Ok(Self { cwd, queue, worker, claude_bin, once, max_tasks, idle_exit_secs, poll_ms, nudge_after_secs, nudge_max, gate: None, parallel: 1, mail_to })
+        Ok(Self { cwd, queue, worker, claude_bin, once, max_tasks, idle_exit_secs, poll_ms, nudge_after_secs, nudge_max, gate: None, parallel: 1, mail_to, sandbox: None })
     }
 
     pub(crate) fn with_gate(mut self, rules: chela_kernel::gate_rules::RuleGate) -> Self { self.gate = Some(rules); self }
@@ -131,8 +132,11 @@ impl SupervisorCliOptions {
     /// chela#282: `chela orchestrate --max-parallel N` (1 keeps the single-supervisor loop).
     pub(crate) fn with_parallel(mut self, parallel: u8) -> Self { self.parallel = parallel; self }
 
+    /// chela#652: the level asked for the in-process workers; the config may be stricter.
+    pub(crate) fn with_sandbox(mut self, sandbox: Option<SandboxPreset>) -> Self { self.sandbox = sandbox; self }
+
     pub(crate) fn for_batch(id: &str, worker: WorkerChoice, claude_bin: Option<PathBuf>) -> Self {
-        Self { cwd: None, queue: format!("{ORCHESTRATE_PREFIX}{id}"), worker, claude_bin, once: false, max_tasks: None, idle_exit_secs: None, poll_ms: DEFAULT_POLL_MS, nudge_after_secs: None, nudge_max: None, gate: None, parallel: 1, mail_to: None }
+        Self { cwd: None, queue: format!("{ORCHESTRATE_PREFIX}{id}"), worker, claude_bin, once: false, max_tasks: None, idle_exit_secs: None, poll_ms: DEFAULT_POLL_MS, nudge_after_secs: None, nudge_max: None, gate: None, parallel: 1, mail_to: None, sandbox: None }
     }
 }
 
@@ -409,7 +413,7 @@ pub(crate) fn run_hooked(mut options: SupervisorCliOptions, hooks: &mut dyn Loop
         for warning in warnings { let _ = writeln!(redactor_note, "{warning}"); }
         return run_exec_claude(&options, &cwd, config, &redactor, &redactor_note, &mut err, default_model, label, hooks);
     }
-    let (ctx, store) = match crate::supervisor_subagent_context(std::path::Path::new(&cwd), &redactor) {
+    let (ctx, store) = match crate::supervisor_subagent_context(std::path::Path::new(&cwd), &redactor, options.sandbox) {
         Ok(pair) => pair,
         Err(error) => return terminate(&mut err, &redactor, ExitCode::TaskFailed, format!("chela supervisor: {error}")),
     };
@@ -1325,6 +1329,7 @@ mod tests {
                 gate: None,
                 parallel: 1,
                 mail_to: None,
+                sandbox: None,
             }
         );
         let o = parse_line(
@@ -1347,6 +1352,7 @@ mod tests {
                 gate: None,
                 parallel: 1,
                 mail_to: None,
+                sandbox: None,
             }
         );
         assert_eq!(parse_line("run --queue q1").unwrap().queue, "q1");
