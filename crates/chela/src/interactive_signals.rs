@@ -843,6 +843,21 @@ fn report_watchdog_outcome(
 
 #[cfg(test)]
 mod tests {
+    /// Whoever ends the process second waits until the first one has finished its sweep.
+    #[test]
+    fn one_shot_exit_lets_one_ending_through_at_a_time() {
+        let first = one_shot_exit();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            let _exit = one_shot_exit();
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(first);
+        rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        second.join().unwrap();
+    }
+
     #[test]
     fn one_shot_signal_set_excludes_inherited_ignore() {
         // SAFETY: restore both dispositions before asserting.
