@@ -84,6 +84,7 @@ expect gate-script-injection "$GD ci/test-workflow-injection.sh" scripts/workflo
 expect gate-script-vendor-audit "$GD ci/test-vendor-audit.sh ci/test-vendor-ordering-redproof.sh ci/test-prepush-fast.sh ci/test-claim-drift.sh" scripts/vendor-audit.sh
 expect gate-script-ci-target-dir "$GD ci/test-ci-target-dir.sh ci/test-local-gates.sh" scripts/ci-target-dir.sh
 expect gate-script-ci-test "$GD ci/test-local-gates.sh" scripts/ci-test.sh
+expect cargo-config-refusal "$GD ci/test-prepush-fast.sh" ci/refuse-cargo-config.sh
 expect tool-prepush "$GD ci/test-prepush-fast.sh" tools/prepush-fast.sh
 expect tool-local-gates "$GD ci/test-local-gates.sh ci/test-claim-drift.sh" tools/local-gates.sh
 expect unmapped-gate-script "$GD" scripts/bench-separation-gate.sh
