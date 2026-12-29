@@ -2,14 +2,14 @@
 
 ## Sandbox configuration
 
-**What counts as a credential.** Only these turn on the default sandbox described below:
+**What counts as a credential.** These affect command policy and the plain-chat default:
 
 - a sign-in file that chela reads: `credentials.json`, `codex-auth/default.json` or `grok-auth/default.json` under `$CHELA_HOME` (default `~/.chela`);
 - Claude Code's `.credentials.json` or `credentials.json` under `~/.claude` (or `$CLAUDE_CONFIG_HOME`);
 - Codex CLI's `~/.codex/auth.json`;
 - a non-empty `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`.
 
-Nothing else counts: not `OPENAI_API_KEY` or another provider's key, not a Grok CLI sign-in, and not a sign-in kept only in a keychain. With none of these, a run that is given no `--policy` uses `--policy allow-all`: **commands run unasked and, without `--sandbox`, unconfined.** Pass `--sandbox workspace-write` to confine them. With one of them, `-p` refuses commands unless a confining preset is active, or `--policy allow-all` is given, which turns commands on, unconfined.
+With none of these, command policy defaults to `allow-all`: commands run unasked and unconfined only when neither approval tiers nor a sandbox apply. With credentials, `-p` refuses commands unless confinement is active or you pass `--policy allow-all`.
 
 A terminal chat that has none of them, and would otherwise have got the default sandbox, says so in one line when it starts (chela#545): on stderr as `chela: this chat has no sandbox: …` in text mode, and as a non-fatal `error` event with the code `commands_unconfined`. The line names `--sandbox workspace-write`, or, where no sandbox can start, says that the option would refuse commands. It is not said when you chose a sandbox, policy, GitHub token file or tmux socket, when commands are not offered or need approval, when `CHELA_REQUIRE_CONFINEMENT` refuses them (macOS, Windows), or for `-p`, `orchestrate` and the supervisor. With `--sandbox workspace-write`, chela also refuses commands when the start folder holds a `gh` credential store (for example HOME after `gh auth login`).
 
@@ -23,22 +23,15 @@ commands on the host, outside any sandbox) runs under `workspace-write` (chela#4
 in one start-up line (`this chat runs sandboxed (workspace-write): …`), and `process_start`
 carries `"sandbox":"workspace-write","sandbox_default":true`. Commands may then write only inside
 the work folder (operator verify commands excepted, see below), and on macOS they have no network and cannot read the home directory outside
-the work folder. **On Linux, commands under the presets (the default included) keep network access.** To opt out, start with `--sandbox danger-full-access` or `--policy allow-all`:
-`--sandbox danger-full-access` turns the default off, but commands then stay refused as without
-it; only `--policy allow-all` gives unconfined commands. Under it chela still refuses the pushes to
-`main`/`master` it recognises, but that check reads command text and can be missed: protect
-important branches on the server (branch protection) before you use it. A policy override of
-`headless.bash-capability` (the committed file or `CHELA_POLICY_OVERRIDE`) does not turn the
-default off: under it commands stay confined.
-Where that sandbox cannot start (Windows, no user namespaces or no trusted `sandbox-exec`, a
-credential inside the work folder, a secrets config that failed to load), the default is
-dropped in a plain chat: the run is the same as without it, and the startup notice says why
-(`Could not start the sandbox: <reason>`). A framed terminal chat with `--approval-channel` and
-`CHELA_TERMINAL_CHAT=1` gets the default even without credentials and keeps the preset if the
-sandbox cannot start, so commands cannot run unconfined. Like a config preset, the default leaves
-`/orchestrate` on, and sub-agents of the chat get the same preset. `-p`, stream-json without the
-terminal marker (also on a terminal), framed sessions without the channel,
-`--proactive --unattended`, orchestrate and the supervisor never get it.
+the work folder. **On Linux, commands under the presets (the default included) keep network access.** To opt out, start with `--policy allow-all` for unconfined commands (`--sandbox danger-full-access` disables only the preset).
+A plain chat drops a failed or downgraded default and says why. A framed chat with
+`--approval-channel` and `CHELA_TERMINAL_CHAT=1` defaults even without credentials and keeps the
+preset: a failed probe refuses commands at launch, but a later probe (at least 30 s later) can succeed.
+If the sandbox starts but cannot protect credential or secret files, commands without credentials
+still run inside it and can read those files; with credentials commands stay off.
+`/orchestrate` passes the chat default to in-process workers unless the line sets `--sandbox` or `--no-commands`.
+Sub-agents get the same preset. `-p`, unmarked stream-json, framed sessions without the channel,
+`--proactive --unattended`, standalone orchestrate and the supervisor never get the chat default.
 Operator verify commands (`verify_commands` and `test_after_edit`) run outside the sandbox,
 even with a confining preset. They receive no provider API keys; `GH_TOKEN`/`GITHUB_TOKEN` are
 passed so a verify command can run `gh`.

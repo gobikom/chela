@@ -76,7 +76,7 @@ pub(crate) struct Runs;
 
 #[cfg(not(unix))]
 impl Runs {
-    pub(crate) fn new(_restricted: bool) -> Self {
+    pub(crate) fn new(_restricted: bool, _sandbox_default: bool) -> Self {
         Self
     }
     pub(crate) fn poll(&mut self) -> Vec<String> {
@@ -135,26 +135,46 @@ mod imp {
     /// so a pid is signalled only while this struct still holds its unreaped `Child`.
     pub(crate) struct Runs {
         restricted: bool,
+        sandbox_default: bool,
         runs: Vec<Run>,
     }
 
-    /// The child the REPL spawns: the typed argv under `sub` (`orchestrate` or `tasks`), the
-    /// REPL's cwd and env minus the hardening removals (and the TUI-only `CHELA_INPUT_EVENTS`
-    /// and `CHELA_TERMINAL_CHAT`, chela#465: the child is no terminal chat),
-    /// in its own session so a terminal signal to the REPL does not reach it. Nothing is added.
+    /// Spawn from the chat's cwd in a separate session so terminal signals do not reach it.
     fn build_command(exe: &Path, sub: &str, args: &[String], cwd: &Path) -> Command {
         let mut cmd = Command::new(exe);
         cmd.arg(sub).args(args).current_dir(cwd);
         cmd.stdin(Stdio::null());
         chela_policy::child_env::harden_std(&mut cmd);
-        cmd.env_remove("CHELA_INPUT_EVENTS")
-            .env_remove("CHELA_TERMINAL_CHAT");
         // SAFETY: `setsid` is async-signal-safe.
         unsafe {
             cmd.pre_exec(|| match libc::setsid() {
                 -1 => Err(std::io::Error::last_os_error()),
                 _ => Ok(()),
             });
+        }
+        cmd
+    }
+
+    fn build_batch_command(
+        exe: &Path,
+        words: &[String],
+        cwd: &Path,
+        options: &OrchestrateOptions,
+        sandbox_default: bool,
+    ) -> Command {
+        let mut cmd = build_command(exe, "orchestrate", words, cwd);
+        if sandbox_default
+            && matches!(
+                options,
+                OrchestrateOptions::Batch {
+                    worker: crate::supervisor_cli::WorkerChoice::InProcess,
+                    no_commands: false,
+                    sandbox: None,
+                    ..
+                }
+            )
+        {
+            cmd.args(["--sandbox", "workspace-write"]);
         }
         cmd
     }
@@ -308,9 +328,10 @@ mod imp {
             }
         }
 
-        pub(crate) fn new(restricted: bool) -> Self {
+        pub(crate) fn new(restricted: bool, sandbox_default: bool) -> Self {
             Self {
                 restricted,
+                sandbox_default,
                 runs: Vec::new(),
             }
         }
@@ -415,7 +436,8 @@ mod imp {
         }
 
         fn start(&mut self, words: &[String]) -> Result<String, String> {
-            let (id, summary) = OrchestrateOptions::parse(words)?.start_summary()?;
+            let options = OrchestrateOptions::parse(words)?;
+            let (id, summary) = options.start_summary()?;
             self.refresh();
             if let Some(run) = self.runs.iter().find(|r| r.id == id && r.exit.is_none()) {
                 return Err(format!(
@@ -455,7 +477,7 @@ mod imp {
                 create_private(p).map_err(|e| format!("cannot create {}: {e}", p.display()))
             };
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let mut cmd = build_command(&exe, "orchestrate", words, &cwd);
+            let mut cmd = build_batch_command(&exe, words, &cwd, &options, self.sandbox_default);
             cmd.stdout(open(&report)?).stderr(open(&log)?);
             let child = cmd
                 .spawn()
@@ -520,6 +542,29 @@ mod imp {
             expect.sort();
             expect.dedup();
             assert_eq!(removed, expect);
+        }
+
+        #[test]
+        fn batch_command_inherits_only_an_unset_native_sandbox() {
+            let (exe, cwd) = (Path::new("/bin/chela"), Path::new("/w"));
+            for (default, flags, added) in [
+                (true, "", true),
+                (true, "--worker in-process", true),
+                (false, "", false),
+                (true, "--sandbox read-only", false),
+                (true, "--no-commands", false),
+                (true, "--worker other", false),
+            ] {
+                let words = argv(&format!("--batch file.json {flags}"));
+                let options = OrchestrateOptions::parse(&words).unwrap();
+                let cmd = build_batch_command(exe, &words, cwd, &options, default);
+                let mut want = vec!["orchestrate"];
+                want.extend(words.iter().map(String::as_str));
+                if added {
+                    want.extend(["--sandbox", "workspace-write"]);
+                }
+                assert_eq!(cmd.get_args().collect::<Vec<_>>(), want, "{flags}");
+            }
         }
 
         /// T4: the child leads a new session of its own (pid == sid != the REPL's sid).
@@ -734,13 +779,13 @@ mod imp {
         #[test]
         fn tasks_refused_in_a_restricted_session() {
             for arg in ["list", "approve 1", ""] {
-                assert_eq!(Runs::new(true).tasks(arg), TASKS_RESTRICTED, "{arg}");
+                assert_eq!(Runs::new(true, true).tasks(arg), TASKS_RESTRICTED, "{arg}");
             }
         }
 
         #[test]
         fn restricted_sessions_refuse_every_form() {
-            let mut runs = Runs::new(true);
+            let mut runs = Runs::new(true, true);
             let r = SecretRedactor::new(&Default::default());
             for arg in ["status", "stop x", "--batch f.json"] {
                 assert_eq!(runs.command(arg, &r), RESTRICTED);

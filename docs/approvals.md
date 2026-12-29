@@ -12,7 +12,7 @@ What this protects is the session key in chela's memory. Commands confined by `-
 
 Under `--policy allow-all` commands run on your account without the sandbox unless you ask for one, so **the approval channel is not a security boundary there**: what runs unasked can change anything you can, chela's own binary included.
 
-A framed terminal client that starts chela with `--approval-channel` and `CHELA_TERMINAL_CHAT=1` gets chela's own `workspace-write` default, even without credentials. The client need not pass `--sandbox`; if nothing else overrides the default and the sandbox cannot start, chela keeps the preset rather than running commands unconfined.
+A marked approval chat (`--approval-channel`, framed input, `CHELA_TERMINAL_CHAT=1`) defaults to `workspace-write` even without credentials. A client can check `approval_chat_default_sandbox: true` in `chela doctor --json` before omitting `--sandbox`. If the sandbox cannot start, commands are refused; if it starts but cannot protect credential or secret files, commands without credentials still run inside the sandbox and can read those files. With credentials they stay off.
 
 `--approval-commands auto` (with `--approval-channel`, default `ask`) runs command tools without asking where only chela's default would have asked. A `tool_tiers` entry, git safety, the credential-command rule, hooks and every other refusal still apply. Sub-agents of such a session still cannot run commands, as under `ask`.
 

@@ -201,6 +201,30 @@ word. And so does a command where a backslash at a line end splits a redirection
 start of a substitution, where an operator stands right before a process substitution, or where `<<`
 stands in arithmetic outside `$((..))`, in a subscript or in `${..}`.
 
+*Forms that shells read differently (chela#545).* The command is read more than once, and any
+reading may refuse. In the last one the words that a brace expansion makes are the words of the
+command, a word made only of expansions may be empty and so may be gone between a launcher and its
+command, and the end of a `$(..)` is looked for past a `)` inside `${..}`, also in double quotes.
+The far search skips heredoc text when it can match the end word. Only a far end later than the
+near end counts; otherwise this reading uses the near end, as on main. Text read as a script is
+checked as code.
+A substitution that starts with a subshell is read as commands too. A path to the shell's own input,
+as its script or its start file, is a script on stdin; it never takes the place of another check of
+that shell. Brace words, ranges and the search for the end are paid for from the work budget,
+including blank heredoc lines. Hitting the work or nesting limit in the far search refuses the
+command instead of falling back.
+The cost to honest commands: a command substitution in braces (or syntax that looks like one) can
+be refused, as can a substitution whose later end exposes text that the checker cannot read.
+A heredoc can still be refused when a body line starts with the end word followed by a closing
+parenthesis and the body also contains an unclosed expansion. Other families include an ambiguous
+carriage return in a heredoc end word or closing line, a word whose braces make more
+than 4096 words (a range of over 1024 numbers counts as two), a script path ending in an exact
+`fd` component and a nonzero descriptor number when the input text is unknown, a script named by
+a pattern when unknown text is piped to it, and a launcher with a variable before a word that
+would be refused as the command itself. Known quoted heredoc data can also be refused as shell
+code when the script operand looks like a pattern that could name the shell's own input. A variable
+in any other place is still not followed.
+
 ### 4.4 Display-only invariants (BUX-4, chela#567 #759)
 
 - **MILESTONE-PROVENANCE.** A milestone (`PR`, `test`, `lint`, `CI`) is set only by the
@@ -671,18 +695,15 @@ resume(session_id) -> session                           # reattach from SQLite s
     unconfined; it is not a statement that a write outside the work folder will succeed.
     `sandbox` (chela#465, omitted when none) is the preset the executor runs commands under:
     `--sandbox`, else `sandbox.preset`, else the terminal-chat default; `sandbox_default: true`
-    (omitted when false) marks the default, which applies only to a plain REPL on a terminal
-    (text output) or a chela-tui child (`CHELA_TERMINAL_CHAT=1`), never `--unattended`, with
-    credentials and no `--sandbox`, `--policy`, config preset, gh token file or tmux socket
-    (`--allow-tmux` / `sandbox.tmux`: a granted socket runs host commands, so it counts as the
-    operator's sandbox choice), and only when confinement is active (otherwise it is dropped
-    and neither key is written). One helper resolves the preset for the executor, `resolve_sandbox` and the
-    sub-agent ceiling; `/orchestrate` treats the default like a config preset (not restricted).
-    `bash` (chela#510: `off` | `confined` | `unconfined`, omitted when not known) is the
-    policy engine's own answer to whether commands can run and whether they run confined,
-    computed where the policy is chosen from the same decision the startup notice uses: `off`
-    when the engine refuses commands and no override names the rule, else `confined` or
-    `unconfined` by `confinement_active`; a hook, a tier or an approval prompt can still
+    (omitted when false) marks the default: a plain terminal chat or marked terminal client
+    with credentials, or a framed approval chat with `CHELA_TERMINAL_CHAT=1` even without them.
+    An explicit preset, policy, gh token file, tmux socket or unattended mode suppresses it.
+    A plain chat drops a failed or downgraded default; an approval chat keeps it.
+    Sub-agents inherit the effective preset; `/orchestrate` passes the default to in-process
+    workers unless the line chooses a sandbox or disables commands.
+    `bash` (chela#510: `off` | `confined` | `unconfined`, omitted when not known) reports
+    `off` for a failed preset or a policy refusal, and otherwise reports OS confinement;
+    a hook, a tier or an approval prompt can still
     refuse or ask. `commands` (chela#609, omitted when empty) lists the names a `command` frame
     may carry in this session; only a framed session with `--approval-channel` sends it.
     `bash_override: true` (omitted when false) says a policy override, the
