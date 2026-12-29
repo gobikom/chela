@@ -80,6 +80,7 @@ impl Tui {
                  echo $$ > '{at}'/$role.new\nmv '{at}'/$role.new '{at}'/$role.pid\n\
                  [ \"$2\" = list ] && [ -e '{at}'/tasks ] && exec cat '{at}'/tasks\n\
                  case \"$*\" in *batch-*) . ../batch.sh;; esac\n\
+                 case \"$*\" in *polite) while read -r _; do :; done; sleep 0.1; echo > '{at}'/freed; exit 0;; esac\n\
                  case \"$*\" in *stubborn) while :; do sleep 0.05; done;; esac\n\
                  exec sleep 60\n"
             ),
@@ -136,6 +137,7 @@ impl Tui {
     }
 
     /// `wrote`, also for a word that a row ended in: the escape codes between are left out.
+    #[cfg(target_os = "macos")]
     fn wrote_wrapped(&self, text: &str) -> bool {
         let seen = self.seen.lock().unwrap();
         let all = String::from_utf8_lossy(&seen.0).into_owned();
@@ -470,6 +472,18 @@ fn a_quit_and_a_term_ask_chela_twice_before_they_kill_it() {
     }
 }
 
+/// An idle chela gives its session free after the end of its input, so a quit lets it do that.
+#[test]
+fn a_quit_lets_an_idle_chela_end_by_itself() {
+    let mut tui = Tui::start_with("polite", false, &["--model", "polite"]);
+    let session = tui.pid("session");
+    tui.send(b"\x03");
+    assert_eq!(tui.exit().signal(), None);
+    assert_gone(&[session]);
+    assert!(tui.dir.join("freed").exists());
+    tui.assert_restored();
+}
+
 /// A chela that started two batches, of which `b0` ended. At the end of its input it says that `b1`
 /// goes on (`runs`; `late`: only when it is told to end), or that it ended (`unseen`), or that `b2`
 /// goes on and nothing of `b1` (`half`), or nothing, or other lines without end (`flood`). In
@@ -498,7 +512,7 @@ case "$*" in
   *runs) sleep 0.3; say 'batch b1 (pid 77) is still running; \u001b[31mstop \u202eit';;
   *half) say 'batch b2 (pid 78) is still running; stop it';;
   *flood) exec yes '{"type":"other"}';;
-  *ended) sleep 0.8; echo > ../waited;;
+  *ended) sleep 1.3; echo > ../waited;;
 esac
 "#;
 
