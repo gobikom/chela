@@ -13317,6 +13317,14 @@ mod wire_tests {
             feed(&mut app, rejected(id, "not_delivered"));
         }
         assert_eq!(app.queue.waiting(), 0);
+        // A `/model` line whose receipt is lost still waits.
+        for line in ["third", "/model opus", "fifth", "refused"] {
+            type_line(&mut app, line, &mut out);
+        }
+        feed(&mut app, received(4, 1));
+        feed(&mut app, received(6, 3));
+        feed(&mut app, rejected("t7", "queue_full"));
+        assert_eq!(app.queue.waiting(), 3);
     }
 
     #[test]

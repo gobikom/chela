@@ -264,7 +264,7 @@ impl InputQueue {
                     // The rest can still wait: a line without a receipt too, and the steers left at
                     // the turn's end as one prompt.
                     let count = |state| self.frames.values().filter(|l| l.state == state).count();
-                    let most = count(Queued) + count(Sent) + count(Steering).min(1);
+                    let most = count(Queued) + count(Sent) + count(Model) + count(Steering).min(1);
                     self.framed_waiting = self.framed_waiting.map(|n| n.min(most));
                     if not_delivered || !line.echoed {
                         rows.push(not_run(
