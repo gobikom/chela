@@ -43,7 +43,7 @@ are not refused, and symlinks deeper inside a settings folder are not checked. A
 `--sandbox`. The strictest of the flag, the level the batch already kept, and `sandbox.preset`
 in `config.json` is in force. A rerun or resume needs no flag, a stricter level tightens the
 record from then on, and a looser one changes nothing. If only the config sets a level, nothing
-is recorded. Deleting or emptying the batch's lock file under `orchestrate-locks/` forgets the
+is recorded. Deleting or emptying the batch's lock records under `orchestrate-locks/` forgets the
 level; an unreadable record refuses the run. A chela without this feature ignores the kept level.
 If the sandbox cannot start, the batch exits `1` with the reason in fixed words before recording
 any tasks, though `--issues` fetches the issues first. This sandbox option needs the
@@ -59,9 +59,14 @@ Dispatch is one at a time per process unless you pass `--max-parallel` (below). 
 batch (canonical directory and `batch_id`) is refused before intake with exit `2` and
 `another chela orchestrate is driving batch ID (lock PATH); not driving`. The guard is an
 advisory `flock` on `orchestrate-locks/` next to `sessions.db`, held for the life of the
-process and released by the OS on exit or crash, so no lock goes stale. It assumes a local
-filesystem; other batches and `--report` are not affected. An attempt can commit only one
-terminal ledger transition, but that does not guarantee exactly-once external effects.
+process and released by the OS on exit or crash. The filename is `<cwd-hash>-<batch_id>.lock`,
+where hashes are the first 16 hex digits of SHA-256. An ID containing uppercase letters instead uses
+`<cwd-hash>-<lowercase batch_id>+<id-hash>.lock`. If its old path exists, the driver also locks it
+and honors the stricter of the two records, without writing to the old file. On a case-folding
+filesystem the old path can still alias a lowercase batch's lock, so it can make the uppercase
+batch busy. The guard assumes a local filesystem and does not affect `--report`. Exactly-once
+evidence concerns terminal **ledger transitions**, not external effects: reclaiming an expired
+lease can run the worker again.
 
 SIGINT, SIGTERM and SIGHUP stop new dispatches. A worker that reports interruption during the
 grace period returns to the queue without spending an attempt; a finished, failed or held task
