@@ -367,8 +367,8 @@ pub fn without_extras<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Opt in to whole-text withholding for final display fields on this thread. In a subagent
-/// the parent joins the output and cleans it again, so this scope does not enable it.
+/// Opt in to whole-text withholding for final display fields on this thread. This scope
+/// stays off when `CHELA_SUBAGENT` is set.
 #[doc(hidden)]
 pub fn whole_text<R>(f: impl FnOnce() -> R) -> R {
     if std::env::var_os("CHELA_SUBAGENT").is_some() {
@@ -2763,28 +2763,11 @@ fn credential_spans_open(text: &str, note: bool) -> (Vec<Span>, PemCarry) {
     }
     let mut spans = Vec::new();
     if literal {
-        for (shape, re) in SHAPES.iter().zip(shape_regexes()) {
-            for caps in re.captures_iter(text) {
-                let t = caps.name("t").expect("token group");
-                let token = t.as_str();
-                let opener = shape
-                    .openers
-                    .iter()
-                    .find(|o| token.starts_with(**o))
-                    .map_or(0, |o| o.len());
-                if shape.label == "aws-key-id" && token.len() == opener + 17 {
-                    continue;
-                }
-                if is_placeholder(token, opener) {
-                    continue;
-                }
-                spans.push(Span {
-                    range: t.range(),
-                    label: shape.label.to_string(),
-                    known: false,
-                });
-            }
-        }
+        spans.extend(shape_matches(text).map(|(m, label)| Span {
+            range: m.range(),
+            label: label.to_string(),
+            known: false,
+        }));
     }
     let state = if text.contains("-----") {
         pem_spans(text, note, &mut spans)
@@ -3746,10 +3729,44 @@ fn joiner_split_spans(text: &str) -> Vec<Span> {
 /// chela#601: what shows nothing: a terminal sequence (its ESC raw, spelled as an escape, or
 /// dropped by an earlier stage: `[31m`), or an invisible char spelled as an escape. A string
 /// body stops at whatever can open the next one, so the scan stays linear.
-const HIDDEN: &str = r"(?i)\x1b[\]PX^_][^\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c})|\\+(?:u001b|x1b|033|e)[\]PX^_][^\\\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c}|\\+(?:u0007|x07|007|a|(?:u001b|x1b|033|e)\\+))|(?:\x1b|\\+(?:u001b|x1b|033|e))(?:\[[0-?]*[ -/]*[@-~]|[ -/]*[0-~])|\x{9b}[0-?]*[ -/]*[@-~]|[\x{90}\x{98}\x{9d}-\x{9f}][^\x07\x1b\x{90}\x{98}\x{9c}-\x{9f}]*(?:\x07|\x1b\\|\x{9c})|\[(?:[0-9;?]+[a-z]|[mK])|\\+(?:u00|x)(?:0[0-8bcef]|1[0-9a-f]|7f|ad)|\\+u(?:00[89][0-9a-f]|200[b-f]|20[26][0-9a-f]|03[0-6][0-9a-f]|180[b-f]|3164|fe0[0-9a-f]|feff)|&(?:zwn?j|shy);";
+const HIDDEN: &str = r"\x1b[\]PX^_][^\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c})|\\+(?:(?i:u001b|x1b)|033|e)[\]PX^_][^\\\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c}|\\+(?:(?i:u0007|x07)|007|a|(?:(?i:u001b|x1b)|033|e)\\+))|(?:\x1b|\\+(?:(?i:u001b|x1b)|033|e))(?:\[[0-?]*[ -/]*[@-~]|[ -/]+[0-~]|[0-o|}~])|\x{9b}[0-?]*[ -/]*[@-~]|[\x{90}\x{98}\x{9d}-\x{9f}][^\x07\x1b\x{90}\x{98}\x{9c}-\x{9f}]*(?:\x07|\x1b\\|\x{9c})|\[[0-9;?]+[a-wy-zA-WY-Z]|\[[mK]\b|(?i:\\+(?:u00|x)(?:0[0-8bcef]|1[0-9ac-f]|7f|ad)|\\+u(?:00[89][0-9a-f]|200[b-f]|202[a-e]|206[0-9a-f]|03[0-6][0-9a-f]|180[b-f]|3164|fe0[0-9a-f]|feff)|&(?:zwn?j|shy);)";
 
-/// The [`PATTERNS`] with a vendor's fixed prefix: a match is a token, whatever is around it.
-const VENDOR: [usize; 11] = [0, 1, 2, 3, 4, GLUED_SK, 6, AWS_KEY_ID, 13, 14, NEW_SHAPES];
+/// Vendor shapes also read by the wider display patterns: glued keys and JWTs.
+const OTHER_VENDOR: [usize; 4] = [3, 4, GLUED_SK, NEW_SHAPES + 1];
+
+fn shape_matches(text: &str) -> impl Iterator<Item = (regex::Match<'_>, &'static str)> + '_ {
+    SHAPES
+        .iter()
+        .zip(shape_regexes())
+        .flat_map(move |(shape, re)| {
+            re.captures_iter(text).filter_map(move |c| {
+                let m = c.name("t").expect("token group");
+                let token = m.as_str();
+                let opener = shape
+                    .openers
+                    .iter()
+                    .find(|o| token.starts_with(**o))
+                    .map_or(0, |o| o.len());
+                (!is_placeholder(token, opener)
+                    && (shape.label != "aws-key-id" || token.len() != opener + 17))
+                    .then_some((m, shape.label))
+            })
+        })
+}
+
+fn vendor_runs(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    shape_matches(text)
+        .map(|(m, _)| m.range())
+        .chain(OTHER_VENDOR.into_iter().flat_map(move |i| {
+            patterns()[i]
+                .0
+                .find_iter(text)
+                .filter(move |m| {
+                    (i != GLUED_SK || glued_sk_is_key(text, m)) && !is_placeholder(m.as_str(), 3)
+                })
+                .map(|m| m.range())
+        }))
+}
 
 /// chela#601: `text` without the chars [`crate::text::shown_or_break`] refuses and, with
 /// `sequences`, without what [`HIDDEN`] reads; and the byte of `text` each byte came from.
@@ -3779,7 +3796,7 @@ fn bare(text: &str, sequences: bool) -> (String, Vec<usize>) {
 pub type FindKnown<'a> = &'a dyn Fn(&str, &[usize]) -> Vec<Span>;
 
 /// chela#601: `sink(text)`, or one marker for all of it when a credential that something hidden
-/// splits still shows there: a value `known` finds, shown in part, or a [`VENDOR`] token shown
+/// splits still shows there: a value `known` finds, shown in part, or a vendor token shown
 /// whole. Never a text changed in part: a later pass, a decode or another reader could read
 /// that differently and show what it hides now. `key=value` and bearer shapes do not count, so
 /// ordinary text is not lost to a guess.
@@ -3797,61 +3814,44 @@ pub fn withhold_split(text: &str, sink: &dyn Fn(&str) -> String, known: FindKnow
     let mut views = vec![bare(text, false), bare(text, true)];
     views.retain(|(view, _)| view.len() < text.len());
     views.dedup_by_key(|(view, _)| view.len());
-    match split_label(text, &out, &views, known) {
-        Some(label) => format!("[REDACTED:{label}]"),
-        None => out,
+    if split_shows(text, &out, &views, known) {
+        "[REDACTED:unaligned]".into()
+    } else {
+        out
     }
 }
 
-/// The label of what [`withhold_split`] withholds `out` for.
-fn split_label(
+fn split_shows(
     text: &str,
     out: &str,
     views: &[(String, Vec<usize>)],
     known: FindKnown<'_>,
-) -> Option<String> {
+) -> bool {
     let mut values: Vec<Span> = views.iter().flat_map(|(v, at)| known(v, at)).collect();
     values.retain(|s| bare(&text[s.range.clone()], true).0.len() < s.range.len());
-    let placed = without_extras(|| place_by_alignment(text, out, values));
-    let shown = |s: &Span| bare(&out[s.range.clone()], true).0;
-    let shows = |s: &Span| shown(s).contains(char::is_alphanumeric);
-    if let Some(value) = placed.into_iter().find(shows) {
-        return Some(value.label);
+    if without_extras(|| place_by_alignment(text, out, values))
+        .iter()
+        .any(|s| {
+            bare(&out[s.range.clone()], true)
+                .0
+                .contains(char::is_alphanumeric)
+        })
+    {
+        return true;
     }
-    let mut tokens = [Vec::new(), Vec::new()];
-    for (view, at) in views {
-        for i in VENDOR {
-            let (re, label) = &patterns()[i];
-            for m in re.find_iter(view) {
-                let range = at[m.start()]..at[m.end() - 1] + 1;
-                let word =
-                    i == GLUED_SK && !glued_sk_is_key(view, &m) || i == AWS_KEY_ID && m.len() > 20;
-                if !word && range.len() > m.len() {
-                    // As a sink that drops an ESC but not what follows it shows it.
-                    tokens[0].push((bare(&text[range], false).0, *label));
-                    tokens[1].push((m.as_str().to_string(), *label));
-                }
-            }
-        }
+    let split: std::collections::HashSet<&str> = views
+        .iter()
+        .flat_map(|(view, at)| {
+            vendor_runs(view)
+                .filter_map(|r| (at[r.end - 1] + 1 - at[r.start] > r.len()).then(|| &view[r]))
+        })
+        .collect();
+    if split.is_empty() {
+        return false;
     }
-    for (mut tokens, sequences) in tokens.into_iter().zip([false, true]) {
-        // With no token the start of another, only the last one not after `rest` can start it:
-        // one search a byte, however many tokens there are.
-        tokens.sort_unstable();
-        tokens.dedup_by(|b, a| b.0.starts_with(&a.0));
-        let shown = (!tokens.is_empty()).then(|| bare(out, sequences).0);
-        let shown = shown.unwrap_or_default();
-        for i in 0..shown.len() {
-            let rest = &shown.as_bytes()[i..];
-            let n = tokens.partition_point(|(t, _)| t.as_bytes() <= rest);
-            if let Some((t, label)) = n.checked_sub(1).map(|n| &tokens[n]) {
-                if rest.starts_with(t.as_bytes()) {
-                    return Some((*label).to_string());
-                }
-            }
-        }
-    }
-    None
+    let shown = bare(out, true).0;
+    let found = vendor_runs(&shown).any(|r| split.contains(&shown[r]));
+    found
 }
 
 /// The spans of the [`PATTERNS`] only [`Rules::New`] reads (a Google API key, a glued JWT), on
@@ -6468,6 +6468,70 @@ mod tests {
             }
         }
         assert_eq!(slow, Vec::new());
+    }
+
+    #[test]
+    fn whole_text_keeps_visible_spelling() {
+        let hidden = Regex::new(HIDDEN).unwrap();
+        for s in [
+            "[Mword", "[kword", "[0xAB", "[main", r"\Ep", r"\x1bp", r"\u2026", r"\u2022",
+        ] {
+            assert!(!hidden.is_match(s), "{s}");
+        }
+        for s in [
+            "[m ",
+            "[K]",
+            "[31mword",
+            "[2Kword",
+            r"\X1B[31m",
+            r"\U202E",
+            "&ZWJ;",
+        ] {
+            assert!(hidden.is_match(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn whole_text_respects_vendor_placeholders_and_boundaries() {
+        let apply = |source: &str, shown: &str| {
+            whole_text(|| withhold_split(source, &|_| shown.into(), &|_, _| vec![]))
+        };
+        for source in [
+            "ghp_[31mxxxxxxxxxxxxxxxxxxxxxxxx",
+            "AKIAIOS[31mFODNN7EXAMPLE",
+        ] {
+            assert_eq!(apply(source, source), source);
+        }
+        let source = "AKIABC12[31mDE34FG56HI78";
+        let longer = "AKIABC12DE34FG56HI78Z";
+        assert_eq!(apply(source, longer), longer);
+        assert_eq!(
+            apply(source, "xAKIABC12DE34FG56HI78"),
+            "xAKIABC12DE34FG56HI78"
+        );
+        assert_eq!(apply(source, source), "[REDACTED:unaligned]");
+    }
+
+    #[test]
+    fn whole_text_vendor_search_scales_with_a_repeated_prefix() {
+        use std::time::Instant;
+        let time = |n: usize| {
+            let prefix = "ghp_".repeat(n / 4);
+            let source = format!("{prefix}[31mZ8w9");
+            let shown = format!("{prefix}[REDACTED:K]");
+            let start = Instant::now();
+            assert_eq!(
+                whole_text(|| withhold_split(&source, &|_| shown.clone(), &|_, _| vec![])),
+                shown
+            );
+            start.elapsed()
+        };
+        let best = |n| best_of_bounded(|| time(n), 3, HANG_BOUND);
+        let (small, big) = (best(64 * 1024), best(512 * 1024));
+        assert!(
+            big <= HANG_BOUND && big < small * 16 + Duration::from_millis(60),
+            "{small:?} -> {big:?}"
+        );
     }
 
     /// Visible text of a scrub result: its markers dropped.

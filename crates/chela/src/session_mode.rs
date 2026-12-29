@@ -3059,7 +3059,7 @@ mod tests {
             let _ = gate.ask(&req);
             let event = &sink.events()[0];
             assert_eq!(event["type"], "approval_request");
-            assert_eq!(event["reason_display"], "[REDACTED:github-token]");
+            assert_eq!(event["reason_display"], "[REDACTED:unaligned]");
             assert_eq!(event["hidden_parts"], 1);
         }
 

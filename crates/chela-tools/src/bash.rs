@@ -1777,11 +1777,9 @@ async fn execute_bash_async(
     })
 }
 
-/// chela#386: the `tool_result` document a clean exit would show for these two streams so far,
-/// redacted as the wire redacts it. The `bash` call's own redaction, the one serialisation
-/// every tool result goes through, then the wire's display redaction: the pieces the final
-/// output is made of, in the same order, so a progress chunk read back from it can only show
-/// what the final output shows. `None` when the document cannot be built.
+/// chela#386: the ordinary `tool_result` document for these two streams so far. Progress
+/// keeps ordinary redaction even when the final result is withheld. `None` if the document
+/// cannot be built.
 pub(crate) fn progress_document(
     redactor: &Option<SecretRedactor>,
     wire: &SecretRedactor,

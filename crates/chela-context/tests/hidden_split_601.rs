@@ -16,17 +16,37 @@ fn display_sinks_only_withhold_in_scope() {
     let split = format!("start ghp_{}[1;31m{} end", "K7".repeat(4), "q9".repeat(14));
     for sink in sinks {
         assert_eq!(sink(&split), split);
-        assert_eq!(whole_text(|| sink(&split)), "[REDACTED:github-token]");
+        assert_eq!(whole_text(|| sink(&split)), "[REDACTED:unaligned]");
         for unchanged in ["ไทย 👨\u{200D}💻", "ordinary [31m text"] {
             assert_eq!(whole_text(|| sink(unchanged)), sink(unchanged));
         }
     }
 
     let (head, tail) = ("xY".repeat(6), "z9".repeat(6));
-    let r = SecretRedactor::new(&[("K".into(), format!("{head}{tail}"))].into());
+    let name = format!("ghp_{}] arbitrary", "F7".repeat(15));
+    let r = SecretRedactor::new(&[(name, format!("{head}{tail}"))].into());
     let split = format!("start {head}[1;31m{tail} end");
     assert_eq!(r.redact_for_display(&split), split);
-    assert_eq!(whole_text(|| r.redact_for_display(&split)), "[REDACTED:K]");
+    assert_eq!(
+        whole_text(|| r.redact_for_display(&split)),
+        "[REDACTED:unaligned]"
+    );
+    let mark = "[REDACTED:unaligned]";
+    assert_eq!(
+        whole_text(|| r.redact_for_display(mark)),
+        r.redact_for_display(mark)
+    );
+}
+
+#[test]
+fn consecutive_sinks_keep_the_scope() {
+    let split = format!("ghp_{}[1;31m{}", "K7".repeat(4), "q9".repeat(14));
+    whole_text(|| {
+        for _ in 0..2 {
+            assert_eq!(scrub_one_line(&split), "[REDACTED:unaligned]");
+        }
+    });
+    assert_eq!(scrub_one_line(&split), split);
 }
 
 #[test]
@@ -36,13 +56,7 @@ fn scope_restores_after_panic_and_is_inert_in_a_subagent() {
         assert_eq!(whole_text(|| scrub_one_line(&split)), split);
         return;
     }
-    let panic = std::panic::catch_unwind(|| {
-        whole_text(|| {
-            assert_eq!(scrub_one_line(&split), "[REDACTED:github-token]");
-            panic!("unwind the scope");
-        })
-    })
-    .unwrap_err();
+    let panic = std::panic::catch_unwind(|| whole_text(|| panic!("unwind the scope"))).unwrap_err();
     assert_eq!(panic.downcast_ref::<&str>(), Some(&"unwind the scope"));
     assert_eq!(scrub_one_line(&split), split);
     let child = std::process::Command::new(std::env::current_exe().unwrap())

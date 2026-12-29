@@ -3004,10 +3004,10 @@ mod tests {
         )
         .is_empty());
         let rows = line(
-            r#"{"type":"message","text":"[REDACTED:github-token]"}"#,
+            r#"{"type":"message","text":"[REDACTED:unaligned]"}"#,
             &mut live,
         );
-        assert_eq!(plain(&rows).trim_end(), "[REDACTED:github-token]");
+        assert_eq!(plain(&rows).trim_end(), "[REDACTED:unaligned]");
     }
 
     /// The shapes belong to one tool each: another tool's result, or one with no known

@@ -64,7 +64,7 @@ they typed, can appear. Example (shortened):
 
 If ordinary redaction would still show a credential split by hidden characters, a top-level
 session can replace the final `message.text`, `tool_result.output`, or the paired error text
-with `[REDACTED:<label>]` (chela#601). A withheld tool result is plain text, not the tool's
+with `[REDACTED:unaligned]` (chela#601). A withheld tool result is plain text, not the tool's
 usual JSON. The final `message` supersedes its `message_delta` previews, which keep their
 ordinary redaction. The same rule applies to approval display text: a withheld action is
 refused, while a withheld reason shows a marker in `reason_display`.
