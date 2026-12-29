@@ -3,8 +3,9 @@
 //! held for the life of the process, so a crashed driver never leaves a stale lock.
 //! The std `File` opens close-on-exec, so a worker child never inherits it.
 //! The file also holds the batch's sandbox level (chela#652), so a resume keeps it: one preset
-//! name per line, appended before submission and removed on refusal only if both ledger reads
-//! succeed and the rows are unchanged.
+//! name per line, each stricter than the one before, written only by the lock's holder: appended
+//! before submission, removed on refusal only if both ledger reads succeed and the rows match.
+//! Uppercase ids use a case-safe path and also hold any legacy lock, read-only.
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -19,12 +20,44 @@ pub(crate) enum LockError {
     Io(String),
 }
 
-/// `<home>/orchestrate-locks/<16 hex of sha256(cwd)>-<batch id>.lock`.
+/// `<home>/orchestrate-locks/<16 hex of sha256(cwd)>-<batch id>.lock`, with
+/// uppercase ids replaced by `<lowercase id>+<16 hex of sha256(batch id)>`.
 pub(crate) fn lock_path(home: &Path, cwd: &str, batch_id: &str) -> PathBuf {
-    let digest = Sha256::digest(cwd.as_bytes());
-    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let hex = short_digest(cwd);
+    let name = if has_uppercase(batch_id) {
+        format!(
+            "{}+{}",
+            batch_id.to_ascii_lowercase(),
+            short_digest(batch_id)
+        )
+    } else {
+        batch_id.to_owned()
+    };
     home.join("orchestrate-locks")
-        .join(format!("{hex}-{batch_id}.lock"))
+        .join(format!("{hex}-{name}.lock"))
+}
+
+fn short_digest(text: &str) -> String {
+    Sha256::digest(text.as_bytes())[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn has_uppercase(batch_id: &str) -> bool {
+    batch_id.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+fn legacy_path(path: &Path, cwd: &str, batch_id: &str) -> Option<PathBuf> {
+    has_uppercase(batch_id).then(|| {
+        let hex = short_digest(cwd);
+        path.with_file_name(format!("{hex}-{batch_id}.lock"))
+    })
+}
+
+pub(crate) struct BatchLock {
+    pub(crate) current: File,
+    pub(crate) legacy: Option<File>,
 }
 
 /// Most bytes a level record may hold: it only ever gets stricter, so three short lines.
@@ -65,10 +98,10 @@ fn parse_record(bytes: &[u8]) -> Result<Option<SandboxPreset>, &'static str> {
 }
 
 /// The level recorded in an open lock file; leaves the position at the end of the record.
-pub(crate) fn read_level(file: &mut File) -> Result<Option<SandboxPreset>, String> {
-    let mut bytes = Vec::new();
+fn read_level(file: &mut File) -> Result<Option<SandboxPreset>, String> {
     file.rewind()
         .map_err(|e| format!("seek the batch's sandbox record: {e}"))?;
+    let mut bytes = Vec::new();
     // One byte over the cap is enough to refuse.
     let read = file.take(RECORD_MAX + 1).read_to_end(&mut bytes);
     read.map_err(|e| format!("read the batch's sandbox record: {e}"))?;
@@ -78,41 +111,70 @@ pub(crate) fn read_level(file: &mut File) -> Result<Option<SandboxPreset>, Strin
     parse_record(&bytes).map_err(Into::into)
 }
 
-/// [`read_level`] without the lock, for a driver that has not taken it yet.
+fn open_existing(path: &Path) -> io::Result<Option<File>> {
+    match open(path, false) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn read_optional(file: &mut Option<File>) -> Result<Option<SandboxPreset>, String> {
+    file.as_mut().map_or(Ok(None), read_level)
+}
+
+/// Read both records without the locks, before the driver configures its sandbox.
 pub(crate) fn peek_level(
     home: &Path,
     cwd: &str,
     batch_id: &str,
 ) -> Result<Option<SandboxPreset>, String> {
-    match open(&lock_path(home, cwd, batch_id), false) {
-        Ok(mut file) => read_level(&mut file),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("open the batch's sandbox record: {e}")),
-    }
+    let path = lock_path(home, cwd, batch_id);
+    let peek = |path: &Path| {
+        let mut file =
+            open_existing(path).map_err(|e| format!("open the batch's sandbox record: {e}"))?;
+        read_optional(&mut file)
+    };
+    let legacy = legacy_path(&path, cwd, batch_id);
+    Ok(strictest(
+        peek(&path)?,
+        legacy.as_deref().map_or(Ok(None), peek)?,
+    ))
 }
 
-/// Make `level` the least a later run of this batch gets. Return the old length if
-/// a line was appended, so it can be removed without rewriting the older levels.
-pub(crate) fn record_level(
-    file: &mut File,
-    level: Option<SandboxPreset>,
-) -> Result<Option<u64>, String> {
-    let recorded = read_level(file)?;
-    if strictest(recorded, level) == recorded {
-        return Ok(None);
+impl BatchLock {
+    pub(crate) fn read_level(&mut self) -> Result<Option<SandboxPreset>, String> {
+        Ok(strictest(
+            read_level(&mut self.current)?,
+            read_optional(&mut self.legacy)?,
+        ))
     }
-    let len = file
-        .stream_position()
-        .map_err(|e| format!("locate the batch's sandbox record: {e}"))?;
-    let line = format!("{}\n", level.map_or("", SandboxPreset::as_str));
-    file.write_all(line.as_bytes())
-        .and_then(|()| file.sync_all())
+
+    /// Add a stricter level to the current record only. Return the old length if a line was
+    /// appended, so it can be removed without rewriting the older levels.
+    pub(crate) fn record_level(
+        &mut self,
+        level: Option<SandboxPreset>,
+    ) -> Result<Option<u64>, String> {
+        let recorded = read_level(&mut self.current)?;
+        if strictest(recorded, level) == recorded {
+            return Ok(None);
+        }
+        let len = (self.current)
+            .stream_position()
+            .map_err(|e| format!("locate the batch's sandbox record: {e}"))?;
+        let line = format!("{}\n", level.map_or("", SandboxPreset::as_str));
+        (self
+            .current
+            .write_all(line.as_bytes())
+            .and_then(|()| self.current.sync_all()))
         .map_err(|e| format!("write the batch's sandbox record: {e}"))?;
-    Ok(Some(len))
-}
+        Ok(Some(len))
+    }
 
-pub(crate) fn restore_record(file: &File, len: u64) -> io::Result<()> {
-    file.set_len(len).and_then(|()| file.sync_all())
+    pub(crate) fn restore_record(&self, len: u64) -> io::Result<()> {
+        (self.current.set_len(len)).and_then(|()| self.current.sync_all())
+    }
 }
 
 fn open(path: &Path, create: bool) -> io::Result<File> {
@@ -136,16 +198,30 @@ fn io_err(step: &str, e: &io::Error) -> LockError {
     LockError::Io(format!("{step}: {e}"))
 }
 
-/// Take the lock without waiting. The returned file must live as long as the driver.
+/// Take both locks without waiting. Keep this handle alive as long as the driver.
 pub(crate) fn acquire(
     home: &Path,
     cwd: &str,
     batch_id: &str,
-) -> Result<(File, PathBuf), LockError> {
+) -> Result<(BatchLock, PathBuf), LockError> {
     let path = lock_path(home, cwd, batch_id);
     let dir = path.parent().unwrap_or(home);
     create_dir(dir).map_err(|e| io_err("create the lock directory", &e))?;
-    let file = open(&path, true).map_err(|e| io_err("open the lock file", &e))?;
+    let legacy = if let Some(old) = legacy_path(&path, cwd, batch_id) {
+        let file = open_existing(&old).map_err(|e| io_err("open the legacy lock file", &e))?;
+        if let Some(file) = &file {
+            try_lock(file, &old)?;
+        }
+        file
+    } else {
+        None
+    };
+    let current = open(&path, true).map_err(|e| io_err("open the lock file", &e))?;
+    try_lock(&current, &path)?;
+    Ok((BatchLock { current, legacy }, path))
+}
+
+fn try_lock(file: &File, path: &Path) -> Result<(), LockError> {
     let regular = file
         .metadata()
         .map_err(|e| io_err("stat the lock file", &e))?
@@ -154,8 +230,8 @@ pub(crate) fn acquire(
         return Err(LockError::Io("the lock path is not a regular file".into()));
     }
     match file.try_lock() {
-        Ok(()) => Ok((file, path)),
-        Err(std::fs::TryLockError::WouldBlock) => Err(LockError::Busy(path)),
+        Ok(()) => Ok(()),
+        Err(std::fs::TryLockError::WouldBlock) => Err(LockError::Busy(path.into())),
         Err(std::fs::TryLockError::Error(e)) => Err(io_err("lock the lock file", &e)),
     }
 }
@@ -226,13 +302,74 @@ mod tests {
     }
 
     #[test]
+    fn case_variants_can_hold_distinct_current_records() {
+        let home = tempfile::tempdir().unwrap();
+        // Start uppercase first, before a lowercase file can alias the legacy path.
+        let (mut upper, upper_path) = acquire(home.path(), "/w", "Ab").unwrap();
+        let (mut lower, lower_path) = acquire(home.path(), "/w", "ab").unwrap();
+        assert_ne!(
+            upper_path.to_str().unwrap().to_ascii_lowercase(),
+            lower_path.to_str().unwrap().to_ascii_lowercase()
+        );
+        assert_eq!(
+            upper_path.file_name().unwrap(),
+            "d1bb8ca354673cd5-ab+025b5573cb68f3af.lock"
+        );
+        upper.record_level(RO).unwrap();
+        lower.record_level(WW).unwrap();
+        assert_eq!(upper.read_level().unwrap(), RO);
+        assert_eq!(lower.read_level().unwrap(), WW);
+    }
+
+    fn old_uppercase_path(home: &Path) -> PathBuf {
+        let path = home
+            .join("orchestrate-locks")
+            .join("d1bb8ca354673cd5-Ab.lock");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        path
+    }
+
+    #[test]
+    fn legacy_record_is_joined_but_not_written() {
+        let home = tempfile::tempdir().unwrap();
+        let old = old_uppercase_path(home.path());
+        std::fs::write(&old, "read-only\n").unwrap();
+        let (mut lock, current) = acquire(home.path(), "/w", "Ab").unwrap();
+        lock.record_level(WW).unwrap();
+        assert_eq!(peek_level(home.path(), "/w", "Ab").unwrap(), RO);
+        assert_eq!(lock.read_level().unwrap(), RO);
+        assert_eq!(
+            std::fs::read_to_string(&current).unwrap(),
+            "workspace-write\n"
+        );
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "read-only\n");
+    }
+
+    #[test]
+    fn legacy_lock_is_checked_and_held() {
+        let home = tempfile::tempdir().unwrap();
+        let old = old_uppercase_path(home.path());
+        let other = open(&old, true).unwrap();
+        other.try_lock().unwrap();
+        assert!(matches!(acquire(home.path(), "/w", "Ab"), Err(LockError::Busy(p)) if p == old));
+        other.unlock().unwrap();
+        let (lock, _) = acquire(home.path(), "/w", "Ab").unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(lock);
+        other.try_lock().unwrap();
+    }
+
+    #[test]
     fn a_recorded_level_only_gets_stricter() {
         let home = tempfile::tempdir().unwrap();
         let peek = || peek_level(home.path(), "/w", "rel").unwrap();
         assert_eq!(peek(), None, "no file");
         for (level, after) in [(None, None), (FULL, FULL), (RO, RO), (WW, RO), (None, RO)] {
             let (mut file, _) = acquire(home.path(), "/w", "rel").unwrap();
-            record_level(&mut file, level).unwrap();
+            file.record_level(level).unwrap();
             assert_eq!(peek(), after, "{level:?}");
         }
         assert_eq!(peek_level(home.path(), "/w", "other").unwrap(), None);
@@ -255,7 +392,7 @@ mod tests {
         let (mut file, path) = acquire(home.path(), "/w", "rel").unwrap();
         // Valid lines, but more than a record can hold.
         std::fs::write(&path, "read-only\n".repeat(26)).unwrap();
-        assert!(read_level(&mut file).unwrap_err().contains("too long"));
+        assert!(file.read_level().unwrap_err().contains("too long"));
     }
 
     #[test]
