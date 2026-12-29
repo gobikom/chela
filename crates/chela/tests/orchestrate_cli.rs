@@ -3800,7 +3800,7 @@ fn failed_done() -> String {
 }
 
 /// The ways a worker can end its turn after the refusal.
-fn endings() -> [(&'static str, String); 6] {
+fn endings() -> [(&'static str, String); 5] {
     let done = serde_json::json!({"summary":"fixture complete"});
     [
         ("done", tool_calls_sse(&[("done", done)])),
@@ -3810,7 +3810,6 @@ fn endings() -> [(&'static str, String); 6] {
         ),
         ("failed done", failed_done()),
         ("text", text_sse("The push was refused, so I stopped here.")),
-        ("empty", text_sse("")),
         ("blank", text_sse(" \n")),
     ]
 }
@@ -3857,7 +3856,7 @@ fn orchestrate_held_task_waits_however_the_worker_ends() {
         assert_eq!(runs(&sb), 1, "{ending}: {out}{err}");
         // The approval is spent, so nothing waits: a failed end is the failure it always was.
         let (want, status) = match ending {
-            "empty" | "blank" | "failed done" | "done without words" => (1, TaskStatus::Failed),
+            "blank" | "failed done" | "done without words" => (1, TaskStatus::Failed),
             _ => (0, TaskStatus::Done),
         };
         assert_eq!(code, want, "{ending}: {out}{err}");
@@ -3867,13 +3866,13 @@ fn orchestrate_held_task_waits_however_the_worker_ends() {
 }
 
 /// chela#652: the same for an `agent/` model, whose turn never ends in `done`: its external
-/// program (a local stand-in here) asks for the command and stops with text, or with none.
+/// program (a local stand-in here) fails on an empty answer, even after calling `done`.
 #[test]
-fn orchestrate_held_agent_model_waits_however_it_ends() {
+fn orchestrate_held_agent_model_requires_a_normal_end() {
     let push = "./git push local-fixture topic";
     for (command, done, said, want) in [
         (push, "", "stopped", 7),
-        (push, "", "", 7),
+        (push, "", "", 1),
         (push, "", " ", 7),
         (
             push,
@@ -3881,7 +3880,14 @@ fn orchestrate_held_agent_model_waits_however_it_ends() {
             "gave up",
             7,
         ),
-        (push, r#"{"summary":"gave up","success":false}"#, "", 7),
+        (push, r#"{"summary":"gave up","success":false}"#, "", 1),
+        (push, r#"{"summary":"finished"}"#, "", 1),
+        (
+            "printf x > plain.txt",
+            r#"{"summary":"gave up","success":false}"#,
+            "gave up",
+            0,
+        ),
         ("printf x > plain.txt", "", "", 1),
     ] {
         let (sb, _) = held_fixture();
@@ -3921,13 +3927,24 @@ done
         .finish(Instant::now() + Duration::from_secs(60));
         let answer = fs::read_to_string(sb.path("answer")).unwrap();
         let refused = answer.contains("irreversible_requires_human");
-        assert_eq!(refused, want == 7, "{answer}");
+        assert_eq!(refused, command == push, "{answer}");
         assert_eq!(code, want, "{command} {said:?}: {out}{err}");
-        let result = sb.rows().remove(0).result_json.unwrap_or_default();
+        let task = sb.rows().remove(0);
+        match want {
+            1 => {
+                assert_eq!(task.status, TaskStatus::Failed);
+                assert_eq!(task.reason.as_deref(), Some("turn_failed"));
+            }
+            7 => assert_eq!(task.status, TaskStatus::Blocked),
+            _ => assert_eq!(task.status, TaskStatus::Done),
+        }
+        let result = task.result_json.unwrap_or_default();
         let told = said.trim().is_empty() || result.contains(said);
         assert!(told, "{said:?}: {result}");
-        // chela#651: a held `agent/` stop does not report `stopped`.
-        assert!(!result.contains(r#""status":"stopped""#), "{result}");
+        if want == 7 {
+            // chela#651: a held `agent/` stop does not report `stopped`.
+            assert!(!result.contains(r#""status":"stopped""#), "{result}");
+        }
         assert_eq!(runs(&sb), 0);
     }
 }
@@ -3975,7 +3992,28 @@ fn orchestrate_task_that_fails_for_another_reason_still_fails() {
     }
 }
 
-/// chela#652: a text or empty ending makes no new wait loop. A denied request fails the task
+#[test]
+fn orchestrate_no_content_fails_even_with_a_waiting_request() {
+    for (label, answer) in [
+        ("empty answer", text_sse("")),
+        ("connection cut", String::new()),
+        (
+            "length limit",
+            text_sse("").replace(r#""finish_reason":"stop""#, r#""finish_reason":"length""#),
+        ),
+    ] {
+        let (sb, calls) = held_fixture();
+        let ((code, out, err), bodies) = run_calls_then(&sb, &calls, answer, &[]);
+        assert!(tool_result(&bodies, "bash").contains("irreversible_requires_human"));
+        let task = sb.rows().remove(0);
+        assert_eq!(code, 1, "{label}: {out}{err}");
+        assert_eq!(task.status, TaskStatus::Failed, "{label}");
+        assert_eq!(task.reason.as_deref(), Some("turn_failed"), "{label}");
+        assert_eq!(runs(&sb), 0, "{label}");
+    }
+}
+
+/// chela#652: a held ending makes no new wait loop. A denied request fails the task
 /// without another turn, a spent approval starts nothing again, and the block limit holds.
 #[test]
 fn orchestrate_held_task_does_not_loop() {
@@ -4185,6 +4223,23 @@ fn orchestrate_sandbox_survives_a_resume() {
             "{err}"
         );
         assert_eq!(err.contains("does not loosen it"), looser, "{err}");
+    }
+}
+
+#[test]
+fn orchestrate_sandbox_keeps_the_stricter_config_level_on_resume() {
+    for (flag, want) in [
+        (&["--sandbox", "workspace-write"][..], NOTHING),
+        (&[][..], EVERYWHERE),
+    ] {
+        let (sb, calls) = held_fixture();
+        config_preset(&sb, "read-only");
+        hold_and_approve(&sb, &calls, flag);
+        fs::remove_file(sb.path("chela-home/config.json")).unwrap();
+        let ((code, out, err), bodies) = run_calls(&sb, &level_calls(&sb), &[]);
+        assert_eq!(code, 0, "{flag:?}: {out}{err}");
+        assert!(!bodies.is_empty(), "{flag:?}: worker did not rerun");
+        assert_eq!(made(&sb), want, "{flag:?}: {err}");
     }
 }
 

@@ -328,6 +328,7 @@ pub(crate) trait LoopHooks {
         _: &str,
         _: &SecretRedactor,
         _: &mut dyn Write,
+        _: Option<SandboxPreset>,
     ) -> Result<(), SupervisorExit> {
         Ok(())
     }
@@ -354,7 +355,7 @@ struct MailHook {
 
 #[rustfmt::skip] // compact: chela crate LOC budget
 impl LoopHooks for MailHook {
-    fn before_loop(&mut self, writer: &mut rusqlite::Connection, cwd: &str, _: &str, r: &SecretRedactor, err: &mut dyn Write) -> Result<(), SupervisorExit> {
+    fn before_loop(&mut self, writer: &mut rusqlite::Connection, cwd: &str, _: &str, r: &SecretRedactor, err: &mut dyn Write, _: Option<SandboxPreset>) -> Result<(), SupervisorExit> {
         self.bridge.check(writer, cwd).map_err(|e| terminate(err, r, ExitCode::PolicyBlock, format!("chela supervisor: {e}")))?;
         // The writer's own path, so status reads and mail use the database that holds the ledger.
         let path = writer.path().filter(|p| !p.is_empty()).map_or_else(SessionStore::default_path, PathBuf::from);
@@ -413,7 +414,7 @@ pub(crate) fn run_hooked(mut options: SupervisorCliOptions, hooks: &mut dyn Loop
         for warning in warnings { let _ = writeln!(redactor_note, "{warning}"); }
         return run_exec_claude(&options, &cwd, config, &redactor, &redactor_note, &mut err, default_model, label, hooks);
     }
-    let (ctx, store) = match crate::supervisor_subagent_context(std::path::Path::new(&cwd), &redactor, options.sandbox) {
+    let (ctx, store, sandbox) = match crate::supervisor_subagent_context(std::path::Path::new(&cwd), &redactor, options.sandbox) {
         Ok(pair) => pair,
         Err(error) => return terminate(&mut err, &redactor, ExitCode::TaskFailed, format!("chela supervisor: {error}")),
     };
@@ -421,7 +422,7 @@ pub(crate) fn run_hooked(mut options: SupervisorCliOptions, hooks: &mut dyn Loop
         Ok(conn) => conn,
         Err(error) => return terminate(&mut err, &redactor, ExitCode::TaskFailed, format!("chela supervisor: cannot open the task ledger: {error}")),
     };
-    if let Err(exit) = hooks.before_loop(&mut conn, &cwd, &label, &redactor, &mut err) { return exit; }
+    if let Err(exit) = hooks.before_loop(&mut conn, &cwd, &label, &redactor, &mut err, sandbox) { return exit; }
     let ctx = Arc::new(ctx);
     let extra = match crate::supervisor_pool::extra_conns(&store, options.parallel) {
         Ok(extra) => extra,
@@ -664,7 +665,7 @@ fn run_exec_claude(
             )
         }
     };
-    if let Err(exit) = hooks.before_loop(&mut conn, cwd, &label, redactor, err) {
+    if let Err(exit) = hooks.before_loop(&mut conn, cwd, &label, redactor, err, options.sandbox) {
         return exit;
     }
     let extra = match crate::supervisor_pool::extra_conns(&store, options.parallel) {
@@ -1278,7 +1279,7 @@ mod tests {
                 redactor: None,
             };
             let mut err = Vec::new();
-            hook.before_loop(&mut db, &cwd, "w", &no_secrets(), &mut err)
+            hook.before_loop(&mut db, &cwd, "w", &no_secrets(), &mut err, None)
                 .unwrap();
             for (n, text) in texts.iter().enumerate() {
                 let args = ["run", "--mail-to", text].map(String::from);

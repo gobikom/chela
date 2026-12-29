@@ -5135,13 +5135,13 @@ fn base_policy_chain(
 /// chela#43 P4-w: the `chela supervisor run` context, built from the config-resolved
 /// defaults of a plain `chela -p` (no flags) through the shared startup resolution and
 /// [`build_subagent_context`]. Returns the context and the `SessionStore::default_path()`
-/// store whose ledger the supervisor drives.
+/// store whose ledger the supervisor drives, plus the resolved sandbox level to keep (if asked).
 #[rustfmt::skip] // compact: chela crate LOC budget
 fn supervisor_subagent_context(
     cwd: &std::path::Path,
     secret_redactor: &chela_context::redactor::SecretRedactor,
     asked: Option<SandboxPreset>,
-) -> Result<(chela_tools::subagent::SubagentContext, SessionStore), String> {
+) -> Result<(chela_tools::subagent::SubagentContext, SessionStore, Option<SandboxPreset>), String> {
     let mut options = supervisor_default_options();
     let config = chela_kernel::ChelaConfig::load().map_err(|error| format!("config: {error}"))?;
     let startup = resolve_startup_policy(options.policy);
@@ -5170,7 +5170,7 @@ fn supervisor_subagent_context(
     let background = Arc::new(chela_tools::subagent::Background::with_limits(max, queue));
     let (parent_agent_id, _) = chela_kernel::agent_config();
     let ctx = build_subagent_context(&options, &config, &allowed, policy_choice, &confinement, legacy, &sandbox_gh, &sandbox_tmux, approval_tools, Some(&store), subagent_budget.as_ref(), std::env::current_exe(), model, parent_agent_id, agent_registry, &emitter, None, secret_redactor, None, background, None).map_err(|error| error.to_string())?;
-    Ok((ctx, store))
+    Ok((ctx, store, options.sandbox_preset))
 }
 
 /// chela#652: the check a chat makes at startup, before a batch with a sandbox level records or
@@ -8512,19 +8512,13 @@ fn error_result(
     cost: chela_context::worker_result::CostSummary,
     start: std::time::Instant,
     prompt: &str,
-    held: Vec<chela_context::worker_result::IrreversibleRequest>,
 ) -> Option<ExitCode> {
     use chela_context::worker_result::{NewResult, WorkerResult};
     let Ok(cwd) = current_cwd_string().map_err(|line| chela_transport::feprintln!("{line}")) else {
         return Some(ExitCode::Internal);
     };
-    let status = if held.is_empty() {
-        chela_context::WorkerStatus::Error
-    } else {
-        chela_context::WorkerStatus::Blocked
-    };
-    let mut r = WorkerResult::new_capped(NewResult {
-        status,
+    let r = WorkerResult::new_capped(NewResult {
+        status: chela_context::WorkerStatus::Error,
         exit_reason,
         exit_code: code.code(),
         summary,
@@ -8536,7 +8530,6 @@ fn error_result(
         prompt,
         cwd: &cwd,
     });
-    r.irreversible_requests = held;
     write_result_or_fail(&r, rp)
 }
 
@@ -8882,7 +8875,6 @@ fn run_one_shot_with_lifetime(
                     zero,
                     start,
                     &prompt_for_result,
-                    Vec::new(),
                 ) {
                     return c;
                 }
@@ -8970,7 +8962,6 @@ fn run_one_shot_with_lifetime(
                     zero,
                     start,
                     &prompt_for_result,
-                    Vec::new(),
                 )
             })
             .unwrap_or(code)
@@ -9449,15 +9440,10 @@ fn run_one_shot_with_lifetime(
                 (code, status_for(summary.ended), stop_reason, code.code())
             };
 
-            let requests = requests_waiting(&mut runtime);
+            let requests = runtime.take_irreversible_requests();
             let held = is_held(summary.ended, !requests.is_empty());
-            // A failed `done` that is held is not a failure; an undelivered result still is.
-            let (returned_code, result_exit_code) = if held && returned_code == ExitCode::TaskFailed
-            {
-                (ExitCode::Blocked, ExitCode::Blocked.code())
-            } else {
-                (returned_code, result_exit_code)
-            };
+            let (returned_code, result_exit_code) =
+                held_exit(held, returned_code, result_exit_code);
 
             let (task_usage, task_cost) = usage_ledger.end_task();
             // chela#880: the worker result reports the same task pair the log closes with.
@@ -9550,7 +9536,7 @@ fn run_one_shot_with_lifetime(
                     // A parent refuses an empty summary before the ledger supervisor sees the
                     // requests. This line is for people; the supervisor reads the requests.
                     if result.summary.trim().is_empty() {
-                        result.summary = HELD_WITHOUT_ANSWER.to_string();
+                        result.summary = "stopped with a command waiting for approval".to_string();
                     }
                 }
                 result.chain_depth = chain_depth;
@@ -9582,18 +9568,6 @@ fn run_one_shot_with_lifetime(
         }
         Err(error) => {
             let (code, error_code) = exit_outcome_for_turn_error(&error);
-            // chela#652: a supervised child that ends with an empty answer while requests wait
-            // for a person is held, not failed. Only the irreversible gate fills the list.
-            let held = if ended_with_empty_answer(&error) {
-                requests_waiting(&mut runtime)
-            } else {
-                Vec::new()
-            };
-            let code = if held.is_empty() {
-                code
-            } else {
-                ExitCode::Blocked
-            };
             // chela#758: a failed turn's responses were still billed, so its turn_end (from
             // fail_aware) carries them and closes before the task and process ends.
             let returned = fail_aware(
@@ -9645,7 +9619,6 @@ fn run_one_shot_with_lifetime(
                     worker_cost,
                     process_start_for_result,
                     &prompt_for_result,
-                    held,
                 ) {
                     return c;
                 }
@@ -12654,28 +12627,13 @@ fn exit_outcome_for_turn_error(error: &chela_kernel::RuntimeError) -> (ExitCode,
     }
 }
 
-/// chela#652: the summary of a held worker that wrote no text of its own.
-const HELD_WITHOUT_ANSWER: &str = "stopped without an answer; a command waits for approval";
-
-/// chela#652: the commands of this run that still wait for a person, the one source of "held".
-/// Only the irreversible gate of a supervised child fills the list. A command that spent its
-/// approval is not on it, and a denied task never starts a run.
-fn requests_waiting<C, T>(
-    runtime: &mut ConversationRuntime<C, T>,
-) -> Vec<chela_context::worker_result::IrreversibleRequest>
-where
-    C: chela_kernel::ApiClient,
-    T: chela_kernel::ToolExecutor + chela_kernel::SkillPreparer,
-{
-    runtime.take_irreversible_requests()
-}
-
-/// chela#652: whether the turn ended because the model's last answer held nothing. The text is
-/// the one `build_assistant_message` in chela-kernel's conversation.rs makes; that error has no
-/// kind of its own yet. The whole text must match, so a provider's or a worker's message that
-/// only holds these words does not.
-fn ended_with_empty_answer(error: &chela_kernel::RuntimeError) -> bool {
-    error.kind() == "internal" && error.to_string() == "assistant stream produced no content"
+/// A failed `done` that is held is not a failure; an undelivered result still is.
+fn held_exit(held: bool, code: ExitCode, result_code: i32) -> (ExitCode, i32) {
+    if held && code == ExitCode::TaskFailed {
+        (ExitCode::Blocked, ExitCode::Blocked.code())
+    } else {
+        (code, result_code)
+    }
 }
 
 /// chela#1299: the structured class a turn-failure `error` event carries — the exit-outcome
@@ -13815,7 +13773,7 @@ mod tests {
         let _home = EnvVarGuard::set("HOME", dir.path());
         let _chela_home = EnvVarGuard::set("CHELA_HOME", &dir.path().join(".chela"));
         let redactor = chela_context::redactor::SecretRedactor::new(&Default::default());
-        let (ctx, _) = super::supervisor_subagent_context(dir.path(), &redactor, None).unwrap();
+        let (ctx, _, _) = super::supervisor_subagent_context(dir.path(), &redactor, None).unwrap();
         let rendered = ctx.ceiling.admit(&Request::default()).unwrap().render();
         for key in [TASK_STATE_ROOT_ENV, PING_REPLY_ROOT_ENV] {
             assert!(
@@ -25804,22 +25762,12 @@ truncated-stream gap"
         assert!(err.unwrap_err().contains("requires -p"));
     }
 
-    /// chela#652: only the kernel's own whole error text is an empty ending; the real text is
-    /// pinned end to end by `orchestrate_held_task_waits_however_the_worker_ends`.
     #[test]
-    fn only_the_whole_kernel_error_is_an_empty_ending() {
-        let text = "assistant stream produced no content";
-        assert!(super::ended_with_empty_answer(&RuntimeError::new(text)));
-        for error in [
-            RuntimeError::new(format!("provider said: {text}")),
-            RuntimeError::new(format!("{text}: retry later")),
-            RuntimeError::new("assistant stream ended without a message stop event"),
-            RuntimeError::transient(text),
-            RuntimeError::auth(text),
-            RuntimeError::of_known_kind(text, "model_unavailable"),
-        ] {
-            assert!(!super::ended_with_empty_answer(&error), "{error}");
-        }
+    fn p94_held_worker_with_undelivered_result_keeps_internal_failure() {
+        assert_eq!(
+            super::held_exit(true, ExitCode::Internal, ExitCode::Internal.code()),
+            (ExitCode::Internal, ExitCode::Internal.code())
+        );
     }
 
     /// chela#651, chela#652: every ending the worker chose is held when requests wait; a run cut
@@ -25923,7 +25871,6 @@ truncated-stream gap"
             zero.clone(),
             start,
             "p",
-            Vec::new(),
         );
         assert_eq!(wrote, None);
         let v = read();
@@ -25944,8 +25891,7 @@ truncated-stream gap"
                 0,
                 zero,
                 start,
-                "p",
-                Vec::new(),
+                "p"
             ),
             None
         );
@@ -25964,8 +25910,7 @@ truncated-stream gap"
                 0,
                 chela_context::worker_result::CostSummary::ZERO,
                 start,
-                "p",
-                Vec::new(),
+                "p"
             ),
             Some(ExitCode::Internal)
         );

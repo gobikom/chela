@@ -807,8 +807,6 @@ fn asked_level(
 
 struct Observer {
     batch: Batch,
-    /// chela#652: the level the workers were built with, recorded before the first row.
-    sandbox: Option<SandboxPreset>,
     max_parallel: u8,
     path: PathBuf,
     cwd: String,
@@ -832,6 +830,7 @@ impl LoopHooks for Observer {
         label: &str,
         r: &SecretRedactor,
         err: &mut dyn Write,
+        sandbox: Option<SandboxPreset>,
     ) -> Result<(), SupervisorExit> {
         let id = &self.batch.batch_id;
         let scope = Scope { cwd, id };
@@ -862,12 +861,12 @@ impl LoopHooks for Observer {
             // Read again under the lock: another run may have asked for more since.
             let recorded = batch_lock::read_level(lock)
                 .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
-            if batch_lock::strictest(self.sandbox, recorded) != self.sandbox {
+            if batch_lock::strictest(sandbox, recorded) != sandbox {
                 let msg = "another run asked for a stricter sandbox level; run this again";
                 return Err(diagnostic(err, r, ExitCode::TaskFailed, msg));
             }
-            if recorded != self.sandbox {
-                batch_lock::record_level(lock, self.sandbox)
+            if recorded != sandbox {
+                batch_lock::record_level(lock, sandbox)
                     .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
             }
         }
@@ -1321,7 +1320,6 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
                 batch,
                 max_parallel,
                 path,
-                sandbox,
                 cwd: String::new(),
                 quiet,
                 db: None,
@@ -1476,7 +1474,6 @@ mod tests {
                 failures: 0,
                 report: None,
                 lock: None,
-                sandbox: None,
                 bridge: None,
             }
         }
@@ -1486,7 +1483,7 @@ mod tests {
             let mut err = Vec::new();
             let r = observer.redactor.clone();
             observer
-                .before_loop(&mut writer, &self.cwd, "in-process", &r, &mut err)
+                .before_loop(&mut writer, &self.cwd, "in-process", &r, &mut err, None)
                 .unwrap();
             let opts = SupervisorCliOptions::for_batch("batch", WorkerChoice::InProcess, None);
             let cfg = SupervisorConfig {
@@ -1817,10 +1814,10 @@ mod tests {
         let fx = Fixture::new();
         let start = |sandbox| {
             let mut observer = fx.observer();
-            observer.sandbox = sandbox;
             let r = observer.redactor.clone();
             let mut err = Vec::new();
-            let exit = observer.before_loop(&mut fx.db(), &fx.cwd, "in-process", &r, &mut err);
+            let exit =
+                observer.before_loop(&mut fx.db(), &fx.cwd, "in-process", &r, &mut err, sandbox);
             (exit, String::from_utf8(err).unwrap())
         };
         let rows = || -> i64 {

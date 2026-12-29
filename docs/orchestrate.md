@@ -40,12 +40,12 @@ are not refused, and symlinks deeper inside a settings folder are not checked. A
 
 **Sandbox level of the jobs.** `--sandbox read-only|workspace-write|danger-full-access` (with
 `--batch` or `--issues`) runs every job of the batch at that level, the presets of a chat's
-`--sandbox`. It never loosens: when `sandbox.preset` in `config.json` is stricter, the config's
-level holds and a line on stderr says so. The batch keeps its level: a rerun or resume needs no
-flag, a stricter flag tightens it from then on, and a looser one changes nothing (a line says
-so). The level is recorded in the batch's lock file under `orchestrate-locks/`, so deleting that
-file forgets it; a record that cannot be read refuses the run. When the sandbox cannot start,
-the batch does not start: exit `1`, before intake, with the reason in fixed words. It needs the
+`--sandbox`. The strictest of the flag, the level the batch already kept, and `sandbox.preset`
+in `config.json` is in force. A rerun or resume needs no flag, a stricter level tightens the
+record from then on, and a looser one changes nothing. If only the config sets a level, nothing
+is recorded. Deleting or emptying the batch's lock file under `orchestrate-locks/` forgets the
+level; an unreadable record refuses the run. A chela without this feature ignores the kept level.
+If the sandbox cannot start, the batch exits `1` before intake, with the reason in fixed words. It needs the
 in-process worker: `exec-claude` and named workers are refused, also for a batch that already
 has a confining level. Without the flag and without a recorded level nothing changes. A client asks
 `chela doctor --json` and reads `orchestrate_sandbox`.
@@ -109,10 +109,11 @@ work. Batch exit codes, in order of precedence where conditions overlap:
 | `1` | Settled with a stuck, failed, or cancelled task and no gate wait. |
 | `0` | All tasks done. |
 
-A job that asked for an irreversible command waits here however its worker ends the turn: with
-`done` (also with `success: false`), with text or with an empty answer. The worker's summary is
-in the result that `chela tasks show ID` prints. A job that fails without a waiting request, or
-through a provider error, still fails.
+A job that asked for an irreversible command waits if its worker ends normally with `done`
+(also with `success: false`) or with text (even whitespace). The worker's summary is in the
+result that `chela tasks show ID` prints. An empty answer or a provider error still fails the
+job. With no waiting request, `done` with `success: false` fails for a direct model; an `agent/`
+task still ends `done`.
 
 For a gate wait, review with `chela tasks show ID`, then follow the report's applicable
 hint: `chela tasks approve ID` (add `--repeat` when requested) or
