@@ -3233,7 +3233,7 @@ NN state='bogus'";
             "[DELEGATE-DONE] task=t1 pr=7",
         ),
         (
-            "chela-kernel/src/compact.rs",
+            "chela-context/src/compaction.rs",
             "Compaction ran without a summary",
             "[Compaction ran without a summary. Earlier messages may",
         ),
@@ -3286,6 +3286,7 @@ NN state='bogus'";
         }
         let mut files: Vec<&str> = RENDERED.iter().map(|r| r.0).collect();
         files.dedup();
+        files.push("chela-kernel/src/compact.rs");
         for file in files
             .into_iter()
             .filter(|f| !f.ends_with("conversation.rs"))
