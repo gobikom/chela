@@ -52,7 +52,6 @@ usage: chela-tui [OPTIONS] [<chela options>]
   --plain              exec `chela --interactive` with the remaining arguments (no TUI);
                        the same happens when stdin or stdout is not a terminal
   --answer-approvals   answer chela's approval requests on this screen (Linux, macOS). In this mode
-                       /steer is off, and
                        commands run with --sandbox workspace-write unless you chose a sandbox or a policy
   --sara-am on|off     display-only U+0E33 -> U+0E4D U+0E32 (default on; Terminal.app fix)
   <chela options>      anything else goes to chela unchanged (for example --model X); -- also works.
@@ -96,8 +95,8 @@ const APPROVALS_BOXED: &str = "Otherwise restart with --policy allow-all.";
 
 /// The rows after the keys with `--answer-approvals` (chela#471).
 const WIRED_ROWS: &[&str] = &[
-    "commands (the others, and alt+enter, are off with --answer-approvals):",
-    "  /model <name>   /stop   /help   /exit   /quit   and skills",
+    "commands (the others are off with --answer-approvals):",
+    "  /model <name>   /steer <text>   /stop   /help   /exit   /quit   and skills",
     "approvals and plans:",
     "  answer on the card: y allow, a allow for the session, e edit, n or d deny",
 ];
@@ -131,16 +130,15 @@ fn help_rows(boxed: bool, wired: Option<&[String]>, width: u16) -> Vec<String> {
             } else {
                 row.to_string()
             };
-            // The channel has no queue strip and no steer.
-            let bare = wired && (row.contains("queue") || row.contains("steers"));
+            // The channel has no queue strip.
+            let bare = wired && row.contains("queue");
             let row = row.split(" (").next().filter(|_| bare).unwrap_or(&row);
-            let row = row.replace("shift/alt", if wired { "shift" } else { "shift/alt" });
             // A row with a key column hangs under its text; one without hangs under its own indent.
             let lead = row.len() - row.trim_start().len();
             let gap = row.trim_start().find("  ").map(|i| lead + i);
             let hang = gap.map_or(lead, |i| i + row[i..].len() - row[i..].trim_start().len());
             let hang = if hang <= 27 { hang } else { lead };
-            wrap::wrap_words(&row, usize::from(width), hang)
+            wrap::wrap_words(row, usize::from(width), hang)
         })
         .collect()
 }
@@ -1852,9 +1850,17 @@ fn send_line(app: &mut App, stdin: Option<&mut dyn Write>, line: &str) -> bool {
         // #1076 M2: one buffer, newline included, so a failed write never leaves a
         // line without its end for the next line to join.
         Some(w) => match match &mut app.wire {
-            Some(wire) => wire::frame_for(line, &app.live.skills, announced(&app.live))
-                .and_then(|frame| wire.send(w, frame))
-                .map(|_| ()),
+            Some(wire) => {
+                wire::frame_for(line, &app.live.skills, announced(&app.live)).and_then(|frame| {
+                    let steer = frame["type"] == "steer";
+                    let id = wire.send(w, frame)?;
+                    if steer {
+                        let text = line.trim().trim_start_matches("/steer");
+                        app.live.steers.push((id, queue::preview(text)));
+                    }
+                    Ok(())
+                })
+            }
             None => w
                 .write_all(format!("{}\n", line.replace('\n', " ")).as_bytes())
                 .and_then(|()| w.flush()),
@@ -1989,10 +1995,6 @@ fn cancel(app: &mut App, stdin: Option<&mut dyn Write>) {
 /// as a typed `/steer`; a multi-line draft is kept and refused with a note.
 fn steer(app: &mut App, stdin: Option<&mut dyn Write>) {
     if app.input.is_empty() {
-        return;
-    }
-    if app.wire.is_some() {
-        send_line(app, stdin, "/steer"); // refused there, with the reason; the draft stays
         return;
     }
     if app.input.view().0.len() > 1 {
@@ -2287,7 +2289,6 @@ fn draw(f: &mut Frame, app: &mut App) {
             .chain(tail)
             .collect()
     };
-    hints.retain(|(hint, _)| app.wire.is_none() || *hint != "alt+enter steer");
     // #468 r1: idle, it stays at 80 columns (newline and /help go first); busy, steer outlasts it.
     hints.insert(
         hints.len() - 1,
@@ -11886,7 +11887,7 @@ mod wire_tests {
     fn a_refused_command_does_not_stay_in_the_box() {
         let _g = events::display_test_lock();
         let (mut app, mut out) = wired();
-        for line in ["/status", " /Status ", "/steer"] {
+        for line in ["/status", " /Status "] {
             type_line(&mut app, line, &mut out);
             assert_eq!(app.input.text(), "", "{line}");
         }
@@ -11897,7 +11898,7 @@ mod wire_tests {
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0].1["text"], "hello");
         // What the user can still use or mend stays: a draft, a command with text, `/model`.
-        for line in ["/steer go left", "/model", "/exit now"] {
+        for line in ["/steer", "/model", "/exit now"] {
             app.input = Default::default();
             type_line(&mut app, line, &mut out);
             assert_eq!(app.input.text(), line);
@@ -12287,17 +12288,15 @@ mod wire_tests {
                 app.wire = None;
             }
             let foot = approval_card_tests::row_containing(&mut app, 160, "/help");
-            assert_eq!(foot.contains("alt+enter steer"), !on, "{foot}");
+            assert!(foot.contains("alt+enter steer"), "{foot}");
             type_line(&mut app, "/help", &mut out);
             let rows = text(&app);
             assert_eq!(rows.contains("/orchestrate"), !on, "{rows}");
-            for word in ["queue", "steer", "shift/alt"] {
-                assert_eq!(rows.contains(word), !on, "{word}: {rows}");
-            }
+            assert_eq!(rows.contains("queue"), !on, "{rows}");
             for key in [
                 "  enter                send",
-                "shift",
-                "ctrl+j  newline",
+                "shift/alt+enter, ctrl+j  newline (alt+enter steers",
+                "/steer <text>",
                 "cancel the running turn",
             ] {
                 assert!(rows.contains(key), "{key}: {rows}");
@@ -12311,7 +12310,10 @@ mod wire_tests {
             assert_eq!(listed[0].note, note);
             let listed: Vec<_> = listed.iter().map(|item| &*item.name).collect();
             if on {
-                assert_eq!(listed, ["model", "stop", "exit", "quit", "help", "deploy"]);
+                assert_eq!(
+                    listed,
+                    ["model", "steer", "stop", "exit", "quit", "help", "deploy"]
+                );
             } else {
                 assert_eq!(listed.len(), slash::COMMANDS.len() + 1);
             }
@@ -12360,7 +12362,7 @@ mod wire_tests {
         assert!(text(&app).contains("/compact is not available"));
         let listed = app.slash.open("/", &[], taken(&app.wire, &app.live));
         assert_eq!(listed[0].note, "switch or list models");
-        assert_eq!(listed.len(), names.len() + 4);
+        assert_eq!(listed.len(), names.len() + 5);
         assert_eq!(frames(&out).len(), 3);
         // A chela that restarts without them: refused here again.
         feed(&mut app, json!({"type": "process_start"}));
@@ -12623,7 +12625,7 @@ mod wire_tests {
         let long = "x".repeat(70_000);
         for (line, why) in [
             ("/status", "/status is not available while approvals are answered here; restart without --answer-approvals"),
-            ("/steer left", "/steer is not available"),
+            ("/steer", "/steer needs text"),
             (&long, "too long"),
         ] {
             app.pending.clear();
@@ -12643,9 +12645,6 @@ mod wire_tests {
             assert!(text(&app).contains("chela is still starting"), "{line}");
             assert_eq!(app.input.take(), line);
         }
-        app.pending.clear();
-        type_line(&mut app, "/steer", &mut out);
-        assert!(text(&app).contains("/steer is not available") && app.input.is_empty());
         type_line(&mut app, "/help", &mut out);
         assert!(text(&app).contains("it may take more commands once"));
         app.live.started = true;
@@ -12654,11 +12653,52 @@ mod wire_tests {
         type_line(&mut app, &long, &mut out);
         assert_eq!(app.input.take(), long);
         app.pending.clear();
-        app.input.insert("left");
+        app.input.insert("a\nb");
         key(&mut app, KeyCode::Enter, KeyModifiers::ALT, &mut out);
-        assert!(text(&app).contains("/steer is not available"));
-        assert_eq!(app.input.text(), "left");
+        assert!(text(&app).contains("steer is one line"));
+        assert_eq!(app.input.text(), "a\nb");
         assert!(frames(&out).is_empty());
+    }
+
+    /// chela#609: `/steer` and alt+enter send a frame, and a steer the turn did not get is told.
+    #[test]
+    fn a_steer_is_a_frame_and_what_became_of_it_is_shown() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = wired();
+        feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+        type_line(&mut app, "/steer go left", &mut out);
+        app.input.insert("then right");
+        key(&mut app, KeyCode::Enter, KeyModifiers::ALT, &mut out);
+        assert!(app.input.is_empty() && text(&app).contains("steer: then right"));
+        let texts = ["go left", "then right"];
+        let sent = texts.map(|text| (FrameKind::Steer, json!(text)));
+        let got = frames(&out)
+            .into_iter()
+            .map(|(k, f)| (k, f["text"].clone()));
+        assert_eq!(got.collect::<Vec<_>>(), sent);
+
+        let taken = |n: u64| json!({"type": "input_taken", "input_seq": n, "source": "steer", "kind": "turn", "waiting": 0});
+        let prompt = |n: u64| json!({"type": "input_received", "input_seq": n, "disposition": "steer_as_prompt", "waiting": 1});
+        for (event, row) in [
+            (taken(1), "the turn ended first"),
+            (prompt(2), "no turn is running"),
+        ] {
+            (app.live.busy, app.pending) = (false, vec![]);
+            feed(&mut app, event);
+            assert!(app.live.busy && text(&app).contains(row), "{}", text(&app));
+        }
+        for (reason, row) in [
+            ("not_delivered", "steer dropped (not_delivered): then right"),
+            ("malformed", "an older chela has no /steer): then right"),
+        ] {
+            app.pending.clear();
+            feed(&mut app, rejected("t2", reason));
+            assert!(text(&app).contains(row), "{}", text(&app));
+        }
+        // An event about a frame that was no steer of this session changes nothing.
+        (app.live.busy, app.pending) = (false, vec![]);
+        feed(&mut app, taken(9));
+        assert!(!app.live.busy && app.pending.is_empty());
     }
 
     /// A line that starts no turn never leaves the session busy.
