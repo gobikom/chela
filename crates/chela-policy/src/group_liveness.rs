@@ -313,6 +313,15 @@ mod tests {
         assert_eq!(members_all_exited(i32::MAX), None);
     }
 
+    /// What the kernel and the member list answer now, for a failure message (chela#667).
+    fn seen(pgid: i32) -> String {
+        // SAFETY: signal 0 on this test's own group.
+        let errno = (unsafe { libc::kill(-pgid, 0) } != 0)
+            .then(|| io::Error::last_os_error().raw_os_error());
+        let lists = [members_all_exited(pgid), members_all_exited(pgid)];
+        format!("group {pgid}: kill errno {errno:?}, members_all_exited {lists:?}")
+    }
+
     /// The real member list shows an unreaped zombie, so a zombie-only group is still proven
     /// exited now that an empty list is not.
     #[test]
@@ -322,8 +331,13 @@ mod tests {
         let running = members_all_exited(pgid);
         exit_unreaped(&mut child);
         let zombie = members_all_exited(pgid);
+        let at_zombie = seen(pgid);
         child.wait().unwrap();
-        assert_eq!((running, zombie), (Some(false), Some(true)));
+        assert_eq!(
+            (running, zombie),
+            (Some(false), Some(true)),
+            "while unreaped: {at_zombie}"
+        );
     }
 
     #[test]
@@ -401,14 +415,24 @@ mod tests {
     fn real_group_is_gone_once_only_a_zombie_is_left() {
         let mut child = spawn_reader(0);
         let pgid = child.id() as i32;
-        assert_eq!(group_state(pgid), GroupState::Live);
+        assert_eq!(group_state(pgid), GroupState::Live, "{}", seen(pgid));
         exit_unreaped(&mut child);
         // SAFETY: signal 0 on this test's own group.
         let found = unsafe { libc::kill(-pgid, 0) } == 0;
-        assert_eq!(found, KILL_FINDS_ZOMBIES);
-        assert_eq!(group_state(pgid), GroupState::Gone);
+        assert_eq!(found, KILL_FINDS_ZOMBIES, "{}", seen(pgid));
+        assert_eq!(
+            group_state(pgid),
+            GroupState::Gone,
+            "zombie: {}",
+            seen(pgid)
+        );
         child.wait().unwrap();
-        assert_eq!(group_state(pgid), GroupState::Gone);
+        assert_eq!(
+            group_state(pgid),
+            GroupState::Gone,
+            "reaped: {}",
+            seen(pgid)
+        );
     }
 
     /// Linux non-reaping PID 1, played by this test process: the leader is reaped, a member
@@ -420,11 +444,26 @@ mod tests {
         let pgid = leader.id() as i32;
         let mut member = spawn_reader(pgid);
         exit_unreaped(&mut member);
-        assert_eq!(group_state(pgid), GroupState::Live, "the leader still runs");
+        assert_eq!(
+            group_state(pgid),
+            GroupState::Live,
+            "the leader still runs: {}",
+            seen(pgid)
+        );
         exit_unreaped(&mut leader);
         leader.wait().unwrap();
-        assert_eq!(group_state(pgid), GroupState::Gone);
+        assert_eq!(
+            group_state(pgid),
+            GroupState::Gone,
+            "zombie member: {}",
+            seen(pgid)
+        );
         member.wait().unwrap();
-        assert_eq!(group_state(pgid), GroupState::Gone);
+        assert_eq!(
+            group_state(pgid),
+            GroupState::Gone,
+            "reaped: {}",
+            seen(pgid)
+        );
     }
 }
