@@ -2065,8 +2065,9 @@ fn send_input(app: &mut App, stdin: Option<&mut dyn Write>, line: &str, typed: b
                     let id = wire.send(w, frame)?;
                     let seq = wire.last_number();
                     // Steers and controls keep their submit-time rows.
-                    let immediate = !framed_work || text.is_some();
-                    if (framed_work || model) && (app.live.input_events || !app.live.started) {
+                    let queued = framed_work || model;
+                    let immediate = !queued || text.is_some();
+                    if queued && (app.live.input_events || !app.live.started) {
                         let echoed =
                             immediate || !app.live.input_events && app.awaiting_start.is_none();
                         app.queue
@@ -13301,6 +13302,36 @@ mod wire_tests {
             json!({"type": "error", "code": "attachment_refused"}),
         );
         assert!(!app.live.busy);
+    }
+
+    #[test]
+    fn framed_queue_model_is_shown_once_when_it_runs() {
+        for end in ["taken", "result only", "rejected", "quit"] {
+            let (mut app, mut out) = starting();
+            queue_start(&mut app);
+            for line in ["work", "/model opus"] {
+                type_line(&mut app, line, &mut out);
+            }
+            feed(&mut app, received(1, 1));
+            feed(&mut app, received(2, 2));
+            assert!(!text(&app).contains("/model opus"), "{end}: still waits");
+            feed(&mut app, taken(1, "turn", 1));
+            let result = json!({"type": "model_switch_result", "id": "t2", "code": "switched"});
+            match end {
+                "taken" => {
+                    feed(&mut app, taken(2, "command", 0));
+                    feed(&mut app, result);
+                }
+                "result only" => feed(&mut app, result),
+                "rejected" => feed(&mut app, rejected("t2", "not_delivered")),
+                _ => app.pending.extend(app.queue.closed("quit", false)),
+            }
+            let rows = text(&app);
+            let ran = matches!(end, "taken" | "result only");
+            assert_eq!(rows.matches("/model opus").count(), 1, "{end}: {rows}");
+            assert_eq!(rows.contains("❯ /model opus"), ran, "{end}: {rows}");
+            assert!(rows.contains("❯ work"));
+        }
     }
 
     #[test]

@@ -279,12 +279,9 @@ impl InputQueue {
                 }
             }
             InputFact::ModelDone(seq) => {
-                if self
-                    .frames
-                    .get(&seq)
-                    .is_some_and(|line| line.state == Model)
-                {
-                    self.frames.remove(&seq);
+                // Its receipts can be lost, then this is the first news of it.
+                if let Some(line) = self.frames.remove(&seq).filter(|line| !line.echoed) {
+                    echo(&mut rows, &line.text);
                 }
             }
             InputFact::TurnBoundary => self.frames.retain(|_, line| line.state != Leftover),
