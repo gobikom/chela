@@ -69,7 +69,7 @@ compacts instead of declining on every step.
 - Only direct-API providers measure a ratio. The agent-SDK subprocess path does not (the
   provider counts a different request there); it keeps whatever was last measured.
 
-`/steer <text>` typed while a turn runs is injected into that turn as ONE user
+In the plain chat, `/steer <text>` typed while a turn runs is injected into that turn as ONE user
 message at its next step boundary (chela#839) — the model sees a mid-turn
 redirect, not a new task. While idle it runs as an ordinary prompt; a steer
 that arrives after the turn's last step runs as the next prompt, ahead of
