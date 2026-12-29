@@ -990,6 +990,14 @@ mod bash_notice {
     /// A provider whose first answer asks for one `bash` call of `command`; once a tool result
     /// came back it answers with text.
     fn bash_provider(command: String) -> String {
+        serve(move |body| {
+            let asked = (!body.contains(r#""type":"tool_result""#)).then_some(command.as_str());
+            reply(asked)
+        })
+    }
+
+    /// A provider that answers each whole request with the SSE stream `answer` gives for it.
+    fn serve(answer: impl Fn(&str) -> String + Send + 'static) -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1017,10 +1025,9 @@ mod bash_notice {
                     }
                 };
                 let Some(body) = body else { continue };
-                let asked = (!body.contains(r#""type":"tool_result""#)).then_some(command.as_str());
                 let head =
                     "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close";
-                let _ = write!(stream, "{head}\r\n\r\n{}", reply(asked));
+                let _ = write!(stream, "{head}\r\n\r\n{}", answer(&body));
             }
         });
         url
@@ -1172,6 +1179,245 @@ mod bash_notice {
         assert_eq!(found.len(), 1, "{events:#?}");
         assert_eq!(found[0]["message"], format!("{OFF} {TURN_ON}"));
         s.assert_no_secret(&out);
+    }
+
+    // ---- chela#545: a chat that runs unconfined says so at start-up ----
+
+    const UNCONFINED: &str = "this chat has no sandbox: commands (bash) run without asking and \
+                              without a sandbox.";
+
+    /// The whole line, as this host must print it.
+    fn unconfined_line() -> String {
+        let cwd = std::env::current_dir().unwrap();
+        let ww = Some(chela_kernel::config::SandboxPreset::WorkspaceWrite);
+        if chela_tools::bash::preset_sandbox_status(&cwd, ww).filesystem_active {
+            format!("{UNCONFINED} To turn the sandbox on, start with --sandbox workspace-write.")
+        } else {
+            format!("{UNCONFINED} No sandbox can start here, so --sandbox workspace-write would refuse commands.")
+        }
+    }
+
+    /// A chela-tui child (`marker`) of a user with only another provider's key.
+    fn other_key(s: &Sandbox, args: &[&str], provider: &str) -> Command {
+        let mut cmd = s.command(args, false);
+        cmd.env("CHELA_MODEL", "gpt-4o")
+            .env("OPENAI_API_KEY", &s.key)
+            .env("OPENAI_BASE_URL", provider)
+            .env("CHELA_AUTH_BACKOFF_SECS", "0,0,0")
+            .env(MARKER, "1");
+        cmd
+    }
+
+    fn unconfined(events: &[serde_json::Value]) -> Vec<&serde_json::Value> {
+        let is_notice = |e: &&serde_json::Value| e["code"] == "commands_unconfined";
+        events.iter().filter(is_notice).collect()
+    }
+
+    /// One start-up line, on the routes of the sandbox default notice: a non-fatal event, and in
+    /// text mode one stderr line.
+    #[test]
+    fn a_chat_that_runs_unconfined_says_so_once() {
+        let s = Sandbox::new();
+        let out = other_key(&s, &CHAT_JSON, "http://127.0.0.1:9")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let events = events(&out);
+        let found = unconfined(&events);
+        assert_eq!(found.len(), 1, "{events:#?}");
+        assert_eq!(found[0]["type"], "error");
+        assert_eq!(found[0]["fatal"], false);
+        assert_eq!(found[0]["message"], unconfined_line());
+        assert!(notices(&events).is_empty(), "{events:#?}");
+        assert!(start(&events).get("sandbox").is_none());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains(UNCONFINED), "{stderr}");
+        s.assert_no_secret(&out);
+
+        let out = other_key(&s, &CHAT_TEXT, "http://127.0.0.1:9")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let line = format!("chela: {}\n", unconfined_line());
+        assert_eq!(stderr.matches(&line).count(), 1, "{stderr}");
+        assert_eq!(stderr.matches(UNCONFINED).count(), 1, "{stderr}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(UNCONFINED));
+        s.assert_no_secret(&out);
+    }
+
+    /// Absent wherever it would not be true: a sandbox or policy the user set, a credential
+    /// (sandboxed or refused), a one-shot run, a session that is not a terminal chat, and
+    /// settings under which commands ask or are not offered.
+    #[test]
+    fn the_unconfined_line_is_absent_where_it_is_not_true() {
+        let s = Sandbox::new();
+        let quiet = |mut cmd: Command, what: &str| {
+            let out = cmd.output().unwrap();
+            let all = [&out.stdout[..], &out.stderr[..]].concat();
+            let all = String::from_utf8_lossy(&all);
+            assert!(!all.contains("commands_unconfined"), "{what}: {all}");
+            assert!(!all.contains(UNCONFINED), "{what}: {all}");
+            // The run got as far as a chat or a task: not a usage or sign-in refusal.
+            assert!(all.contains(r#""type":"process_start""#), "{what}: {all}");
+        };
+        let provider = refusing_provider();
+        let chat = || other_key(&s, &CHAT_JSON, &provider);
+        for flags in [
+            ["--sandbox", "workspace-write"],
+            ["--sandbox", "danger-full-access"],
+            ["--policy", "allow-all"],
+            ["--policy", "headless"],
+        ] {
+            let args = [&CHAT_JSON[..], &flags].concat();
+            quiet(other_key(&s, &args, &provider), &flags.join(" "));
+        }
+        let mut cmd = chat();
+        cmd.env("ANTHROPIC_API_KEY", &s.key);
+        quiet(cmd, "a credential");
+        let mut cmd = chat();
+        cmd.env_remove(MARKER);
+        quiet(cmd, "not a terminal chat");
+        let shot = ["-p", "hi", "--output-format", "stream-json"];
+        quiet(other_key(&s, &shot, &provider), "-p");
+        // No command tool is offered at all.
+        let mut cmd = chat();
+        cmd.env(chela_tools::NO_COMMANDS_ENV, "1");
+        quiet(cmd, "no command tools");
+        // Off Linux nothing confines a command without a preset, so the switch refuses it.
+        if !cfg!(target_os = "linux") {
+            let mut cmd = chat();
+            cmd.env("CHELA_REQUIRE_CONFINEMENT", "1");
+            quiet(cmd, "CHELA_REQUIRE_CONFINEMENT");
+        }
+        private(&s.path("home/.chela"));
+        for config in [
+            r#"{"sandbox":{"preset":"danger-full-access"}}"#,
+            r#"{"tool_tiers":{"bash":"require_approval"}}"#,
+        ] {
+            std::fs::write(s.path("home/.chela/config.json"), config).unwrap();
+            quiet(chat(), config);
+        }
+    }
+
+    /// One Chat Completions SSE reply: a `bash` call of `command` (`Some`), else the text `done`.
+    fn completion(command: Option<&str>) -> String {
+        let (delta, stop) = match command {
+            Some(command) => {
+                let arguments = serde_json::json!({ "command": command }).to_string();
+                let call = serde_json::json!({"index":0,"id":"call_1","type":"function",
+                    "function":{"name":"bash","arguments":arguments}});
+                (serde_json::json!({"tool_calls":[call]}), "tool_calls")
+            }
+            None => (serde_json::json!({"content":"done"}), "stop"),
+        };
+        let chunk = |delta, stop| {
+            let choice = serde_json::json!({"index":0,"delta":delta,"finish_reason":stop});
+            let chunk = serde_json::json!({"id":"c","object":"chat.completion.chunk",
+                "model":"mock","choices":[choice]});
+            format!("data: {chunk}\n\n")
+        };
+        let first = chunk(delta, serde_json::Value::Null);
+        let last = chunk(serde_json::json!({}), serde_json::json!(stop));
+        format!("{first}{last}data: [DONE]\n\n")
+    }
+
+    /// The line is true and its remedy works for such a user: without the option a command
+    /// writes outside the work folder; with it the same command is confined.
+    #[cfg(unix)]
+    #[test]
+    fn the_remedy_confines_a_chat_with_only_another_key() {
+        use std::io::Write;
+        let s = Sandbox::new();
+        let outside = s.path("home/escape.txt");
+        let command = format!("echo in > inside.txt; echo x > '{}'", outside.display());
+        let turn = |flags: &[&str]| {
+            let _ = std::fs::remove_file(&outside);
+            let _ = std::fs::remove_file(s.path("ws/inside.txt"));
+            let command = command.clone();
+            let provider = serve(move |body| {
+                let asked = (!body.contains(r#""role":"tool""#)).then_some(command.as_str());
+                completion(asked)
+            });
+            let mut cmd = other_key(&s, &[&CHAT_JSON[..], flags].concat(), &provider);
+            cmd.stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = cmd.spawn().unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(b"run the check\n/exit\n").unwrap();
+            drop(stdin);
+            child.wait_with_output().unwrap()
+        };
+        let out = turn(&[]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(outside.exists(), "the command did not run unasked: {out:?}");
+        let out = turn(&["--sandbox", "workspace-write"]);
+        let events = events_of(&out);
+        if start(&events)["confinement_active"] != true {
+            eprintln!("SKIP the_remedy_confines_a_chat_with_only_another_key: this host cannot confine bash");
+            assert!(!outside.exists(), "a refused sandbox ran unconfined");
+            return;
+        }
+        assert!(s.path("ws/inside.txt").exists(), "no write inside: {out:?}");
+        assert!(
+            !outside.exists(),
+            "bash wrote outside the work folder: {out:?}"
+        );
+        assert!(unconfined(&events).is_empty(), "{events:#?}");
+        s.assert_no_secret(&out);
+    }
+
+    /// The start-up question "would a command run unasked?" is not a command: a PreToolUse hook
+    /// is not run for it, and so cannot hide the line either, whether it logs or refuses.
+    #[cfg(unix)]
+    #[test]
+    fn the_unconfined_line_runs_no_hook() {
+        use std::io::Write;
+        for refuse in [true, false] {
+            let s = Sandbox::new();
+            let log = s.path("home/hook.log");
+            let exit = i32::from(refuse);
+            let script = format!(
+                "cat >/dev/null; echo ran >> '{}'; exit {exit}",
+                log.display()
+            );
+            private(&s.path("home/.chela"));
+            let hook = serde_json::json!({"tool": "*", "command": ["/bin/sh", "-c", script]});
+            let config = serde_json::json!({"hooks": {"PreToolUse": [hook]}}).to_string();
+            std::fs::write(s.path("home/.chela/config.json"), config).unwrap();
+            let mut cmd = other_key(&s, &CHAT_JSON, "http://127.0.0.1:9");
+            cmd.stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = cmd.spawn().unwrap();
+            child.stdin.take().unwrap().write_all(b"/exit\n").unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert_eq!(out.status.code(), Some(0), "{out:?}");
+            let events = events(&out);
+            assert_eq!(unconfined(&events).len(), 1, "refuse {refuse}: {events:#?}");
+            assert!(
+                !log.exists(),
+                "refuse {refuse}: the hook ran at start-up: {out:?}"
+            );
+        }
+    }
+
+    /// Where no sandbox can start (here: no directory for the start-up probe), the line does not
+    /// advise the option as a way to turn one on.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_unconfined_line_says_when_no_sandbox_can_start() {
+        let s = Sandbox::new();
+        let mut cmd = other_key(&s, &CHAT_JSON, "http://127.0.0.1:9");
+        cmd.env("TMPDIR", s.path("tmp/no-such-dir"));
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let events = events(&out);
+        let found = unconfined(&events);
+        assert_eq!(found.len(), 1, "{events:#?}");
+        let want = format!("{UNCONFINED} No sandbox can start here, so --sandbox workspace-write would refuse commands.");
+        assert_eq!(found[0]["message"], want);
     }
 }
 

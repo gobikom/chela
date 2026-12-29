@@ -24,6 +24,18 @@ thread_local! {
     static EXTRA_PASS: std::cell::RefCell<Vec<ExtraPass>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// chela#545: bytes the value readers of a credential key looked at, so that the
+    /// linear-time test of rule A counts work (per test thread).
+    static VALUE_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn value_read(bytes: usize) {
+    VALUE_READ.set(VALUE_READ.get() + bytes);
+}
+
 /// chela#512: a Square access token or OAuth secret, or a Docker personal access token. The
 /// formats are fixed-length (22, 43 and 27 bytes after the prefix); the minimums are 22, 22
 /// and 20. A match is at most that long, so a run that holds several costs one pass.
@@ -1130,6 +1142,8 @@ fn quoted_end(b: &[u8], i: usize) -> Option<usize> {
     let quote = *b.get(i + depth).filter(|c| matches!(c, b'"' | b'\''))?;
     let (mut j, mut run) = (i + depth + 1, 0);
     while let Some(&c) = b.get(j) {
+        #[cfg(test)]
+        value_read(1);
         match c {
             b'\r' | b'\n' => return Some(j),
             b'\\' => run += 1,
@@ -1403,6 +1417,8 @@ fn marker_run(text: &str, at: usize) -> usize {
 fn bare_param_end(b: &[u8], i: usize) -> usize {
     let mut j = i;
     while let Some(&c) = b.get(j) {
+        #[cfg(test)]
+        value_read(1);
         let list_end = c == b',' && {
             let name = b[j + 1..]
                 .iter()
@@ -1747,6 +1763,8 @@ fn group_close(b: &[u8], p: usize) -> Option<usize> {
     };
     let mut depth = 0usize;
     for (k, &c) in b[p..].iter().enumerate() {
+        #[cfg(test)]
+        value_read(1);
         match c {
             b'\r' | b'\n' => return None,
             _ if c == b[p] => depth += 1,
@@ -1761,13 +1779,16 @@ fn group_close(b: &[u8], p: usize) -> Option<usize> {
 /// [`group_close`], or for a group left open the run to the next blank or shell
 /// metacharacter (the value is then masked, so this only bounds it).
 fn group_end(b: &[u8], p: usize) -> usize {
-    group_close(b, p).unwrap_or_else(|| {
+    let end = group_close(b, p).unwrap_or_else(|| {
         p + 1
             + b[p + 1..]
                 .iter()
                 .take_while(|c| !c.is_ascii_whitespace() && !b";&|<>`".contains(c))
                 .count()
-    })
+    });
+    #[cfg(test)]
+    value_read(end - p);
+    end
 }
 
 /// chela#44 round 3: the whole value is ONE shell reference: `$NAME`, `${NAME}` (an upper-case
@@ -8196,8 +8217,10 @@ mod tests {
         );
     }
 
-    /// Rule A scrubs in linear time: many short `token=` values on one line, 16 KiB vs 128 KiB
-    /// under 16x, and a 1 MiB ceiling in the debug build (as B71's paths).
+    /// Check Rule A with many short `token=` values on one line. chela#545: count bytes
+    /// recorded by the instrumented value readers across both scrub calls at 2 KiB and
+    /// 16 KiB: 8x the input must cost under 16x the count. In release, also require both
+    /// scrub calls together to finish in under 3 seconds on 1 MiB per unit.
     #[test]
     fn a44_rule_a_scrubs_in_linear_time() {
         use std::time::Instant;
@@ -8238,23 +8261,20 @@ mod tests {
             "token=$(a) ",
             "token=\\\"é\"",
         ] {
-            let run = |n: usize| {
+            let read = |n: usize| {
                 let text = unit.repeat(n / unit.len());
-                let t0 = Instant::now();
+                VALUE_READ.set(0);
                 let _ = pattern_scrub(&text);
                 let _ = scrub_one_line(&text);
-                t0.elapsed()
+                VALUE_READ.get()
             };
-            // 8x the size under 16x (a quadratic is 64x): 2 KiB vs 16 KiB in debug keeps the run
-            // short (review A round 3b M3), 16 KiB vs 128 KiB in release.
-            let small = if cfg!(debug_assertions) {
-                2 << 10
-            } else {
-                16 << 10
-            };
-            if let Err(f) = scales_linearly(run, small, small * 8, 16) {
-                panic!("{unit:?}: {f:?}");
-            }
+            let (small, big) = (read(2 << 10), read(16 << 10));
+            // At least a byte for each unit: the readers ran and are counted.
+            assert!(small >= (2 << 10) / unit.len(), "{unit:?}: {small}");
+            assert!(
+                big < small * 16,
+                "{unit:?}: {big} bytes read at 16 KiB against {small} at 2 KiB"
+            );
             // The 1 MiB ceiling is a release-gate check (debug is 10-100x slower).
             if !cfg!(debug_assertions) {
                 let text = unit.repeat((1 << 20) / unit.len());
