@@ -1248,12 +1248,16 @@ fn run_probe_if(supported: bool, mut command: Command, limit: Duration) -> Probe
         .stderr(Stdio::piped());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let spawn = match chela_policy::process_registry::begin_group_spawn() {
+        Ok(spawn) => spawn,
+        Err(e) => return ProbeResult::Inconclusive(e.to_string()),
+    };
     #[cfg(test)]
     PROBE_SPAWNS.with(|n| n.set(n.get() + 1));
     match command.spawn() {
         Ok(mut child) => {
-            // chela#1062: tracked for the exit sweep while the probe runs.
-            match chela_providers::process_group::track_std_child(&mut child) {
+            let tracked = chela_providers::process_group::track_std_child(&mut child, spawn);
+            match tracked {
                 Ok(_group) => wait_bounded(child, limit),
                 Err(error) => ProbeResult::Inconclusive(format!(
                     "filesystem confinement probe not started: {error}"
@@ -2131,6 +2135,7 @@ fn host_passthrough_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
 /// workspace is attacker-writable and the loader searches the cwd.
 pub(crate) fn host_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = base_command(program);
+    chela_policy::child_env::reset_signal_mask_on_exec(&mut command);
     command
         .env_clear()
         .envs(host_passthrough_env())
@@ -2628,6 +2633,42 @@ mod tests {
         );
         assert!(matches!(ran, ProbeResult::Supported), "{ran:?}");
         assert_eq!(super::PROBE_SPAWNS.with(std::cell::Cell::get), before + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_refuses_before_spawn_during_shutdown() {
+        use chela_policy::process_registry::sweep_for_exit;
+        const CHILD: &str = "CHELA_TEST_SHUTDOWN_PROBE";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sandbox::tests::probe_refuses_before_spawn_during_shutdown",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
+            return;
+        }
+        let (_, _gate) = sweep_for_exit(Duration::ZERO);
+        let source = include_str!("sandbox.rs");
+        let probe = source.split_once("\nfn run_probe_if(").unwrap().1;
+        assert!(
+            probe.find("begin_group_spawn()").unwrap() < probe.find("command.spawn()").unwrap()
+        );
+        let result = super::run_probe_if(
+            true,
+            std::process::Command::new("true"),
+            Duration::from_secs(1),
+        );
+        assert!(matches!(result, ProbeResult::Inconclusive(why) if why.contains("shutting down")));
+        assert_eq!(super::PROBE_SPAWNS.with(std::cell::Cell::get), 0);
     }
 
     /// A wedged probe (holds the pipes, sleeps forever, has a background child): inconclusive
@@ -5165,6 +5206,30 @@ mod tests {
         let mut command = super::host_command("/usr/bin/env");
         assert_eq!(command.get_current_dir(), Some(Path::new("/")));
         let out = command.output().expect("env");
+        // SAFETY: inspect only the forked child's mask after the host command's hook.
+        #[cfg(unix)]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            command.pre_exec(|| {
+                let mut set = std::mem::zeroed();
+                libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut set);
+                if libc::sigismember(&set, libc::SIGTERM) == 1 {
+                    libc::_exit(42);
+                }
+                Ok(())
+            });
+            let mut set = std::mem::zeroed();
+            let mut old = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old), 0);
+            let child = command.output();
+            libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+            assert!(
+                child.unwrap().status.success(),
+                "child inherited blocked SIGTERM"
+            );
+        }
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(!text.contains("CHELA_TEST_POISON_902"), "{text}");
         assert!(!text.contains("HOME="), "{text}");

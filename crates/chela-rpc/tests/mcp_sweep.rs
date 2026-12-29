@@ -264,9 +264,10 @@ async fn exit_sweep_between_spawn_and_registration_reaches_the_group() {
         // SAFETY: cleanup of this test's own server group only.
         unsafe { libc::kill(-pid, libc::SIGKILL) };
     }
-    assert!(
-        at_exit.contains(&libc::SIGTERM),
-        "the exit sweep returned before it signalled the new group {pid}: {at_exit:?}"
+    assert_eq!(
+        at_exit,
+        [libc::SIGKILL],
+        "registration must kill the group before the sweep returns: {pid}: {at_exit:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

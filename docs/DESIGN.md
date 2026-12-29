@@ -1230,7 +1230,9 @@ resume(session_id) -> session                           # reattach from SQLite s
     `max_retries` 0: by default, exhausting the retries is a hard error.
     A stop, session end, hard error, or exhausted context drops the leftovers;
     a duplicate check can skip the merged prompt. In either case every dropped id gets a second
-    `input_ack`, `rejected` with `not_delivered`. Missing, non-string, or blank `text`, and any
+    `input_ack`, `rejected` with `not_delivered`. A hard error takes the whole turn out of the
+    conversation, so this includes the steers which that turn had read: the model may have acted on
+    them, and sending one again may do it twice. Missing, non-string, or blank `text`, and any
     `skill`, `attachments`, or `steer_ids` key are `malformed`. A steer never answers an approval
     or runs as a slash command.
     **`--allow-set-model`** (framed interactive input only, else a usage error): accepts
@@ -1325,19 +1327,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     `input_spool_overflow`, `idle_timeout`, `signal`, `reader_dead`, `signal_thread_dead`,
     `startup_failed`, `delivery_failed`. The `--session-dir` spool (`<dir>/events.ndjson`)
     is then the authoritative sink and stdout is unused. **Interrupt** (P1a + P1a-int) ends
-    the turn `interrupted` and the session stays alive. Per operation class
-    (`chela-kernel/src/interrupt.rs` is the source of truth): the direct-API provider stream
-    is dropped at once (its request future is raced against a 100 ms token check, which
-    closes the connection; ≤ 6 s); the `agent/` subprocess provider and the bash tool are
-    torn down as a process group — SIGTERM, 5 s, SIGKILL, reaped (≤ 6 s); every other tool
-    (MCP stdio calls, file Read/Write/Edit, fetch, tmux/agent control) is NOT pre-empted —
-    `interrupt_pending {tool}` is emitted at once and the turn ends when the call returns
-    (MCP stays bounded by chela-rpc's request timeout; a blocked syscall has no bound).
-    `await_reply` is the one exception: also not pre-empted (no process group to tear
-    down), but its poll loop checks the same token and returns an `interrupted` result
-    within one ~100 ms poll tick instead of waiting out its timeout (default 300 s,
-    uncapped — chela#827 PR-C). A
-    second terminal signal exits the process at once with `128 + signal`. Tier 3 (chela-tui) remains
+    the turn `interrupted` and the session stays alive. See §7 for which operations it stops.
+    A second terminal signal exits the process at once with `128 + signal`. Tier 3 (chela-tui) remains
     an add-on client per §5, on P1b–P1d plumbing.
     With `chela-tui --answer-approvals` (chela#471, opt-in, Linux and macOS) it writes the framed input
     itself (`crates/chela-tui/src/wire.rs`): the `auth_init` line first, then one signed frame per
@@ -1431,12 +1422,19 @@ resume(session_id) -> session                           # reattach from SQLite s
     that may have accomplished nothing. Both distinctions are on the wire —
     `turn_end.stop_reason` and `turn_end.context_exhausted` — and neither is visible to a
     caller that only reads the exit code.
-- **Cancel/interrupt:** `interrupt` pre-empts the in-flight provider call and the bash
-  tool (process-group SIGTERM, 5 s grace, SIGKILL, reaped), reports a tool it cannot
-  pre-empt with `interrupt_pending {tool}` and waits for it, then emits `turn_end
-  {stop_reason: interrupted}`; the session stays alive (§7 framed sessions, chela#651) —
-  except `await_reply`, which cooperatively cancels via the same token and returns
-  `interrupted` within one poll tick rather than waiting out its timeout (chela#827 PR-C).
+- **Cancel/interrupt:** `interrupt` drops the in-flight direct API request on the next token
+  check (about 100 ms) and tears down `agent/` provider and bash groups with TERM, then KILL
+  after up to 5 s. It also stops sub-agents that observe the turn token, including background
+  sub-agents that see it before the next turn resets it. A stopped sub-agent sweeps its groups,
+  including monitors. Other tools finish before `turn_end {stop_reason: interrupted}`;
+  `interrupt_pending {tool}` reports the wait (MCP has a request timeout; a blocked syscall
+  has no bound). `await_reply` checks the token on each ~100 ms poll instead.
+- **One-shot signals:** TERM, INT, HUP and QUIT sweep tracked groups before exiting by the signal.
+  A process's own thread can still reap an unowned group leader while the sweep holds its group number.
+  A nested `chela -p` started by a command gets the same signal grace as the outer one-shot,
+  so a TERM-ignoring command inside it can outlive both.
+  In a one-shot run the `claude` CLI has no controlling terminal (`/dev/tty` does not open).
+- **Forced framed exit:** A second TERM still kills tracked groups immediately.
 - **Approval/policy events:** `approval_request` surfaces 3-tier classification
   (auto_allow / require_approval / forbidden) to the caller; pool can auto-answer per
   agent config or escalate to นุด.
