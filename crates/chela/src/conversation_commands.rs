@@ -208,6 +208,54 @@ mod tests {
     }
 
     #[test]
+    fn a_task_ends_with_the_outcome_that_the_archive_gets() {
+        struct Fails;
+        impl ApiClient for Fails {
+            fn stream(
+                &mut self,
+                _: chela_kernel::ApiRequest,
+            ) -> Result<chela_kernel::StreamOutcome, RuntimeError> {
+                Err(RuntimeError::of_known_kind("no", "turn_failed"))
+            }
+        }
+        let gone = RuntimeError::of_known_kind("too long", "turn_failed");
+        let gone = RuntimeError::context_exhausted_after_compaction(gone);
+        assert_eq!(error_task_outcome(&gone), TaskOutcome::Exhausted);
+
+        const DELEGATED: &str = "IMPLEMENT TASK (delegated by caller)\n\n\
+            Task ID:  t-1\nReply:    ~/.task-state/ping-reply/caller/t-1\n";
+        let (passed, pending) = (AcStatus::Passed, AcStatus::Pending);
+        for (prompt, callback, work, want) in [
+            (DELEGATED, passed, passed, Some(TaskOutcome::Done)),
+            (DELEGATED, passed, pending, Some(TaskOutcome::Replied)),
+            (DELEGATED, pending, passed, None),
+            // `/retry` restores a passed callback without the delegation.
+            ("go on", passed, passed, None),
+        ] {
+            let mut runtime = ConversationRuntime::new(
+                chela_context::Session::new(),
+                Fails,
+                chela_kernel::StaticToolExecutor::new(),
+                chela_kernel::PermissionPolicy::allow_all(),
+                vec!["system".to_string()],
+            );
+            runtime.run_turn(prompt).expect_err("the turn fails");
+            let mut task = TaskState::new("a");
+            task.acceptance_criteria = [("ac1", work), ("callback", callback)]
+                .map(|(id, status)| chela_kernel::AcceptanceCriterion {
+                    id: id.to_string(),
+                    description: String::new(),
+                    status,
+                })
+                .into();
+            runtime.restore_task_state(task);
+            assert_eq!(runtime.delegation_info().is_some(), prompt == DELEGATED);
+            let outcome = ended_task_outcome(TurnEnd::AssistantStopped, &runtime);
+            assert_eq!(outcome, want, "{callback:?} {work:?}");
+        }
+    }
+
+    #[test]
     fn each_compact_outcome_has_its_code_and_a_block_its_reason() {
         let mut report = ManualCompactReport {
             outcome: CompactionOutcome::NothingToSummarise,

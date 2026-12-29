@@ -4,10 +4,10 @@
 # its own. This belongs to the loop, the kernel, the reader and the client that hold that state.
 # The repository owner approved the chela-tui parity plan on 2026-12-28, with no line limit for that
 # plan. Measured with scripts/loc-gate.sh before and after this change:
-# chela 30693 to 30696, chela-kernel 23277 to 23280, chela-transport 12482 to 12489,
-# chela-tui 7387 to 7405, total 148181 to 148212.
+# chela 30694 to 30699, chela-kernel 23276 to 23279, chela-transport 12482 to 12489,
+# chela-tui 7387 to 7428, total 148181 to 148237.
 [budgets]
-chela = 3
+chela = 5
 chela-kernel = 3
 chela-transport = 7
-chela-tui = 18
+chela-tui = 41

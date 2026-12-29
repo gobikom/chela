@@ -1133,8 +1133,6 @@ fn run_framed_loop(
                 if retry {
                     match last_failed.prompt() {
                         Ok((payload, state)) => {
-                            // The plain chat did it when it archived the failed task.
-                            runtime.reset_task_budget();
                             if let Some(state) = state {
                                 runtime.restore_task_state(state);
                             }
@@ -1388,6 +1386,10 @@ fn run_framed_loop(
                     }
                     None => (ledger.prompt_with_shared(field("text")), None),
                 };
+                if retry {
+                    // The plain chat did it when it archived the failed task.
+                    runtime.reset_task_budget();
+                }
                 // chela#417: held, and written by the emitter right before this prompt's
                 // first `turn_start`, so a prompt the kernel never opens a turn for
                 // (duplicate, goal-load refusal, early failure) emits no `task_start`.

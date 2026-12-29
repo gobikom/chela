@@ -1254,6 +1254,94 @@ fn a_retry_resets_the_task_budget() {
     }
 }
 
+/// Each answer costs 3 dollars of the 5 a task may cost. A `/retry` that is refused for its skill
+/// or its attachment gives no budget; one that runs does, also when no goal was set.
+#[test]
+fn only_a_retry_that_runs_resets_the_task_budget() {
+    let skill = ".claude/skills/tidy/SKILL.md";
+    for (extra, file, refused) in [
+        (json!({"skill": "tidy"}), skill, "skill_unreadable"),
+        (
+            json!({"attachments": ["n.md"]}),
+            "n.md",
+            "attachment_refused",
+        ),
+        (json!({}), "", ""),
+    ] {
+        let sandbox = Sandbox::new();
+        let caps = r#"{"paid_budget_usd_per_period":1000,"task_budget_usd":5}"#;
+        std::fs::write(sandbox.path("chela-home/config.json"), caps).expect("config");
+        std::fs::create_dir_all(sandbox.path("ws/.claude/skills/tidy")).expect("skills");
+        let text = "---\nname: tidy\ndescription: tidies\n---\nTidy.";
+        std::fs::write(sandbox.path("ws").join(skill), text).expect("skill");
+        std::fs::write(sandbox.path("ws/n.md"), "notes").expect("notes");
+        let mock = Mock::start(|_, n| match n {
+            1 => Reply::out_of_credits(),
+            _ => {
+                let mut answer = Reply::text("ok");
+                let billed = "\"output_tokens\":120000";
+                answer.body = answer.body.replace("\"output_tokens\":2", billed);
+                answer.body = answer.body.replace("\"mock\"", "\"claude-opus-5\"");
+                answer
+            }
+        });
+        let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+        chat.say("one");
+        chat.wait_turns(1);
+        let mut prompt = json!({"type": "prompt", "text": "two"});
+        let fields = prompt.as_object_mut().expect("an object");
+        fields.extend(extra.as_object().expect("an object").clone());
+        chat.frame(prompt);
+        chat.wait_turns(2);
+        if !file.is_empty() {
+            std::fs::remove_file(sandbox.path("ws").join(file)).expect("remove");
+        }
+        chat.frame(command_frame("retry", ""));
+        if refused.is_empty() {
+            chat.wait_turns(3);
+            chat.say("three");
+            chat.wait_turns(4);
+            assert_eq!(mock.bodies().len(), 4, "{}", chat.report());
+        } else {
+            chat.wait_event("error", refused);
+            chat.say("three");
+            chat.wait_turns(3);
+            chat.say("four");
+            chat.wait_event("error", "task_budget_exhausted");
+            assert_eq!(mock.bodies().len(), 3, "{}", chat.report());
+        }
+        chat.finish();
+    }
+}
+
+/// A continued session is rebuilt from its messages: a goal from before is not there to retry,
+/// also when a prompt fails after it.
+#[test]
+fn a_continued_session_has_no_earlier_goal_to_retry() {
+    for kind in [Loop::Plain, Loop::Framed] {
+        let sandbox = Sandbox::new();
+        let mock = Mock::start(|_, n| match n {
+            0 => Reply::goal(),
+            2 => Reply::error("bad request"),
+            _ => Reply::text("ok"),
+        });
+        let mut chat = Chat::start(kind, &sandbox, &mock, &[]);
+        chat.say("start the task");
+        chat.wait_turns(1);
+        chat.finish();
+        let mut chat = Chat::start(kind, &sandbox, &mock, &["--continue"]);
+        chat.say("go on");
+        chat.wait_turns(1);
+        match kind {
+            Loop::Plain => chat.say("/retry"),
+            Loop::Framed => drop(chat.frame(command_frame("retry", ""))),
+        }
+        chat.wait_event("error", "no retryable failed task found");
+        assert_eq!(mock.bodies().len(), 3, "{}", chat.report());
+        chat.finish();
+    }
+}
+
 /// chela#673: the answers of an `agent/` model carry the names of the tools it used, and another
 /// model gets them as calls. `/compact` keeps that for the answers it keeps.
 #[test]

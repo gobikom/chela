@@ -85,6 +85,25 @@ impl Live {
                 return;
             }
         }
+        // What the other `/orchestrate` commands answer; the rest is about the oldest start.
+        let Some(said) = line.strip_prefix("[orchestrate] ") else {
+            return;
+        };
+        let started = said.starts_with("started batch ");
+        let other = [
+            "status ",
+            "usage: /orchestrate",
+            "sent SIGTERM to ",
+            "could not signal ",
+            "no running batch ",
+            "no batch was started ",
+        ];
+        let parts = [" is already stopping;", " state unknown ", "; log "];
+        if !started
+            && (other.iter().any(|o| said.starts_with(o)) || parts.iter().any(|p| said.contains(p)))
+        {
+            return;
+        }
         if let Some(asked) = self.batches.iter().position(|batch| batch == ASKED) {
             self.batches.remove(asked);
         }
@@ -1541,6 +1560,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             close_marks_partial(live, &v, "total_cost_usd", live.process_counted);
             (live.task_counted, live.process_counted) = ((0.0, 0), (0.0, 0));
             live.exit_code = v["exit_code"].as_i64();
+            live.batches.retain(|batch| batch != ASKED); // it answered every command it ran
             vec![vec![s(
                 format!("process end · exit {}", str_of(&v, "exit_code")),
                 dim(),
@@ -1762,6 +1782,56 @@ mod tests {
             .flat_map(|r| r.iter().map(|sp| sp.content.as_ref()))
             .collect::<Vec<_>>()
             .join("")
+    }
+
+    /// Only chela's answer to an `/orchestrate --batch …` takes one unanswered entry away.
+    #[test]
+    fn an_unanswered_orchestrate_ends_with_its_own_answer() {
+        for (said, left) in [
+            (
+                "[orchestrate] started batch b2 (pid 78): 1 task; log /l; x",
+                1,
+            ),
+            ("[orchestrate] cannot read c.json: no such file", 1),
+            (
+                "[orchestrate] batch b1 is already running in this session (pid 77)",
+                1,
+            ),
+            ("[orchestrate] batch b1 exited 0 (pid 77) - done", 2),
+            (
+                "[orchestrate] batch b1 (pid 77) is still running; stop it",
+                2,
+            ),
+            (
+                "[orchestrate] batch b1 state unknown (gone) (pid 77) - done",
+                2,
+            ),
+            (
+                "[orchestrate] batch b1 is already stopping; none was sent",
+                2,
+            ),
+            ("[orchestrate] sent SIGTERM to batch b1 (pid 77)", 2),
+            ("[orchestrate] could not signal batch b1", 2),
+            (
+                "[orchestrate] no running batch b9 was started by this session",
+                2,
+            ),
+            ("[orchestrate] no batch was started by this session", 2),
+            ("[orchestrate] b1 pid 77 running; log /l", 2),
+            ("[orchestrate] status b9: no such batch", 2),
+            ("[orchestrate] usage: /orchestrate --batch FILE", 2),
+            ("batch b1: 1 of 2 tasks done", 2),
+        ] {
+            let mut live = Live {
+                batches: [ASKED, "b1 (pid 77)", ASKED].map(String::from).into(),
+                ..Live::default()
+            };
+            live.batch_line(said);
+            let asked = |live: &Live| live.batches.iter().filter(|b| *b == ASKED).count();
+            assert_eq!(asked(&live), left, "{said}");
+            line(r#"{"type":"process_end","exit_code":0}"#, &mut live);
+            assert_eq!(asked(&live), 0, "{said}");
+        }
     }
 
     #[test]

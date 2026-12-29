@@ -21867,6 +21867,40 @@ INSTRUCTIONS:
             assert!(crate::conversation::WRITE_WARNED_THIS_TASK.with(std::cell::Cell::get));
         }
 
+        /// chela#609: a failed turn that changed a task which had ended leaves it as it was.
+        #[test]
+        fn a_failed_turn_leaves_an_ended_task_as_it_was() {
+            struct MarkThenFail(u32);
+            impl ApiClient for MarkThenFail {
+                fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                    self.0 += 1;
+                    if self.0 > 1 {
+                        return Err(RuntimeError::of_known_kind("no", "turn_failed"));
+                    }
+                    Ok(finished(vec![
+                        AssistantEvent::ToolUse {
+                            id: "t1".to_string(),
+                            name: UPDATE_TASK_AC_TOOL.to_string(),
+                            input: r#"{"id":"ac1","status":"passed"}"#.to_string(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ]))
+                }
+            }
+            let mut runtime = delegation_runtime(MarkThenFail(0), StaticToolExecutor::new());
+            let mut task = TaskState::new("a");
+            task.acceptance_criteria = vec![chela_context::AcceptanceCriterion {
+                id: "ac1".to_string(),
+                description: "done".to_string(),
+                status: AcStatus::Pending,
+            }];
+            runtime.restore_task_state(task);
+            runtime.end_task().expect("a live task");
+            let ended = runtime.task_state().cloned();
+            runtime.run_turn("go on").expect_err("the turn fails");
+            assert_eq!(runtime.task_state().cloned(), ended);
+        }
+
         /// Review R1: the turn-count nudge is ONCE PER TURN even when the
         /// provider batches several tool calls in one assistant message —
         /// previously every result past the threshold carried a duplicate.

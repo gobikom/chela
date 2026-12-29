@@ -1179,8 +1179,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     `no_turn_running`. A billing error is the plain REPL's `credits_exhausted` `error` event, then
     the reply with `failed` and no lines; after another provider error the oldest messages are
     dropped without a summary and the code is `ok`. `retry` becomes a prompt before any check of a
-    prompt runs, so it skips none, and resets the task budget as the end of a task does in the plain
-    REPL. A task ends where the plain REPL ends it and the same rule picks
+    prompt runs, so it skips none; once its skill and attachments are read it resets the task budget,
+    as the end of a task does in the plain REPL. A task ends where the plain REPL ends it and the same rule picks
     the task to resume, but this loop never archives one: the session keeps the state, marked as
     ended, and the model still sees it. Four things differ from the plain REPL. A prompt that
     billing refused with no goal open is sent again whole, also after a skipped duplicate or, with
