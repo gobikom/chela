@@ -3793,11 +3793,22 @@ fn held_fixture() -> (Sandbox, Vec<(&'static str, serde_json::Value)>) {
     (sb, vec![("bash", push)])
 }
 
+/// A worker that says it failed.
+fn failed_done() -> String {
+    let done = serde_json::json!({"summary":"gave up: push refused","success":false});
+    tool_calls_sse(&[("done", done)])
+}
+
 /// The ways a worker can end its turn after the refusal.
-fn endings() -> [(&'static str, String); 4] {
+fn endings() -> [(&'static str, String); 6] {
     let done = serde_json::json!({"summary":"fixture complete"});
     [
         ("done", tool_calls_sse(&[("done", done)])),
+        (
+            "done without words",
+            tool_calls_sse(&[("done", serde_json::json!({"summary":" "}))]),
+        ),
+        ("failed done", failed_done()),
         ("text", text_sse("The push was refused, so I stopped here.")),
         ("empty", text_sse("")),
         ("blank", text_sse(" \n")),
@@ -3834,14 +3845,19 @@ fn orchestrate_held_task_waits_however_the_worker_ends() {
             continue;
         }
         assert_eq!(runs(&sb), 0, "{ending}");
+        if ending == "failed done" {
+            // The person who decides sees what the worker said.
+            let result = task.result_json.unwrap_or_default();
+            assert!(result.contains("gave up: push refused"), "{result}");
+        }
         let id = task.id.to_string();
         let (code, _, err) = sb.run(&["tasks", "approve", &id]);
         assert_eq!(code, 0, "{ending}: {err}");
         let ((code, out, err), _) = run_calls_then(&sb, &calls, answer, &[]);
         assert_eq!(runs(&sb), 1, "{ending}: {out}{err}");
-        // The approval is spent, so nothing waits: an empty end is the failure it always was.
+        // The approval is spent, so nothing waits: a failed end is the failure it always was.
         let (want, status) = match ending {
-            "empty" | "blank" => (1, TaskStatus::Failed),
+            "empty" | "blank" | "failed done" | "done without words" => (1, TaskStatus::Failed),
             _ => (0, TaskStatus::Done),
         };
         assert_eq!(code, want, "{ending}: {out}{err}");
@@ -3854,11 +3870,19 @@ fn orchestrate_held_task_waits_however_the_worker_ends() {
 /// program (a local stand-in here) asks for the command and stops with text, or with none.
 #[test]
 fn orchestrate_held_agent_model_waits_however_it_ends() {
-    for (command, said, want) in [
-        ("./git push local-fixture topic", "stopped", 7),
-        ("./git push local-fixture topic", "", 7),
-        ("./git push local-fixture topic", " ", 7),
-        ("printf x > plain.txt", "", 1),
+    let push = "./git push local-fixture topic";
+    for (command, done, said, want) in [
+        (push, "", "stopped", 7),
+        (push, "", "", 7),
+        (push, "", " ", 7),
+        (
+            push,
+            r#"{"summary":"gave up","success":false}"#,
+            "gave up",
+            7,
+        ),
+        (push, r#"{"summary":"gave up","success":false}"#, "", 7),
+        ("printf x > plain.txt", "", "", 1),
     ] {
         let (sb, _) = held_fixture();
         let claude = sb.path("claude");
@@ -3870,6 +3894,10 @@ while IFS= read -r line; do
       printf '%s\n' '{"type":"control_request","request_id":"b","request":{"subtype":"mcp_message","server_name":"chela","message":{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bash","arguments":{"command":"COMMAND"}}}}}'
       IFS= read -r answer
       printf '%s\n' "$answer" > "${0%/*}/answer"
+      if [ -n 'DONE' ]; then
+        printf '%s\n' '{"type":"control_request","request_id":"d","request":{"subtype":"mcp_message","server_name":"chela","message":{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"done","arguments":DONE}}}}'
+        IFS= read -r answer
+      fi
       echo '{"type":"assistant","message":{"id":"a1","model":"claude-sonnet-5-5","content":[{"type":"text","text":"SAID"}]}}'
       echo '{"type":"result","session_id":"s","num_turns":1}' ;;
   esac
@@ -3877,7 +3905,10 @@ done
 "#;
         exec_support::write_executable(
             &claude,
-            script.replace("COMMAND", command).replace("SAID", said),
+            script
+                .replace("COMMAND", command)
+                .replace("SAID", said)
+                .replace("DONE", done),
         );
         let (code, out, err) = Driver::spawn(
             &sb,
@@ -3892,6 +3923,9 @@ done
         let refused = answer.contains("irreversible_requires_human");
         assert_eq!(refused, want == 7, "{answer}");
         assert_eq!(code, want, "{command} {said:?}: {out}{err}");
+        let result = sb.rows().remove(0).result_json.unwrap_or_default();
+        let told = said.trim().is_empty() || result.contains(said);
+        assert!(told, "{said:?}: {result}");
         assert_eq!(runs(&sb), 0);
     }
 }
@@ -3906,7 +3940,7 @@ fn hold_and_approve(sb: &Sandbox, calls: &[(&str, serde_json::Value)], extra: &[
 }
 
 /// chela#652: only a waiting request holds a task. Another failure, an empty end with no
-/// request, and an explicit failed `done` still fail, whatever text the worker or provider sends.
+/// request, and a failed `done` with none still fail, whatever text the worker or provider sends.
 #[test]
 fn orchestrate_task_that_fails_for_another_reason_still_fails() {
     let (sb, push) = held_fixture();
@@ -3914,7 +3948,6 @@ fn orchestrate_task_that_fails_for_another_reason_still_fails() {
         "bash",
         serde_json::json!({"command":"printf x > plain.txt"}),
     )];
-    let failed = serde_json::json!({"summary":"gave up","success":false});
     let message = "assistant stream produced no content irreversible_requires_human:git_push";
     let error = serde_json::json!({"error":{"message":message,"type":"invalid_request_error"}});
     let error = error.to_string();
@@ -3926,11 +3959,7 @@ fn orchestrate_task_that_fails_for_another_reason_still_fails() {
         ("empty end, nothing asked", &plain, text_sse("")),
         ("blank end, nothing asked", &plain, text_sse(" \n")),
         ("provider error after a refusal", &push, error),
-        (
-            "failed done after a refusal",
-            &push,
-            tool_calls_sse(&[("done", failed)]),
-        ),
+        ("failed done, nothing asked", &plain, failed_done()),
     ] {
         let ((code, out, err), bodies) = run_calls_then(&sb, calls, answer, &[]);
         assert!(bodies.len() >= 2, "{label}: {err}");

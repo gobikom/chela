@@ -110,7 +110,9 @@ work. Batch exit codes, in order of precedence where conditions overlap:
 | `0` | All tasks done. |
 
 A job that asked for an irreversible command waits here however its worker ends the turn: with
-`done`, with text or with an empty answer. A job that fails for another reason still fails.
+`done` (also with `success: false`), with text or with an empty answer. The worker's summary is
+in the result that `chela tasks show ID` prints. A job that fails without a waiting request, or
+through a provider error, still fails.
 
 For a gate wait, review with `chela tasks show ID`, then follow the report's applicable
 hint: `chela tasks approve ID` (add `--repeat` when requested) or

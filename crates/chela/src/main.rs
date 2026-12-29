@@ -8466,19 +8466,14 @@ fn status_for(ended: chela_kernel::TurnEnd) -> chela_context::WorkerStatus {
     }
 }
 
-/// chela#651: an `agent/` turn never ends in `done` (the external program runs the tool loop, so
-/// the kernel sees an ordinary stop). A stop that left requests for a person reports `Blocked`,
-/// the status the supervisor accepts such requests from; every other ending keeps its own.
-fn held_agent_status(
-    ended: chela_kernel::TurnEnd,
-    status: chela_context::WorkerStatus,
-    is_agent_model: bool,
-    has_requests: bool,
-) -> chela_context::WorkerStatus {
-    if is_agent_model && has_requests && ended == chela_kernel::TurnEnd::AssistantStopped {
-        chela_context::WorkerStatus::Blocked
-    } else {
-        status
+/// chela#651, chela#652: whether a worker that ended its own turn is held: it left requests that
+/// wait for a person. One rule for a direct model, which ends with `done` or an ordinary stop,
+/// and an `agent/` one, where the kernel only sees the stop. `success: false` is held too: the
+/// refusal is a likely cause. A run cut short (no room, an interrupt, a skipped input) is not.
+fn is_held(ended: TurnEnd, has_requests: bool) -> bool {
+    match ended {
+        TurnEnd::Done | TurnEnd::DoneFailed | TurnEnd::AssistantStopped => has_requests,
+        TurnEnd::ContextExhausted | TurnEnd::DuplicateSkipped | TurnEnd::Interrupted => false,
     }
 }
 
@@ -9454,6 +9449,16 @@ fn run_one_shot_with_lifetime(
                 (code, status_for(summary.ended), stop_reason, code.code())
             };
 
+            let requests = requests_waiting(&mut runtime);
+            let held = is_held(summary.ended, !requests.is_empty());
+            // A failed `done` that is held is not a failure; an undelivered result still is.
+            let (returned_code, result_exit_code) = if held && returned_code == ExitCode::TaskFailed
+            {
+                (ExitCode::Blocked, ExitCode::Blocked.code())
+            } else {
+                (returned_code, result_exit_code)
+            };
+
             let (task_usage, task_cost) = usage_ledger.end_task();
             // chela#880: the worker result reports the same task pair the log closes with.
             let worker_cost = cost_summary(task_usage.as_ref(), task_cost);
@@ -9513,7 +9518,6 @@ fn run_one_shot_with_lifetime(
                 else {
                     return ExitCode::Internal;
                 };
-                let held = requests_waiting(&mut runtime);
                 let mut result = WorkerResult::new_capped(NewResult {
                     status: result_status,
                     exit_reason: result_exit_reason,
@@ -9526,15 +9530,7 @@ fn run_one_shot_with_lifetime(
                                 "[chela] WARNING: no summary extractable from turn (ended={:?})",
                                 summary.ended
                             );
-                            // chela#652: a parent refuses an empty summary before the ledger
-                            // supervisor sees the requests. This line is for people to read;
-                            // the supervisor holds the task on the requests alone.
-                            let none = if held.is_empty() {
-                                ""
-                            } else {
-                                HELD_WITHOUT_ANSWER
-                            };
-                            none.to_string()
+                            String::new()
                         }),
                     session_id: runtime.session_store_id().map(str::to_string),
                     pending,
@@ -9544,13 +9540,19 @@ fn run_one_shot_with_lifetime(
                     prompt: &prompt_for_result,
                     cwd: &cwd_now,
                 });
-                result.irreversible_requests = held;
-                result.status = held_agent_status(
-                    summary.ended,
-                    result.status,
-                    is_agent_model,
-                    !result.irreversible_requests.is_empty(),
-                );
+                result.irreversible_requests = requests;
+                if held {
+                    // The supervisor takes requests from `completed` and `stopped` as they are, not
+                    // from `failed`. An `agent/` stop has reported `blocked` since chela#651.
+                    if is_agent_model || summary.ended == TurnEnd::DoneFailed {
+                        result.status = chela_context::WorkerStatus::Blocked;
+                    }
+                    // A parent refuses an empty summary before the ledger supervisor sees the
+                    // requests. This line is for people; the supervisor reads the requests.
+                    if result.summary.trim().is_empty() {
+                        result.summary = HELD_WITHOUT_ANSWER.to_string();
+                    }
+                }
                 result.chain_depth = chain_depth;
                 if report
                     .as_ref()
@@ -25820,29 +25822,17 @@ truncated-stream gap"
         }
     }
 
-    /// chela#651: only an ordinary stop on the `agent/` path that left requests is `Blocked`.
+    /// chela#651, chela#652: every ending the worker chose is held when requests wait; a run cut
+    /// short is not, and no ending is held without a request.
     #[test]
-    fn p94_only_a_held_agent_stop_reports_blocked() {
-        use chela_context::WorkerStatus;
-        use chela_kernel::TurnEnd;
-        for ended in [
-            TurnEnd::Done,
-            TurnEnd::AssistantStopped,
-            TurnEnd::DoneFailed,
-            TurnEnd::ContextExhausted,
-            TurnEnd::DuplicateSkipped,
-            TurnEnd::Interrupted,
-        ] {
-            for (agent, requests) in [(true, true), (true, false), (false, true), (false, false)] {
-                let plain = super::status_for(ended);
-                let want = if agent && requests && ended == TurnEnd::AssistantStopped {
-                    WorkerStatus::Blocked
-                } else {
-                    plain.clone()
-                };
-                let got = super::held_agent_status(ended, plain, agent, requests);
-                assert_eq!(got, want, "{ended:?} agent={agent} requests={requests}");
-            }
+    fn p94_only_a_chosen_ending_with_requests_is_held() {
+        for ended in all_endings() {
+            let chosen = matches!(
+                ended,
+                TurnEnd::Done | TurnEnd::DoneFailed | TurnEnd::AssistantStopped
+            );
+            assert_eq!(super::is_held(ended, true), chosen, "{ended:?}");
+            assert!(!super::is_held(ended, false), "{ended:?}");
         }
     }
 
