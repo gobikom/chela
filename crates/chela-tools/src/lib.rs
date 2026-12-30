@@ -3968,12 +3968,22 @@ impl chela_kernel::BridgeToolHandler for PolicyAwareBridge {
     }
 
     fn call_tool(&mut self, name: &str, input: &str) -> chela_kernel::BridgeCallResult {
+        self.call_tool_live(name, input, "", &mut |_| {})
+    }
+
+    fn call_tool_live(
+        &mut self,
+        name: &str,
+        input: &str,
+        _id: &str,
+        announce: &mut dyn FnMut(&str),
+    ) -> chela_kernel::BridgeCallResult {
         // chela#69: an `agent/` turn calls this inside `Runtime::block_on` (multi-thread).
         // bash, web_fetch, web_search and x_search build and block on their own runtime,
         // which panics in a runtime context. `block_in_place` leaves it for the call (a
         // plain call outside any runtime).
         let (result, tool_name, ran_input) =
-            tokio::task::block_in_place(|| self.call_tool_inner(name, input));
+            tokio::task::block_in_place(|| self.call_tool_inner(name, input, announce));
         // chela#859: mirror the direct path (conversation.rs) — PostToolUse runs
         // on every call that yields a tool result (Ok, error, policy Deny), with
         // the input that actually ran (after an approval edit) and the output
@@ -4003,8 +4013,10 @@ impl PolicyAwareBridge {
         &mut self,
         name: &str,
         input: &str,
+        announce: &mut dyn FnMut(&str),
     ) -> (chela_kernel::BridgeCallResult, String, String) {
         let resolved = self.resolve_internal_name(name);
+        announce(resolved.unwrap_or(name));
         // The direct path's first check, also for a tool the bridge does not offer.
         if let Some(chela_policy::PolicyDecision::Deny { policy_id, reason }) =
             (self.irreversible).refuse_delegation(resolved.unwrap_or(name))
@@ -4667,7 +4679,7 @@ fn map_provider_error(error: chela_providers::ApiError) -> RuntimeError {
 /// the message is already formatted at this point. Tracked as a known
 /// limitation, not a silent omission.
 fn classify_subprocess_error(error: RuntimeError) -> RuntimeError {
-    if error.is_auth_failure() || error.is_transient() {
+    if error.policy_id().is_some() || error.is_auth_failure() || error.is_transient() {
         return error;
     }
     const SUBPROCESS_WIRE_PATTERNS: &[&str] = &[
@@ -4916,7 +4928,7 @@ impl ApiClient for AnthropicRuntimeClient {
             let s = session.as_mut().unwrap();
             let turn = block_on_interruptible(
                 &self.runtime,
-                s.send_turn(&request, &mut bridge, preamble.as_deref()),
+                s.send_turn_live(&request, &mut bridge, preamble.as_deref(), sink),
             );
             // chela#869 R6/R7: the HTTP path's rule, on the subprocess — see
             // `AgentSession::take_turn_failed_calls` for when a failed turn's calls count.

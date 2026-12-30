@@ -1138,10 +1138,17 @@ resume(session_id) -> session                           # reattach from SQLite s
     (a later chunk would rewrite an already released line) stops the preview without a
     reset. No current pattern reaches it: a credential span that crosses a newline replaces
     only text after it, and a known value is held back while it could still match; the
-    streaming property test asserts no corpus latches (#1201). Subprocess (`claude`
-    CLI) paths stay non-live;
+    streaming property test asserts no corpus latches (#1201). Subprocess (`claude` CLI) turns
+    do not send text previews. In stream-json (interactive and `-p`, excluding sub-agents),
+    they send an authoritative `message` for text collected up to each tool intent; trailing
+    text still arrives at turn end. Intents themselves are not announced. Actual bridge
+    dispatches emit `tool_call` before policy, with an opaque chela id, the internal tool name,
+    and the original input. `tool_result` uses the same id. A denial emits `policy_block`
+    before its error result; a terminal denial ends the turn without a tool result. Already
+    emitted messages and tool events are not replayed or retracted if an attempt fails.
+    Text output, compaction and sub-agent runs keep the previous replay behavior.
     **live command output** (chela#386, opt-in `--include-tool-progress`, with `--interactive`;
-    the model's `bash` tool only): `tool_progress {id, chunk}` carries the last 3 complete lines
+    the model's direct-path `bash` tool only): `tool_progress {id, chunk}` carries the last 3 complete lines
     (joined by `\n`) a running call wrote to stdout or stderr since its previous
     `tool_progress`, at most 1024 bytes (cut on a char boundary after redaction), at most one
     event per call per second, lossy. `id` is the call's `tool_call` id. A partial trailing line

@@ -3221,6 +3221,7 @@ fn grok_device_prompt(user_code: &str, uri: &str) -> String {
 /// Maps kernel turn callbacks onto wire events, so each is emitted when it happens rather
 /// than reconstructed from the summary afterwards.
 struct StreamObserver {
+    agent_live: bool,
     emitter: StreamEmitter,
     context_gauge: Arc<AtomicU8>,
     usage: UsageLedger,
@@ -3645,6 +3646,9 @@ impl StreamObserver {
 }
 
 impl TurnObserver for StreamObserver {
+    fn agent_live(&self) -> bool {
+        self.agent_live
+    }
     fn on_provider_usage(
         &mut self,
         iteration: Option<u32>,
@@ -3922,6 +3926,9 @@ macro_rules! call_b_safe {
 }
 
 impl TurnObserver for CompositeObserver {
+    fn agent_live(&self) -> bool {
+        self.a.agent_live()
+    }
     // chela#651 P1b: every hook is forwarded — a missing one falls to the trait's
     // no-op default silently (the chela#627 wrapper trap).
     fn on_approval_request(&mut self, request: &chela_kernel::approval::ApprovalRequest) {
@@ -8486,6 +8493,7 @@ fn build_runtime_with_emitter(
     let text_renderer = text_renderer_for(options.output_format, lifetime, &secret_redactor);
 
     let stream_observer: Box<dyn TurnObserver> = Box::new(StreamObserver {
+        agent_live: options.output_format == OutputFormat::StreamJson && !subagent,
         emitter: emitter.clone(),
         context_gauge: context_gauge.clone(),
         usage: usage_ledger.clone(),
@@ -15719,6 +15727,7 @@ mod tests {
             redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
             partial: None,
             wire_emitted: false,
+            agent_live: false,
             tool_status: Default::default(),
         };
         let model = Some("claude-sonnet-5-5");
@@ -16202,6 +16211,7 @@ mod tests {
             redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
             partial: None,
             wire_emitted: false,
+            agent_live: false,
             tool_status: Default::default(),
         };
         let mut rt = chela_kernel::ConversationRuntime::new(
@@ -16485,6 +16495,7 @@ mod tests {
             redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
             partial: None,
             wire_emitted: false,
+            agent_live: false,
             tool_status: Default::default(),
         }));
         rt.run_turn("fan out").unwrap();
@@ -16637,6 +16648,7 @@ mod tests {
             redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
             partial: None,
             wire_emitted: false,
+            agent_live: false,
             tool_status: Default::default(),
         };
         let mut broken_pipe = mk();
@@ -16820,6 +16832,7 @@ mod tests {
                 redactor: redactor.clone(),
                 partial: None,
                 wire_emitted: false,
+                agent_live: false,
                 tool_status: Default::default(),
             };
             let out: super::SharedWriter =
@@ -16871,6 +16884,7 @@ mod tests {
             redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
             partial: None,
             wire_emitted: false,
+            agent_live: false,
             tool_status: Default::default(),
         };
         for pct in [0u8, 1, 37, 85, 100] {
@@ -16896,6 +16910,7 @@ mod tests {
             redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
             partial: None,
             wire_emitted: false,
+            agent_live: false,
             tool_status: Default::default(),
         };
         chela_kernel::TurnObserver::on_provider_warning(&mut observer, "dropped delta");
@@ -16994,6 +17009,7 @@ mod tests {
             redactor: chela_context::redactor::SecretRedactor::new(&secrets),
             partial: None,
             wire_emitted: false,
+            agent_live: false,
             tool_status: Default::default(),
         };
         (observer, recorder)
@@ -17706,6 +17722,7 @@ mod tests {
                 redactor,
                 partial: None,
                 wire_emitted: false,
+                agent_live: false,
                 tool_status: Default::default(),
             }));
             rt.run_turn("go").unwrap();
@@ -18101,6 +18118,7 @@ mod tests {
             redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
             partial: None,
             wire_emitted: false,
+            agent_live: false,
             tool_status: Default::default(),
         }));
         rt.run_turn("go").unwrap();
@@ -18201,6 +18219,7 @@ mod tests {
             redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
             partial: None,
             wire_emitted: false,
+            agent_live: false,
             tool_status: Default::default(),
         }));
         rt.run_turn("go").unwrap();
@@ -19493,6 +19512,7 @@ mod tests {
             redactor: bux3_redactor(),
             partial: None,
             wire_emitted: false,
+            agent_live: false,
             tool_status: Default::default(),
         };
         let pretty = serde_json::to_string_pretty(&serde_json::json!({
@@ -19547,6 +19567,7 @@ mod tests {
                 redactor: bux3_redactor(),
                 partial: None,
                 wire_emitted: false,
+                agent_live: false,
                 tool_status: Default::default(),
             };
             obs.on_tool_result("c1", &input, false);

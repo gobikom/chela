@@ -39,14 +39,14 @@ pub struct OpenAIClient {
 }
 
 /// A process-unique id: wall-clock nanos, pid and a counter, hex (no RNG dependency).
-fn new_session_id() -> String {
+pub(crate) fn unique_id(prefix: &str) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     format!(
-        "chela-{nanos:x}-{:x}-{:x}",
+        "{prefix}-{nanos:x}-{:x}-{:x}",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     )
@@ -95,7 +95,7 @@ impl OpenAIClient {
             attempt_deadline: None,
             paid_guard: None,
             provider_label: "openai",
-            session_id: new_session_id(),
+            session_id: unique_id("chela"),
         }
     }
 

@@ -1,0 +1,7 @@
+# Agent live tools: stream-json delivery at the existing bridge and observer boundaries.
+# Production LOC deltas from scripts/loc-count.py, excluding tests.
+[budgets]
+chela = 8
+chela-kernel = 92
+chela-providers = 59
+chela-tools = 11

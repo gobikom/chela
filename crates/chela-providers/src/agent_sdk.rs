@@ -9,7 +9,8 @@
 //! the Claude Code CLI infrastructure) rather than raw Anthropic API keys.
 
 use chela_context::{ContentBlock, ConversationMessage};
-use chela_kernel::{AssistantEvent, RuntimeError, TokenUsage};
+use chela_kernel::conversation::AgentLiveEvent;
+use chela_kernel::{AssistantEvent, LiveSink, NoLiveSink, RuntimeError, TokenUsage};
 use serde_json::{json, Value};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1410,6 +1411,17 @@ impl AgentSession {
         bridge: &mut dyn chela_kernel::BridgeToolHandler,
         preamble: Option<&str>,
     ) -> Result<chela_kernel::StreamOutcome, RuntimeError> {
+        self.send_turn_live(request, bridge, preamble, &mut NoLiveSink)
+            .await
+    }
+
+    pub async fn send_turn_live(
+        &mut self,
+        request: &chela_kernel::ApiRequest,
+        bridge: &mut dyn chela_kernel::BridgeToolHandler,
+        preamble: Option<&str>,
+        sink: &mut dyn LiveSink,
+    ) -> Result<chela_kernel::StreamOutcome, RuntimeError> {
         let user_text = request
             .messages
             .last()
@@ -1434,7 +1446,8 @@ impl AgentSession {
             ));
         }
 
-        self.send_turn_text(&user_text, bridge, preamble).await
+        self.send_turn_text(&user_text, bridge, preamble, sink)
+            .await
     }
 
     /// chela#651 P1a-int: tear the subprocess's process group down on interrupt
@@ -1477,6 +1490,7 @@ impl AgentSession {
         bridge: &mut dyn chela_kernel::BridgeToolHandler,
         events: &mut Vec<AssistantEvent>,
         startup: Option<Instant>,
+        sink: &mut dyn LiveSink,
     ) -> Result<(), RuntimeError> {
         let request_id = v
             .get("request_id")
@@ -1544,7 +1558,27 @@ impl AgentSession {
                         .map(|v| v.to_string())
                         .unwrap_or_else(|| "{}".to_string());
 
-                    match bridge.call_tool(tool_name, &arguments) {
+                    let result = if sink.agent_live() {
+                        // Unique across processes: a continued session must not reuse an id.
+                        let id = crate::openai::unique_id("agent-call");
+                        let result =
+                            bridge.call_tool_live(tool_name, &arguments, &id, &mut |name| {
+                                sink.agent_event(AgentLiveEvent::ToolCall {
+                                    id: &id,
+                                    name,
+                                    input: &arguments,
+                                });
+                            });
+                        sink.agent_event(AgentLiveEvent::ToolFinished {
+                            position: events.len(),
+                            id: &id,
+                            result: &result,
+                        });
+                        result
+                    } else {
+                        bridge.call_tool(tool_name, &arguments)
+                    };
+                    match result {
                         chela_kernel::BridgeCallResult::Ok(output) => {
                             json!({
                                 "jsonrpc": "2.0",
@@ -1728,6 +1762,7 @@ impl AgentSession {
         user_text: &str,
         bridge: &mut dyn chela_kernel::BridgeToolHandler,
         preamble: Option<&str>,
+        sink: &mut dyn LiveSink,
     ) -> Result<chela_kernel::StreamOutcome, RuntimeError> {
         let mut line_buf = String::new();
         (self.turn_sent, self.turn_model_output, self.turn_rejected) = (false, false, false);
@@ -1798,7 +1833,7 @@ impl AgentSession {
                 if v.get("type").and_then(Value::as_str) == Some("control_request") {
                     // chela#438: answer now, then keep waiting for the init response.
                     if let Err(e) = self
-                        .answer_control_request(&v, bridge, &mut events, Some(deadline))
+                        .answer_control_request(&v, bridge, &mut events, Some(deadline), sink)
                         .await
                     {
                         return Err(self.fail_startup(deadline, e).await);
@@ -1850,6 +1885,7 @@ impl AgentSession {
             .map_err(|e| RuntimeError::new(format!("agent_sdk: write user newline: {e}")))?;
         self.turn_sent = true;
 
+        let mut text_start = events.len();
         let mut latest_turn_usage: Option<TokenUsage> = None;
         // R11: each stream's current call (index), keyed by `parent_tool_use_id`.
         let mut streams: Vec<(Option<String>, usize)> = Vec::new();
@@ -2114,6 +2150,22 @@ impl AgentSession {
                                         .get("input")
                                         .map(|v| v.to_string())
                                         .unwrap_or_default();
+                                    if sink.agent_live() {
+                                        let text: String = events[text_start..]
+                                            .iter()
+                                            .filter_map(|event| match event {
+                                                AssistantEvent::TextDelta(text) => {
+                                                    Some(text.as_str())
+                                                }
+                                                _ => None,
+                                            })
+                                            .collect();
+                                        sink.agent_event(AgentLiveEvent::TextBoundary {
+                                            position: events.len(),
+                                            text: &text,
+                                        });
+                                        text_start = events.len() + 1;
+                                    }
                                     events.push(AssistantEvent::SubprocessToolCall {
                                         name: name.to_string(),
                                         input,
@@ -2125,7 +2177,7 @@ impl AgentSession {
                     }
                 }
                 "control_request" => {
-                    self.answer_control_request(&v, bridge, &mut events, None)
+                    self.answer_control_request(&v, bridge, &mut events, None, sink)
                         .await?;
                 }
                 "result" => {

@@ -40,19 +40,28 @@ use std::io::Write;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use chela_kernel::conversation::AgentLiveEvent;
 use chela_kernel::{
     ApiClient, ApiRequest, FailedCall, LiveSink, NoLiveSink, PingContext, RuntimeError,
     StreamOutcome, TaskBudgetReset, TaskState,
 };
 
-/// Forwards one attempt's live text to the call's sink and records, in the caller's local
-/// flag, that text went out (chela#1192 K1).
+/// Forwards live events and tracks whether the attempt needs a discard before retry.
 struct Tracking<'a> {
     inner: &'a mut dyn LiveSink,
     handed_out: &'a mut bool,
 }
 
 impl LiveSink for Tracking<'_> {
+    fn agent_live(&self) -> bool {
+        self.inner.agent_live()
+    }
+    fn agent_event(&mut self, event: AgentLiveEvent<'_>) {
+        if !matches!(&event, AgentLiveEvent::TextBoundary { text, .. } if text.is_empty()) {
+            *self.handed_out = true;
+        }
+        self.inner.agent_event(event);
+    }
     fn delta(&mut self, text: &str) {
         *self.handed_out = true;
         self.inner.delta(text);
@@ -1353,6 +1362,9 @@ enum Class {
 /// transport phrases so "408 request timeout" lands on the MODEL row, not the
 /// transport row.
 fn classify(error: &RuntimeError) -> Class {
+    if error.policy_id().is_some() {
+        return Class::NonRetryable;
+    }
     // Auth gets its own backoff in `try_active`, before classify is consulted.
     if error.is_auth_failure() || error.is_credits_exhausted() {
         return Class::NonRetryable;
@@ -3511,6 +3523,14 @@ mod tests {
     #[derive(Default)]
     struct RecSink(Vec<String>);
     impl LiveSink for RecSink {
+        fn agent_live(&self) -> bool {
+            true
+        }
+        fn agent_event(&mut self, event: AgentLiveEvent<'_>) {
+            if let AgentLiveEvent::ToolCall { id, .. } = event {
+                self.0.push(format!("tool:{id}"));
+            }
+        }
         fn delta(&mut self, text: &str) {
             self.0.push(format!("d:{text}"));
         }
@@ -3531,7 +3551,13 @@ mod tests {
             sink: &mut dyn LiveSink,
         ) -> Result<StreamOutcome, RuntimeError> {
             let (text, ok) = self.0.remove(0);
-            if !text.is_empty() {
+            if text == "tool" && sink.agent_live() {
+                sink.agent_event(AgentLiveEvent::ToolCall {
+                    id: if ok { "second" } else { "first" },
+                    name: "bash",
+                    input: "{}",
+                });
+            } else if !text.is_empty() {
                 sink.delta(text);
             }
             if ok {
@@ -3557,6 +3583,17 @@ mod tests {
     fn live(fb: &mut FallbackApiClient) -> (bool, Vec<String>) {
         let mut sink = RecSink::default();
         (fb.stream_live(request(), &mut sink).is_ok(), sink.0)
+    }
+
+    #[test]
+    fn live_tool_only_retry_discards_attempt_and_forwards_next_call() {
+        let (ok, events) = live(&mut flaky_fb(vec![("tool", false), ("tool", true)]));
+        assert!(ok);
+        assert_eq!(events, ["tool:first", "discard", "tool:second"]);
+        assert!(!is_retryable_error(&RuntimeError::policy_blocked(
+            "terminal",
+            "status: 429 too many requests",
+        )));
     }
 
     /// chela#1192 K1 (#1201 item 3): the discard goes out BEFORE the retry wait, not after it,
