@@ -119,6 +119,9 @@ pub struct InputQueue {
     strip: VecDeque<(u64, Option<String>, bool)>,
     /// Steers accepted into the running turn, `(input_seq, text, echoed)`.
     steers: Vec<(u64, String, bool)>,
+    /// The line chela took last, `(input_seq, text, starts_turn)`: a `not_delivered` can
+    /// still follow, but only before it takes the next one.
+    taken: Option<(u64, String, bool)>,
 }
 
 /// First 80 chars, `\n`/`\t` flattened, cut on a char boundary (mirrors chela's
@@ -193,6 +196,11 @@ impl InputQueue {
         );
     }
 
+    /// Whether the frame `seq` was taken as a new turn.
+    pub fn taken_turn(&self, seq: u64) -> bool {
+        matches!(self.taken, Some((n, _, true)) if n == seq)
+    }
+
     pub fn frames_busy(&self) -> bool {
         self.framed_waiting.unwrap_or(0) > 0
             || self.frames.values().any(|line| {
@@ -239,6 +247,7 @@ impl InputQueue {
                     return (rows, false);
                 };
                 starts_turn = kind == "turn" || kind == "command" && line.starts_turn;
+                let taken_text = starts_turn.then(|| line.text.clone());
                 if merged {
                     // A duplicate merged prompt is refused after the take, before turn_end.
                     self.frames
@@ -248,18 +257,24 @@ impl InputQueue {
                             line.state = Leftover;
                         }
                     }
+                    self.taken = taken_text.map(|text| (seq, text, true));
                 } else if let Some(line) = self.frames.remove(&seq) {
                     self.frames.retain(|_, line| line.state != Steering);
                     match kind.as_str() {
                         "skip" | "quit" => rows.push(not_run(&kind, &line.text)),
-                        _ if !line.echoed => echo(&mut rows, &line.text),
-                        _ => {}
+                        _ => {
+                            if !line.echoed {
+                                echo(&mut rows, &line.text);
+                            }
+                            self.taken = Some((seq, line.text, starts_turn));
+                        }
                     }
                 }
                 self.framed_waiting = Some(waiting);
             }
             InputFact::Rejected { seq, not_delivered } => {
                 if let Some(line) = self.frames.remove(&seq) {
+                    self.taken.take_if(|(n, ..)| *n == seq);
                     self.no_longer_waits(line.state);
                     if not_delivered || !line.echoed {
                         rows.push(not_run(
@@ -271,9 +286,14 @@ impl InputQueue {
                             &line.text,
                         ));
                     }
+                } else if let Some((_, text, _)) = self.taken.take_if(|(n, ..)| *n == seq) {
+                    if not_delivered {
+                        rows.push(not_run("not_delivered", &text));
+                    }
                 }
             }
             InputFact::ModelDone(seq) => {
+                self.taken.take_if(|(n, ..)| *n == seq);
                 // Its receipts can be lost, then this is the first news of it.
                 if let Some(line) = self.frames.remove(&seq) {
                     // It runs between turns, as at a take: no steer is left by then.
@@ -284,7 +304,10 @@ impl InputQueue {
                     }
                 }
             }
-            InputFact::TurnBoundary => self.frames.retain(|_, line| line.state != Leftover),
+            InputFact::TurnBoundary => {
+                self.taken = None;
+                self.frames.retain(|_, line| line.state != Leftover);
+            }
             InputFact::Unpaired => {}
         }
         (rows, starts_turn)
@@ -333,6 +356,7 @@ impl InputQueue {
     pub fn forget_early(&mut self) {
         self.early.clear();
         self.frames.clear();
+        self.taken = None;
         self.framed_waiting = None;
     }
 
@@ -536,6 +560,7 @@ impl InputQueue {
         let frames = frames.into_values().map(|line| Some(line.text));
         self.framed_waiting = None;
         self.steers.clear();
+        self.taken = None;
         // BUX-3 #1351: early lines first (they were typed first), then chela's queue,
         // then the lines it never answered.
         let early = self.early.drain(..).map(Some);

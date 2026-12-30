@@ -2,6 +2,8 @@
 
 `chela-tui` takes chela's own options directly (for example `chela-tui --model <name>`). Typing `/help` in it lists its keys and commands. Typing `/` there lists the commands and the skills of the session.
 
+The draft box starts at one text row and grows to six, with fewer rows on short terminals. The status strip, draft box, and footer sit at the bottom of the inline viewport. Long lines wrap on screen without changing what Enter sends; `ctrl+j` inserts a real newline. If the draft is taller than the box, it scrolls to keep the cursor visible and shows the cursor row and total rows on the bottom border when there is room. With the slash list open, the box stays at one text row.
+
 ## Work panel
 
 ctrl+t opens a work panel in place of the input box. It has four tabs:

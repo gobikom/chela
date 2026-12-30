@@ -30,11 +30,25 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("help", "keys and commands"),
 ];
 
+/// Commands chela may announce that the plain list does not hold: shown only when it
+/// announced them, so an older chela or the plain chat is unchanged.
+const ANNOUNCED_COMMANDS: [(&str, &str); 2] = [
+    ("proactive", "control wakes"),
+    ("proposals", "saved proposals"),
+];
+
 /// One row of the list: the word after `/`, and what it is.
 #[derive(Debug, PartialEq)]
 pub struct Item {
     pub name: String,
     pub note: String,
+}
+
+/// Whether chela may announce `name` as a command beyond the plain list.
+pub fn may_announce(name: &str) -> bool {
+    ANNOUNCED_COMMANDS
+        .iter()
+        .any(|(command, _)| *command == name)
 }
 
 /// A skill name the list may show and complete: the plain shape chela itself lists (ASCII
@@ -50,6 +64,11 @@ pub fn plain_name(name: &str) -> bool {
 /// Commands first, then skills as `skill · {description}` (in the approval card's escaped
 /// form). A skill named like a command or an earlier skill is dropped: the command wins.
 pub fn items(skills: &[events::Listed]) -> Vec<Item> {
+    items_with(skills, None)
+}
+
+/// Like [`items`], plus the commands chela announced that the plain list omits.
+fn items_with(skills: &[events::Listed], announced: Option<&[String]>) -> Vec<Item> {
     let mut out: Vec<Item> = COMMANDS
         .iter()
         .map(|(name, note)| Item {
@@ -57,6 +76,14 @@ pub fn items(skills: &[events::Listed]) -> Vec<Item> {
             note: (*note).into(),
         })
         .collect();
+    for (name, note) in ANNOUNCED_COMMANDS {
+        if announced.is_some_and(|commands| commands.iter().any(|command| command == name)) {
+            out.push(Item {
+                name: name.into(),
+                note: note.into(),
+            });
+        }
+    }
     for (name, description, _) in skills {
         if out.iter().any(|i| i.name == *name) {
             continue;
@@ -121,7 +148,7 @@ impl Slash {
             self.pick(0, false);
         }
         let mut found = match typed(draft).filter(|_| !self.closed) {
-            Some(typed) => filter(items(skills), typed),
+            Some(typed) => filter(items_with(skills, wired), typed),
             None => Vec::new(),
         };
         found.retain(|item| wired.is_none_or(|commands| wire::offered(&item.name, commands)));
@@ -277,6 +304,29 @@ mod tests {
             assert!(!plain_name(bad), "{bad:?}");
         }
         assert!(plain_name(&"a".repeat(64)));
+    }
+
+    #[test]
+    fn announced_proactive_commands_are_listed_with_notes() {
+        let _g = events::display_test_lock();
+        let commands = ["proactive".to_string(), "proposals".to_string()];
+        let mut s = Slash::default();
+        let found = s.open("/", &[], Some(&commands));
+        let note = |name: &str| {
+            found
+                .iter()
+                .find(|i| i.name == name)
+                .map(|i| i.note.clone())
+        };
+        assert_eq!(note("proactive").as_deref(), Some("control wakes"));
+        assert_eq!(note("proposals").as_deref(), Some("saved proposals"));
+        for commands in [None, Some(&[][..])] {
+            let mut s = Slash::default();
+            let found = s.open("/", &[], commands);
+            for name in ["proactive", "proposals"] {
+                assert!(!found.iter().any(|i| i.name == name), "{name} {commands:?}");
+            }
+        }
     }
 
     /// Esc closes the list for the draft it was pressed on; a changed draft opens it

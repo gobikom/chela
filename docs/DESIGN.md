@@ -983,9 +983,10 @@ resume(session_id) -> session                           # reattach from SQLite s
     like a successful one, so a one-shot run that errors resumes from its partial spend, not 0.
     A compaction summariser answer without usage counts as `usage_missing`; one with a cost
     tail (an `agent/` answer) counts the tail as its own call, as the turn loop does. The
-    worker result for a run that made no call (startup failure, an error before any call) is
-    exactly `usd: 0.0` (`CostSummary::ZERO`). `subagent_end` omits a partial child cost rather
-    than report it as exact. `chela logs` on a run with no `process_end` sums its `turn_end`
+    worker result for a run that made no call, if written, has exactly `usd: 0.0`
+    (`CostSummary::ZERO`). A hooks fingerprint refusal writes no result. `subagent_end` omits
+    a partial child cost rather than report it as exact. `chela logs` on a run with no `process_end`
+    sums its `turn_end`
     lines (honouring their counters) and marks the total partial (the row too, even when cut
     before its first turn close) — before reading it, so a
     tail with nothing priced (a zero-call turn) is unknown, never `$0.00 + n/a`. Its
@@ -1067,9 +1068,12 @@ resume(session_id) -> session                           # reattach from SQLite s
     and chela's own active default `workspace-write` sandbox, the set instead respects the
     tiers and `--profile` for command tools. The child can then run allowed commands without
     asking. It cannot spawn further children, and git-safety, the credential-command rule and
-    the parent's sandbox hold in it. Hooks hold only while `config.json` is unchanged: a child
-    reads them when it starts, and the session keeps those it started with, so a hook removed
-    during the session does not bind a later child (`--sandbox workspace-write` keeps commands
+    the parent's sandbox hold in it. Hooks hold in a sub-agent only when they match the
+    session that started it: the session passes a fingerprint of its hooks (sha256 of the
+    canonical `hooks` value, key order ignored, no hooks equal to an empty section), and a
+    sub-agent whose own hooks differ refuses to start before any model call or tool. A hook
+    added, removed or edited in `config.json` during the session therefore refuses later
+    sub-agents; restart chela to use the new hooks (`--sandbox workspace-write` keeps commands
     from writing chela's config, as long as chela's home is outside the workspace and
     `--allow-tmux` is not used).
     The default tier only adds an Ask: when credentials are on disk and no
@@ -1095,7 +1099,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     refuse `bash` without it; no decision or exit code changes. A prompt re-sent
     inside the 300 s dedup window makes no provider call: its `input_ack` (accepted) is
     followed directly by `turn_end {stop_reason: "duplicate_skipped"}`, with no `turn_start`
-    and no `message`; `policy_evaluated {tool_name, verdict, policy_id, reason?, input_summary?}` is emitted for every tool-call policy outcome (allows and denials);
+    and no `message`; a wake turn is not user input and is never dedup-skipped (two separate
+    events can render the same wake text); `policy_evaluated {tool_name, verdict, policy_id, reason?, input_summary?}` is emitted for every tool-call policy outcome (allows and denials);
     **kernel notes** (chela#1192 K4): the advisory notes the kernel adds to a tool result for the
     model (several turns without a task goal; an edit without a plan) are not part of
     `tool_result.output`. Each is emitted once as `error {code: "goal_nudge" |

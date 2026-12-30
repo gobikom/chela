@@ -242,6 +242,7 @@ const APPROVAL_CARD_HEIGHT: u16 = APPROVAL_CARD_CONTENT_LINES + 2;
 /// test used a TestBackend one row taller than production and never caught it (chela#651
 /// T2 R5/R6).
 const VIEWPORT_ROWS: u16 = 1 + APPROVAL_CARD_HEIGHT + 1;
+const MAX_DRAFT_ROWS: u16 = 6;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPINNER_ASCII: [&str; 4] = ["|", "/", "-", "\\"];
 
@@ -767,6 +768,8 @@ fn refusal_reason(reason: &str) -> bool {
             reason,
             "unrecognised argument: --approval-channel"
                 | "unrecognised argument: --approval-commands"
+                // An older chela: wakes only in its plain chat.
+                | "--proactive needs plain --interactive in this version"
         )
 }
 
@@ -824,25 +827,21 @@ fn approval_start(mode: &Mode, answers: Option<bool>) -> Option<bool> {
     (cfg!(any(target_os = "linux", target_os = "macos"))
         && !extra.iter().any(|arg| {
             let flag = arg.split('=').next().unwrap_or(arg);
-            flag.starts_with("--proactive-")
-                || flag.starts_with("--unattended")
-                || matches!(
-                    flag,
-                    "--proactive"
-                        | "--idle-min"
-                        | "--run-budget"
-                        | "--input-format"
-                        | "--approval-channel"
-                        | "--approval-parent-tools"
-                        | "--orchestrate"
-                        | "--supervise"
-                        | "--result"
-                        | "--attach"
-                        | "--session-dir"
-                        | "--detach"
-                        | "--from-seq"
-                        | "--steal"
-                )
+            matches!(
+                flag,
+                "--proactive-max-wall"
+                    | "--input-format"
+                    | "--approval-channel"
+                    | "--approval-parent-tools"
+                    | "--orchestrate"
+                    | "--supervise"
+                    | "--result"
+                    | "--attach"
+                    | "--session-dir"
+                    | "--detach"
+                    | "--from-seq"
+                    | "--steal"
+            )
         }))
     .then_some(true)
 }
@@ -1205,7 +1204,7 @@ fn last_frame<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(
 }
 
 /// What the shell finds at exit. No draft: the box is blanked and the cursor is on its first
-/// row, so the prompt starts where the box was. An unsent draft: the last frame stays as
+/// row, so the prompt starts at the old viewport top. An unsent draft: the last frame stays as
 /// drawn (the draft is kept for the user to read or copy) and the prompt starts below it.
 fn leave_screen<B: Backend>(terminal: &mut Terminal<B>, no_draft: bool) -> Result<(), B::Error> {
     if no_draft {
@@ -1217,8 +1216,8 @@ fn leave_screen<B: Backend>(terminal: &mut Terminal<B>, no_draft: bool) -> Resul
     screen.append_lines(1)
 }
 
-/// Blanks the inline viewport and puts the cursor on its first row, so what the shell
-/// prints next starts where the box was, with no box left around the prompt.
+/// Blanks the inline viewport and puts the cursor on its first row, where the
+/// shell can show its next prompt.
 fn clear_viewport<B: Backend>(terminal: &mut Terminal<B>) -> Result<(), B::Error> {
     let top = terminal.get_frame().area().as_position();
     let screen = terminal.backend_mut();
@@ -1368,9 +1367,16 @@ fn on_line(app: &mut App, line: &str, width: u16) {
     }
     for fact in std::mem::take(&mut app.live.input_facts) {
         if app.wire.is_some() {
+            let failed_turn = matches!(
+                &fact,
+                queue::InputFact::Rejected { seq, .. } if app.queue.taken_turn(*seq)
+            );
             let (rows, starts_turn) = app.queue.apply_frame(fact);
             if starts_turn {
                 app.live.input_turn_taken();
+            }
+            if failed_turn {
+                app.live.input_turn_failed();
             }
             app.pending.extend(rows);
         } else {
@@ -2309,15 +2315,8 @@ fn steer(app: &mut App, stdin: Option<&mut dyn Write>) {
 }
 
 fn draw(f: &mut Frame, app: &mut App) {
-    // Non-approval input keeps its original 5-row box; the approval card needs
-    // APPROVAL_CARD_HEIGHT. VIEWPORT_ROWS is sized for the taller case, so the
-    // non-approval layout stays pinned to the top (strip/input/status unchanged) with
-    // any leftover rows absorbed by a trailing, unrendered spacer area instead of being
-    // redistributed by the layout solver across strip/input/status.
-    // #467: the slash list takes `slash::HEIGHT` rows above an input box of one text row.
-    // It has no room over an approval card, or in a viewport shorter than `VIEWPORT_ROWS`.
-    // #468: the work panel takes every row between the strip and the footer. An approval
-    // card closes it, and so does a shorter viewport, where it would hide the draft.
+    // The slash list needs a full viewport and a one-row draft.
+    // The work panel keeps every row between the strip and the footer.
     let card = app.live.pending_approval.is_some();
     let short = f.area().height < VIEWPORT_ROWS;
     if (card || short) && app.panel.take().is_some() {
@@ -2335,21 +2334,34 @@ fn draw(f: &mut Frame, app: &mut App) {
         taken(&app.wire, &app.live),
     );
     app.slash.shown = !found.is_empty();
-    let (list_height, input_height) = match (card, work, app.slash.shown) {
-        (true, ..) => (0, APPROVAL_CARD_HEIGHT),
-        (false, true, _) => (0, VIEWPORT_ROWS - 2),
-        (false, false, false) => (0, 5),
-        (false, false, true) => (slash::HEIGHT, 3),
+    let area = f.area();
+    let draft =
+        (!card && !work).then(|| app.input.wrapped(usize::from(area.width.saturating_sub(2))));
+    let [strip, list_area, input_area, status] = if let Some((rows, ..)) = &draft {
+        let (list, cap) = if app.slash.shown {
+            (slash::HEIGHT, 1)
+        } else {
+            (0, MAX_DRAFT_ROWS)
+        };
+        let strip = area.height.min(1);
+        let footer = (area.height - strip).min(1);
+        let room = area.height - strip - footer - list;
+        let box_height = (rows.len().min(usize::from(cap)) as u16 + 2).min(room);
+        let [_, strip, list, input, footer] = Layout::vertical(
+            [room - box_height, strip, list, box_height, footer].map(Constraint::Length),
+        )
+        .areas(area);
+        [strip, list, input, footer]
+    } else {
+        let height = if card {
+            APPROVAL_CARD_HEIGHT
+        } else {
+            VIEWPORT_ROWS - 2
+        };
+        let [strip, list, input, footer, _] =
+            Layout::vertical([1, 0, height, 1, 0].map(Constraint::Length)).areas(area);
+        [strip, list, input, footer]
     };
-    let spacer_height = VIEWPORT_ROWS - 1 - list_height - input_height - 1;
-    let [strip, list_area, input_area, status, _spacer] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(list_height),
-        Constraint::Length(input_height),
-        Constraint::Length(1),
-        Constraint::Length(spacer_height),
-    ])
-    .areas(f.area());
     let dim = events::dim();
 
     let mut strip_line = match (&app.live.tool, app.live.busy) {
@@ -2517,26 +2529,41 @@ fn draw(f: &mut Frame, app: &mut App) {
         let rows = slash::rows(&found, app.slash.selected, usize::from(list_area.width));
         f.render_widget(Paragraph::new(rows), list_area);
     }
-    let (lines, row, col) = app.input.view();
-    let first = row.saturating_sub(2);
-    // Display form only; the prompt sent to chela keeps U+0E33. Cell count is identical,
-    // so the cursor column computed on the real text still applies.
-    let shown: Vec<Line> = lines
-        .iter()
-        .skip(first)
-        .take(3)
-        .map(|l| Line::raw(thai::display(l).into_owned()))
-        .collect();
-    let block = Block::bordered()
+    let (lines, row, col) = draft.expect("draft layout");
+    let mut block = Block::bordered()
         .border_style(Style::new().fg(Color::Cyan))
         .title(Span::styled(
             " ❯ ",
             Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
         ));
     let inner = block.inner(input_area);
+    let count = usize::from(inner.height);
+    if count > 0 && lines.len() > count {
+        let label = format!("row {}/{}", row + 1, lines.len());
+        if label.len() <= usize::from(inner.width) {
+            block = block.title_bottom(label);
+        }
+    }
+    let first = (row + 1)
+        .saturating_sub(count)
+        .min(lines.len().saturating_sub(count));
+    let shown: Vec<Line> = lines[first..]
+        .iter()
+        .take(count)
+        // A cluster wider than the entire interior cannot be shown whole.
+        .map(|l| {
+            if cells(l) <= usize::from(inner.width) {
+                Line::raw(thai::display(l))
+            } else {
+                Line::default()
+            }
+        })
+        .collect();
     f.render_widget(Paragraph::new(shown).block(block), input_area);
-    let col = (col as u16).min(inner.width.saturating_sub(1));
-    f.set_cursor_position((inner.x + col, inner.y + (row - first) as u16));
+    if !inner.is_empty() {
+        let col = col.min(usize::from(inner.width - 1)) as u16;
+        f.set_cursor_position((inner.x + col, inner.y + (row - first) as u16));
+    }
 
     let model = if app.live.model.is_empty() {
         "—"
@@ -3158,6 +3185,113 @@ fn draw_approval(
 }
 
 #[cfg(test)]
+mod input_box_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn draft_height_tracks_displays_up_to_six_rows() {
+        let _g = events::display_test_lock();
+        let mut app = queue_tests::new_app(true);
+        let mut terminal = Terminal::new(TestBackend::new(40, VIEWPORT_ROWS)).unwrap();
+        for (draft, rows, label) in [
+            ("", 1, ""),
+            ("one", 1, ""),
+            ("one\ntwo", 2, ""),
+            ("1\n2\n3\n4\n5\n6", 6, ""),
+            ("1\n2\n3\n4\n5\n6\n7", 6, "row 7/7"),
+            ("", 1, ""),
+        ] {
+            app.input.set(draft);
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            let grid = terminal.backend().buffer();
+            let top = VIEWPORT_ROWS - rows - 3;
+            assert_eq!(grid[(0, top)].symbol(), "┌", "draft {draft:?}");
+            assert_eq!(grid[(0, top - 1)].symbol(), "○");
+            for y in 0..top - 1 {
+                assert!((0..40).all(|x| grid[(x, y)].symbol() == " "));
+            }
+            let bottom: String = (0..40)
+                .map(|x| grid[(x, VIEWPORT_ROWS - 2)].symbol())
+                .collect();
+            assert_eq!(bottom.contains("row "), !label.is_empty());
+            assert!(bottom.contains(label));
+            assert_eq!(grid[(0, VIEWPORT_ROWS - 1)].symbol(), "c");
+        }
+    }
+
+    #[test]
+    fn wrapped_draft_shrinks_after_send_and_clear() {
+        let _g = events::display_test_lock();
+        let mut app = queue_tests::new_app(false);
+        let mut terminal = Terminal::new(TestBackend::new(12, VIEWPORT_ROWS)).unwrap();
+        let mut fresh = Terminal::new(TestBackend::new(12, VIEWPORT_ROWS)).unwrap();
+        let draft = "aน้ำ👩🏽‍💻界bcdefghijk";
+        let mut sent = Vec::new();
+        for send in [true, false] {
+            app.input.set(draft);
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            let grid = terminal.backend().buffer();
+            assert_eq!(grid[(0, VIEWPORT_ROWS - 5)].symbol(), "┌");
+            assert_eq!(grid[(1, VIEWPORT_ROWS - 3)].symbol(), "e");
+            if send {
+                let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+                on_key(enter, &mut app, Some(&mut sent)).unwrap();
+            } else {
+                app.input.set("");
+            }
+            assert!(app.input.is_empty());
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            fresh.draw(|f| draw(f, &mut app)).unwrap();
+            assert_eq!(terminal.backend().buffer(), fresh.backend().buffer());
+        }
+        assert_eq!(sent, format!("{draft}\n").as_bytes());
+    }
+
+    #[test]
+    fn draft_at_every_small_viewport_size() {
+        let _g = events::display_test_lock();
+        let mut app = queue_tests::new_app(true);
+        app.input.set("น้ํา👩🏽‍💻界\n2\n3\n4\n5\n6\n7");
+        app.input.left();
+        for w in 1..=120 {
+            for h in 1..=12 {
+                let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+                terminal.draw(|f| draw(f, &mut app)).unwrap();
+                if h >= 5 && w >= 3 {
+                    let rows = (h - 4).min(MAX_DRAFT_ROWS);
+                    let grid = terminal.backend().buffer();
+                    assert_eq!(grid[(0, h - rows - 3)].symbol(), "┌", "{w}x{h}");
+                    assert_eq!(grid[(1, h - 3)].symbol(), "7", "{w}x{h}");
+                    terminal.backend_mut().assert_cursor_position((1, h - 3));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn slash_list_keeps_one_row_scrolled_to_cursor() {
+        let _g = events::display_test_lock();
+        let mut app = queue_tests::new_app(true);
+        app.input.set("/compact");
+        let mut terminal = Terminal::new(TestBackend::new(8, VIEWPORT_ROWS)).unwrap();
+        let y = VIEWPORT_ROWS - 3;
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(app.slash.shown);
+        let grid = terminal.backend().buffer();
+        assert_eq!(grid[(0, y - 1)].symbol(), "┌");
+        assert_eq!(grid[(1, y)].symbol(), "c");
+        assert_eq!(grid[(0, y + 1)].symbol(), "└");
+        assert_eq!(grid[(1, y + 1)].symbol(), "─"); // no room for the row label
+        terminal.backend_mut().assert_cursor_position((3, y));
+        app.input.home();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(terminal.backend().buffer()[(1, y)].symbol(), "/");
+        terminal.backend_mut().assert_cursor_position((1, y));
+    }
+}
+
+#[cfg(test)]
 mod approval_card_tests {
     use super::*;
     use ratatui::backend::TestBackend;
@@ -3272,11 +3406,15 @@ mod approval_card_tests {
         ] {
             events::apply(event, &mut app.live, 80);
         }
-        let text = rendered_text_at(&mut app, 80, VIEWPORT_ROWS);
-        let (figures, tail) = (text.find("events 2"), text.find("last-line-seen"));
+        let mut terminal = Terminal::new(TestBackend::new(80, VIEWPORT_ROWS)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let strip: String = (0..80)
+            .map(|x| terminal.backend().buffer()[(x, VIEWPORT_ROWS - 5)].symbol())
+            .collect();
+        let (figures, tail) = (strip.find("events 2"), strip.find("last-line-seen"));
         assert!(
-            figures.is_some() && figures < tail && tail < Some(90),
-            "{text}"
+            figures.is_some() && figures < tail && tail.is_some(),
+            "{strip}"
         );
         let narrow = rendered_text_at(&mut app, 45, VIEWPORT_ROWS);
         assert!(narrow.contains("events 2"), "{narrow}");
@@ -5247,7 +5385,8 @@ mod queue_tests {
                 .map(row)
                 .collect();
             assert!(
-                frame[0].contains("idle") && !frame.join("").contains("working"),
+                frame[usize::from(VIEWPORT_ROWS - 5)].contains("idle")
+                    && !frame.join("").contains("working"),
                 "{frame:?}"
             );
             assert!(
@@ -7243,27 +7382,27 @@ mod slash_tests {
         assert!(!list_open(&mut app));
         type_text(&mut app, "/", &mut w);
         let rows = viewport(&mut app, 80);
-        assert_eq!(rows[1], "▸ /model        switch or list models", "{rows:?}");
-        assert!(rows[4].contains("1 of 17 · tab complete"), "{rows:?}");
+        assert_eq!(rows[2], "▸ /model        switch or list models", "{rows:?}");
+        assert!(rows[5].contains("1 of 17 · tab complete"), "{rows:?}");
         assert!(
-            rows[5].starts_with('┌') && rows[7].starts_with('└'),
+            rows[6].starts_with('┌') && rows[8].starts_with('└'),
             "{rows:?}"
         );
-        assert_eq!(rows[6].trim_end_matches('│').trim_end(), "│/");
+        assert_eq!(rows[7].trim_end_matches('│').trim_end(), "│/");
         type_text(&mut app, "h", &mut w);
         let rows = viewport(&mut app, 80);
-        assert_eq!(rows[1], "▸ /help   keys and commands");
-        assert_eq!(rows[2], "  /hello  skill · say hello in a fixed format");
-        assert!(rows[4].contains("1 of 2"), "{rows:?}");
+        assert_eq!(rows[2], "▸ /help   keys and commands");
+        assert_eq!(rows[3], "  /hello  skill · say hello in a fixed format");
+        assert!(rows[5].contains("1 of 2"), "{rows:?}");
         // An older chela's entry has no description: the name alone is listed.
         key(&mut app, KeyCode::Backspace, &mut w);
         type_text(&mut app, "old", &mut w);
-        assert_eq!(viewport(&mut app, 80)[1], "▸ /old-style  skill");
+        assert_eq!(viewport(&mut app, 80)[2], "▸ /old-style  skill");
         key(&mut app, KeyCode::Esc, &mut w);
         assert!(!list_open(&mut app), "esc closes it");
         let rows = viewport(&mut app, 80);
         assert!(
-            rows[1].starts_with('┌') && rows[5].starts_with('└'),
+            rows[6].starts_with('┌') && rows[8].starts_with('└'),
             "{rows:?}"
         );
         key(&mut app, KeyCode::Char('-'), &mut w);
@@ -7329,7 +7468,7 @@ mod slash_tests {
         key(&mut app, KeyCode::Down, &mut w);
         key(&mut app, KeyCode::Down, &mut w); // stays on the last row
         assert_eq!(
-            viewport(&mut app, 80)[2],
+            viewport(&mut app, 80)[3],
             "▸ /hello  skill · say hello in a fixed format"
         );
         key(&mut app, KeyCode::Enter, &mut w);
@@ -7631,7 +7770,7 @@ mod slash_tests {
             }
         }
         app.input.set("/bi");
-        assert!(viewport(&mut app, 80)[1].contains("a⟨U+202E⟩txt.exe"));
+        assert!(viewport(&mut app, 80)[2].contains("a⟨U+202E⟩txt.exe"));
         // More than 200 entries: the rest are not read.
         let many: Vec<_> = (0..300)
             .map(|i| serde_json::json!({"name": format!("s{i}")}))
@@ -7655,14 +7794,14 @@ mod slash_tests {
             on_line(&mut app, start, 200);
             assert!(app.live.skills.is_empty(), "{start}");
             type_text(&mut app, "/", &mut w);
-            assert!(viewport(&mut app, 80)[4].contains("1 of 14"), "{start}");
+            assert!(viewport(&mut app, 80)[5].contains("1 of 14"), "{start}");
             app.input.set("/hel");
-            assert_eq!(viewport(&mut app, 80)[1], "▸ /help  keys and commands");
+            assert_eq!(viewport(&mut app, 80)[2], "▸ /help  keys and commands");
         }
         // Before any `process_start` the commands are listed too.
         let mut app = queue_tests::unstarted_app();
         type_text(&mut app, "/mo", &mut w);
-        assert_eq!(viewport(&mut app, 80)[1], "▸ /model  switch or list models");
+        assert_eq!(viewport(&mut app, 80)[2], "▸ /model  switch or list models");
         assert!(w.is_empty());
     }
 
@@ -7716,18 +7855,18 @@ mod slash_tests {
             app.input.set("/deploy");
             let open = drawn(&mut terminal, &mut app);
             assert!(
-                open[1].starts_with("▸ /deploy-prod  skill · ⟨U+26A0⟩"),
+                open[2].starts_with("▸ /deploy-prod  skill · ⟨U+26A0⟩"),
                 "{open:?}"
             );
             assert!(
-                width < 80 || open[1].contains("⟨U+FE0F⟩ production ⟨U+2764⟩⟨U+FE0F⟩"),
+                width < 80 || open[2].contains("⟨U+FE0F⟩ production ⟨U+2764⟩⟨U+FE0F⟩"),
                 "{open:?}"
             );
             assert!(
-                open[2].starts_with("  /deploy       skill · ไทย ok"),
+                open[3].starts_with("  /deploy       skill · ไทย ok"),
                 "{open:?}"
             );
-            for row in &open[1..5] {
+            for row in &open[2..6] {
                 let plain = |c: char| c.is_ascii() || "▸·…⟨⟩↑↓ไทย".contains(c);
                 assert!(row.chars().all(plain), "{row:?}");
                 assert_eq!(cells(row), usize::from(width), "{row:?}");
@@ -7745,7 +7884,7 @@ mod slash_tests {
 
     /// Round 2: `/queue`, `/proactive` and `/proposals` are not commands when chela is
     /// driven from here (they would reach the model as a prompt), so the list does not
-    /// offer them; typed, `/queue` still goes out as it is.
+    /// offer them unless chela announced them; typed, `/queue` still goes out as it is.
     #[test]
     fn lines_chela_would_send_to_the_model_are_not_listed() {
         let _g = events::display_test_lock();
@@ -7753,6 +7892,10 @@ mod slash_tests {
         for name in ["queue", "proactive", "proposals"] {
             assert!(!listed.iter().any(|i| i.name == name), "{name}");
             assert!(!HELP_ROWS.join(" ").contains(&format!("/{name}")), "{name}");
+            for commands in [None, Some(&[][..])] {
+                let found = slash::Slash::default().open("/", &[], commands);
+                assert!(!found.iter().any(|i| i.name == name), "{name} {commands:?}");
+            }
         }
         let (mut app, mut w) = (app_with(START), Vec::new());
         type_text(&mut app, "/queue", &mut w);
@@ -7818,20 +7961,20 @@ mod slash_tests {
             app.input.set("/th-");
             let open = drawn(&mut terminal, &mut app);
             assert!(
-                open[1].starts_with("▸ /th-clean  skill · ทําความสะอาด build"),
+                open[2].starts_with("▸ /th-clean  skill · ทําความสะอาด build"),
                 "{open:?}"
             );
-            assert!(open[2].starts_with("  /th-water  skill · น้ํา "), "{open:?}");
+            assert!(open[3].starts_with("  /th-water  skill · น้ํา "), "{open:?}");
             let plain = if width < 80 {
                 "ภาษาไทย ทดสอบ ที่นี่"
             } else {
                 "ภาษาไทย ทดสอบ ที่นี่ น้ําใจ "
             };
             assert!(
-                open[3].starts_with(&format!("  /th-plain  skill · {plain}")),
+                open[4].starts_with(&format!("  /th-plain  skill · {plain}")),
                 "{open:?}"
             );
-            for row in &open[1..4] {
+            for row in &open[2..5] {
                 assert!(!row.contains('\u{E33}') && !row.contains('⟨'), "{row:?}");
                 assert_eq!(cells(row), usize::from(width), "{row:?}");
             }
@@ -7862,7 +8005,10 @@ mod slash_tests {
                     .any(|r| r.contains("/compact") || r.contains(" of ")),
                 "{rows:?}"
             );
-            assert!(h < 8 || rows[2].contains("/co"), "{w}x{h}: {rows:?}");
+            assert!(
+                h < 5 || rows[usize::from(h - 3)].contains("/co"),
+                "{w}x{h}: {rows:?}"
+            );
             assert!(!app.slash.shown);
             for code in [KeyCode::Down, KeyCode::Tab] {
                 key(&mut app, code, &mut out);
@@ -7880,11 +8026,11 @@ mod slash_tests {
         app.input.set("/co");
         let rows = drawn(&mut terminal, &mut app);
         assert!(
-            rows[1].starts_with("▸ /compact") && rows[4].contains("1 of 2"),
+            rows[2].starts_with("▸ /compact") && rows[5].contains("1 of 2"),
             "{rows:?}"
         );
         assert!(
-            rows[6].contains("/co") && rows[8].starts_with("chela-tui"),
+            rows[7].contains("/co") && rows[9].starts_with("chela-tui"),
             "{rows:?}"
         );
         assert!(
@@ -7905,10 +8051,10 @@ mod slash_tests {
                 app.input.set("/");
                 let rows = viewport(&mut app, width);
                 assert_eq!(rows.len(), usize::from(VIEWPORT_ROWS));
-                assert!(rows[0].contains("idle"), "{rows:?}");
-                assert!(rows[6].contains('/'), "{rows:?}");
-                assert!(rows[8].starts_with("chela-tui"), "{rows:?}");
-                assert_eq!(rows[9], "");
+                assert_eq!(rows[0], "");
+                assert!(rows[1].contains("idle"), "{rows:?}");
+                assert!(rows[7].contains('/'), "{rows:?}");
+                assert!(rows[9].starts_with("chela-tui"), "{rows:?}");
             }
         }
         events::set_ascii(false);
@@ -7923,7 +8069,7 @@ mod slash_tests {
             type_text(&mut app, "/h", &mut out);
             key(&mut app, KeyCode::Down, &mut out);
             let (_, viewport) = screen_parts(&mut app, w, h);
-            assert!(viewport[2].starts_with("▸ /hello"), "{viewport:?}");
+            assert!(viewport[3].starts_with("▸ /hello"), "{viewport:?}");
             assert_golden(&format!("slash-open.{w}x{h}.txt"), &screen(&mut app, w, h));
         }
     }
@@ -8006,7 +8152,7 @@ mod panel_tests {
         app.pending.clear();
         app.input.set("draft for later");
         let closed = viewport(&mut app, 80);
-        assert!(closed[1].starts_with("┌ ❯ ") && closed[2].contains("draft for later"));
+        assert!(closed[6].starts_with("┌ ❯ ") && closed[7].contains("draft for later"));
         ctrl(&mut app, 't', &mut w);
         let rows = viewport(&mut app, 80);
         assert!(rows[0].contains("idle · 2 agents"), "{rows:?}");
@@ -8253,7 +8399,10 @@ mod panel_tests {
                 rows, before,
                 "{w}x{h}: the frame is the one without a panel"
             );
-            assert!(h < 8 || rows[2].contains("my draft"), "{w}x{h}: {rows:?}");
+            assert!(
+                h < 5 || rows[usize::from(h - 3)].contains("my draft"),
+                "{w}x{h}: {rows:?}"
+            );
             assert_eq!(
                 notices(&app),
                 ["  ↳ the terminal is too short for the work panel"],
@@ -8280,7 +8429,7 @@ mod panel_tests {
         let rows = drawn(&mut short, &mut app);
         assert!(app.panel.is_none());
         assert!(
-            rows[1].starts_with("┌ ❯ ") && rows[2].contains("my draft"),
+            rows[5].starts_with("┌ ❯ ") && rows[6].contains("my draft"),
             "{rows:?}"
         );
         assert_eq!(notices(&app).len(), 1);
@@ -8757,7 +8906,7 @@ mod panel_tests {
                 );
             }
             assert!(
-                screen_of(&terminal)[2].ends_with('│'),
+                screen_of(&terminal)[usize::from(VIEWPORT_ROWS - 3)].ends_with('│'),
                 "{draft:?}: the right border"
             );
         }
@@ -8951,7 +9100,7 @@ mod panel_tests {
         let rows = viewport(&mut app, 80);
         assert!(app.panel.is_none());
         assert!(
-            rows[1].starts_with("┌ ❯ ") && rows[2].contains("my draft"),
+            rows[6].starts_with("┌ ❯ ") && rows[7].contains("my draft"),
             "{rows:?}"
         );
         // A key read before any frame drew the card still goes to the card, not the panel.
@@ -9011,7 +9160,7 @@ mod panel_tests {
         let _g = events::display_test_lock();
         let (mut app, mut w) = (app_with(START), Vec::new());
         app.input.set("/he");
-        assert!(viewport(&mut app, 80)[4].contains("tab complete"));
+        assert!(viewport(&mut app, 80)[5].contains("tab complete"));
         ctrl(&mut app, 't', &mut w);
         let rows = viewport(&mut app, 80);
         assert!(!rows.iter().any(|r| r.contains("tab complete")), "{rows:?}");
@@ -9019,7 +9168,7 @@ mod panel_tests {
         key(&mut app, KeyCode::Tab, &mut w);
         assert_eq!(app.input.text(), "/he", "the hidden list takes no key");
         key(&mut app, KeyCode::Esc, &mut w);
-        assert!(viewport(&mut app, 80)[4].contains("tab complete"));
+        assert!(viewport(&mut app, 80)[5].contains("tab complete"));
         assert_eq!(app.input.text(), "/he");
     }
 
@@ -13093,6 +13242,312 @@ mod wire_tests {
         json!({"type": "input_taken", "input_seq": n, "source": "user", "kind": kind, "waiting": waiting})
     }
 
+    /// chela#609: announced proactive/proposals are listed and sent as command frames.
+    #[test]
+    fn announced_proactive_commands_are_sent_listed_and_shown() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = wired();
+        feed(
+            &mut app,
+            json!({"type": "process_start", "commands": ["proactive", "proposals"]}),
+        );
+        assert_eq!(app.live.commands, ["proactive", "proposals"]);
+        type_line(&mut app, "/help", &mut out);
+        let help = text(&app);
+        assert!(
+            help.contains("/proactive") && help.contains("/proposals"),
+            "{help}"
+        );
+        let listed = app.slash.open("/", &[], super::taken(&app.wire, &app.live));
+        let note = |name: &str| {
+            listed
+                .iter()
+                .find(|i| i.name == name)
+                .map(|i| i.note.clone())
+        };
+        assert_eq!(note("proactive").as_deref(), Some("control wakes"));
+        assert_eq!(note("proposals").as_deref(), Some("saved proposals"));
+        app.pending.clear();
+        for (line, name, args) in [
+            ("/proactive status", "proactive", "status"),
+            ("/proposals", "proposals", ""),
+        ] {
+            type_line(&mut app, line, &mut out);
+            let sent = frames(&out);
+            let (kind, frame) = sent.last().unwrap();
+            assert_eq!(*kind, FrameKind::Command, "{line}");
+            assert_eq!(
+                (&frame["name"], &frame["args"]),
+                (&json!(name), &json!(args))
+            );
+        }
+    }
+
+    /// #609: a wake turn is busy from task_start to turn_end, Esc interrupts it, alt+enter
+    /// steers it, its text is never echoed, and its row shows once.
+    #[test]
+    fn wake_turn_is_busy_esc_steers_and_is_never_echoed() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        app.pending.clear();
+        feed(
+            &mut app,
+            json!({"type": "task_start", "task_number": 1, "wake_source": "timer",
+                "prompt": "wake text"}),
+        );
+        assert!(app.live.busy, "busy from task_start");
+        let rows = text(&app);
+        assert_eq!(rows.matches("started by a wake").count(), 1, "{rows}");
+        assert_eq!(rows.matches("started by a wake timer").count(), 1, "{rows}");
+        assert!(!rows.contains("❯ wake text"), "{rows}");
+        feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+        let before = frames(&out).len();
+        key(&mut app, KeyCode::Esc, KeyModifiers::NONE, &mut out);
+        let sent = frames(&out);
+        assert_eq!(sent.len(), before + 1, "{sent:?}");
+        assert_eq!(sent.last().unwrap().0, FrameKind::Interrupt);
+        assert!(app.live.busy, "Esc keeps the turn busy");
+        app.input.insert("go left");
+        key(&mut app, KeyCode::Enter, KeyModifiers::ALT, &mut out);
+        let sent = frames(&out);
+        assert_eq!(sent.last().unwrap().0, FrameKind::Steer);
+        assert_eq!(sent.last().unwrap().1["text"], json!("go left"));
+        assert!(text(&app).contains("steer: go left"), "{}", text(&app));
+        assert!(app.live.busy);
+        feed(
+            &mut app,
+            json!({"type": "turn_end", "stop_reason": "interrupted", "cost_usd": 0.0}),
+        );
+        assert!(!app.live.busy, "turn_end ends the wake turn");
+    }
+
+    /// #609: a draft typed during a wake turn is queued, not started as a new turn.
+    #[test]
+    fn draft_typed_during_a_wake_turn_is_queued() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        feed(
+            &mut app,
+            json!({"type": "task_start", "task_number": 1, "wake_source": "timer"}),
+        );
+        feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+        type_line(&mut app, "later", &mut out);
+        let sent = frames(&out);
+        assert_eq!(sent.last().unwrap().0, FrameKind::Prompt);
+        assert!(!text(&app).contains("❯ later"), "{}", text(&app));
+        feed(&mut app, received(1, 1));
+        assert!(!text(&app).contains("❯ later"), "{}", text(&app));
+        let strip = approval_card_tests::row_containing(&mut app, 100, "queued (1)");
+        assert!(strip.contains("later"), "{strip}");
+        assert!(app.live.busy);
+        feed(
+            &mut app,
+            json!({"type": "turn_end", "stop_reason": "done", "cost_usd": 0.0}),
+        );
+        assert!(app.live.busy, "the queued line still waits");
+        feed(&mut app, taken(1, "turn", 0));
+        assert_eq!(text(&app).matches("❯ later").count(), 1, "{}", text(&app));
+        feed(&mut app, json!({"type": "turn_start", "turn": 2}));
+        feed(
+            &mut app,
+            json!({"type": "turn_end", "stop_reason": "done", "cost_usd": 0.0}),
+        );
+        assert!(!app.live.busy);
+    }
+
+    /// #609: a wake turn between two typed lines does not shift frame pairing.
+    #[test]
+    fn wake_turn_between_typed_lines_keeps_frame_pairing() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        type_line(&mut app, "first", &mut out);
+        feed(&mut app, received(1, 1));
+        feed(&mut app, taken(1, "turn", 0));
+        feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+        feed(
+            &mut app,
+            json!({"type": "turn_end", "stop_reason": "done", "cost_usd": 0.0}),
+        );
+        feed(
+            &mut app,
+            json!({"type": "task_start", "task_number": 2, "wake_source": "timer",
+                "prompt": "wake text"}),
+        );
+        feed(&mut app, json!({"type": "turn_start", "turn": 2}));
+        feed(
+            &mut app,
+            json!({"type": "turn_end", "stop_reason": "done", "cost_usd": 0.0}),
+        );
+        type_line(&mut app, "second", &mut out);
+        feed(&mut app, received(2, 1));
+        feed(&mut app, taken(2, "turn", 0));
+        feed(&mut app, json!({"type": "turn_start", "turn": 3}));
+        feed(
+            &mut app,
+            json!({"type": "turn_end", "stop_reason": "done", "cost_usd": 0.0}),
+        );
+        let rows = text(&app);
+        assert_eq!(rows.matches("❯ first").count(), 1, "{rows}");
+        assert_eq!(rows.matches("❯ second").count(), 1, "{rows}");
+        assert!(rows.find("❯ first").unwrap() < rows.find("❯ second").unwrap());
+        assert_eq!(rows.matches("started by a wake").count(), 1, "{rows}");
+        assert!(!rows.contains("❯ wake text"), "{rows}");
+        assert!(!app.live.busy, "{rows}");
+    }
+
+    /// #609: input_taken followed by input_ack not_delivered shows the line once, one
+    /// not run row, and clears busy.
+    #[test]
+    fn taken_then_not_delivered_shows_the_line_once_and_clears_busy() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        type_line(&mut app, "work", &mut out);
+        feed(&mut app, received(1, 1));
+        feed(&mut app, taken(1, "turn", 0));
+        assert!(app.live.busy);
+        assert_eq!(text(&app).matches("❯ work").count(), 1);
+        feed(&mut app, rejected("t1", "not_delivered"));
+        let rows = text(&app);
+        assert_eq!(rows.matches("❯ work").count(), 1, "{rows}");
+        assert_eq!(
+            rows.matches("not run (not_delivered): work").count(),
+            1,
+            "{rows}"
+        );
+        assert!(!app.live.busy, "{rows}");
+    }
+
+    /// #609: only the line taken last can still be refused: one that ran before it is
+    /// neither kept nor listed.
+    #[test]
+    fn a_line_that_ran_is_not_listed_after_the_next_one_was_taken() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        for (n, line) in [(1, "/skills"), (2, "/skills"), (3, "work")] {
+            type_line(&mut app, line, &mut out);
+            feed(&mut app, received(n, 1));
+            feed(
+                &mut app,
+                taken(n, if n == 3 { "turn" } else { "command" }, 0),
+            );
+        }
+        feed(&mut app, rejected("t1", "not_delivered"));
+        assert!(!text(&app).contains("not run"), "{}", text(&app));
+        assert!(app.live.busy);
+        feed(&mut app, rejected("t3", "not_delivered"));
+        assert!(text(&app).contains("not run (not_delivered): work"));
+        assert!(!app.live.busy);
+    }
+
+    /// #609: a steer that became a prompt and was then refused leaves nothing busy.
+    #[test]
+    fn a_refused_leftover_steer_clears_busy() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+        type_line(&mut app, "/steer left over", &mut out);
+        feed(
+            &mut app,
+            json!({"type": "input_received", "input_seq": 1, "disposition": "steer", "waiting": 0}),
+        );
+        feed(
+            &mut app,
+            json!({"type": "turn_end", "stop_reason": "done", "cost_usd": 0.0}),
+        );
+        feed(
+            &mut app,
+            json!({"type": "input_taken", "input_seq": 1, "source": "steer", "kind": "turn",
+                "waiting": 0}),
+        );
+        assert!(app.live.busy);
+        feed(&mut app, rejected("t1", "not_delivered"));
+        assert!(!app.live.busy);
+        assert_eq!(text(&app).matches("not run (not_delivered)").count(), 1);
+    }
+
+    /// #609: an approval card in a wake turn works as in any turn.
+    #[test]
+    fn approval_card_in_a_wake_turn_works_like_any_other() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = wired();
+        feed(
+            &mut app,
+            json!({"type": "task_start", "task_number": 1, "wake_source": "timer"}),
+        );
+        feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+        feed(&mut app, request("req1", "ls"));
+        settle(&mut app);
+        assert!(text(&app).contains("started by a wake"));
+        press(&mut app, 'y', &mut out);
+        assert!(app.live.pending_approval.is_none());
+        let sent = frames(&out);
+        assert_eq!(sent.last().unwrap().0, FrameKind::ApprovalAnswer);
+        assert_eq!(sent.last().unwrap().1["decision"], json!("allow"));
+        feed(
+            &mut app,
+            json!({"type": "turn_end", "stop_reason": "done", "cost_usd": 0.0}),
+        );
+        assert!(!app.live.busy);
+    }
+
+    /// #609: a steer left over from a wake turn shows the same rows as in a typed turn.
+    #[test]
+    fn leftover_steer_from_a_wake_turn_shows_the_rows_of_a_typed_turn() {
+        let _g = events::display_test_lock();
+        for dropped in [false, true] {
+            let scenario = |wake: bool| -> Vec<String> {
+                let (mut app, mut out) = starting();
+                queue_start(&mut app);
+                app.pending.clear();
+                if wake {
+                    feed(
+                        &mut app,
+                        json!({"type": "task_start", "task_number": 1, "wake_source": "timer"}),
+                    );
+                }
+                feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+                type_line(&mut app, "/steer left over", &mut out);
+                feed(
+                    &mut app,
+                    json!({"type": "input_received", "input_seq": 1, "disposition": "steer",
+                        "waiting": 0}),
+                );
+                feed(
+                    &mut app,
+                    json!({"type": "turn_end", "stop_reason": "done", "cost_usd": 0.0}),
+                );
+                if dropped {
+                    feed(&mut app, rejected("t1", "not_delivered"));
+                } else {
+                    feed(
+                        &mut app,
+                        json!({"type": "input_taken", "input_seq": 1, "source": "steer",
+                            "kind": "turn", "waiting": 0}),
+                    );
+                    feed(&mut app, json!({"type": "turn_start", "turn": 2}));
+                    feed(
+                        &mut app,
+                        json!({"type": "turn_end", "stop_reason": "done", "cost_usd": 0.0}),
+                    );
+                }
+                text(&app)
+                    .lines()
+                    .filter(|l| !l.contains("started by a wake"))
+                    .map(String::from)
+                    .collect()
+            };
+            let typed = scenario(false);
+            let wake = scenario(true);
+            assert_eq!(typed, wake, "dropped={dropped}");
+        }
+    }
+
     #[test]
     fn work_queue_receipts_do_not_echo_a_framed_line_again() {
         let (mut app, mut out) = starting();
@@ -13236,9 +13691,10 @@ mod wire_tests {
                 _ => error_exit_rows(&mut app, &rx).join("\n"),
             };
             assert_eq!(rows.matches("❯ already ran").count(), 1, "{rows}");
-            assert!(!rows
-                .lines()
-                .any(|l| l.contains("not run") && l.contains("already ran")));
+            assert_eq!(
+                rows.matches("not run (not_delivered): already ran").count(),
+                1
+            );
             assert_eq!(
                 rows.matches("not run (not_delivered): refused by chela")
                     .count(),
@@ -14187,6 +14643,8 @@ if read -r input; then printf '%s %s\n' "$mode" "$input" >> "$TUI_TEST_471_DIR/r
         let bin = dir.join("real-error");
         for (prefix, code, why) in [
             ("", "usage", "unrecognised argument: --bad-flag"),
+            ("", "usage", "--proactive-max-wakes requires a value"),
+            ("", "usage", "--unattended needs --proactive"),
             ("", "config", "invalid config"),
             ("", "model", "unknown model"),
             (
@@ -14366,6 +14824,35 @@ exit 2
     }
 
     #[test]
+    fn proactive_channel_refusals_restart_but_unrelated_refusals_do_not() {
+        let reason = "--proactive needs plain --interactive in this version";
+        assert!(refusal_reason(reason), "{reason}");
+        let event = json!({"type": "error", "code": "usage", "fatal": true, "message": reason});
+        assert_eq!(
+            approval_refusal(&event.to_string()).as_deref(),
+            Some(reason)
+        );
+        assert!(startup_refusal_line(&[], &event.to_string()));
+        let end = r#"{"type":"turn_end","stop_reason":"error"}"#;
+        assert!(startup_refusal_line(&[event.to_string()], end));
+        for reason in [
+            "--model requires a value",
+            "--proactive needs plain --interactive or an interactive --approval-channel session",
+            "--proactive needs plain --interactive or a standalone one-shot run",
+            "--proactive cannot use --session-dir, --detach or --attach",
+            "--proactive-max-wakes requires a value",
+            "--unattended needs --proactive",
+            "--proactive-max-wall needs a proactive one-shot run",
+            "--proactive-max-* needs --proactive",
+        ] {
+            assert!(!refusal_reason(reason), "{reason}");
+            let event = json!({"type": "error", "code": "usage", "fatal": true, "message": reason});
+            assert_eq!(approval_refusal(&event.to_string()), None);
+            assert!(!startup_refusal_line(&[], &event.to_string()));
+        }
+    }
+
+    #[test]
     fn approval_switches_and_policy_spelling_choose_startup_mode() {
         let v = |args: &[&str]| args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let off = "--no-answer-approvals";
@@ -14377,12 +14864,27 @@ exit 2
             (&[on, off][..], None),
             (&[off, on][..], Some(false)),
             (&["--replay", "f"][..], None),
-            (&["--proactive"][..], None),
-            (&["--unattended"][..], None),
+            (&["--proactive"][..], default),
+            (&["--proactive", "--unattended"][..], default),
+            (&["--unattended"][..], default),
+            (&["--unattended", "--idle-min", "5"][..], default),
+            (&["--proactive-max-wakes", "5"][..], default),
+            (&["--proactive-max-wakes=5"][..], default),
+            (&["--proactive-raise-limits"][..], default),
+            (&["--run-budget", "10"][..], default),
             (&["--input-format", "stream-json"][..], None),
+            (&["--approval-channel"][..], None),
+            (&["--proactive-max-wall", "5m"][..], None),
             (&["--approval-parent-tools", "bash"][..], None),
+            (&["--approval-parent-tools=bash"][..], None),
             (&["--orchestrate"][..], None),
             (&["--supervise"][..], None),
+            (&["--result", "out"][..], None),
+            (&["--session-dir", "d"][..], None),
+            (&["--detach"][..], None),
+            (&["--attach", "d"][..], None),
+            (&["--from-seq", "2"][..], None),
+            (&["--steal"][..], None),
             (&["--continue", "saved"][..], default),
             (&["--continue"][..], default),
             (&["--policy", "allow-all"][..], default),

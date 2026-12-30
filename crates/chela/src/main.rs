@@ -1138,6 +1138,9 @@ struct CommonOptions {
     /// an attended parent and decides as the parent does, under the parent's frozen approval set
     /// and a gate that always refuses. Never set together with `approval_channel`.
     approval_parent_tools: Option<std::collections::BTreeSet<String>>,
+    /// chela#712: `--hooks-fingerprint <sha256>` (internal, hidden) — the parent session's
+    /// hooks fingerprint, compared against this process's own hooks before any model call.
+    hooks_fingerprint: Option<String>,
     /// chela#999 PR-1: `--proactive` — timers and background completions may
     /// start a turn at idle (plain `--interactive` only; off by default).
     proactive: bool,
@@ -1211,6 +1214,8 @@ struct OneShotOptions {
     no_user_instructions: bool,
     /// chela#1202: see `CommonOptions::approval_parent_tools`.
     approval_parent_tools: Option<std::collections::BTreeSet<String>>,
+    /// chela#712: see `CommonOptions::hooks_fingerprint`.
+    hooks_fingerprint: Option<String>,
 }
 
 /// chela#412: options for the `--supervise` respawn loop.
@@ -1516,6 +1521,7 @@ impl Cli {
         let mut allow_set_model = false;
         let mut approval_commands = None;
         let mut approval_parent_tools: Option<std::collections::BTreeSet<String>> = None;
+        let mut hooks_fingerprint: Option<String> = None;
         let mut proactive = false;
         let mut wall = None;
         let mut proactive_limits = chela_tools::budget::Limits::default();
@@ -1830,6 +1836,11 @@ impl Cli {
                     );
                     index += 2;
                 }
+                // chela#712: internal; the session's frozen hooks fingerprint.
+                "--hooks-fingerprint" => {
+                    hooks_fingerprint = Some(value("--hooks-fingerprint")?);
+                    index += 2;
+                }
                 "--proactive" => {
                     proactive = true;
                     index += 1;
@@ -2038,6 +2049,12 @@ impl Cli {
         if approval_parent_tools.is_some() && (orchestrate || supervise || attach_dir.is_some()) {
             return Err(
                 "--approval-parent-tools cannot be combined with --orchestrate, --supervise or --attach"
+                    .to_string(),
+            );
+        }
+        if hooks_fingerprint.is_some() && (orchestrate || supervise || attach_dir.is_some()) {
+            return Err(
+                "--hooks-fingerprint cannot be combined with --orchestrate, --supervise or --attach"
                     .to_string(),
             );
         }
@@ -2262,6 +2279,7 @@ impl Cli {
                 system_prompt_file: system_prompt_file.clone(),
                 no_user_instructions,
                 approval_parent_tools: approval_parent_tools.clone(),
+                hooks_fingerprint: hooks_fingerprint.clone(),
             }));
         }
 
@@ -2406,6 +2424,7 @@ impl Cli {
                 allow_set_model,
                 approval_commands_auto: approval_commands == Some(true),
                 approval_parent_tools: approval_parent_tools.clone(),
+                hooks_fingerprint: hooks_fingerprint.clone(),
                 proactive,
                 proactive_limits,
                 proactive_raise_limits,
@@ -2445,6 +2464,7 @@ impl Cli {
             system_prompt_file,
             no_user_instructions,
             approval_parent_tools,
+            hooks_fingerprint,
         }))
     }
 
@@ -4931,6 +4951,23 @@ fn model_facing_probe_reason(why: &SubagentContextError) -> &'static str {
     }
 }
 
+/// chela#712: compare this process's hooks with the session's frozen fingerprint. A
+/// rendered sub-agent launch (marker and `--tools`) must carry the fingerprint too, so a
+/// newer child started by an older parent refuses instead of silently dropping the check.
+fn check_hooks_fingerprint(
+    expected: Option<&str>,
+    hooks: &serde_json::Value,
+    subagent_launch: bool,
+) -> Result<String, &'static str> {
+    let actual = chela_kernel::config::hooks_fingerprint(hooks);
+    match expected {
+        Some(expected) if expected == actual => Ok(actual),
+        Some(_) => Err(chela_kernel::capability::HOOKS_CHANGED),
+        None if subagent_launch => Err(chela_kernel::capability::HOOKS_FINGERPRINT_MISSING),
+        None => Ok(actual),
+    }
+}
+
 /// chela#43 P4-w: the one `SubagentContext` builder the existing `with_subagents` site and
 /// `chela supervisor run` share: it builds the ceiling (`subagent_ceiling`), runs the
 /// startup `admit(&Request::default())` probe and assembles the context. Err is the
@@ -4961,6 +4998,7 @@ fn build_subagent_context(
     unattended: Option<&proposals::Unattended>,
     background: Arc<chela_tools::subagent::Background>,
     budget: Option<Arc<chela_tools::budget::ProactiveBudget>>,
+    hooks_fingerprint: String,
 ) -> Result<chela_tools::subagent::SubagentContext, SubagentContextError> {
     // A child must not retry a sandbox that failed in the parent.
     let mut allowed = allowed.clone();
@@ -4982,7 +5020,8 @@ fn build_subagent_context(
         session,
         subagent_budget,
     )
-    .map_err(SubagentContextError::Confinement)?;
+    .map_err(SubagentContextError::Confinement)?
+    .with_hooks_fingerprint(hooks_fingerprint);
     // Probe once: a field that cannot be granted refuses every spawn, so the agent tool
     // is not wired at all (its calls answer "not available") and the reason is printed.
     // chela#149 A2: a task budget refusal is per spawn (a later task resets the cap), so
@@ -5203,6 +5242,7 @@ fn supervisor_subagent_context(
 ) -> Result<(chela_tools::subagent::SubagentContext, SessionStore, Option<SandboxPreset>), String> {
     let mut options = supervisor_default_options();
     let config = chela_kernel::ChelaConfig::load().map_err(|error| format!("config: {error}"))?;
+    let hooks_fingerprint = chela_kernel::config::hooks_fingerprint(config.hooks());
     let startup = resolve_startup_policy(options.policy);
     let policy_choice = startup.policy_choice;
     // chela#652: an asked level never loosens the config's, and starts nothing it cannot hold.
@@ -5227,7 +5267,7 @@ fn supervisor_subagent_context(
     let (max, queue) = chela_tools::subagent::background_limits(std::env::var_os("CHELA_AGENT_MAX_BACKGROUND").as_deref(), std::env::var_os("CHELA_AGENT_BACKGROUND_QUEUE").as_deref());
     let background = Arc::new(chela_tools::subagent::Background::with_limits(max, queue));
     let (parent_agent_id, _) = chela_kernel::agent_config();
-    let ctx = build_subagent_context(&options, &config, &allowed, policy_choice, &confinement, legacy, &sandbox_gh, &sandbox_tmux, &chain, false, None, None, Some(&store), subagent_budget.as_ref(), std::env::current_exe(), model, parent_agent_id, agent_registry, &emitter, None, secret_redactor, None, background, None).map_err(|error| error.to_string())?;
+    let ctx = build_subagent_context(&options, &config, &allowed, policy_choice, &confinement, legacy, &sandbox_gh, &sandbox_tmux, &chain, false, None, None, Some(&store), subagent_budget.as_ref(), std::env::current_exe(), model, parent_agent_id, agent_registry, &emitter, None, secret_redactor, None, background, None, hooks_fingerprint).map_err(|error| error.to_string())?;
     Ok((ctx, store, options.sandbox_preset))
 }
 
@@ -7015,6 +7055,14 @@ fn build_runtime_with_emitter(
         );
     }
 
+    let subagent_launch = std::env::var_os(chela_kernel::capability::SUBAGENT_ENV).is_some()
+        && options.tools.is_some();
+    let hooks_fingerprint = check_hooks_fingerprint(
+        options.hooks_fingerprint.as_deref(),
+        config.hooks(),
+        subagent_launch,
+    )
+    .map_err(|message| fail(&emitter, ExitCode::Internal, "config", message))?;
     let hooks_section: HooksSection = if config.hooks().is_null() {
         HooksSection::default()
     } else {
@@ -8215,6 +8263,7 @@ fn build_runtime_with_emitter(
                 unattended.as_ref(),
                 Arc::clone(background),
                 budget.clone(),
+                hooks_fingerprint.clone(),
             ) {
                 Ok(ctx) => executor.with_subagents(ctx),
                 Err(why) => {
@@ -8913,7 +8962,7 @@ fn instruction_scope(hermetic: bool, no_user: bool) -> chela_kernel::Instruction
 /// `chela -p` with no flags (no parsing, no registry lookup).
 #[rustfmt::skip] // one line: chela crate LOC budget
 fn supervisor_default_options() -> CommonOptions {
-    CommonOptions { model: None, model_registry_path: None, registry: None, cwd: None, policy: None, auth: None, output_format: OutputFormat::Text, verbose: false, trusted_paths: Vec::new(), sandbox_preset: None, sandbox_gh: SandboxGh::default(), sandbox_tmux: SandboxTmux::default(), fallback_models: Vec::new(), resume: false, continue_session: false, continue_id: None, sessions: false, persist: false, profile: None, mcp_allowlist: None, recall_server: None, tools: None, system_prompt_file: None, hermetic: None, no_user_instructions: false, input_format: None, session_dir: None, detach: false, approval_channel: false, allow_set_model: false, approval_commands_auto: false, intent_nudge: false, approval_parent_tools: None, proactive: false, proactive_limits: chela_tools::budget::Limits::default(), proactive_raise_limits: false, unattended_idle_min: None, include_partial_messages: false, include_tool_progress: false, sandbox_default: Default::default() }
+    CommonOptions { model: None, model_registry_path: None, registry: None, cwd: None, policy: None, auth: None, output_format: OutputFormat::Text, verbose: false, trusted_paths: Vec::new(), sandbox_preset: None, sandbox_gh: SandboxGh::default(), sandbox_tmux: SandboxTmux::default(), fallback_models: Vec::new(), resume: false, continue_session: false, continue_id: None, sessions: false, persist: false, profile: None, mcp_allowlist: None, recall_server: None, tools: None, system_prompt_file: None, hermetic: None, no_user_instructions: false, input_format: None, session_dir: None, detach: false, approval_channel: false, allow_set_model: false, approval_commands_auto: false, intent_nudge: false, approval_parent_tools: None, hooks_fingerprint: None, proactive: false, proactive_limits: chela_tools::budget::Limits::default(), proactive_raise_limits: false, unattended_idle_min: None, include_partial_messages: false, include_tool_progress: false, sandbox_default: Default::default() }
 }
 
 /// chela#1202: the one-shot → common options conversion, its own function so a test can pin that
@@ -8958,6 +9007,7 @@ fn one_shot_common(
         approval_commands_auto: false,
         intent_nudge: false,
         approval_parent_tools: options.approval_parent_tools,
+        hooks_fingerprint: options.hooks_fingerprint,
         proactive: has_lifetime,
         proactive_limits: chela_tools::budget::Limits::default(),
         proactive_raise_limits: false,
@@ -9070,8 +9120,18 @@ fn run_one_shot_with_lifetime(
             // failed result write below cannot skip it.
             let code = chela_transport::startup_failed(code, output_format == OutputFormat::Text);
             if let Some(ref rp) = validated_result_path {
+                use chela_kernel::capability::{HOOKS_CHANGED, HOOKS_FINGERPRINT_MISSING};
                 let summary =
                     chela_transport::last_fatal_error().unwrap_or_else(|| "startup stopped".into());
+                // The parent recognizes a hooks refusal only without a result file.
+                if code == ExitCode::Internal
+                    && matches!(
+                        summary.strip_prefix("[config] "),
+                        Some(HOOKS_CHANGED | HOOKS_FINGERPRINT_MISSING)
+                    )
+                {
+                    return code;
+                }
                 let zero = chela_context::worker_result::CostSummary::ZERO;
                 let start = process_start_for_result;
                 if let Some(c) = error_result(
@@ -14068,6 +14128,7 @@ mod tests {
             None,
             Arc::new(chela_tools::subagent::Background::with_limits(1, 1)),
             None,
+            chela_kernel::config::hooks_fingerprint(config.hooks()),
         )
         .unwrap();
         assert_eq!(ctx.parent_model, "model-parity");
@@ -14093,6 +14154,16 @@ mod tests {
         let got = ctx.ceiling.admit(&req).unwrap();
         assert_eq!(got.tools(), want.tools());
         assert_eq!(got.needs(), want.needs());
+        let rendered = got.render();
+        let argv: Vec<&str> = rendered.argv().iter().map(String::as_str).collect();
+        let at = argv
+            .iter()
+            .position(|a| *a == "--hooks-fingerprint")
+            .expect("build_subagent_context carries the hooks fingerprint");
+        assert_eq!(
+            argv[at + 1],
+            chela_kernel::config::hooks_fingerprint(config.hooks())
+        );
     }
 
     #[test]
@@ -21150,6 +21221,7 @@ truncated-stream gap"
                 system_prompt_file: None,
                 no_user_instructions: false,
                 approval_parent_tools: None,
+                hooks_fingerprint: None,
             })
         );
     }
@@ -21194,6 +21266,7 @@ truncated-stream gap"
                 system_prompt_file: None,
                 no_user_instructions: false,
                 approval_parent_tools: None,
+                hooks_fingerprint: None,
             })
         );
     }
@@ -21292,6 +21365,7 @@ truncated-stream gap"
                 system_prompt_file: None,
                 no_user_instructions: false,
                 approval_parent_tools: None,
+                hooks_fingerprint: None,
             })
         );
     }
@@ -21404,6 +21478,7 @@ truncated-stream gap"
                 system_prompt_file: None,
                 no_user_instructions: false,
                 approval_parent_tools: None,
+                hooks_fingerprint: None,
             })
         );
     }
@@ -21618,6 +21693,7 @@ truncated-stream gap"
                 system_prompt_file: None,
                 no_user_instructions: false,
                 approval_parent_tools: None,
+                hooks_fingerprint: None,
             })
         );
 
@@ -21648,6 +21724,7 @@ truncated-stream gap"
                 system_prompt_file: None,
                 no_user_instructions: false,
                 approval_parent_tools: None,
+                hooks_fingerprint: None,
             })
         );
     }
@@ -22315,6 +22392,7 @@ truncated-stream gap"
                 approval_commands_auto: false,
                 intent_nudge: false,
                 approval_parent_tools: None,
+                hooks_fingerprint: None,
                 proactive: false,
                 proactive_limits: chela_tools::budget::Limits::default(),
                 proactive_raise_limits: false,
@@ -22367,6 +22445,7 @@ truncated-stream gap"
                 approval_commands_auto: false,
                 intent_nudge: false,
                 approval_parent_tools: None,
+                hooks_fingerprint: None,
                 proactive: false,
                 proactive_limits: chela_tools::budget::Limits::default(),
                 proactive_raise_limits: false,
@@ -22432,6 +22511,7 @@ truncated-stream gap"
                 approval_commands_auto: false,
                 intent_nudge: false,
                 approval_parent_tools: None,
+                hooks_fingerprint: None,
                 proactive: false,
                 proactive_limits: chela_tools::budget::Limits::default(),
                 proactive_raise_limits: false,
@@ -25130,6 +25210,7 @@ truncated-stream gap"
                 system_prompt_file: None,
                 no_user_instructions: false,
                 approval_parent_tools: None,
+                hooks_fingerprint: None,
             })
         );
     }
@@ -25168,6 +25249,7 @@ truncated-stream gap"
                 system_prompt_file: None,
                 no_user_instructions: false,
                 approval_parent_tools: None,
+                hooks_fingerprint: None,
             })
         );
     }
@@ -25204,6 +25286,7 @@ truncated-stream gap"
                 system_prompt_file: None,
                 no_user_instructions: false,
                 approval_parent_tools: None,
+                hooks_fingerprint: None,
             })
         );
     }
@@ -25351,6 +25434,7 @@ truncated-stream gap"
                 approval_commands_auto: false,
                 intent_nudge: false,
                 approval_parent_tools: None,
+                hooks_fingerprint: None,
                 proactive: false,
                 proactive_limits: chela_tools::budget::Limits::default(),
                 proactive_raise_limits: false,
@@ -28420,6 +28504,97 @@ mod t1202_tests {
         assert!(common.no_user_instructions);
         assert_eq!(common.approval_parent_tools, Some(set(&["bash"])));
         assert!(!common.approval_channel, "a child is never itself attended");
+    }
+
+    #[test]
+    fn t712_parse_and_convert_hooks_fingerprint() {
+        let parsed = parse_cli(&[
+            "-p".to_string(),
+            "x".to_string(),
+            "--hooks-fingerprint".to_string(),
+            "abc123".to_string(),
+        ]);
+        let Ok(Cli::OneShot(o)) = parsed else {
+            panic!("must parse: {parsed:?}")
+        };
+        assert_eq!(o.hooks_fingerprint.as_deref(), Some("abc123"));
+        let common = one_shot_common(o, OutputFormat::Text, false, false);
+        assert_eq!(common.hooks_fingerprint.as_deref(), Some("abc123"));
+        let none = parse_cli(&["-p".to_string(), "x".to_string()]);
+        assert!(matches!(&none, Ok(Cli::OneShot(o)) if o.hooks_fingerprint.is_none()));
+        let missing = parse_cli(&[
+            "-p".to_string(),
+            "x".to_string(),
+            "--hooks-fingerprint".to_string(),
+        ]);
+        assert!(missing.is_err(), "flag without value");
+        for mode in [
+            ["--orchestrate"].as_slice(),
+            &["--supervise"],
+            &["--attach", "/x"],
+        ] {
+            let mut args: Vec<String> = mode.iter().map(|s| s.to_string()).collect();
+            args.extend(["--hooks-fingerprint", "abc"].map(String::from));
+            let r = parse_cli(&args);
+            assert!(
+                matches!(&r, Err(m) if m.contains("--hooks-fingerprint cannot be combined")),
+                "{mode:?}: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn t712_hooks_fingerprint_check_refuses_changes_and_missing_subagent_fingerprint() {
+        let hooks = serde_json::json!({
+            "PreToolUse": [{"tool": "bash", "command": ["/bin/true"]}]
+        });
+        let fp = chela_kernel::config::hooks_fingerprint(&hooks);
+        assert_eq!(
+            check_hooks_fingerprint(Some(&fp), &hooks, false),
+            Ok(fp.clone())
+        );
+        assert_eq!(
+            check_hooks_fingerprint(Some(&fp), &hooks, true),
+            Ok(fp.clone())
+        );
+        // Removed, added and edited hooks refuse before any model call or tool.
+        let removed = serde_json::json!({});
+        let added = serde_json::json!({
+            "PreToolUse": [{"tool": "bash", "command": ["/bin/true"]}],
+            "PostToolUse": [{"tool": "bash", "command": ["/bin/true"]}]
+        });
+        let edited = serde_json::json!({
+            "PreToolUse": [{"tool": "bash", "command": ["/bin/false"]}]
+        });
+        for changed in [&removed, &added, &edited] {
+            assert_eq!(
+                check_hooks_fingerprint(Some(&fp), changed, true),
+                Err(chela_kernel::capability::HOOKS_CHANGED)
+            );
+        }
+        // A plain user run without a flag ignores the hooks; a sub-agent launch without one
+        // refuses clearly (an older parent).
+        assert!(check_hooks_fingerprint(None, &hooks, false).is_ok());
+        assert_eq!(
+            check_hooks_fingerprint(None, &hooks, true),
+            Err(chela_kernel::capability::HOOKS_FINGERPRINT_MISSING)
+        );
+        // No hooks equals an empty section, and key order does not matter.
+        let empty = chela_kernel::config::hooks_fingerprint(&serde_json::Value::Null);
+        assert_eq!(
+            check_hooks_fingerprint(Some(&empty), &serde_json::json!({}), true),
+            Ok(empty.clone())
+        );
+        let reordered = serde_json::json!({
+            "PostToolUse": [],
+            "PreToolUse": [{"command": ["/bin/true"], "tool": "bash"}]
+        });
+        let original_order = serde_json::json!({
+            "PreToolUse": [{"tool": "bash", "command": ["/bin/true"]}],
+            "PostToolUse": []
+        });
+        let order_fp = chela_kernel::config::hooks_fingerprint(&original_order);
+        assert!(check_hooks_fingerprint(Some(&order_fp), &reordered, true).is_ok());
     }
 
     #[test]

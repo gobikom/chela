@@ -12,6 +12,42 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::thai_words;
 
+/// Wrap an editable draft at whole clusters, keeping the cursor in display cells.
+pub fn input_rows(text: &str, cursor: usize, width: usize) -> (Vec<&str>, usize, usize) {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    let (mut start, mut at, mut used) = (0, 0, 0);
+    let (mut row, mut col) = (0, 0);
+    for unit in thai_words::units(text) {
+        let newline = unit.ends_with('\n');
+        let w = if newline { 0 } else { crate::cells(unit) };
+        if used > 0 && (used + w > width || (used == width && at == cursor)) {
+            rows.push(&text[start..at]);
+            (start, used) = (at, 0);
+        }
+        if (at..at + unit.len()).contains(&cursor) {
+            // The editor may stop inside an already decomposed sara am.
+            (row, col) = (rows.len(), used + crate::cells(&text[at..cursor]));
+        }
+        if newline {
+            rows.push(&text[start..at]);
+            (start, used) = (at + unit.len(), 0);
+        } else {
+            used += w.min(width);
+        }
+        at += unit.len();
+    }
+    rows.push(&text[start..]);
+    if cursor == at {
+        if used == width {
+            rows.push("");
+            used = 0;
+        }
+        (row, col) = (rows.len() - 1, used);
+    }
+    (rows, row, col)
+}
+
 /// Split one logical line (spans, may contain '\n') into rows no wider than `width`.
 /// The floor is 2 cells, the widest grapheme the painter keeps (`MAX_UNIT_CELLS`), so
 /// a row is never wider than a terminal of 2 or more columns. The old floor of 8 made

@@ -1366,6 +1366,21 @@ fn safe_id(text: &str) -> String {
         .collect()
 }
 
+/// Whether an idle session must store a sub-agent with these tools as a proposal. A policy or
+/// `--approval-commands auto` can open a tool without a question, so the approval list alone
+/// does not say it. A new built-in tool counts until someone lists it as harmless; an MCP
+/// tool counts only when the policy asks about it.
+fn write_capable(tools: &BTreeSet<String>, approval: &BTreeSet<String>) -> bool {
+    tools.iter().any(|t| {
+        let harmless = match t.as_str() {
+            "write_file" | "edit_file" => false,
+            "monitor_check" | "agent_list" | "agent_status" => true,
+            t => t.starts_with("mcp__") || crate::COMMAND_FREE_TOOLS.contains(&t),
+        };
+        approval.contains(t) || !harmless
+    })
+}
+
 impl SubagentContext {
     fn decision(&self, id: &str, decision: Decision) -> Result<(), ToolError> {
         self.on_note.as_ref().map_or(Ok(()), |sink| {
@@ -1539,9 +1554,8 @@ impl SubagentContext {
             cap_room: true,
             unattended: !approved && attendance.is_some_and(|a| a.attendance.unattended()),
             write_capable: def.as_ref().is_ok_and(|d| {
-                !allowed_for(d, parent_tools)
-                    .0
-                    .is_disjoint(self.ceiling.approval_tools())
+                let tools = allowed_for(d, parent_tools).0;
+                write_capable(&tools, self.ceiling.approval_tools())
             }),
             chosen,
         });
@@ -2133,7 +2147,7 @@ impl SubagentContext {
             self.launch_refusal(per_call).is_some()
                 || chela_providers::process_group::shutting_down()
                 || (!approved
-                    && !tools.is_disjoint(self.ceiling.approval_tools())
+                    && write_capable(&tools, self.ceiling.approval_tools())
                     && self
                         .attendance
                         .as_ref()
@@ -2443,6 +2457,33 @@ impl SubagentContext {
                     false,
                 );
             }
+            let (stderr_tail, cut) = read_stderr_tail(&stderr_path);
+            let fatal_text = events
+                .as_ref()
+                .and_then(|event| event.as_ref().ok())
+                .and_then(|(_, message)| message.as_deref());
+            if exit_code == chela_transport::ExitCode::Internal.code()
+                && matches!(&result_read, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
+                // A clipped first line is not evidence of a refusal.
+                let lines = if cut {
+                    stderr_tail.split_once('\n').map_or("", |(_, rest)| rest)
+                } else {
+                    &stderr_tail
+                };
+                if let Some((reason, message)) = hooks_refusal(&stderr_path, lines, fatal_text) {
+                    finish("error");
+                    return ran_out(
+                        Err(ToolError::new(message.to_string())),
+                        WorkerStatus::Error,
+                        reason.to_owned(),
+                        exit_code,
+                        message.to_string(),
+                        None,
+                        false,
+                    );
+                }
+            }
             // Keep ordinary tool-call error handling, but let the ledger supervisor
             // evaluate a report from a child whose typed block agrees with its exit.
             if exit_code == chela_transport::ExitCode::Blocked.code()
@@ -2498,7 +2539,7 @@ impl SubagentContext {
                     .filter(|s| !s.trim().is_empty())
                     .or_else(|| fatal.clone().ok().flatten())
                     .unwrap_or_default();
-                let diagnostic = exit_detail(&tail_of(&stderr_path), fatal);
+                let diagnostic = exit_detail(stderr_tail.trim(), fatal);
                 let typed_reason = result_reason
                     .filter(|r| !r.is_empty())
                     .map(str::to_owned)
@@ -3050,6 +3091,10 @@ pub(crate) fn spawn_with_retry(
 /// The last `STDERR_TAIL` bytes of the child's stderr log. chela#912: an unreadable log is
 /// named, never an empty tail that leaves `child exited 10: ` with no diagnostics.
 fn tail_of(path: &Path) -> String {
+    read_stderr_tail(path).0.trim().to_owned()
+}
+
+fn read_stderr_tail(path: &Path) -> (String, bool) {
     let read = || -> std::io::Result<(Vec<u8>, bool)> {
         let mut file = std::fs::File::open(path)?;
         let len = file.metadata()?.len();
@@ -3062,10 +3107,11 @@ fn tail_of(path: &Path) -> String {
     };
     match read() {
         // chela#512: the child's stderr is a final output; the one child-output gate.
-        Ok((buf, cut)) => child_output(&String::from_utf8_lossy(&buf), cut, "child-stderr")
-            .trim()
-            .to_string(),
-        Err(e) => format!("[stderr log unreadable: {e}]"),
+        Ok((buf, cut)) => (
+            child_output(&String::from_utf8_lossy(&buf), cut, "child-stderr").into_owned(),
+            cut,
+        ),
+        Err(e) => (format!("[stderr log unreadable: {e}]"), false),
     }
 }
 
@@ -3271,6 +3317,41 @@ fn read_cut_line(path: &Path, len: u64, window: &[u8]) -> std::io::Result<(Vec<u
     }
     line.extend_from_slice(window);
     Ok((line, complete || pos == 0))
+}
+
+/// chela#712: a child's hooks refusal reaches the model in its plain words, not repeated
+/// inside the stderr/fatal diagnostic. Returns `(exit_reason, message)`.
+fn hooks_refusal(
+    path: &Path,
+    tail: &str,
+    fatal: Option<&str>,
+) -> Option<(&'static str, &'static str)> {
+    use chela_kernel::capability::{HOOKS_CHANGED, HOOKS_FINGERPRINT_MISSING, HOOKS_UNSUPPORTED};
+    const UNSUPPORTED: &str = "unrecognised argument: --hooks-fingerprint";
+    const USAGE_LINE: &str = "chela: unrecognised argument: --hooks-fingerprint";
+    let said_config = |message| {
+        fatal == Some(message)
+            || tail.lines().any(|line| {
+                line.strip_prefix("❌ startup failed (exit code 10): [config] ") == Some(message)
+            })
+    };
+    if said_config(HOOKS_CHANGED) {
+        Some(("hooks_changed", HOOKS_CHANGED))
+    } else if said_config(HOOKS_FINGERPRINT_MISSING) {
+        Some(("hooks_fingerprint_missing", HOOKS_FINGERPRINT_MISSING))
+    } else if fatal == Some(UNSUPPORTED) || tail.lines().any(|line| line == USAGE_LINE) || {
+        // Usage help can push the older child's first stderr line out of the tail.
+        let mut first = [0; USAGE_LINE.len() + 1];
+        std::fs::File::open(path)
+            .and_then(|mut f| f.read_exact(&mut first))
+            .is_ok()
+            && first.ends_with(b"\n")
+            && first.starts_with(USAGE_LINE.as_bytes())
+    } {
+        Some(("hooks_unsupported", HOOKS_UNSUPPORTED))
+    } else {
+        None
+    }
 }
 
 /// Detail after a non-zero child exit. `Ok(Some)` keeps today's wording; `Err` is
@@ -5770,6 +5851,113 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
         assert_eq!(exit_detail("tail", Ok(None)), "tail");
     }
 
+    fn hooks_child(tag: &str, script: &str) -> RunOut {
+        let f = Fixture::new(tag, script);
+        f.ctx().run_parsed_with(
+            true,
+            "hooks",
+            serde_json::from_str(CALL).unwrap(),
+            false,
+            &mut None,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn hooks_fatal(code: &str, message: &str) -> String {
+        let event =
+            serde_json::json!({"type": "error", "fatal": true, "code": code, "message": message});
+        format!("echo '{event}' >> \"$L\"")
+    }
+
+    use chela_kernel::capability::{HOOKS_CHANGED, HOOKS_FINGERPRINT_MISSING, HOOKS_UNSUPPORTED};
+
+    #[test]
+    fn t712_hooks_refusals_return_the_plain_message() {
+        let cases = [
+            ("hooks_changed", format!("echo '❌ startup failed (exit code 10): [config] {HOOKS_CHANGED}' >&2"), HOOKS_CHANGED),
+            ("hooks_fingerprint_missing", logging(&hooks_fatal("config", HOOKS_FINGERPRINT_MISSING)), HOOKS_FINGERPRINT_MISSING),
+            ("hooks_unsupported", "echo 'chela: unrecognised argument: --hooks-fingerprint' >&2\nprintf '%4096s\\n' 'usage help' >&2".to_owned(), HOOKS_UNSUPPORTED),
+        ];
+        for (reason, script, message) in cases {
+            let out = hooks_child(reason, &format!("{script}\nexit 10"));
+            assert_eq!(out.tool.unwrap_err().to_string(), message);
+            let InprocOutcome::Ran(result) = out.inproc else {
+                panic!("expected child result")
+            };
+            assert_eq!(result.exit_reason, reason);
+            assert_eq!(result.summary, message);
+        }
+    }
+
+    #[test]
+    fn t712_hooks_refusal_reaches_background_notice_once() {
+        let event = hooks_fatal("config", HOOKS_CHANGED);
+        let f = Fixture::new("hooks-bg", &logging(&format!("{event}\nexit 10")));
+        let ctx = Arc::new(f.ctx());
+        ctx.dispatch("hooks-bg", &call_for("bg", BG).2)
+            .expect("started");
+        let notice = &notices(&ctx, 1)[0];
+        assert_eq!(notice.matches(HOOKS_CHANGED).count(), 1, "{notice}");
+    }
+
+    #[test]
+    fn t712_hooks_mentions_are_not_refusals() {
+        let mention = format!("echo 'saw {HOOKS_CHANGED}, {HOOKS_FINGERPRINT_MISSING}, and unrecognised argument: --hooks-fingerprint in output' >&2");
+        let exact =
+            format!("echo '❌ startup failed (exit code 10): [config] {HOOKS_CHANGED}' >&2");
+        let unrelated = hooks_fatal("internal", &format!("saw {HOOKS_CHANGED} in output"));
+        for (tag, exit, body, reason) in [
+            ("hooks-exit-1", 1, format!("{mention}\n{exact}"), "exited 1"),
+            (
+                "hooks-with-result",
+                10,
+                format!("{mention}\n{exact}\n{}", writes("ordinary failure")),
+                "exited 10",
+            ),
+            (
+                "hooks-with-bad-result",
+                10,
+                format!(
+                    "{exact}\n{}\necho invalid > \"$R\"",
+                    writes("ordinary failure")
+                ),
+                "exited 10",
+            ),
+            ("hooks-mention-only", 10, mention, "exited 10"),
+        ] {
+            let script = logging(&format!("{unrelated}\n{body}\nexit {exit}"));
+            let out = hooks_child(tag, &script);
+            let InprocOutcome::Ran(result) = out.inproc else {
+                panic!("expected child result")
+            };
+            assert_eq!(result.exit_reason, reason, "{tag}");
+            assert!(
+                out.tool
+                    .unwrap_err()
+                    .to_string()
+                    .starts_with(&format!("child {reason}: ")),
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn t712_hooks_refusal_does_not_hide_credit_stop() {
+        let credit = hooks_fatal("credits_exhausted", "out of credits");
+        let script = logging(&format!(
+            "{credit}\necho 'saw {HOOKS_CHANGED} in output' >&2\n\
+             echo '❌ startup failed (exit code 10): [config] {HOOKS_CHANGED}' >&2\nexit 10"
+        ));
+        let error = hooks_child("hooks-credit", &script).tool.unwrap_err();
+        assert_eq!(
+            error.credit_stop().map(|stop| stop.kind()),
+            Some("credits_exhausted")
+        );
+    }
+
     /// A fake child that writes its events log the way the real one does: from the
     /// `CHELA_AGENT_ID` / `CHELA_SESSION_NAME` the runner passes (both the child id), so the
     /// `find_child_log` id binding sees the production name. `$$` is the pid the runner
@@ -7541,6 +7729,85 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
         one_decision(&seen, Down::Proposal, "unattended");
         assert_eq!(budget.spent().spawns, 0);
         no_slots(&ctx);
+    }
+
+    /// Command tools that need no approval (`--approval-commands auto`) still make an idle
+    /// sub-agent a proposal; the same call runs while the person is there.
+    #[test]
+    fn an_idle_command_child_is_proposed_even_when_commands_need_no_approval() {
+        let f = Fixture::new("auto-proposal", "exit 99");
+        for idle in [true, false] {
+            let (mut ctx, budget, _) = budgeted(&f, with_spawns(1));
+            let probe = proposal_probe(&mut ctx, idle);
+            let open = Arc::get_mut(&mut ctx).unwrap();
+            open.ceiling = fixture_ceiling(&f.dir, |c| c.approval_tools = BTreeSet::new());
+            let out = ctx.dispatch("p", &write_call(false));
+            assert_eq!(out.is_ok_and(|o| o == proposal_notice(7)), idle);
+            assert_eq!(probe.rows.lock().unwrap().len(), usize::from(idle));
+            assert_eq!(budget.spent().spawns == 0, idle);
+        }
+    }
+
+    /// The same for a sub-agent whose only open tool writes files; one that only reads runs.
+    #[test]
+    fn an_idle_file_writing_child_is_proposed_even_when_writes_need_no_approval() {
+        for (tool, proposed) in [
+            ("write_file", true),
+            ("edit_file", true),
+            ("agent_send", true),
+            ("monitor_stop", true),
+            ("a_new_tool", true),
+            ("read_file", false),
+            ("agent_list", false),
+            ("mcp__srv__look", false),
+        ] {
+            let f = Fixture::new("write-proposal", &writes("ran"));
+            let (mut ctx, budget, _) = budgeted(&f, with_spawns(1));
+            let probe = proposal_probe(&mut ctx, true);
+            Arc::get_mut(&mut ctx).unwrap().ceiling = fixture_ceiling(&f.dir, |c| {
+                c.tools = [tool.to_string()].into();
+                c.approval_tools = BTreeSet::new();
+            });
+            let out = ctx.dispatch("p", &write_call(false));
+            assert_eq!(
+                out.as_ref().is_ok_and(|o| *o == proposal_notice(7)),
+                proposed,
+                "{tool}: {out:?}"
+            );
+            assert_eq!(probe.rows.lock().unwrap().len(), usize::from(proposed));
+            assert_eq!(budget.spent().spawns == 0, proposed, "{tool}");
+        }
+    }
+
+    /// The person leaves between the gate and the start of the sub-agent.
+    #[test]
+    fn a_child_that_can_write_does_not_start_when_the_session_goes_idle_at_the_spawn() {
+        isolated(
+            "a_child_that_can_write_does_not_start_when_the_session_goes_idle_at_the_spawn",
+            || {
+                for (tool, starts) in [("write_file", false), ("bash", false), ("read_file", true)]
+                {
+                    let f = Fixture::new("idle-at-spawn", &writes("ran"));
+                    let (mut ctx, _, _) = budgeted(&f, with_spawns(1));
+                    let probe = proposal_probe(&mut ctx, false);
+                    Arc::get_mut(&mut ctx).unwrap().ceiling = fixture_ceiling(&f.dir, |c| {
+                        c.tools = [tool.to_string()].into();
+                        c.approval_tools = BTreeSet::new();
+                    });
+                    let idle = probe.clone();
+                    chela_policy::process_registry::set_seam_for_tests(Some(Box::new(
+                        move |point| {
+                            if point == "subagent-before-gate" {
+                                idle.idle.store(true, Ordering::SeqCst);
+                            }
+                        },
+                    )));
+                    let out = ctx.dispatch("p", &write_call(false));
+                    chela_policy::process_registry::set_seam_for_tests(None);
+                    assert_eq!(out.is_ok(), starts, "{tool}: {out:?}");
+                }
+            },
+        );
     }
 
     #[test]
