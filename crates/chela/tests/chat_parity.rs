@@ -2699,6 +2699,53 @@ fn plain_exit_sweeps_a_background_agent() {
     check_background_shutdown(Loop::Plain, true, 1);
 }
 
+#[test]
+fn plain_eof_still_delivers_a_finished_background_agent() {
+    check_finished_result_at_eof(Loop::Plain, 0, None);
+}
+
+#[test]
+fn framed_eof_still_delivers_a_finished_background_agent() {
+    check_finished_result_at_eof(Loop::Framed, 10, Some("reader_dead"));
+}
+
+/// The agent ends while the parent's reply is held; then stdin closes.
+fn check_finished_result_at_eof(kind: Loop, code: i32, reason: Option<&str>) {
+    let sandbox = Sandbox::new();
+    write_agent(&sandbox);
+    let main_reply = Gate::default();
+    let child_reply = Gate::default();
+    let (main, child) = (main_reply.clone(), child_reply.clone());
+    let mock = Mock::start(move |body, n| {
+        if n == 0 {
+            return Reply::background_agents(1);
+        }
+        if is_parent(body) {
+            main.wait();
+            Reply::text("parent finished")
+        } else {
+            child.wait();
+            Reply::text("child report")
+        }
+    });
+    let mut chat = Chat::start_as(kind, &sandbox, &mock, &["--policy", "allow-all"]);
+    chat.say("start an agent");
+    chat.wait("the parent's second request", |_| {
+        mock.bodies().iter().filter(|body| is_parent(body)).count() == 2
+    });
+    child_reply.open();
+    chat.wait("the agent's end", |chat| {
+        chat.events().iter().any(|e| e["type"] == "subagent_end")
+    });
+    chat.stdin.take();
+    main_reply.open();
+    chat.assert_exit(code, reason);
+    let bodies = mock.bodies();
+    let parent: Vec<_> = bodies.iter().filter(|body| is_parent(body)).collect();
+    assert_eq!(parent.len(), 3, "{}", chat.report());
+    assert!(parent[2].contains("child report"), "{}", parent[2]);
+}
+
 fn check_background_shutdown(kind: Loop, quit: bool, count: usize) {
     let sandbox = Sandbox::new();
     write_agent(&sandbox);

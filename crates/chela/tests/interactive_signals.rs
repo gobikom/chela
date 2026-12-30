@@ -2520,7 +2520,8 @@ fn same_termios(a: &libc::termios, b: &libc::termios) -> bool {
     a.c_iflag == b.c_iflag
         && a.c_oflag == b.c_oflag
         && a.c_cflag == b.c_cflag
-        && a.c_lflag == b.c_lflag
+        // macOS sets PENDIN by itself when a tty returns to line mode.
+        && a.c_lflag & !libc::PENDIN == b.c_lflag & !libc::PENDIN
         && a.c_cc == b.c_cc
 }
 
