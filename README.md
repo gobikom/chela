@@ -12,7 +12,7 @@ Guardrails, task state and verify-before-done live in the code, not in prompt te
 
 ### Prebuilt binaries (macOS, Linux)
 
-If the [releases page](https://github.com/gobikom/chela/releases) is empty, no release is published yet: [build from source](#build-from-source).
+Download a release from the [releases page](https://github.com/gobikom/chela/releases). On another platform, [build from source](#build-from-source).
 
 A release carries one tarball per platform, `SHA256SUMS`, and a Sigstore bundle (`.sigstore.json`) next to every file. A tarball holds `chela`, `chela-tui`, the licenses and `NOTICE`.
 
