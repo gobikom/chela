@@ -21,7 +21,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("skills", "list skills"),
     ("status", "session status"),
     ("bg", "background work"),
-    ("changes", "list files written in each turn"),
+    ("changes", "list files each turn wrote"),
     ("undo", "undo a turn's file changes"),
     ("redo", "redo a turn's file changes"),
     ("tasks", "queued tasks"),
