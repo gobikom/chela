@@ -1,6 +1,6 @@
 # Refs #740: /diff compares original text only for redacted matches, without new line tables.
 # The display redactor guards against line breaks introduced by labels: chela-context 14664 -> 14668.
-# The reply adds a header note without changing hunk selection: chela-tools 29998 -> 30060.
+# The reply adds header notes only after reserving space for all other output: chela-tools 29998 -> 30082.
 [budgets]
 chela-context = 4
-chela-tools = 62
+chela-tools = 84

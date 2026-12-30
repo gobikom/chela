@@ -20,6 +20,7 @@ const NO_NEWLINE: &str = "\\ No newline at end of file";
 
 pub(super) struct Reply {
     text: String,
+    masked_notes: Vec<(usize, String)>,
     remaining: usize,
     hidden: usize,
     hidden_files: usize,
@@ -31,6 +32,7 @@ impl Reply {
     pub(super) fn new(turn: u32) -> Self {
         Self {
             text: format!("Turn {turn}\n"),
+            masked_notes: Vec::new(),
             remaining: COMMAND_LINES,
             hidden: 0,
             hidden_files: 0,
@@ -111,10 +113,14 @@ impl Reply {
         let added: usize = edits.iter().map(|e| e.new.len()).sum();
         let removed: usize = edits.iter().map(|e| e.old.len()).sum();
         let _ = write!(header, " +{added} -{removed}{mode}");
-        if before.is_some() && !redactor.has_multiline_labels() {
-            append_masked_note(&mut header, (&a, &b), (old_text, new_text), &edits);
-        }
         let show = self.header(&header);
+        if show && before.is_some() && !redactor.has_multiline_labels() {
+            header.clear();
+            append_masked_note(&mut header, (&a, &b), (old_text, new_text), &edits);
+            if !header.is_empty() {
+                self.masked_notes.push((self.text.len() - 1, header));
+            }
+        }
         let mut left = if show {
             FILE_LINES.min(self.remaining)
         } else {
@@ -172,6 +178,22 @@ impl Reply {
         } else {
             "ok"
         };
+        // Notes spend only the space left after the complete unadorned reply.
+        let mut space = REPLY_BYTES.saturating_sub(self.text.len());
+        let mut text = String::new();
+        let mut start = 0;
+        for (end, note) in self.masked_notes {
+            if note.len() <= space {
+                text.push_str(&self.text[start..end]);
+                text.push_str(&note);
+                start = end;
+                space -= note.len();
+            }
+        }
+        if start != 0 {
+            text.push_str(&self.text[start..]);
+            self.text = text;
+        }
         (code, self.text)
     }
 }
@@ -561,6 +583,115 @@ mod tests {
                 "masked fixture text escaped"
             );
             text
+        }
+    }
+
+    const MASKED_NOTE: &str = ", 1 more line changed only in masked text";
+    const FILE_HEADER: &str = "  \"file\": edited +1 -1\n";
+    const FILE_HUNK: &str = "@@ -1,2 +1,2 @@\n [REDACTED:TEST]\n-before\n+after\n";
+    const LATER_HEADER: &str =
+        "  \"later-file-with-a-long-name-that-fills-the-budget\": created +0 -0\n";
+
+    fn masked_edit(reply: &mut Reply, label: &str, hidden_change: bool, f: &MaskedFixture) {
+        let old = format!("{}\nbefore\n", MaskedFixture::OLD);
+        let value = if hidden_change {
+            MaskedFixture::NEW
+        } else {
+            MaskedFixture::OLD
+        };
+        let new = format!("{value}\nafter\n");
+        reply.file(
+            label,
+            Ok((
+                Some(Arc::new(image(old.as_bytes(), 0o644))),
+                image(new.as_bytes(), 0o644),
+            )),
+            &f.0,
+        );
+    }
+
+    fn check_masked_note_priority(headroom: usize, ending: &str, later: bool) {
+        // Earlier notes consume the space freed by the unused footer reserve.
+        let spare =
+            FOOTER_BYTES + 80 + headroom - COVERAGE.len() - FILE_HEADER.len() - ending.len();
+        let earlier = spare / MASKED_NOTE.len();
+        let f = MaskedFixture::new();
+        let render = |hidden_change| {
+            let mut reply = Reply::new(1);
+            for i in 0..earlier {
+                masked_edit(&mut reply, &format!("\"early{i}\""), true, &f);
+            }
+            let pad = REPLY_BYTES - FOOTER_BYTES - 80 - headroom - reply.text.len() - 1;
+            assert!(reply.push(&"x".repeat(pad), 80));
+            masked_edit(&mut reply, "\"file\"", hidden_change, &f);
+            if later {
+                reply.file(
+                    "\"later-file-with-a-long-name-that-fills-the-budget\"",
+                    Ok((None, image(b"", 0o644))),
+                    &f.0,
+                );
+            }
+            reply.finish()
+        };
+        let control = render(false);
+        assert_eq!(control.0, "ok");
+        let (_, tail) = control.1.split_once(&"x".repeat(32)).unwrap();
+        assert_eq!(
+            tail.trim_start_matches('x').trim_start_matches('\n'),
+            format!("{FILE_HEADER}{ending}{COVERAGE}")
+        );
+        let actual = render(true);
+        assert_eq!(actual.0, control.0, "the note displaced a file summary");
+        assert!(actual.1 == control.1, "the note displaced visible output");
+    }
+
+    #[test]
+    fn masked_note_does_not_displace_its_hunk() {
+        check_masked_note_priority(FILE_HEADER.len() + FILE_HUNK.len(), FILE_HUNK, false);
+    }
+
+    #[test]
+    fn masked_note_does_not_displace_its_summary() {
+        check_masked_note_priority(FILE_HEADER.len(), "  … 4 diff lines not shown\n", false);
+    }
+
+    #[test]
+    fn masked_note_does_not_displace_a_later_file() {
+        check_masked_note_priority(
+            FILE_HEADER.len() + FILE_HUNK.len() + LATER_HEADER.len(),
+            &format!("{FILE_HUNK}{LATER_HEADER}"),
+            true,
+        );
+    }
+
+    #[test]
+    fn masked_notes_use_only_final_space_in_file_order() {
+        let f = MaskedFixture::new();
+        let fits = (FOOTER_BYTES - COVERAGE.len()).div_ceil(MASKED_NOTE.len());
+        let render = |hidden_change| {
+            let mut reply = Reply::new(1);
+            for i in 0..fits + 2 {
+                masked_edit(&mut reply, &format!("\"file{i}\""), hidden_change, &f);
+            }
+            reply
+        };
+        let room = render(true).finish().1;
+        assert_eq!(
+            room.matches(&format!(" -1{MASKED_NOTE}\n@@")).count(),
+            fits + 2
+        );
+
+        let bare_len = render(false).finish().1.len();
+        let mut reply = render(true);
+        let pad = REPLY_BYTES - bare_len - fits * MASKED_NOTE.len() - 1;
+        assert!(reply.push(&"x".repeat(pad), 0), "notes displaced padding");
+        let (code, text) = reply.finish();
+        assert_eq!(code, "ok");
+        assert_eq!(text.len(), REPLY_BYTES);
+        assert_eq!(text.matches(MASKED_NOTE).count(), fits);
+        for i in 0..fits + 2 {
+            let note = if i < fits { MASKED_NOTE } else { "" };
+            assert!(text.contains(&format!("  \"file{i}\": edited +1 -1{note}\n@@")));
         }
     }
 

@@ -53,9 +53,10 @@ for the newest turn with a recorded file, and omit paths for all that turn's fil
 the same path quoting as `/undo` and only shows diffs for files that still match the recorded
 result. Undone, missing, or changed files are reported without their contents; binary files
 show only byte counts. Added and removed line counts and hunks describe redacted text.
-The file header also notes lines changed only in masked text when it can identify them,
-without giving a count if masking prevents a line-by-line comparison. Long lines and large
-replies are clipped. `/diff` is read-only and does not tell the model what it showed.
+The file header also notes lines changed only in masked text when it can identify them and
+there is room in the reply, without giving a count if masking prevents a line-by-line
+comparison. Long lines and large replies are clipped. `/diff` is read-only and does not tell
+the model what it showed.
 
 Only `write_file` and `edit_file` in the work folder are recorded, not shell or monitor
 commands, MCP tools, outside trusted paths, or network effects. Files written by agents
