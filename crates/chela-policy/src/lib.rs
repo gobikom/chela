@@ -628,6 +628,7 @@ pub mod process_registry {
     }
 
     /// Test-support: record one group signal, in order.
+    #[cfg(unix)]
     fn record_signal(pgid: i32, signal: libc::c_int) {
         #[cfg(any(test, feature = "test-support"))]
         SIGNALS
