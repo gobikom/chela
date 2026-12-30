@@ -6019,7 +6019,7 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
             ),
             ("empty", format!("{stderr}\n{}", writes(""))),
         ] {
-            let f = Fixture::new(name, &script);
+            let f = Fixture::new(&format!("cut-reason-{name}"), &script);
             let mut ctx = f.ctx();
             let notes = Arc::new(Mutex::new(Vec::new()));
             let capture = notes.clone();
