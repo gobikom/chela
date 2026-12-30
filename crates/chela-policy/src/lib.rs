@@ -2008,6 +2008,8 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
             child: SweepChild,
             stays_busy: bool,
             spend_window: bool,
+            /// Takes the request, and only then gets busy.
+            takes_request: bool,
         }
 
         impl SweepTarget for BusyOwner {
@@ -2022,6 +2024,9 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
                     }
                     retry
                 };
+                if self.takes_request {
+                    return FastExitRequest::Told;
+                }
                 if retry {
                     assert!(LIVE.try_lock().is_ok(), "retry held the registry lock");
                     assert!(!self.spend_window, "retried after the shared deadline");
@@ -2079,6 +2084,7 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
                             child,
                             stays_busy,
                             spend_window,
+                            takes_request: false,
                         });
                         let _group = TrackedGroup::with_owner(pid, Arc::downgrade(&owner)).unwrap();
                         let child = SweepChild::sleeping(false);
@@ -2118,7 +2124,9 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
         #[test]
         fn a_busy_owner_does_not_hold_up_the_kill_of_the_others() {
             let _serial = serial();
-            for graceful in [false, true] {
+            for (graceful, takes_request) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
                 let _reset = ShutdownReset;
                 let busy = SweepChild::sleeping(false);
                 let told = SweepChild::sleeping(true);
@@ -2128,6 +2136,7 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
                         child: busy,
                         stays_busy: true,
                         spend_window: false,
+                        takes_request,
                     }),
                     Arc::new(Unresponsive(Mutex::new(told))),
                 ];
@@ -2145,7 +2154,7 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
                 assert_eq!(
                     order,
                     ["busy", "told", "child killed", "busy killed"],
-                    "graceful: {graceful}"
+                    "graceful: {graceful}, takes the request: {takes_request}"
                 );
             }
         }

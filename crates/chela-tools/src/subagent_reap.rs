@@ -1087,12 +1087,14 @@ pub(crate) mod tests {
             recv.recv_timeout(Duration::from_secs(5))
         });
         let killed = owner.try_sweep_kill(&Cell::new(Duration::ZERO));
+        let sent = recorded_signals_for_tests(owner.pid() as i32);
         owner.panic_cleanup();
         assert_eq!(
             reply.expect("blocked on the owner lock"),
             (FastExitRequest::Busy, false, None)
         );
         assert_eq!(killed, Some(Ok(())));
+        assert_eq!(sent.last(), Some(&libc::SIGKILL), "{sent:?}");
     }
 
     #[test]
