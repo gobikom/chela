@@ -1539,9 +1539,13 @@ impl SubagentContext {
             cap_room: true,
             unattended: !approved && attendance.is_some_and(|a| a.attendance.unattended()),
             write_capable: def.as_ref().is_ok_and(|d| {
-                !allowed_for(d, parent_tools)
+                let approval = self.ceiling.approval_tools();
+                // `--approval-commands auto` opens command tools for a sub-agent, not for an
+                // idle session: a sub-agent that can run a command is write-capable there.
+                allowed_for(d, parent_tools)
                     .0
-                    .is_disjoint(self.ceiling.approval_tools())
+                    .iter()
+                    .any(|t| approval.contains(t) || chela_policy::is_command_tool(t))
             }),
             chosen,
         });
@@ -7538,6 +7542,23 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
         one_decision(&seen, Down::Proposal, "unattended");
         assert_eq!(budget.spent().spawns, 0);
         no_slots(&ctx);
+    }
+
+    /// Command tools that need no approval (`--approval-commands auto`) still make an idle
+    /// sub-agent a proposal; the same call runs while the person is there.
+    #[test]
+    fn an_idle_command_child_is_proposed_even_when_commands_need_no_approval() {
+        let f = Fixture::new("auto-proposal", "exit 99");
+        for idle in [true, false] {
+            let (mut ctx, budget, _) = budgeted(&f, with_spawns(1));
+            let probe = proposal_probe(&mut ctx, idle);
+            let open = Arc::get_mut(&mut ctx).unwrap();
+            open.ceiling = fixture_ceiling(&f.dir, |c| c.approval_tools = BTreeSet::new());
+            let out = ctx.dispatch("p", &write_call(false));
+            assert_eq!(out.is_ok_and(|o| o == proposal_notice(7)), idle);
+            assert_eq!(probe.rows.lock().unwrap().len(), usize::from(idle));
+            assert_eq!(budget.spent().spawns == 0, idle);
+        }
     }
 
     #[test]
