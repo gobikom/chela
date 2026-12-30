@@ -25,8 +25,12 @@ fn replay_args(args: &str) -> Result<(Option<u32>, Vec<String>), &'static str> {
     let mut word = String::new();
     let mut quoted = false;
     let mut had_quotes = false;
-    for ch in args.chars().chain(std::iter::once(' ')) {
+    let mut chars = args.chars().chain(std::iter::once(' ')).peekable();
+    while let Some(ch) = chars.next() {
         match ch {
+            '\\' if quoted && matches!(chars.peek(), Some('"' | '\\')) => {
+                word.push(chars.next().unwrap());
+            }
             '"' => {
                 quoted = !quoted;
                 had_quotes = true;
@@ -108,6 +112,12 @@ pub(crate) fn run_file_command<C: ApiClient, T: ToolExecutor + SkillPreparer>(
                     result,
                 });
             }
+            if report.redo_lost != 0 {
+                text += &format!(
+                    "\nRedo was dropped for {} file change(s) (memory limit).",
+                    report.redo_lost
+                );
+            }
             (
                 if applied == files.len() {
                     "ok"
@@ -139,6 +149,13 @@ fn file_command_arguments_preserve_quoted_paths() {
         (Some(3), vec!["some file".into(), "src/main.rs".into()])
     );
     assert_eq!(replay_args(r#""42""#).unwrap(), (None, vec!["42".into()]));
+    let path = r#"บันทึก "review"\draft\"#;
+    let quoted = chela_tools::turn_files::quote_path(path);
+    assert_eq!(replay_args(&quoted).unwrap(), (None, vec![path.into()]));
+    assert_eq!(
+        replay_args(r#""some\file" two\\slashes"#).unwrap(),
+        (None, vec![r"some\file".into(), r"two\\slashes".into()])
+    );
     assert!(replay_args("3 \"not closed").is_err());
     assert!(file_command_line("/undoing").is_none());
     assert!(file_command_line("/undo\u{2028}3").is_none());

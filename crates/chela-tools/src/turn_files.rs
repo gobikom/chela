@@ -161,19 +161,39 @@ impl Change {
 }
 
 impl History {
-    fn trim(&mut self, limit: usize, protected: Option<u32>) {
-        for (number, turn) in &mut self.turns {
+    // An undo adds only its redo bytes. Releasing that change would free at
+    // least those bytes, so trimming after an undo never reaches applied turns.
+    fn trim(&mut self, limit: usize) -> usize {
+        let mut redo_lost = 0;
+        if self.held <= limit {
+            return redo_lost;
+        }
+        for file in self
+            .turns
+            .values_mut()
+            .flat_map(|turn| turn.files.values_mut())
+        {
+            if file.undone && file.snapshot.is_some() {
+                self.held -= file.release("undone, can no longer be redone (memory limit)");
+                redo_lost += 1;
+                if self.held <= limit {
+                    return redo_lost;
+                }
+            }
+        }
+        for turn in self.turns.values_mut() {
             if self.held <= limit {
                 break;
             }
-            if turn.evicted || Some(*number) == protected {
+            if turn.evicted || !turn.files.values().any(|c| c.snapshot.is_some()) {
                 continue;
             }
             turn.evicted = true;
-            for file in turn.files.values_mut() {
+            for file in turn.files.values_mut().filter(|c| !c.undone) {
                 self.held -= file.release("no longer undoable (memory limit)");
             }
         }
+        redo_lost
     }
 }
 
@@ -408,7 +428,7 @@ impl History {
                 },
             );
         }
-        self.trim(TOTAL_LIMIT, None);
+        self.trim(TOTAL_LIMIT);
     }
 }
 
@@ -416,6 +436,7 @@ impl History {
 pub struct Replay {
     pub turn: u32,
     pub files: Vec<(String, String)>,
+    pub redo_lost: usize,
 }
 
 /// Quote a path for a terminal reply without escaping printable Unicode.
@@ -485,6 +506,7 @@ impl Session {
             .map_err(|_| "File history is unavailable")?;
         let (number, paths) = history.selection(redo, number, paths)?;
         let mut files = Vec::new();
+        let mut redo_lost = 0;
         for path in paths {
             let result = match history.snapshot(number, &path, redo) {
                 Err(reason) => reason,
@@ -514,7 +536,7 @@ impl Session {
                             history
                                 .reread
                                 .insert(path.clone(), ContentWitness::Unavailable);
-                            history.trim(limit, Some(number));
+                            redo_lost += history.trim(limit);
                             if redo { "redone" } else { "undone" }.into()
                         }
                         Err(reason) => format!("conflict: {reason}"),
@@ -523,10 +545,10 @@ impl Session {
             };
             files.push((path.to_string_lossy().into_owned(), result));
         }
-        history.trim(limit, None);
         Ok(Replay {
             turn: number,
             files,
+            redo_lost,
         })
     }
 }
@@ -540,12 +562,17 @@ impl History {
     ) -> Result<(u32, Vec<PathBuf>), String> {
         let number = number
             .or_else(|| {
-                self.turns.iter().rev().find_map(|(n, t)| {
+                let mut eligible = self.turns.iter().filter(|(_, t)| {
                     t.files
                         .values()
                         .any(|c| c.undone == redo && c.snapshot.is_some())
-                        .then_some(*n)
-                })
+                });
+                if redo {
+                    eligible.next()
+                } else {
+                    eligible.next_back()
+                }
+                .map(|(n, _)| *n)
             })
             .ok_or(if redo {
                 "No undone changes to redo"
@@ -760,42 +787,169 @@ mod tests {
         assert_eq!(fs::read(ctx.root.join("same")).unwrap(), b"first");
     }
 
+    fn recorded_write(session: &Session, turn: u32, name: &str, before: &[u8], after: &[u8]) {
+        let path = session.ctx.root.join(name);
+        fs::write(&path, after).unwrap();
+        let mode = mode(&fs::metadata(path).unwrap());
+        session.history.lock().unwrap().store(
+            turn,
+            Path::new(name),
+            false,
+            false,
+            Some(Image {
+                bytes: before.into(),
+                mode,
+            }),
+            false,
+            Some(Stamp::new(after, mode)),
+            "could not record file",
+        );
+    }
+
+    fn assert_held(session: &Session, expected: usize) {
+        let history = session.history.lock().unwrap();
+        let bytes: usize = history
+            .turns
+            .values()
+            .flat_map(|turn| turn.files.values())
+            .filter_map(|change| change.snapshot.as_ref())
+            .flat_map(|snapshot| [&snapshot.before, &snapshot.redo])
+            .filter_map(Option::as_ref)
+            .map(|image| image.bytes.len())
+            .sum();
+        assert_eq!(history.held, bytes);
+        assert_eq!(bytes, expected);
+    }
+
+    fn assert_files(report: &Replay, paths: &[String], result: &str) {
+        assert_eq!(
+            report.files,
+            paths
+                .iter()
+                .map(|p| (p.clone(), result.into()))
+                .collect::<Vec<_>>()
+        );
+    }
+
     #[test]
-    fn replay_protects_the_whole_selection_until_final_trim() {
+    fn undo_under_pressure_keeps_the_remaining_originals() {
+        // Scale the reported 4 MiB files and 64 MiB budget down to bytes.
+        const LIMIT: usize = 64;
+        const LOST: &str = "undone, can no longer be redone (memory limit)";
+        let paths: Vec<_> = (0..10).map(|i| i.to_string()).collect();
+        for conflict in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let session = Session::new(test_context(&dir));
+            let original = |i| [0, 255, i, 128];
+            for (i, path) in paths.iter().enumerate() {
+                recorded_write(&session, 1, path, &original(i as u8), b"edit");
+                assert_held(&session, (i + 1) * 4);
+            }
+            if conflict {
+                let path = session.ctx.root.join("0");
+                fs::write(&path, b"user").unwrap();
+                let report = session.replay(false, None, &[], LIMIT).unwrap();
+                assert_eq!(
+                    report.files[0],
+                    ("0".into(), "conflict: changed after the turn".into())
+                );
+                assert_eq!(
+                    report.files[1..]
+                        .iter()
+                        .map(|(_, r)| r.as_str())
+                        .collect::<Vec<_>>(),
+                    ["undone"; 9]
+                );
+                assert_eq!(report.redo_lost, 2);
+                assert_held(&session, 60);
+                assert_eq!(fs::read(&path).unwrap(), b"user");
+                fs::write(&path, b"edit").unwrap();
+                let retry = session.replay(false, None, &paths[..1], LIMIT).unwrap();
+                assert_files(&retry, &paths[..1], "undone");
+                assert_eq!(retry.redo_lost, 0);
+            } else {
+                let first = session.replay(false, None, &paths[..7], LIMIT).unwrap();
+                assert_files(&first, &paths[..7], "undone");
+                assert_eq!(first.redo_lost, 1);
+                assert_held(&session, 60);
+                let rest = session.replay(false, None, &paths[7..], LIMIT).unwrap();
+                assert_files(&rest, &paths[7..], "undone");
+                assert_eq!(rest.redo_lost, 1);
+            }
+            assert_held(&session, 64);
+            for (i, path) in paths.iter().enumerate() {
+                assert_eq!(
+                    fs::read(session.ctx.root.join(path)).unwrap(),
+                    original(i as u8)
+                );
+            }
+            let lost = &paths[1..2]; // Released in both scenarios.
+            {
+                let history = session.history.lock().unwrap();
+                assert!(!history.turns[&1].evicted);
+                assert_eq!(history.turns[&1].files[Path::new(&lost[0])].status(), LOST);
+            }
+            let redo = session.replay(true, Some(1), lost, LIMIT).unwrap();
+            assert_files(&redo, lost, &format!("not covered: {LOST}"));
+            assert_held(&session, 64);
+        }
+    }
+
+    #[test]
+    fn undo_of_newer_turn_releases_older_redo_but_not_older_originals() {
+        const LIMIT: usize = 16;
         let dir = tempfile::tempdir().unwrap();
         let session = Session::new(test_context(&dir));
-        for (turn, name) in [(1, "a"), (1, "b"), (2, "c")] {
-            let path = session.ctx.root.join(name);
-            fs::write(&path, b"aa").unwrap();
-            let mode = mode(&fs::metadata(path).unwrap());
-            session.history.lock().unwrap().store(
-                turn,
-                Path::new(name),
-                false,
-                false,
-                Some(Image {
-                    bytes: Box::from(*b"bb"),
-                    mode,
-                }),
-                false,
-                Some(Stamp::new(b"aa", mode)),
-                "could not record file",
+        for (i, (turn, name)) in [(1, "a"), (1, "b"), (2, "c")].into_iter().enumerate() {
+            recorded_write(&session, turn, name, &[0, 255, i as u8, 128], b"edit");
+            assert_held(&session, (i + 1) * 4);
+        }
+        for (turn, name, held, lost) in [(1, "b", 16, 0), (2, "c", 12, 1), (1, "a", 16, 0)] {
+            let paths = [name.into()];
+            let report = session.replay(false, Some(turn), &paths, LIMIT).unwrap();
+            assert_files(&report, &paths, "undone");
+            assert_eq!(report.redo_lost, lost);
+            assert_held(&session, held);
+        }
+        for (i, name) in ["a", "b", "c"].into_iter().enumerate() {
+            assert_eq!(
+                fs::read(session.ctx.root.join(name)).unwrap(),
+                [0, 255, i as u8, 128]
             );
         }
-        let limit = 6;
-        assert_eq!(session.history.lock().unwrap().held, limit);
-        let files = session.replay(false, Some(1), &[], limit).unwrap().files;
-        assert_eq!(
-            files,
-            [("a".into(), "undone".into()), ("b".into(), "undone".into())]
+        let paths = ["c".into()];
+        assert_files(
+            &session.replay(true, Some(2), &paths, LIMIT).unwrap(),
+            &paths,
+            "redone",
         );
-        for name in ["a", "b"] {
-            assert_eq!(fs::read(session.ctx.root.join(name)).unwrap(), b"bb");
+        assert_held(&session, 12);
+    }
+
+    #[test]
+    fn bare_redo_reapplies_oldest_turn_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::new(test_context(&dir));
+        recorded_write(&session, 1, "file", b"A", b"B");
+        assert_held(&session, 1);
+        recorded_write(&session, 2, "file", b"B", b"C");
+        assert_held(&session, 2);
+        for (redo, turn, bytes, held) in [
+            (false, 2, b"B", 3),
+            (false, 1, b"A", 4),
+            (true, 1, b"B", 3),
+            (true, 2, b"C", 2),
+        ] {
+            let report = session.replay(redo, None, &[], TOTAL_LIMIT).unwrap();
+            assert_eq!(report.turn, turn);
+            assert_files(
+                &report,
+                &["file".into()],
+                if redo { "redone" } else { "undone" },
+            );
+            assert_eq!(fs::read(session.ctx.root.join("file")).unwrap(), bytes);
+            assert_held(&session, held);
         }
-        let history = session.history.lock().unwrap();
-        assert!(history.turns[&2].evicted);
-        assert!(history.turns[&1].evicted);
-        assert_eq!(history.held, 0);
     }
 
     #[test]
