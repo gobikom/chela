@@ -1,8 +1,8 @@
 # Refs chela#705, chela#715: a closed stdin or /exit ends background sub-agents with the exit sweep.
-# Production LOC from scripts/loc-count.py: chela 32569 to 32600, chela-kernel 23709 to 23720
-# (one line fitted the old cap), chela-tools 30079 to 30086, chela-transport 12900 to 12912.
+# Production LOC from scripts/loc-count.py: chela 32569 to 32600, chela-kernel 23762 to 23773,
+# chela-tools 30079 to 30086, chela-transport 12900 to 12912.
 [budgets]
 chela = 31
-chela-kernel = 10
+chela-kernel = 11
 chela-tools = 7
 chela-transport = 12
