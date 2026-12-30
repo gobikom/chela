@@ -523,6 +523,7 @@ mod tests {
         };
         let binary = path("binary");
         fs::write(&binary, [0, 255, 129]).unwrap();
+        // exec-ok: never run; the test checks that undo restores the mode.
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(path("editable"), "one").unwrap();
 
