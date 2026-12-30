@@ -4,6 +4,6 @@
 # Deltas against dcb8eb2d, measured with scripts/loc-count.py. 53 of the chela-tools lines are
 # tests: `bash_progress/tests.rs` is a file of its own, which the counter takes as production.
 [budgets]
-chela = 25
-chela-tools = 73
+chela = 21
+chela-tools = 74
 chela-transport = 25

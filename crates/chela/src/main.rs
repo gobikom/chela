@@ -7719,11 +7719,7 @@ fn build_runtime_with_emitter(
         is_agent_model,
         base_executor,
         |bridge_executor| {
-            let bridge_executor = if options.include_tool_progress
-                && options.output_format == OutputFormat::StreamJson
-                && !subagent
-                && !secret_scan_unavailable
-            {
+            let bridge_executor = if options.include_tool_progress && !secret_scan_unavailable {
                 bridge_executor.with_progress_sink(tool_progress_sink(
                     emitter.clone(),
                     secret_redactor.clone(),

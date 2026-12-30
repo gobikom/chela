@@ -435,6 +435,44 @@ async fn live_agent_bash_progress_is_opt_in_and_scoped_to_the_call() {
     }
 }
 
+#[tokio::test]
+async fn text_output_logs_no_progress_without_its_call() {
+    use tokio::io::AsyncWriteExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let fake = dir.join("claude");
+    exec_support::write_executable(&fake, CASES);
+    std::fs::write(dir.join("scenario"), "progress").unwrap();
+    std::fs::write(
+        dir.join("ticker"),
+        "for i in 1 2 3; do echo TICK; sleep 1.2; done\n",
+    )
+    .unwrap();
+    let mut child = chela_cmd(dir, &fake)
+        .env("CHELA_EVENT_LOG", "1")
+        .args(["--output-format", "text", "--interactive"])
+        .arg("--include-tool-progress")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Dropping stdin after the prompt ends the session once the turn is done.
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"QA\n").await.unwrap();
+    drop(stdin);
+    let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+        .await
+        .expect("the text session did not finish")
+        .unwrap();
+    assert!(output.status.success());
+    let logs: String = std::fs::read_dir(dir.join("chela-home/logs"))
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap_or_default())
+        .collect();
+    assert!(logs.contains("\"turn_end\""), "{logs}");
+    assert!(!logs.contains("\"tool_progress\""), "{logs}");
+}
+
 #[allow(dead_code)]
 mod exec_support {
     include!("../../../test-support/write_executable.rs");

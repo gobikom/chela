@@ -4136,7 +4136,8 @@ impl PolicyAwareBridge {
                 }
             }
             chela_policy::PolicyDecision::Allow => {
-                // Only an announced, allowed bash has a live id. Reuse the direct capture tap.
+                // Only an announced, allowed bash has a live id (text output announces none).
+                // Reuse the direct capture tap.
                 let executed = if internal_name == "bash"
                     && !id.is_empty()
                     && self.executor.progress_sink.is_some()

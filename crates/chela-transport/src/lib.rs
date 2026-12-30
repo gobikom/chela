@@ -2250,6 +2250,20 @@ mod tests {
     fn progress_rechecks_closure_under_the_writer_lock() {
         use std::sync::atomic::Ordering;
 
+        // Progress is not queued behind a hold either: by the flush its call may have ended.
+        let out = Recorder::default();
+        let emitter = StreamEmitter::new(Box::new(out.clone()), "test");
+        emitter.hold_until_process_start();
+        let event = Event::ToolProgress {
+            id: "call".into(),
+            chunk: "visible".into(),
+        };
+        emitter.emit_open_progress(&event, &AtomicBool::new(false));
+        assert_eq!(
+            emitter.inner.lock().unwrap().held.as_ref().map(Vec::len),
+            Some(0)
+        );
+
         for strict in [false, true] {
             let out = Recorder::default();
             let mut emitter = StreamEmitter::new(Box::new(out.clone()), "test");
