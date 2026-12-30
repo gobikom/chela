@@ -3940,13 +3940,10 @@ impl PolicyAwareBridge {
     }
 
     fn resolve_internal_name(&self, bridge_name: &str) -> Option<&str> {
-        let lookup = |name: &str| {
-            self.name_map
-                .iter()
-                .find(|(bn, _)| bn == name)
-                .map(|(_, internal)| internal.as_str())
-        };
-        lookup(bridge_name).or_else(|| bridge_name.strip_prefix("mcp__chela__").and_then(lookup))
+        self.name_map
+            .iter()
+            .find(|(bn, _)| bn == bridge_name)
+            .map(|(_, internal)| internal.as_str())
     }
 }
 

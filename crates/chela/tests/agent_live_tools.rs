@@ -149,11 +149,13 @@ case $(<scenario) in
         intent '[{"type":"tool_use","name":"mcp__chela__bash","input":{}}]'
         call bash '{"command":"printf MUST_NOT_RUN"}' true ;;
     phase)
-        intent '[{"type":"tool_use","name":"mcp__chela__report_phase","input":{"phase":"executing","step":2,"total":2}}]'
+        intent '[{"type":"tool_use","name":"mcp__chela__skill","input":{"skill":"prp-plan"}},{"type":"tool_use","name":"mcp__chela__report_phase","input":{"phase":"executing","step":2,"total":2}}]'
         call report_phase '{"phase":"executing","step":2,"total":2}' false
-        call mcp__chela__bash '{"command":"printf LIVE_OK"}' false ;;
+        call bash '{"command":"printf LIVE_OK"}' false ;;
+    alias)
+        call mcp__chela__bash '{"command":"printf MUST_NOT_RUN"}' true ;;
     status)
-        call mcp__chela__bash '{"command":"exit 7"}' false
+        call bash '{"command":"exit 7"}' false
         [[ "$reply" == *'exit_code:7'* ]]
         intent '[{"type":"text","text":"checked"}]' ;;
     retry)
@@ -176,7 +178,9 @@ async fn reviewed_agent_wire_cases() {
     use serde_json::json;
     use std::os::unix::fs::MetadataExt;
 
-    for case in ["secret", "deny", "phase", "status", "retry", "child"] {
+    for case in [
+        "secret", "deny", "phase", "alias", "status", "retry", "child",
+    ] {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path();
         let fake = dir.join("claude");
@@ -256,12 +260,14 @@ async fn reviewed_agent_wire_cases() {
             "secret" | "status" => &["tool_call", "tool_result", "message"],
             "deny" => &["tool_call", "policy_block", "tool_result"],
             "phase" => &[
+                "tool_call",
+                "tool_result",
+                "tool_call",
+                "tool_result",
                 "phase_change",
-                "tool_call",
-                "tool_result",
-                "tool_call",
-                "tool_result",
+                "phase_change",
             ],
+            "alias" => &["tool_call", "tool_result"],
             "retry" => &[
                 "message",
                 "tool_call",
@@ -284,8 +290,15 @@ async fn reviewed_agent_wire_cases() {
             }
             "deny" => assert_eq!(wire[2]["status"], json!({"code": "blocked"})),
             "phase" => {
-                assert_eq!(wire[0]["step"], 2);
-                assert_eq!(wire[3]["name"], "bash");
+                assert_eq!(wire[0]["name"], "report_phase");
+                assert_eq!(wire[2]["name"], "bash");
+                assert_eq!(wire[4]["to"], "planning");
+                assert_eq!(wire[5]["to"], "executing");
+                assert_eq!(wire[5]["step"], 2);
+            }
+            "alias" => {
+                assert_eq!(wire[0]["name"], "unknown_tool");
+                assert_eq!(wire[1]["is_error"], true);
             }
             "status" => {
                 assert_eq!(wire[0]["name"], "bash");

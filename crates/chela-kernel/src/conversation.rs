@@ -130,12 +130,7 @@ pub struct StreamOutcome {
 /// Subprocess display events; only replayable events carry a position in the outcome.
 pub enum AgentLiveEvent<'a> {
     /// A tool intent ends a text chunk but is not itself a dispatch announcement.
-    TextBoundary {
-        position: usize,
-        text: &'a str,
-        name: &'a str,
-        input: &'a str,
-    },
+    TextBoundary { position: usize, text: &'a str },
     ToolCall {
         id: &'a str,
         name: &'a str,
@@ -192,23 +187,11 @@ impl LiveSink for ObserverSink<'_> {
     }
     fn agent_event(&mut self, event: AgentLiveEvent<'_>) {
         match event {
-            AgentLiveEvent::TextBoundary {
-                position,
-                text,
-                name,
-                input,
-            } => {
+            AgentLiveEvent::TextBoundary { position, text } => {
                 self.2.insert(position);
                 if !text.is_empty() {
                     self.3 = true;
                     self.0.on_assistant_text(text);
-                }
-                if strip_mcp_prefix(name) == "report_phase" {
-                    if let Ok(obj) = parse_report_phase(input) {
-                        let (phase, step, total, label) = phase_fields(&obj);
-                        self.3 = true;
-                        self.0.on_agent_phase_change(phase, step, total, label);
-                    }
                 }
             }
             AgentLiveEvent::ToolCall { id, name, input } => {
@@ -3147,43 +3130,6 @@ impl TurnSummary {
 /// set are rejected to match the tool schema's `additionalProperties: false`.
 const REPORT_PHASE_KNOWN_FIELDS: &[&str] = &["phase", "step", "total", "label", "mark_ac"];
 
-fn parse_report_phase(input: &str) -> Result<serde_json::Map<String, serde_json::Value>, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(input).map_err(|e| format!("invalid report_phase input: {e}"))?;
-    let serde_json::Value::Object(obj) = value else {
-        return Err("report_phase input must be an object".into());
-    };
-    for key in obj.keys() {
-        if !REPORT_PHASE_KNOWN_FIELDS.contains(&key.as_str()) {
-            return Err(format!("unknown field in report_phase: \"{key}\""));
-        }
-    }
-    if obj
-        .get("phase")
-        .and_then(serde_json::Value::as_str)
-        .is_none()
-    {
-        return Err("report_phase requires a \"phase\" field".into());
-    }
-    Ok(obj)
-}
-
-fn phase_fields(
-    obj: &serde_json::Map<String, serde_json::Value>,
-) -> (&str, Option<u32>, Option<u32>, Option<&str>) {
-    let number = |key: &str| {
-        obj.get(key)
-            .and_then(serde_json::Value::as_u64)
-            .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
-    };
-    (
-        obj["phase"].as_str().expect("validated report_phase input"),
-        number("step"),
-        number("total"),
-        obj.get("label").and_then(serde_json::Value::as_str),
-    )
-}
-
 /// Strip an MCP bridge prefix (`mcp__<server>__`) to get the bare tool name.
 /// In bridge mode, subprocess tools arrive as e.g. `mcp__chela__report_phase`;
 /// in direct-API mode they arrive as `report_phase`. Returns the input
@@ -3414,16 +3360,6 @@ pub trait TurnObserver {
     /// with no stderr (chela-tui, stream-json) sees WHY. `None` for
     /// `"compact_noop"`/`"compact_interrupted"`.
     fn on_compact_notice(&mut self, _code: &str, _reason: Option<&str>, _trigger: &str) {}
-    /// Observe an agent intent before replay updates the task state.
-    fn on_agent_phase_change(
-        &mut self,
-        phase: &str,
-        step: Option<u32>,
-        total: Option<u32>,
-        label: Option<&str>,
-    ) {
-        self.on_phase_change(None, phase, step, total, label);
-    }
     fn on_phase_change(
         &mut self,
         _from: Option<&str>,
@@ -5205,20 +5141,35 @@ where
     /// Intercept `report_phase` tool calls (chela#311). Parses the phase info
     /// from the input JSON and emits a PhaseChange event via the observer.
     fn handle_report_phase(&mut self, input: &str) -> (String, bool) {
-        self.apply_report_phase(input, true)
-    }
-
-    fn apply_report_phase(&mut self, input: &str, notify_phase: bool) -> (String, bool) {
-        let obj = match parse_report_phase(input) {
-            Ok(obj) => obj,
-            Err(error) => return (error, true),
+        let value: serde_json::Value = match serde_json::from_str(input) {
+            Ok(v) => v,
+            Err(e) => return (format!("invalid report_phase input: {e}"), true),
         };
-        let (phase, step, total, label) = phase_fields(&obj);
-        let mark_ac = obj.get("mark_ac").and_then(|v| v.as_str());
-        if notify_phase {
-            self.observer
-                .on_phase_change(None, phase, step, total, label);
+        let obj = match value.as_object() {
+            Some(o) => o,
+            None => return ("report_phase input must be an object".into(), true),
+        };
+        for key in obj.keys() {
+            if !REPORT_PHASE_KNOWN_FIELDS.contains(&key.as_str()) {
+                return (format!("unknown field in report_phase: \"{key}\""), true);
+            }
         }
+        let phase = match obj.get("phase").and_then(|v| v.as_str()) {
+            Some(p) => p,
+            None => return ("report_phase requires a \"phase\" field".into(), true),
+        };
+        let step = obj
+            .get("step")
+            .and_then(|v| v.as_u64())
+            .map(|v| u32::try_from(v).unwrap_or(u32::MAX));
+        let total = obj
+            .get("total")
+            .and_then(|v| v.as_u64())
+            .map(|v| u32::try_from(v).unwrap_or(u32::MAX));
+        let label = obj.get("label").and_then(|v| v.as_str());
+        let mark_ac = obj.get("mark_ac").and_then(|v| v.as_str());
+        self.observer
+            .on_phase_change(None, phase, step, total, label);
         // chela#568: store step/total in TaskState so the status bar can render them.
         // Only overwrite when the JSON key is present — a report_phase call without
         // step/total must not clear previously-set progress (review round 1, #568).
@@ -7484,7 +7435,7 @@ where
         // borrows only the observer while the client streams.
         let mut sink = ObserverSink(&mut *self.observer, false, announced, false);
         let streamed = self.api_client.stream_live(request, &mut sink);
-        let shown = sink.1;
+        let (shown, agent_output) = (sink.1, sink.3);
         self.observer.on_text_stream_end(streamed.is_ok());
         self.report_failed_calls(iteration, false);
         let (Err(error), Some(mut retry)) = (&streamed, spare) else {
@@ -7507,6 +7458,9 @@ where
             true
         });
         announced.clear();
+        if agent_output {
+            self.observer.on_turn_retry(1, 1, error.kind(), 0.0);
+        }
         let retried = self.api_client.stream_live(
             retry,
             &mut ObserverSink(&mut *self.observer, false, announced, false),
@@ -8018,14 +7972,14 @@ where
                             if !shown {
                                 self.observer.on_tool_call("subprocess", name, input);
                             }
-                            // Intents still drive phase bookkeeping, after the legacy
-                            // tool_call when replaying for an observer without live events.
+                            // chela#336: emit PhaseChange AFTER on_tool_call,
+                            // matching the direct-API path's event ordering.
                             // In bridge mode, tool names arrive MCP-prefixed
                             // (e.g. mcp__chela__report_phase) — strip to match.
                             let bare = strip_mcp_prefix(name);
                             ConversationMessage::push_bridge_tool(&mut bridge_tools, bare);
                             if bare == "report_phase" {
-                                self.apply_report_phase(input, !shown);
+                                self.handle_report_phase(input);
                             } else if bare == "skill" {
                                 if let Some(phase) = skill_to_phase(input) {
                                     self.observer
@@ -28196,12 +28150,18 @@ mod image_refusal_tests {
     }
 
     struct AgentDisplay {
-        live: bool,
+        calls: Rc<Cell<u32>>,
+        retries: Rc<Cell<u32>>,
         replayed: Rc<Cell<bool>>,
     }
     impl TurnObserver for AgentDisplay {
         fn agent_live(&self) -> bool {
-            self.live
+            true
+        }
+        fn on_turn_retry(&mut self, attempt: u32, max: u32, reason: &str, backoff: f64) {
+            assert_eq!(self.calls.get(), 1, "retry must precede the second call");
+            assert_eq!((attempt, max, reason, backoff), (1, 1, "provider", 0.0));
+            self.retries.set(self.retries.get() + 1);
         }
         fn on_tool_call(&mut self, id: &str, _: &str, _: &str) {
             if id == "subprocess" {
@@ -28228,8 +28188,8 @@ mod image_refusal_tests {
             sink: &mut dyn LiveSink,
         ) -> Result<StreamOutcome, RuntimeError> {
             self.calls.set(self.calls.get() + 1);
-            if let Also::AgentTool(live) = self.also {
-                assert_eq!(sink.agent_live(), live);
+            if let Also::AgentTool(output) = self.also {
+                assert!(sink.agent_live());
                 assert_eq!(
                     request.messages.iter().any(|m| m
                         .blocks
@@ -28237,20 +28197,19 @@ mod image_refusal_tests {
                         .any(|block| { matches!(block, ContentBlock::Image(_)) })),
                     self.calls.get() == 1,
                 );
-                // The second attempt need not have any live event at the first
-                // attempt's position. Check the replay marks before it returns.
-                if self.calls.get() == 1 && live {
+                // A silent intent leaves a replay mark but does not publish output.
+                if self.calls.get() == 1 {
                     sink.agent_event(AgentLiveEvent::TextBoundary {
                         position: 0,
                         text: "",
-                        name: "bash",
-                        input: "{}",
                     });
-                    sink.agent_event(AgentLiveEvent::ToolCall {
-                        id: "first",
-                        name: "bash",
-                        input: "{}",
-                    });
+                    if output {
+                        sink.agent_event(AgentLiveEvent::ToolCall {
+                            id: "first",
+                            name: "bash",
+                            input: "{}",
+                        });
+                    }
                 }
             }
             if self.calls.get() > 1 {
@@ -28283,7 +28242,7 @@ mod image_refusal_tests {
                 Also::Interrupts => self.token.cancel(),
                 Also::Nothing | Also::StopsForCredit | Also::AgentTool(_) => {}
             }
-            Err(RuntimeError::new(REFUSAL))
+            Err(RuntimeError::of_known_kind(REFUSAL, "provider"))
         }
     }
 
@@ -28338,14 +28297,17 @@ mod image_refusal_tests {
         );
         runtime.with_interrupt_token(token);
         let replayed = Rc::new(Cell::new(false));
-        if let Also::AgentTool(live) = also {
+        let retries = Rc::new(Cell::new(0));
+        if matches!(also, Also::AgentTool(_)) {
             runtime = runtime.with_observer(Box::new(AgentDisplay {
-                live,
+                calls: Rc::clone(&calls),
+                retries: Rc::clone(&retries),
                 replayed: Rc::clone(&replayed),
             }));
         }
         let ended = runtime.run_turn("go");
-        if matches!(also, Also::AgentTool(_)) {
+        if let Also::AgentTool(output) = also {
+            assert_eq!(retries.get(), u32::from(output));
             assert!(replayed.get(), "a stale mark hid the retry's tool intent");
         }
         (ended, calls.get())
@@ -28358,12 +28320,12 @@ mod image_refusal_tests {
     }
 
     #[test]
-    fn agent_dispatch_does_not_prevent_an_image_free_retry_or_suppress_replay() {
-        for live in [false, true] {
-            let (ended, calls) = turn(Also::AgentTool(live));
+    fn image_retry_is_announced_once_only_after_agent_output_and_clears_replay_marks() {
+        for output in [false, true] {
+            let (ended, calls) = turn(Also::AgentTool(output));
             assert!(
                 ended.is_ok() && calls == 2,
-                "live={live}: {ended:?} {calls}"
+                "output={output}: {ended:?} {calls}"
             );
         }
     }

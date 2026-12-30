@@ -1558,6 +1558,7 @@ impl AgentSession {
                         .map(|v| v.to_string())
                         .unwrap_or_else(|| "{}".to_string());
 
+                    let mut terminal_live = None;
                     let result = if sink.agent_live() {
                         // Unique across processes: a continued session must not reuse an id.
                         let id = crate::openai::unique_id("agent-call");
@@ -1569,12 +1570,19 @@ impl AgentSession {
                                     input: &arguments,
                                 });
                             });
-                        sink.agent_event(AgentLiveEvent::ToolFinished {
-                            position: events.len(),
-                            id: &id,
-                            result: &result,
-                            display: display.as_ref(),
-                        });
+                        if matches!(
+                            &result,
+                            chela_kernel::BridgeCallResult::PolicyDeniedTerminal { .. }
+                        ) {
+                            terminal_live = Some((id, display));
+                        } else {
+                            sink.agent_event(AgentLiveEvent::ToolFinished {
+                                position: events.len(),
+                                id: &id,
+                                result: &result,
+                                display: display.as_ref(),
+                            });
+                        }
                         result
                     } else {
                         bridge.call_tool(tool_name, &arguments)
@@ -1615,8 +1623,8 @@ impl AgentSession {
                             })
                         }
                         chela_kernel::BridgeCallResult::PolicyDeniedTerminal {
-                            policy_id,
-                            reason,
+                            ref policy_id,
+                            ref reason,
                         } => {
                             events.push(AssistantEvent::SubprocessPolicyBlock {
                                 policy_id: policy_id.clone(),
@@ -1638,22 +1646,30 @@ impl AgentSession {
                                     "response": { "mcp_response": deny_resp }
                                 }
                             });
-                            if let Err(e) =
-                                self.stdin.write_all(response.to_string().as_bytes()).await
-                            {
+                            let reply = response.to_string() + "\n";
+                            if let Err(e) = self.stdin.write_all(reply.as_bytes()).await {
                                 chela_transport::feprintln!(
                                     "[agent_sdk] warning: could not send terminal-deny \
                                      response to subprocess: {e}"
                                 );
                             }
-                            let _ = self.stdin.write_all(b"\n").await;
                             if let Err(e) = self.child.start_kill() {
                                 chela_transport::feprintln!(
                                     "[agent_sdk] warning: start_kill failed after \
                                      terminal policy denial: {e}"
                                 );
                             }
-                            return Err(RuntimeError::policy_blocked(&policy_id, &reason));
+                            // No await after publication: cancellation can no longer
+                            // replace the terminal outcome in the pending reply window.
+                            if let Some((id, display)) = terminal_live {
+                                sink.agent_event(AgentLiveEvent::ToolFinished {
+                                    position: events.len() - 1,
+                                    id: &id,
+                                    result: &result,
+                                    display: display.as_ref(),
+                                });
+                            }
+                            return Err(RuntimeError::policy_blocked(policy_id, reason));
                         }
                     }
                 }
@@ -2164,8 +2180,6 @@ impl AgentSession {
                                         sink.agent_event(AgentLiveEvent::TextBoundary {
                                             position: events.len(),
                                             text: &text,
-                                            name,
-                                            input: &input,
                                         });
                                         text_start = events.len() + 1;
                                     }
@@ -2450,6 +2464,95 @@ mod tests {
             Some(libc::SIGTERM),
             "41 means BASH_ENV was inherited; 42 means SIGTERM was blocked: {status}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_block_waits_for_the_reply_write() {
+        use super::{AgentLiveEvent, AgentSession, LiveSink};
+        use chela_kernel::{BridgeCallResult, BridgeTool, BridgeToolHandler};
+        use std::{cell::RefCell, process::Stdio, sync::Arc, time::Duration};
+        use tokio::{io::BufReader, process::Command};
+
+        struct Deny;
+        impl BridgeToolHandler for Deny {
+            fn list_tools(&self) -> Vec<BridgeTool> {
+                Vec::new()
+            }
+            fn call_tool(&mut self, _: &str, _: &str) -> BridgeCallResult {
+                BridgeCallResult::PolicyDeniedTerminal {
+                    policy_id: "test-policy".into(),
+                    // Larger than the pipe; the child never reads from it.
+                    reason: "x".repeat(2 * 1024 * 1024),
+                }
+            }
+        }
+
+        struct Trace<'a>(&'a RefCell<Vec<&'static str>>);
+        impl LiveSink for Trace<'_> {
+            fn agent_live(&self) -> bool {
+                true
+            }
+            fn agent_event(&mut self, event: AgentLiveEvent<'_>) {
+                self.0.borrow_mut().push(match event {
+                    AgentLiveEvent::ToolCall { .. } => "call",
+                    AgentLiveEvent::ToolFinished {
+                        result: BridgeCallResult::PolicyDeniedTerminal { .. },
+                        ..
+                    } => "terminal",
+                    _ => panic!("unexpected agent event"),
+                });
+            }
+            fn delta(&mut self, _: &str) {}
+            fn discard(&mut self) {}
+        }
+
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "kill -STOP $$"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(child.id().unwrap()).unwrap();
+        let mut session = AgentSession {
+            stdin: child.stdin.take().unwrap(),
+            reader: BufReader::new(child.stdout.take().unwrap()),
+            child,
+            group: None,
+            stderr_task: None,
+            stderr_had_auth: Arc::default(),
+            stderr_too_old: Arc::default(),
+            session_id: String::new(),
+            initialized: true,
+            startup_deadline: super::STARTUP_DEADLINE,
+            turn_sent: true,
+            turn_model_output: false,
+            turn_rejected: false,
+            turn_calls: Vec::new(),
+            seen_result: false,
+        };
+        let request = serde_json::json!({
+            "request_id": "test", "request": {"subtype": "mcp_message", "message": {
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "test"}
+            }}
+        });
+        let trace = RefCell::new(Vec::new());
+        let (mut sink, mut events, mut bridge) = (Trace(&trace), Vec::new(), Deny);
+        let reply =
+            session.answer_control_request(&request, &mut bridge, &mut events, None, &mut sink);
+        tokio::pin!(reply);
+        assert!(futures_util::poll!(&mut reply).is_pending());
+        assert_eq!(*trace.borrow(), ["call"]);
+
+        // SAFETY: pid identifies our unreaped child; closing its pipe fails the pending write.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        let error = tokio::time::timeout(Duration::from_secs(5), reply)
+            .await
+            .expect("reply write did not finish")
+            .unwrap_err();
+        assert_eq!(error.policy_id(), Some("test-policy"));
+        assert_eq!(*trace.borrow(), ["call", "terminal"]);
     }
 
     /// chela#1014 addendum E (codex QA r1 #5): SDK stderr is credential-scrubbed and

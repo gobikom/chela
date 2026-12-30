@@ -1,8 +1,7 @@
-# Agent live tools (chela#745): bridge dispatch, display, phase and retry events.
-# Production deltas against 878c9910, measured with scripts/loc-count.py (tests excluded).
+# Agent live tools (chela#745): bridge dispatch, display and retry events.
+# Production deltas against 6e24b513, measured with scripts/loc-count.py (tests excluded).
 [budgets]
-chela = 30
-chela-kernel = 158
-chela-providers = 75
-chela-tools = 37
-chela-transport = 20
+chela = 8
+chela-kernel = 116
+chela-providers = 97
+chela-tools = 34
