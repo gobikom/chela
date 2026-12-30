@@ -1172,14 +1172,16 @@ resume(session_id) -> session                           # reattach from SQLite s
     after the call and result. Text output, compaction and sub-agent runs do not opt into
     live agent tool events.
     **live command output** (chela#386, opt-in `--include-tool-progress`, with `--interactive`;
-    the model's direct-path `bash` tool only): `tool_progress {id, chunk}` carries the last 3 complete lines
-    (joined by `\n`) a running call wrote to stdout or stderr since its previous
-    `tool_progress`, at most 1024 bytes (cut on a char boundary after redaction), at most one
+    direct `bash` calls and live `agent/...` bridge `bash` calls only):
+    `tool_progress {id, chunk}` carries the last 3 of the non-blank complete lines
+    (joined by `\n`, new stdout lines before new stderr lines) that became safe to show since
+    the last look, at most 1024 bytes (cut on a char boundary after redaction), at most one
     event per call per second, lossy. `id` is the call's `tool_call` id. A partial trailing line
-    is never sent. Progress keeps ordinary redaction even when the final result is withheld.
+    is never sent. Output that the result would withhold as a whole is not shown as progress either.
     At each drain a worker builds the `bash` output document a clean exit would produce from
-    both streams so far, redacts it as the call and the wire do (the one serialisation, the
-    JSON display redaction), and takes the redacted `stdout` and `stderr` strings out of it,
+    both streams so far, masks it as the result is masked (the one serialisation, the
+    exact-value pass over it, the ingest credential scrub, the whole-text JSON display
+    redaction, the final wire mask), and takes the redacted `stdout` and `stderr` strings out of it,
     so a mask that reads the pretty-printed document (a quote or `key: |` block over several
     lines, a `-----BEGIN` marker with a zero-width char, a key block whose header is on the
     other stream) is applied to the chunk too. It sends only complete lines that sit behind
@@ -1198,9 +1200,13 @@ resume(session_id) -> session                           # reattach from SQLite s
     (it only copies at most 256 KiB, once a second, dropped when the worker is busy), and
     the sink runs there too (no pipe fds), so a slow consumer cannot delay the child. A
     delivery is made under a lock the call's end takes (it waits for one already running, at
-    most 250 ms), and a chunk still queued is dropped; a client must still ignore a
-    `tool_progress` for an id that already has a `tool_result`. `tool_result` stays the only
-    complete output and is unchanged by the flag; the command's timeout, output cap,
+    most 250 ms), and a chunk still queued is dropped. For a live agent bridge call the
+    writer also checks for closure under its event lock, so no chunk follows its result or
+    the end of its turn, even when a terminal denial leaves no result.
+    Every event shares one ordered writer: a client that stops reading its pipe holds back
+    the result and the end of the turn as well as progress, so it must keep reading.
+    For direct calls, clients should still ignore a late chunk for an id that already has
+    a `tool_result`. When present, `tool_result` stays the authoritative output (itself cut in the middle when long); the command's timeout, output cap,
     interrupt and process-group kill are the ones it has without the flag. Without the flag
     no sink exists and the wire is unchanged. `chela-tui` does not pass the flag itself (an older
     chela refuses it and would not start); given it (`chela-tui --include-tool-progress`), it
