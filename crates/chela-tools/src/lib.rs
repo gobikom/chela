@@ -3977,12 +3977,31 @@ impl chela_kernel::BridgeToolHandler for PolicyAwareBridge {
     }
 
     fn call_tool(&mut self, name: &str, input: &str) -> chela_kernel::BridgeCallResult {
+        self.call_tool_live(name, input, "", &mut |_| {}).0
+    }
+
+    fn call_tool_live(
+        &mut self,
+        name: &str,
+        input: &str,
+        _id: &str,
+        announce: &mut dyn FnMut(&str),
+    ) -> (
+        chela_kernel::BridgeCallResult,
+        Option<chela_context::ToolDisplay>,
+    ) {
         // chela#69: an `agent/` turn calls this inside `Runtime::block_on` (multi-thread).
         // bash, web_fetch, web_search and x_search build and block on their own runtime,
         // which panics in a runtime context. `block_in_place` leaves it for the call (a
         // plain call outside any runtime).
-        let (result, tool_name, ran_input) =
-            tokio::task::block_in_place(|| self.call_tool_inner(name, input));
+        let (result, tool_name, ran_input) = tokio::task::block_in_place(|| {
+            self.call_tool_inner(
+                name,
+                input,
+                announce,
+                chela_kernel::interrupt::session_token(),
+            )
+        });
         // chela#859: mirror the direct path (conversation.rs) — PostToolUse runs
         // on every call that yields a tool result (Ok, error, policy Deny), with
         // the input that actually ran (after an approval edit) and the output
@@ -4001,7 +4020,7 @@ impl chela_kernel::BridgeToolHandler for PolicyAwareBridge {
                 hook_engine.run_post_tool_use(&tool_name, &ran_input, output, is_error);
             }
         }
-        result
+        (result, self.executor.take_display())
     }
 }
 
@@ -4012,8 +4031,11 @@ impl PolicyAwareBridge {
         &mut self,
         name: &str,
         input: &str,
+        announce: &mut dyn FnMut(&str),
+        token: Option<&chela_kernel::interrupt::CancellationToken>,
     ) -> (chela_kernel::BridgeCallResult, String, String) {
         let resolved = self.resolve_internal_name(name);
+        announce(resolved.unwrap_or("unknown_tool"));
         // The direct path's first check, also for a tool the bridge does not offer.
         if let Some(chela_policy::PolicyDecision::Deny { policy_id, reason }) =
             (self.irreversible).refuse_delegation(resolved.unwrap_or(name))
@@ -4079,6 +4101,23 @@ impl PolicyAwareBridge {
         let redactor = &self.executor.redactor;
         let decision =
             (self.irreversible).check(&internal_name, input, decision, || redactor.clone());
+        // Enter first, then recheck cancellation, as on the direct path. Denials
+        // keep their own outcome, especially terminal policy blocks.
+        let _op = if matches!(&decision, chela_policy::PolicyDecision::Allow) {
+            let op = token.map(|token| token.enter_tool(&internal_name));
+            if token.is_some_and(chela_kernel::interrupt::CancellationToken::is_cancelled) {
+                return (
+                    chela_kernel::BridgeCallResult::ToolError(
+                        chela_kernel::conversation::INTERRUPT_NOT_STARTED.into(),
+                    ),
+                    internal_name,
+                    input.to_string(),
+                );
+            }
+            op
+        } else {
+            None
+        };
         let result = match decision {
             chela_policy::PolicyDecision::Allow if is_task_tool => {
                 let mut state = self
@@ -4095,10 +4134,6 @@ impl PolicyAwareBridge {
                 }
             }
             chela_policy::PolicyDecision::Allow => {
-                // chela#651 P1a-int: in bridge mode too, a tool the interrupt
-                // cannot pre-empt is reported `interrupt_pending` while it runs.
-                let _op = chela_kernel::interrupt::session_token()
-                    .map(|token| token.enter_tool(&internal_name));
                 match self.executor.execute(&internal_name, input) {
                     Ok(output) => {
                         // chela#346: a successful bridge-mode ping_reply that
@@ -4676,7 +4711,7 @@ fn map_provider_error(error: chela_providers::ApiError) -> RuntimeError {
 /// the message is already formatted at this point. Tracked as a known
 /// limitation, not a silent omission.
 fn classify_subprocess_error(error: RuntimeError) -> RuntimeError {
-    if error.is_auth_failure() || error.is_transient() {
+    if error.policy_id().is_some() || error.is_auth_failure() || error.is_transient() {
         return error;
     }
     const SUBPROCESS_WIRE_PATTERNS: &[&str] = &[
@@ -4925,7 +4960,7 @@ impl ApiClient for AnthropicRuntimeClient {
             let s = session.as_mut().unwrap();
             let turn = block_on_interruptible(
                 &self.runtime,
-                s.send_turn(&request, &mut bridge, preamble.as_deref()),
+                s.send_turn_live(&request, &mut bridge, preamble.as_deref(), sink),
             );
             // chela#869 R6/R7: the HTTP path's rule, on the subprocess — see
             // `AgentSession::take_turn_failed_calls` for when a failed turn's calls count.
@@ -10365,6 +10400,56 @@ mod tests {
         assert!(tools.iter().any(|t| t.bridge_name == "write_file"));
         assert!(tools.iter().any(|t| t.bridge_name == "glob_search"));
         assert!(tools.iter().any(|t| t.bridge_name == "http_fetch"));
+    }
+
+    #[test]
+    fn bridge_never_starts_a_tool_cancelled_during_policy() {
+        use chela_kernel::interrupt::CancellationToken;
+        use chela_kernel::BridgeCallResult;
+        use chela_policy::{PolicyContext, PolicyDecision, PolicyEngine};
+
+        struct CancelThenAllow(CancellationToken);
+        impl PolicyEngine for CancelThenAllow {
+            fn check(
+                &self,
+                _: &str,
+                _: &serde_json::Value,
+                _: Option<&PolicyContext>,
+            ) -> PolicyDecision {
+                assert!(self.0.pending_tool().is_none());
+                self.0.cancel();
+                PolicyDecision::Allow
+            }
+
+            fn policy_id(&self) -> &'static str {
+                "cancel-then-allow"
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        let path = dir.join("not-written");
+        let token = CancellationToken::new();
+        let executor = ChelaToolExecutor::new()
+            .with_confinement(super::ConfinementContext::with_trusted(vec![dir]).unwrap());
+        let mut bridge =
+            super::PolicyAwareBridge::new(executor, Box::new(CancelThenAllow(token.clone())), None);
+        let input = serde_json::json!({"path": path, "content": "should not run"});
+        let (result, _, _) = bridge.call_tool_inner(
+            "write_file",
+            &input.to_string(),
+            &mut |name| {
+                assert_eq!(name, "write_file");
+                assert!(!token.is_cancelled());
+            },
+            Some(&token),
+        );
+        assert!(
+            matches!(result, BridgeCallResult::ToolError(ref msg)
+            if msg == chela_kernel::conversation::INTERRUPT_NOT_STARTED),
+            "{result:?}"
+        );
+        assert!(!path.exists());
     }
 
     #[test]

@@ -1143,10 +1143,32 @@ resume(session_id) -> session                           # reattach from SQLite s
     (a later chunk would rewrite an already released line) stops the preview without a
     reset. No current pattern reaches it: a credential span that crosses a newline replaces
     only text after it, and a known value is held back while it could still match; the
-    streaming property test asserts no corpus latches (#1201). Subprocess (`claude`
-    CLI) paths stay non-live;
+    streaming property test asserts no corpus latches (#1201). Subprocess (`claude` CLI) turns
+    do not send text previews. In stream-json (interactive and `-p`, excluding sub-agents),
+    they send an authoritative `message` for nonempty text collected up to a tool intent;
+    trailing text still arrives at turn end. Intents themselves are not announced as calls.
+    Actual bridge requests emit `tool_call` before policy, with an opaque chela id, the
+    internal tool name and the original input after wire redaction. Dispatch names must
+    match a bridge name exactly; an unresolved name is announced as `unknown_tool`.
+    `report_phase` and skill-derived phases are handled in outcome replay, in intent order,
+    with the existing task-state and plan-snapshot updates. Live calls use the plan step
+    published before the turn, if any; a mid-turn plan or phase change does not retag them.
+    `tool_result` uses the same id as the call and carries the executor's typed display
+    status when available. The renderer is shared with the direct path, but the separate
+    bridge executor does not use the direct executor's context-adjusted result budget.
+    A nonterminal policy denial emits `policy_block` before its error result. A terminal
+    denial emits `policy_block` once the reply write to the subprocess completes or fails,
+    then ends the turn without a `tool_result`. Emitted messages and tool events are not
+    replayed or retracted. As on the direct path, `turn_retry` means a retry is scheduled;
+    an interruption can still prevent it from sending a request, and the event does not
+    undo dispatched tools.
+    Covered fallback retries emit it after live agent output; the one image-free retry
+    also emits it after live agent output, with zero backoff. A silent intent is not output.
+    If a subprocess dispatches without a preceding intent, buffered text can appear
+    after the call and result. Text output, compaction and sub-agent runs do not opt into
+    live agent tool events.
     **live command output** (chela#386, opt-in `--include-tool-progress`, with `--interactive`;
-    the model's `bash` tool only): `tool_progress {id, chunk}` carries the last 3 complete lines
+    the model's direct-path `bash` tool only): `tool_progress {id, chunk}` carries the last 3 complete lines
     (joined by `\n`) a running call wrote to stdout or stderr since its previous
     `tool_progress`, at most 1024 bytes (cut on a char boundary after redaction), at most one
     event per call per second, lossy. `id` is the call's `tool_call` id. A partial trailing line
