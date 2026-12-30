@@ -91,7 +91,14 @@ enum FrameState {
     Model,
     Queued,
     Steering,
+    SettledSteer, // can still be promoted, but not reported at quit
     Leftover,
+}
+
+impl FrameState {
+    fn inbox_steer(&self) -> bool {
+        matches!(self, Self::Steering | Self::SettledSteer)
+    }
 }
 
 struct FramedLine {
@@ -117,8 +124,8 @@ pub struct InputQueue {
     /// Queued in chela, oldest first: `(input_seq, text, echoed)`. The text is `None`
     /// when the TUI never sent the line (replay, or a resync placeholder): count-only.
     strip: VecDeque<(u64, Option<String>, bool)>,
-    /// Steers accepted into the running turn, `(input_seq, text, echoed)`.
-    steers: Vec<(u64, String, bool)>,
+    /// Steers accepted into the inbox: `(input_seq, text, echoed, settled)`.
+    steers: Vec<(u64, String, bool, bool)>,
     /// The line chela took last, `(input_seq, text, starts_turn)`: a `not_delivered` can
     /// still follow, but only before it takes the next one.
     taken: Option<(u64, String, bool)>,
@@ -150,7 +157,7 @@ pub(crate) fn shorten(text: String) -> String {
 pub fn note(text: String) -> Logical {
     vec![Span::styled(
         format!("  {} {text}", glyph("↳", "->")),
-        dim(),
+        crate::events::notice_style(dim()),
     )]
 }
 
@@ -240,7 +247,7 @@ impl InputQueue {
             } => {
                 let merged = source == "steer";
                 let Some(line) = self.frames.get(&seq).filter(|line| match source.as_str() {
-                    "steer" => line.state == Steering || line.state == Sent && line.steer,
+                    "steer" => line.state.inbox_steer() || line.state == Sent && line.steer,
                     "user" => matches!(line.state, Queued | Sent | Model),
                     _ => false,
                 }) else {
@@ -251,15 +258,15 @@ impl InputQueue {
                 if merged {
                     // A duplicate merged prompt is refused after the take, before turn_end.
                     self.frames
-                        .retain(|n, line| line.state != Steering || *n >= seq);
+                        .retain(|n, line| !line.state.inbox_steer() || *n >= seq);
                     for (n, line) in &mut self.frames {
-                        if line.state == Steering || *n == seq {
+                        if line.state.inbox_steer() || *n == seq {
                             line.state = Leftover;
                         }
                     }
                     self.taken = taken_text.map(|text| (seq, text, true));
                 } else if let Some(line) = self.frames.remove(&seq) {
-                    self.frames.retain(|_, line| line.state != Steering);
+                    self.frames.retain(|_, line| !line.state.inbox_steer());
                     match kind.as_str() {
                         "skip" | "quit" => rows.push(not_run(&kind, &line.text)),
                         _ => {
@@ -297,7 +304,7 @@ impl InputQueue {
                 // Its receipts can be lost, then this is the first news of it.
                 if let Some(line) = self.frames.remove(&seq) {
                     // It runs between turns, as at a take: no steer is left by then.
-                    self.frames.retain(|_, line| line.state != Steering);
+                    self.frames.retain(|_, line| !line.state.inbox_steer());
                     self.no_longer_waits(line.state);
                     if !line.echoed {
                         echo(&mut rows, &line.text);
@@ -307,6 +314,13 @@ impl InputQueue {
             InputFact::TurnBoundary => {
                 self.taken = None;
                 self.frames.retain(|_, line| line.state != Leftover);
+                for line in self
+                    .frames
+                    .values_mut()
+                    .filter(|line| line.state == Steering)
+                {
+                    line.state = SettledSteer;
+                }
             }
             InputFact::Unpaired => {}
         }
@@ -319,7 +333,10 @@ impl InputQueue {
         // The rest can still wait: a line without a receipt too, and the steers left at
         // the turn's end as one prompt.
         let count = |state| self.frames.values().filter(|l| l.state == state).count();
-        let most = count(Queued) + count(Sent) + count(Model) + count(Steering).min(1);
+        let most = count(Queued)
+            + count(Sent)
+            + count(Model)
+            + (count(Steering) + count(SettledSteer)).min(1);
         let left = |n: usize| n.saturating_sub((was == Queued) as usize).min(most);
         self.framed_waiting = self.framed_waiting.map(left);
     }
@@ -428,9 +445,14 @@ impl InputQueue {
         let mut resynced = false;
         let mut dropped = Vec::new();
         let waiting = match fact {
-            InputFact::Rejected { .. } | InputFact::ModelDone(_) | InputFact::TurnBoundary => {
-                return out
+            InputFact::TurnBoundary => {
+                // These steers may still be promoted, but no longer get a quit row.
+                self.steers
+                    .iter_mut()
+                    .for_each(|(_, _, _, settled)| *settled = true);
+                return out;
             }
+            InputFact::Rejected { .. } | InputFact::ModelDone(_) => return out,
             InputFact::Unpaired => {
                 let row = |t: String| note(format!("unconfirmed (malformed input_received): {t}"));
                 return self
@@ -463,7 +485,7 @@ impl InputQueue {
                     "stop" => out.push(note(format!("cancel requested{t}"))), // a mis-pairing
                     "steer" => {
                         out.push(note(format!("steer: {}", preview(&steer))));
-                        self.steers.push((seq, steer, echoed));
+                        self.steers.push((seq, steer, echoed, false));
                     }
                     "steer_rejected" => out.push(note(format!("steer refused (no text){t}"))),
                     // BUX-2 r1 (C1): the wire value is an enum; anything else is never
@@ -482,7 +504,7 @@ impl InputQueue {
                 let shown = kind != "skip" && kind != "quit";
                 if source == "steer" {
                     let steers = std::mem::take(&mut self.steers);
-                    for (_, text, echoed) in steers.into_iter().filter(|(s, _, _)| *s >= seq) {
+                    for (_, text, echoed, _) in steers.into_iter().filter(|(s, ..)| *s >= seq) {
                         // PR #1353 r5: a steer echoed during the start wait shows once.
                         if shown && !echoed && !text.is_empty() {
                             echo(&mut out, &text);
@@ -546,8 +568,24 @@ impl InputQueue {
 
     /// E2 chela exit, E3 quit, E8 TUI error: `not run (<reason>)` rows (count-only: if asked).
     pub fn closed(&mut self, reason: &str, count_only: bool) -> Vec<Logical> {
-        // Inbox steers may already have run; only an ack can say they did not.
+        // Receipt by the inbox is not proof the model read it.
+        let steer_row = |text: &str| {
+            let text = preview(&shown(text));
+            closing_row(format!("steer not confirmed sent (quit): {text}"))
+        };
+        let mut steers = Vec::new();
+        if reason == "quit" {
+            steers.extend(
+                self.steers
+                    .drain(..)
+                    .filter(|(_, _, _, settled)| !settled)
+                    .map(|(_, text, _, _)| steer_row(&text)),
+            );
+        }
         self.frames.retain(|_, line| {
+            if reason == "quit" && line.state == FrameState::Steering {
+                steers.push(steer_row(&steer_text(&line.text)));
+            }
             matches!(
                 line.state,
                 FrameState::Sent | FrameState::Model | FrameState::Queued
@@ -576,6 +614,7 @@ impl InputQueue {
                 let tail = t.map(|t| format!(": {t}")).unwrap_or_default();
                 closing_row(format!("not run ({reason}){tail}"))
             })
+            .chain(steers)
             .collect()
     }
 
@@ -597,6 +636,118 @@ impl InputQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_715_quit_steer_masks_before_shortening() {
+        let secret = format!("ghp_{}", "F".repeat(36));
+        let prefix = "a".repeat(55);
+        let line = format!("/steer {prefix} {secret} trailing words");
+        for framed in [false, true] {
+            let mut queue = InputQueue::default();
+            receive_steer(&mut queue, framed, 1, &line);
+            assert_eq!(
+                queue.closed("quit", false),
+                [closing_row(format!(
+                    "steer not confirmed sent (quit): {prefix} [REDACTED:github-token] …"
+                ))],
+                "framed={framed}"
+            );
+        }
+    }
+
+    #[test]
+    fn display_715_settled_steer_is_not_listed_at_quit() {
+        for framed in [false, true] {
+            let mut queue = InputQueue::default();
+            receive_steer(&mut queue, framed, 1, "/steer settled");
+            if framed {
+                queue.apply_frame(InputFact::TurnBoundary);
+            } else {
+                queue.apply(InputFact::TurnBoundary);
+            }
+            receive_steer(&mut queue, framed, 2, "/steer waiting");
+            assert_eq!(
+                queue.closed("quit", false),
+                [closing_row(
+                    "steer not confirmed sent (quit): waiting".into()
+                )],
+                "framed={framed}"
+            );
+        }
+    }
+
+    #[test]
+    fn display_715_a_late_take_corrects_only_a_steer_listed_as_not_run() {
+        // `(disposition, source of the late take, listed as not run)`
+        for (disposition, source, listed) in [
+            (Some("steer"), "steer", false),
+            (None, "steer", true),
+            (Some("steer_as_prompt"), "user", true),
+        ] {
+            let mut queue = InputQueue::default();
+            queue.sent_frame(1, "/steer waiting", true, false, true, false);
+            if let Some(disposition) = disposition {
+                queue.apply_frame(InputFact::Received {
+                    seq: 1,
+                    disposition: disposition.into(),
+                    waiting: 1,
+                });
+            }
+            let rows = queue.closed("quit", false);
+            assert_eq!(rows.len(), 1, "{disposition:?}");
+            let text: String = rows[0].iter().map(|s| s.content.as_ref()).collect();
+            assert_eq!(text.contains("not run (quit)"), listed, "{text}");
+            let take = serde_json::json!({"type": "input_taken", "input_seq": 1, "source": source, "kind": "turn", "waiting": 0});
+            assert_eq!(queue.taken_late(&take).is_some(), listed, "{disposition:?}");
+        }
+    }
+
+    fn receive_steer(queue: &mut InputQueue, framed: bool, seq: u64, text: &str) {
+        let fact = InputFact::Received {
+            seq,
+            disposition: "steer".into(),
+            waiting: 0,
+        };
+        if framed {
+            queue.sent_frame(seq, text, true, false, true, false);
+            queue.apply_frame(fact);
+        } else {
+            queue.sent(text);
+            queue.apply(fact);
+        }
+    }
+
+    #[test]
+    fn display_715_framed_quit_reports_only_the_unconfirmed_inbox_steer() {
+        let mut queue = InputQueue::default();
+        for (seq, text) in [(1, "/steer taken"), (2, "/steer waiting")] {
+            queue.sent_frame(seq, text, true, false, true, false);
+            queue.apply_frame(InputFact::Received {
+                seq,
+                disposition: "steer".into(),
+                waiting: 0,
+            });
+        }
+        queue.apply_frame(InputFact::Taken {
+            seq: 1,
+            source: "steer".into(),
+            kind: "turn".into(),
+            waiting: 0,
+        });
+        assert!(queue.closed("quit", false).is_empty());
+        queue.sent_frame(3, "/steer waiting", true, false, true, false);
+        queue.apply_frame(InputFact::Received {
+            seq: 3,
+            disposition: "steer".into(),
+            waiting: 0,
+        });
+        assert_eq!(
+            queue.closed("quit", false),
+            [closing_row(
+                "steer not confirmed sent (quit): waiting".into()
+            )]
+        );
+    }
 
     #[test]
     fn plain_queue_still_pairs_by_write_order_and_echoes_on_take() {

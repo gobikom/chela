@@ -546,17 +546,24 @@ impl Background {
         self.lock().ready()
     }
 
-    /// Block up to `timeout` for a finished notice. True when one is waiting.
+    /// Block up to `timeout` for a finished notice. True when one is waiting. An agent
+    /// that ends without a notice (a fan-out member) does not end the wait.
     pub fn wait(&self, timeout: Duration) -> bool {
-        let state = self.lock();
-        if state.ready() || state.running == 0 {
-            return state.ready();
-        }
         let (state, _) = self
             .changed
-            .wait_timeout(state, timeout)
+            .wait_timeout_while(self.lock(), timeout, |state| {
+                !state.ready() && state.running != 0
+            })
             .unwrap_or_else(PoisonError::into_inner);
         state.ready()
+    }
+
+    /// Wait for workers to publish their terminal events after the exit sweep.
+    pub fn wait_for_exit_reports(&self, timeout: Duration) {
+        drop(
+            self.changed
+                .wait_timeout_while(self.lock(), timeout, |state| state.running != 0),
+        );
     }
 
     /// chela#1011 UX4: the running background agents, oldest first.
@@ -7049,6 +7056,23 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
         let started = Instant::now();
         assert!(!bg.wait(Duration::from_secs(5)));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn background_wait_goes_on_when_an_agent_ends_without_a_notice() {
+        let bg = Arc::new(Background::default());
+        let member = bg.admit().unwrap();
+        let mut last = bg.admit().unwrap();
+        last.notice = Some("report".into());
+        let ends = std::thread::spawn(move || {
+            for slot in [member, last] {
+                std::thread::sleep(Duration::from_millis(100));
+                drop(slot);
+            }
+        });
+        assert!(bg.wait(Duration::from_secs(60)));
+        assert_eq!(bg.take(), ["report"]);
+        ends.join().unwrap();
     }
 
     const BG: &str = r#","run_in_background":true"#;
