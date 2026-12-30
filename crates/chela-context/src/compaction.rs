@@ -14,11 +14,7 @@ use crate::session::{
     BRIDGE_CALL_NOT_RECORDED, UNASSIGNED_MESSAGE_ID,
 };
 
-/// Characters per token in the size estimate.
-///
-/// A rough proxy, and deliberately only ever used as one. It sizes "how much do I
-/// have to drop"; it never answers "should I compact at all" — that comes from the
-/// provider's own token counts through `TokenBudget` (chela#108).
+/// Characters per token in the local size estimate.
 pub const CHARS_PER_TOKEN: usize = 4;
 
 /// Chars of budget granted per token by the oversized-message rescue. Generous
@@ -152,15 +148,37 @@ pub fn estimate_message_tokens(message: &ConversationMessage, count_reasoning: b
 }
 
 fn estimate_message_text_tokens(message: &ConversationMessage, count_reasoning: bool) -> usize {
-    let reasoning: usize = message
-        .blocks
-        .iter()
-        .map(|block| match block {
-            ContentBlock::Reasoning { text } if count_reasoning => text.chars().count(),
-            _ => 0,
-        })
-        .sum();
-    (message.plain_text().chars().count() + reasoning) / CHARS_PER_TOKEN
+    estimate_message_text_with(message, count_reasoning, |text| text.chars().count())
+}
+
+fn estimate_message_text_with(
+    message: &ConversationMessage,
+    count_reasoning: bool,
+    mut chars: impl FnMut(&str) -> usize,
+) -> usize {
+    let mut shown = 0;
+    let mut reasoning = 0;
+    let mut blocks = 0;
+    for block in &message.blocks {
+        let len = match block {
+            ContentBlock::Text { text } => chars(text),
+            ContentBlock::ToolUse { name, input, .. } => {
+                name.chars().count() + 1 + input.chars().count()
+            }
+            ContentBlock::ToolResult {
+                tool_name, output, ..
+            } => tool_name.chars().count() + 1 + chars(output),
+            ContentBlock::Reasoning { text } if count_reasoning => {
+                reasoning += chars(text);
+                continue;
+            }
+            ContentBlock::Reasoning { .. } | ContentBlock::Image(_) => continue,
+        };
+        shown += len;
+        blocks += usize::from(len != 0);
+    }
+    // `plain_text` joins nonempty visible blocks with a newline.
+    (shown + blocks.saturating_sub(1) + reasoning) / CHARS_PER_TOKEN
         + 1
         + bridge_call_tokens(&message.bridge_tools)
 }
@@ -241,6 +259,14 @@ pub fn estimate_messages_tokens(messages: &[ConversationMessage], echo_reasoning
 }
 
 fn estimate_text_tokens(messages: &[ConversationMessage], echo_reasoning: bool) -> usize {
+    estimate_text_with(messages, echo_reasoning, |text| text.chars().count())
+}
+
+fn estimate_text_with(
+    messages: &[ConversationMessage],
+    echo_reasoning: bool,
+    mut chars: impl FnMut(&str) -> usize,
+) -> usize {
     let from = if echo_reasoning {
         echoed_reasoning_start(messages)
     } else {
@@ -249,7 +275,7 @@ fn estimate_text_tokens(messages: &[ConversationMessage], echo_reasoning: bool) 
     messages
         .iter()
         .enumerate()
-        .map(|(i, m)| estimate_message_text_tokens(m, i >= from))
+        .map(|(i, m)| estimate_message_text_with(m, i >= from, &mut chars))
         .sum()
 }
 
@@ -334,24 +360,17 @@ pub fn compact_to(
     while start < last_droppable && over_budget(&messages[start..]) {
         start += 1;
     }
-    let mut result = messages[first_paired_index(messages, start)..].to_vec();
+    let start = first_paired_index(messages, start);
+    owned.drain(..start);
+    let mut result = owned;
 
-    // Still over budget with nothing left to drop. Truncate in place rather than
-    // send it: the provider would answer a 400 "context length exceeded", which
-    // reaches the operator as an opaque failure. The truncation notice is in the
-    // message body, so the model can see what happened and re-fetch.
-    //
-    // This does NOT guarantee the result fits — each block is allowed
-    // `RESCUE_MIN_CHARS` at minimum, and there may be several blocks in several
-    // messages. Whether it fits is the caller's verdict to make, and the caller
-    // reporting "still over" is how exhaustion becomes reachable at all.
+    // At the preserved-message floor, share the text allowance across the blocks.
+    // Short blocks give their unused share to longer ones. Fixed costs and the
+    // notices count too; if even the minimum cap cannot fit, the caller decides
+    // whether to report exhaustion.
+    let budget_tokens = target.for_images(0);
     if over_budget(&result) {
-        // The text allowance alone: the images may be dropped next, and text cut to a
-        // budget that counted them would then still be over (chela#10).
-        let budget_tokens = target.for_images(0);
-        for message in &mut result {
-            truncate_oversized_message(message, budget_tokens);
-        }
+        rescue_text(&mut result, budget_tokens, options);
     }
     // Held images must never be what reports exhaustion: an image is not scaled down
     // like the target is for dense text. A budget of 0 (unknown window) exhausts nothing.
@@ -489,34 +508,79 @@ pub fn before_truncation_notice(text: &str) -> Option<&str> {
     let (head, budget) = text
         .strip_suffix(COMPACTION_TRUNCATION_END)?
         .rsplit_once(COMPACTION_TRUNCATION_NOTICE)?;
-    budget.strip_prefix(" the ")?.parse::<usize>().ok()?;
+    let digits = budget.strip_prefix(" the ")?;
+    if digits.is_empty()
+        || (digits.starts_with('0') && digits.len() > 1)
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    digits.parse::<usize>().ok()?;
     Some(head)
 }
 
-/// Truncate every `Text` and `ToolResult` block in `message` to a per-block
-/// allowance. `ToolUse` blocks are left alone: their input is the model's own
-/// argument JSON, and a truncated one is unparseable rather than merely shorter.
-fn truncate_oversized_message(message: &mut ConversationMessage, budget_tokens: usize) {
-    let target_chars = budget_tokens
-        .saturating_mul(RESCUE_CHARS_PER_TOKEN)
-        .max(RESCUE_MIN_CHARS);
+fn cuttable_text(block: &mut ContentBlock) -> Option<&mut String> {
+    match block {
+        ContentBlock::Text { text } | ContentBlock::Reasoning { text } => Some(text),
+        ContentBlock::ToolResult { output, .. } => Some(output),
+        ContentBlock::ToolUse { .. } | ContentBlock::Image(_) => None,
+    }
+}
+
+fn rescue_text(
+    messages: &mut [ConversationMessage],
+    budget_tokens: usize,
+    options: EstimateOptions,
+) {
     let notice =
         format!("{COMPACTION_TRUNCATION_NOTICE} the {budget_tokens}{COMPACTION_TRUNCATION_END}");
-    for block in &mut message.blocks {
-        match block {
-            // Reasoning is echoed back verbatim, so an oversized one is cut like text (never
-            // dropped: its message stays in the request and must still carry it).
-            ContentBlock::Text { text } | ContentBlock::Reasoning { text } => {
-                if text.len() > target_chars {
-                    *text = format!("{}{notice}", char_safe_head(text, target_chars));
+    let mut cap = budget_tokens
+        .saturating_mul(RESCUE_CHARS_PER_TOKEN)
+        .max(RESCUE_MIN_CHARS);
+    // Work on borrowed text, never on cloned candidate messages. At a block's full
+    // length the notice disappears, so the estimate is only monotone BETWEEN those
+    // lengths. Search intervals largest first, including the boundary in each one.
+    let fits = |cap| {
+        let mut boundary = RESCUE_MIN_CHARS;
+        let estimate = estimate_text_with(messages, options.echo_reasoning, |text| {
+            let head = before_truncation_notice(text).unwrap_or(text);
+            if head.len() > cap {
+                char_safe_head(head, cap).chars().count() + notice.len()
+            } else {
+                boundary = boundary.max(head.len());
+                text.chars().count()
+            }
+        });
+        (estimate <= budget_tokens, boundary)
+    };
+    while cap > RESCUE_MIN_CHARS {
+        let (fits_cap, mut lo) = fits(cap);
+        if fits_cap {
+            break;
+        }
+        let mut hi = cap;
+        if lo < hi && fits(lo).0 {
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if fits(mid).0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
                 }
             }
-            ContentBlock::ToolResult { output, .. } => {
-                if output.len() > target_chars {
-                    *output = format!("{}{notice}", char_safe_head(output, target_chars));
-                }
-            }
-            ContentBlock::ToolUse { .. } | ContentBlock::Image(_) => {}
+            cap = lo;
+            break;
+        }
+        cap = lo.saturating_sub(1).max(RESCUE_MIN_CHARS);
+    }
+    for text in messages
+        .iter_mut()
+        .flat_map(|m| &mut m.blocks)
+        .filter_map(cuttable_text)
+    {
+        let head = before_truncation_notice(text).unwrap_or(text);
+        if head.len() > cap {
+            *text = format!("{}{notice}", char_safe_head(head, cap));
         }
     }
 }
@@ -585,7 +649,7 @@ pub fn render_for_summary(messages: &[ConversationMessage]) -> String {
                     // Say when it was cut. Without the marker the summariser reads a
                     // truncated result as the whole thing and states it as settled fact,
                     // after which the full result is dropped — an over-claim with nothing
-                    // left to check it against. `truncate_oversized_message` announces
+                    // left to check it against. The rescue announces
                     // itself for the same reason.
                     if output.chars().count() > SUMMARY_RESULT_PREVIEW {
                         format!("[{prefix} (truncated): {preview}…]")
@@ -856,6 +920,49 @@ mod tests {
         let text = compacted[0].plain_text();
         assert!(text.len() < 100_000, "content was not truncated");
         assert!(text.contains("truncated by chela"), "no notice: {text}");
+    }
+
+    #[test]
+    fn p116_rescue_shares_the_allowance_between_dense_results() {
+        let target = super::CompactionTarget::new(24_000, 3.5);
+        let options = super::EstimateOptions::standard(false);
+        let rescue = |small: &str| {
+            let messages = ["x".repeat(15_000), small.to_string(), "z".repeat(15_000)]
+                .map(|output| ConversationMessage::tool_result("t1", "read", output, false));
+            let out = super::compact_to(&messages, target, messages.len(), options);
+            assert!(options.parts(&out).0 <= target.for_images(0));
+            out.into_iter()
+                .map(|message| match message.blocks.into_iter().next().unwrap() {
+                    ContentBlock::ToolResult { output, .. } => output,
+                    _ => panic!("expected tool result"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let equal = rescue(&"y".repeat(15_000));
+        assert!(equal[0].len() > 9_000);
+        assert_eq!(equal[0].len(), equal[1].len());
+        assert_eq!(equal[1].len(), equal[2].len());
+        let small = rescue("keep me exactly");
+        assert_eq!(small[1], "keep me exactly");
+        assert!(small[0].len() > equal[0].len());
+        assert_eq!(small[0].len(), small[2].len());
+    }
+
+    #[test]
+    fn p116_rescue_recuts_utf8_without_stacking_notices() {
+        let original = "→".repeat(10_000);
+        let mut first = compact(&[user(&original)], 1_003, 1, false);
+        first.insert(0, user(&"head".repeat(300)));
+        let second = compact(&first, 500, 2, false);
+        let before = first[1].plain_text();
+        let after = second[1].plain_text();
+        let head = super::before_truncation_notice(&after).unwrap();
+        assert!(original.starts_with(head));
+        assert!(after.len() < before.len());
+        assert_eq!(
+            after.matches(super::COMPACTION_TRUNCATION_NOTICE).count(),
+            1
+        );
     }
 
     #[test]
@@ -1196,7 +1303,11 @@ mod tests {
     #[test]
     fn the_rescue_shortens_reasoning_instead_of_dropping_it() {
         let mut message = thinking_turn(&"r".repeat(50_000));
-        super::truncate_oversized_message(&mut message, 1);
+        super::rescue_text(
+            std::slice::from_mut(&mut message),
+            1,
+            super::EstimateOptions::standard(true),
+        );
         let ContentBlock::Reasoning { text } = &message.blocks[0] else {
             panic!("reasoning stays first: {:?}", message.blocks);
         };
