@@ -669,61 +669,59 @@ pub mod process_registry {
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     fn set_errno(_errno: i32) {}
 
-    /// How long SIGTERM waits for the group it just froze to actually stop before it
-    /// resumes the group. SIGCONT cancels a pending SIGSTOP, so resuming too early would
-    /// lose the freeze on Linux. A member stuck in the kernel cannot run user code anyway,
-    /// so the wait is bounded.
+    /// How long to poll for the group to stop before SIGTERM or SIGKILL.
     const STOP_WAIT: Duration = Duration::from_millis(50);
 
-    /// SIGSTOP the group, SIGTERM it, then SIGCONT it (chela#711). Freezing first keeps a
-    /// non-interactive shell from starting the next statement before it handles SIGTERM;
-    /// while stopped, SIGTERM stays pending and is delivered on SIGCONT before any user
-    /// code runs, so a TERM trap still runs. An exiting leader can orphan the stopped group
-    /// and cause the kernel to send SIGHUP, so skip the freeze if the leader is exiting.
-    /// A leader can still start exiting between the check and SIGSTOP. Returns SIGTERM's result.
+    /// Freeze before terminating so the shell cannot run ahead when its child dies.
+    /// SIGTERM needs SIGCONT to run a pending trap; SIGKILL kills stopped members directly.
     #[cfg(unix)]
-    fn stop_then_term(pgid: i32) -> Result<(), i32> {
+    fn stop_then_signal(pgid: i32, sig: libc::c_int) -> Result<(), i32> {
         use crate::group_liveness::leader_is_exiting;
 
-        if leader_is_exiting(pgid) {
-            record_signal(pgid, libc::SIGTERM);
-            return signal_raw(pgid, libc::SIGTERM);
-        }
-        let stopped = signal_raw(pgid, libc::SIGSTOP);
-        if stopped.is_err() {
-            // kill(2) failed for the whole group, so nothing was frozen: no SIGCONT.
-            if stopped == Err(libc::ESRCH) {
-                return stopped;
+        // An exiting leader can orphan a stopped group and cause a SIGHUP. Avoid that
+        // on SIGTERM so its traps can run, but still freeze SIGKILL's surviving members.
+        let term = sig == libc::SIGTERM;
+        let mut frozen = false;
+        if !term || !leader_is_exiting(pgid) {
+            match signal_raw(pgid, libc::SIGSTOP) {
+                Ok(()) => {
+                    frozen = true;
+                    wait_for_stop(pgid, term);
+                }
+                Err(libc::ESRCH) if term => return Err(libc::ESRCH),
+                Err(_) => {} // Nothing was frozen; return the termination signal's result.
             }
-            record_signal(pgid, libc::SIGTERM);
-            return signal_raw(pgid, libc::SIGTERM);
         }
+        record_signal(pgid, sig);
+        let result = signal_raw(pgid, sig);
+        if frozen && (term || result.is_err()) {
+            record_signal(pgid, libc::SIGCONT);
+            let _ = signal_raw(pgid, libc::SIGCONT);
+        }
+        result
+    }
+
+    #[cfg(unix)]
+    fn wait_for_stop(pgid: i32, term: bool) {
         record_signal(pgid, libc::SIGSTOP);
         let deadline = Instant::now() + STOP_WAIT;
         loop {
-            if leader_is_exiting(pgid) {
+            if term && crate::group_liveness::leader_is_exiting(pgid) {
                 break;
             }
             let stopped = crate::group_liveness::all_members_stopped(pgid);
-            if stopped == Some(true) || Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if stopped == Some(true) || remaining.is_zero() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::sleep(Duration::from_millis(1).min(remaining));
             // The member list cannot be read here: that short sleep is the whole wait.
-            if stopped.is_none() {
+            if stopped.is_none() || Instant::now() >= deadline {
                 break;
             }
             // A child forked before its parent stopped has no pending SIGSTOP: freeze it too.
             let _ = signal_raw(pgid, libc::SIGSTOP);
         }
-        record_signal(pgid, libc::SIGTERM);
-        let result = signal_raw(pgid, libc::SIGTERM);
-        // Always thaw, even if SIGTERM failed: a stopped group whose sender dies stays
-        // stopped. No fallible step may sit between SIGSTOP and SIGCONT. A SIGKILL of chela
-        // itself in between leaves the group stopped (docs/DESIGN.md).
-        record_signal(pgid, libc::SIGCONT);
-        let _ = signal_raw(pgid, libc::SIGCONT);
-        result
     }
 
     #[cfg(unix)]
@@ -731,8 +729,8 @@ pub mod process_registry {
         if pgid <= 1 {
             return Err(libc::EINVAL);
         }
-        if sig == libc::SIGTERM {
-            return stop_then_term(pgid);
+        if matches!(sig, libc::SIGTERM | libc::SIGKILL) {
+            return stop_then_signal(pgid, sig);
         }
         record_signal(pgid, sig);
         signal_raw(pgid, sig)
@@ -740,7 +738,7 @@ pub mod process_registry {
 
     /// `kill(-pgid, signal)`; false when it was not delivered (errno says why).
     ///
-    /// SIGTERM normally freezes and resumes the whole group around the signal (chela#711).
+    /// SIGTERM and SIGKILL normally freeze the whole group first (chela#711).
     #[cfg(unix)]
     pub fn signal(pgid: i32, signal: libc::c_int) -> bool {
         if pgid <= 1 {
@@ -1171,6 +1169,115 @@ pub mod process_registry {
             );
             let status = child.wait().expect("reap");
             assert!(!status.success());
+        }
+
+        #[test]
+        fn signal_kill_freezes_without_resuming_the_group() {
+            use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let pgid = child.id() as i32;
+            let result = signal_result(pgid, libc::SIGKILL);
+            if result.is_err() {
+                let _ = child.kill();
+            }
+            assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+            assert_eq!(result, Ok(()));
+            assert_eq!(
+                recorded_signals_for_tests(pgid),
+                [libc::SIGSTOP, libc::SIGKILL]
+            );
+        }
+
+        fn group_has_no_live_members_within(pgid: i32, deadline: Instant) -> bool {
+            loop {
+                if group_state(pgid) == GroupState::Gone {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        #[test]
+        fn signal_kill_never_starts_the_next_shell_statement() {
+            use std::os::unix::process::CommandExt as _;
+
+            const ROUNDS: usize = if cfg!(target_os = "macos") { 480 } else { 40 };
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut advanced = 0;
+            for round in 0..ROUNDS {
+                let ready = ready_path();
+                let next = ready.with_extension("next");
+                let mut child = std::process::Command::new("/bin/bash")
+                    .args(["-c", r#"touch "$1"; sleep 300; touch "$2""#, "bash"])
+                    .arg(&ready)
+                    .arg(&next)
+                    .process_group(0)
+                    .spawn()
+                    .unwrap();
+                let pgid = child.id() as i32;
+                while !ready.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let started = ready.exists();
+                // Give bash time to start and wait for sleep after touch returns.
+                std::thread::sleep(Duration::from_millis(10));
+                let result = signal_result(pgid, libc::SIGKILL);
+                let reap_deadline = deadline.min(Instant::now() + Duration::from_secs(1));
+                let reaped = loop {
+                    if child.try_wait().unwrap().is_some() {
+                        break true;
+                    }
+                    if Instant::now() >= reap_deadline {
+                        let _ = signal_raw(pgid, libc::SIGKILL);
+                        break false;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                let gone =
+                    group_has_no_live_members_within(pgid, Instant::now() + Duration::from_secs(1));
+                advanced += usize::from(next.exists());
+                let _ = std::fs::remove_file(ready);
+                let _ = std::fs::remove_file(next);
+                assert!(
+                    started && reaped && gone && Instant::now() < deadline,
+                    "round {round}: started={started}, reaped={reaped}, gone={gone}"
+                );
+                assert_eq!(result, Ok(()));
+            }
+            assert_eq!(advanced, 0, "NEXT ran in {advanced}/{ROUNDS} rounds");
+        }
+
+        #[test]
+        fn signal_kill_freezes_and_kills_children_of_a_zombie_leader() {
+            let ready = ready_path();
+            let (mut child, _) = spawn_ready(r#"sleep 30 & echo $! > "$READY"; exit 0"#, &ready);
+            let pgid = child.id() as i32;
+            wait_zombie(pgid);
+            let before = group_state(pgid);
+            let result = signal_result(pgid, libc::SIGKILL);
+            if result.is_err() {
+                let _ = signal_raw(pgid, libc::SIGKILL);
+            }
+            assert!(child.wait().unwrap().success());
+            let _ = std::fs::remove_file(ready);
+            assert_eq!(before, GroupState::Live);
+            assert_eq!(result, Ok(()));
+            assert!(group_has_no_live_members_within(
+                pgid,
+                Instant::now() + Duration::from_secs(2),
+            ));
+            assert_eq!(
+                recorded_signals_for_tests(pgid),
+                [libc::SIGSTOP, libc::SIGKILL]
+            );
         }
 
         #[test]

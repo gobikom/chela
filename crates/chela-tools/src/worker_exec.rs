@@ -916,7 +916,10 @@ mod tests {
             "reaped on the first poll"
         );
         assert_eq!(owner.state(), LeaderState::Live);
-        assert_eq!(recorded_signals_for_tests(pgid), [libc::SIGKILL]);
+        assert_eq!(
+            recorded_signals_for_tests(pgid),
+            [libc::SIGSTOP, libc::SIGKILL]
+        );
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let status = loop {

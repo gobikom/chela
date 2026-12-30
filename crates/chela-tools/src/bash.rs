@@ -52,10 +52,9 @@ const CAPTURE_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Grace allowed for collecting a child that has already been SIGKILLed.
 ///
-/// This is the ONLY time `run_capped` may spend past the deadline, so the total bound on the
-/// function is `timeout_ms + REAP_GRACE_MS` rather than `timeout_ms`. Stated rather than
-/// implied, because "bounded" and "bounded by the number the caller passed" are different
-/// claims and the tool spec advertises the second.
+/// This bounds the reap, not the whole `run_capped` call. Group kill attempts can also
+/// spend time stopping members or retrying EPERM after the deadline. A caller-provided
+/// timeout bounds command execution, not cleanup.
 ///
 /// A grace exists at all because `wait()` on a SIGKILLed child is not instantaneous and is not
 /// guaranteed: a process in uninterruptible sleep does not die until its I/O completes. The
@@ -1195,7 +1194,7 @@ fn refusal_error(
     )
 }
 
-/// Collect the child, never past `deadline` plus [`REAP_GRACE_MS`].
+/// Wait for the child until `deadline`, then kill its group and allow [`REAP_GRACE_MS`] to reap.
 ///
 /// `capture_streams` can return with the child STILL RUNNING — see the note on `deadline` in
 /// [`run_capped`] — so this cannot be a bare `child.wait()`. The kill goes through the same

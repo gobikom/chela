@@ -1088,9 +1088,8 @@ impl MonitorSupervisor {
     }
 
     /// Stop a monitor: SIGTERM → grace → SIGKILL the entire group, bounded EOF
-    /// drain, then return the final redacted result. Blocking and bounded by
-    /// grace (≤5s) + drain (≤2s) + joins. The monitor leaves `active` and enters
-    /// the finished list.
+    /// drain, then return the final redacted result. Blocking: stop polling (up to 50 ms
+    /// per signal), grace (≤5s), drain (≤2s), then joins. Moves the monitor to the finished list.
     pub fn stop(&mut self, monitor_id: &str) -> Result<FinishedResult, String> {
         let shared = Arc::clone(&self.shared);
         let mut inner = self.shared.inner.lock().unwrap_or_else(poisoned);
@@ -1174,7 +1173,7 @@ impl Drop for MonitorSupervisor {
     fn drop(&mut self) {
         // 1. Closed rejects new starts and tells grace workers to skip waiting.
         self.shared.closed.store(true, Ordering::SeqCst);
-        // 2. SIGKILL ALL active groups immediately (Running + Terminating + tombstones).
+        // 2. SIGKILL all active groups in order (up to 50 ms of stop polling each).
         {
             let inner = self.shared.inner.lock().unwrap_or_else(poisoned);
             for handle in inner.active.values() {
