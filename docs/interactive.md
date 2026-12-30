@@ -48,6 +48,13 @@ left alone, and one conflict does not stop the other files. Undo a later turn's 
 to the same file first. Undo does not remove the directories created by a write.
 A failed turn shares its number with the next prompt, and `/changes` lists both under that number.
 
+`/diff [N] [path ...]` shows added and removed lines with three lines of context. Omit `N`
+for the newest turn with a recorded file, and omit paths for all that turn's files. It uses
+the same path quoting as `/undo` and only shows diffs for files that still match the recorded
+result. Undone, missing, or changed files are reported without their contents; binary files
+show only byte counts. Counts and hunks describe redacted text. Long lines and large replies
+are clipped. `/diff` is read-only and does not tell the model what it showed.
+
 Only `write_file` and `edit_file` in the work folder are recorded, not shell or monitor
 commands, MCP tools, outside trusted paths, or network effects. Files written by agents
 (the `agent` tool) are not covered.

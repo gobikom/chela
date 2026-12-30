@@ -2544,13 +2544,19 @@ fn overwrite(file: &mut File, content: &[u8]) -> (bool, io::Result<()>) {
     }
 }
 
+pub(crate) enum ReplayAction<'a> {
+    Inspect,
+    Delete,
+    Restore(&'a crate::turn_files::Image),
+}
+
 /// Replay uses the ordinary write policy, but unlike model writes it never follows
 /// a link at the stored leaf, accepts aliases, or creates parent directories.
 #[cfg(unix)]
 pub(crate) fn replay_file(
     ctx: &ConfinementContext,
     path: &Path,
-    replacement: Option<&crate::turn_files::Image>,
+    action: ReplayAction<'_>,
     check: impl FnOnce(Option<&crate::turn_files::Image>) -> Result<(), &'static str>,
 ) -> Result<Option<crate::turn_files::Image>, &'static str> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -2606,7 +2612,9 @@ pub(crate) fn replay_file(
     };
     if !exists {
         check(None)?;
-        let image = replacement.ok_or("missing")?;
+        let ReplayAction::Restore(image) = action else {
+            return Err("missing");
+        };
         verify_parent()?;
         let mut file = open(libc::O_RDWR | libc::O_CREAT | libc::O_EXCL)
             .map_err(|_| "could not create file without replacing another entry")?;
@@ -2617,7 +2625,7 @@ pub(crate) fn replay_file(
             .map_err(|_| "could not write restored file (it may be incomplete)")?;
         return Ok(None);
     }
-    let flags = if replacement.is_some() {
+    let flags = if matches!(action, ReplayAction::Restore(_)) {
         libc::O_RDWR
     } else {
         libc::O_RDONLY
@@ -2635,8 +2643,11 @@ pub(crate) fn replay_file(
     if (before.ctime(), before.ctime_nsec()) != (now.ctime(), now.ctime_nsec()) {
         return Err("changed while checking the file");
     }
+    if matches!(action, ReplayAction::Inspect) {
+        return Ok(Some(current));
+    }
     crate::user_read_gate::forget_written(&file);
-    if let Some(image) = replacement {
+    if let ReplayAction::Restore(image) = action {
         overwrite(&mut file, &image.bytes)
             .1
             .and_then(|()| file.set_permissions(fs::Permissions::from_mode(image.mode)))
@@ -2655,7 +2666,7 @@ pub(crate) fn replay_file(
 pub(crate) fn replay_file(
     _: &ConfinementContext,
     _: &Path,
-    _: Option<&crate::turn_files::Image>,
+    _: ReplayAction<'_>,
     _: impl FnOnce(Option<&crate::turn_files::Image>) -> Result<(), &'static str>,
 ) -> Result<Option<crate::turn_files::Image>, &'static str> {
     Err("file replay is unavailable on this platform")

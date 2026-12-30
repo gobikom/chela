@@ -7,10 +7,13 @@ use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 
-use chela_context::ContentWitness;
+use chela_context::{redactor::SecretRedactor, ContentWitness};
+use chela_transport::text::is_bidi_or_invisible;
 use sha2::{Digest, Sha256};
 
-use crate::file_ops::ConfinementContext;
+use crate::file_ops::{replay_file, ConfinementContext, ReplayAction};
+
+mod diff;
 
 const FILE_LIMIT: usize = 8 * 1024 * 1024;
 const TOTAL_LIMIT: usize = 64 * 1024 * 1024;
@@ -455,12 +458,16 @@ pub fn quote_path(path: &str) -> String {
                 quoted.push('\\');
                 quoted.push(ch);
             }
-            ch if ch.is_control() => quoted.extend(ch.escape_debug()),
+            ch if escaped_control(ch) => quoted.extend(ch.escape_debug()),
             _ => quoted.push(ch),
         }
     }
     quoted.push('"');
     quoted
+}
+
+fn escaped_control(ch: char) -> bool {
+    ch.is_control() || is_bidi_or_invisible(ch) || matches!(ch, '\u{2028}' | '\u{2029}')
 }
 
 pub fn changes() -> String {
@@ -494,7 +501,69 @@ pub fn replay(redo: bool, number: Option<u32>, paths: &[String]) -> Result<Repla
         .replay(redo, number, paths, TOTAL_LIMIT)
 }
 
+/// Inspect a turn without updating replay, read-gate or model state.
+pub fn diff(
+    number: Option<u32>,
+    paths: &[String],
+    redactor: &SecretRedactor,
+) -> Result<(&'static str, String), String> {
+    SESSION
+        .get()
+        .ok_or("File history is unavailable")?
+        .diff(number, paths, redactor)
+}
+
 impl Session {
+    fn diff(
+        &self,
+        number: Option<u32>,
+        paths: &[String],
+        redactor: &SecretRedactor,
+    ) -> Result<(&'static str, String), String> {
+        let _exclusive = self
+            .exclusion
+            .write()
+            .map_err(|_| "File history is unavailable")?;
+        let history = || {
+            self.history
+                .lock()
+                .map_err(|_| "File history is unavailable")
+        };
+        let (number, paths) = {
+            let h = history()?;
+            let number = number
+                .or_else(|| {
+                    h.turns
+                        .iter()
+                        .rev()
+                        .find_map(|(n, t)| (!t.files.is_empty()).then_some(*n))
+                })
+                .ok_or("No recorded file changes.")?;
+            (number, h.selected_paths(number, paths)?)
+        };
+        let mut reply = diff::Reply::new(number);
+        for path in paths {
+            let snapshot = {
+                let h = history()?;
+                if h.turns[&number].files[&path].undone() {
+                    Err("undone".into())
+                } else {
+                    h.snapshot(number, &path, false)
+                }
+            };
+            let images = snapshot.and_then(|(snapshot, after)| {
+                replay_file(&self.ctx, &path, ReplayAction::Inspect, |image| {
+                    check_stamp(Some(&after), image, false)
+                })
+                .map(|image| (snapshot.before, image.unwrap()))
+                .map_err(|reason| format!("conflict: {reason}"))
+            });
+            let label = quote_path(&redactor.redact_for_display_json(&path.to_string_lossy()));
+            reply.file(&label, images, redactor);
+        }
+        Ok(reply.finish())
+    }
+
     fn replay(
         &self,
         redo: bool,
@@ -594,6 +663,10 @@ impl History {
             } else {
                 "No applied changes to undo"
             })?;
+        Ok((number, self.selected_paths(number, paths)?))
+    }
+
+    fn selected_paths(&self, number: u32, paths: &[String]) -> Result<Vec<PathBuf>, String> {
         let turn = self
             .turns
             .get(&number)
@@ -616,7 +689,7 @@ impl History {
             }
             selected
         };
-        Ok((number, paths))
+        Ok(paths)
     }
 
     fn snapshot(&self, number: u32, path: &Path, redo: bool) -> Result<(Snapshot, Stamp), String> {
@@ -663,19 +736,29 @@ fn apply(
     } else {
         before
     };
-    let current =
-        crate::file_ops::replay_file(ctx, path, replacement, |image| match (expected, image) {
-            (None, None) => Ok(()),
-            (Some(stamp), Some(image)) if *stamp == image.stamp() => Ok(()),
-            (Some(_), None) => Err("missing"),
-            _ if redo => Err("no longer matches the before state"),
-            _ => Err("changed after the turn"),
-        })?;
+    let action = replacement.map_or(ReplayAction::Delete, ReplayAction::Restore);
+    let current = replay_file(ctx, path, action, |image| {
+        check_stamp(expected, image, redo)
+    })?;
     if redo {
         Ok(snapshot.redo.take().map_or(0, |r| r.bytes.len()))
     } else {
         snapshot.redo = current.map(Arc::new);
         Ok(snapshot.redo.as_ref().map_or(0, |r| r.bytes.len()))
+    }
+}
+
+fn check_stamp(
+    expected: Option<&Stamp>,
+    image: Option<&Image>,
+    redo: bool,
+) -> Result<(), &'static str> {
+    match (expected, image) {
+        (None, None) => Ok(()),
+        (Some(stamp), Some(image)) if *stamp == image.stamp() => Ok(()),
+        (Some(_), None) => Err("missing"),
+        _ if redo => Err("no longer matches the before state"),
+        _ => Err("changed after the turn"),
     }
 }
 
@@ -1020,12 +1103,86 @@ mod tests {
         let path = ctx.root.join("native");
         write_file_with_ctx("native", "data", &ctx).unwrap();
         let written = crate::user_read_gate::written(&path).unwrap();
-        let result = crate::file_ops::replay_file(&ctx, Path::new("native"), None, |_| {
+        let result = replay_file(&ctx, Path::new("native"), ReplayAction::Delete, |_| {
             fs::hard_link(&path, ctx.root.join("new-link")).unwrap();
             Ok(())
         });
         assert!(matches!(result, Err("path was replaced or is linked")));
         assert_eq!(crate::user_read_gate::written(&path), Some(written));
+    }
+
+    #[test]
+    fn diff_skips_conflicts_without_changing_history_or_read_gates() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(&dir);
+        let session = Session::new(ctx.clone());
+        let r = SecretRedactor::new(&Default::default());
+        let path = |name| ctx.root.join(name);
+        for name in [
+            "ok", "changed", "missing", "link", "undone", "later", "mode",
+        ] {
+            write_file_with_ctx(name, "after", &ctx).unwrap();
+            recorded_write(&session, 1, name, b"before", b"after");
+        }
+        // Record the exact on-disk image in the user's read gate.
+        write_file_with_ctx("ok", "after", &ctx).unwrap();
+        let written = crate::user_read_gate::written(&path("ok")).unwrap();
+        session
+            .replay(false, Some(1), &["undone".into()], TOTAL_LIMIT)
+            .unwrap();
+        fs::write(path("changed"), "personal content").unwrap();
+        fs::remove_file(path("missing")).unwrap();
+        fs::remove_file(path("link")).unwrap();
+        fs::write(path("target"), "symlink target").unwrap();
+        symlink(path("target"), path("link")).unwrap();
+        let mode_path = path("mode");
+        let changed_mode = mode(&fs::metadata(&mode_path).unwrap()) ^ 0o100;
+        fs::set_permissions(mode_path, fs::Permissions::from_mode(changed_mode)).unwrap();
+        recorded_write(&session, 2, "later", b"after", b"latest\n");
+        let latest = session.diff(None, &[], &r).unwrap();
+        assert_eq!(latest.0, "ok");
+        assert!(latest.1.starts_with("Turn 2\n") && latest.1.contains("+latest\n"));
+        let (held, reread) = {
+            let h = session.history.lock().unwrap();
+            (h.held, h.reread.clone())
+        };
+        let (code, text) = session.diff(Some(1), &[], &r).unwrap();
+        assert_eq!(code, "partial");
+        for expected in [
+            "\"changed\": conflict: changed after the turn",
+            "\"missing\": conflict: missing",
+            "\"link\": conflict: path is a link",
+            "\"undone\": undone",
+            "\"later\": conflict: changed again in turn 2",
+            "\"mode\": conflict: changed after the turn",
+            "\"ok\": edited +1 -1",
+        ] {
+            assert!(text.contains(expected), "{expected:?} not in {text}");
+        }
+        assert_eq!(text.matches("@@ -1,1 +1,1 @@").count(), 1);
+        assert!(!text.contains("personal content") && !text.contains("symlink target"));
+        assert!(text.ends_with(COVERAGE));
+        assert_eq!(
+            session.diff(Some(1), &["undone".into()], &r).unwrap().0,
+            "refused"
+        );
+        assert_eq!(
+            session.diff(Some(9), &[], &r).unwrap_err(),
+            "Unknown turn 9"
+        );
+        let unknown = ["unknown".into()];
+        assert_eq!(
+            session.diff(Some(1), &unknown, &r).unwrap_err(),
+            session
+                .replay(false, Some(1), &unknown, TOTAL_LIMIT)
+                .err()
+                .unwrap()
+        );
+        assert_eq!(fs::read(path("ok")).unwrap(), b"after");
+        assert_eq!(crate::user_read_gate::written(&path("ok")), Some(written));
+        assert_eq!(session.history.lock().unwrap().reread, reread);
+        assert_held(&session, held);
+        assert_eq!(session.diff(Some(1), &[], &r).unwrap().1, text);
     }
 
     #[test]
@@ -1157,6 +1314,13 @@ mod tests {
         assert!(changes().contains("nested/has spaces\": created"));
         assert!(changes().contains("worker\": created"));
         assert!(!changes().contains("\"outside\""));
+        let redactor = SecretRedactor::new(&Default::default());
+        let (code, patch) = diff(None, &[], &redactor).unwrap();
+        assert_eq!(code, "ok");
+        assert!(patch.contains("\"editable\": edited +1 -1\n@@ -1,1 +1,1 @@\n-one\n"));
+        assert!(patch.contains("+three\n") && !patch.lines().any(|l| matches!(l, "-two" | "+two")));
+        assert!(patch.contains("\"nested/has spaces\": created +1 -0\n@@ -0,0 +1,1 @@\n+created\n"));
+        assert!(patch.contains("binary file, 3 -> 3 bytes"));
         assert!(replay(false, Some(1), &["binary".into(), "unknown".into()])
             .err()
             .unwrap()
@@ -1248,6 +1412,9 @@ mod tests {
             "conflict: changed again in turn 5, which cannot be undone"
         );
         assert!(named(false, 5, "large").contains("too large"));
+        let (code, patch) = diff(None, &["large".into()], &redactor).unwrap();
+        assert_eq!(code, "refused");
+        assert!(patch.contains("too large to undo") && !patch.contains("@@"));
         assert_eq!(
             fs::metadata(path("large")).unwrap().len(),
             FILE_LIMIT as u64 + 1

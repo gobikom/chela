@@ -88,7 +88,7 @@ const HELP_ROWS: &[&str] = &[
     "commands:",
     "  /model [--list|<name>]   /retry   /compact [text]   /goal [text]   /skills [prefix]",
     "  /status   /bg   /tasks   /steer <text>   /stop   /orchestrate [text]   /exit   /quit",
-    "  /changes   /undo [turn] [path ...]   /redo [turn] [path ...]",
+    "  /changes   /diff [turn] [path ...]   /undo [turn] [path ...]   /redo [turn] [path ...]",
     "  Without a turn, undo picks the newest eligible turn; redo picks the turn undone last.",
     "approvals:",
     "  On Linux and macOS, answer requests here when supported. Restart with --no-answer-approvals to turn this off. If you cannot answer here: Restart with --sandbox workspace-write, or with --policy allow-all (runs commands without asking).",
@@ -8273,7 +8273,7 @@ mod slash_tests {
         type_text(&mut app, "/", &mut w);
         let rows = viewport(&mut app, 80);
         assert_eq!(rows[2], "▸ /model        switch or list models", "{rows:?}");
-        assert!(rows[5].contains("1 of 20 · tab complete"), "{rows:?}");
+        assert!(rows[5].contains("1 of 21 · tab complete"), "{rows:?}");
         assert!(
             rows[6].starts_with('┌') && rows[8].starts_with('└'),
             "{rows:?}"
@@ -8684,7 +8684,7 @@ mod slash_tests {
             on_line(&mut app, start, 200);
             assert!(app.live.skills.is_empty(), "{start}");
             type_text(&mut app, "/", &mut w);
-            assert!(viewport(&mut app, 80)[5].contains("1 of 17"), "{start}");
+            assert!(viewport(&mut app, 80)[5].contains("1 of 18"), "{start}");
             app.input.set("/hel");
             assert_eq!(viewport(&mut app, 80)[2], "▸ /help  keys and commands");
         }

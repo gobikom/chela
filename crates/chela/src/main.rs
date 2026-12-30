@@ -157,7 +157,8 @@ OPTIONS:
                           /retry resumes the last failed task,
                           /compact [instructions] summarises the conversation now (between turns),
                           /bg lists background work; /queue lists queued lines (terminal only).
-                          /changes lists turn files; /undo [N] [path ...] and /redo [N] [path ...] replay them.
+                          /changes lists turn files; /diff [N] [path ...] shows changed lines.
+                          /undo [N] [path ...] and /redo [N] [path ...] replay turn files.
                           Without N, undo picks the newest eligible turn and redo picks the turn undone last.
                           A line that is exactly `STOP` or `/stop` cancels the
                           running turn (same as a first Ctrl-C).
@@ -10599,15 +10600,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         if let Some(u) = &unattended {
             u.on_line(wake_source.is_some());
         }
-        // Wakes and carried-over steering are prompts, not typed file commands.
-        let action = if wake_source.is_some()
-            || (matches!(taken_from, plain_input::Taken::Steer(_))
-                && conversation_commands::file_command_line(line.trim()).is_some())
-        {
-            LineAction::Send(line.trim().to_string())
-        } else {
-            classify_line(&line)
-        };
+        let action = classify_chat_input(&line, wake_source.is_some(), taken_from);
         // chela#1013: one `input_taken` per line taken, before anything it runs. A
         // chela#999 wake turn is not an input line: no queue take, no `input_taken`.
         note_take(
@@ -11665,6 +11658,18 @@ fn input_kind(
 fn proactive_arg(trimmed: &str) -> Option<&str> {
     let rest = trimmed.strip_prefix("/proactive")?;
     (!trimmed.contains('\n') && (rest.is_empty() || rest.starts_with(' '))).then(|| rest.trim())
+}
+
+fn classify_chat_input(line: &str, wake: bool, source: plain_input::Taken) -> LineAction {
+    // Wakes and carried-over steering are prompts, not typed file commands.
+    if wake
+        || (matches!(source, plain_input::Taken::Steer(_))
+            && conversation_commands::file_command_line(line.trim()).is_some())
+    {
+        LineAction::Send(line.trim().to_string())
+    } else {
+        classify_line(line)
+    }
 }
 
 fn classify_line(raw: &str) -> LineAction {
@@ -23299,6 +23304,20 @@ truncated-stream gap"
             assert!(
                 matches!(&parsed, Err(m) if m.contains(flag)),
                 "{flag} {bad}: {parsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn diff_is_a_command_only_for_a_typed_chat_line() {
+        use crate::{classify_chat_input, plain_input::Taken};
+        let text = "/diff 3";
+        assert!(
+            matches!(classify_chat_input(text, false, Taken::Line), LineAction::TurnFiles(name, args) if name == "diff" && args == "3")
+        );
+        for (wake, source) in [(true, Taken::Line), (false, Taken::Steer(1))] {
+            assert!(
+                matches!(classify_chat_input(text, wake, source), LineAction::Send(prompt) if prompt == text)
             );
         }
     }

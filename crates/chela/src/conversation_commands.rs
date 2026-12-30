@@ -7,7 +7,7 @@ use chela_kernel::{TaskOutcome, TaskState, ToolExecutor, TurnEnd, TurnSummary};
 use chela_transport::ExitCode;
 
 pub(crate) fn is_file_command(name: &str) -> bool {
-    matches!(name, "changes" | "undo" | "redo")
+    matches!(name, "changes" | "diff" | "undo" | "redo")
 }
 
 pub(crate) fn file_command_line(line: &str) -> Option<(&str, &str)> {
@@ -81,6 +81,16 @@ pub(crate) fn run_file_command<C: ApiClient, T: ToolExecutor + SkillPreparer>(
             reply("ok", &chela_tools::turn_files::changes());
         } else {
             reply("refused", "Usage: /changes");
+        }
+        return;
+    }
+    if name == "diff" {
+        let result = replay_args(args)
+            .map_err(|reason| format!("{reason}\nUsage: /diff [N] [path ...]"))
+            .and_then(|(n, paths)| chela_tools::turn_files::diff(n, &paths, redactor));
+        match result {
+            Ok((code, text)) => reply(code, &text),
+            Err(reason) => reply("refused", &reason),
         }
         return;
     }
@@ -346,6 +356,65 @@ pub(crate) fn compact_reply(report: &ManualCompactReport) -> (&'static str, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn diff_does_not_invalidate_cached_reads_or_notify_the_model() {
+        struct Untouched;
+        impl ApiClient for Untouched {
+            fn stream(
+                &mut self,
+                _: chela_kernel::ApiRequest,
+            ) -> Result<chela_kernel::StreamOutcome, RuntimeError> {
+                panic!("diff reached the model")
+            }
+        }
+        impl ToolExecutor for Untouched {
+            fn execute(&mut self, _: &str, _: &str) -> Result<String, chela_kernel::ToolError> {
+                panic!("diff called a model tool")
+            }
+            fn invalidate_tool_cache(&mut self) {
+                panic!("diff invalidated the runtime's cached reads")
+            }
+        }
+        impl SkillPreparer for Untouched {
+            fn prepare_skill(
+                &self,
+                _: &str,
+            ) -> Result<chela_kernel::SkillExecution, chela_kernel::ToolError> {
+                panic!("diff prepared a skill")
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ctx = chela_tools::file_ops::ConfinementContext {
+            root,
+            trusted_paths: vec![],
+            paid_budget_dir: None,
+            mailbox_root: None,
+            mailbox_off: None,
+        };
+        chela_tools::turn_files::install(ctx.clone());
+        chela_tools::turn_files::start_turn(1);
+        chela_tools::file_ops::write_file_with_ctx("note", "text\n", &ctx).unwrap();
+        chela_tools::turn_files::end_turn();
+        let mut runtime = ConversationRuntime::new(
+            chela_context::Session::new(),
+            Untouched,
+            Untouched,
+            chela_kernel::PermissionPolicy::allow_all(),
+            vec!["system".into()],
+        );
+        let mut ledger = chela_kernel::UserShellLedger::default();
+        let emitter = chela_transport::StreamEmitter::new(Box::new(std::io::sink()), "test");
+        let r = chela_context::redactor::SecretRedactor::new(&Default::default());
+        let patch = chela_tools::turn_files::diff(None, &[], &r).unwrap();
+        assert_eq!(patch.0, "ok");
+        assert!(patch.1.contains("+text\n"));
+        run_file_command("diff", "", &mut runtime, &mut ledger, &r, &emitter, true);
+        assert_eq!(ledger.prompt_with_shared("next"), "next");
+        assert_eq!(chela_tools::turn_files::diff(None, &[], &r).unwrap(), patch);
+    }
 
     #[test]
     fn a_retry_names_how_the_task_failed_and_what_is_left_of_it() {
