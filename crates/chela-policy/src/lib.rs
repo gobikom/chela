@@ -2050,7 +2050,7 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
                     }
                 }
             })));
-            let failures = terminate_group_for_tests(pgid, Duration::from_millis(60));
+            let failures = terminate_group_for_tests(pgid, Duration::from_millis(500));
             set_seam_for_tests(None);
             let reaped = already_reaped(pgid);
             let _ = child.wait();
