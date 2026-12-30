@@ -301,6 +301,7 @@ fn real_checks(
         approval_commands_auto: false,
         intent_nudge: false,
         approval_parent_tools: None,
+        hooks_fingerprint: None,
         proactive: false,
         proactive_limits: chela_tools::budget::Limits::default(),
         proactive_raise_limits: false,
