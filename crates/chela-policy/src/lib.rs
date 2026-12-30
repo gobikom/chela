@@ -1962,6 +1962,23 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
             }
         }
 
+        struct StalledSweep(SweepChild);
+
+        impl SweepTarget for StalledSweep {
+            fn sweep_term(&self, _: &Cell<Duration>) -> Result<(), i32> {
+                Ok(())
+            }
+
+            fn sweep_kill(&self, _: &Cell<Duration>) -> Result<(), i32> {
+                std::thread::sleep(Duration::from_secs(20));
+                Ok(())
+            }
+
+            fn sweep_gone(&self, _: &Cell<Duration>) -> bool {
+                false
+            }
+        }
+
         struct BusyOwner {
             child: SweepChild,
             stays_busy: bool,
@@ -2087,7 +2104,8 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
             use std::os::unix::process::CommandExt as _;
             if let Some(mode) = std::env::var_os("FAST_SWEEP_FIXTURE") {
                 let gate = begin_group_spawn().unwrap();
-                if mode != "held" {
+                let keeps_gate = mode == "held" || mode == "stalled";
+                if !keeps_gate {
                     live().refused.push(Err("fixture sweep failure".into()));
                 }
                 if mode == "sweeping" {
@@ -2108,12 +2126,22 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
                     panic!("the regular sweep did not use the fast exit action");
                 }
                 let registered = SweepChild::sleeping(false);
-                let _group = TrackedGroup::new(registered.0.id()).unwrap();
+                let pid = registered.0.id();
+                let owner: Arc<dyn SweepTarget> = if mode == "stalled" {
+                    Arc::new(StalledSweep(registered))
+                } else {
+                    Arc::new(Ordinary(registered))
+                };
+                let _group = TrackedGroup::with_owner(pid, Arc::downgrade(&owner)).unwrap();
+                if keeps_gate {
+                    // Before the fast exit starts: the outer test must learn the group.
+                    println!("group={pid}");
+                }
                 std::thread::spawn(|| fast_sweep_for_exit(|| std::process::exit(42)));
-                if mode == "held" {
-                    println!("group={}", registered.0.id());
-                    // The watchdog must exit even when registration never finishes.
-                    std::thread::sleep(Duration::from_secs(5));
+                if keeps_gate {
+                    // The process must end even when registration never finishes ("held")
+                    // and when the sweep after that never finishes ("stalled").
+                    std::thread::sleep(Duration::from_secs(10));
                 } else {
                     let deadline = Instant::now() + Duration::from_secs(2);
                     while !shutting_down() {
@@ -2127,7 +2155,12 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
                 }
                 panic!("fast exit did not end the process");
             }
-            for (mode, code) in [("released", 42), ("held", 42), ("sweeping", 43)] {
+            for (mode, code) in [
+                ("released", 42),
+                ("held", 42),
+                ("stalled", 42),
+                ("sweeping", 43),
+            ] {
                 let mut child = SweepChild(std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", "process_registry::tests::fast_exit_waits_for_spawn_registration_but_has_a_backstop", "--nocapture"])
                     .env("FAST_SWEEP_FIXTURE", mode)
@@ -2138,9 +2171,13 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
                 let deadline = Instant::now() + Duration::from_secs(3);
                 let status = loop {
                     if let Some(status) = child.0.try_wait().unwrap() {
-                        break status;
+                        break Some(status);
                     }
-                    assert!(Instant::now() < deadline, "fast exit stalled: {mode}");
+                    if Instant::now() >= deadline {
+                        let _ = child.0.kill();
+                        let _ = child.0.wait();
+                        break None;
+                    }
                     std::thread::sleep(Duration::from_millis(5));
                 };
                 let mut output = String::new();
@@ -2150,9 +2187,12 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
                     && std::io::BufRead::read_line(&mut stdout, &mut output).unwrap() > 0
                 {
                 }
-                assert_eq!(status.code(), Some(code), "{mode}: {output}");
                 if let Some((_, rest)) = output.split_once("group=") {
                     let pgid: i32 = rest.lines().next().unwrap().trim().parse().unwrap();
+                    if mode == "stalled" || status.is_none() {
+                        // SAFETY: our fixture's group; its sweep was made to do nothing.
+                        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                    }
                     let deadline = Instant::now() + Duration::from_secs(2);
                     // SAFETY: signal 0 only asks if our fixture's group still exists.
                     while unsafe { libc::kill(-pgid, 0) } == 0 {
@@ -2164,11 +2204,14 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
                         std::thread::sleep(Duration::from_millis(5));
                     }
                 }
-                assert_eq!(mode == "held", output.contains("group="), "{output}");
+                let status = status.unwrap_or_else(|| panic!("fast exit stalled: {mode}"));
+                assert_eq!(status.code(), Some(code), "{mode}: {output}");
+                let keeps_gate = mode == "held" || mode == "stalled";
+                assert_eq!(keeps_gate, output.contains("group="), "{output}");
                 let mut stderr = String::new();
                 std::io::Read::read_to_string(&mut child.0.stderr.take().unwrap(), &mut stderr)
                     .unwrap();
-                let expected = if mode == "held" {
+                let expected = if keeps_gate {
                     ""
                 } else {
                     "[chela] exit sweep, fixture sweep failure\n"

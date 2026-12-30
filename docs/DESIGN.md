@@ -469,7 +469,8 @@ A proactive one-shot requires `--proactive-max-wall <duration>` and accepts
 `-p -` for stdin. STOP exits 8; max-wall exits 9. The deadline covers prompt
 input, startup, the turn and finalization. Cooperative exit records `process_end`.
 If the process is still blocked 35 seconds after the deadline, the watchdog
-starts the exit sweep, then exits 9 with only a best-effort stderr diagnostic.
+takes the exit lock, tries for up to 100 ms to write a stderr diagnostic, runs the
+exit sweep, then exits 9.
 Before SIGTERM or SIGKILL, chela normally freezes each tracked process group
 (stdio MCP servers, bash and agent trees) with SIGSTOP so a shell cannot start
 its next statement when its child dies. SIGTERM is followed by SIGCONT so TERM
@@ -494,7 +495,7 @@ ordinary groups before retrying busy sub-agents, without holding the registry lo
 while it polls. The refused-group and post-kill polls can each take up to
 300 ms. These are sweep windows (up to 2.85 s), not a bound on total time to exit:
 spawn registration, scheduling, in-flight probes and exit reporting can add time.
-The 35-second mark starts the sweep, not the final exit.
+The 35-second mark lets the watchdog act; it is not the time of the sweep or the exit.
 Only tracked groups are swept: children that leave their group (`setsid`) are
 not covered. `kill -9` of chela itself during a freeze can leave the group
 stopped until someone resumes or kills it. A dropped stdio MCP client uses the
@@ -1500,9 +1501,10 @@ resume(session_id) -> session                           # reattach from SQLite s
 - **Cancel/interrupt:** `interrupt` drops the in-flight direct API request on the next token
   check (about 100 ms) and tears down `agent/` provider and bash groups with TERM, then KILL.
   A surviving Chela child gets up to 250 ms to sweep its groups after the up-to-5 s TERM
-  grace, before KILL and reap. The token also stops sub-agents that observe it, including
+  grace, before KILL and reap; waiting for a busy child's lock counts against that time. The token also stops sub-agents that observe it, including
   background sub-agents that see it before the next turn resets it. A stopped sub-agent
-  sweeps its groups, including monitors. Other tools finish before `turn_end {stop_reason: interrupted}`;
+  sweeps its groups, including monitors, if it can still run and finishes in that time; a
+  command that is only starting can be missed. Other tools finish before `turn_end {stop_reason: interrupted}`;
   `interrupt_pending {tool}` reports the wait (MCP has a request timeout; a blocked syscall
   has no bound). `await_reply` checks the token on each ~100 ms poll instead.
 - **One-shot signals:** TERM, INT, HUP and QUIT sweep tracked groups before exiting by the signal.

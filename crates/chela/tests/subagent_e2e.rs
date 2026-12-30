@@ -831,8 +831,12 @@ impl Drop for ForcedSession {
                 .and_then(|name| name.to_str())
                 .is_some_and(|marker| command_running(pid, marker))
             {
-                // SAFETY: this PID belongs to our fixture's uniquely marked command.
-                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                // SAFETY: this PID belongs to our fixture's uniquely marked command, which
+                // leads its own group.
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                    libc::kill(pid as i32, libc::SIGKILL);
+                }
             }
         }
     }
