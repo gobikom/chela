@@ -22,7 +22,8 @@ is still unresolved. If a signal ends the framed session, it keeps exit 0 and re
 
 With `--proactive`, background work, timers and mail can start a turn while the chat is
 idle and its goal is active. Your queued input goes first. A wake is a prompt, not a command,
-and `/retry` never retries it or replaces a typed retry target with it. If the last failure
+and `/retry` never retries a task goal created by a wake in this session. A typed task
+can still be retried if it failed during a wake that continued it. If the last failure
 was a wake and there is nothing else to retry, `/retry` says the wake cannot be retried.
 Use `/proactive status`, `/proactive pause 5m` or
 `/proactive off` to control wakes. A hard STOP stays in force after the file is removed;

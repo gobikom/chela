@@ -102,10 +102,13 @@ Other startup notices:
   sent when the sandbox starts but cannot protect secret files. The fixed `message` is
   `The secrets config failed to load.`; it does not include a path or the underlying error.
 
-`subagent_end` can include a `reason` for a failed, timed-out or interrupted run. It is a
-redacted first line of the error, at most 200 characters, with the known child log path
-replaced by `[child log]`. The field is absent on success; older clients can ignore it.
-`chela-tui` clips the reason to fit the row.
+`subagent_end` can include a `reason` for a failed, timed-out or interrupted run. For an
+ordinary nonzero exit, it shows the first non-empty line of the fatal event message, or,
+without one, the last clear error line from stderr or just the exit status. The diagnostic
+is redacted before choosing a line or cutting it to 200 characters; the known child log path
+is replaced by `[child log]`. If the diagnostic was already clipped when read, the reason
+says it was too long to show. The field is absent on success; older clients can ignore it.
+`chela-tui` clips the reason to fit the row and the Agents panel.
 
 Tail a log human-readably with `jq`:
 

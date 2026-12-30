@@ -1594,7 +1594,7 @@ fn run_framed_loop(
                 if terminal_chat {
                     auth_unresolved = unresolved_auth_after_turn(auth_unresolved, &result);
                 }
-                last_failed.turn_ended(&frame.payload, &result, runtime);
+                last_failed.turn_ended(Some(&frame.payload), &result, runtime);
                 tasks_completed += finish_turn(&emitter, &result, usage_ledger.end_turn());
                 report_budget_close(proactive.as_ref(), &emitter);
                 if let Some(end) = terminal_condition(&emitter, signals, &session_dir, last_work) {
@@ -1640,11 +1640,7 @@ fn run_framed_loop(
                     last_work,
                 ) {
                     last_work = Instant::now();
-                    if result.is_err()
-                        || matches!(&result, Ok(s) if s.ended == TurnEnd::Interrupted)
-                    {
-                        last_failed.last_failure_was_wake = true;
-                    }
+                    last_failed.turn_ended(None, &result, runtime);
                     if terminal_chat {
                         auth_unresolved = unresolved_auth_after_turn(auth_unresolved, &result);
                     }
@@ -2079,7 +2075,7 @@ fn run_wake_turn<
     let goal = TurnGoal::begin(runtime, cwd, true);
     emitter.defer_task_start(task_start);
     demux.open_steering();
-    // Wake text is model input only: no command dispatch and no retry bookkeeping.
+    // Wake text is model input only: no command dispatch.
     let result = runtime.run_turn(text);
     chela_tools::turn_files::end_turn();
     close_turn(emitter, demux, sink, token, &result);

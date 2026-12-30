@@ -421,6 +421,11 @@ pub trait ApiClient {
         None
     }
 
+    /// Whether the bridge successfully set a new task goal in this request.
+    fn bridge_replaced_task(&self) -> bool {
+        false
+    }
+
     /// Drop any server-side conversation state (subprocess session, response ID, etc.)
     /// so the next `stream()` starts a fresh conversation.
     ///
@@ -624,6 +629,10 @@ impl ApiClient for Box<dyn ApiClient> {
 
     fn take_task_state_update(&mut self) -> Option<TaskState> {
         (**self).take_task_state_update()
+    }
+
+    fn bridge_replaced_task(&self) -> bool {
+        (**self).bridge_replaced_task()
     }
 
     fn set_ping_context(&mut self, ping: PingContext) {
@@ -3422,6 +3431,7 @@ pub struct CompletedTask {
     pub spend: Spend,
     pub outcome: TaskOutcome,
     pub task_state: Option<TaskState>,
+    pub task_created_by_wake: bool,
     pub delegation_info: Option<DelegationInfo>,
 }
 
@@ -3528,6 +3538,7 @@ pub struct ConversationRuntime<C, T> {
     /// `session.task_state` after every mutation so save/load and compaction
     /// use the same value.
     task_state: Option<TaskState>,
+    task_created_by_wake: bool,
     /// chela#888 P3a: the durable session goal. Persisted in the `goals` table BEFORE this
     /// copy changes; rendered into every request's tail block (outside compaction).
     goal: Option<String>,
@@ -3747,6 +3758,7 @@ struct TurnSnapshot {
     turn_number: u32,
     current_ping: Option<PingContext>,
     task_state: Option<TaskState>,
+    task_created_by_wake: bool,
     delegation_info: Option<DelegationInfo>,
     /// chela#792: the advisory latches as the turn began — a rolled-back attempt's warning
     /// is gone from history, so its latch must go with it or the retry is never warned.
@@ -3831,6 +3843,7 @@ where
             observer: Box::new(NoopObserver),
             turn_number: 0,
             task_state,
+            task_created_by_wake: false,
             goal: None,
             goal_set_by: None,
             goal_load_error: None,
@@ -4212,6 +4225,7 @@ where
 
     /// chela#412: restore task state from a prior session.
     pub fn restore_task_state(&mut self, state: TaskState) {
+        self.task_created_by_wake = false;
         self.task_state = Some(state);
         self.notify_task_state();
     }
@@ -5340,6 +5354,11 @@ where
         self.task_state.as_ref()
     }
 
+    /// A restored task has no known wake origin. Origin is not saved to disk.
+    pub fn task_created_by_wake(&self) -> bool {
+        self.task_created_by_wake
+    }
+
     /// Test-only mutable view of the task-state slot (same crate, tests
     /// module) — lets tests seed a goal via `apply_task_tool_call` without
     /// exposing a public mutation API.
@@ -5359,6 +5378,7 @@ where
     fn auto_task_state_from_delegation(&mut self, delegation: &DelegationInfo, instruction: &str) {
         let mut acs = extract_acs_from_instruction(instruction);
         acs.push(callback_acceptance_criterion(delegation));
+        self.task_created_by_wake = self.wake_check.is_some();
         self.task_state = Some(TaskState {
             goal: extract_goal_from_instruction(instruction, delegation),
             plan: Vec::new(),
@@ -5396,6 +5416,7 @@ where
             // step tracking from the previous task must not leak auto-infer
             // marks into the new one.
             if tool_name == SET_TASK_GOAL_TOOL {
+                self.task_created_by_wake = self.wake_check.is_some();
                 self.last_report_step = None;
                 // A newly set goal can fail independently of a previous run of the same goal.
                 let goal = self.task_state.as_ref().map(|state| &state.goal);
@@ -6093,6 +6114,7 @@ where
             spend: self.spend.since(&bookmark.start_spend),
             outcome,
             task_state: self.task_state.take(),
+            task_created_by_wake: std::mem::take(&mut self.task_created_by_wake),
             delegation_info: self.delegation_info.take(),
         };
         self.completed_tasks.push(completed.clone());
@@ -6166,6 +6188,7 @@ where
         self.mail.reset(self.session_store.as_mut());
         self.turn_number = 0;
         self.task_state = None;
+        self.task_created_by_wake = false;
         // chela#554 review I1 (dev-glm): step tracking is task-scoped — a
         // reset between tasks must not leave the previous task's phase/step
         // armed to auto-infer into whatever task the next input creates.
@@ -7586,6 +7609,7 @@ where
             turn_number: self.turn_number,
             current_ping: self.current_ping.clone(),
             task_state: self.task_state.clone(),
+            task_created_by_wake: self.task_created_by_wake,
             delegation_info: self.delegation_info.clone(),
             nudge_sent: NUDGE_SENT_THIS_TURN.with(std::cell::Cell::get),
             write_warned: WRITE_WARNED_THIS_TASK.with(std::cell::Cell::get),
@@ -7612,6 +7636,7 @@ where
         let open = |task: &Option<TaskState>| task.as_ref().is_some_and(|state| !state.ended);
         if open(&snapshot.task_state) || !open(&self.task_state) {
             self.task_state = snapshot.task_state.clone();
+            self.task_created_by_wake = snapshot.task_created_by_wake;
         }
         if snapshot.delegation_info.is_some() {
             self.delegation_info = snapshot.delegation_info.clone();
@@ -7964,6 +7989,9 @@ where
                 // step-advance tracker so the old task's phase/step
                 // cannot auto-infer ACs into the replacement task.
                 self.last_report_step = None;
+                if self.api_client.bridge_replaced_task() {
+                    self.task_created_by_wake = self.wake_check.is_some();
+                }
                 self.task_state = Some(task_state);
                 self.sync_task_state_to_session();
                 self.notify_task_state();

@@ -1144,7 +1144,7 @@ mod tests {
                 width,
             );
             let end = serde_json::json!({"type":"subagent_end", "call_id":"c", "status":"error",
-                "reason":format!("bad\u{7} request {}\nnot shown", "界".repeat(100)), "child_log":"/private/child.log"});
+                "reason":format!("Bad\u{7} request {}\nnot shown", "界".repeat(100)), "child_log":"/private/child.log"});
             let transcript = events::apply(&end.to_string(), &mut live, width);
             let ended: String = transcript
                 .last()
@@ -1153,7 +1153,7 @@ mod tests {
                 .map(|span| span.content.as_ref())
                 .collect();
             assert!(
-                ended.contains("error") && ended.contains("bad request"),
+                ended.contains("error") && ended.contains("Bad request"),
                 "{ended}"
             );
             assert!(unicode_width::UnicodeWidthStr::width(ended.as_str()) <= usize::from(width));
@@ -1162,7 +1162,7 @@ mod tests {
             assert_eq!(rows.len(), 1);
             let row = &rows[0];
             assert!(
-                row.contains("error") && row.contains("bad request"),
+                row.contains("error") && row.contains("Bad request"),
                 "{row}"
             );
             assert!(!row.contains('\u{7}') && !row.contains('\n') && !row.contains("child.log"));

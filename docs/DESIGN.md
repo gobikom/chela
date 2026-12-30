@@ -1279,10 +1279,11 @@ resume(session_id) -> session                           # reattach from SQLite s
     reader makes a frame, from a line of stdin, or of the input spool with `--session-dir`, whose
     MAC it verified: model text, tool output and wake text cannot run a command. In a
     proactive approval session over stdin, wake turns use the plain loop's wake gate after
-    queued frames have run. A wake opens normal steering but does not change the saved
-    `/retry` target or the human idle clock. If the last failure was a wake and there is no
-    retry target, `retry_failed` says the wake cannot be retried. A signed `proposals approve`
-    runs with interrupts enabled.
+    queued frames have run. A wake opens normal steering but does not change the human idle
+    clock. A task state created by a wake is not a `/retry` target, but a wake can fail an
+    already-live typed task without changing its origin. If the last failure was a wake
+    and there is no retry target, `retry_failed` says the wake cannot be retried.
+    A signed `proposals approve` runs with interrupts enabled.
     While a hard STOP is in force, each approval is refused before its action starts.
     A `tasks` command holds the next turn for up to about 34 s, while the
     reader goes on. A client sends the frame only when `commands` lists the name.

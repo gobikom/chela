@@ -62,6 +62,7 @@ const STDERR_TAIL: u64 = 2048;
 const EVENTS_TAIL: u64 = 64 * 1024;
 /// A fatal line longer than the window is read back to its start, up to this many bytes.
 const FATAL_LINE_CAP: u64 = 1024 * 1024;
+const CUT_END_REASON: &str = "The error message was too long to show.";
 const FATAL_LOOKBACK_CHUNK: u64 = 8 * 1024;
 /// chela#912: the parent reads at most this much of the child's full final text.
 const FULL_TEXT_CAP: usize = 256 * 1024;
@@ -107,7 +108,7 @@ pub enum SubagentNote {
         duration_secs: f64,
         cost_usd: Option<f64>,
         child_log: Option<String>,
-        reason: Option<String>,
+        reason: Option<SubagentEndReason>,
     },
     /// chela#999 PR-2: one start was charged to the session budget (before its `Start`).
     BudgetCharge {
@@ -133,6 +134,14 @@ pub enum SubagentNote {
         last_tool_kind: &'static str,
         elapsed: Duration,
     },
+}
+
+/// Uncut diagnostics for the parent to redact before choosing a display line.
+#[derive(Debug, Clone)]
+pub enum SubagentEndReason {
+    Message(String),
+    Fatal(String),
+    Stderr { exit: String, text: String },
 }
 
 /// chela#65 item 8b: at most one `Progress` note per helper per this long.
@@ -2136,7 +2145,7 @@ impl SubagentContext {
         let end = |status: &'static str,
                    cost_usd: Option<f64>,
                    child_log: Option<String>,
-                   reason: Option<&str>| {
+                   reason: Option<SubagentEndReason>| {
             self.background
                 .child_end(call_id, status, started.elapsed(), cost_usd);
             self.note(SubagentNote::End {
@@ -2145,12 +2154,17 @@ impl SubagentContext {
                 duration_secs: started.elapsed().as_secs_f64(),
                 cost_usd,
                 child_log,
-                reason: reason.map(str::to_owned),
+                reason,
             });
         };
         let shutdown_refusal = || {
             let message = format!("{}{charged}{refunded}", self.shutdown_error());
-            end("error", None, None, Some(&message));
+            end(
+                "error",
+                None,
+                None,
+                Some(SubagentEndReason::Message(message.clone())),
+            );
             self.refused_logged(message)
         };
         if chela_providers::process_group::shutting_down() {
@@ -2178,7 +2192,12 @@ impl SubagentContext {
             Err(e) => {
                 drop(spawn);
                 let refuse = |message: String| {
-                    end("error", None, None, Some(&message));
+                    end(
+                        "error",
+                        None,
+                        None,
+                        Some(SubagentEndReason::Message(message.clone())),
+                    );
                     self.refused_logged(message)
                 };
                 let stop = || match chela_providers::process_group::shutting_down() {
@@ -2235,7 +2254,12 @@ impl SubagentContext {
                     ),
                     note,
                 );
-                end("error", None, None, Some(&message));
+                end(
+                    "error",
+                    None,
+                    None,
+                    Some(SubagentEndReason::Message(message.clone())),
+                );
                 self.background.log(format!("[agents] {message}"));
                 // The child was spawned before this refusal and then killed/reaped: it ran,
                 // so the typed outcome is `Ran(Stopped, "shutdown")`, not `Refused` (review L4).
@@ -2355,7 +2379,7 @@ impl SubagentContext {
                 ),
             )
         };
-        let finish = |status: &'static str, reason: Option<&str>| {
+        let finish = |status: &'static str, reason: Option<SubagentEndReason>| {
             if let Some(budget) = &self.budget {
                 match result.as_ref().and_then(|r| r.cost.as_ref()) {
                     Some(c) => {
@@ -2387,7 +2411,7 @@ impl SubagentContext {
                     worker_status: WorkerStatus,
                     exit_reason: String,
                     exit_code: i32| {
-            finish(status, Some(&message));
+            finish(status, Some(SubagentEndReason::Message(message.clone())));
             ran_out(
                 Err(ToolError::new(message)),
                 worker_status,
@@ -2459,10 +2483,22 @@ impl SubagentContext {
             let event_reason = events
                 .as_ref()
                 .and_then(|event| event.as_ref().ok())
-                .and_then(|(reason, _)| *reason);
+                .and_then(|(reason, _, _)| *reason);
+            let fatal_cut = matches!(&events, Some(Ok((_, _, true))));
             if let Some(stop) = child_exit_stop(result_reason, events.as_ref(), exited) {
                 let reason = stop.to_string();
-                finish("error", Some(&reason));
+                let cut = fatal_cut
+                    && stop
+                        .credit_stop()
+                        .is_some_and(|e| e.kind() == "child_credit_status_unknown");
+                finish(
+                    "error",
+                    Some(SubagentEndReason::Message(if cut {
+                        CUT_END_REASON.into()
+                    } else {
+                        reason.clone()
+                    })),
+                );
                 return ran_out(
                     Err(stop),
                     WorkerStatus::Error,
@@ -2477,7 +2513,7 @@ impl SubagentContext {
             let fatal_text = events
                 .as_ref()
                 .and_then(|event| event.as_ref().ok())
-                .and_then(|(_, message)| message.as_deref());
+                .and_then(|(_, message, _)| message.as_deref());
             if exit_code == chela_transport::ExitCode::Internal.code()
                 && matches!(&result_read, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
             {
@@ -2489,11 +2525,11 @@ impl SubagentContext {
                 };
                 if let Some((reason, message)) = hooks_refusal(&stderr_path, lines, fatal_text) {
                     let summary = if reason == "hooks_changed" && supervised {
-                        "The hooks in config.json changed while the batch was running, so the task did not run. Restore the hooks or keep the new ones, then use `chela tasks retry` and start the batch again."
+                        "Hooks in config.json changed during the batch, so the task did not run. Restore them or keep the new ones. Find the ID with `chela tasks list`, run `chela tasks retry <id>`, then restart the batch."
                     } else {
                         message
                     };
-                    finish("error", Some(summary));
+                    finish("error", Some(SubagentEndReason::Message(summary.into())));
                     return ran_out(
                         Err(ToolError::new(message.to_string())),
                         WorkerStatus::Error,
@@ -2515,7 +2551,7 @@ impl SubagentContext {
             {
                 let blocked = result.as_ref().expect("typed blocked result");
                 let message = format!("child {detail}");
-                finish(status, Some(&message));
+                finish(status, Some(SubagentEndReason::Message(message.clone())));
                 return ran_out(
                     Err(ToolError::new(message)),
                     WorkerStatus::Blocked,
@@ -2529,6 +2565,15 @@ impl SubagentContext {
                     blocked.truncated,
                 );
             }
+            let exit_reason = || match fatal_text.filter(|text| !text.trim().is_empty()) {
+                _ if fatal_cut => SubagentEndReason::Message(CUT_END_REASON.into()),
+                Some(text) => SubagentEndReason::Fatal(text.into()),
+                None if cut => SubagentEndReason::Message(CUT_END_REASON.into()),
+                None => SubagentEndReason::Stderr {
+                    exit: format!("child {detail}"),
+                    text: stderr_tail.clone(),
+                },
+            };
             if exited && result_reason.is_none_or(str::is_empty) && !matches!(events, Some(Ok(_))) {
                 let reason = if events.is_none() {
                     "missing"
@@ -2541,7 +2586,7 @@ impl SubagentContext {
                     "[chela] child {pid} ({status}): {message}; stopping parent turn"
                 ));
                 let error = ToolError::child_credit_status_unknown();
-                finish(status, Some(&error.to_string()));
+                finish(status, Some(exit_reason()));
                 return ran_out(
                     Err(error),
                     WorkerStatus::Error,
@@ -2553,7 +2598,8 @@ impl SubagentContext {
                 );
             }
             if exited {
-                let fatal = events.map_or(Ok(None), |event| event.map(|(_, message)| message));
+                let reason = exit_reason();
+                let fatal = events.map_or(Ok(None), |event| event.map(|(_, message, _)| message));
                 // chela#461: the typed result keeps the cause: the summary the child wrote
                 // (only when it exited by itself, chela#1059), else its fatal event.
                 let summary = (result.as_ref())
@@ -2569,7 +2615,7 @@ impl SubagentContext {
                     .or_else(|| event_reason.map(str::to_owned))
                     .unwrap_or_else(|| detail.clone());
                 let message = format!("child {detail}: {diagnostic}");
-                finish(status, Some(&message));
+                finish(status, Some(reason));
                 return ran_out(
                     Err(ToolError::new(message)),
                     WorkerStatus::Error,
@@ -2641,13 +2687,29 @@ impl SubagentContext {
             // chela#897 R3 (silent-failure-hunter): the child's "no summary extractable"
             // diagnostic dies with the Scratch dir on this path — carry its stderr tail
             // the way the non-zero-exit path already does.
-            let tail = tail_of(&stderr_path);
-            let message = if tail.is_empty() {
+            let (tail, cut) = read_stderr_tail(&stderr_path);
+            let message = if tail.trim().is_empty() {
+                "empty result".to_string()
+            } else {
+                format!("empty result: {}", tail.trim())
+            };
+            let reason = if cut {
+                CUT_END_REASON.to_string()
+            } else if tail.is_empty() {
                 "empty result".to_string()
             } else {
                 format!("empty result: {tail}")
             };
-            return fail("error", message.clone(), WorkerStatus::Error, message, 0);
+            finish("error", Some(SubagentEndReason::Message(reason)));
+            return ran_out(
+                Err(ToolError::new(message.clone())),
+                WorkerStatus::Error,
+                message,
+                0,
+                String::new(),
+                None,
+                false,
+            );
         }
         finish("ok", None);
         let mut out = format!("[subagent {} · {model}", def.name);
@@ -2885,7 +2947,7 @@ fn child_exit_stop(
     exited: bool,
 ) -> Option<ToolError> {
     let (event_reason, message) = match events {
-        Some(Ok((reason, message))) => (*reason, message.as_deref()),
+        Some(Ok((reason, message, _))) => (*reason, message.as_deref()),
         _ => (None, None),
     };
     let stop = child_credit_stop(result_reason, event_reason, exited)?;
@@ -3118,6 +3180,7 @@ pub(crate) fn spawn_with_retry(
 
 /// The last `STDERR_TAIL` bytes of the child's stderr log. chela#912: an unreadable log is
 /// named, never an empty tail that leaves `child exited 10: ` with no diagnostics.
+#[cfg(test)]
 fn tail_of(path: &Path) -> String {
     read_stderr_tail(path).0.trim().to_owned()
 }
@@ -3130,8 +3193,10 @@ fn read_stderr_tail(path: &Path) -> (String, bool) {
             std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(len - STDERR_TAIL))?;
         }
         let mut buf = Vec::new();
-        file.take(STDERR_TAIL).read_to_end(&mut buf)?;
-        Ok((buf, len > STDERR_TAIL))
+        file.take(STDERR_TAIL + 1).read_to_end(&mut buf)?;
+        let cut = len > STDERR_TAIL || buf.len() as u64 > STDERR_TAIL;
+        buf.truncate(STDERR_TAIL as usize);
+        Ok((buf, cut))
     };
     match read() {
         // chela#512: the child's stderr is a final output; the one child-output gate.
@@ -3152,7 +3217,7 @@ fn read_stderr_tail(path: &Path) -> (String, bool) {
 /// not clear an earlier string message. No other field is returned.
 #[cfg(test)]
 fn fatal_error_message(path: &Path) -> Result<Option<String>, String> {
-    fatal_error(path, &agents_log).map(|(_, message)| message)
+    fatal_error(path, &agents_log).map(|(_, message, _)| message)
 }
 
 fn is_fatal_error(value: &serde_json::Value) -> bool {
@@ -3171,8 +3236,8 @@ fn credit_stop_code(value: &serde_json::Value) -> Option<&'static str> {
     }
 }
 
-/// A child's events-log verdict: its credit-stop reason and its readable fatal message.
-type ChildFatal = Result<(Option<&'static str>, Option<String>), String>;
+/// A child's events-log verdict: credit stop, fatal message and whether it was clipped.
+type ChildFatal = Result<(Option<&'static str>, Option<String>, bool), String>;
 
 /// Also detect terminal credit-stop codes independently of the diagnostic message.
 /// `warn` takes the one diagnostic line (R1 I2: the caller's note path).
@@ -3240,6 +3305,7 @@ fn fatal_error_with(path: &Path, lookback: Lookback, warn: &dyn Fn(String)) -> C
     let cut_fatal = cut
         .as_ref()
         .is_some_and(|(line, _)| contains_fatal_mark(line));
+    let message_cut = message.as_ref().map_or(cut_fatal, |text| text.len() > CAP);
     let capped = message.map(|text| {
         if text.len() <= CAP {
             text
@@ -3256,7 +3322,7 @@ fn fatal_error_with(path: &Path, lookback: Lookback, warn: &dyn Fn(String)) -> C
     let message = capped.or_else(|| {
         cut_fatal.then(|| format!("<fatal event truncated: line exceeds {EVENTS_TAIL} bytes>"))
     });
-    Ok((credit_stop, message))
+    Ok((credit_stop, message, message_cut))
 }
 
 fn read_events_tail(path: &Path) -> std::io::Result<(Vec<u8>, bool, u64)> {
@@ -5352,7 +5418,8 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
             got,
             Ok((
                 Some("child_credit_status_unknown"),
-                Some("aligned boom".to_string())
+                Some("aligned boom".to_string()),
+                false,
             ))
         );
         let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
@@ -5373,7 +5440,8 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
             got,
             Ok((
                 Some("child_credit_status_unknown"),
-                Some("aligned boom".to_string())
+                Some("aligned boom".to_string()),
+                false,
             ))
         );
         let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
@@ -5433,7 +5501,7 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
             let path = write_cut_then(name, br#"{"type":"tool_result","output":""#, br#""}"#, last);
             assert_eq!(
                 fatal_error_with(&path, lookback, &agents_log),
-                Ok((stop, Some(message.to_string()))),
+                Ok((stop, Some(message.to_string()), false)),
                 "{name}"
             );
             let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
@@ -5455,7 +5523,8 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
             got,
             Ok((
                 Some("child_credit_status_unknown"),
-                Some("aligned boom".to_string())
+                Some("aligned boom".to_string()),
+                false,
             ))
         );
         let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
@@ -5920,6 +5989,61 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn cut_child_diagnostics_are_not_used_as_end_reasons() {
+        let long = format!("{}{}", "invented-secret-prefix-", "x".repeat(600));
+        let event = |code| json!({"type":"error", "fatal":true, "code": code, "message":long});
+        let stderr =
+            format!("printf '%s' '{long}' >&2\nhead -c {STDERR_TAIL} /dev/zero | tr '\\000' x >&2");
+        for (name, script) in [
+            (
+                "fatal",
+                logging(&format!(
+                    "echo '{}' > \"$L\"\nexit 3",
+                    event("provider_auth")
+                )),
+            ),
+            (
+                "credit",
+                logging(&format!(
+                    "echo '{}' > \"$L\"\nexit 3",
+                    event("child_credit_status_unknown")
+                )),
+            ),
+            (
+                "stderr",
+                logging(&format!(
+                    "echo '{{\"type\":\"other\"}}' > \"$L\"\n{stderr}\nexit 3"
+                )),
+            ),
+            ("empty", format!("{stderr}\n{}", writes(""))),
+        ] {
+            let f = Fixture::new(name, &script);
+            let mut ctx = f.ctx();
+            let notes = Arc::new(Mutex::new(Vec::new()));
+            let capture = notes.clone();
+            ctx.on_note = Some(Arc::new(move |note| {
+                capture.lock().unwrap().push(note);
+                Ok(())
+            }));
+            ctx.run_blocking("c", CALL).expect_err("child failed");
+            let notes = notes.lock().unwrap();
+            let reason = notes.iter().find_map(|note| match note {
+                SubagentNote::End {
+                    reason: Some(SubagentEndReason::Message(text)),
+                    ..
+                } => Some(text.as_str()),
+                _ => None,
+            });
+            assert_eq!(
+                reason,
+                Some("The error message was too long to show."),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn a_batch_hooks_refusal_explains_how_to_retry_the_task() {
         let event = hooks_fatal("config", HOOKS_CHANGED);
@@ -5945,13 +6069,14 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
         };
         assert_eq!(result.exit_reason, "hooks_changed");
         assert!(
-            result.summary.contains("chela tasks retry"),
+            result.summary.contains("chela tasks retry <id>")
+                && result.summary.contains("chela tasks list"),
             "{}",
             result.summary
         );
         assert!(!result.summary.contains("session") && !result.summary.contains("restart chela"));
         assert!(notes.lock().unwrap().iter().any(|note| matches!(note,
-            SubagentNote::End { status: "error", reason: Some(reason), .. } if reason == &result.summary
+            SubagentNote::End { status: "error", reason: Some(SubagentEndReason::Message(reason)), .. } if reason == &result.summary
         )));
     }
 

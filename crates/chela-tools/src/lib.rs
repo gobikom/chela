@@ -3718,6 +3718,7 @@ pub struct PolicyAwareBridge {
     policy_context: Option<chela_policy::PolicyContext>,
     task_state_context: Option<TaskState>,
     task_state_update: Option<TaskState>,
+    task_goal_replaced: bool,
     /// chela#346: the delegation this run was launched by, forwarded from the
     /// runtime (same source as the direct path's `delegation_info`). Lets a
     /// successful bridge-mode `ping_reply` credit the system-managed callback
@@ -3781,6 +3782,7 @@ impl PolicyAwareBridge {
             policy_context,
             task_state_context: None,
             task_state_update: None,
+            task_goal_replaced: false,
             delegation_info: None,
             budget_spent: 0,
             name_map,
@@ -3806,6 +3808,7 @@ impl PolicyAwareBridge {
     pub fn set_task_state_context(&mut self, task_state: Option<TaskState>) {
         self.task_state_context = task_state;
         self.task_state_update = None;
+        self.task_goal_replaced = false;
     }
 
     pub fn take_task_state_update(&mut self) -> Option<TaskState> {
@@ -4126,8 +4129,10 @@ impl PolicyAwareBridge {
                     .task_state_update
                     .take()
                     .or_else(|| self.task_state_context.clone());
-                let (output, is_error, _mutated) =
+                let (output, is_error, mutated) =
                     apply_task_tool_call(&mut state, &internal_name, input);
+                self.task_goal_replaced |=
+                    mutated && internal_name == chela_policy::SET_TASK_GOAL_TOOL;
                 self.task_state_update = state;
                 if is_error {
                     chela_kernel::BridgeCallResult::ToolError(output)
@@ -5235,6 +5240,12 @@ impl ApiClient for AnthropicRuntimeClient {
         self.bridge
             .as_mut()
             .and_then(|bridge| bridge.take_task_state_update())
+    }
+
+    fn bridge_replaced_task(&self) -> bool {
+        self.bridge
+            .as_ref()
+            .is_some_and(|bridge| bridge.task_goal_replaced)
     }
 
     fn clear_ping_context(&mut self) {
