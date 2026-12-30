@@ -550,7 +550,7 @@ fn run_dispatch<K: ExecKind>(run: Run<K>) -> WorkerResult {
     };
     let pid = child.id();
     // One owner signals and reaps the leader and holds the task-budget carve until reap.
-    let owner = ReapOwner::new(child);
+    let owner = ReapOwner::with_fast_exit(child, kind.foreign().is_none());
     let mut guard = ReapGuard::new(&owner);
     let tracked = TrackedGroup::with_owner(pid, ReapOwner::sweep_handle(&owner));
     drop(spawn);
