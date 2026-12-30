@@ -488,9 +488,10 @@ spent outside a freeze wait, including grace and sweep liveness polls, does not
 count against the budget. Once the budget is used, chela still sends SIGSTOP and
 the terminating signal without waiting for the group to stop.
 If chela cannot inspect the member list, it waits only one short poll interval.
-The 2 s sweep grace includes the SIGTERM pass. Before SIGKILL, surviving Chela
-sub-agents share up to 250 ms to sweep their own groups; ordinary groups are killed
-within that same window. The refused-group and post-kill polls can each take up to
+The 2 s sweep grace includes the SIGTERM pass. The shared 250 ms fast-exit window
+starts before the first request to a surviving Chela sub-agent. The sweep kills
+ordinary groups before retrying busy sub-agents, without holding the registry lock
+while it polls. The refused-group and post-kill polls can each take up to
 300 ms. These are sweep windows (up to 2.85 s), not a bound on total time to exit:
 spawn registration, scheduling, in-flight probes and exit reporting can add time.
 The 35-second mark starts the sweep, not the final exit.
@@ -1510,8 +1511,10 @@ resume(session_id) -> session                           # reattach from SQLite s
   so a TERM-ignoring command inside it can outlive both.
   In a one-shot run the `claude` CLI has no controlling terminal (`/dev/tty` does not open).
 - **Forced framed exit:** A second TERM kills tracked command groups without a TERM grace.
-  Chela sub-agents get up to 250 ms together to kill their own tracked groups before the
-  parent sends SIGKILL to any that remain. This is a sweep window, not the total time to exit.
+  Chela sub-agents share up to 250 ms from the start of the request pass to kill their own
+  tracked groups. Busy sub-agents are retried after ordinary groups are killed. At the
+  deadline the parent sends SIGKILL to any sub-agent groups that remain. This is a sweep
+  window, not the total time to exit.
   The TUI still sends SIGKILL to the session 500 ms after its second TERM if the session is
   still running. A sub-agent that cannot run its cleanup can still leave separate command
   groups behind.

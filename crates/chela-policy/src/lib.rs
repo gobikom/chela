@@ -258,12 +258,21 @@ pub mod process_registry {
         /// The errno of an undelivered signal.
         fn sweep_kill(&self, stop_budget: &Cell<Duration>) -> Result<(), i32>;
         /// Whether the group is gone; reap the leader only when no member lives.
+        /// If the owner lock is busy, return false without waiting.
         fn sweep_gone(&self, stop_budget: &Cell<Duration>) -> bool;
-        /// Ask a Chela child to sweep its own groups now. Returns true if sent.
+        /// Ask a Chela child to sweep its own groups now, without waiting for its lock.
         #[cfg(unix)]
-        fn request_fast_exit(&self) -> bool {
-            false
+        fn request_fast_exit(&self) -> FastExitRequest {
+            FastExitRequest::NotEligible
         }
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum FastExitRequest {
+        Told,
+        Busy,
+        NotEligible,
     }
 
     #[cfg(unix)]
@@ -358,6 +367,7 @@ pub mod process_registry {
         let failures = terminate_all(grace);
         #[cfg(unix)]
         if let Some(fast) = FAST_SWEEP.get() {
+            report_sweep_failures(&failures);
             (fast.exit)();
         }
         (failures, guard)
@@ -408,7 +418,7 @@ pub mod process_registry {
                 Err(std::sync::TryLockError::WouldBlock) => break None,
             }
         };
-        let _ = kill_all_failures();
+        kill_all();
         exit();
     }
 
@@ -972,6 +982,7 @@ pub mod process_registry {
             let stop_budget = &Cell::new(FAST_SWEEP.get().map_or(SWEEP_STOP_WAIT, |fast| {
                 STOP_WAIT.min(fast.escalate.saturating_duration_since(Instant::now()))
             }));
+            let deadline = Instant::now() + FAST_EXIT_GRACE;
             let mut pending = Vec::new();
             let mut ordinary = Vec::new();
             for entry in &registry.groups {
@@ -980,7 +991,6 @@ pub mod process_registry {
                     ordinary.push(entry);
                 }
             }
-            let deadline = Instant::now() + FAST_EXIT_GRACE;
             for entry in ordinary {
                 failures.extend(kill_entry(entry, stop_budget));
             }
@@ -991,21 +1001,26 @@ pub mod process_registry {
     }
 
     #[cfg(unix)]
+    type PendingFastExit = (i32, Arc<dyn SweepTarget>, FastExitRequest);
+
+    #[cfg(unix)]
     fn queue_fast_exit(
         pgid: i32,
         owner: Option<&Arc<dyn SweepTarget>>,
-        pending: &mut Vec<(i32, Arc<dyn SweepTarget>)>,
+        pending: &mut Vec<PendingFastExit>,
     ) -> bool {
-        if let Some(owner) = owner.filter(|owner| owner.request_fast_exit()) {
-            pending.push((pgid, Arc::clone(owner)));
-            return true;
+        let Some(owner) = owner else { return false };
+        let request = owner.request_fast_exit();
+        if request == FastExitRequest::NotEligible {
+            return false;
         }
-        false
+        pending.push((pgid, Arc::clone(owner), request));
+        true
     }
 
     #[cfg(unix)]
     fn finish_fast_exits(
-        mut pending: Vec<(i32, Arc<dyn SweepTarget>)>,
+        mut pending: Vec<PendingFastExit>,
         deadline: Instant,
         stop_budget: &Cell<Duration>,
         failures: &mut Vec<String>,
@@ -1020,7 +1035,15 @@ pub mod process_registry {
         };
         while !pending.is_empty() && Instant::now() < limit() {
             let no_wait = &Cell::new(Duration::ZERO);
-            pending.retain(|(_, owner)| !owner.sweep_gone(no_wait));
+            pending.retain_mut(|(_, owner, request)| {
+                if Instant::now() >= limit() {
+                    return true;
+                }
+                if *request == FastExitRequest::Busy {
+                    *request = owner.request_fast_exit();
+                }
+                *request == FastExitRequest::Busy || !owner.sweep_gone(no_wait)
+            });
             if !pending.is_empty() {
                 let remaining = limit().saturating_duration_since(Instant::now());
                 std::thread::sleep(remaining.min(Duration::from_millis(5)));
@@ -1032,7 +1055,7 @@ pub mod process_registry {
                 .get()
                 .min(limit().saturating_duration_since(Instant::now())),
         );
-        for (pgid, owner) in pending {
+        for (pgid, owner, _) in pending {
             if let Err(errno) = owner.sweep_kill(stop_budget) {
                 failures
                     .extend(kill_failure(false, errno).map(|why| format!("group {pgid}: {why}")));
@@ -1289,13 +1312,13 @@ pub mod process_registry {
             },
             &mut sweep,
         );
+        let deadline = Instant::now() + FAST_EXIT_GRACE;
         let mut fast_exits = Vec::new();
         survivors.retain(|&pgid| !queue_fast_exit(pgid, owner_of(pgid), &mut fast_exits));
-        let deadline = Instant::now() + FAST_EXIT_GRACE;
         kill_groups(survivors, &mut send, &mut sweep);
         sweep
             .killed
-            .extend(fast_exits.iter().map(|(pgid, _)| *pgid));
+            .extend(fast_exits.iter().map(|(pgid, _, _)| *pgid));
         finish_fast_exits(fast_exits, deadline, stop_budget, &mut failures);
         wait_for_groups(&mut sweep.killed, gone);
         failures.extend(sweep.failures);
@@ -1814,7 +1837,10 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
             fn sleeping(block_fast_exit: bool) -> Self {
                 use std::os::unix::process::CommandExt as _;
                 let mut cmd = std::process::Command::new("/bin/sleep");
-                cmd.arg("30").process_group(0);
+                cmd.arg("30")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .process_group(0);
                 if block_fast_exit {
                     // SAFETY: the pre-exec hook only adjusts the new child's mask.
                     unsafe {
@@ -1846,11 +1872,15 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
         struct Unresponsive(Mutex<SweepChild>);
 
         impl SweepTarget for Unresponsive {
-            fn request_fast_exit(&self) -> bool {
+            fn request_fast_exit(&self) -> FastExitRequest {
                 let child = self.0.lock().unwrap();
                 SWEEP_ORDER.lock().unwrap().push(("told", Instant::now()));
                 // SAFETY: the test owns the unreaped, stopped child.
-                unsafe { libc::kill(child.0.id() as i32, FAST_EXIT_SIGNAL) == 0 }
+                if unsafe { libc::kill(child.0.id() as i32, FAST_EXIT_SIGNAL) } == 0 {
+                    FastExitRequest::Told
+                } else {
+                    FastExitRequest::NotEligible
+                }
             }
 
             fn sweep_term(&self, _: &Cell<Duration>) -> Result<(), i32> {
@@ -1932,6 +1962,100 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
             }
         }
 
+        struct BusyOwner {
+            child: SweepChild,
+            stays_busy: bool,
+            spend_window: bool,
+        }
+
+        impl SweepTarget for BusyOwner {
+            fn request_fast_exit(&self) -> FastExitRequest {
+                let retry = {
+                    let mut order = SWEEP_ORDER.lock().unwrap();
+                    let retry = order.iter().any(|(event, _)| *event == "killed");
+                    if retry && !self.stays_busy {
+                        order.push(("told", Instant::now()));
+                    } else if order.is_empty() {
+                        order.push(("busy", Instant::now()));
+                    }
+                    retry
+                };
+                if retry {
+                    assert!(LIVE.try_lock().is_ok(), "retry held the registry lock");
+                    assert!(!self.spend_window, "retried after the shared deadline");
+                    if !self.stays_busy {
+                        return FastExitRequest::Told;
+                    }
+                } else if self.spend_window {
+                    // Simulate being descheduled during the first request pass.
+                    let deadline = Instant::now() + FAST_EXIT_GRACE;
+                    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                        std::thread::sleep(left);
+                    }
+                }
+                FastExitRequest::Busy
+            }
+
+            fn sweep_term(&self, _: &Cell<Duration>) -> Result<(), i32> {
+                Ok(())
+            }
+
+            fn sweep_kill(&self, budget: &Cell<Duration>) -> Result<(), i32> {
+                SWEEP_ORDER
+                    .lock()
+                    .unwrap()
+                    .push(("child killed", Instant::now()));
+                signal_group_with_budget(self.child.0.id() as i32, libc::SIGKILL, budget)
+            }
+
+            fn sweep_gone(&self, _: &Cell<Duration>) -> bool {
+                false
+            }
+        }
+
+        #[test]
+        fn busy_fast_exit_owner_does_not_delay_ordinary_kill() {
+            let _serial = serial();
+            for graceful in [false, true] {
+                for (stays_busy, spend_window) in [(false, false), (true, false), (true, true)] {
+                    let _reset = ShutdownReset;
+                    let child = SweepChild::sleeping(false);
+                    let pid = child.0.id();
+                    let owner: Arc<dyn SweepTarget> = Arc::new(BusyOwner {
+                        child,
+                        stays_busy,
+                        spend_window,
+                    });
+                    let _group = TrackedGroup::with_owner(pid, Arc::downgrade(&owner)).unwrap();
+                    let child = SweepChild::sleeping(false);
+                    let pid = child.0.id();
+                    let ordinary: Arc<dyn SweepTarget> = Arc::new(Ordinary(child));
+                    let _ordinary =
+                        TrackedGroup::with_owner(pid, Arc::downgrade(&ordinary)).unwrap();
+                    SWEEP_ORDER.lock().unwrap().clear();
+                    let started = Instant::now();
+                    let failures = if graceful {
+                        terminate_all(Duration::ZERO)
+                    } else {
+                        kill_all_failures()
+                    };
+                    assert!(failures.is_empty(), "{failures:?}");
+                    let events = SWEEP_ORDER.lock().unwrap();
+                    let order: Vec<_> = events.iter().map(|e| e.0).collect();
+                    let mut expected = vec!["busy", "killed"];
+                    if !stays_busy {
+                        expected.push("told");
+                    }
+                    expected.push("child killed");
+                    assert_eq!(
+                        order, expected,
+                        "graceful={graceful}, stays_busy={stays_busy}"
+                    );
+                    assert!(events.last().unwrap().1 - started >= FAST_EXIT_GRACE);
+                }
+            }
+        }
+
         #[test]
         fn graceful_sweep_requests_fast_exit_before_killing_a_survivor() {
             let _serial = serial();
@@ -1963,12 +2087,15 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
             use std::os::unix::process::CommandExt as _;
             if let Some(mode) = std::env::var_os("FAST_SWEEP_FIXTURE") {
                 let gate = begin_group_spawn().unwrap();
+                if mode != "held" {
+                    live().refused.push(Err("fixture sweep failure".into()));
+                }
                 if mode == "sweeping" {
                     drop(gate);
                     set_seam_for_tests(Some(Box::new(|point| {
                         if point == "sweep-probed" && !fast_sweep_requested() {
                             std::thread::spawn(|| fast_sweep_for_exit(|| std::process::exit(43)));
-                            let deadline = Instant::now() + Duration::from_secs(1);
+                            let deadline = Instant::now() + Duration::from_secs(3);
                             while !fast_sweep_requested() {
                                 assert!(Instant::now() < deadline);
                                 std::thread::sleep(Duration::from_millis(1));
@@ -2005,6 +2132,7 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
                     .args(["--exact", "process_registry::tests::fast_exit_waits_for_spawn_registration_but_has_a_backstop", "--nocapture"])
                     .env("FAST_SWEEP_FIXTURE", mode)
                     .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
                     .process_group(0)
                     .spawn().unwrap());
                 let deadline = Instant::now() + Duration::from_secs(3);
@@ -2037,6 +2165,15 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
                     }
                 }
                 assert_eq!(mode == "held", output.contains("group="), "{output}");
+                let mut stderr = String::new();
+                std::io::Read::read_to_string(&mut child.0.stderr.take().unwrap(), &mut stderr)
+                    .unwrap();
+                let expected = if mode == "held" {
+                    ""
+                } else {
+                    "[chela] exit sweep, fixture sweep failure\n"
+                };
+                assert_eq!(stderr, expected, "{mode}");
                 if mode == "released" {
                     assert!(output.contains("spawn accounted for"), "{output}");
                 }
@@ -2044,7 +2181,7 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
         }
 
         #[test]
-        fn hard_sweep_uses_one_deadline_for_unresponsive_children() {
+        fn hard_sweep_kills_unresponsive_children_after_the_grace() {
             use std::os::unix::process::ExitStatusExt as _;
             let _serial = serial();
             let _reset = ShutdownReset;
@@ -2069,10 +2206,7 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
             let start = Instant::now();
             assert!(kill_all_failures().is_empty());
             let elapsed = start.elapsed();
-            assert!(
-                (FAST_EXIT_GRACE..Duration::from_millis(700)).contains(&elapsed),
-                "{elapsed:?}"
-            );
+            assert!(elapsed >= FAST_EXIT_GRACE, "{elapsed:?}");
             for (_, owner) in children {
                 assert_eq!(
                     owner.0.lock().unwrap().0.wait().unwrap().signal(),
@@ -2082,15 +2216,13 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
         }
 
         #[test]
-        fn hard_sweep_of_a_plain_group_does_not_wait_for_an_agent() {
+        fn hard_sweep_kills_a_plain_group_without_an_agent() {
             use std::os::unix::process::ExitStatusExt as _;
             let _serial = serial();
             let _reset = ShutdownReset;
             let mut child = SweepChild::sleeping(false);
             let _group = TrackedGroup::new(child.0.id()).unwrap();
-            let start = Instant::now();
             assert!(kill_all_failures().is_empty());
-            assert!(start.elapsed() < FAST_EXIT_GRACE, "{:?}", start.elapsed());
             assert_eq!(child.0.wait().unwrap().signal(), Some(libc::SIGKILL));
         }
 

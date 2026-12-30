@@ -28,7 +28,7 @@ use chela_policy::process_registry::inspect_group;
 use chela_policy::process_registry::SweepTarget;
 #[cfg(unix)]
 use chela_policy::process_registry::{
-    group_state, seam, signal, signal_group, signal_group_with_budget, GroupState,
+    group_state, seam, signal, signal_group, signal_group_with_budget, FastExitRequest, GroupState,
 };
 
 #[cfg(unix)]
@@ -366,8 +366,22 @@ impl ReapOwner {
     /// hands the guard out only while the leader is unreaped. `Err` carries the note for a
     /// leader that is gone: `None` when we reaped it, the reaped-elsewhere note otherwise.
     fn live(&self) -> Result<MutexGuard<'_, Inner>, Gone> {
+        self.check_live(self.lock())
+    }
+
+    #[cfg(unix)]
+    fn try_live(&self) -> Result<Option<MutexGuard<'_, Inner>>, Gone> {
+        let inner = match self.inner.try_lock() {
+            Ok(inner) => inner,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+        };
+        self.check_live(inner).map(Some)
+    }
+
+    fn check_live<'a>(&self, inner: MutexGuard<'a, Inner>) -> Result<MutexGuard<'a, Inner>, Gone> {
         #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut inner = self.lock();
+        let mut inner = inner;
         #[cfg(unix)]
         if inner.state == LeaderState::Live && matches!(self.peek_leader(), Peek::Gone) {
             inner.state = LeaderState::ReapedElsewhere;
@@ -525,15 +539,22 @@ impl ReapOwner {
     #[cfg(unix)]
     fn allow_fast_exit(&self) {
         let deadline = Instant::now() + chela_policy::process_registry::FAST_EXIT_GRACE;
-        if self.request_fast_exit() {
-            while Instant::now() < deadline {
-                let Ok(_inner) = self.live() else { break };
-                if !matches!(self.peek_leader(), Peek::Running) {
-                    break;
+        let mut told = false;
+        while Instant::now() < deadline {
+            if !told {
+                match self.request_fast_exit() {
+                    FastExitRequest::NotEligible => break,
+                    FastExitRequest::Busy => {}
+                    FastExitRequest::Told => told = true,
                 }
-                drop(_inner);
-                std::thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+            } else {
+                match self.try_live() {
+                    Err(_) => break,
+                    Ok(Some(_inner)) if !matches!(self.peek_leader(), Peek::Running) => break,
+                    Ok(_) => {}
+                }
             }
+            std::thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
         }
     }
 
@@ -659,18 +680,24 @@ fn log_bounded(line: &str) {
 
 impl SweepTarget for ReapOwner {
     #[cfg(unix)]
-    fn request_fast_exit(&self) -> bool {
+    fn request_fast_exit(&self) -> FastExitRequest {
         if !self.fast_exit {
-            return false;
+            return FastExitRequest::NotEligible;
         }
-        let Ok(_inner) = self.live() else {
-            return false;
+        let _inner = match self.try_live() {
+            Ok(Some(inner)) => inner,
+            Ok(None) => return FastExitRequest::Busy,
+            Err(_) => return FastExitRequest::NotEligible,
         };
         if !matches!(self.peek_leader(), Peek::Running) {
-            return false;
+            return FastExitRequest::NotEligible;
         }
         // SAFETY: the owner still pins this PID. Only the Chela leader needs the signal.
-        unsafe { libc::kill(self.pgid, chela_policy::process_registry::FAST_EXIT_SIGNAL) == 0 }
+        if unsafe { libc::kill(self.pgid, chela_policy::process_registry::FAST_EXIT_SIGNAL) } == 0 {
+            FastExitRequest::Told
+        } else {
+            FastExitRequest::NotEligible
+        }
     }
     fn sweep_term(&self, _stop_budget: &Cell<Duration>) -> Result<(), i32> {
         #[cfg(unix)]
@@ -701,8 +728,10 @@ impl SweepTarget for ReapOwner {
     fn sweep_gone(&self, _stop_budget: &Cell<Duration>) -> bool {
         #[cfg(unix)]
         let status = {
-            let Ok(mut inner) = self.live() else {
-                return true;
+            let mut inner = match self.try_live() {
+                Ok(Some(inner)) => inner,
+                Ok(None) => return false,
+                Err(_) => return true,
             };
             if !matches!(self.peek_leader(), Peek::Exited) {
                 return false;
@@ -1020,6 +1049,28 @@ pub(crate) mod tests {
         assert_eq!(kills, 1, "the group is killed exactly once");
         assert!(matches!(owner.state(), LeaderState::Reaped(_)));
         drop(group);
+    }
+
+    #[test]
+    fn fast_exit_request_does_not_wait_for_owner_lock() {
+        let owner = ReapOwner::with_fast_exit(leader("exec sleep 30"), true);
+        let _guard = ReapGuard::new(&owner);
+        let (send, recv) = mpsc::channel();
+        let reply = std::thread::scope(|scope| {
+            let _held = owner.lock();
+            let owner = &owner;
+            scope.spawn(move || {
+                let request = owner.request_fast_exit();
+                let gone = owner.sweep_gone(&Cell::new(Duration::ZERO));
+                send.send((request, gone)).unwrap();
+            });
+            recv.recv_timeout(Duration::from_secs(5))
+        });
+        owner.panic_cleanup();
+        assert_eq!(
+            reply.expect("blocked on the owner lock"),
+            (FastExitRequest::Busy, false)
+        );
     }
 
     #[test]
