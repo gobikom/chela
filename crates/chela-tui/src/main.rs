@@ -767,6 +767,8 @@ fn refusal_reason(reason: &str) -> bool {
             reason,
             "unrecognised argument: --approval-channel"
                 | "unrecognised argument: --approval-commands"
+                // An older chela: wakes only in its plain chat.
+                | "--proactive needs plain --interactive in this version"
         )
 }
 
@@ -824,25 +826,21 @@ fn approval_start(mode: &Mode, answers: Option<bool>) -> Option<bool> {
     (cfg!(any(target_os = "linux", target_os = "macos"))
         && !extra.iter().any(|arg| {
             let flag = arg.split('=').next().unwrap_or(arg);
-            flag.starts_with("--proactive-")
-                || flag.starts_with("--unattended")
-                || matches!(
-                    flag,
-                    "--proactive"
-                        | "--idle-min"
-                        | "--run-budget"
-                        | "--input-format"
-                        | "--approval-channel"
-                        | "--approval-parent-tools"
-                        | "--orchestrate"
-                        | "--supervise"
-                        | "--result"
-                        | "--attach"
-                        | "--session-dir"
-                        | "--detach"
-                        | "--from-seq"
-                        | "--steal"
-                )
+            matches!(
+                flag,
+                "--proactive-max-wall"
+                    | "--input-format"
+                    | "--approval-channel"
+                    | "--approval-parent-tools"
+                    | "--orchestrate"
+                    | "--supervise"
+                    | "--result"
+                    | "--attach"
+                    | "--session-dir"
+                    | "--detach"
+                    | "--from-seq"
+                    | "--steal"
+            )
         }))
     .then_some(true)
 }
@@ -1368,9 +1366,16 @@ fn on_line(app: &mut App, line: &str, width: u16) {
     }
     for fact in std::mem::take(&mut app.live.input_facts) {
         if app.wire.is_some() {
+            let failed_turn = matches!(
+                &fact,
+                queue::InputFact::Rejected { seq, .. } if app.queue.taken_turn(*seq)
+            );
             let (rows, starts_turn) = app.queue.apply_frame(fact);
             if starts_turn {
                 app.live.input_turn_taken();
+            }
+            if failed_turn {
+                app.live.input_turn_failed();
             }
             app.pending.extend(rows);
         } else {
@@ -7745,7 +7750,7 @@ mod slash_tests {
 
     /// Round 2: `/queue`, `/proactive` and `/proposals` are not commands when chela is
     /// driven from here (they would reach the model as a prompt), so the list does not
-    /// offer them; typed, `/queue` still goes out as it is.
+    /// offer them unless chela announced them; typed, `/queue` still goes out as it is.
     #[test]
     fn lines_chela_would_send_to_the_model_are_not_listed() {
         let _g = events::display_test_lock();
@@ -7753,6 +7758,10 @@ mod slash_tests {
         for name in ["queue", "proactive", "proposals"] {
             assert!(!listed.iter().any(|i| i.name == name), "{name}");
             assert!(!HELP_ROWS.join(" ").contains(&format!("/{name}")), "{name}");
+            for commands in [None, Some(&[][..])] {
+                let found = slash::Slash::default().open("/", &[], commands);
+                assert!(!found.iter().any(|i| i.name == name), "{name} {commands:?}");
+            }
         }
         let (mut app, mut w) = (app_with(START), Vec::new());
         type_text(&mut app, "/queue", &mut w);
@@ -13093,6 +13102,312 @@ mod wire_tests {
         json!({"type": "input_taken", "input_seq": n, "source": "user", "kind": kind, "waiting": waiting})
     }
 
+    /// chela#609: announced proactive/proposals are listed and sent as command frames.
+    #[test]
+    fn announced_proactive_commands_are_sent_listed_and_shown() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = wired();
+        feed(
+            &mut app,
+            json!({"type": "process_start", "commands": ["proactive", "proposals"]}),
+        );
+        assert_eq!(app.live.commands, ["proactive", "proposals"]);
+        type_line(&mut app, "/help", &mut out);
+        let help = text(&app);
+        assert!(
+            help.contains("/proactive") && help.contains("/proposals"),
+            "{help}"
+        );
+        let listed = app.slash.open("/", &[], super::taken(&app.wire, &app.live));
+        let note = |name: &str| {
+            listed
+                .iter()
+                .find(|i| i.name == name)
+                .map(|i| i.note.clone())
+        };
+        assert_eq!(note("proactive").as_deref(), Some("control wakes"));
+        assert_eq!(note("proposals").as_deref(), Some("saved proposals"));
+        app.pending.clear();
+        for (line, name, args) in [
+            ("/proactive status", "proactive", "status"),
+            ("/proposals", "proposals", ""),
+        ] {
+            type_line(&mut app, line, &mut out);
+            let sent = frames(&out);
+            let (kind, frame) = sent.last().unwrap();
+            assert_eq!(*kind, FrameKind::Command, "{line}");
+            assert_eq!(
+                (&frame["name"], &frame["args"]),
+                (&json!(name), &json!(args))
+            );
+        }
+    }
+
+    /// #609: a wake turn is busy from task_start to turn_end, Esc interrupts it, alt+enter
+    /// steers it, its text is never echoed, and its row shows once.
+    #[test]
+    fn wake_turn_is_busy_esc_steers_and_is_never_echoed() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        app.pending.clear();
+        feed(
+            &mut app,
+            json!({"type": "task_start", "task_number": 1, "wake_source": "timer",
+                "prompt": "wake text"}),
+        );
+        assert!(app.live.busy, "busy from task_start");
+        let rows = text(&app);
+        assert_eq!(rows.matches("started by a wake").count(), 1, "{rows}");
+        assert_eq!(rows.matches("started by a wake timer").count(), 1, "{rows}");
+        assert!(!rows.contains("❯ wake text"), "{rows}");
+        feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+        let before = frames(&out).len();
+        key(&mut app, KeyCode::Esc, KeyModifiers::NONE, &mut out);
+        let sent = frames(&out);
+        assert_eq!(sent.len(), before + 1, "{sent:?}");
+        assert_eq!(sent.last().unwrap().0, FrameKind::Interrupt);
+        assert!(app.live.busy, "Esc keeps the turn busy");
+        app.input.insert("go left");
+        key(&mut app, KeyCode::Enter, KeyModifiers::ALT, &mut out);
+        let sent = frames(&out);
+        assert_eq!(sent.last().unwrap().0, FrameKind::Steer);
+        assert_eq!(sent.last().unwrap().1["text"], json!("go left"));
+        assert!(text(&app).contains("steer: go left"), "{}", text(&app));
+        assert!(app.live.busy);
+        feed(
+            &mut app,
+            json!({"type": "turn_end", "stop_reason": "interrupted", "cost_usd": 0.0}),
+        );
+        assert!(!app.live.busy, "turn_end ends the wake turn");
+    }
+
+    /// #609: a draft typed during a wake turn is queued, not started as a new turn.
+    #[test]
+    fn draft_typed_during_a_wake_turn_is_queued() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        feed(
+            &mut app,
+            json!({"type": "task_start", "task_number": 1, "wake_source": "timer"}),
+        );
+        feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+        type_line(&mut app, "later", &mut out);
+        let sent = frames(&out);
+        assert_eq!(sent.last().unwrap().0, FrameKind::Prompt);
+        assert!(!text(&app).contains("❯ later"), "{}", text(&app));
+        feed(&mut app, received(1, 1));
+        assert!(!text(&app).contains("❯ later"), "{}", text(&app));
+        let strip = approval_card_tests::row_containing(&mut app, 100, "queued (1)");
+        assert!(strip.contains("later"), "{strip}");
+        assert!(app.live.busy);
+        feed(
+            &mut app,
+            json!({"type": "turn_end", "stop_reason": "done", "cost_usd": 0.0}),
+        );
+        assert!(app.live.busy, "the queued line still waits");
+        feed(&mut app, taken(1, "turn", 0));
+        assert_eq!(text(&app).matches("❯ later").count(), 1, "{}", text(&app));
+        feed(&mut app, json!({"type": "turn_start", "turn": 2}));
+        feed(
+            &mut app,
+            json!({"type": "turn_end", "stop_reason": "done", "cost_usd": 0.0}),
+        );
+        assert!(!app.live.busy);
+    }
+
+    /// #609: a wake turn between two typed lines does not shift frame pairing.
+    #[test]
+    fn wake_turn_between_typed_lines_keeps_frame_pairing() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        type_line(&mut app, "first", &mut out);
+        feed(&mut app, received(1, 1));
+        feed(&mut app, taken(1, "turn", 0));
+        feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+        feed(
+            &mut app,
+            json!({"type": "turn_end", "stop_reason": "done", "cost_usd": 0.0}),
+        );
+        feed(
+            &mut app,
+            json!({"type": "task_start", "task_number": 2, "wake_source": "timer",
+                "prompt": "wake text"}),
+        );
+        feed(&mut app, json!({"type": "turn_start", "turn": 2}));
+        feed(
+            &mut app,
+            json!({"type": "turn_end", "stop_reason": "done", "cost_usd": 0.0}),
+        );
+        type_line(&mut app, "second", &mut out);
+        feed(&mut app, received(2, 1));
+        feed(&mut app, taken(2, "turn", 0));
+        feed(&mut app, json!({"type": "turn_start", "turn": 3}));
+        feed(
+            &mut app,
+            json!({"type": "turn_end", "stop_reason": "done", "cost_usd": 0.0}),
+        );
+        let rows = text(&app);
+        assert_eq!(rows.matches("❯ first").count(), 1, "{rows}");
+        assert_eq!(rows.matches("❯ second").count(), 1, "{rows}");
+        assert!(rows.find("❯ first").unwrap() < rows.find("❯ second").unwrap());
+        assert_eq!(rows.matches("started by a wake").count(), 1, "{rows}");
+        assert!(!rows.contains("❯ wake text"), "{rows}");
+        assert!(!app.live.busy, "{rows}");
+    }
+
+    /// #609: input_taken followed by input_ack not_delivered shows the line once, one
+    /// not run row, and clears busy.
+    #[test]
+    fn taken_then_not_delivered_shows_the_line_once_and_clears_busy() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        type_line(&mut app, "work", &mut out);
+        feed(&mut app, received(1, 1));
+        feed(&mut app, taken(1, "turn", 0));
+        assert!(app.live.busy);
+        assert_eq!(text(&app).matches("❯ work").count(), 1);
+        feed(&mut app, rejected("t1", "not_delivered"));
+        let rows = text(&app);
+        assert_eq!(rows.matches("❯ work").count(), 1, "{rows}");
+        assert_eq!(
+            rows.matches("not run (not_delivered): work").count(),
+            1,
+            "{rows}"
+        );
+        assert!(!app.live.busy, "{rows}");
+    }
+
+    /// #609: only the line taken last can still be refused: one that ran before it is
+    /// neither kept nor listed.
+    #[test]
+    fn a_line_that_ran_is_not_listed_after_the_next_one_was_taken() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        for (n, line) in [(1, "/skills"), (2, "/skills"), (3, "work")] {
+            type_line(&mut app, line, &mut out);
+            feed(&mut app, received(n, 1));
+            feed(
+                &mut app,
+                taken(n, if n == 3 { "turn" } else { "command" }, 0),
+            );
+        }
+        feed(&mut app, rejected("t1", "not_delivered"));
+        assert!(!text(&app).contains("not run"), "{}", text(&app));
+        assert!(app.live.busy);
+        feed(&mut app, rejected("t3", "not_delivered"));
+        assert!(text(&app).contains("not run (not_delivered): work"));
+        assert!(!app.live.busy);
+    }
+
+    /// #609: a steer that became a prompt and was then refused leaves nothing busy.
+    #[test]
+    fn a_refused_leftover_steer_clears_busy() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+        type_line(&mut app, "/steer left over", &mut out);
+        feed(
+            &mut app,
+            json!({"type": "input_received", "input_seq": 1, "disposition": "steer", "waiting": 0}),
+        );
+        feed(
+            &mut app,
+            json!({"type": "turn_end", "stop_reason": "done", "cost_usd": 0.0}),
+        );
+        feed(
+            &mut app,
+            json!({"type": "input_taken", "input_seq": 1, "source": "steer", "kind": "turn",
+                "waiting": 0}),
+        );
+        assert!(app.live.busy);
+        feed(&mut app, rejected("t1", "not_delivered"));
+        assert!(!app.live.busy);
+        assert_eq!(text(&app).matches("not run (not_delivered)").count(), 1);
+    }
+
+    /// #609: an approval card in a wake turn works as in any turn.
+    #[test]
+    fn approval_card_in_a_wake_turn_works_like_any_other() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = wired();
+        feed(
+            &mut app,
+            json!({"type": "task_start", "task_number": 1, "wake_source": "timer"}),
+        );
+        feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+        feed(&mut app, request("req1", "ls"));
+        settle(&mut app);
+        assert!(text(&app).contains("started by a wake"));
+        press(&mut app, 'y', &mut out);
+        assert!(app.live.pending_approval.is_none());
+        let sent = frames(&out);
+        assert_eq!(sent.last().unwrap().0, FrameKind::ApprovalAnswer);
+        assert_eq!(sent.last().unwrap().1["decision"], json!("allow"));
+        feed(
+            &mut app,
+            json!({"type": "turn_end", "stop_reason": "done", "cost_usd": 0.0}),
+        );
+        assert!(!app.live.busy);
+    }
+
+    /// #609: a steer left over from a wake turn shows the same rows as in a typed turn.
+    #[test]
+    fn leftover_steer_from_a_wake_turn_shows_the_rows_of_a_typed_turn() {
+        let _g = events::display_test_lock();
+        for dropped in [false, true] {
+            let scenario = |wake: bool| -> Vec<String> {
+                let (mut app, mut out) = starting();
+                queue_start(&mut app);
+                app.pending.clear();
+                if wake {
+                    feed(
+                        &mut app,
+                        json!({"type": "task_start", "task_number": 1, "wake_source": "timer"}),
+                    );
+                }
+                feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+                type_line(&mut app, "/steer left over", &mut out);
+                feed(
+                    &mut app,
+                    json!({"type": "input_received", "input_seq": 1, "disposition": "steer",
+                        "waiting": 0}),
+                );
+                feed(
+                    &mut app,
+                    json!({"type": "turn_end", "stop_reason": "done", "cost_usd": 0.0}),
+                );
+                if dropped {
+                    feed(&mut app, rejected("t1", "not_delivered"));
+                } else {
+                    feed(
+                        &mut app,
+                        json!({"type": "input_taken", "input_seq": 1, "source": "steer",
+                            "kind": "turn", "waiting": 0}),
+                    );
+                    feed(&mut app, json!({"type": "turn_start", "turn": 2}));
+                    feed(
+                        &mut app,
+                        json!({"type": "turn_end", "stop_reason": "done", "cost_usd": 0.0}),
+                    );
+                }
+                text(&app)
+                    .lines()
+                    .filter(|l| !l.contains("started by a wake"))
+                    .map(String::from)
+                    .collect()
+            };
+            let typed = scenario(false);
+            let wake = scenario(true);
+            assert_eq!(typed, wake, "dropped={dropped}");
+        }
+    }
+
     #[test]
     fn work_queue_receipts_do_not_echo_a_framed_line_again() {
         let (mut app, mut out) = starting();
@@ -13236,9 +13551,10 @@ mod wire_tests {
                 _ => error_exit_rows(&mut app, &rx).join("\n"),
             };
             assert_eq!(rows.matches("❯ already ran").count(), 1, "{rows}");
-            assert!(!rows
-                .lines()
-                .any(|l| l.contains("not run") && l.contains("already ran")));
+            assert_eq!(
+                rows.matches("not run (not_delivered): already ran").count(),
+                1
+            );
             assert_eq!(
                 rows.matches("not run (not_delivered): refused by chela")
                     .count(),
@@ -14187,6 +14503,8 @@ if read -r input; then printf '%s %s\n' "$mode" "$input" >> "$TUI_TEST_471_DIR/r
         let bin = dir.join("real-error");
         for (prefix, code, why) in [
             ("", "usage", "unrecognised argument: --bad-flag"),
+            ("", "usage", "--proactive-max-wakes requires a value"),
+            ("", "usage", "--unattended needs --proactive"),
             ("", "config", "invalid config"),
             ("", "model", "unknown model"),
             (
@@ -14366,6 +14684,35 @@ exit 2
     }
 
     #[test]
+    fn proactive_channel_refusals_restart_but_unrelated_refusals_do_not() {
+        let reason = "--proactive needs plain --interactive in this version";
+        assert!(refusal_reason(reason), "{reason}");
+        let event = json!({"type": "error", "code": "usage", "fatal": true, "message": reason});
+        assert_eq!(
+            approval_refusal(&event.to_string()).as_deref(),
+            Some(reason)
+        );
+        assert!(startup_refusal_line(&[], &event.to_string()));
+        let end = r#"{"type":"turn_end","stop_reason":"error"}"#;
+        assert!(startup_refusal_line(&[event.to_string()], end));
+        for reason in [
+            "--model requires a value",
+            "--proactive needs plain --interactive or an interactive --approval-channel session",
+            "--proactive needs plain --interactive or a standalone one-shot run",
+            "--proactive cannot use --session-dir, --detach or --attach",
+            "--proactive-max-wakes requires a value",
+            "--unattended needs --proactive",
+            "--proactive-max-wall needs a proactive one-shot run",
+            "--proactive-max-* needs --proactive",
+        ] {
+            assert!(!refusal_reason(reason), "{reason}");
+            let event = json!({"type": "error", "code": "usage", "fatal": true, "message": reason});
+            assert_eq!(approval_refusal(&event.to_string()), None);
+            assert!(!startup_refusal_line(&[], &event.to_string()));
+        }
+    }
+
+    #[test]
     fn approval_switches_and_policy_spelling_choose_startup_mode() {
         let v = |args: &[&str]| args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let off = "--no-answer-approvals";
@@ -14377,12 +14724,27 @@ exit 2
             (&[on, off][..], None),
             (&[off, on][..], Some(false)),
             (&["--replay", "f"][..], None),
-            (&["--proactive"][..], None),
-            (&["--unattended"][..], None),
+            (&["--proactive"][..], default),
+            (&["--proactive", "--unattended"][..], default),
+            (&["--unattended"][..], default),
+            (&["--unattended", "--idle-min", "5"][..], default),
+            (&["--proactive-max-wakes", "5"][..], default),
+            (&["--proactive-max-wakes=5"][..], default),
+            (&["--proactive-raise-limits"][..], default),
+            (&["--run-budget", "10"][..], default),
             (&["--input-format", "stream-json"][..], None),
+            (&["--approval-channel"][..], None),
+            (&["--proactive-max-wall", "5m"][..], None),
             (&["--approval-parent-tools", "bash"][..], None),
+            (&["--approval-parent-tools=bash"][..], None),
             (&["--orchestrate"][..], None),
             (&["--supervise"][..], None),
+            (&["--result", "out"][..], None),
+            (&["--session-dir", "d"][..], None),
+            (&["--detach"][..], None),
+            (&["--attach", "d"][..], None),
+            (&["--from-seq", "2"][..], None),
+            (&["--steal"][..], None),
             (&["--continue", "saved"][..], default),
             (&["--continue"][..], default),
             (&["--policy", "allow-all"][..], default),
