@@ -3,5 +3,5 @@
 # Production deltas against dcb8eb2d, measured with scripts/loc-count.py (tests excluded).
 [budgets]
 chela = 25
-chela-tools = 11
-chela-transport = 17
+chela-tools = 14
+chela-transport = 20

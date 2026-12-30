@@ -1604,7 +1604,7 @@ impl StreamEmitter {
     /// The check is under the writer lock, not under the tap's bounded drop wait.
     pub fn emit_open_progress(&self, event: &Event, closed: &AtomicBool) {
         debug_assert!(matches!(event, Event::ToolProgress { .. }));
-        let _ = self.emit_inner(event, false, Some(closed));
+        self.account_lossy(self.emit_inner(event, false, Some(closed)));
     }
 
     fn emit_inner(
@@ -1854,8 +1854,12 @@ impl StreamEmitter {
     /// stream did not reach the consumer, and the caller must not report success. Check
     /// [`Self::delivery_failed`] before returning a success code.
     pub fn emit_lossy(&self, event: &Event) {
+        self.account_lossy(self.emit(event));
+    }
+
+    fn account_lossy(&self, delivered: io::Result<()>) {
         let strict = self.lock_strict().recorder.is_some();
-        match self.emit(event) {
+        match delivered {
             Err(_) if strict => {}
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
@@ -2265,6 +2269,9 @@ mod tests {
                     emitter.emit_open_progress(event, closed);
                 });
                 waiting.recv().unwrap();
+                // Nothing reports "blocked on the lock", so give the worker time to get there.
+                // Too short a wait can only make this test weaker, never fail it.
+                std::thread::sleep(Duration::from_millis(200));
                 closed.store(true, Ordering::Release);
                 drop(writer);
             });
@@ -3340,6 +3347,17 @@ mod tests {
             emitter.delivery_failed(),
             "an ENOSPC write must be recorded as a delivery failure"
         );
+
+        // Lossy progress keeps the same accounting.
+        let emitter = StreamEmitter::new(Box::new(FullSink), "test-agent");
+        let progress = Event::ToolProgress {
+            id: "call".into(),
+            chunk: "visible".into(),
+        };
+        emitter.emit_open_progress(&progress, &AtomicBool::new(true));
+        assert!(!emitter.delivery_failed(), "a closed call writes nothing");
+        emitter.emit_open_progress(&progress, &AtomicBool::new(false));
+        assert!(emitter.delivery_failed());
     }
 
     #[test]

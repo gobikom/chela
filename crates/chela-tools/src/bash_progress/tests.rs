@@ -192,6 +192,26 @@ fn a_secret_cut_by_the_byte_bound_is_still_masked() {
     }
 }
 
+/// The ingest scrub and the final wire mask know shapes the display rules do not; a chunk
+/// goes through both, and before the byte cut.
+#[test]
+fn shapes_only_the_ingest_scrub_or_the_final_mask_know_are_masked_before_the_cut() {
+    let t0 = Instant::now();
+    for key in [
+        concat!("xox", "c-1234567890-abcdefGHIJKL"),
+        concat!("sq0", "atp-0123456789abcdefABCDEF"),
+    ] {
+        for pad in [0, 990, 999, 1010] {
+            let mut sim = Sim::new(&[]);
+            let line = format!("{} {key}\n", "p".repeat(pad));
+            sim.step(Stream::Out, line.as_bytes(), t0);
+            let chunk = sim.settle().unwrap();
+            assert!(chunk.len() <= MAX_CHUNK_BYTES);
+            assert!(!chunk.contains(&key[..8]), "pad {pad}: {chunk}");
+        }
+    }
+}
+
 #[test]
 fn a_private_key_block_shows_nothing_of_its_body_on_either_stream() {
     let (mut sim, t0) = (Sim::new(&[]), Instant::now());
@@ -604,8 +624,8 @@ fn reads(rng: &mut Lcg, lines: &[(Stream, String)], one_byte: bool) -> Vec<(Stre
     reads
 }
 
-/// The real final: the call's own redaction, the one serialisation, the wire's redaction,
-/// built here from the public pieces and not through `progress_document`.
+/// The real final: the call's own redaction, the one serialisation, the ingest scrub, the
+/// wire's redaction and the final mask, built here from the public pieces and not through `progress_document`.
 fn final_document(r: &SecretRedactor, out: &str, err: &str) -> String {
     let output = BashCommandOutput {
         stdout: r.redact_with_incomplete_guard(out, false),
@@ -625,7 +645,9 @@ fn final_document(r: &SecretRedactor, out: &str, err: &str) -> String {
         sandbox_status: None,
         output_truncated: Some(false),
     };
-    r.redact_for_display_json(&serde_json::to_string_pretty(&output).unwrap())
+    let text = serde_json::to_string_pretty(&output).unwrap();
+    let text = r.redact_for_display_json(&chela_transport::scrub::credential_scrub(&text));
+    chela_transport::scrub::final_mask(&text).into_owned()
 }
 
 fn streams(lines: &[(Stream, String)]) -> (String, String) {

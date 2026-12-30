@@ -1175,8 +1175,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     event per call per second, lossy. `id` is the call's `tool_call` id. A partial trailing line
     is never sent. Progress keeps ordinary redaction even when the final result is withheld.
     At each drain a worker builds the `bash` output document a clean exit would produce from
-    both streams so far, redacts it as the call and the wire do (the one serialisation, the
-    JSON display redaction), and takes the redacted `stdout` and `stderr` strings out of it,
+    both streams so far, masks it as the result is masked (the one serialisation, the
+    ingest credential scrub, the JSON display redaction, the final wire mask), and takes the redacted `stdout` and `stderr` strings out of it,
     so a mask that reads the pretty-printed document (a quote or `key: |` block over several
     lines, a `-----BEGIN` marker with a zero-width char, a key block whose header is on the
     other stream) is applied to the chunk too. It sends only complete lines that sit behind
@@ -1198,6 +1198,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     most 250 ms), and a chunk still queued is dropped. For a live agent bridge call the
     writer also checks for closure under its event lock, so no chunk follows its result or
     the end of its turn, even when a terminal denial leaves no result.
+    Every event shares one ordered writer: a client that stops reading its pipe holds back
+    the result and the end of the turn as well as progress, so it must keep reading.
     For direct calls, clients should still ignore a late chunk for an id that already has
     a `tool_result`. When present, `tool_result` stays the only complete output; the command's timeout, output cap,
     interrupt and process-group kill are the ones it has without the flag. Without the flag
