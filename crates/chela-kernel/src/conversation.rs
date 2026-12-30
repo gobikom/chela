@@ -10268,17 +10268,17 @@ mod tests {
 
         let token = crate::interrupt::CancellationToken::new();
         runtime.with_interrupt_token(token.clone());
-        token.cancel();
-        runtime.set_framed_prompt("continue");
-        assert_eq!(
-            runtime.run_turn("continue").unwrap().ended,
-            TurnEnd::Interrupted
-        );
-        token.reset();
-        assert_eq!(
-            runtime.run_turn("continue").unwrap().ended,
-            TurnEnd::DuplicateSkipped
-        );
+        // An interrupted send is forgotten; an earlier successful one is not.
+        for (text, next) in [
+            ("continue", TurnEnd::DuplicateSkipped),
+            ("only interrupted", TurnEnd::AssistantStopped),
+        ] {
+            token.cancel();
+            runtime.set_framed_prompt(text);
+            assert_eq!(runtime.run_turn(text).unwrap().ended, TurnEnd::Interrupted);
+            token.reset();
+            assert_eq!(runtime.run_turn(text).unwrap().ended, next);
+        }
     }
 
     #[test]
