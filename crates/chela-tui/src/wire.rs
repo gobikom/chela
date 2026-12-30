@@ -255,6 +255,17 @@ pub fn frame_for(text: &str, skills: &[Listed], commands: Option<&[String]>) -> 
         }
         return Ok(json!({"type": "command", "name": name, "args": rest}));
     }
+    if word.is_some() && !starting {
+        let needs = match name {
+            "proactive" => "--proactive",
+            "proposals" => "--proactive --unattended",
+            _ => "",
+        };
+        if !needs.is_empty() {
+            let why = format!("/{name} needs a chat started with {needs}");
+            return Err(Error::other(why));
+        }
+    }
     if word.is_some() && !offered(name, commands) {
         return Err(Error::other(format!("/{name} {NOT_HERE}")));
     }
@@ -332,8 +343,15 @@ mod tests {
                 }
             }
         }
-        for line in ["/", "/ x", "/queue", "/Proactive on", "/proposals"] {
+        for line in ["/", "/ x", "/queue", "/Proactive on"] {
             assert!(frame(line).unwrap_err().ends_with(NOT_HERE), "{line}");
+        }
+        for (line, needs) in [
+            ("/proactive status", "--proactive"),
+            ("/proposals", "--proactive --unattended"),
+        ] {
+            let why = frame(line).unwrap_err();
+            assert!(why.ends_with(&format!("started with {needs}")), "{why}");
         }
         assert!(frame(" /steer ").unwrap_err().contains("needs text"));
         for bad in ["/model", "/model --list", "/model -x"] {
