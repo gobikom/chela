@@ -3,7 +3,7 @@
 # as busy until its turn_end, and shows a taken line that chela did not deliver once with
 # one not run row. Production LOC from scripts/loc-count.py: chela-tui 8080 to 8151.
 # An idle sub-agent that can write files or run a command is a proposal: chela-tools 28620
-# to 28625, cap 28622.
+# to 28633, cap 28622.
 [budgets]
-chela-tools = 3
+chela-tools = 11
 chela-tui = 71

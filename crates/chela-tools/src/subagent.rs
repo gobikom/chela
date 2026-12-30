@@ -1366,6 +1366,21 @@ fn safe_id(text: &str) -> String {
         .collect()
 }
 
+/// Whether an idle session must store a sub-agent with these tools as a proposal. A policy or
+/// `--approval-commands auto` can open a tool without a question, so the approval list alone
+/// does not say it. A new built-in tool counts until someone lists it as harmless; an MCP
+/// tool counts only when the policy asks about it.
+fn write_capable(tools: &BTreeSet<String>, approval: &BTreeSet<String>) -> bool {
+    tools.iter().any(|t| {
+        let harmless = match t.as_str() {
+            "write_file" | "edit_file" => false,
+            "monitor_check" | "agent_list" | "agent_status" => true,
+            t => t.starts_with("mcp__") || crate::COMMAND_FREE_TOOLS.contains(&t),
+        };
+        approval.contains(t) || !harmless
+    })
+}
+
 impl SubagentContext {
     fn decision(&self, id: &str, decision: Decision) -> Result<(), ToolError> {
         self.on_note.as_ref().map_or(Ok(()), |sink| {
@@ -1539,14 +1554,8 @@ impl SubagentContext {
             cap_room: true,
             unattended: !approved && attendance.is_some_and(|a| a.attendance.unattended()),
             write_capable: def.as_ref().is_ok_and(|d| {
-                let approval = self.ceiling.approval_tools();
-                // A policy or `--approval-commands auto` can open these tools for a sub-agent,
-                // but never for an idle session: whoever can use one is write-capable there.
-                allowed_for(d, parent_tools).0.iter().any(|t| {
-                    approval.contains(t)
-                        || chela_policy::is_command_tool(t)
-                        || matches!(t.as_str(), "write_file" | "edit_file")
-                })
+                let tools = allowed_for(d, parent_tools).0;
+                write_capable(&tools, self.ceiling.approval_tools())
             }),
             chosen,
         });
@@ -2138,7 +2147,7 @@ impl SubagentContext {
             self.launch_refusal(per_call).is_some()
                 || chela_providers::process_group::shutting_down()
                 || (!approved
-                    && !tools.is_disjoint(self.ceiling.approval_tools())
+                    && write_capable(&tools, self.ceiling.approval_tools())
                     && self
                         .attendance
                         .as_ref()
@@ -7568,7 +7577,12 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
         for (tool, proposed) in [
             ("write_file", true),
             ("edit_file", true),
+            ("agent_send", true),
+            ("monitor_stop", true),
+            ("a_new_tool", true),
             ("read_file", false),
+            ("agent_list", false),
+            ("mcp__srv__look", false),
         ] {
             let f = Fixture::new("write-proposal", &writes("ran"));
             let (mut ctx, budget, _) = budgeted(&f, with_spawns(1));
@@ -7586,6 +7600,37 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
             assert_eq!(probe.rows.lock().unwrap().len(), usize::from(proposed));
             assert_eq!(budget.spent().spawns == 0, proposed, "{tool}");
         }
+    }
+
+    /// The person leaves between the gate and the start of the sub-agent.
+    #[test]
+    fn a_child_that_can_write_does_not_start_when_the_session_goes_idle_at_the_spawn() {
+        isolated(
+            "a_child_that_can_write_does_not_start_when_the_session_goes_idle_at_the_spawn",
+            || {
+                for (tool, starts) in [("write_file", false), ("bash", false), ("read_file", true)]
+                {
+                    let f = Fixture::new("idle-at-spawn", &writes("ran"));
+                    let (mut ctx, _, _) = budgeted(&f, with_spawns(1));
+                    let probe = proposal_probe(&mut ctx, false);
+                    Arc::get_mut(&mut ctx).unwrap().ceiling = fixture_ceiling(&f.dir, |c| {
+                        c.tools = [tool.to_string()].into();
+                        c.approval_tools = BTreeSet::new();
+                    });
+                    let idle = probe.clone();
+                    chela_policy::process_registry::set_seam_for_tests(Some(Box::new(
+                        move |point| {
+                            if point == "subagent-before-gate" {
+                                idle.idle.store(true, Ordering::SeqCst);
+                            }
+                        },
+                    )));
+                    let out = ctx.dispatch("p", &write_call(false));
+                    chela_policy::process_registry::set_seam_for_tests(None);
+                    assert_eq!(out.is_ok(), starts, "{tool}: {out:?}");
+                }
+            },
+        );
     }
 
     #[test]
