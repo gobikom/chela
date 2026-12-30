@@ -184,11 +184,9 @@ impl Input {
         if !extra {
             self.cursor = if end { rows[row].end } else { rows[row].start };
             self.row_end = end && !rows[row].is_empty();
-            // There is no cursor cell between a full row and its soft wrap.
+            // A full row before another row has no cell after its last cluster.
             if self.row_end
-                && rows
-                    .get(row + 1)
-                    .is_some_and(|next| next.start == self.cursor)
+                && row + 1 < rows.len()
                 && wrap::input_columns(&self.text[rows[row].clone()], width) == width
             {
                 self.left();
@@ -355,6 +353,17 @@ mod tests {
         i.vertical(4, true, &history);
         i.row_edge(4, true);
         assert_eq!(i.wrapped(4), (vec!["abcd", "efgh"], 0, 3));
+    }
+
+    #[test]
+    fn display_715_end_on_a_full_row_before_newline() {
+        let mut i = Input::default();
+        for row in ["abcd", "abc\t"] {
+            i.set(&format!("{row}\nxy"));
+            i.vertical(4, true, &History::default());
+            i.row_edge(4, true);
+            assert_eq!(i.wrapped(4), (vec![row, "xy"], 0, 3));
+        }
     }
 
     #[test]

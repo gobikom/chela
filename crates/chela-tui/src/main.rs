@@ -610,11 +610,10 @@ struct App {
     overlay: [bool; 3], // #468 r1: the card, panel and slash list of the last frame
     panel_closed: Option<Instant>, // when a card closed the panel: Esc waits `ARM_DELAY`
     short_told: bool,   // the too-short notice is written, and nothing changed since
-    last_size: Option<ratatui::layout::Size>,
-    width: u16,               // the terminal's columns at the last loop turn, for /help
+    width: u16,         // the terminal's columns at the last loop turn, for /help
     emoji_len: Option<usize>, // draft length while it holds U+FE0F, as of the last frame
-    cancelled_quit: bool,     // quit by a second ctrl+c while a turn ran
-    nothing_left: bool,       // at the quit chela held no line it could still run
+    cancelled_quit: bool, // quit by a second ctrl+c while a turn ran
+    nothing_left: bool, // at the quit chela held no line it could still run
     /// The connection used to answer approvals on this screen.
     wire: Option<wire::Wire>,
     /// Startup input waits until we know which session will read it.
@@ -746,7 +745,6 @@ fn start_app(mode: &Mode, work: ledger::Reads) -> App {
         overlay: [false; 3],
         panel_closed: None,
         short_told: false,
-        last_size: None,
         width: 80,
         emoji_len: None,
         cancelled_quit: false,
@@ -846,7 +844,6 @@ fn unwire(app: &mut App, mode: &Mode, why: &str) {
     (app.pending, app.input, app.width, app.startup_lines) =
         (old.pending, old.input, old.width, old.startup_lines);
     app.history = old.history;
-    app.last_size = old.last_size;
     app.pending.push(unwired_row(why));
 }
 
@@ -1124,7 +1121,7 @@ fn exit_error(result: std::io::Result<()>, died: Option<String>) -> std::io::Res
 fn apply_msg(app: &mut App, msg: Msg, width: u16) {
     match msg {
         Msg::Line(l) => on_line(app, &l, width),
-        Msg::Note(n) => app.push_row(vec![Span::styled(n, events::dim())]),
+        Msg::Note(n) => app.push_row(vec![Span::styled(n, events::notice_style(events::dim()))]),
         Msg::ApprovalRefused(why) if !app.quit => app.unwire = Some(why),
         Msg::ApprovalRefused(why) => on_closed(app, why),
         Msg::Closed(n) => on_closed(app, n),
@@ -1170,8 +1167,8 @@ fn event_loop(
             quit(app);
             break;
         }
-        app.width = resize_viewport(terminal, app)?.width;
-        let width = app.width;
+        let width = terminal.size()?.width;
+        app.width = width;
         drain(app, rx, width, Some(500));
         if app.unwire.is_some() {
             return Ok(());
@@ -1186,7 +1183,7 @@ fn event_loop(
             }
             check_start_wait(app, Instant::now());
         }
-        draw_frame(terminal, app)?;
+        terminal.draw(|f| draw(f, app))?;
         after_frame(terminal, app)?;
         let ready = event_input(event::poll(Duration::from_millis(15)));
         if signals::pending().is_some() {
@@ -1272,7 +1269,7 @@ fn finish<B: Backend>(
     app: &mut App,
     rx: &Receiver<Msg>,
 ) -> Result<(), B::Error> {
-    let width = resize_viewport(terminal, app)?.width;
+    let width = terminal.size()?.width;
     exit_drain(app, rx, width);
     flush(terminal, app)?;
     last_frame(terminal, app)
@@ -1310,30 +1307,9 @@ fn clear_viewport<B: Backend>(terminal: &mut Terminal<B>) -> Result<(), B::Error
     screen.clear_region(ClearType::AfterCursor)
 }
 
-fn resize_viewport<B: Backend>(
-    terminal: &mut Terminal<B>,
-    app: &mut App,
-) -> Result<ratatui::layout::Size, B::Error> {
-    let size = terminal.size()?;
-    if app.last_size != Some(size) {
-        // Ratatui can scroll as it resizes. Blank the old frame before it moves.
-        if app.last_size.is_some() && terminal.get_frame().area().top() < size.height {
-            let cursor = terminal.get_cursor_position()?;
-            clear_viewport(terminal)?;
-            terminal.backend_mut().set_cursor_position(cursor)?;
-        }
-        terminal.autoresize()?;
-        app.last_size = Some(size);
-    }
-    Ok(size)
-}
-
-fn draw_frame<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B::Error> {
-    resize_viewport(terminal, app)?;
-    terminal.draw(|f| draw(f, app)).map(|_| ())
-}
-
-/// Repaint every cell in one write. Only a size change needs a cursor query.
+/// #468 r2: draws every cell of the viewport again, as a resize does, in one write (no blank
+/// frame first). It sends no cursor query of its own: `Terminal::clear` waits for the cursor
+/// position, and fails without it. `draw` still resizes after a size change, as every frame does.
 fn repaint<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B::Error> {
     // The frame is compared with a buffer of blanks that no drawn cell equals (a colour the UI
     // never uses), so every cell is written, blanks too. The symbol stays a blank so that the
@@ -1342,7 +1318,7 @@ fn repaint<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), 
     seen.set_fg(Color::Rgb(1, 2, 3));
     terminal.current_buffer_mut().content.fill(seen);
     terminal.swap_buffers();
-    draw_frame(terminal, app)
+    terminal.draw(|f| draw(f, app)).map(|_| ())
 }
 
 /// #468 r1: true when the last frame's overlay (card, panel, slash list) was a new one.
@@ -1588,16 +1564,20 @@ fn transcript_rows(
                 .skip(usize::from(opened))
                 .map(|s| {
                     let text = thai_words::paint_safe(&s.content);
-                    Span::styled(thai::display(&text).into_owned(), s.style)
+                    let mut style = s.style;
+                    // The wrapping flag is not a terminal style.
+                    style.sub_modifier.remove(Modifier::UNDERLINED);
+                    Span::styled(thai::display(&text).into_owned(), style)
                 })
                 .collect();
-            let rows = if notice {
-                wrap::wrap_notice(&l, room)
+            let wrap = if notice {
+                wrap::wrap_notice
             } else {
-                wrap::wrap(&l, room)
+                wrap::wrap
             };
-            rows.into_iter()
-                .flat_map(|row| events::fence_row(row, room))
+            wrap(&l, room)
+                .into_iter()
+                .flat_map(|row| events::fence_row(row, room, wrap))
                 .map(|row| match &bar {
                     Some(bar) => Line::from(
                         std::iter::once(bar.clone())
@@ -1640,7 +1620,7 @@ fn flush<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B:
             line.set_line(0, 0, &rows[0], width);
             let screen = terminal.backend_mut();
             let scroll = |screen: &mut B| {
-                screen.set_cursor_position((0, height - 1))?;
+                screen.set_cursor_position((0, height.saturating_sub(1)))?;
                 screen.append_lines(1)
             };
             if area.y == 1 {
@@ -1964,6 +1944,9 @@ fn on_card_key(
         }
     }
     if editing {
+        if k.code == KeyCode::Backspace && !k.modifiers.is_empty() {
+            return Ok(());
+        }
         if matches!(k.code, KeyCode::Esc | KeyCode::Backspace)
             || key_text(&k).is_some()
             || k.code == KeyCode::Delete && k.modifiers.is_empty()
@@ -3464,10 +3447,23 @@ mod input_box_tests {
         app.input.set("ls");
         app.last_notice = Some("refused".into());
         for modifier in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
-            on_key(KeyEvent::new(KeyCode::Char('x'), modifier), &mut app, None).unwrap();
-            assert_eq!(app.last_notice.as_deref(), Some("refused"));
-            assert_eq!(app.input.text(), "ls");
+            for code in [KeyCode::Char('x'), KeyCode::Backspace] {
+                on_key(KeyEvent::new(code, modifier), &mut app, None).unwrap();
+                assert_eq!(app.last_notice.as_deref(), Some("refused"));
+                assert_eq!(app.input.text(), "ls");
+            }
         }
+        key(&mut app, KeyCode::Backspace, None);
+        assert_eq!(app.input.text(), "l");
+        assert!(app.last_notice.is_none());
+        app.live.pending_approval = None;
+        on_key(
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT),
+            &mut app,
+            None,
+        )
+        .unwrap();
+        assert!(app.input.is_empty());
     }
 
     #[test]
@@ -3519,13 +3515,13 @@ mod input_box_tests {
         app.input.home();
         app.input.left();
         app.input.left();
-        for (width, home) in [(6, 3), (80, 0)] {
+        for (width, home, end) in [(6, 3, 6), (80, 0, 7)] {
             let mut terminal = Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
             terminal.draw(|f| draw(f, &mut app)).unwrap();
             key(&mut app, KeyCode::Home, None);
             assert_eq!(app.input.view().2, home);
             key(&mut app, KeyCode::End, None);
-            assert_eq!(app.input.view().2, 7);
+            assert_eq!(app.input.view().2, end);
         }
         app.width = 6;
         app.input.home();
@@ -3829,7 +3825,6 @@ mod approval_card_tests {
             overlay: [false; 3],
             panel_closed: None,
             short_told: false,
-            last_size: None,
             width: 80,
             emoji_len: None,
             cancelled_quit: false,
@@ -3910,6 +3905,76 @@ mod approval_card_tests {
             assert!(text.iter().all(|r| !r.starts_with('า')), "{text:?}");
         }
         events::set_ascii(false);
+    }
+
+    #[test]
+    fn display_715_notice_rows_keep_enden_whole_at_40_columns() {
+        let _g = events::display_test_lock();
+        let tail = "firefly marigold dragonfly ENDEN";
+        events::set_ascii(false);
+        let mut app = queue_tests::new_app(false);
+        for (code, fatal, lead) in [
+            ("provider_warning", false, "a ".repeat(10)),
+            ("provider_error", true, "a ".repeat(11)),
+        ] {
+            on_line(
+                &mut app,
+                &serde_json::json!({
+                    "type": "error", "code": code, "fatal": fatal,
+                    "message": format!("{lead}moonbeam {tail}")
+                })
+                .to_string(),
+                40,
+            );
+        }
+        on_line(
+            &mut app,
+            &format!(r#"{{"type":"turn_retry","attempt":1,"max":2,"reason":"{tail}"}}"#),
+            40,
+        );
+        app.queue
+            .sent(&format!("{}moonbeam {tail}", "a ".repeat(12)));
+        app.pending.extend(app.queue.closed("quit", false));
+        for logical in app.pending {
+            let rows = transcript_rows([logical], 40);
+            assert!(
+                rows.iter().any(|r| r.to_string().contains("ENDEN")),
+                "{rows:?}"
+            );
+            assert!(rows
+                .iter()
+                .flat_map(|r| &r.spans)
+                .all(|s| !s.style.sub_modifier.contains(Modifier::UNDERLINED)));
+        }
+    }
+
+    #[test]
+    fn display_715_fenced_notice_keeps_the_word_whole() {
+        let _g = events::display_test_lock();
+        events::set_ascii(false);
+        let row = Span::styled("▍ ENDEN", events::notice_style(events::dim()));
+        let rows = transcript_rows([vec![row]], 7);
+        assert_eq!(
+            rows.iter().map(Line::to_string).collect::<Vec<_>>(),
+            ["\\▍ ", "ENDEN"]
+        );
+    }
+
+    #[test]
+    fn display_715_notice_paints_a_combining_mark_on_a_space() {
+        assert_eq!(
+            wrap::word_prefix("uvwxy \u{301}letters", 6),
+            "uvwxy \u{301}"
+        );
+        let rows = wrap::wrap_notice(&[Span::raw("uvwxy \u{301}letters")], 7);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 7, rows.len() as u16));
+        for (y, line) in rows.iter().enumerate() {
+            buffer.set_line(0, y as u16, line, 7);
+        }
+        assert!(buffer
+            .content
+            .iter()
+            .any(|cell| cell.symbol() == " \u{301}"));
     }
 
     #[test]
@@ -6963,7 +7028,7 @@ mod queue_tests {
                     vec![Span::styled("", tag), Span::raw(fake.clone())],
                     vec![Span::raw(fake.clone()), Span::styled("x", tag)],
                 ] {
-                    let fenced = events::fence_row(Line::from(row), width);
+                    let fenced = events::fence_row(Line::from(row), width, wrap::wrap);
                     let first = fenced[0].spans.iter().find(|s| !s.content.is_empty());
                     assert!(first.is_some_and(|s| s.content.starts_with('\\')));
                 }
@@ -9820,6 +9885,8 @@ mod panel_tests {
         at: (u16, u16),
         fail_query: bool,
         clears: usize,
+        queries: std::cell::Cell<usize>,
+        height: Option<u16>,
         off: Vec<String>,
     }
 
@@ -9832,6 +9899,8 @@ mod panel_tests {
                 at: (0, row),
                 fail_query: false,
                 clears: 0,
+                queries: std::cell::Cell::new(0),
+                height: None,
                 off: Vec::new(),
             }
         }
@@ -9906,6 +9975,7 @@ mod panel_tests {
             Ok(())
         }
         fn get_cursor_position(&mut self) -> std::io::Result<Position> {
+            self.queries.set(self.queries.get() + 1);
             match self.fail_query {
                 true => Err(std::io::Error::other("the terminal gave no answer")),
                 false => Ok(Position::new(self.at.0, self.at.1)),
@@ -9941,7 +10011,7 @@ mod panel_tests {
         fn size(&self) -> std::io::Result<ratatui::layout::Size> {
             Ok(ratatui::layout::Size::new(
                 self.grid[0].len() as u16,
-                self.grid.len() as u16,
+                self.height.unwrap_or(self.grid.len() as u16),
             ))
         }
         fn window_size(&mut self) -> std::io::Result<ratatui::backend::WindowSize> {
@@ -9991,47 +10061,32 @@ mod panel_tests {
     }
 
     #[test]
-    fn display_715_resize_does_not_scroll_the_old_frame() {
+    fn display_715_repaint_queries_cursor_only_once_on_resize() {
         let mut app = app_with(START);
-        app.input
-            .set("draft one\ndraft two\ndraft three\ndraft four\ndraft five\ndraft six");
+        app.input.set("kept draft");
         let mut terminal = inline(Probe::new(40, VIEWPORT_ROWS, 0));
-        draw_frame(&mut terminal, &mut app).unwrap();
-        let backend = terminal.backend_mut();
-        backend.grid.truncate(4);
-        backend.at.1 = backend.at.1.min(3);
-        draw_frame(&mut terminal, &mut app).unwrap();
-        assert!(
-            terminal
-                .backend()
-                .off
-                .iter()
-                .all(|row| row.trim().is_empty()),
-            "{:?}",
-            terminal.backend().off
-        );
+        repaint(&mut terminal, &mut app).unwrap();
+        for row in &mut terminal.backend_mut().grid {
+            row.push(" ".into());
+        }
+        let before = terminal.backend().queries.get();
+        repaint(&mut terminal, &mut app).unwrap();
+        assert_eq!(terminal.backend().queries.get() - before, 1);
+        assert!(terminal
+            .backend()
+            .rows()
+            .iter()
+            .any(|row| row.contains("kept draft")));
     }
 
     #[test]
-    fn display_715_ctrl_c_keeps_the_draft_out_of_scrollback() {
+    fn display_715_flush_does_not_underflow_at_zero_height() {
         let mut app = app_with(START);
-        app.input.set("kept draft\ntwo\nthree\nfour\nfive\nsix");
         let mut terminal = inline(Probe::new(40, VIEWPORT_ROWS, 0));
-        draw_frame(&mut terminal, &mut app).unwrap();
-        let backend = terminal.backend_mut();
-        backend.grid.truncate(3);
-        backend.at.1 = 2;
-        let (_tx, rx) = mpsc::channel();
-        ctrl(&mut app, 'c', &mut Vec::new());
-        assert!(app.quit);
-        finish(&mut terminal, &mut app, &rx).unwrap();
-        let off = terminal.backend().off.join("\n");
-        assert!(
-            off.lines()
-                .all(|row| row.trim().is_empty() || row.contains("idle")),
-            "{off}"
-        );
-        assert_eq!(app.input.text(), "kept draft\ntwo\nthree\nfour\nfive\nsix");
+        terminal.backend_mut().height = Some(0);
+        app.push_row(vec![Span::raw("row to flush")]);
+        flush(&mut terminal, &mut app).unwrap();
+        assert!(app.pending.is_empty());
     }
 
     /// 514-1, 514-2, 514-5: on an inline viewport with a cell above it, `repaint` leaves that

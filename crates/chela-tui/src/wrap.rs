@@ -87,6 +87,21 @@ pub fn wrap_notice(spans: &[Span<'static>], width: u16) -> Vec<Line<'static>> {
     wrap_spans(spans, width, true)
 }
 
+// A space with marks is still a separator, but the marks must travel with it.
+fn notice_words(text: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    let mut start = 0;
+    for (at, cluster) in text.grapheme_indices(true) {
+        if cluster.starts_with(' ') || cluster == "\n" {
+            words.extend((start < at).then(|| &text[start..at]));
+            words.push(cluster);
+            start = at + cluster.len();
+        }
+    }
+    words.extend((start < text.len()).then(|| &text[start..]));
+    words
+}
+
 fn wrap_spans(spans: &[Span<'static>], width: u16, words: bool) -> Vec<Line<'static>> {
     let width = width.max(2) as usize;
     let mut rows: Vec<Line<'static>> = Vec::new();
@@ -95,18 +110,9 @@ fn wrap_spans(spans: &[Span<'static>], width: u16, words: bool) -> Vec<Line<'sta
     for span in spans {
         let mut chunk = String::new();
         let units = if words {
-            span.content
-                .split_inclusive([' ', '\n'])
-                .flat_map(|part| {
-                    let (word, sep) = match part.strip_suffix([' ', '\n']) {
-                        Some(word) => (word, &part[word.len()..]),
-                        None => (part, ""),
-                    };
-                    [word, sep]
-                        .into_iter()
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                })
+            notice_words(&span.content)
+                .into_iter()
+                .map(str::to_owned)
                 .collect()
         } else {
             thai_words::segment(&span.content)
@@ -187,9 +193,9 @@ pub fn wrap_words(text: &str, width: usize, hang: usize) -> Vec<String> {
 /// The first row of progress text, without splitting a word that fits on its own.
 pub fn word_prefix(text: &str, width: usize) -> &str {
     let (mut used, mut end) = (0, 0);
-    for part in text.split_inclusive(' ') {
-        let word = part.trim_end_matches(' ');
-        if used + crate::cells(word) > width {
+    for word in notice_words(text) {
+        let next = used + crate::cells(word);
+        if next > width {
             if end == 0 {
                 for unit in thai_words::units(word) {
                     used += crate::cells(unit);
@@ -201,14 +207,8 @@ pub fn word_prefix(text: &str, width: usize) -> &str {
             }
             return text[..end].trim_end_matches(' ');
         }
-        let gap = usize::from(part.ends_with(' '));
-        used += crate::cells(word);
-        end += part.len() - gap;
-        if used + gap > width {
-            return text[..end].trim_end_matches(' ');
-        }
-        used += gap;
-        end += gap;
+        used = next;
+        end += word.len();
     }
     text
 }
