@@ -22,7 +22,9 @@ is still unresolved. If a signal ends the framed session, it keeps exit 0 and re
 
 With `--proactive`, background work, timers and mail can start a turn while the chat is
 idle and its goal is active. Your queued input goes first. A wake is a prompt, not a command,
-and `/retry` never retries it. Use `/proactive status`, `/proactive pause 5m` or
+and `/retry` never retries it or replaces a typed retry target with it. If the last failure
+was a wake and there is nothing else to retry, `/retry` says the wake cannot be retried.
+Use `/proactive status`, `/proactive pause 5m` or
 `/proactive off` to control wakes. A hard STOP stays in force after the file is removed;
 use `/proactive resume` to release it. If a STOP file is present at startup, wakes are
 never armed in that session, even after `/proactive resume`.
@@ -37,6 +39,11 @@ is refused, nothing runs, and that proposal is used up. This holds in both the p
 framed chat.
 
 ## Commands
+
+`/retry` can resume a failed task even if an earlier run of the same task goal was already
+retried. In a framed chat, two separately sent idle steers with the same text each run as a
+prompt (agent mail still uses body deduplication). Delivering the same frame ID again does
+not run it again.
 
 `/changes` lists the files written by each turn, newest first. `/undo [N] [path ...]`
 undoes those changes; `/redo [N] [path ...]` reapplies them. Omit `N` to undo the

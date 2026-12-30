@@ -220,7 +220,7 @@ The chat's sandbox default applies to in-process batches without a recorded leve
 refused regardless of `--sandbox`, because external workers cannot be confined. Run
 `chela orchestrate` from a shell instead.
 Commands in a batch using the chat default run inside the sandbox without asking, even when credentials are present.
-A batch follows the hooks that `config.json` holds when the batch starts, not those the session read at its own start. If the hooks change while the batch runs, each later task fails with `hooks_changed` and runs nothing: put the hooks back or keep the new ones, then use `chela tasks retry` and start the batch again.
+A batch follows the hooks that `config.json` holds when the batch starts, not those the session read at its own start. If the hooks change while the batch runs, each later task fails with `hooks_changed` and runs nothing. The task's failure message tells you to put the hooks back or keep the new ones, then use `chela tasks retry` and start the batch again.
 The workers of a batch that `/orchestrate` starts run their commands **without asking through the
 approvals of this session**, also when the session itself asks before every command. The one
 exception is an irreversible command such as `git push`: it is refused, and the job waits for

@@ -244,6 +244,7 @@ pub(crate) struct Retry {
     resend: Option<Payload>,
     /// The last prompt was refused for its skill or an attachment, and never ran.
     pub(crate) refused: bool,
+    pub(crate) last_failure_was_wake: bool,
 }
 
 impl Retry {
@@ -258,6 +259,9 @@ impl Retry {
         self.refused = false;
         if matches!(result, Ok(s) if s.ended == TurnEnd::DuplicateSkipped) {
             return;
+        }
+        if result.is_err() || matches!(result, Ok(s) if s.ended == TurnEnd::Interrupted) {
+            self.last_failure_was_wake = false;
         }
         let outcome = match result {
             Err(error) if error.is_transient() => return,
@@ -284,7 +288,10 @@ impl Retry {
         if let Some(payload) = &self.resend {
             return Ok((payload.clone(), None));
         }
-        let (outcome, state) = self.failed.clone().ok_or(NOTHING_TO_RETRY)?;
+        let (outcome, state) = self
+            .failed
+            .clone()
+            .ok_or_else(|| nothing_to_retry(self.last_failure_was_wake))?;
         let text = resume_prompt(outcome, &state).into();
         Ok((
             Payload::from_iter([("text".to_string(), text)]),
@@ -293,7 +300,13 @@ impl Retry {
     }
 }
 
-pub(crate) const NOTHING_TO_RETRY: &str = "no retryable failed task found — nothing to retry";
+pub(crate) fn nothing_to_retry(wake: bool) -> &'static str {
+    if wake {
+        "The last failed turn was a wake, which cannot be retried."
+    } else {
+        "no retryable failed task found — nothing to retry"
+    }
+}
 
 /// The `command_reply` code of a `/goal` answer.
 pub(crate) fn goal_code<C: ApiClient, T: ToolExecutor + SkillPreparer>(
@@ -491,6 +504,7 @@ mod tests {
                 failed: Some((TaskOutcome::Failed, TaskState::new("previous"))),
                 resend: Some(Payload::new()),
                 refused: true,
+                last_failure_was_wake: false,
             };
             let skipped = Ok(TurnSummary {
                 ended: TurnEnd::DuplicateSkipped,

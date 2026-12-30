@@ -1,0 +1,9 @@
+# Refs chela#715: the reason of a failed sub-agent, /retry after a wake, a goal and an idle steer sent twice.
+# Production LOC from scripts/loc-count.py: chela 32621 to 32684, chela-kernel 23775 to 23789,
+# chela-tools 30188 to 30205, chela-transport 12937 to 12939, chela-tui 9269 to 9285.
+[budgets]
+chela = 63
+chela-kernel = 14
+chela-tools = 17
+chela-transport = 2
+chela-tui = 16

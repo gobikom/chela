@@ -6799,11 +6799,26 @@ fn subagent_event_sink(
                 duration_secs,
                 cost_usd,
                 child_log,
+                reason,
             } => Event::SubagentEnd {
                 call_id: wire_id(&redactor, &call_id),
                 status: status.to_string(),
                 duration_secs,
                 cost_usd,
+                reason: reason.filter(|_| status != "ok").map(|text| {
+                    let text = match child_log.as_deref() {
+                        Some(path) => text.replace(path, "[child log]"),
+                        None => text,
+                    };
+                    redactor
+                        .redact_for_display(&text)
+                        .split(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'])
+                        .next()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(200)
+                        .collect()
+                }),
                 child_log: child_log.map(|log| redactor.redact_for_display(&log)),
             },
         };
@@ -10395,6 +10410,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // chela#1013: the `input_seq` of the first steer in `pending_prompt`.
     let mut pending_seq: u64 = 0;
     let mut credits_retry_prompt: Option<String> = None;
+    let mut wake_tasks = Vec::new();
+    let mut last_failure_was_wake = false;
     let mut final_code = ExitCode::Clean;
     // chela#827 PR-A review (round 3): structured counterpart to the
     // eprintln below, so a stream-json consumer can tell a dead signal
@@ -10676,7 +10693,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 // archive with task_state None (set_task_goal never ran) and
                 // .last() found only the husk, blocking the recovery flow.
                 // Clone needed data up front to avoid borrow conflict.
-                match select_retry_task(runtime.completed_tasks()) {
+                match select_retry_task_where(runtime.completed_tasks(), |n| {
+                    !wake_tasks.contains(&n)
+                }) {
                     Some((outcome, state)) => {
                         let prompt = conversation_commands::resume_prompt(outcome, &state);
                         retry_state = Some(state);
@@ -10687,12 +10706,17 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         // silent no-ops in stream-json mode, exactly where the
                         // auth-failure `/model` + `/retry` hint sends drivers. Emit the
                         // event and keep an stderr fallback for both modes.
-                        let message = conversation_commands::NOTHING_TO_RETRY;
+                        let message =
+                            conversation_commands::nothing_to_retry(last_failure_was_wake);
                         emitter.emit_lossy(&retry_failed(message));
                         if let Some(ref renderer) = text_renderer {
                             lock_renderer(renderer).render_error(
                                 "retry",
-                                "No retryable failed task found. Nothing to retry.",
+                                if last_failure_was_wake {
+                                    message
+                                } else {
+                                    "No retryable failed task found. Nothing to retry."
+                                },
                                 true,
                             );
                         } else {
@@ -10895,7 +10919,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // pasted lines surface as `chela: queued` acks instead of raw bytes
         // interleaved with the turn's output.
         // A new turn supersedes the last billing-blocked prompt.
-        credits_retry_prompt = None;
+        let wake = wake_source.is_some();
+        if !wake {
+            credits_retry_prompt = None;
+        }
         let busy_echo = plain_input::BusyEcho::begin();
         // chela#836: known race, shared with Ctrl-C and deliberately not
         // "fixed" — any STOP read by the reader thread before
@@ -10933,7 +10960,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             prompt: task_prompt,
             prompt_truncated: task_prompt_truncated,
             model: Some(model_for_pricing.clone()),
-            wake_source: wake_source.take(),
+            wake_source,
         });
         // chela#839: steers are accepted until the post-turn close.
         steering_inbox.open();
@@ -11198,6 +11225,12 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     break;
                 }
                 if let Some(outcome_for_archive) = task_outcome {
+                    if wake {
+                        wake_tasks.push(task_number);
+                    }
+                    if is_retryable_outcome(outcome_for_archive) {
+                        last_failure_was_wake = wake;
+                    }
                     // Task completed (Done/DoneFailed/ContextExhausted, or a delegation
                     // whose callback went out) — close the lifecycle pair (chela#280).
                     let reason = if summary.ended == TurnEnd::AssistantStopped {
@@ -11243,6 +11276,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 // AssistantStopped: continue the loop with the same conversation.
             }
             Err(error) => {
+                last_failure_was_wake = wake;
                 let (code, error_code) = exit_outcome_for_turn_error(&error);
                 // chela#378: a TRANSIENT error is not a task boundary. The
                 // wire failed mid-turn; run_turn already rolled its partial
@@ -11340,6 +11374,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     });
                     tasks_completed += 1;
                     send_pending_delegation_callback(&mut runtime, &Err(error), false);
+                    if wake {
+                        wake_tasks.push(task_number);
+                    }
                     runtime.archive_completed_task(TaskOutcome::AuthExpired);
                     if let Some(ref renderer) = text_renderer {
                         let completed = runtime
@@ -11363,7 +11400,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     }
                     continue;
                 }
-                if error.is_credits_exhausted() && runtime.task_state().is_none() {
+                if !wake && error.is_credits_exhausted() && runtime.task_state().is_none() {
                     // Billing rejected the turn before it saved any task state.
                     credits_retry_prompt = Some(prompt);
                 }
@@ -11419,6 +11456,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 // chela#382 L2: archive the failed task (callback before archive
                 // takes task_state/delegation_info — same ordering as success path).
                 send_pending_delegation_callback(&mut runtime, &Err(error), false);
+                if wake {
+                    wake_tasks.push(task_number);
+                }
                 runtime.archive_completed_task(error_outcome);
                 if let Some(ref renderer) = text_renderer {
                     let completed = runtime
@@ -11574,10 +11614,21 @@ fn is_retryable_outcome(outcome: TaskOutcome) -> bool {
     !matches!(outcome, TaskOutcome::Done | TaskOutcome::PolicyDenied)
 }
 
+#[cfg(test)]
 fn select_retry_task(
     completed: &[chela_kernel::conversation::CompletedTask],
 ) -> Option<(TaskOutcome, TaskState)> {
-    let ended = completed.iter().map(|t| (t.outcome, t.task_state.as_ref()));
+    select_retry_task_where(completed, |_| true)
+}
+
+fn select_retry_task_where(
+    completed: &[chela_kernel::conversation::CompletedTask],
+    include: impl Fn(u32) -> bool,
+) -> Option<(TaskOutcome, TaskState)> {
+    let ended = completed
+        .iter()
+        .filter(|t| include(t.task_number))
+        .map(|t| (t.outcome, t.task_state.as_ref()));
     conversation_commands::last_retryable(ended)
 }
 
@@ -18663,6 +18714,7 @@ mod tests {
             duration_secs: 0.1,
             cost_usd: None,
             child_log: None,
+            reason: None,
         })
         .unwrap();
         let events: Vec<serde_json::Value> = recorder.events().collect();
@@ -18729,8 +18781,30 @@ mod tests {
             duration_secs: 0.1,
             cost_usd: None,
             child_log: Some(known.clone()),
+            reason: Some("not shown on success".into()),
         })
         .unwrap();
+        sink(SubagentNote::End {
+            call_id: "c2".into(),
+            status: "error",
+            duration_secs: 0.1,
+            cost_usd: None,
+            child_log: Some("/private/child.log".into()),
+            reason: Some(format!(
+                "failure {known} /private/child.log {}\nnot sent",
+                "é".repeat(210)
+            )),
+        })
+        .unwrap();
+        let events: Vec<_> = recorder.events().collect();
+        assert!(events[1].get("reason").is_none());
+        let reason = events[2]["reason"].as_str().unwrap();
+        assert!(
+            reason.starts_with("failure [REDACTED:VK] [child log]"),
+            "{reason}"
+        );
+        assert_eq!(reason.chars().count(), 200);
+        assert!(!reason.contains('\n'));
         let wire = recorder
             .events()
             .map(|e| e.to_string())

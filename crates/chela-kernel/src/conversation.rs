@@ -3591,7 +3591,7 @@ pub struct ConversationRuntime<C, T> {
     retry_backoff_base_secs: f64,
     /// chela#517 A3: time-windowed seen-set for user-input content hashes.
     /// Bounded ring (100) — see `INPUT_DEDUP_WINDOW_SECS` for the window.
-    seen_user_inputs: std::collections::VecDeque<(u64, Arc<Instant>)>,
+    seen_user_inputs: std::collections::VecDeque<(u64, Arc<Instant>, Option<String>)>,
     pending_retry: Option<(Option<TaskState>, bool)>,
     pending_framed_send: bool,
     /// chela#651 P1d-2: notes taken this turn; notes a failed attempt took (taken again).
@@ -5397,6 +5397,10 @@ where
             // marks into the new one.
             if tool_name == SET_TASK_GOAL_TOOL {
                 self.last_report_step = None;
+                // A newly set goal can fail independently of a previous run of the same goal.
+                let goal = self.task_state.as_ref().map(|state| &state.goal);
+                self.seen_user_inputs
+                    .retain(|(_, _, retried)| retried.is_none() || retried.as_ref() != goal);
             }
             self.sync_task_state_to_session();
             self.notify_task_state();
@@ -7072,7 +7076,8 @@ where
         let now = Arc::new(Instant::now());
         for (i, seed) in seeds.into_iter().enumerate() {
             if !seeds[..i].contains(&seed) {
-                self.seen_user_inputs.push_back((seed, Arc::clone(&now)));
+                self.seen_user_inputs
+                    .push_back((seed, Arc::clone(&now), None));
                 if self.seen_user_inputs.len() > INPUT_DEDUP_MAX_ENTRIES {
                     self.seen_user_inputs.pop_front();
                 }
@@ -7106,14 +7111,19 @@ where
         );
         let now = Arc::new(Instant::now());
         if dedup {
-            while let Some((_, at)) = self.seen_user_inputs.front() {
+            while let Some((_, at, _)) = self.seen_user_inputs.front() {
                 if now.duration_since(**at).as_secs() >= INPUT_DEDUP_WINDOW_SECS {
                     self.seen_user_inputs.pop_front();
                 } else {
                     break;
                 }
             }
-            if !framed_send && self.seen_user_inputs.iter().any(|(h, _)| *h == input_hash) {
+            if !framed_send
+                && self
+                    .seen_user_inputs
+                    .iter()
+                    .any(|(h, _, _)| *h == input_hash)
+            {
                 let _ = writeln!(
                     std::io::stderr(),
                     "[chela] duplicate message skipped (content match within {}m)",
@@ -7129,6 +7139,10 @@ where
                 });
             }
         }
+        let retried_goal = retry
+            .as_ref()
+            .and_then(|(state, _)| state.as_ref())
+            .map(|state| state.goal.clone());
         if let Some((state, reset_budget)) = retry {
             if let Some(state) = state {
                 self.restore_task_state(state);
@@ -7139,7 +7153,7 @@ where
         }
         if dedup {
             self.seen_user_inputs
-                .push_back((input_hash, Arc::clone(&now)));
+                .push_back((input_hash, Arc::clone(&now), retried_goal));
             if self.seen_user_inputs.len() > INPUT_DEDUP_MAX_ENTRIES {
                 self.seen_user_inputs.pop_front();
             }
@@ -7148,7 +7162,7 @@ where
             let seen = &mut this.seen_user_inputs;
             // Equal clock readings can belong to different entries.
             // Match the allocation, not the timestamp value.
-            if let Some(index) = seen.iter().position(|(_, at)| Arc::ptr_eq(at, &now)) {
+            if let Some(index) = seen.iter().position(|(_, at, _)| Arc::ptr_eq(at, &now)) {
                 seen.remove(index);
             }
         };
@@ -7613,7 +7627,7 @@ where
     /// window-expiry path is testable without real sleeps.
     #[cfg(test)]
     fn age_input_dedup_for_test(&mut self, target: std::time::Instant) {
-        for (_, at) in self.seen_user_inputs.iter_mut() {
+        for (_, at, _) in self.seen_user_inputs.iter_mut() {
             *Arc::make_mut(at) = target;
         }
     }
@@ -10486,7 +10500,7 @@ mod tests {
             runtime
                 .seen_user_inputs
                 .iter()
-                .map(|(hash, _)| *hash)
+                .map(|(hash, _, _)| *hash)
                 .collect::<Vec<_>>()
         });
         // The untrimmed seed precedes the matching trimmed seed, not the send.

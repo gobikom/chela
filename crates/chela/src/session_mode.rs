@@ -1574,9 +1574,10 @@ fn run_framed_loop(
                 if retry {
                     runtime.retry_with(retry_state, true);
                 }
-                // The reader fenced the ID. A resend keeps the original wire type and text;
-                // a generated goal retry has no wire type, and a queued steer is still "steer".
-                if !terminal_chat && field("type") == "prompt" && frame.id().is_some() {
+                // The reader fenced the ID. A billing resend keeps its original wire type.
+                if field("type") == "steer"
+                    || (!terminal_chat && field("type") == "prompt" && frame.id().is_some())
+                {
                     runtime.set_framed_prompt(field("text"));
                 }
                 let result = match skill {
@@ -1639,6 +1640,11 @@ fn run_framed_loop(
                     last_work,
                 ) {
                     last_work = Instant::now();
+                    if result.is_err()
+                        || matches!(&result, Ok(s) if s.ended == TurnEnd::Interrupted)
+                    {
+                        last_failed.last_failure_was_wake = true;
+                    }
                     if terminal_chat {
                         auth_unresolved = unresolved_auth_after_turn(auth_unresolved, &result);
                     }

@@ -107,6 +107,7 @@ pub enum SubagentNote {
         duration_secs: f64,
         cost_usd: Option<f64>,
         child_log: Option<String>,
+        reason: Option<String>,
     },
     /// chela#999 PR-2: one start was charged to the session budget (before its `Start`).
     BudgetCharge {
@@ -2132,7 +2133,10 @@ impl SubagentContext {
         let _live = LiveRow(&self.background, call_id, started);
         // One closing note for every path, spawn failure included: a start with no end
         // would read as a pass still running (review F4).
-        let end = |status: &'static str, cost_usd: Option<f64>, child_log: Option<String>| {
+        let end = |status: &'static str,
+                   cost_usd: Option<f64>,
+                   child_log: Option<String>,
+                   reason: Option<&str>| {
             self.background
                 .child_end(call_id, status, started.elapsed(), cost_usd);
             self.note(SubagentNote::End {
@@ -2141,11 +2145,13 @@ impl SubagentContext {
                 duration_secs: started.elapsed().as_secs_f64(),
                 cost_usd,
                 child_log,
+                reason: reason.map(str::to_owned),
             });
         };
         let shutdown_refusal = || {
-            end("error", None, None);
-            self.refused_logged(format!("{}{charged}{refunded}", self.shutdown_error()))
+            let message = format!("{}{charged}{refunded}", self.shutdown_error());
+            end("error", None, None, Some(&message));
+            self.refused_logged(message)
         };
         if chela_providers::process_group::shutting_down() {
             return shutdown_refusal();
@@ -2171,7 +2177,10 @@ impl SubagentContext {
             Ok(child) => child,
             Err(e) => {
                 drop(spawn);
-                end("error", None, None);
+                let refuse = |message: String| {
+                    end("error", None, None, Some(&message));
+                    self.refused_logged(message)
+                };
                 let stop = || match chela_providers::process_group::shutting_down() {
                     true => Some(self.shutdown_error().to_string()),
                     false => self
@@ -2179,7 +2188,7 @@ impl SubagentContext {
                         .map(|(_, error)| error.to_string()),
                 };
                 if let Some(error) = cancel_stop(&e, stop) {
-                    return self.refused_logged(format!("{error}{charged}{refunded}"));
+                    return refuse(format!("{error}{charged}{refunded}"));
                 }
                 let e = match e {
                     SpawnError::Io(e) => e.to_string(),
@@ -2187,10 +2196,10 @@ impl SubagentContext {
                     refused => {
                         let bin = self.chela_bin.display();
                         let error = format!("cannot start {bin}: refused: {refused}");
-                        return self.refused_logged(failed(error));
+                        return refuse(failed(error));
                     }
                 };
-                return self.refused_logged(failed(format!(
+                return refuse(failed(format!(
                     "cannot start {}: {e}",
                     self.chela_bin.display()
                 )));
@@ -2213,7 +2222,6 @@ impl SubagentContext {
             Ok(group) => group,
             Err(refused) => {
                 let note = owner.kill_and_reap();
-                end("error", None, None);
                 // The child started and was stopped, so the plain charge note ("no subagent
                 // started") would be wrong here (chela#157).
                 let stopped = match self.budget {
@@ -2227,6 +2235,7 @@ impl SubagentContext {
                     ),
                     note,
                 );
+                end("error", None, None, Some(&message));
                 self.background.log(format!("[agents] {message}"));
                 // The child was spawned before this refusal and then killed/reaped: it ran,
                 // so the typed outcome is `Ran(Stopped, "shutdown")`, not `Refused` (review L4).
@@ -2346,7 +2355,7 @@ impl SubagentContext {
                 ),
             )
         };
-        let finish = |status: &'static str| {
+        let finish = |status: &'static str, reason: Option<&str>| {
             if let Some(budget) = &self.budget {
                 match result.as_ref().and_then(|r| r.cost.as_ref()) {
                     Some(c) => {
@@ -2371,14 +2380,14 @@ impl SubagentContext {
                     budget.add_cost_from(None, None, "a child was stopped before it exited");
                 }
             }
-            end(status, cost, child_log.clone());
+            end(status, cost, child_log.clone(), reason);
         };
         let fail = |status: &'static str,
                     message: String,
                     worker_status: WorkerStatus,
                     exit_reason: String,
                     exit_code: i32| {
-            finish(status);
+            finish(status, Some(&message));
             ran_out(
                 Err(ToolError::new(message)),
                 worker_status,
@@ -2452,8 +2461,8 @@ impl SubagentContext {
                 .and_then(|event| event.as_ref().ok())
                 .and_then(|(reason, _)| *reason);
             if let Some(stop) = child_exit_stop(result_reason, events.as_ref(), exited) {
-                finish("error");
                 let reason = stop.to_string();
+                finish("error", Some(&reason));
                 return ran_out(
                     Err(stop),
                     WorkerStatus::Error,
@@ -2479,13 +2488,18 @@ impl SubagentContext {
                     &stderr_tail
                 };
                 if let Some((reason, message)) = hooks_refusal(&stderr_path, lines, fatal_text) {
-                    finish("error");
+                    let summary = if reason == "hooks_changed" && supervised {
+                        "The hooks in config.json changed while the batch was running, so the task did not run. Restore the hooks or keep the new ones, then use `chela tasks retry` and start the batch again."
+                    } else {
+                        message
+                    };
+                    finish("error", Some(summary));
                     return ran_out(
                         Err(ToolError::new(message.to_string())),
                         WorkerStatus::Error,
                         reason.to_owned(),
                         exit_code,
-                        message.to_string(),
+                        summary.to_string(),
                         None,
                         false,
                     );
@@ -2500,9 +2514,10 @@ impl SubagentContext {
                 })
             {
                 let blocked = result.as_ref().expect("typed blocked result");
-                finish(status);
+                let message = format!("child {detail}");
+                finish(status, Some(&message));
                 return ran_out(
-                    Err(ToolError::new(format!("child {detail}"))),
+                    Err(ToolError::new(message)),
                     WorkerStatus::Blocked,
                     result_reason
                         .filter(|r| !r.is_empty())
@@ -2525,9 +2540,10 @@ impl SubagentContext {
                 self.background.log(format!(
                     "[chela] child {pid} ({status}): {message}; stopping parent turn"
                 ));
-                finish(status);
+                let error = ToolError::child_credit_status_unknown();
+                finish(status, Some(&error.to_string()));
                 return ran_out(
-                    Err(ToolError::child_credit_status_unknown()),
+                    Err(error),
                     WorkerStatus::Error,
                     message,
                     exit_code,
@@ -2552,9 +2568,10 @@ impl SubagentContext {
                     .map(str::to_owned)
                     .or_else(|| event_reason.map(str::to_owned))
                     .unwrap_or_else(|| detail.clone());
-                finish(status);
+                let message = format!("child {detail}: {diagnostic}");
+                finish(status, Some(&message));
                 return ran_out(
-                    Err(ToolError::new(format!("child {detail}: {diagnostic}"))),
+                    Err(ToolError::new(message)),
                     WorkerStatus::Error,
                     typed_reason,
                     exit_code,
@@ -2632,7 +2649,7 @@ impl SubagentContext {
             };
             return fail("error", message.clone(), WorkerStatus::Error, message, 0);
         }
-        finish("ok");
+        finish("ok", None);
         let mut out = format!("[subagent {} · {model}", def.name);
         if let Some(log) = &child_log {
             out.push_str(&format!(" · log {log}"));
@@ -5901,6 +5918,41 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
             assert_eq!(result.exit_reason, reason);
             assert_eq!(result.summary, message);
         }
+    }
+
+    #[test]
+    fn a_batch_hooks_refusal_explains_how_to_retry_the_task() {
+        let event = hooks_fatal("config", HOOKS_CHANGED);
+        let f = Fixture::new("hooks-batch", &logging(&format!("{event}\nexit 10")));
+        let mut ctx = f.ctx();
+        let notes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = notes.clone();
+        ctx.on_note = Some(Arc::new(move |note| {
+            capture.lock().unwrap().push(note);
+            Ok(())
+        }));
+        let grant = ctx.ceiling.admit(&Request::default()).unwrap();
+        let out = ctx.run_granted(
+            "hooks-batch",
+            serde_json::from_str(CALL).unwrap(),
+            grant,
+            CancellationToken::new(),
+            None,
+            None,
+        );
+        let InprocOutcome::Ran(result) = out else {
+            panic!("expected child result: {out:?}")
+        };
+        assert_eq!(result.exit_reason, "hooks_changed");
+        assert!(
+            result.summary.contains("chela tasks retry"),
+            "{}",
+            result.summary
+        );
+        assert!(!result.summary.contains("session") && !result.summary.contains("restart chela"));
+        assert!(notes.lock().unwrap().iter().any(|note| matches!(note,
+            SubagentNote::End { status: "error", reason: Some(reason), .. } if reason == &result.summary
+        )));
     }
 
     #[test]

@@ -759,7 +759,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     `source: steer` and the `input_seq` of the first of them; steers applied mid-turn, or
     dropped because the turn was stopped, are never taken. `kind: command` can still start a
     task (`/retry`). A `--proactive` wake turn is not an input line: it emits no `input_taken`
-    and does not change `waiting`; it is identified by `task_start.wake_source`. Plain
+    and does not change `waiting`; it is identified by `task_start.wake_source`. Wakes never
+    replace a typed `/retry` target. Plain
     `--interactive` emits these events only with the flag and stream-json. With
     `--approval-channel` and `CHELA_INPUT_EVENTS=1`, framed sessions also advertise
     `process_start.input_events: true` and report queued work as described below.
@@ -1108,7 +1109,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     with no `turn_start` or `message`. A host's non-mail `prompt` with a fresh frame ID runs
     even if its body matches; its body is still recorded to catch later pasted replays.
     Reused frame IDs are rejected by the reader while remembered, and replayed frame counters
-    are rejected independently. TUI pane input keeps body dedup. A wake turn is not user input
+    are rejected independently. TUI pane input keeps body dedup for prompts, but a framed
+    idle steer with a fresh ID runs even if its non-mail body matches. A wake turn is not user input
     and is never dedup-skipped (two separate events can render the same wake text);
     `policy_evaluated {tool_name, verdict, policy_id, reason?, input_summary?}` is emitted for every tool-call policy outcome (allows and denials);
     **kernel notes** (chela#1192 K4): the advisory notes the kernel adds to a tool result for the
@@ -1277,8 +1279,10 @@ resume(session_id) -> session                           # reattach from SQLite s
     reader makes a frame, from a line of stdin, or of the input spool with `--session-dir`, whose
     MAC it verified: model text, tool output and wake text cannot run a command. In a
     proactive approval session over stdin, wake turns use the plain loop's wake gate after
-    queued frames have run. A wake opens normal steering but does not update `/retry` or
-    the human idle clock. A signed `proposals approve` runs with interrupts enabled.
+    queued frames have run. A wake opens normal steering but does not change the saved
+    `/retry` target or the human idle clock. If the last failure was a wake and there is no
+    retry target, `retry_failed` says the wake cannot be retried. A signed `proposals approve`
+    runs with interrupts enabled.
     While a hard STOP is in force, each approval is refused before its action starts.
     A `tasks` command holds the next turn for up to about 34 s, while the
     reader goes on. A client sends the frame only when `commands` lists the name.
@@ -1293,7 +1297,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     dropped without a summary and the code is `ok`. `retry` becomes a prompt before any check of a
     prompt runs, so it skips none. A retry that runs restores any saved task state and, in the
     framed loop, resets the task budget (the plain REPL resets it at task end). A skipped
-    duplicate leaves the task state and budget alone in both loops.
+    duplicate leaves the task state and budget alone in both loops. Setting a task goal again
+    lets a new failed run be retried even when its generated retry prompt matches an earlier one.
     Otherwise a task ends where the plain REPL ends it and the same rule picks
     the task to resume, but this loop never archives one: the session keeps the state, marked as
     ended, and the model still sees it. Three things differ from the plain REPL. A prompt that

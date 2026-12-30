@@ -404,6 +404,7 @@ pub struct AgentRun {
     pub kind: String,
     pub model: String,
     pub state: String,
+    pub reason: String,
     pub running: bool,
     pub work: String,
     pub secs: Option<f64>,
@@ -638,6 +639,13 @@ fn run_id(id: String) -> String {
     format!("{head}~{:08x}", std::hash::Hasher::finish(&hash) as u32)
 }
 
+fn agent_end_reason(v: &Value, status: &str) -> String {
+    if status == "ok" || !v["reason"].is_string() {
+        return String::new();
+    }
+    row_of(v, "reason").chars().take(200).collect()
+}
+
 /// #468: a `subagent_progress` or a `subagent_end` (`ended`) for a run that is still
 /// running; any other is ignored. Of the ended runs the last 20 are kept.
 fn agent_run_update(live: &mut Live, v: &Value, ended: bool) {
@@ -660,6 +668,7 @@ fn agent_run_update(live: &mut Live, v: &Value, ended: bool) {
     }
     if ended {
         (run.running, run.state) = (false, cut(row_of(v, "status")));
+        run.reason = agent_end_reason(v, &run.state);
         let ended = live.agent_runs.iter().filter(|r| !r.running).count();
         let oldest = live.agent_runs.iter().position(|r| !r.running);
         if let Some(at) = oldest.filter(|_| ended > 20) {
@@ -1789,10 +1798,13 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
             } else {
                 fg(Color::Red)
             };
-            vec![vec![s(
-                format!("  {} agent {kind} {status}{secs}{cost}", glyph("◂", "<")),
-                style,
-            )]]
+            let reason = agent_end_reason(&v, &status);
+            let mut row = format!("  {} agent {kind} {status}{secs}{cost}", glyph("◂", "<"));
+            if !reason.is_empty() {
+                row.push_str(&format!(" {} {reason}", glyph("·", "-")));
+                row = crate::take_graphemes(&row, usize::from(width));
+            }
+            vec![vec![s(row, style)]]
         }
         "model_switch" => {
             // An empty `to` names no model: the footer keeps the one it has.
