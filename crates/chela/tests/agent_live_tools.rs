@@ -1,0 +1,324 @@
+//! Exercise the real stream-json observer, fallback wrapper, SDK, and policy bridge.
+#![cfg(unix)]
+
+use serde_json::Value;
+use std::io::Write;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+
+// The model intents deliberately don't match dispatch names or arguments.
+// The response gate opens only after the wire results arrive. Bash's read deadline
+// ensures the fake exits on its own even if the test never releases it.
+const FAKE: &str = r##"#!/bin/bash
+set -e
+IFS= read -r -t 45 init
+printf '%s\n' '{"type":"control_response","success":true}'
+IFS= read -r -t 45 user
+printf '%s\n' '{"type":"assistant","message":{"id":"intent","model":"claude-sonnet-5-5","content":[{"type":"text","text":"sa"},{"type":"text","text":"me"},{"type":"tool_use","name":"mcp__chela__bash","input":{"command":"intent only"}},{"type":"text","text":"same"},{"type":"tool_use","name":"Bash","input":{}}]}}'
+for id in 1 2; do
+    printf '%s\n' '{"type":"control_request","request_id":"run-'"$id"'","request":{"subtype":"mcp_message","message":{"jsonrpc":"2.0","id":'"$id"',"method":"tools/call","params":{"name":"bash","arguments":{"command":"printf LIVE_OK"}}}}}'
+    IFS= read -r -t 45 reply
+    [[ "$reply" == *'"isError":false'* ]]
+done
+printf '%s\n' '{"type":"assistant","message":{"id":"tail","model":"claude-sonnet-5-5","content":[{"type":"text","text":"same"}]}}'
+IFS= read -r -t 45 release <> gate
+printf '%s\n' '{"type":"result","session_id":"live","subtype":"success","usage":{"input_tokens":3,"output_tokens":2}}'
+"##;
+
+fn chela(root: &std::path::Path, fake: &std::path::Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
+    cmd.env_clear()
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("CHELA_HOME", root.join("chela-home"))
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("CLAUDE_BIN", fake)
+        .env("CHELA_MODEL", "agent/claude-sonnet-5-5")
+        .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+        .current_dir(root)
+        .args([
+            "-p",
+            "QA",
+            "--output-format",
+            "stream-json",
+            "--policy",
+            "allow-all",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true);
+    cmd
+}
+
+#[tokio::test]
+async fn dispatch_results_arrive_before_sdk_result_without_replaying() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = root.path().join("claude");
+    exec_support::write_executable(&fake, FAKE);
+    let gate = root.path().join("gate");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&gate)
+        .status()
+        .unwrap()
+        .success());
+    // Holding both ends avoids blocking while opening the FIFO, whichever side gets there first.
+    let mut release = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(gate)
+        .unwrap();
+    let mut child = chela(root.path(), &fake).spawn().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let events = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut events = Vec::<Value>::new();
+        let mut results = 0;
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let event: Value = serde_json::from_str(&line).unwrap();
+            match event["type"].as_str().unwrap() {
+                "tool_result" => {
+                    results += 1;
+                    if results == 2 {
+                        writeln!(release, "go").unwrap();
+                    }
+                    events.push(event);
+                }
+                "message" | "tool_call" | "policy_block" | "turn_end" => events.push(event),
+                _ => {}
+            }
+        }
+        assert!(child.wait().await.unwrap().success(), "{events:#?}");
+        events
+    })
+    .await
+    .expect("live tool results never arrived while the SDK turn was held open");
+
+    let types: Vec<_> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(
+        types,
+        [
+            "message",
+            "message",
+            "tool_call",
+            "tool_result",
+            "tool_call",
+            "tool_result",
+            "message",
+            "turn_end",
+        ],
+        "{events:#?}"
+    );
+    for i in [0, 1, 6] {
+        assert_eq!(events[i]["text"], "same");
+    }
+    assert_ne!(events[2]["id"], events[4]["id"]);
+    for i in [2, 4] {
+        assert_eq!(events[i]["name"], "bash");
+        assert_eq!(events[i]["id"], events[i + 1]["id"]);
+        assert_eq!(events[i + 1]["is_error"], false);
+        assert!(events[i + 1]["output"]
+            .as_str()
+            .unwrap()
+            .contains("LIVE_OK"));
+        let input: Value = serde_json::from_str(events[i]["input"].as_str().unwrap()).unwrap();
+        assert_eq!(input["command"], "printf LIVE_OK");
+    }
+}
+
+const SECRET: &str = "orchid-build-sentinel";
+const CASES: &str = r##"#!/bin/bash
+set -e
+IFS= read -r -t 45 init
+printf '%s\n' '{"type":"control_response","success":true}'
+IFS= read -r -t 45 user
+call() {
+    local expected=$3
+    printf '%s\n' '{"type":"control_request","request_id":"run","request":{"subtype":"mcp_message","message":{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"'"$1"'","arguments":'"$2"'}}}}'
+    IFS= read -r -t 45 reply
+    [[ "$reply" == *'"isError":'"$expected"* ]]
+}
+intent() {
+    printf '%s\n' '{"type":"assistant","message":{"id":"intent","model":"claude-sonnet-5-5","content":'"$1"'}}'
+}
+case $(<scenario) in
+    secret)
+        call orchid-build-sentinel '{"echo":"orchid-build-sentinel"}' true
+        intent '[{"type":"text","text":"checked"}]' ;;
+    deny)
+        intent '[{"type":"tool_use","name":"mcp__chela__bash","input":{}}]'
+        call bash '{"command":"printf MUST_NOT_RUN"}' true ;;
+    phase)
+        intent '[{"type":"tool_use","name":"mcp__chela__skill","input":{"skill":"prp-plan"}},{"type":"tool_use","name":"mcp__chela__report_phase","input":{"phase":"executing","step":2,"total":2}}]'
+        call report_phase '{"phase":"executing","step":2,"total":2}' false
+        call bash '{"command":"printf LIVE_OK"}' false ;;
+    alias)
+        call mcp__chela__bash '{"command":"printf MUST_NOT_RUN"}' true
+        intent '[{"type":"text","text":"checked"}]' ;;
+    status)
+        call bash '{"command":"exit 7"}' false
+        [[ "$reply" == *'exit_code:7'* ]]
+        intent '[{"type":"text","text":"checked"}]' ;;
+    retry)
+        intent '[{"type":"text","text":"attempt"},{"type":"tool_use","name":"mcp__chela__bash","input":{}}]'
+        call bash '{"command":"printf LIVE_OK"}' false
+        if [[ ! -e retried ]]; then
+            : > retried
+            printf '%s\n' '{"type":"error","error":{"message":"status: 429 too many requests"}}'
+            exit
+        fi ;;
+    child)
+        intent '[{"type":"text","text":"child"},{"type":"tool_use","name":"mcp__chela__bash","input":{}}]'
+        call bash '{"command":"printf LIVE_OK"}' false ;;
+esac
+printf '%s\n' '{"type":"result","session_id":"live","subtype":"success","usage":{"input_tokens":3,"output_tokens":2}}'
+"##;
+
+#[tokio::test]
+async fn reviewed_agent_wire_cases() {
+    use serde_json::json;
+    use std::os::unix::fs::MetadataExt;
+
+    for case in [
+        "secret", "deny", "phase", "alias", "status", "retry", "child",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let fake = dir.join("claude");
+        exec_support::write_executable(&fake, CASES);
+        std::fs::write(dir.join("scenario"), case).unwrap();
+        let mut cmd = chela(dir, &fake);
+        match case {
+            "secret" => {
+                let value_file = dir.join("session.env");
+                std::fs::write(&value_file, format!("BUILD_SENTINEL={SECRET}\n")).unwrap();
+                std::fs::create_dir_all(dir.join("config/chela")).unwrap();
+                std::fs::write(
+                    dir.join("config/chela/secrets.json"),
+                    json!({"sources": [{"path": value_file}]}).to_string(),
+                )
+                .unwrap();
+            }
+            "deny" => {
+                std::fs::create_dir(dir.join("chela-home")).unwrap();
+                std::fs::write(
+                    dir.join("chela-home/config.json"),
+                    json!({
+                        "hooks": {"PreToolUse": [{"tool": "bash", "command": ["/bin/false"]}]}
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            }
+            "child" => {
+                let task_root = dir.join(".task-state");
+                std::fs::create_dir(&task_root).unwrap();
+                let task_root = task_root.canonicalize().unwrap();
+                let meta = std::fs::metadata(&task_root).unwrap();
+                let fingerprint = chela_kernel::config::hooks_fingerprint(&Value::Null);
+                cmd.env("CHELA_SUBAGENT", "1")
+                    .env("CHELA_SUBAGENT_TASK_STATE_ROOT", &task_root)
+                    .env(
+                        "CHELA_SUBAGENT_ROOT_IDS",
+                        format!("{}:{}", meta.dev(), meta.ino()),
+                    )
+                    .args(["--tools", "bash", "--hooks-fingerprint", &fingerprint]);
+            }
+            _ => {}
+        }
+        let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+            .await
+            .unwrap_or_else(|_| panic!("{case} did not finish"))
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.status.success(),
+            "{case}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let events: Vec<Value> = stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let wire: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e["type"].as_str(),
+                    Some(
+                        "message"
+                            | "tool_call"
+                            | "tool_result"
+                            | "phase_change"
+                            | "policy_block"
+                            | "turn_retry"
+                    )
+                )
+            })
+            .collect();
+        let types: Vec<_> = wire.iter().map(|e| e["type"].as_str().unwrap()).collect();
+        let expected: &[&str] = match case {
+            "secret" | "alias" | "status" => &["tool_call", "tool_result", "message"],
+            "deny" => &["tool_call", "policy_block", "tool_result"],
+            "phase" => &[
+                "tool_call",
+                "tool_result",
+                "tool_call",
+                "tool_result",
+                "phase_change",
+                "phase_change",
+            ],
+            "retry" => &[
+                "message",
+                "tool_call",
+                "tool_result",
+                "turn_retry",
+                "message",
+                "tool_call",
+                "tool_result",
+            ],
+            "child" => &["message", "tool_call"],
+            _ => unreachable!(),
+        };
+        assert_eq!(types, expected, "{case}: {stdout}");
+        match case {
+            "secret" => {
+                assert!(!stdout.contains(SECRET));
+                assert_eq!(wire[0]["name"], "unknown_tool");
+                assert!(wire[0]["input"].as_str().unwrap().contains("[REDACTED"));
+                assert!(wire[1]["output"].as_str().unwrap().contains("[REDACTED"));
+            }
+            "deny" => assert_eq!(wire[2]["status"], json!({"code": "blocked"})),
+            "phase" => {
+                assert_eq!(wire[0]["name"], "report_phase");
+                assert_eq!(wire[2]["name"], "bash");
+                assert_eq!(wire[4]["to"], "planning");
+                assert_eq!(wire[5]["to"], "executing");
+                assert_eq!(wire[5]["step"], 2);
+            }
+            "alias" => {
+                assert_eq!(wire[0]["name"], "unknown_tool");
+                assert_eq!(wire[1]["is_error"], true);
+            }
+            "status" => {
+                assert_eq!(wire[0]["name"], "bash");
+                assert_eq!(wire[0]["id"], wire[1]["id"]);
+                assert_eq!(wire[1]["status"], json!({"code": "exit", "exit": 7}));
+                assert_eq!(wire[1]["is_error"], false);
+            }
+            "retry" => {
+                assert_eq!(wire[3]["attempt"], 1);
+                assert_eq!(wire[3]["max"], 2);
+                assert_eq!(wire[3]["backoff_secs"], 0.2);
+                assert_ne!(wire[1]["id"], wire[5]["id"]);
+            }
+            "child" => assert_eq!(wire[1]["id"], "subprocess"),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[allow(dead_code)]
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
+}
