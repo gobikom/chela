@@ -26,7 +26,7 @@ use chela_policy::{
 };
 
 use crate::approval::{ApprovalChannel, ApprovalGate, ApprovalRequest};
-use crate::compact::{compact_session, CompactTrigger, CompactionConfig, CompactionOutcome};
+use crate::compact::{compact_session_with, CompactTrigger, CompactionConfig, CompactionOutcome};
 use crate::prompt::{
     cap_digest, render_goal, render_ledger_block, render_task_state, LEDGER_DIGEST_FRAMING,
 };
@@ -6279,7 +6279,7 @@ where
     /// call — losing all summarised context, every time — is indistinguishable from a
     /// healthy one on stdout, on the stream, and in the exit code.
     fn compact_now(&mut self, trigger: &CompactTrigger) -> Result<CompactSummary, RuntimeError> {
-        self.compact_with(trigger)
+        self.compact_with(trigger, false)
     }
 
     /// chela#844 W3-3 re-plan (Invariant O): the ONE place a
@@ -6518,7 +6518,11 @@ where
     /// fixes closing. This is also the seam W3-3's PreCompact hook hangs
     /// from — `trigger.label()` and the instructions are in scope here and
     /// nowhere else.
-    fn compact_with(&mut self, trigger: &CompactTrigger) -> Result<CompactSummary, RuntimeError> {
+    fn compact_with(
+        &mut self,
+        trigger: &CompactTrigger,
+        predicted_only: bool,
+    ) -> Result<CompactSummary, RuntimeError> {
         // chela#844 W3-3 round 3 (review, Suggestion): sanitize manual
         // instructions ONCE per compaction attempt, here, for the PreCompact
         // hook payload below — the only consumer with no sanitization of its
@@ -6690,13 +6694,14 @@ where
         }
         let target = self.compaction_target_tokens();
         let spend_before = self.spend;
-        let result = compact_session(
+        let result = compact_session_with(
             &self.session,
             self.compaction_config,
             target,
             &mut self.api_client,
             trigger,
             self.tool_executor.display_redactor().as_ref(),
+            predicted_only,
         );
         // chela#869 R1: a summariser request that failed mid-stream is still a call.
         self.report_failed_calls(None, true);
@@ -6950,7 +6955,7 @@ where
         }
         // chela#43 P2-b: a manual compaction is its own mail turn (re-offers end with it).
         self.mail.turn_start();
-        let summary = self.compact_with(&trigger);
+        let summary = self.compact_with(&trigger, false);
         // chela#870 R1: `/compact` runs between turns, so no turn-end save records its
         // summariser call's spend; a resume would otherwise seed without it.
         self.persist_session();
@@ -8886,7 +8891,7 @@ where
                 // Only a measured trigger may end the turn. After a predicted one the
                 // request is still sent: it may fit the window.
                 let measured = self.usage_tracker.should_compact();
-                let summary = self.compact_now(&CompactTrigger::Auto)?;
+                let summary = self.compact_with(&CompactTrigger::Auto, !measured)?;
                 if summary.stop && measured {
                     exhausted_ending = true;
                     break;
@@ -14109,6 +14114,12 @@ mod tests {
         assert_eq!(runtime.api_client.refused, 0, "sent an over-window request");
         assert_eq!(summary.unwrap().ended, TurnEnd::AssistantStopped);
         assert_eq!(runtime.api_client.calls, 2);
+        let messages = &runtime.session().messages;
+        let sent = &messages[..messages.len() - 1];
+        assert!(chela_context::compaction::estimate_messages_tokens(sent, false) <= 24_000);
+        assert!(sent
+            .iter()
+            .any(|m| m.plain_text().contains("truncated by chela")));
     }
 
     #[test]
@@ -14133,39 +14144,152 @@ mod tests {
         assert_eq!(summary.iterations, 2);
     }
 
-    #[test]
-    fn p116_a_prediction_over_the_target_does_not_end_the_turn() {
-        // The large new block is a tool input, which cannot be cut. The next request is
-        // over the 60% target and the 80% trigger, but it fits the window.
-        struct LargeInputApi(WindowCheckingApi);
-        impl ApiClient for LargeInputApi {
-            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
-                let mut outcome = self.0.stream(request)?;
-                for event in &mut outcome.events {
-                    if let AssistantEvent::ToolUse { input, .. } = event {
-                        *input = format!(r#"{{"text":"{}"}}"#, "x".repeat(110_000));
-                    }
-                }
-                Ok(outcome)
+    struct LargeInputApi {
+        window: u32,
+        first_usage: u32,
+        input_chars: usize,
+        requests: Vec<ApiRequest>,
+    }
+
+    impl ApiClient for LargeInputApi {
+        fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            let estimate =
+                chela_context::compaction::estimate_messages_tokens(&request.messages, false);
+            let summary = request
+                .system_prompt
+                .iter()
+                .any(|text| text == crate::compact::COMPACT_SUMMARY_SYSTEM);
+            let first = self.requests.is_empty();
+            self.requests.push(request);
+            if estimate > self.window as usize {
+                return Err(RuntimeError::new(
+                    "413 Payload Too Large: context_length_exceeded",
+                ));
             }
+            let event = if first {
+                AssistantEvent::ToolUse {
+                    id: "new-call".into(),
+                    name: "noop".into(),
+                    input: format!(r#"{{"text":"{}"}}"#, "x".repeat(self.input_chars)),
+                }
+            } else {
+                AssistantEvent::TextDelta(if summary { "summary" } else { "finished" }.into())
+            };
+            Ok(finished(vec![
+                event,
+                AssistantEvent::Usage(TokenUsage {
+                    input_tokens: if first {
+                        self.first_usage
+                    } else {
+                        estimate as u32
+                    },
+                    ..TokenUsage::default()
+                }),
+                AssistantEvent::MessageStop,
+            ]))
         }
-        let mut runtime = ConversationRuntime::new(
-            Session::new(),
-            LargeInputApi(WindowCheckingApi {
+    }
+
+    fn large_input_runtime(
+        history: bool,
+        first_usage: u32,
+        input_chars: usize,
+    ) -> ConversationRuntime<LargeInputApi, StaticToolExecutor> {
+        let mut session = Session::new();
+        if history {
+            session.push(ConversationMessage::user_text("old prompt"));
+            session.push(ConversationMessage::assistant(vec![ContentBlock::Text {
+                text: "old response".into(),
+            }]));
+        }
+        ConversationRuntime::new(
+            session,
+            LargeInputApi {
                 window: 40_000,
-                ratio: 1.0,
-                calls: 0,
-                refused: 0,
-            }),
+                first_usage,
+                input_chars,
+                requests: vec![],
+            },
             StaticToolExecutor::new().register("noop", |_| Ok("ok".into())),
             PermissionPolicy::allow_all(),
             vec![],
         )
-        .with_context_window(40_000);
-        let summary = runtime.run_turn("p".repeat(24_000)).unwrap();
+        .with_context_window(40_000)
+        .with_retry_backoff_base(0.0)
+    }
+
+    fn request_prompt(request: &ApiRequest) -> String {
+        request
+            .messages
+            .iter()
+            .map(|m| m.plain_text())
+            .find(|text| text.starts_with('p'))
+            .unwrap()
+    }
+
+    #[test]
+    fn p116_a_prediction_over_the_target_does_not_end_the_turn() {
+        // The large new block is a tool input, which cannot be cut. The next request is
+        // over the 60% target and the 80% trigger, but it fits the window.
+        let mut runtime = large_input_runtime(false, 6_001, 110_000);
+        let prompt = "p".repeat(24_000);
+        let summary = runtime.run_turn(&prompt).unwrap();
         assert_eq!(summary.ended, TurnEnd::AssistantStopped);
-        assert_eq!(runtime.api_client.0.calls, 2);
-        assert_eq!(runtime.api_client.0.refused, 0);
+        let requests = &runtime.api_client.requests;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            request_prompt(&requests[1]),
+            prompt,
+            "next request lost prompt text"
+        );
+    }
+
+    #[test]
+    fn p116_measured_compaction_still_cuts_when_text_cannot_fit() {
+        let mut runtime = large_input_runtime(false, 33_000, 110_000);
+        let summary = runtime.run_turn("p".repeat(24_000)).unwrap();
+        assert_eq!(summary.ended, TurnEnd::ContextExhausted);
+        assert_eq!(runtime.api_client.requests.len(), 1);
+        assert!(runtime.session().messages.iter().any(|m| {
+            m.plain_text().starts_with(&"p".repeat(1024))
+                && m.plain_text().contains("truncated by chela")
+        }));
+    }
+
+    #[test]
+    fn p116_prediction_keeps_text_whole_after_a_summary() {
+        let mut runtime = large_input_runtime(true, 6_007, 110_000);
+        let prompt = "p".repeat(24_000);
+        let summary = runtime.run_turn(&prompt).unwrap();
+        assert_eq!(summary.ended, TurnEnd::AssistantStopped);
+        let requests = &runtime.api_client.requests;
+        assert_eq!(requests.len(), 3);
+        assert!(requests[1].messages[0].plain_text().contains("old prompt"));
+        assert!(requests[2].messages[0]
+            .plain_text()
+            .starts_with(chela_context::compaction::SUMMARY_PREFIX));
+        assert_eq!(request_prompt(&requests[2]), prompt);
+    }
+
+    #[test]
+    fn p116_provider_overflow_after_an_uncut_prediction_retries() {
+        // The whole request exceeds the provider window; a cut request would fit.
+        let mut runtime = large_input_runtime(false, 6_001, 145_000);
+        let prompt = "p".repeat(24_000);
+        let summary = runtime.run_turn(&prompt).unwrap();
+        assert_eq!(summary.ended, TurnEnd::AssistantStopped);
+        let requests = &runtime.api_client.requests;
+        assert_eq!(requests.len(), 3);
+        assert_eq!(request_prompt(&requests[1]), prompt);
+        assert!(
+            chela_context::compaction::estimate_messages_tokens(&requests[1].messages, false)
+                > 40_000
+        );
+        assert_eq!(request_prompt(&requests[2]), prompt);
+        assert!(!requests[2].messages.iter().any(|m| m
+            .blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolUse { .. }))));
     }
 
     // chela#844 W3-1 — calibration at the runtime-loop level (B1, B5, B6, B7, B9).

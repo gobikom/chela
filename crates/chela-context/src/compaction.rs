@@ -527,6 +527,35 @@ fn cuttable_text(block: &mut ContentBlock) -> Option<&mut String> {
     }
 }
 
+/// Restore text after a tentative compaction, keeping any image-drop notes.
+/// The pair must be from the same message before and after `compact_to`, which
+/// can remove image blocks but keeps all other blocks in order.
+pub fn restore_compacted_text(original: &ConversationMessage, compacted: &mut ConversationMessage) {
+    let originals = original
+        .blocks
+        .iter()
+        .filter(|b| !matches!(b, ContentBlock::Image(_)));
+    let kept = compacted
+        .blocks
+        .iter_mut()
+        .filter(|b| !matches!(b, ContentBlock::Image(_)));
+    for (original, kept) in originals.zip(kept) {
+        let original = match original {
+            ContentBlock::Text { text } | ContentBlock::Reasoning { text } => text,
+            ContentBlock::ToolResult { output, .. } => output,
+            _ => continue,
+        };
+        let Some(text) = cuttable_text(kept) else {
+            continue;
+        };
+        if text.starts_with(IMAGE_DROPPED_NOTE) && !original.starts_with(IMAGE_DROPPED_NOTE) {
+            *text = format!("{IMAGE_DROPPED_NOTE}{original}");
+        } else if text != original {
+            text.clone_from(original);
+        }
+    }
+}
+
 fn rescue_text(
     messages: &mut [ConversationMessage],
     budget_tokens: usize,
@@ -976,6 +1005,27 @@ mod tests {
         assert_eq!(compacted.len(), 4);
         assert!(estimate_messages_tokens(&compacted, false) > 10);
         assert!(compacted[0].plain_text().len() <= RESCUE_MIN_CHARS + 128);
+    }
+
+    #[test]
+    fn restoring_compacted_text_keeps_image_drops_and_their_notes() {
+        let output = "x".repeat(40_000);
+        let mut shot = ConversationMessage::tool_result("t1", "shot", output.clone(), false);
+        shot.attach_tool_images(vec![
+            ToolImage::new(ImageMediaType::Png, "AAAA".into(), 3).unwrap()
+        ]);
+        let mut compacted = compact(&[tool_use("t1", "shot"), shot.clone()], 10, 2, false);
+        assert_ne!(compacted[1].plain_text(), shot.plain_text());
+        super::restore_compacted_text(&shot, &mut compacted[1]);
+        assert_eq!(
+            compacted[1],
+            ConversationMessage::tool_result(
+                "t1",
+                "shot",
+                format!("{}{output}", super::IMAGE_DROPPED_NOTE),
+                false,
+            )
+        );
     }
 
     #[test]

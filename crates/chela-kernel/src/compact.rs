@@ -386,6 +386,18 @@ pub fn compact_session<C: ApiClient>(
     trigger: &CompactTrigger,
     redactor: Option<&SecretRedactor>,
 ) -> Result<CompactionResult, RuntimeError> {
+    compact_session_with(session, config, target, client, trigger, redactor, false)
+}
+
+pub(crate) fn compact_session_with<C: ApiClient>(
+    session: &Session,
+    config: CompactionConfig,
+    target: CompactionTarget,
+    client: &mut C,
+    trigger: &CompactTrigger,
+    redactor: Option<&SecretRedactor>,
+    predicted_only: bool,
+) -> Result<CompactionResult, RuntimeError> {
     let options = estimate_options(client);
     let (text, images) = options.parts(&session.messages);
     let before = text + images;
@@ -506,18 +518,29 @@ pub fn compact_session<C: ApiClient>(
     // is policy. Stated because a floor equal to the length reads like a mistake.
     let floor = messages.len();
     let before_rescue = options.estimate(&messages);
-    let mut messages = compaction::compact_to(&messages, target, floor, options);
-    // This pass can only truncate (floor == len), so any reduction here is content
-    // mutilated in place rather than messages dropped. Worth its own line: the two are
-    // different kinds of loss and the token delta alone cannot tell them apart.
-    let after_rescue = options.estimate(&messages);
-    if after_rescue < before_rescue {
+    let mut compacted = compaction::compact_to(&messages, target, floor, options);
+    let (text, images) = options.parts(&compacted);
+    let after_rescue = text + images;
+    if predicted_only && is_estimate_exhausted(after_rescue, target.for_images(images)) {
+        // The fallback can cut twice. Undo both passes together, but keep their
+        // message and image drops. The surviving messages are a suffix after the head.
+        compaction::restore_compacted_text(&messages[0], &mut compacted[0]);
+        for (original, kept) in session
+            .messages
+            .iter()
+            .rev()
+            .zip(compacted[1..].iter_mut().rev())
+        {
+            compaction::restore_compacted_text(original, kept);
+        }
+    } else if after_rescue < before_rescue {
         chela_transport::feprintln!(
             "[compact] truncated content in place to fit: {before_rescue} -> {after_rescue} \
              est. tokens over {} message(s) in the compacted session",
-            messages.len()
+            compacted.len()
         );
     }
+    let mut messages = compacted;
     // The hard guarantee, independent of how the session was built: no `ToolResult`
     // survives without the `ToolUse` it answers. `first_paired_index` keeps the pair
     // together for sessions this kernel's loop produced; this holds for the ones it did
