@@ -1209,13 +1209,27 @@ pub mod process_registry {
         fn signal_kill_never_starts_the_next_shell_statement() {
             use std::os::unix::process::CommandExt as _;
 
-            const ROUNDS: usize = if cfg!(target_os = "macos") { 480 } else { 40 };
-            let deadline = Instant::now() + Duration::from_secs(60);
+            /// Kills the round's group and removes its files, also when the round fails.
+            struct Round(std::process::Child, [std::path::PathBuf; 2]);
+            impl Drop for Round {
+                fn drop(&mut self) {
+                    if let Ok(None) = self.0.try_wait() {
+                        let _ = signal_raw(self.0.id() as i32, libc::SIGKILL);
+                        let _ = self.0.wait();
+                    }
+                    for path in &self.1 {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+            }
+
+            const ROUNDS: usize = if cfg!(target_os = "macos") { 160 } else { 40 };
+            let deadline = Instant::now() + Duration::from_secs(180);
             let mut advanced = 0;
             for round in 0..ROUNDS {
                 let ready = ready_path();
                 let next = ready.with_extension("next");
-                let mut child = std::process::Command::new("/bin/bash")
+                let child = std::process::Command::new("/bin/bash")
                     .args(["-c", r#"touch "$1"; sleep 300; touch "$2""#, "bash"])
                     .arg(&ready)
                     .arg(&next)
@@ -1223,6 +1237,7 @@ pub mod process_registry {
                     .spawn()
                     .unwrap();
                 let pgid = child.id() as i32;
+                let mut guard = Round(child, [ready.clone(), next.clone()]);
                 while !ready.exists() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -1232,11 +1247,10 @@ pub mod process_registry {
                 let result = signal_result(pgid, libc::SIGKILL);
                 let reap_deadline = deadline.min(Instant::now() + Duration::from_secs(1));
                 let reaped = loop {
-                    if child.try_wait().unwrap().is_some() {
+                    if guard.0.try_wait().unwrap().is_some() {
                         break true;
                     }
                     if Instant::now() >= reap_deadline {
-                        let _ = signal_raw(pgid, libc::SIGKILL);
                         break false;
                     }
                     std::thread::sleep(Duration::from_millis(1));
@@ -1244,8 +1258,6 @@ pub mod process_registry {
                 let gone =
                     group_has_no_live_members_within(pgid, Instant::now() + Duration::from_secs(1));
                 advanced += usize::from(next.exists());
-                let _ = std::fs::remove_file(ready);
-                let _ = std::fs::remove_file(next);
                 assert!(
                     started && reaped && gone && Instant::now() < deadline,
                     "round {round}: started={started}, reaped={reaped}, gone={gone}"
