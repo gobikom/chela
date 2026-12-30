@@ -571,8 +571,8 @@ pub(crate) fn compact_session_with<C: ApiClient>(
 
     let (text, images) = options.parts(&messages);
     let after = text + images;
-    // A paid summary is installed even when it does not shrink the session.
-    let rewrote_session = summarised || !postponed_text_cut || after < before;
+    // Keep paid summaries and orphan repairs even when they do not shrink the session.
+    let rewrote_session = summarised || repaired > 0 || !postponed_text_cut || after < before;
     let compacted_session = if rewrote_session {
         compaction::rebuild_session(session, messages)
     } else {

@@ -8898,9 +8898,9 @@ where
                 // request is still sent: it may fit the window.
                 let measured = self.usage_tracker.should_compact();
                 // A measured pass that makes up for a postponed cut gets one more request.
-                let completing_postponed_cut = measured && self.postponed_text_cut;
+                let postponed = self.postponed_text_cut;
                 let summary = self.compact_with(&CompactTrigger::Auto, !measured)?;
-                if summary.stop && measured && !completing_postponed_cut {
+                if summary.stop && measured && !(postponed && summary.rewrote_session) {
                     exhausted_ending = true;
                     break;
                 }
@@ -14297,6 +14297,62 @@ mod tests {
         assert_eq!(requests.len(), 3);
         assert_eq!(request_prompt(&requests[1]), "p".repeat(24_000));
         assert!(request_prompt(&requests[2]).contains("truncated by chela"));
+    }
+
+    #[test]
+    fn p729_blocked_measured_cut_ends_turn_without_extra_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("prediction-allowed");
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PreCompact": [{
+                "command": ["sh", "-c", "test ! -e \"$1\" || exit 2; touch \"$1\"", "sh", marker],
+                "fail_mode": "closed"
+            }]
+        }))
+        .unwrap();
+        let mut runtime = large_input_runtime(false, 6_001, 110_000)
+            .with_compaction_config(CompactionConfig {
+                preserve_recent_messages: 9,
+                ..CompactionConfig::default()
+            })
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(dir.path());
+        runtime.api_client.followup_batches = vec![(12_000, Some(39_000))];
+        let prompt = "p".repeat(24_000);
+        let summary = runtime.run_turn(&prompt).unwrap();
+        assert!(marker.exists(), "the prediction must have run its hook");
+        let requests = &runtime.api_client.requests;
+        assert_eq!(request_prompt(&requests[1]), prompt);
+        assert_eq!(summary.ended, TurnEnd::ContextExhausted);
+        assert_eq!(requests.len(), 2);
+    }
+
+    #[test]
+    fn p729_prediction_keeps_orphan_repair_when_it_cannot_fit() {
+        let mut runtime = large_input_runtime(false, 6_001, 110_000);
+        runtime.session.push(ConversationMessage::tool_result(
+            "orphan", "noop", "ok", false,
+        ));
+        let prompt = "p".repeat(24_000);
+        let summary = runtime.run_turn(&prompt).unwrap();
+        assert_eq!(summary.ended, TurnEnd::AssistantStopped);
+        let requests = &runtime.api_client.requests;
+        assert_eq!(requests.len(), 2);
+        let has_orphan = |messages: &[ConversationMessage]| {
+            messages.iter().flat_map(|m| &m.blocks).any(|block| {
+                matches!(block, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "orphan")
+            })
+        };
+        assert!(has_orphan(&requests[0].messages));
+        assert!(
+            !has_orphan(&requests[1].messages),
+            "next request kept the orphan"
+        );
+        assert!(
+            !has_orphan(&runtime.session().messages),
+            "session kept the orphan"
+        );
+        assert_eq!(request_prompt(&requests[1]), prompt);
     }
 
     #[test]
