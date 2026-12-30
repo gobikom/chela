@@ -240,7 +240,7 @@ pub(crate) fn error_task_outcome(error: &RuntimeError) -> TaskOutcome {
 #[derive(Default)]
 pub(crate) struct Retry {
     failed: Option<(TaskOutcome, TaskState)>,
-    /// The prompt billing refused before it saved any task state: sent again as it was.
+    /// A prompt billing refused without task state: keep its original wire type and text for dedup.
     resend: Option<Payload>,
     /// The last prompt was refused for its skill or an attachment, and never ran.
     pub(crate) refused: bool,
