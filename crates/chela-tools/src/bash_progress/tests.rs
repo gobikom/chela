@@ -212,6 +212,39 @@ fn shapes_only_the_ingest_scrub_or_the_final_mask_know_are_masked_before_the_cut
     }
 }
 
+/// A known value spelled with a literal `\n` equals the JSON form of two printed lines. A shape
+/// mask over its first half must not hide the match from the pass that masks both halves.
+#[test]
+fn a_known_value_in_its_json_spelling_is_masked_before_a_shape_cuts_it() {
+    let token = concat!("xox", "c-1234567890-abcdefGHIJKL");
+    let known = format!("{token}\\nPrivateCanary");
+    let (mut sim, t0) = (Sim::new(&[("K", &known)]), Instant::now());
+    let mut out = String::new();
+    out.extend(sim.step(
+        Stream::Out,
+        format!("{token}\nPrivateCanary\n").as_bytes(),
+        t0,
+    ));
+    out.extend(sim.settle());
+    out.extend(sim.step(Stream::Out, b"after\n", at(t0, 4)));
+    out.extend(sim.settle());
+    assert!(!out.contains("PrivateCanary"), "{out}");
+}
+
+/// The result withholds the whole text when a token run beside a mask is split by a hidden
+/// character; progress then shows nothing either.
+#[test]
+fn text_the_result_withholds_as_a_whole_is_not_shown() {
+    let (mut sim, t0) = (Sim::new(&[]), Instant::now());
+    let mut out = String::new();
+    let line = "[REDACTED:github-token]Mint\u{200b}Birch93\n";
+    out.extend(sim.step(Stream::Out, line.as_bytes(), t0));
+    out.extend(sim.settle());
+    out.extend(sim.step(Stream::Out, b"after\n", at(t0, 4)));
+    out.extend(sim.settle());
+    assert_eq!(out, "");
+}
+
 #[test]
 fn a_private_key_block_shows_nothing_of_its_body_on_either_stream() {
     let (mut sim, t0) = (Sim::new(&[]), Instant::now());
@@ -624,8 +657,8 @@ fn reads(rng: &mut Lcg, lines: &[(Stream, String)], one_byte: bool) -> Vec<(Stre
     reads
 }
 
-/// The real final: the call's own redaction, the one serialisation, the ingest scrub, the
-/// wire's redaction and the final mask, built here from the public pieces and not through `progress_document`.
+/// The real final: the call's own redaction, the one serialisation, the exact pass over it, the
+/// ingest scrub, the wire's whole-text redaction and the final mask, built here from the public pieces and not through `progress_document`.
 fn final_document(r: &SecretRedactor, out: &str, err: &str) -> String {
     let output = BashCommandOutput {
         stdout: r.redact_with_incomplete_guard(out, false),
@@ -645,8 +678,9 @@ fn final_document(r: &SecretRedactor, out: &str, err: &str) -> String {
         sandbox_status: None,
         output_truncated: Some(false),
     };
-    let text = serde_json::to_string_pretty(&output).unwrap();
-    let text = r.redact_for_display_json(&chela_transport::scrub::credential_scrub(&text));
+    let text = r.redact(&serde_json::to_string_pretty(&output).unwrap());
+    let text = chela_transport::scrub::credential_scrub(&text);
+    let text = chela_transport::scrub::whole_text(|| r.redact_for_display_json(&text));
     chela_transport::scrub::final_mask(&text).into_owned()
 }
 

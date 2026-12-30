@@ -1695,6 +1695,11 @@ impl StreamEmitter {
                 result = written;
             }
         }
+        // Progress comes from a worker nobody joins: latch its failure before another thread
+        // can write the end of the turn and then ask `delivery_failed`.
+        if closed.is_some() && matches!(&result, Err(e) if e.kind() != io::ErrorKind::BrokenPipe) {
+            self.delivery_failed.store(true, Ordering::Relaxed);
+        }
         result
     }
 
@@ -2271,7 +2276,7 @@ mod tests {
                 waiting.recv().unwrap();
                 // Nothing reports "blocked on the lock", so give the worker time to get there.
                 // Too short a wait can only make this test weaker, never fail it.
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(std::time::Duration::from_millis(200));
                 closed.store(true, Ordering::Release);
                 drop(writer);
             });
@@ -3358,6 +3363,16 @@ mod tests {
         assert!(!emitter.delivery_failed(), "a closed call writes nothing");
         emitter.emit_open_progress(&progress, &AtomicBool::new(false));
         assert!(emitter.delivery_failed());
+
+        // Recorded by the write itself, under the writer lock, not only by the accounting
+        // after it: another thread may end the session in between.
+        let emitter = StreamEmitter::new(Box::new(FullSink), "test-agent");
+        let open = AtomicBool::new(false);
+        assert!(emitter.emit_inner(&progress, false, Some(&open)).is_err());
+        assert!(emitter.delivery_failed());
+        let emitter = StreamEmitter::new(Box::new(BrokenSink), "test-agent");
+        assert!(emitter.emit_inner(&progress, false, Some(&open)).is_err());
+        assert!(!emitter.delivery_failed(), "the client stopped reading");
     }
 
     #[test]

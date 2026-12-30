@@ -1810,8 +1810,14 @@ pub(crate) fn progress_document(
     };
     let rendered =
         chela_context::render_tool_output_with_limit(&output, chela_context::NO_TRUNCATION).ok()?;
-    let text = chela_transport::scrub::credential_scrub(&rendered.text);
-    let text = wire.redact_for_display_json(&text);
+    // The executor's second exact-value pass, over the rendered JSON spelling. Before the
+    // ingest scrub: a shape mask there can cut a known value this pass still sees whole.
+    let text = match redactor {
+        Some(r) if !r.is_empty() => r.redact(&rendered.text),
+        _ => rendered.text,
+    };
+    let text = chela_transport::scrub::credential_scrub(&text);
+    let text = chela_transport::scrub::whole_text(|| wire.redact_for_display_json(&text));
     Some(chela_transport::scrub::final_mask(&text).into_owned())
 }
 

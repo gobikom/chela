@@ -1,7 +1,9 @@
 # Live output of a running agent-model bash command (chela#745): the bridge reuses the
-# direct call's tap, and the writer rechecks closure under its own lock.
-# Production deltas against dcb8eb2d, measured with scripts/loc-count.py (tests excluded).
+# direct call's tap, the tap masks with every pass of the result, and the writer rechecks
+# closure under its own lock.
+# Deltas against dcb8eb2d, measured with scripts/loc-count.py. 53 of the chela-tools lines are
+# tests: `bash_progress/tests.rs` is a file of its own, which the counter takes as production.
 [budgets]
 chela = 25
-chela-tools = 14
-chela-transport = 20
+chela-tools = 73
+chela-transport = 25
