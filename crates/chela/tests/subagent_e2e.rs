@@ -992,6 +992,14 @@ fn stop_commands_when_idle_framed_session_ends() {
         // 10: the input of the session was lost.
         let code = if ending == "eof" { 10 } else { 0 };
         assert_eq!(run.exit(6).code(), Some(code), "framed exit after {ending}");
+        let events = std::fs::read_to_string(run.root.path().join("events")).unwrap();
+        assert!(
+            events.lines().any(|line| {
+                serde_json::from_str::<Value>(line)
+                    .is_ok_and(|event| event["type"] == "process_end" && event["exit_code"] == code)
+            }),
+            "no process_end with exit code {code} after {ending}: {events}"
+        );
         assert!(
             run.root.path().join("work/swept").exists(),
             "the command did not get TERM before {ending} exited"

@@ -40,13 +40,20 @@ framed chat.
 
 `/changes` lists the files written by each turn, newest first. `/undo [N] [path ...]`
 undoes those changes; `/redo [N] [path ...]` reapplies them. Omit `N` to undo the
-newest turn with changes to undo or redo the oldest turn with changes to redo. Omit paths
+newest turn with changes to undo or redo the turn undone most recently. Omit paths
 to select the whole turn.
 Use double quotes for a path with spaces, for example `/undo 4 "notes for review.md"`.
 These commands run between turns. Files that no longer match the recorded state are
 left alone, and one conflict does not stop the other files. Undo a later turn's change
 to the same file first. Undo does not remove the directories created by a write.
 A failed turn shares its number with the next prompt, and `/changes` lists both under that number.
+
+`/diff [N] [path ...]` shows added and removed lines with three lines of context. Omit `N`
+for the newest turn with a recorded file, and omit paths for all that turn's files. It uses
+the same path quoting as `/undo` and only shows diffs for files that still match the recorded
+result. Undone, missing, or changed files are reported without their contents; binary files
+show only byte counts. Counts and hunks describe redacted text. Long lines and large replies
+are clipped. `/diff` is read-only and does not tell the model what it showed.
 
 Only `write_file` and `edit_file` in the work folder are recorded, not shell or monitor
 commands, MCP tools, outside trusted paths, or network effects. Files written by agents

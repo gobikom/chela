@@ -998,6 +998,20 @@ fn both_chat_loops_replay_workspace_files_and_notify_the_model() {
         assert_eq!(std::fs::read(&path).unwrap(), b"original turn bytes");
         send_command(&mut chat, kind, "changes", "");
         chat.wait_evidence(Evidence::Reply("changes", "\"บันทึก งาน\": created"));
+        send_command(&mut chat, kind, "diff", r#"1 "บันทึก งาน""#);
+        chat.wait_evidence(Evidence::Reply("diff", "+original turn bytes"));
+        let events = chat.events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["type"] == "command_reply" && e["command"] == "diff")
+                .count(),
+            1
+        );
+        assert!(!events.iter().any(|e| e["type"] == "turn_files"));
+        send_command(&mut chat, kind, "diff", "\"unclosed");
+        chat.wait_evidence(Evidence::Reply("diff", "Usage: /diff [N] [path ...]"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"original turn bytes");
         send_command(&mut chat, kind, "undo", r#"1 "บันทึก งาน""#);
         chat.wait_evidence(Evidence::Reply("undo", "\"บันทึก งาน\": undone"));
         assert!(!path.exists());
@@ -1017,6 +1031,12 @@ fn both_chat_loops_replay_workspace_files_and_notify_the_model() {
         }
         chat.say("what changed?");
         chat.wait_turns(2);
+        assert!(!mock
+            .bodies()
+            .last()
+            .unwrap()
+            .contains("+original turn bytes"));
+        assert!(!mock.bodies().last().unwrap().contains("@@ -0,0"));
         chat.wait_evidence(Evidence::Request("undid 1 file(s) from turn 1"));
         chat.wait_evidence(Evidence::Request("redid 1 file(s) from turn 1"));
 

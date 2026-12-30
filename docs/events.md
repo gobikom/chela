@@ -45,7 +45,7 @@ about how commands are treated:
   true` commands are confined regardless; with `policy: allow-all` there is no rule to lift.
 - `commands` (chela#609): the slash commands this session takes as signed `command` frames
   (`status`, `bg`, `skills`, `model`, `tasks`, `orchestrate`, `goal`, `compact`, `retry`,
-  `changes`, `undo`, `redo`).
+  `changes`, `diff`, `undo`, `redo`).
   Proactive approval sessions also list `proactive`, and unattended ones list `proposals`.
   A frame for either command when its flag is off gets `command_reply` with code
   `unavailable`. `commands` is left out without `--approval-channel`.
@@ -53,7 +53,9 @@ about how commands are treated:
 An `/undo` or `/redo` emits one `turn_files` event with `turn` (the selected turn number,
 or `null` if none could be selected), `action` (`undo` or `redo`), and `files` (a list of
 `{path, result}` objects). It never includes file contents. Framed file commands also send
-one `command_reply`. `/changes` only replies; it does not emit a `turn_files` event.
+one `command_reply`. `/changes` and `/diff` only reply; neither emits `turn_files`.
+A `/diff` reply has code `ok`, `partial` if some selected files could not be shown,
+or `refused` if none could be shown. Its lines can include redacted hunks.
 
 A wake turn uses the normal turn events and adds `wake_source` to `task_start`.
 It emits no `input_taken`. A STOP switch reports `killed_by_switch`, a held goal
