@@ -113,6 +113,10 @@ impl Live {
         }
     }
 
+    pub fn process_ended(&self) -> bool {
+        self.last_kind == "process_end"
+    }
+
     /// Busy goes back to what chela still does.
     pub fn settle(&mut self) {
         self.busy = self.turn_open
@@ -1843,6 +1847,9 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
             close_marks_partial(live, &v, "total_cost_usd", live.process_counted);
             (live.task_counted, live.process_counted) = ((0.0, 0), (0.0, 0));
             live.exit_code = v["exit_code"].as_i64();
+            (live.busy, live.turn_open, live.input_turn) = (false, false, false);
+            live.compacts.clear();
+            live.promoted_steers.clear();
             live.stop_tools();
             live.batches.retain(|batch| batch != ASKED); // it answered every command it ran
             vec![vec![s(

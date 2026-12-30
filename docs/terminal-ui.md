@@ -6,9 +6,11 @@ The draft box starts at one text row and grows to six, with fewer rows on short 
 
 ## Keys in the input box
 
-Left and Right move by one character cluster; Backspace and Delete remove one before or after the cursor. Home and End go to the ends of the row as shown. Up and Down move through wrapped rows and typed newlines, keeping your starting column until you press another key.
+Left and Right move by one character cluster; Backspace and Delete remove one before or after the cursor. Home and End go to the ends of the row as shown. On a full row that wraps onto the next row, End stops before the last cluster because there is no cell after it. Up and Down move through wrapped rows and typed newlines, keeping your starting column until you press another key or recall a history entry.
 
 Up at the first row recalls older entries. Down at the last row recalls newer entries and brings back your draft after the newest one. Editing a recalled entry makes it your draft, in place of the one you had before. History includes sent prompts and commands, is kept only in memory for this session, and holds up to 100 entries or 1 MiB. A single entry over 1 MiB is not kept. Approval edits are not saved in history. Open menus and panels take their own navigation keys.
+
+With the approval channel on, if the session refuses `/proactive` or `/proposals` because it was started without the required flags, the draft box clears. Editing the command cannot enable it. If chela exits while an approval card is open, the card closes and the transcript says the request was not answered.
 
 ## Tool rows
 

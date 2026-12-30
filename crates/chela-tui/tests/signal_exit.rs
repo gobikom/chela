@@ -451,6 +451,17 @@ fn an_ignored_hang_up_stays_ignored() {
     assert_gone(&[session]);
 }
 
+/// chela#715: the terminal goes and no HUP arrives. The read then returns at once for ever, so
+/// chela-tui has to see the loss itself.
+#[test]
+fn a_terminal_that_goes_without_a_hang_up_signal_ends_it() {
+    let mut tui = Tui::start("gone", true);
+    let session = tui.pid("session");
+    tui.hang_up();
+    assert_eq!(tui.exit().signal(), Some(libc::SIGHUP));
+    assert_gone(&[session]);
+}
+
 /// chela#632: a SIGKILL alone would leave the command chela runs without chela. A quit, and the
 /// signal that ends chela-tui, ask chela first: with a TERM, then with the one that means now.
 #[test]
