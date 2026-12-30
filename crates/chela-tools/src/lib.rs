@@ -74,6 +74,7 @@ pub mod msg_send;
 pub mod sandbox;
 pub mod spawn_gate;
 pub mod subagent;
+pub mod turn_files;
 pub mod worker_exec;
 pub mod worker_inproc;
 

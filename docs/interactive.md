@@ -38,6 +38,25 @@ framed chat.
 
 ## Commands
 
+`/changes` lists the files written by each turn, newest first. `/undo [N] [path ...]`
+undoes those changes; `/redo [N] [path ...]` reapplies them. Omit `N` to undo the
+newest turn with changes to undo or redo the oldest turn with changes to redo. Omit paths
+to select the whole turn.
+Use double quotes for a path with spaces, for example `/undo 4 "notes for review.md"`.
+These commands run between turns. Files that no longer match the recorded state are
+left alone, and one conflict does not stop the other files. Undo a later turn's change
+to the same file first. Undo does not remove the directories created by a write.
+A failed turn shares its number with the next prompt, and `/changes` lists both under that number.
+
+Only `write_file` and `edit_file` in the work folder are recorded, not shell or monitor
+commands, MCP tools, outside trusted paths, or network effects. Files written by agents
+(the `agent` tool) are not covered.
+Files over 8 MiB are not undoable. To stay within 64 MiB, older undone changes lose
+redo first; only then are older applied turns dropped from undo history. Nothing is
+saved across restarts. Do not edit the same files concurrently
+with undo or redo: the filesystem does not provide an atomic compare-and-write or
+compare-and-delete.
+
 `/compact [instructions]` (chela#844) summarises the conversation on demand. It runs
 between turns — a line typed mid-turn is queued until the turn ends — and it ignores the
 auto-compaction estimate, so it fires even when the automatic path would decline the

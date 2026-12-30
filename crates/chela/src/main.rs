@@ -157,6 +157,8 @@ OPTIONS:
                           /retry resumes the last failed task,
                           /compact [instructions] summarises the conversation now (between turns),
                           /bg lists background work; /queue lists queued lines (terminal only).
+                          /changes lists turn files; /undo [N] [path ...] and /redo [N] [path ...] replay them.
+                          Without N, undo picks the newest eligible turn and redo picks the oldest.
                           A line that is exactly `STOP` or `/stop` cancels the
                           running turn (same as a first Ctrl-C).
                           `/steer <text>` mid-turn injects <text> into the
@@ -3674,6 +3676,7 @@ impl TurnObserver for StreamObserver {
     }
 
     fn on_turn_start(&mut self, turn: u32) {
+        chela_tools::turn_files::start_turn(turn);
         self.tool_status.clear();
         self.emitter.emit_lossy(&Event::TurnStart { turn });
     }
@@ -8502,6 +8505,9 @@ fn build_runtime_with_emitter(
         ))),
     );
     runtime = runtime.with_observer(observer);
+    if interactive {
+        chela_tools::turn_files::install(confinement);
+    }
     runtime = runtime.with_context_window(model_context_window);
     let (mcp_names, mcp_names_unlisted) = loaded_mcp_names(
         mcp_servers
@@ -10051,6 +10057,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             elog!("{}", intent_nudge::unrecognised_warning(&value));
         }
     }
+    let mut file_notes = chela_kernel::UserShellLedger::default();
     let orchestrate_restricted = orchestrate_restricted(&options);
     let bundle = match build_runtime(options, true) {
         Ok(b) => b,
@@ -10592,8 +10599,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         if let Some(u) = &unattended {
             u.on_line(wake_source.is_some());
         }
-        // chela#999 PR-1: a wake turn's text is never a slash command.
-        let action = if wake_source.is_some() {
+        // Wakes and carried-over steering are prompts, not typed file commands.
+        let action = if wake_source.is_some()
+            || (matches!(taken_from, plain_input::Taken::Steer(_))
+                && conversation_commands::file_command_line(line.trim()).is_some())
+        {
             LineAction::Send(line.trim().to_string())
         } else {
             classify_line(&line)
@@ -10681,6 +10691,21 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 );
                 // chela#543: write_line re-arms the prompt flag — no manual
                 // re_arm_prompt() needed after non-task commands.
+                if let Some(ref renderer) = text_renderer {
+                    lock_renderer(renderer).render_prompt_block();
+                }
+                continue;
+            }
+            LineAction::TurnFiles(name, args) => {
+                conversation_commands::run_file_command(
+                    &name,
+                    &args,
+                    &mut runtime,
+                    &mut file_notes,
+                    &secret_redactor,
+                    &emitter,
+                    reply_json,
+                );
                 if let Some(ref renderer) = text_renderer {
                     lock_renderer(renderer).render_prompt_block();
                 }
@@ -10922,7 +10947,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                                 } else {
                                     None
                                 };
-                                runtime.run_turn_with_skill(&user_msg, &skill_context)
+                                runtime.run_turn_with_skill(
+                                    file_notes.prompt_with_shared(&user_msg),
+                                    &skill_context,
+                                )
                             },
                         )
                     }
@@ -11023,7 +11051,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         } else {
                             None
                         };
-                        runtime.run_turn(&prompt)
+                        runtime.run_turn(file_notes.prompt_with_shared(&prompt))
                     },
                 )
             }
@@ -11049,13 +11077,14 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     if let Some(state) = retry_state {
                         runtime.retry_with(Some(state), false);
                     }
-                    runtime.run_turn(&prompt)
+                    runtime.run_turn(file_notes.prompt_with_shared(&prompt))
                 },
             )
         };
         // chela#827 PR-A: the turn is done — drop now, not at loop-body end,
         // so an idle SIGINT during the bookkeeping below is treated as idle
         // again, not routed as a turn-cancel.
+        chela_tools::turn_files::end_turn();
         drop(busy_echo);
         drop(turn_guard);
         if goal_check {
@@ -11457,6 +11486,7 @@ enum LineAction {
     Compact(Option<String>),
     /// chela#888 P3a: `/goal` (None → show), `/goal clear`, or `/goal <text>`.
     Goal(Option<String>),
+    TurnFiles(String, String),
     Send(String),
 }
 
@@ -11604,9 +11634,11 @@ fn input_kind(
     match action {
         LineAction::Skip => InputKind::Skip,
         LineAction::Quit => InputKind::Quit,
-        LineAction::Retry | LineAction::Model(_) | LineAction::Compact(_) | LineAction::Goal(_) => {
-            InputKind::Command
-        }
+        LineAction::Retry
+        | LineAction::Model(_)
+        | LineAction::Compact(_)
+        | LineAction::Goal(_)
+        | LineAction::TurnFiles(_, _) => InputKind::Command,
         LineAction::Send(s) => {
             let t = s.trim();
             let skills_prefix = t
@@ -11645,6 +11677,8 @@ fn classify_line(raw: &str) -> LineAction {
         // must reach the model as the one prompt it is, not be consumed as
         // command arguments).
         LineAction::Send(trimmed.to_string())
+    } else if let Some((command, args)) = conversation_commands::file_command_line(trimmed) {
+        LineAction::TurnFiles(command.to_string(), args.to_string())
     } else if trimmed == "/exit" || trimmed == "/quit" {
         LineAction::Quit
     } else if trimmed == "/retry" {
@@ -14070,6 +14104,7 @@ mod tests {
         use chela_kernel::capability::{Ceiling, Request};
         use std::collections::BTreeSet;
         use std::sync::Arc;
+        let _lock = test_env_lock(); // build_emitter reads CHELA_EVENT_LOG and CHELA_HOME.
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
         let ts = base.join("ts");

@@ -282,6 +282,7 @@ pub fn read_file_fingerprinted_with_ctx(
         start_index.saturating_add(limit).min(lines.len())
     });
     let selected = lines[start_index..end_index].join("\n");
+    crate::turn_files::note_read(&absolute_path, witness);
 
     Ok((
         ReadFileOutput {
@@ -333,7 +334,10 @@ pub fn edit_file_with_ctx(
 ) -> io::Result<EditFileOutput> {
     // Read AND write through one verified handle. Re-opening by path to write would
     // reintroduce the same check-then-use gap this function just closed for the read.
+    let recording = crate::turn_files::begin_write();
     let (mut file, absolute_path) = open_confined_for_write(path, ctx)?;
+    let path_lock = recording.lock_path(&absolute_path);
+    path_lock.require_read(fingerprint_of(&file.metadata()?))?;
     let mut original_file = String::new();
     file.read_to_string(&mut original_file)?;
     if old_string == new_string {
@@ -360,14 +364,19 @@ pub fn edit_file_with_ctx(
     let pin = crate::user_read_gate::installed_read_pin();
     let servable = crate::user_read_gate::servable(pin, &file, original_file.as_bytes());
     file.seek(io::SeekFrom::Start(0))?;
-    file.set_len(0)?;
-    file.write_all(updated.as_bytes())?;
+    path_lock.record(
+        &mut file,
+        Some(original_file.as_bytes()),
+        updated.as_bytes(),
+        |file| overwrite(file, updated.as_bytes()),
+    )?;
     if servable {
         crate::user_read_gate::record_written(&file, &absolute_path, updated.as_bytes());
     } else {
         crate::user_read_gate::forget_written(&file);
     }
-
+    drop(path_lock);
+    drop(recording);
     Ok(EditFileOutput {
         file_path: absolute_path.to_string_lossy().into_owned(),
         old_string: old_string.to_owned(),
@@ -1589,6 +1598,29 @@ fn leaf_is_regular(parent: &File, leaf: &std::ffi::CStr, relative: &str) -> io::
     }
 }
 
+#[cfg(unix)]
+fn open_single_root_leaf(
+    parent: &File,
+    leaf: &std::ffi::CStr,
+    flags: libc::c_int,
+) -> io::Result<File> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    // SAFETY: the verified parent fd is live and the leaf is NUL terminated.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            leaf.as_ptr(),
+            flags | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_NOCTTY,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful openat returned a fresh owned fd.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
 /// chela#131 fix: open a regular file under the single root without ever blocking.
 /// A3 (M1): the parent dir is resolved and opened (`open_parent_dir`), the leaf is checked
 /// with `fstatat(AT_SYMLINK_NOFOLLOW)` and opened `openat(O_NONBLOCK|O_NOFOLLOW)` through
@@ -1605,7 +1637,6 @@ fn open_file_in_single_root(
     };
     #[cfg(unix)]
     let file = {
-        use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
         let parent = match open_parent_dir(&dir, &relative, ctx) {
             Ok(parent) => parent,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -1615,27 +1646,19 @@ fn open_file_in_single_root(
         if !leaf_is_regular(&parent, &c_leaf, &relative)? {
             return Ok(None);
         }
-        // SAFETY: a live verified parent fd and a NUL-terminated name.
-        let fd = unsafe {
-            libc::openat(
-                parent.as_raw_fd(),
-                c_leaf.as_ptr(),
-                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            let error = io::Error::last_os_error();
-            return match error.raw_os_error() {
-                Some(libc::ENOENT) => Ok(None),
-                Some(libc::ELOOP) => Err(symlink_refused(&relative)),
-                _ => Err(io::Error::new(
-                    error.kind(),
-                    format!("open {relative}: {error}"),
-                )),
-            };
+        match open_single_root_leaf(&parent, &c_leaf, libc::O_RDONLY) {
+            Ok(file) => file,
+            Err(error) => {
+                return match error.raw_os_error() {
+                    Some(libc::ENOENT) => Ok(None),
+                    Some(libc::ELOOP) => Err(symlink_refused(&relative)),
+                    _ => Err(io::Error::new(
+                        error.kind(),
+                        format!("open {relative}: {error}"),
+                    )),
+                }
+            }
         }
-        // SAFETY: fd is a fresh owned descriptor from a successful openat.
-        unsafe { File::from_raw_fd(fd) }
     };
     #[cfg(not(unix))]
     let file = {
@@ -2072,10 +2095,11 @@ fn open_confined_for_write(path: &str, ctx: &ConfinementContext) -> io::Result<(
 /// `openat` create is anchored to that VERIFIED parent handle exactly as the
 /// workspace case is.
 #[cfg(unix)]
-fn create_file_confined_with_ctx(
+fn create_file_confined_with_ctx<'a>(
     path: &str,
     ctx: &ConfinementContext,
-) -> io::Result<(File, PathBuf, bool)> {
+    recording: &'a crate::turn_files::Recording<'_>,
+) -> io::Result<(File, PathBuf, bool, crate::turn_files::PathLock<'a>)> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::io::{AsRawFd, FromRawFd};
@@ -2122,6 +2146,9 @@ fn create_file_confined_with_ctx(
     refuse_git_internals(&target)?; // canonical parent: a symlink into `.git/` is caught here
     refuse_vendored_copy(&target)?;
 
+    // Reserve the canonical target before O_EXCL so another writer cannot record
+    // an empty newly created file as the first state of the turn.
+    let path_lock = recording.lock_path(&target);
     // SAFETY: `openat(2)` with O_CREAT|O_EXCL|O_NOFOLLOW relative to the
     // verified parent FD. O_NOFOLLOW refuses a leaf that is a symlink, closing
     // the create-side of the swap race; O_EXCL makes creation atomic.
@@ -2152,14 +2179,20 @@ fn create_file_confined_with_ctx(
         // Verify the created object is what the canonical path now names.
         verify_handle_matches_path(&file, &target, ctx)?;
         created.disarm();
-        Ok((file, target, true))
+        Ok((file, target, true, path_lock))
     } else {
         let error = create_error.expect("fd < 0 implies create_error was captured");
         if error.kind() == io::ErrorKind::AlreadyExists {
             // Existing file: the standard write-open discipline applies.
             let (file, checked) = open_confined_for_write(&target.to_string_lossy(), ctx)?;
             created.disarm();
-            Ok((file, checked, false))
+            let path_lock = if checked == target {
+                path_lock
+            } else {
+                drop(path_lock);
+                recording.lock_path(&checked)
+            };
+            Ok((file, checked, false, path_lock))
         } else {
             Err(error)
         }
@@ -2172,10 +2205,11 @@ fn create_file_confined_with_ctx(
 /// chela's target is Linux; see `same_object`'s non-unix note for the same
 /// precedent.
 #[cfg(not(unix))]
-fn create_file_confined_with_ctx(
+fn create_file_confined_with_ctx<'a>(
     path: &str,
     ctx: &ConfinementContext,
-) -> io::Result<(File, PathBuf, bool)> {
+    recording: &'a crate::turn_files::Recording<'_>,
+) -> io::Result<(File, PathBuf, bool, crate::turn_files::PathLock<'a>)> {
     crate::user_read::session_root_check()?; // chela#41, as the unix arm
     let ctx = &ConfinementContext {
         root: ctx.root.clone(),
@@ -2205,6 +2239,7 @@ fn create_file_confined_with_ctx(
     refuse_paid_budget_write(&target, ctx)?;
     refuse_git_internals(&target)?;
     refuse_vendored_copy(&target)?;
+    let path_lock = recording.lock_path(&target);
     match fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -2214,12 +2249,18 @@ fn create_file_confined_with_ctx(
         Ok(file) => {
             verify_handle_matches_path(&file, &target, ctx)?;
             created.disarm();
-            Ok((file, target, true))
+            Ok((file, target, true, path_lock))
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             let (file, checked) = open_confined_for_write(&target.to_string_lossy(), ctx)?;
             created.disarm();
-            Ok((file, checked, false))
+            let path_lock = if checked == target {
+                path_lock
+            } else {
+                drop(path_lock);
+                recording.lock_path(&checked)
+            };
+            Ok((file, checked, false, path_lock))
         }
         Err(error) => Err(error),
     }
@@ -2452,26 +2493,31 @@ pub fn write_file_with_ctx(
     content: &str,
     ctx: &ConfinementContext,
 ) -> io::Result<WriteFileOutput> {
-    let (mut file, absolute_path, is_new) = create_file_confined_with_ctx(path, ctx)?;
-    let original_file = if is_new {
+    let recording = crate::turn_files::begin_write();
+    let (mut file, absolute_path, is_new, path_lock) =
+        create_file_confined_with_ctx(path, ctx, &recording)?;
+    let original_bytes = if is_new {
         None
     } else {
-        let mut buffer = String::new();
-        // Cycle 2: only INVALID DATA (non-UTF8) leaves `None` — the file
-        // cannot be patched but can still be replaced, and an empty original
-        // next to a "update" kind would read as "the file was empty", which is
-        // false. Any OTHER read failure (EIO, a race) PROPAGATES: proceeding to
-        // truncate on an I/O error would destroy a file we could not read.
-        match file.read_to_string(&mut buffer) {
-            Ok(_) => Some(buffer),
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => None,
-            Err(error) => return Err(error),
-        }
+        let mut buffer = Vec::new();
+        file.read_to_end(&mut buffer)?;
+        Some(buffer)
     };
-    file.set_len(0)?;
-    file.seek(io::SeekFrom::Start(0))?;
-    file.write_all(content.as_bytes())?;
+    // Seek before truncating, so a seek failure cannot discard the baseline.
+    let rewind = file.rewind();
+    path_lock.record(
+        &mut file,
+        original_bytes.as_deref(),
+        content.as_bytes(),
+        |file| match rewind {
+            Ok(()) => overwrite(file, content.as_bytes()),
+            Err(error) => (false, Err(error)),
+        },
+    )?;
     crate::user_read_gate::record_written(&file, &absolute_path, content.as_bytes());
+    drop(path_lock);
+    drop(recording);
+    let original_file = original_bytes.and_then(|bytes| String::from_utf8(bytes).ok());
 
     Ok(WriteFileOutput {
         kind: if is_new {
@@ -2489,6 +2535,130 @@ pub fn write_file_with_ctx(
         original_file,
         git_diff: None,
     })
+}
+
+fn overwrite(file: &mut File, content: &[u8]) -> (bool, io::Result<()>) {
+    match file.set_len(0) {
+        Ok(()) => (true, file.write_all(content)),
+        Err(error) => (false, Err(error)),
+    }
+}
+
+/// Replay uses the ordinary write policy, but unlike model writes it never follows
+/// a link at the stored leaf, accepts aliases, or creates parent directories.
+#[cfg(unix)]
+pub(crate) fn replay_file(
+    ctx: &ConfinementContext,
+    path: &Path,
+    replacement: Option<&crate::turn_files::Image>,
+    check: impl FnOnce(Option<&crate::turn_files::Image>) -> Result<(), &'static str>,
+) -> Result<Option<crate::turn_files::Image>, &'static str> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::io::AsRawFd as _;
+
+    let denied = |_| "path is no longer a writable regular file in the work folder";
+    let missing = |e: io::Error| {
+        if e.kind() == io::ErrorKind::NotFound {
+            "missing"
+        } else {
+            denied(e)
+        }
+    };
+    let name = path.to_str().ok_or("unsupported file name")?;
+    let target = ctx.root.join(path);
+    crate::user_read::session_root_check().map_err(denied)?;
+    refuse_git_internals(&target).map_err(denied)?;
+    refuse_vendored_copy(&target).map_err(denied)?;
+    refuse_paid_budget_write(&target, ctx).map_err(denied)?;
+    let (dir, leaf, relative) = split_in_single_root(name, ctx).map_err(missing)?;
+    if dir.join(&leaf) != target {
+        return Err("path was redirected");
+    }
+    let parent = open_parent_dir(&dir, &relative, ctx).map_err(missing)?;
+    let leaf = leaf_cstring(&leaf).map_err(denied)?;
+    let exists = leaf_is_regular(&parent, &leaf, &relative)
+        .map_err(|_| "path is a link or not a regular file")?;
+    let open = |flags| open_single_root_leaf(&parent, &leaf, flags);
+    let verify_parent = || {
+        verify_handle_matches_path(&parent, &dir, ctx).map_err(missing)?;
+        if crate::user_read::fd_path(&parent).map_err(denied)? != dir {
+            return Err("directory was redirected");
+        }
+        crate::user_read::session_root_check().map_err(denied)
+    };
+    let verify = |file: &File| {
+        verify_parent()?;
+        if crate::user_read::fd_path(file).map_err(denied)? != target {
+            return Err("path was redirected");
+        }
+        let meta = fs::symlink_metadata(&target).map_err(missing)?;
+        let handle = file.metadata().map_err(denied)?;
+        if !meta.is_file()
+            || same_object(&handle, &meta).is_err()
+            || !handle.is_file()
+            || handle.nlink() != 1
+        {
+            return Err("path was replaced or is linked");
+        }
+        refuse_paid_budget_inode(&handle, ctx).map_err(denied)?;
+        crate::user_read::session_root_check().map_err(denied)?;
+        Ok(handle)
+    };
+    if !exists {
+        check(None)?;
+        let image = replacement.ok_or("missing")?;
+        verify_parent()?;
+        let mut file = open(libc::O_RDWR | libc::O_CREAT | libc::O_EXCL)
+            .map_err(|_| "could not create file without replacing another entry")?;
+        verify(&file)?;
+        crate::user_read_gate::forget_written(&file);
+        file.write_all(&image.bytes)
+            .and_then(|()| file.set_permissions(fs::Permissions::from_mode(image.mode)))
+            .map_err(|_| "could not write restored file (it may be incomplete)")?;
+        return Ok(None);
+    }
+    let flags = if replacement.is_some() {
+        libc::O_RDWR
+    } else {
+        libc::O_RDONLY
+    };
+    let mut file = open(flags).map_err(missing)?;
+    let before = verify(&file)?;
+    let current = crate::turn_files::Image::read(&mut file)
+        .map_err(denied)?
+        .ok_or("changed after the turn (file is too large)")?;
+    check(Some(&current))?;
+    file.rewind().map_err(denied)?;
+    // Detect changes during the read and check the directory entry again immediately
+    // before mutation. POSIX does not offer an atomic compare-and-unlink/write.
+    let now = verify(&file)?;
+    if (before.ctime(), before.ctime_nsec()) != (now.ctime(), now.ctime_nsec()) {
+        return Err("changed while checking the file");
+    }
+    crate::user_read_gate::forget_written(&file);
+    if let Some(image) = replacement {
+        overwrite(&mut file, &image.bytes)
+            .1
+            .and_then(|()| file.set_permissions(fs::Permissions::from_mode(image.mode)))
+            .map_err(|_| "could not write restored file (it may be incomplete)")?;
+    } else {
+        // SAFETY: live verified parent fd and a NUL-terminated leaf. No directory
+        // flag and no symlink following. The identity was just checked above.
+        if unsafe { libc::unlinkat(parent.as_raw_fd(), leaf.as_ptr(), 0) } != 0 {
+            return Err("could not delete file");
+        }
+    }
+    Ok(Some(current))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn replay_file(
+    _: &ConfinementContext,
+    _: &Path,
+    _: Option<&crate::turn_files::Image>,
+    _: impl FnOnce(Option<&crate::turn_files::Image>) -> Result<(), &'static str>,
+) -> Result<Option<crate::turn_files::Image>, &'static str> {
+    Err("file replay is unavailable on this platform")
 }
 
 /// Confirm `file` is the same filesystem object that `expected` names, and that `expected`
