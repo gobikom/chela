@@ -1897,7 +1897,7 @@ mod tests {
         let result = compact_session(
             &session,
             CompactionConfig::default(),
-            2_000,
+            5_000, // The preserved window and head fit without rescue.
             &mut client,
             &CompactTrigger::Auto,
         );
@@ -2674,15 +2674,14 @@ mod tests {
     /// use to silence an AUTO `on_compact` that base fired unconditionally).
     #[test]
     fn manual_compact_fallback_rewrite_marks_rewrote_session_even_when_estimate_grows() {
-        // 4 x 70,000 chars ≈ 70,000 est. tokens against a 60,000 target: over
-        // target, and all 4 messages sit inside the preserved window (keep = 4)
-        // → split_at 0, no provider call, no oversized message.
-        let session = session_with(4, 70_000);
+        // Four blocks already at the rescue floor exceed the 600-token target,
+        // but cannot be shortened. All four are preserved, so only the head is added.
+        let session = session_with(4, 1_024);
         let mut client = ScriptedClient::text("unused");
         let result = compact_session(
             &session,
             CompactionConfig::default(),
-            60_000,
+            600,
             &mut client,
             &CompactTrigger::Manual { instructions: None },
         );

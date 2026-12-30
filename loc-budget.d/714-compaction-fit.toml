@@ -1,0 +1,5 @@
+# Refs chela#714: share the rescue cap using the real estimator, and predict post-batch occupancy.
+# Production LOC: chela-context 14603 to 14664 (3 spare), chela-kernel 23420 to 23461.
+[budgets]
+chela-context = 58
+chela-kernel = 41

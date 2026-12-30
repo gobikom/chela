@@ -73,8 +73,10 @@ label and age — or `Background: nothing running`. On a terminal the pinned sta
 also ends with one dim tray row (`⧗ 2 agents (…) · 1 monitor (…) · /bg`) while any are
 running; monitor descriptions go through the monitor's secret redactor.
 
-Auto-compaction triggers on the provider's real occupancy (above 80% of the window). It then
-sizes the summary with a local `chars/4` estimate, and that estimate under-reads dense
+At the end of a tool batch, auto-compaction triggers above 80% of the window, counting the
+provider's last measured occupancy plus estimated growth from the new assistant message and
+tool results. Growth in text is scaled by the task's token-density ratio; image growth is not.
+Compaction sizes the summary with a local `chars/4` estimate, which under-reads dense
 content: source code, JSON and non-Latin text. Since chela#844 W3-1, chela keeps a
 per-task ratio: the provider's token count for a request divided by the local
 estimate of the same request. Before it decides whether the session is under the 60%

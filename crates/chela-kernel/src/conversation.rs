@@ -2,8 +2,8 @@
 //!
 //! Derived from claw-code `runtime/conversation.rs` (972 LOC). Slimmed for v0:
 //! the `HookRunner` pre/post-tool machinery is DELETED (hooks are v2). As of M3
-//! the loop compacts for real, on the provider's own token counts rather than a
-//! character estimate — see [`crate::compact`]. See PATCHES.md.
+//! the loop compacts using provider occupancy and estimated growth since the last
+//! request — see [`crate::compact`]. See PATCHES.md.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::{Display, Formatter};
@@ -1166,7 +1166,7 @@ pub trait ToolExecutor {
     ///
     /// A cache entry stands for a result the model can still see in its history.
     /// Compaction can summarise that message away, drop it, or — subtler — leave
-    /// it in place with its body cut down by `truncate_oversized_message`. In
+    /// it in place with its body shortened by truncation. In
     /// every one of those cases a stub served afterwards would point at content
     /// that is no longer there.
     ///
@@ -3397,6 +3397,8 @@ pub struct ConversationRuntime<C, T> {
     /// `Declined` check means something for dense content (chela#844 W3-1). Reset to
     /// 1.0 by [`Self::reset`] and whenever the context window changes (model switch).
     estimate_ratio: f64,
+    /// Text and image estimate paired with the latest measured direct-API usage.
+    last_request_estimate: Option<(usize, usize)>,
     /// chela#10: images a provider refused, by model. They are not sent to it again.
     refused_images: HashSet<u64>,
     observer: Box<dyn TurnObserver>,
@@ -3700,6 +3702,7 @@ where
             spend,
             compaction_config: CompactionConfig::default(),
             estimate_ratio: 1.0,
+            last_request_estimate: None,
             refused_images: HashSet::new(),
             observer: Box::new(NoopObserver),
             turn_number: 0,
@@ -4805,6 +4808,7 @@ where
     /// the planning/intent sections — so the prompt matches a fresh session on
     /// the new model. History sections keep their bytes and order.
     pub fn rebuild_model_guidance(&mut self, model_name: &str, is_agent_model: bool) {
+        self.last_request_estimate = None;
         crate::prompt::rebuild_model_sections(
             &mut self.system_prompt,
             model_name,
@@ -5462,12 +5466,16 @@ where
     #[must_use]
     pub fn with_token_budget(mut self, tracker: UsageTracker) -> Self {
         self.usage_tracker = tracker;
+        self.last_request_estimate = None;
         self
     }
 
     /// Set the context window size on the runtime's existing usage tracker.
     #[must_use]
     pub fn with_context_window(mut self, window: u32) -> Self {
+        if window != self.usage_tracker.context_window_size() {
+            self.last_request_estimate = None;
+        }
         self.usage_tracker.set_context_window(window);
         self
     }
@@ -5478,15 +5486,41 @@ where
         &self.usage_tracker
     }
 
-    /// Whether the context is full enough to compact — **the** compaction trigger.
-    ///
-    /// Reads the provider's reported token counts, not an estimate over the session
-    /// text. chela#108 retired the character-count threshold rather than keeping both:
-    /// two live signals disagreeing about the same question is how the old one came to
-    /// fire on sessions the provider was perfectly happy with.
+    /// Whether measured occupancy plus estimated growth since that request exceeds 80%.
+    /// Without a comparable request estimate, uses only the measured occupancy.
     #[must_use]
     pub fn should_compact_by_budget(&self) -> bool {
-        self.usage_tracker.should_compact()
+        self.predicted_occupancy_pct() > 80.0
+    }
+
+    fn predicted_occupancy_pct(&self) -> f32 {
+        let window = self.usage_tracker.context_window_size();
+        let measured = self.usage_tracker.context_usage_pct();
+        let Some((text_before, images_before)) = self.last_request_estimate.filter(|_| window != 0)
+        else {
+            return measured;
+        };
+        let (text, mut images) = self.session_estimate_parts();
+        if !self.refused_images.is_empty() {
+            let model = self.api_client.active_model().unwrap_or_default();
+            let estimate = self.api_client.image_estimate();
+            let sent = self
+                .session
+                .messages
+                .iter()
+                .flat_map(|message| &message.blocks)
+                .filter(|block| {
+                    matches!(block, ContentBlock::Image(image)
+                    if !self.refused_images.contains(&image_key(model, image)))
+                })
+                .count();
+            images = sent.min(estimate.limit).saturating_mul(estimate.tokens);
+        }
+        let growth = (text.saturating_sub(text_before) as f64 * self.estimate_ratio) as usize;
+        let tokens = (self.usage_tracker.input_tokens_used() as usize)
+            .saturating_add(growth)
+            .saturating_add(images.saturating_sub(images_before));
+        (tokens as f64 / f64::from(window) * 100.0) as f32
     }
 
     // ---------------------------------------------------------------- memory (#288)
@@ -6019,6 +6053,7 @@ where
         // chela#844 W3-1: a new task's content has no bearing on the previous task's
         // density; re-measure from scratch.
         self.estimate_ratio = 1.0;
+        self.last_request_estimate = None;
         self.tool_executor.invalidate_tool_cache();
         // chela#288: clear per-session warn tracking; preserve config + connections.
         self.memory_warned_servers.clear();
@@ -6601,9 +6636,10 @@ where
         // failing" — opposite diagnoses — and the line built on it announced a mechanical
         // fallback on the one path where nothing fell back at all.
         eprintln!(
-            "[compact] trigger={} occupancy {:.0}%: {} — {} -> {} est. tokens, exhausted={}, ratio={:.2}",
+            "[compact] trigger={} occupancy {:.0}% (predicted {:.0}%): {} — {} -> {} est. tokens, exhausted={}, ratio={:.2}",
             trigger.label(),
             self.usage_tracker.context_usage_pct(),
+            self.predicted_occupancy_pct(),
             result.outcome.label(),
             result.tokens_before,
             result.tokens_after,
@@ -6664,6 +6700,9 @@ where
             }
             _ => None,
         };
+        if result.rewrote_session {
+            self.last_request_estimate = None;
+        }
         self.session = result.compacted_session;
         // chela#43 P2-b (R4.1): mail whose message compaction removed or rewrote is re-offered.
         self.mail
@@ -7348,6 +7387,7 @@ where
 
     fn rollback_to_snapshot(&mut self, snapshot: &TurnSnapshot) {
         self.session.messages.truncate(snapshot.message_count);
+        self.last_request_estimate = None;
         self.mail
             .rollback(&self.session, self.session_store.as_mut());
         NUDGE_SENT_THIS_TURN.with(|c| c.set(snapshot.nudge_sent));
@@ -7786,6 +7826,7 @@ where
                 self.report_calls(iteration, false, usage, cost_tail, calls);
 
                 if let Some(usage) = usage {
+                    self.last_request_estimate = None;
                     if let Some(model) = self.api_client.active_model() {
                         let new_window = context_window_for(model, self.model_table.as_deref()).0;
                         if new_window != self.usage_tracker.context_window_size() {
@@ -7872,6 +7913,10 @@ where
                     self.observer.on_text_discard();
                     self.report_calls(iteration, false, reported, tail, calls.clone())
                 })?;
+            let active_model_changed = self.api_client.active_model().unwrap_or_default() != model;
+            if active_model_changed {
+                self.last_request_estimate = None;
+            }
             self.report_calls(iteration, false, usage, cost_tail, calls);
             if let Some(usage) = usage {
                 // chela#472: re-derive context window when `/model` switches models.
@@ -7898,6 +7943,10 @@ where
                 }
                 let image_sample_changed = self.refused_images.len() != refused_before
                     || self.api_client.image_estimate() != image_estimate;
+                self.last_request_estimate = (!window_changed
+                    && !active_model_changed
+                    && !(images > 0 && image_sample_changed))
+                    .then_some(request_estimate);
                 let mut provider_tokens = self.usage_tracker.input_tokens_used();
                 if images > 0 && image_sample_changed {
                     provider_tokens = 0;
@@ -8656,16 +8705,9 @@ where
                 break;
             }
 
-            // HERE, and not earlier: the loop is about to build the next request from
-            // this session, and the trigger reads the usage the call above just
-            // reported. Before the first provider call nothing has been measured, so
-            // the trigger would be answering from a zeroed tracker.
+            // The next request includes the assistant and every result in this batch.
+            // Check their estimated growth against the last measured request before sending.
             if self.should_compact_by_budget() {
-                // chela#844 W3-3 re-plan: `compact_now` now returns the full
-                // `CompactSummary` (Invariant O — no bool collapse), so the
-                // `&&` short-circuit that kept `compact_now`'s side effects
-                // gated on `should_compact_by_budget()` is restructured as a
-                // nested `if` instead. Hook blocks are already reported by `compact_with`.
                 let summary = self.compact_now(&CompactTrigger::Auto)?;
                 if summary.stop {
                     exhausted_ending = true;
@@ -13602,6 +13644,144 @@ mod tests {
         .with_context_window(1_000)
     }
 
+    struct WindowCheckingApi {
+        window: u32,
+        ratio: f64,
+        calls: usize,
+        refused: usize,
+    }
+
+    impl ApiClient for WindowCheckingApi {
+        fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            let estimate =
+                chela_context::compaction::estimate_messages_tokens(&request.messages, false);
+            let input_tokens = (estimate as f64 * self.ratio) as u32;
+            if input_tokens > self.window {
+                self.refused += 1;
+                return Err(RuntimeError::new(
+                    "413 Payload Too Large: context_length_exceeded",
+                ));
+            }
+            if request.messages[0]
+                .plain_text()
+                .starts_with("Summarise this conversation:")
+            {
+                return Ok(finished(vec![
+                    AssistantEvent::TextDelta("summary".into()),
+                    AssistantEvent::MessageStop,
+                ]));
+            }
+            self.calls += 1;
+            Ok(finished(vec![
+                if self.calls == 1 {
+                    AssistantEvent::ToolUse {
+                        id: "new-call".into(),
+                        name: "noop".into(),
+                        input: "{}".into(),
+                    }
+                } else {
+                    AssistantEvent::TextDelta("finished".into())
+                },
+                AssistantEvent::Usage(TokenUsage {
+                    input_tokens,
+                    output_tokens: 10,
+                    ..TokenUsage::default()
+                }),
+                AssistantEvent::MessageStop,
+            ]))
+        }
+    }
+
+    #[test]
+    fn p116_dense_tool_results_fit_and_the_turn_finishes() {
+        let mut session = Session::new();
+        for id in ["a", "b", "c"] {
+            session.push(ConversationMessage::assistant(vec![
+                ContentBlock::ToolUse {
+                    id: id.into(),
+                    name: "read".into(),
+                    input: "{}".into(),
+                },
+            ]));
+            session.push(ConversationMessage::tool_result(
+                id,
+                "read",
+                "x".repeat(15_000),
+                false,
+            ));
+        }
+        let mut runtime = ConversationRuntime::new(
+            session,
+            WindowCheckingApi {
+                window: 40_000,
+                ratio: 3.5,
+                calls: 0,
+                refused: 0,
+            },
+            StaticToolExecutor::new().register("noop", |_| Ok("ok".into())),
+            PermissionPolicy::allow_all(),
+            vec![],
+        )
+        .with_context_window(40_000)
+        .with_compaction_config(CompactionConfig {
+            preserve_recent_messages: 9,
+            ..CompactionConfig::default()
+        });
+        let summary = runtime.run_turn("go").unwrap();
+        assert_eq!(summary.ended, TurnEnd::AssistantStopped);
+        // The final assistant response itself is not part of the compacted request.
+        let messages = &runtime.session().messages;
+        let sent = chela_context::compaction::estimate_messages_tokens(
+            &messages[..messages.len() - 1],
+            false,
+        );
+        assert!(sent <= 24_000 * 2 / 7);
+        assert_eq!(runtime.api_client.refused, 0);
+    }
+
+    #[test]
+    fn p116_large_new_tool_result_is_compacted_before_the_next_send() {
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            WindowCheckingApi {
+                window: 40_000,
+                ratio: 1.0,
+                calls: 0,
+                refused: 0,
+            },
+            StaticToolExecutor::new().register("noop", |_| Ok("x".repeat(108_000))),
+            PermissionPolicy::allow_all(),
+            vec![],
+        )
+        .with_context_window(40_000);
+        let summary = runtime.run_turn("p".repeat(64_000));
+        assert_eq!(runtime.api_client.refused, 0, "sent an over-window request");
+        assert_eq!(summary.unwrap().ended, TurnEnd::AssistantStopped);
+        assert_eq!(runtime.api_client.calls, 2);
+    }
+
+    #[test]
+    fn p116_an_under_target_prediction_declines_without_ending_the_turn() {
+        struct DeclineCount(Rc<RefCell<usize>>);
+        impl TurnObserver for DeclineCount {
+            fn on_compact(&mut self, before: usize, after: usize) {
+                assert_eq!(before, after, "compaction should decline");
+                *self.0.borrow_mut() += 1;
+            }
+        }
+
+        // Reported occupancy is only 79%, but the 180-token result pushes the
+        // prediction beyond the critical mark. The whole session is under target.
+        let mut runtime = runtime_at_occupancy(1, 4, 790);
+        runtime.tool_executor = StaticToolExecutor::new().register("noop", |_| Ok("x".repeat(720)));
+        let declines = Rc::new(RefCell::new(0));
+        runtime.observer = Box::new(DeclineCount(declines.clone()));
+        let summary = runtime.run_turn("go").unwrap();
+        assert_eq!(*declines.borrow(), 1);
+        assert_eq!(summary.ended, TurnEnd::AssistantStopped);
+        assert_eq!(summary.iterations, 2);
+    }
+
     // chela#844 W3-1 — calibration at the runtime-loop level (B1, B5, B6, B7, B9).
 
     #[test]
@@ -14290,9 +14470,9 @@ mod tests {
         // `tokens_before == tokens_after` and this shape violates it while
         // being a real rewrite — head injected, nothing dropped.
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Observed::default()));
-        let mut grew_arm = runtime_at_occupancy(4, 70_000, 10)
-            .with_context_window(100_000)
-            .with_observer(Box::new(Recorder(seen.clone())));
+        // Each preserved block is already at the rescue floor.
+        let mut grew_arm =
+            runtime_at_occupancy(4, 1_024, 10).with_observer(Box::new(Recorder(seen.clone())));
         let report = grew_arm.compact_manual(None).unwrap();
         assert_eq!(report.outcome, CompactionOutcome::NothingToSummarise);
         assert!(report.rewrote_session);
