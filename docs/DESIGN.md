@@ -489,10 +489,11 @@ count against the budget. Once the budget is used, chela still sends SIGSTOP and
 the terminating signal without waiting for the group to stop.
 If chela cannot inspect the member list, it waits only one short poll interval.
 The 2 s sweep grace includes the SIGTERM pass. Before SIGKILL, surviving Chela
-sub-agents share up to 250 ms to sweep their own groups. The refused-group and
-post-kill polling windows can each take up to 300 ms, for up to 2.85 s of sweep
-windows in all. Scheduling and in-flight probes can extend those windows. The
-35-second mark starts the sweep, not the final exit.
+sub-agents share up to 250 ms to sweep their own groups; ordinary groups are killed
+within that same window. The refused-group and post-kill polls can each take up to
+300 ms. These are sweep windows (up to 2.85 s), not a bound on total time to exit:
+spawn registration, scheduling, in-flight probes and exit reporting can add time.
+The 35-second mark starts the sweep, not the final exit.
 Only tracked groups are swept: children that leave their group (`setsid`) are
 not covered. `kill -9` of chela itself during a freeze can leave the group
 stopped until someone resumes or kills it. A dropped stdio MCP client uses the
@@ -1489,10 +1490,11 @@ resume(session_id) -> session                           # reattach from SQLite s
     `turn_end.stop_reason` and `turn_end.context_exhausted` — and neither is visible to a
     caller that only reads the exit code.
 - **Cancel/interrupt:** `interrupt` drops the in-flight direct API request on the next token
-  check (about 100 ms) and tears down `agent/` provider and bash groups with TERM, then KILL
-  after up to 5 s. It also stops sub-agents that observe the turn token, including background
-  sub-agents that see it before the next turn resets it. A stopped sub-agent sweeps its groups,
-  including monitors. Other tools finish before `turn_end {stop_reason: interrupted}`;
+  check (about 100 ms) and tears down `agent/` provider and bash groups with TERM, then KILL.
+  A surviving Chela child gets up to 250 ms to sweep its groups after the up-to-5 s TERM
+  grace, before KILL and reap. The token also stops sub-agents that observe it, including
+  background sub-agents that see it before the next turn resets it. A stopped sub-agent
+  sweeps its groups, including monitors. Other tools finish before `turn_end {stop_reason: interrupted}`;
   `interrupt_pending {tool}` reports the wait (MCP has a request timeout; a blocked syscall
   has no bound). `await_reply` checks the token on each ~100 ms poll instead.
 - **One-shot signals:** TERM, INT, HUP and QUIT sweep tracked groups before exiting by the signal.
@@ -1502,9 +1504,10 @@ resume(session_id) -> session                           # reattach from SQLite s
   In a one-shot run the `claude` CLI has no controlling terminal (`/dev/tty` does not open).
 - **Forced framed exit:** A second TERM kills tracked command groups without a TERM grace.
   Chela sub-agents get up to 250 ms together to kill their own tracked groups before the
-  parent sends SIGKILL to any that remain. The TUI still sends SIGKILL to the session
-  500 ms after its second TERM if the session is still running. A sub-agent that cannot
-  run its cleanup can still leave separate command groups behind.
+  parent sends SIGKILL to any that remain. This is a sweep window, not the total time to exit.
+  The TUI still sends SIGKILL to the session 500 ms after its second TERM if the session is
+  still running. A sub-agent that cannot run its cleanup can still leave separate command
+  groups behind.
 - **Approval/policy events:** `approval_request` surfaces 3-tier classification
   (auto_allow / require_approval / forbidden) to the caller; pool can auto-answer per
   agent config or escalate to นุด.

@@ -343,6 +343,7 @@ pub mod process_registry {
     }
 
     /// Publish shutdown, wait for in-flight spawns, and sweep. Hold the guard until exit.
+    /// If a fast exit arrives, finish this sweep and use its exit action before returning.
     #[must_use = "hold the spawn gate until exit"]
     pub fn sweep_for_exit(grace: Duration) -> (Vec<String>, MutexGuard<'static, ()>) {
         {
@@ -354,7 +355,61 @@ pub mod process_registry {
             }
         }
         let guard = SPAWN_GATE.lock().unwrap_or_else(PoisonError::into_inner);
-        (terminate_all(grace), guard)
+        let failures = terminate_all(grace);
+        #[cfg(unix)]
+        if let Some(fast) = FAST_SWEEP.get() {
+            (fast.exit)();
+        }
+        (failures, guard)
+    }
+
+    #[cfg(unix)]
+    struct FastSweep {
+        escalate: Instant,
+        exit: fn() -> !,
+    }
+
+    #[cfg(unix)]
+    static FAST_SWEEP: std::sync::OnceLock<FastSweep> = std::sync::OnceLock::new();
+
+    #[cfg(unix)]
+    fn fast_sweep_requested() -> bool {
+        FAST_SWEEP.get().is_some()
+    }
+
+    /// Give in-flight spawns time to register or be refused. A regular exit sweep keeps
+    /// the gate and skips its remaining grace. A watchdog bounds both the wait and sweep.
+    #[cfg(unix)]
+    pub fn fast_sweep_for_exit(exit: fn() -> !) -> ! {
+        // Leave time for the final KILL pass and for the parent's escalation.
+        let fast = FAST_SWEEP.get_or_init(|| FastSweep {
+            escalate: Instant::now() + FAST_EXIT_GRACE - Duration::from_millis(50),
+            exit,
+        });
+        let FastSweep { escalate, exit } = *fast;
+        let deadline = escalate + Duration::from_millis(25);
+        if std::thread::Builder::new()
+            .spawn(move || {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                exit();
+            })
+            .is_err()
+        {
+            exit();
+        }
+        let _gate = loop {
+            match SPAWN_GATE.try_lock() {
+                Ok(guard) => break Some(guard),
+                Err(std::sync::TryLockError::Poisoned(error)) => break Some(error.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) if Instant::now() < escalate => {
+                    std::thread::sleep(Duration::from_millis(1))
+                }
+                // A stuck spawn must not keep the registered groups alive.
+                Err(std::sync::TryLockError::WouldBlock) => break None,
+            }
+        };
+        let _ = kill_all_failures();
+        exit();
     }
 
     static LIVE: Mutex<Registry> = Mutex::new(Registry {
@@ -376,6 +431,10 @@ pub mod process_registry {
     /// A pre-spawn check of this is an optimisation; [`TrackedGroup::new`] closes the race.
     #[must_use]
     pub fn shutting_down() -> bool {
+        #[cfg(unix)]
+        if fast_sweep_requested() {
+            return true;
+        }
         live().shutting_down
     }
 
@@ -481,7 +540,7 @@ pub mod process_registry {
             if pgid <= 1 {
                 return Err((io::ErrorKind::InvalidInput.into(), false));
             }
-            if registry.shutting_down {
+            if registry.shutting_down || fast_sweep_requested() {
                 // The just-spawned leader still pins the group number.
                 return Err(registry.refuse_group(pgid, signal_group(pgid, libc::SIGKILL)));
             }
@@ -910,14 +969,20 @@ pub mod process_registry {
         {
             registry.sweep_pending = false;
             failures.extend(registry.refused.drain(..).filter_map(Result::err));
-            let deadline = Instant::now() + FAST_EXIT_GRACE;
-            let stop_budget = &Cell::new(SWEEP_STOP_WAIT);
+            let stop_budget = &Cell::new(FAST_SWEEP.get().map_or(SWEEP_STOP_WAIT, |fast| {
+                STOP_WAIT.min(fast.escalate.saturating_duration_since(Instant::now()))
+            }));
             let mut pending = Vec::new();
+            let mut ordinary = Vec::new();
             for entry in &registry.groups {
                 let owner = entry.1.as_ref().and_then(Weak::upgrade);
                 if !queue_fast_exit(entry.0, owner.as_ref(), &mut pending) {
-                    failures.extend(kill_entry(entry, stop_budget));
+                    ordinary.push(entry);
                 }
+            }
+            let deadline = Instant::now() + FAST_EXIT_GRACE;
+            for entry in ordinary {
+                failures.extend(kill_entry(entry, stop_budget));
             }
             drop(registry);
             finish_fast_exits(pending, deadline, stop_budget, &mut failures);
@@ -948,11 +1013,16 @@ pub mod process_registry {
         if pending.is_empty() {
             return;
         }
-        while !pending.is_empty() && Instant::now() < deadline {
+        let limit = || {
+            FAST_SWEEP
+                .get()
+                .map_or(deadline, |fast| deadline.min(fast.escalate))
+        };
+        while !pending.is_empty() && Instant::now() < limit() {
             let no_wait = &Cell::new(Duration::ZERO);
             pending.retain(|(_, owner)| !owner.sweep_gone(no_wait));
             if !pending.is_empty() {
-                let remaining = deadline.saturating_duration_since(Instant::now());
+                let remaining = limit().saturating_duration_since(Instant::now());
                 std::thread::sleep(remaining.min(Duration::from_millis(5)));
             }
         }
@@ -960,7 +1030,7 @@ pub mod process_registry {
         stop_budget.set(
             stop_budget
                 .get()
-                .min(deadline.saturating_duration_since(Instant::now())),
+                .min(limit().saturating_duration_since(Instant::now())),
         );
         for (pgid, owner) in pending {
             if let Err(errno) = owner.sweep_kill(stop_budget) {
@@ -1028,9 +1098,35 @@ pub mod process_registry {
         clock: &mut dyn FnMut() -> Instant,
         pause: &mut dyn FnMut(),
     ) -> Sweep {
+        let mut sweep = Sweep::default();
+        let live = term_groups(
+            pgids,
+            grace,
+            send,
+            gone,
+            clock,
+            &mut || {
+                pause();
+                true
+            },
+            &mut sweep,
+        );
+        kill_groups(live, send, &mut sweep);
+        sweep
+    }
+
+    #[cfg(unix)]
+    fn term_groups(
+        pgids: &[i32],
+        grace: Duration,
+        send: &mut dyn FnMut(i32, libc::c_int) -> Result<(), i32>,
+        gone: &mut dyn FnMut(i32) -> bool,
+        clock: &mut dyn FnMut() -> Instant,
+        pause: &mut dyn FnMut() -> bool,
+        sweep: &mut Sweep,
+    ) -> Vec<i32> {
         // The freeze before each SIGTERM counts towards the grace.
         let deadline = clock() + grace;
-        let mut sweep = Sweep::default();
         let mut live = Vec::new();
         for &pgid in pgids {
             if pgid <= 1 {
@@ -1055,11 +1151,19 @@ pub mod process_registry {
         }
         loop {
             live.retain(|pgid| !gone(*pgid));
-            if live.is_empty() || clock() >= deadline {
+            if live.is_empty() || clock() >= deadline || !pause() {
                 break;
             }
-            pause();
         }
+        live
+    }
+
+    #[cfg(unix)]
+    fn kill_groups(
+        live: Vec<i32>,
+        send: &mut dyn FnMut(i32, libc::c_int) -> Result<(), i32>,
+        sweep: &mut Sweep,
+    ) {
         for pgid in live {
             match send(pgid, libc::SIGKILL) {
                 Ok(()) => sweep.killed.push(pgid),
@@ -1070,7 +1174,6 @@ pub mod process_registry {
                 }
             }
         }
-        sweep
     }
 
     /// The forced-exit sweep (chela#1156): marks the shutdown (later registrations are
@@ -1155,36 +1258,45 @@ pub mod process_registry {
             }
         }
         wait_for_groups(&mut pending, |pgid| group_state(pgid) == GroupState::Gone);
-        let (mut fast_exits, mut deadline) = (Vec::new(), None);
-        let mut sweep = term_then_kill(
+        let mut send = |pgid, sig| {
+            if let Some(fast) = FAST_SWEEP.get() {
+                let remaining = fast.escalate.saturating_duration_since(Instant::now());
+                stop_budget.set(stop_budget.get().min(STOP_WAIT).min(remaining));
+            }
+            match owner_of(pgid) {
+                Some(owner) if sig == libc::SIGTERM => owner.sweep_term(stop_budget),
+                Some(owner) => owner.sweep_kill(stop_budget),
+                None => signal_group_with_budget(pgid, sig, stop_budget).inspect_err(|errno| {
+                    if *errno == libc::ESRCH {
+                        reap_leader_nohang(pgid);
+                    }
+                }),
+            }
+        };
+        let mut sweep = Sweep::default();
+        let mut survivors = term_groups(
             &pgids,
             grace,
-            &mut |pgid, sig| {
-                let owner = owner_of(pgid);
-                if sig == libc::SIGKILL {
-                    deadline.get_or_insert_with(|| Instant::now() + FAST_EXIT_GRACE);
-                    if queue_fast_exit(pgid, owner, &mut fast_exits) {
-                        return Ok(()); // Also check this group in the post-kill poll.
-                    }
-                }
-                match owner {
-                    Some(owner) if sig == libc::SIGTERM => owner.sweep_term(stop_budget),
-                    Some(owner) => owner.sweep_kill(stop_budget),
-                    // ESRCH ends the sweep of this group without a `gone` poll.
-                    None => signal_group_with_budget(pgid, sig, stop_budget).inspect_err(|errno| {
-                        if *errno == libc::ESRCH {
-                            reap_leader_nohang(pgid);
-                        }
-                    }),
-                }
-            },
+            &mut send,
             &mut gone,
             &mut Instant::now,
-            &mut || std::thread::sleep(Duration::from_millis(20)),
+            &mut || {
+                if fast_sweep_requested() {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                true
+            },
+            &mut sweep,
         );
-        if let Some(deadline) = deadline {
-            finish_fast_exits(fast_exits, deadline, stop_budget, &mut failures);
-        }
+        let mut fast_exits = Vec::new();
+        survivors.retain(|&pgid| !queue_fast_exit(pgid, owner_of(pgid), &mut fast_exits));
+        let deadline = Instant::now() + FAST_EXIT_GRACE;
+        kill_groups(survivors, &mut send, &mut sweep);
+        sweep
+            .killed
+            .extend(fast_exits.iter().map(|(pgid, _)| *pgid));
+        finish_fast_exits(fast_exits, deadline, stop_budget, &mut failures);
         wait_for_groups(&mut sweep.killed, gone);
         failures.extend(sweep.failures);
         failures
@@ -1196,7 +1308,7 @@ pub mod process_registry {
         let deadline = Instant::now() + Duration::from_millis(300);
         loop {
             pending.retain(|&pgid| !gone(pgid));
-            if pending.is_empty() || Instant::now() >= deadline {
+            if pending.is_empty() || fast_sweep_requested() || Instant::now() >= deadline {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -1723,9 +1835,27 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
 
         impl Drop for SweepChild {
             fn drop(&mut self) {
-                let _ = self.0.kill();
+                if matches!(self.0.try_wait(), Ok(None)) {
+                    // SAFETY: the unreaped leader pins our fixture's process group.
+                    unsafe { libc::kill(-(self.0.id() as i32), libc::SIGKILL) };
+                }
                 let _ = self.0.wait();
             }
+        }
+
+        fn child_with_fast_exit_work() -> SweepChild {
+            use std::os::unix::process::CommandExt as _;
+            let ready = ready_path();
+            let child = SweepChild(std::process::Command::new("/bin/sh")
+                .args(["-c", "trap 'sleep 0.17; exit 42' USR2; : > \"$1\"; i=0; while [ \"$i\" -lt 400 ]; do sleep 0.02; i=$((i + 1)); done", "sh"])
+                .arg(&ready).process_group(0).spawn().unwrap());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready.exists() {
+                assert!(Instant::now() < deadline, "child did not install its trap");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::fs::remove_file(ready).unwrap();
+            child
         }
 
         struct Unresponsive(Mutex<SweepChild>);
@@ -1756,21 +1886,157 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
             }
         }
 
+        struct Ordinary(SweepChild);
+
+        impl SweepTarget for Ordinary {
+            fn sweep_term(&self, _: &Cell<Duration>) -> Result<(), i32> {
+                Ok(())
+            }
+
+            fn sweep_kill(&self, budget: &Cell<Duration>) -> Result<(), i32> {
+                signal_group_with_budget(self.0 .0.id() as i32, libc::SIGKILL, budget)
+            }
+
+            fn sweep_gone(&self, _: &Cell<Duration>) -> bool {
+                false
+            }
+        }
+
+        #[test]
+        fn fast_exit_tells_children_before_spending_freeze_budget() {
+            let _serial = serial();
+            for graceful in [false, true] {
+                let _reset = ShutdownReset;
+                let _ordinary: Vec<_> = (0..4)
+                    .map(|_| {
+                        let child = SweepChild::sleeping(false);
+                        let pid = child.0.id();
+                        let owner: Arc<dyn SweepTarget> = Arc::new(Ordinary(child));
+                        (
+                            TrackedGroup::with_owner(pid, Arc::downgrade(&owner)).unwrap(),
+                            owner,
+                        )
+                    })
+                    .collect();
+                let child = child_with_fast_exit_work();
+                let pid = child.0.id();
+                let owner = Arc::new(Unresponsive(Mutex::new(child)));
+                let target: Arc<dyn SweepTarget> = owner.clone();
+                let _group = TrackedGroup::with_owner(pid, Arc::downgrade(&target)).unwrap();
+                // Spend the freeze budget in the KILL pass, even for the graceful sweep.
+                STUCK_STOP_POLLS.set(Some(Vec::new()));
+                let failures = if graceful {
+                    terminate_all(Duration::ZERO)
+                } else {
+                    kill_all_failures()
+                };
+                let polls = STUCK_STOP_POLLS.take().unwrap();
+                assert!(failures.is_empty(), "{failures:?}");
+                assert!(!polls.is_empty());
+                assert_eq!(
+                    owner.0.lock().unwrap().0.wait().unwrap().code(),
+                    Some(42),
+                    "graceful: {graceful}"
+                );
+            }
+        }
+
         #[test]
         fn graceful_sweep_requests_fast_exit_before_killing_a_survivor() {
-            use std::os::unix::process::ExitStatusExt as _;
             let _serial = serial();
             let _reset = ShutdownReset;
-            let child = SweepChild::sleeping(false);
+            let child = child_with_fast_exit_work();
             let pid = child.0.id();
             let owner = Arc::new(Unresponsive(Mutex::new(child)));
             let target: Arc<dyn SweepTarget> = owner.clone();
             let _group = TrackedGroup::with_owner(pid, Arc::downgrade(&target)).unwrap();
             assert!(terminate_all(Duration::ZERO).is_empty());
-            assert_eq!(
-                owner.0.lock().unwrap().0.wait().unwrap().signal(),
-                Some(FAST_EXIT_SIGNAL)
-            );
+            assert_eq!(owner.0.lock().unwrap().0.wait().unwrap().code(), Some(42));
+        }
+
+        #[test]
+        fn fast_exit_waits_for_spawn_registration_but_has_a_backstop() {
+            use std::os::unix::process::CommandExt as _;
+            if let Some(mode) = std::env::var_os("FAST_SWEEP_FIXTURE") {
+                let gate = begin_group_spawn().unwrap();
+                if mode == "sweeping" {
+                    drop(gate);
+                    set_seam_for_tests(Some(Box::new(|point| {
+                        if point == "sweep-probed" && !fast_sweep_requested() {
+                            std::thread::spawn(|| fast_sweep_for_exit(|| std::process::exit(43)));
+                            let deadline = Instant::now() + Duration::from_secs(1);
+                            while !fast_sweep_requested() {
+                                assert!(Instant::now() < deadline);
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                        }
+                    })));
+                    let child = SweepChild::sleeping(false);
+                    let _group = TrackedGroup::new(child.0.id()).unwrap();
+                    let _ = sweep_for_exit(Duration::from_secs(5));
+                    panic!("the regular sweep did not use the fast exit action");
+                }
+                let registered = SweepChild::sleeping(false);
+                let _group = TrackedGroup::new(registered.0.id()).unwrap();
+                std::thread::spawn(|| fast_sweep_for_exit(|| std::process::exit(42)));
+                if mode == "held" {
+                    println!("group={}", registered.0.id());
+                    // The watchdog must exit even when registration never finishes.
+                    std::thread::sleep(Duration::from_secs(5));
+                } else {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !shutting_down() {
+                        assert!(Instant::now() < deadline);
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    assert!(begin_group_spawn().is_err());
+                    println!("spawn accounted for");
+                    drop(gate);
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+                panic!("fast exit did not end the process");
+            }
+            for (mode, code) in [("released", 42), ("held", 42), ("sweeping", 43)] {
+                let mut child = SweepChild(std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "process_registry::tests::fast_exit_waits_for_spawn_registration_but_has_a_backstop", "--nocapture"])
+                    .env("FAST_SWEEP_FIXTURE", mode)
+                    .stdout(std::process::Stdio::piped())
+                    .process_group(0)
+                    .spawn().unwrap());
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let status = loop {
+                    if let Some(status) = child.0.try_wait().unwrap() {
+                        break status;
+                    }
+                    assert!(Instant::now() < deadline, "fast exit stalled: {mode}");
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                let mut output = String::new();
+                let mut stdout = std::io::BufReader::new(child.0.stdout.take().unwrap());
+                // A group left behind keeps the pipe open: do not wait for its end.
+                while !output.contains("group=")
+                    && std::io::BufRead::read_line(&mut stdout, &mut output).unwrap() > 0
+                {
+                }
+                assert_eq!(status.code(), Some(code), "{mode}: {output}");
+                if let Some((_, rest)) = output.split_once("group=") {
+                    let pgid: i32 = rest.lines().next().unwrap().trim().parse().unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    // SAFETY: signal 0 only asks if our fixture's group still exists.
+                    while unsafe { libc::kill(-pgid, 0) } == 0 {
+                        if Instant::now() >= deadline {
+                            // SAFETY: the group was seen alive just above.
+                            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                            panic!("a held spawn gate left a registered group running");
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                assert_eq!(mode == "held", output.contains("group="), "{output}");
+                if mode == "released" {
+                    assert!(output.contains("spawn accounted for"), "{output}");
+                }
+            }
         }
 
         #[test]

@@ -145,7 +145,7 @@ fn fast_exit_sigset() -> libc::sigset_t {
     }
 }
 
-// This waiter must not queue behind the regular TERM sweep or its exit lock.
+// A regular sweep can finish first; the fast sweep must not queue on the exit lock.
 fn watch_fast_exit(set: libc::sigset_t) -> Result<(), String> {
     // SAFETY: the signal is already blocked. Do not inherit an ignored disposition.
     unsafe {
@@ -157,14 +157,23 @@ fn watch_fast_exit(set: libc::sigset_t) -> Result<(), String> {
     std::thread::Builder::new()
         .name("chela-fast-exit".into())
         .spawn(move || {
-            if let Some(received) = wait_one_shot_signal(&set) {
-                let _ = chela_policy::process_registry::kill_all_failures();
-                // SAFETY: no destructor or potentially blocked stdout may delay this exit.
-                unsafe { libc::_exit(128 + received) };
+            if wait_one_shot_signal(&set).is_some() {
+                chela_policy::process_registry::fast_sweep_for_exit(exit_by_fast_signal);
             }
         })
         .map(drop)
         .map_err(|error| format!("cannot start the fast exit thread: {error}"))
+}
+
+fn exit_by_fast_signal() -> ! {
+    let sig = chela_policy::process_registry::FAST_EXIT_SIGNAL;
+    // SAFETY: restore the default and deliver to this thread, not another waiter.
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &fast_exit_sigset(), std::ptr::null_mut());
+        libc::raise(sig);
+        libc::_exit(128 + sig);
+    }
 }
 
 /// Process setup, run in `main`'s thread before any other thread exists:

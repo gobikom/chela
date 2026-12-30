@@ -1031,9 +1031,13 @@ pub(crate) mod tests {
             let dir = temp_dir();
             let script = format!(
                 "trap '' TERM; trap 'exit 42' USR2; {}",
-                ready_script(dir.path(), "while :; do :; done")
+                ready_script(
+                    dir.path(),
+                    "i=0; while [ \"$i\" -lt 400 ]; do sleep 0.05; i=$((i + 1)); done"
+                )
             );
             let owner = ReapOwner::with_fast_exit(leader(&script), true);
+            let _guard = ReapGuard::new(&owner);
             wait_for(&dir.path().join("ready"));
             assert_eq!(cleanup(&owner), None);
             let LeaderState::Reaped(status) = owner.state() else {
