@@ -593,10 +593,7 @@ impl InputQueue {
         });
         let frames = std::mem::take(&mut self.frames);
         // An error while the quit is drawn closes the queue again.
-        let listed = frames
-            .iter()
-            .filter(|(_, line)| reason != "quit" || !line.steer)
-            .map(|(seq, line)| (*seq, line.text.clone()));
+        let listed = frames.iter().map(|(seq, line)| (*seq, line.text.clone()));
         self.listed.extend(listed);
         let frames = frames.into_values().map(|line| Some(line.text));
         self.framed_waiting = None;
@@ -680,17 +677,28 @@ mod tests {
     }
 
     #[test]
-    fn display_715_quit_steer_is_not_shown_on_a_late_take() {
-        for received in [true, false] {
+    fn display_715_a_late_take_corrects_only_a_steer_listed_as_not_run() {
+        // `(disposition, source of the late take, listed as not run)`
+        for (disposition, source, listed) in [
+            (Some("steer"), "steer", false),
+            (None, "steer", true),
+            (Some("steer_as_prompt"), "user", true),
+        ] {
             let mut queue = InputQueue::default();
-            if received {
-                receive_steer(&mut queue, true, 1, "/steer waiting");
-            } else {
-                queue.sent_frame(1, "/steer waiting", true, false, true, false);
+            queue.sent_frame(1, "/steer waiting", true, false, true, false);
+            if let Some(disposition) = disposition {
+                queue.apply_frame(InputFact::Received {
+                    seq: 1,
+                    disposition: disposition.into(),
+                    waiting: 1,
+                });
             }
-            assert_eq!(queue.closed("quit", false).len(), 1);
-            let take = serde_json::json!({"type": "input_taken", "input_seq": 1, "source": "steer", "kind": "turn", "waiting": 0});
-            assert!(queue.taken_late(&take).is_none(), "received={received}");
+            let rows = queue.closed("quit", false);
+            assert_eq!(rows.len(), 1, "{disposition:?}");
+            let text: String = rows[0].iter().map(|s| s.content.as_ref()).collect();
+            assert_eq!(text.contains("not run (quit)"), listed, "{text}");
+            let take = serde_json::json!({"type": "input_taken", "input_seq": 1, "source": source, "kind": "turn", "waiting": 0});
+            assert_eq!(queue.taken_late(&take).is_some(), listed, "{disposition:?}");
         }
     }
 

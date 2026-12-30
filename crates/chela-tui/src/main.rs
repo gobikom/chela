@@ -1944,7 +1944,7 @@ fn on_card_key(
         }
     }
     if editing {
-        if k.code == KeyCode::Backspace && !k.modifiers.is_empty() {
+        if k.code == KeyCode::Backspace && !k.modifiers.difference(KeyModifiers::SHIFT).is_empty() {
             return Ok(());
         }
         if matches!(k.code, KeyCode::Esc | KeyCode::Backspace)
@@ -3456,6 +3456,10 @@ mod input_box_tests {
         key(&mut app, KeyCode::Backspace, None);
         assert_eq!(app.input.text(), "l");
         assert!(app.last_notice.is_none());
+        let shifted = KeyEvent::new(KeyCode::Backspace, KeyModifiers::SHIFT);
+        on_key(shifted, &mut app, None).unwrap();
+        assert!(app.input.is_empty());
+        app.input.set("l");
         app.live.pending_approval = None;
         on_key(
             KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT),
