@@ -11,8 +11,9 @@
 //! LOCK ORDER: registry, then owner. The sweeps call into the owner while holding (or after
 //! releasing) the registry lock; the owner never takes the registry lock while it holds its
 //! own (no `TrackedGroup` create or drop, no sweep, from inside a locked section). The
-//! lock also pins the group during member scans. All sleeps happen with the lock released.
+//! lock also pins the group during member scans and bounded freeze waits.
 
+use std::cell::Cell;
 use std::process::{Child, ExitStatus};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -26,7 +27,9 @@ use chela_kernel::interrupt::TERM_GRACE;
 use chela_policy::process_registry::inspect_group;
 use chela_policy::process_registry::SweepTarget;
 #[cfg(unix)]
-use chela_policy::process_registry::{group_state, seam, signal, signal_group, GroupState};
+use chela_policy::process_registry::{
+    group_state, seam, signal, signal_group, signal_group_with_budget, GroupState,
+};
 
 #[cfg(unix)]
 use super::POLL;
@@ -498,11 +501,11 @@ impl ReapOwner {
 
     /// Sends `sig` while the leader still pins the group; ESRCH if already reaped.
     #[cfg(unix)]
-    fn signal_live(&self, sig: libc::c_int) -> Result<(), i32> {
+    fn signal_live(&self, sig: libc::c_int, stop_budget: &Cell<Duration>) -> Result<(), i32> {
         let Ok(mut inner) = self.live() else {
             return Err(libc::ESRCH);
         };
-        signal_group(self.pgid, sig).inspect_err(|&errno| {
+        signal_group_with_budget(self.pgid, sig, stop_budget).inspect_err(|&errno| {
             if errno == libc::ESRCH {
                 let _ = inner.reap_step();
             }
@@ -628,10 +631,10 @@ fn log_bounded(line: &str) {
 }
 
 impl SweepTarget for ReapOwner {
-    fn sweep_term(&self) -> Result<(), i32> {
+    fn sweep_term(&self, _stop_budget: &Cell<Duration>) -> Result<(), i32> {
         #[cfg(unix)]
         {
-            self.signal_live(libc::SIGTERM)
+            self.signal_live(libc::SIGTERM, _stop_budget)
         }
         #[cfg(not(unix))]
         {
@@ -639,10 +642,10 @@ impl SweepTarget for ReapOwner {
         }
     }
 
-    fn sweep_kill(&self) -> Result<(), i32> {
+    fn sweep_kill(&self, _stop_budget: &Cell<Duration>) -> Result<(), i32> {
         #[cfg(unix)]
         {
-            self.signal_live(libc::SIGKILL)
+            self.signal_live(libc::SIGKILL, _stop_budget)
         }
         #[cfg(not(unix))]
         {
@@ -654,7 +657,7 @@ impl SweepTarget for ReapOwner {
     /// members behind: a leader that has exited but is still unreaped (a zombie pins the
     /// pgid) gets the group SIGKILL first. Reap only after the group is gone. A leader
     /// still running is not gone: the sweep escalates to `sweep_kill` after its grace.
-    fn sweep_gone(&self) -> bool {
+    fn sweep_gone(&self, _stop_budget: &Cell<Duration>) -> bool {
         #[cfg(unix)]
         let status = {
             let Ok(mut inner) = self.live() else {
@@ -665,7 +668,7 @@ impl SweepTarget for ReapOwner {
             }
             // Keep the leader pinned until its last descendant dies.
             if group_state(self.pgid) != GroupState::Gone {
-                signal(self.pgid, libc::SIGKILL);
+                let _ = signal_group_with_budget(self.pgid, libc::SIGKILL, _stop_budget);
                 return false;
             }
             inner.reap_step()
@@ -836,7 +839,10 @@ pub(crate) mod tests {
                 assert!(Instant::now() < deadline);
                 std::thread::sleep(POLL);
             }
-            assert_eq!(owner.signal_live(sig), Err(libc::ESRCH));
+            assert_eq!(
+                owner.signal_live(sig, &Cell::new(Duration::ZERO)),
+                Err(libc::ESRCH)
+            );
             assert!(
                 matches!(owner.state(), LeaderState::Reaped(status) if status.code() == Some(7))
             );
@@ -855,9 +861,10 @@ pub(crate) mod tests {
                 std::thread::sleep(POLL);
             }
             assert_eq!(group_state(pgid), GroupState::Live);
+            let stop_budget = Cell::new(Duration::from_millis(50));
             let poll = || {
                 if sweep {
-                    owner.sweep_gone()
+                    owner.sweep_gone(&stop_budget)
                 } else {
                     owner.poll_reap(|| {}).unwrap().is_some()
                 }
@@ -884,6 +891,40 @@ pub(crate) mod tests {
                 matches!(owner.state(), LeaderState::Reaped(status) if status.code() == Some(7))
             );
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn late_sweep_gone_uses_freeze_budget_for_exited_leader() {
+        struct LatePoll(Arc<ReapOwner>);
+        impl SweepTarget for LatePoll {
+            fn sweep_term(&self, _: &Cell<Duration>) -> Result<(), i32> {
+                // Delay the first liveness poll without spending any freeze budget.
+                std::thread::sleep(Duration::from_millis(250));
+                Ok(())
+            }
+            fn sweep_kill(&self, _: &Cell<Duration>) -> Result<(), i32> {
+                panic!("liveness polling should kill the remaining member")
+            }
+            fn sweep_gone(&self, stop_budget: &Cell<Duration>) -> bool {
+                let before = stop_budget.get();
+                let gone = self.0.sweep_gone(stop_budget);
+                if !gone {
+                    assert!(stop_budget.get() < before, "no KILL freeze wait");
+                }
+                gone
+            }
+        }
+
+        let (owner, _guard, _writer) = exited_leader_with_live_member();
+        let target = Arc::new(LatePoll(Arc::clone(&owner)));
+        let weak: Weak<LatePoll> = Arc::downgrade(&target);
+        let _group = TrackedGroup::with_owner(owner.pid(), weak).unwrap();
+        let pgid = owner.pid() as i32;
+        let failures = terminate_group_for_tests(pgid, Duration::from_secs(2));
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(recorded_signals_for_tests(pgid).starts_with(&[libc::SIGSTOP, libc::SIGKILL]));
+        assert!(matches!(owner.state(), LeaderState::Reaped(status) if status.code() == Some(7)));
     }
 
     /// R1: the exit sweep runs after `terminate` reaped the leader but before the
@@ -1172,18 +1213,18 @@ pub(crate) mod tests {
     }
 
     impl SweepTarget for Spy {
-        fn sweep_term(&self) -> Result<(), i32> {
+        fn sweep_term(&self, stop_budget: &Cell<Duration>) -> Result<(), i32> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.inner.sweep_term()
+            self.inner.sweep_term(stop_budget)
         }
-        fn sweep_kill(&self) -> Result<(), i32> {
+        fn sweep_kill(&self, stop_budget: &Cell<Duration>) -> Result<(), i32> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.kills.fetch_add(1, Ordering::SeqCst);
-            self.inner.sweep_kill()
+            self.inner.sweep_kill(stop_budget)
         }
-        fn sweep_gone(&self) -> bool {
+        fn sweep_gone(&self, stop_budget: &Cell<Duration>) -> bool {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.inner.sweep_gone()
+            self.inner.sweep_gone(stop_budget)
         }
     }
 
@@ -1286,8 +1327,9 @@ pub(crate) mod tests {
         let (owner, group, pgid) = owned("exit 0");
         assert!(owner.reap_within(Duration::from_secs(5)).expect("reap"));
         assert!(matches!(owner.state(), LeaderState::Reaped(_)));
-        assert_eq!(owner.sweep_term(), Err(libc::ESRCH));
-        assert_eq!(owner.sweep_kill(), Err(libc::ESRCH));
+        let stop_budget = Cell::new(Duration::ZERO);
+        assert_eq!(owner.sweep_term(&stop_budget), Err(libc::ESRCH));
+        assert_eq!(owner.sweep_kill(&stop_budget), Err(libc::ESRCH));
         assert!(terminate_group_for_tests(pgid, Duration::from_millis(200)).is_empty());
         assert!(
             recorded_signals_for_tests(pgid).is_empty(),

@@ -228,6 +228,7 @@ pub mod process_registry {
     //! and `chela-rpc` spawn children too and cannot depend on `chela-providers`.
     //! `chela_providers::process_group` re-exports it and adds the interrupt teardown.
 
+    use std::cell::Cell;
     use std::io;
     #[cfg(unix)]
     use std::sync::Arc;
@@ -243,20 +244,21 @@ pub mod process_registry {
     /// LOCK ORDER: registry, then owner. A sweep calls these methods while it holds the
     /// registry lock (`kill_all_failures`) or after releasing it (`terminate_all`); an
     /// implementation must never take the registry lock (no `TrackedGroup` create/drop, no
-    /// sweep) while it holds its own lock, and must do no blocking syscall or sleep under it.
+    /// sweep) while it holds its own lock. All freeze waits draw from `stop_budget`;
+    /// time outside those waits does not count.
     pub trait SweepTarget: Send + Sync {
         /// SIGTERM the group unless the leader is reaped. `Ok` when nothing was sent.
         ///
         /// # Errors
         /// The errno of an undelivered signal (ESRCH counts as gone for the caller).
-        fn sweep_term(&self) -> Result<(), i32>;
+        fn sweep_term(&self, stop_budget: &Cell<Duration>) -> Result<(), i32>;
         /// SIGKILL the group unless the leader is reaped (in which case return ESRCH).
         ///
         /// # Errors
         /// The errno of an undelivered signal.
-        fn sweep_kill(&self) -> Result<(), i32>;
+        fn sweep_kill(&self, stop_budget: &Cell<Duration>) -> Result<(), i32>;
         /// Whether the group is gone; reap the leader only when no member lives.
-        fn sweep_gone(&self) -> bool;
+        fn sweep_gone(&self, stop_budget: &Cell<Duration>) -> bool;
     }
 
     /// A tracked group and, for a subagent, the owner every sweep must go through.
@@ -626,6 +628,7 @@ pub mod process_registry {
     }
 
     /// Test-support: record one group signal, in order.
+    #[cfg(unix)]
     fn record_signal(pgid: i32, signal: libc::c_int) {
         #[cfg(any(test, feature = "test-support"))]
         SIGNALS
@@ -670,12 +673,19 @@ pub mod process_registry {
     fn set_errno(_errno: i32) {}
 
     /// How long to poll for the group to stop before SIGTERM or SIGKILL.
+    #[cfg(unix)]
     const STOP_WAIT: Duration = Duration::from_millis(50);
+    #[cfg(unix)]
+    const SWEEP_STOP_WAIT: Duration = Duration::from_millis(200);
 
     /// Freeze before terminating so the shell cannot run ahead when its child dies.
     /// SIGTERM needs SIGCONT to run a pending trap; SIGKILL kills stopped members directly.
     #[cfg(unix)]
-    fn stop_then_signal(pgid: i32, sig: libc::c_int) -> Result<(), i32> {
+    fn stop_then_signal(
+        pgid: i32,
+        sig: libc::c_int,
+        stop_budget: &Cell<Duration>,
+    ) -> Result<(), i32> {
         use crate::group_liveness::leader_is_exiting;
 
         // An exiting leader can orphan a stopped group and cause a SIGHUP. Avoid that
@@ -686,9 +696,9 @@ pub mod process_registry {
             match signal_raw(pgid, libc::SIGSTOP) {
                 Ok(()) => {
                     frozen = true;
-                    wait_for_stop(pgid, term);
+                    wait_for_stop(pgid, term, stop_budget)?;
                 }
-                Err(libc::ESRCH) if term => return Err(libc::ESRCH),
+                Err(libc::ESRCH) => return Err(libc::ESRCH),
                 Err(_) => {} // Nothing was frozen; return the termination signal's result.
             }
         }
@@ -701,36 +711,75 @@ pub mod process_registry {
         result
     }
 
+    #[cfg(test)]
     #[cfg(unix)]
-    fn wait_for_stop(pgid: i32, term: bool) {
-        record_signal(pgid, libc::SIGSTOP);
-        let deadline = Instant::now() + STOP_WAIT;
-        loop {
-            if term && crate::group_liveness::leader_is_exiting(pgid) {
-                break;
-            }
-            let stopped = crate::group_liveness::all_members_stopped(pgid);
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if stopped == Some(true) || remaining.is_zero() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1).min(remaining));
-            // The member list cannot be read here: that short sleep is the whole wait.
-            if stopped.is_none() || Instant::now() >= deadline {
-                break;
-            }
-            // A child forked before its parent stopped has no pending SIGSTOP: freeze it too.
-            let _ = signal_raw(pgid, libc::SIGSTOP);
-        }
+    std::thread_local! {
+        // Keep the stop probe inconclusive without needing uninterruptible children.
+        static STUCK_STOP_POLLS: std::cell::RefCell<Option<Vec<StopPoll>>> = const {
+            std::cell::RefCell::new(None)
+        };
+    }
+
+    #[cfg(test)]
+    #[cfg(unix)]
+    struct StopPoll {
+        term: bool,
+        interval: Duration,
     }
 
     #[cfg(unix)]
-    fn signal_result(pgid: i32, sig: libc::c_int) -> Result<(), i32> {
+    fn wait_for_stop(pgid: i32, term: bool, stop_budget: &Cell<Duration>) -> Result<(), i32> {
+        record_signal(pgid, libc::SIGSTOP);
+        let start = Instant::now();
+        let available = stop_budget.get();
+        let deadline = start + STOP_WAIT.min(available);
+        let mut interval = Duration::from_millis(1);
+        let result = loop {
+            if Instant::now() >= deadline
+                || (term && crate::group_liveness::leader_is_exiting(pgid))
+            {
+                break Ok(());
+            }
+            #[cfg(not(test))]
+            let stopped = crate::group_liveness::all_members_stopped(pgid);
+            #[cfg(test)]
+            let stopped = if STUCK_STOP_POLLS.with_borrow(Option::is_some) {
+                Some(false)
+            } else {
+                crate::group_liveness::all_members_stopped(pgid)
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if stopped == Some(true) || remaining.is_zero() {
+                break Ok(());
+            }
+            #[cfg(test)]
+            STUCK_STOP_POLLS.with_borrow_mut(|polls| {
+                if let Some(polls) = polls {
+                    polls.push(StopPoll { term, interval });
+                }
+            });
+            std::thread::sleep(interval.min(remaining));
+            interval = (interval * 2).min(Duration::from_millis(8));
+            // The member list cannot be read here: that short sleep is the whole wait.
+            if stopped.is_none() || Instant::now() >= deadline {
+                break Ok(());
+            }
+            // A child forked before its parent stopped has no pending SIGSTOP: freeze it too.
+            if signal_raw(pgid, libc::SIGSTOP) == Err(libc::ESRCH) {
+                break Err(libc::ESRCH);
+            }
+        };
+        stop_budget.set(available.saturating_sub(start.elapsed()));
+        result
+    }
+
+    #[cfg(unix)]
+    fn signal_result(pgid: i32, sig: libc::c_int, stop_budget: &Cell<Duration>) -> Result<(), i32> {
         if pgid <= 1 {
             return Err(libc::EINVAL);
         }
         if matches!(sig, libc::SIGTERM | libc::SIGKILL) {
-            return stop_then_signal(pgid, sig);
+            return stop_then_signal(pgid, sig, stop_budget);
         }
         record_signal(pgid, sig);
         signal_raw(pgid, sig)
@@ -744,7 +793,7 @@ pub mod process_registry {
         if pgid <= 1 {
             return false;
         }
-        match signal_result(pgid, signal) {
+        match signal_result(pgid, signal, &Cell::new(STOP_WAIT)) {
             Ok(()) => true,
             Err(errno) => {
                 set_errno(errno);
@@ -763,7 +812,20 @@ pub mod process_registry {
     /// The errno of an undelivered signal.
     #[cfg(unix)]
     pub fn signal_group(pgid: i32, sig: libc::c_int) -> Result<(), i32> {
-        match signal_result(pgid, sig) {
+        signal_group_with_budget(pgid, sig, &Cell::new(STOP_WAIT))
+    }
+
+    /// Like [`signal_group`], but charge the freeze wait to `stop_budget`.
+    ///
+    /// # Errors
+    /// The errno of an undelivered signal.
+    #[cfg(unix)]
+    pub fn signal_group_with_budget(
+        pgid: i32,
+        sig: libc::c_int,
+        stop_budget: &Cell<Duration>,
+    ) -> Result<(), i32> {
+        match signal_result(pgid, sig, stop_budget) {
             Ok(()) => Ok(()),
             Err(libc::EPERM) if group_state(pgid) == GroupState::Gone => Err(libc::ESRCH),
             Err(errno) => Err(errno),
@@ -836,10 +898,13 @@ pub mod process_registry {
             }
         }
         #[cfg(unix)]
-        failures.extend(registry.refused.drain(..).filter_map(Result::err));
-        #[cfg(unix)]
-        for entry in &registry.groups {
-            failures.extend(kill_entry(entry));
+        {
+            registry.sweep_pending = false;
+            failures.extend(registry.refused.drain(..).filter_map(Result::err));
+            let stop_budget = &Cell::new(SWEEP_STOP_WAIT);
+            for entry in &registry.groups {
+                failures.extend(kill_entry(entry, stop_budget));
+            }
         }
         failures
     }
@@ -849,14 +914,14 @@ pub mod process_registry {
     /// nothing can say its leader is still unreaped (chela#59). Runs under the registry
     /// lock (registry, then owner).
     #[cfg(unix)]
-    fn kill_entry((pgid, owner): &Entry) -> Option<String> {
+    fn kill_entry((pgid, owner): &Entry, stop_budget: &Cell<Duration>) -> Option<String> {
         if *pgid <= 1 {
             return None;
         }
         let delivered = match owner {
-            None => signal_group(*pgid, libc::SIGKILL)
+            None => signal_group_with_budget(*pgid, libc::SIGKILL, stop_budget)
                 .map_or_else(|errno| (false, errno), |()| (true, 0)),
-            Some(weak) => match weak.upgrade()?.sweep_kill() {
+            Some(weak) => match weak.upgrade()?.sweep_kill(stop_budget) {
                 Ok(()) => (true, 0),
                 Err(errno) => (false, errno),
             },
@@ -875,7 +940,7 @@ pub mod process_registry {
             .groups
             .iter()
             .filter(|(group, _)| *group == pgid)
-            .filter_map(kill_entry)
+            .filter_map(|entry| kill_entry(entry, &Cell::new(STOP_WAIT)))
             .collect()
     }
 
@@ -1007,8 +1072,9 @@ pub mod process_registry {
                 .and_then(|(_, owner)| owner.as_ref())
         };
         let pgids: Vec<i32> = groups.iter().map(|(pgid, _)| *pgid).collect();
+        let stop_budget = &Cell::new(SWEEP_STOP_WAIT);
         let mut gone = |pgid| match owner_of(pgid) {
-            Some(owner) => owner.sweep_gone(),
+            Some(owner) => owner.sweep_gone(stop_budget),
             None => {
                 let state = group_state(pgid);
                 seam("sweep-probed");
@@ -1031,10 +1097,10 @@ pub mod process_registry {
             &pgids,
             grace,
             &mut |pgid, sig| match owner_of(pgid) {
-                Some(owner) if sig == libc::SIGTERM => owner.sweep_term(),
-                Some(owner) => owner.sweep_kill(),
+                Some(owner) if sig == libc::SIGTERM => owner.sweep_term(stop_budget),
+                Some(owner) => owner.sweep_kill(stop_budget),
                 // ESRCH ends the sweep of this group without a `gone` poll.
-                None => signal_group(pgid, sig).inspect_err(|errno| {
+                None => signal_group_with_budget(pgid, sig, stop_budget).inspect_err(|errno| {
                     if *errno == libc::ESRCH {
                         reap_leader_nohang(pgid);
                     }
@@ -1181,7 +1247,7 @@ pub mod process_registry {
                 .spawn()
                 .unwrap();
             let pgid = child.id() as i32;
-            let result = signal_result(pgid, libc::SIGKILL);
+            let result = signal_result(pgid, libc::SIGKILL, &Cell::new(STOP_WAIT));
             if result.is_err() {
                 let _ = child.kill();
             }
@@ -1244,7 +1310,7 @@ pub mod process_registry {
                 let started = ready.exists();
                 // Give bash time to start and wait for sleep after touch returns.
                 std::thread::sleep(Duration::from_millis(10));
-                let result = signal_result(pgid, libc::SIGKILL);
+                let result = signal_result(pgid, libc::SIGKILL, &Cell::new(STOP_WAIT));
                 let reap_deadline = deadline.min(Instant::now() + Duration::from_secs(1));
                 let reaped = loop {
                     if guard.0.try_wait().unwrap().is_some() {
@@ -1274,7 +1340,7 @@ pub mod process_registry {
             let pgid = child.id() as i32;
             wait_zombie(pgid);
             let before = group_state(pgid);
-            let result = signal_result(pgid, libc::SIGKILL);
+            let result = signal_result(pgid, libc::SIGKILL, &Cell::new(STOP_WAIT));
             if result.is_err() {
                 let _ = signal_raw(pgid, libc::SIGKILL);
             }
@@ -1659,13 +1725,155 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
         }
 
         #[test]
+        fn gone_group_gets_no_signal_after_stop_esrch() {
+            let pgid = i32::MAX;
+            assert_eq!(signal_raw(pgid, 0), Err(libc::ESRCH));
+            for sig in [libc::SIGTERM, libc::SIGKILL] {
+                assert_eq!(signal_group(pgid, sig), Err(libc::ESRCH));
+                assert!(
+                    recorded_signals_for_tests(pgid).is_empty(),
+                    "signal {sig} after ESRCH"
+                );
+            }
+        }
+
+        #[test]
+        fn stop_poll_interval_grows_and_caps_at_eight_ms() {
+            let expected = [1, 2, 4, 8, 8].map(Duration::from_millis);
+            // On a busy machine the sleeps can use up the 50 ms before the fifth poll.
+            for _ in 0..50 {
+                let mut child = spawn_term_ignoring_reader();
+                STUCK_STOP_POLLS.set(Some(Vec::new()));
+                let result = signal_group(child.id() as i32, libc::SIGKILL);
+                let polls = STUCK_STOP_POLLS.take().unwrap();
+                if result.is_err() {
+                    let _ = child.kill();
+                }
+                child.wait().unwrap();
+                assert_eq!(result, Ok(()));
+                let intervals: Vec<_> = polls.into_iter().map(|poll| poll.interval).collect();
+                let seen = intervals.len().min(expected.len());
+                assert_eq!(intervals[..seen], expected[..seen]);
+                if seen == expected.len() {
+                    return;
+                }
+            }
+            panic!("no freeze wait reached the fifth poll");
+        }
+
+        fn sweep_many_stuck_groups(term_first: bool) {
+            use std::os::unix::process::ExitStatusExt as _;
+
+            struct Groups(Vec<(std::process::Child, TrackedGroup)>);
+            impl Drop for Groups {
+                fn drop(&mut self) {
+                    for (child, _) in &mut self.0 {
+                        if let Ok(None) = child.try_wait() {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
+                    }
+                }
+            }
+
+            let _serial = serial();
+            let _reset = ShutdownReset;
+            let mut groups = Groups(Vec::new());
+            for _ in 0..40 {
+                let child = spawn_term_ignoring_reader();
+                let group = TrackedGroup::new(child.id()).unwrap();
+                groups.0.push((child, group));
+            }
+            let grace = Duration::from_millis(if term_first { 100 } else { 0 });
+            STUCK_STOP_POLLS.set(Some(Vec::new()));
+            let start = Instant::now();
+            let failures = if term_first {
+                sweep_for_exit(grace).0
+            } else {
+                kill_all_failures()
+            };
+            let elapsed = start.elapsed();
+            let polls = STUCK_STOP_POLLS.take().unwrap();
+            assert!(!polls.is_empty());
+            assert!(failures.is_empty(), "{failures:?}");
+            // Leave room for scheduling, liveness checks and the post-kill poll. Without the
+            // shared limit the 40 waits alone take 2 s.
+            assert!(
+                elapsed < grace + Duration::from_millis(200 + 1500),
+                "{elapsed:?}"
+            );
+            // The TERM waits used the budget: the same sweep must not wait again for KILL.
+            assert!(polls.iter().all(|poll| poll.term == term_first));
+            for (child, group) in &mut groups.0 {
+                let expected: &[_] = if term_first {
+                    &[
+                        libc::SIGSTOP,
+                        libc::SIGTERM,
+                        libc::SIGCONT,
+                        libc::SIGSTOP,
+                        libc::SIGKILL,
+                    ]
+                } else {
+                    &[libc::SIGSTOP, libc::SIGKILL]
+                };
+                assert_eq!(recorded_signals_for_tests(group.pgid()), expected);
+                if !term_first {
+                    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+                } else {
+                    assert_eq!(group_state(group.pgid()), GroupState::Gone);
+                }
+            }
+        }
+
+        #[test]
+        fn exit_sweep_waits_for_stop_before_kill_after_grace() {
+            let _serial = serial();
+            let mut child = spawn_term_ignoring_reader();
+            let pgid = child.id() as i32;
+            STUCK_STOP_POLLS.set(Some(Vec::new()));
+            let failures =
+                terminate_groups(&[(pgid, None)], Duration::from_millis(300), Vec::new());
+            let polls = STUCK_STOP_POLLS.take().unwrap();
+            // The sweep normally reaps it. Clean up if it did not.
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+            assert!(failures.is_empty(), "{failures:?}");
+            assert!(polls.iter().any(|poll| poll.term), "no TERM freeze wait");
+            assert!(polls.iter().any(|poll| !poll.term), "no KILL freeze wait");
+            assert!(recorded_signals_for_tests(pgid).ends_with(&[libc::SIGSTOP, libc::SIGKILL]));
+        }
+
+        #[test]
+        fn exit_sweep_shares_one_stop_limit() {
+            sweep_many_stuck_groups(true);
+        }
+
+        #[test]
+        fn kill_sweep_shares_one_stop_limit() {
+            sweep_many_stuck_groups(false);
+        }
+
+        #[test]
         fn kill_all_failures_reports_and_drains_refused_groups() {
             let _serial = serial();
             let _reset = ShutdownReset;
             let failure = "group 42: test SIGKILL failure".to_owned();
-            live().refused.push(Err(failure.clone()));
+            {
+                let mut registry = live();
+                registry.sweep_pending = true;
+                registry.refused.push(Err(failure.clone()));
+            }
             assert_eq!(kill_all_failures(), [failure]);
-            assert!(live().refused.is_empty());
+            let mut registry = live();
+            let (error, stopped) = registry.refuse_group(42, Err(libc::EPERM));
+            assert!(!stopped);
+            assert!(
+                error.to_string().contains("SIGKILL of the group failed"),
+                "{error}"
+            );
+            assert!(registry.refused.is_empty());
         }
 
         /// B17: a registration after the sweep began is refused and that group is killed.
@@ -1722,14 +1930,14 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
             use std::io::Write as _;
             struct CheckOrder(i32);
             impl SweepTarget for CheckOrder {
-                fn sweep_term(&self) -> Result<(), i32> {
+                fn sweep_term(&self, _stop_budget: &Cell<Duration>) -> Result<(), i32> {
                     assert_eq!(group_state(self.0), GroupState::Gone);
                     Err(libc::ESRCH)
                 }
-                fn sweep_kill(&self) -> Result<(), i32> {
+                fn sweep_kill(&self, _stop_budget: &Cell<Duration>) -> Result<(), i32> {
                     unreachable!()
                 }
-                fn sweep_gone(&self) -> bool {
+                fn sweep_gone(&self, _stop_budget: &Cell<Duration>) -> bool {
                     unreachable!()
                 }
             }
