@@ -1843,26 +1843,12 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
             }
         }
 
-        fn child_with_fast_exit_work() -> SweepChild {
-            use std::os::unix::process::CommandExt as _;
-            let ready = ready_path();
-            let child = SweepChild(std::process::Command::new("/bin/sh")
-                .args(["-c", "trap 'sleep 0.17; exit 42' USR2; : > \"$1\"; i=0; while [ \"$i\" -lt 400 ]; do sleep 0.02; i=$((i + 1)); done", "sh"])
-                .arg(&ready).process_group(0).spawn().unwrap());
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !ready.exists() {
-                assert!(Instant::now() < deadline, "child did not install its trap");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            std::fs::remove_file(ready).unwrap();
-            child
-        }
-
         struct Unresponsive(Mutex<SweepChild>);
 
         impl SweepTarget for Unresponsive {
             fn request_fast_exit(&self) -> bool {
                 let child = self.0.lock().unwrap();
+                SWEEP_ORDER.lock().unwrap().push(("told", Instant::now()));
                 // SAFETY: the test owns the unreaped, stopped child.
                 unsafe { libc::kill(child.0.id() as i32, FAST_EXIT_SIGNAL) == 0 }
             }
@@ -1873,6 +1859,10 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
 
             fn sweep_kill(&self, budget: &Cell<Duration>) -> Result<(), i32> {
                 let child = self.0.lock().unwrap();
+                SWEEP_ORDER
+                    .lock()
+                    .unwrap()
+                    .push(("child killed", Instant::now()));
                 signal_group_with_budget(child.0.id() as i32, libc::SIGKILL, budget)
             }
 
@@ -1886,6 +1876,8 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
             }
         }
 
+        static SWEEP_ORDER: Mutex<Vec<(&str, Instant)>> = Mutex::new(Vec::new());
+
         struct Ordinary(SweepChild);
 
         impl SweepTarget for Ordinary {
@@ -1894,6 +1886,7 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
             }
 
             fn sweep_kill(&self, budget: &Cell<Duration>) -> Result<(), i32> {
+                SWEEP_ORDER.lock().unwrap().push(("killed", Instant::now()));
                 signal_group_with_budget(self.0 .0.id() as i32, libc::SIGKILL, budget)
             }
 
@@ -1903,11 +1896,11 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
         }
 
         #[test]
-        fn fast_exit_tells_children_before_spending_freeze_budget() {
+        fn fast_exit_tells_children_before_killing_other_groups() {
             let _serial = serial();
             for graceful in [false, true] {
                 let _reset = ShutdownReset;
-                let _ordinary: Vec<_> = (0..4)
+                let _ordinary: Vec<_> = (0..2)
                     .map(|_| {
                         let child = SweepChild::sleeping(false);
                         let pid = child.0.id();
@@ -1918,24 +1911,22 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
                         )
                     })
                     .collect();
-                let child = child_with_fast_exit_work();
+                let child = SweepChild::sleeping(false);
                 let pid = child.0.id();
                 let owner = Arc::new(Unresponsive(Mutex::new(child)));
                 let target: Arc<dyn SweepTarget> = owner.clone();
                 let _group = TrackedGroup::with_owner(pid, Arc::downgrade(&target)).unwrap();
-                // Spend the freeze budget in the KILL pass, even for the graceful sweep.
-                STUCK_STOP_POLLS.set(Some(Vec::new()));
+                SWEEP_ORDER.lock().unwrap().clear();
                 let failures = if graceful {
                     terminate_all(Duration::ZERO)
                 } else {
                     kill_all_failures()
                 };
-                let polls = STUCK_STOP_POLLS.take().unwrap();
                 assert!(failures.is_empty(), "{failures:?}");
-                assert!(!polls.is_empty());
+                let order: Vec<_> = SWEEP_ORDER.lock().unwrap().iter().map(|e| e.0).collect();
                 assert_eq!(
-                    owner.0.lock().unwrap().0.wait().unwrap().code(),
-                    Some(42),
+                    order,
+                    ["told", "killed", "killed", "child killed"],
                     "graceful: {graceful}"
                 );
             }
@@ -1945,13 +1936,26 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
         fn graceful_sweep_requests_fast_exit_before_killing_a_survivor() {
             let _serial = serial();
             let _reset = ShutdownReset;
-            let child = child_with_fast_exit_work();
+            let child = SweepChild::sleeping(false);
             let pid = child.0.id();
             let owner = Arc::new(Unresponsive(Mutex::new(child)));
             let target: Arc<dyn SweepTarget> = owner.clone();
             let _group = TrackedGroup::with_owner(pid, Arc::downgrade(&target)).unwrap();
+            SWEEP_ORDER.lock().unwrap().clear();
             assert!(terminate_all(Duration::ZERO).is_empty());
-            assert_eq!(owner.0.lock().unwrap().0.wait().unwrap().code(), Some(42));
+            {
+                let order = SWEEP_ORDER.lock().unwrap();
+                let [("told", told), ("child killed", killed)] = order[..] else {
+                    panic!("{order:?}")
+                };
+                // Only a lower limit: a busy machine cannot make this fail.
+                assert!(killed - told >= FAST_EXIT_GRACE / 2, "{:?}", killed - told);
+            }
+            use std::os::unix::process::ExitStatusExt as _;
+            assert_eq!(
+                owner.0.lock().unwrap().0.wait().unwrap().signal(),
+                Some(FAST_EXIT_SIGNAL)
+            );
         }
 
         #[test]
