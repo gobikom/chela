@@ -1,0 +1,5 @@
+# Refs chela#716 (loc_bump): wake turns bypass the user-input dedup so two events that render
+# the same wake text both run (the second used to be skipped and block the goal). Production
+# LOC from scripts/loc-count.py: chela-kernel 23420 to 23428.
+[budgets]
+chela-kernel = 8

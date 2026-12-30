@@ -28,10 +28,13 @@ use `/proactive resume` to release it. If a STOP file is present at startup, wak
 never armed in that session, even after `/proactive resume`.
 
 For framed input, this works only over stdin with `--approval-channel`, not with
-`--session-dir`, `--detach` or `--attach`. With `--unattended`, calls that need approval
+`--session-dir`, `--detach` or `--attach`. `chela-tui` keeps answering approvals on by
+default for `--proactive` and the interactive proactive flags beside it; only
+`--no-answer-approvals` turns it off. With `--unattended`, calls that need approval
 are saved as proposals while you are idle. Use `/proposals` to list them and
 `/proposals approve <id>` to run one you have reviewed. While a hard STOP is in force an approval
-is refused, nothing runs, and that proposal is used up.
+is refused, nothing runs, and that proposal is used up. This holds in both the plain and the
+framed chat.
 
 ## Commands
 
@@ -73,8 +76,10 @@ label and age — or `Background: nothing running`. On a terminal the pinned sta
 also ends with one dim tray row (`⧗ 2 agents (…) · 1 monitor (…) · /bg`) while any are
 running; monitor descriptions go through the monitor's secret redactor.
 
-Auto-compaction triggers on the provider's real occupancy (above 80% of the window). It then
-sizes the summary with a local `chars/4` estimate, and that estimate under-reads dense
+At the end of a tool batch, auto-compaction triggers above 80% of the window, counting the
+provider's last measured occupancy plus estimated growth from the new assistant message and
+tool results. Growth in text is scaled by the task's token-density ratio; image growth is not.
+Compaction sizes the summary with a local `chars/4` estimate, which under-reads dense
 content: source code, JSON and non-Latin text. Since chela#844 W3-1, chela keeps a
 per-task ratio: the provider's token count for a request divided by the local
 estimate of the same request. Before it decides whether the session is under the 60%

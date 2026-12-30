@@ -17,11 +17,19 @@ A marked approval chat (`--approval-channel`, framed input, `CHELA_TERMINAL_CHAT
 `--approval-commands auto` (with `--approval-channel`, default `ask`) runs command tools without asking where only chela's default would have asked. A `tool_tiers` entry, git safety, the credential-command rule, hooks and every other refusal still apply. Sub-agents can run commands under `auto` if chela's own default `workspace-write` sandbox started and confinement is active; an explicit `--sandbox` or `sandbox.preset` does not count, even when confinement is active. The other case is a typed `--policy allow-all`. **There a sub-agent runs commands on your account with no question to anyone**, as under `--policy allow-all` without the channel, and without a sandbox unless the session has one. The `tool_tiers`, `--profile`, git safety, credential-command rule and `--sandbox` of the session hold in the sub-agent too: a command tool your tiers or profile ask about or forbid is refused there, because a sub-agent has nobody to ask. A sub-agent can be refused more than the session: a tier that asks before `bash` also refuses it `monitor_start`, even where another tier allows that tool. Hooks hold in a sub-agent only when they match the session that started it: the session passes a fingerprint of its hooks (sha256 of the canonical `hooks` value, with key order ignored and no hooks equal to an empty section), and a sub-agent whose own hooks differ refuses to start before any model call or tool. A hook added, removed or edited in `config.json` during the session therefore refuses later sub-agents; restart chela to use the new hooks. The fingerprint can only refuse, never loosen: the hooks themselves are not handed over. `--sandbox workspace-write` keeps commands from writing chela's config, as long as chela's home (`$CHELA_HOME`, default `~/.chela`) is outside the workspace and `--allow-tmux` is not used. An allow-all that chela chose itself, because it found no credentials, does not count as typed.
 
 **Proactive sessions.** `--proactive` works with the approval channel over stdin, not
-with a session directory, detach or attach. It does not turn approvals off. With
-`--unattended`, approval-needing calls are stored as proposals while you are idle instead
-of opening approval cards. When you are idle with `--sandbox workspace-write`, no
+with a session directory, detach or attach. It does not turn approvals off: `chela-tui`
+shows them by default with `--proactive` and the other interactive proactive flags too.
+With `--unattended`, approval-needing calls are stored as proposals while you are idle
+instead of opening approval cards. When you are idle with `--sandbox workspace-write`, no
 `tool_tiers` set and the default `--approval-commands ask`, framed chat stores a `bash`
-call as a proposal, whereas plain chat runs it inside the sandbox.
+call as a proposal, whereas plain chat runs it inside the sandbox. `chela-tui` adds
+`--approval-commands auto` when you did not ask for approvals yourself, so there such a
+`bash` call runs as in the plain chat. Start it with `--answer-approvals` or
+`--approval-commands ask` to have the call stored as a proposal.
+A sub-agent that can write files or run commands is always stored as a proposal while
+you are idle with `--unattended`, whatever `--approval-commands` says.
+An MCP tool counts only when your policy asks about it, because chela cannot see what the
+server does: give such a tool the `require_approval` tier if it writes or runs something.
 An open card keeps its original time limit. Your frames,
 including approval answers, plan answers and interrupts, reset the idle clock; wakes do not.
 A signed `/proposals approve <id>` command runs that proposal between turns and can be
