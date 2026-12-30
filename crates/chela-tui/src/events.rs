@@ -258,6 +258,9 @@ pub struct Live {
     pub model: String,
     pub busy: bool,
     pub tool: Option<(String, Instant)>,
+    pub tool_summary: String,
+    pub grouped_tools: bool,
+    tool_group: crate::tool_rows::Group,
     /// #609: the last line the running `tool` printed (`tool_progress`), drawn at the strip's end.
     pub progress: String,
     /// #609: the last row drawn for a `plan` snapshot, so an unchanged count is not drawn again.
@@ -309,12 +312,12 @@ pub struct Live {
     /// `insert_before` cannot edit an already-flushed row — so "expand" means
     /// appending the full diff as new rows, not replacing the collapsed one.
     pub last_collapsed_diff: Option<Vec<Logical>>,
-    /// #456: the last multi-line `tool_result`, scrubbed and capped, for ctrl+o. It and
-    /// `last_collapsed_diff` are never both set: ctrl+o opens the most recent one.
+    /// The last quiet group or multi-line output, scrubbed and capped for ctrl+o.
+    /// It and `last_collapsed_diff` are never both set: the most recent one opens.
     pub last_output: Option<Vec<Logical>>,
-    /// Open tool calls, call id to tool name, so a result is read as its own tool's shape.
-    /// Bounded: an entry leaves with its result, and at `TOOL_NAMES` the oldest one is dropped.
-    tool_names: Vec<(String, String)>,
+    /// Call id, tool name, start time (while running), and short summary.
+    /// Kept until the result, or until the oldest is dropped at `TOOL_NAMES`.
+    tool_names: Vec<(String, String, Option<Instant>, String)>,
     /// #454: running sub-agents, call id to sub-agent type (`subagent_start` to `subagent_end`).
     pub agents: HashMap<String, String>,
     /// #457: `process_end.exit_code` and the last `error.code`, for the closing hint.
@@ -494,13 +497,25 @@ fn start_list(v: &Value, key: &str) -> Vec<Listed> {
 }
 
 /// One line of output as kept: a line of any length never makes a row of any length.
-fn bound(line: &str) -> String {
+pub(crate) fn bound(line: &str) -> String {
     bound_to(line, ROW_CHARS)
 }
+
 fn bound_to(line: &str, max: usize) -> String {
-    let mut chars = line.chars();
-    let head: String = chars.by_ref().take(max).collect();
-    format!("{head}{}", if chars.next().is_some() { "…" } else { "" })
+    let Some((at, next)) = line.char_indices().nth(max) else {
+        return line.to_string();
+    };
+    // Include the next character so a cluster that crosses the cut is visible.
+    let end = crate::thai_words::units(&line[..at + next.len_utf8()])
+        .into_iter()
+        .scan(0, |end, unit| {
+            *end += unit.len();
+            Some(*end)
+        })
+        .take_while(|end| *end <= at)
+        .last()
+        .unwrap_or(0);
+    format!("{}…", &line[..end])
 }
 
 /// #609: a field inside a notice: its first line with text, at most 200 characters, and `…`
@@ -718,10 +733,19 @@ fn json_doc(field: Option<&Value>) -> Value {
 
 /// One-line summary of the input of the tool `name` (chela sends it as a JSON *string*,
 /// spike F7).
-fn tool_summary(name: &str, input: Option<&Value>) -> String {
-    let parsed = json_doc(input);
+fn tool_summary(name: &str, parsed: &Value) -> String {
+    if let Some(files) = parsed["files"]
+        .as_array()
+        .filter(|files| name == "read_files" && !files.is_empty())
+    {
+        let mut path = bound_to(&row_of(&files[0], "path"), 170);
+        if files.len() > 1 {
+            path.push_str(&format!(" (+{} more)", files.len() - 1));
+        }
+        return path;
+    }
     // #454: a skill call is named by its skill, a sub-agent call by its type and task.
-    let one = |key: &str| parsed[key].is_string().then(|| row_of(&parsed, key));
+    let one = |key: &str| parsed[key].is_string().then(|| row_of(parsed, key));
     if let Some(skill) = one("skill").filter(|_| name == "skill") {
         return skill;
     }
@@ -879,6 +903,20 @@ fn frame_number(id: &Value) -> Option<u64> {
     (*id == format!("t{n}")).then_some(n)
 }
 
+impl Live {
+    pub fn flush_tools(&mut self) -> Vec<Logical> {
+        self.tool_group
+            .flush(&mut self.last_output, &mut self.last_collapsed_diff)
+    }
+
+    pub fn stop_tools(&mut self) {
+        self.tool = None;
+        self.tool_names.clear();
+        self.tool_summary.clear();
+        self.progress.clear();
+    }
+}
+
 pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
     let v: Value = match serde_json::from_str(line) {
         Ok(v) => v,
@@ -887,17 +925,44 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             if live.input_events && line.contains("\"input_received\"") {
                 live.input_facts.push(InputFact::Unpaired);
             }
-            return vec![vec![s(
+            let mut rows = live.flush_tools();
+            rows.push(vec![s(
                 format!(
                     "[non-json] {}",
                     crate::scrub::scrub(&sanitize(line.to_string()))
                 ),
                 fg(Color::Red),
-            )]];
+            )]);
+            return rows;
         }
     };
     let v = plan_request(v);
     let kind = str_of(&v, "type");
+    if matches!(kind.as_str(), "tool_call" | "tool_result") || !live.tool_group.is_open() {
+        return render_event(v, kind, live, width);
+    }
+    // These events can replace the expandable output or end a session even without a row.
+    let mut before = if matches!(
+        kind.as_str(),
+        "user_shell_result" | "read_file_result" | "process_start" | "approval_request"
+    ) {
+        live.flush_tools()
+    } else {
+        Vec::new()
+    };
+    let thinking = kind == "thinking";
+    let rows = render_event(v, kind, live, width);
+    if thinking {
+        return Vec::new();
+    }
+    if !rows.is_empty() {
+        before.extend(live.flush_tools());
+        before.extend(rows);
+    }
+    before
+}
+
+fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logical> {
     let input = if matches!(kind.as_str(), "input_received" | "input_taken") {
         let fact = InputFact::parse(&v);
         if fact.is_none() {
@@ -924,7 +989,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
         "process_start" => {
             live.model = row_of(&v, "model");
             live.agents.clear();
-            live.tool_names.clear();
+            live.stop_tools();
             live.input_events = v.get("input_events").and_then(Value::as_bool) == Some(true);
             // Steers sent before this child's first event still belong to it.
             if std::mem::replace(&mut live.started, true) {
@@ -1044,12 +1109,14 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
         | "message_delta"
         | "message_delta_reset"
         | "budget_charge"
-        | "plan_step_status" => vec![],
+        | "plan_step_status"
+        // The command_reply beside it lists the files.
+        | "turn_files" => vec![],
         // #609: in place, on the strip. A chunk for any call but the one shown there (a late
         // one, after its `tool_result`) is dropped.
         "tool_progress" => {
-            let (id, chunk) = (str_of(&v, "id"), str_of(&v, "chunk"));
-            let shown = live.tool_names.last().is_some_and(|(open, _)| *open == id);
+            let (id, chunk) = (raw_of(&v, "id"), str_of(&v, "chunk"));
+            let shown = live.tool_names.last().is_some_and(|(open, ..)| *open == id);
             let last = chunk.lines().rfind(|l| !l.trim().is_empty());
             if let Some(last) = last.filter(|_| shown && live.tool.is_some()) {
                 // The transcript's form, not the card's: this is read, never answered.
@@ -1073,35 +1140,89 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
         }
         "tool_call" => {
             let name = str_of(&v, "name");
-            live.tool = Some((name.clone(), Instant::now()));
+            let id = raw_of(&v, "id");
+            let mut rows = if live.tool_group.has_call(&id) || live.tool_names.len() == TOOL_NAMES {
+                live.flush_tools()
+            } else {
+                Vec::new()
+            };
+            let now = Instant::now();
+            live.tool = Some((row_of(&v, "name"), now));
             live.progress.clear();
             live.task_tools += 1;
-            let id = str_of(&v, "id");
-            live.tool_names.retain(|(open, _)| *open != id);
+            live.tool_names.retain(|(open, ..)| *open != id);
             if live.tool_names.len() >= TOOL_NAMES {
                 live.tool_names.remove(0);
             }
-            live.tool_names.push((id, name.clone()));
-            let summary = tool_summary(&name, v.get("input"));
+            let input = json_doc(v.get("input"));
+            let summary = tool_summary(&name, &input);
+            live.tool_summary = bound_to(&summary, 200);
+            live.tool_names.push((
+                id.clone(),
+                name.clone(),
+                Some(now),
+                live.tool_summary.clone(),
+            ));
             live.called_skill = (name == "skill").then(|| summary.clone());
-            vec![vec![
+            let group = live.grouped_tools
+                && !(name == "bash" && crate::tool_rows::confinement_override(&input, false));
+            let row = vec![
                 s(format!("{} ", glyph("●", "*")), own(fg(Color::Green))),
                 s(name, bold()),
                 s(format!(" {summary}"), dim()),
-            ]]
+            ];
+            let own = if group {
+                live.tool_group
+                    .call(id, v["name"].as_str().unwrap_or_default(), row)
+            } else {
+                Some(row)
+            };
+            if let Some(row) = own {
+                rows.extend(live.flush_tools());
+                rows.push(row);
+            }
+            rows
         }
         "tool_result" => {
-            live.tool = None;
             let is_error = v.get("is_error").and_then(Value::as_bool) == Some(true);
             // The shapes below belong to one tool each; a result with no known call, or
             // from any other tool, is drawn as sent.
-            let id = str_of(&v, "id");
-            let at = live.tool_names.iter().position(|(open, _)| *open == id);
+            let id = raw_of(&v, "id");
+            let at = live.tool_names.iter().position(|(open, ..)| *open == id);
+            let was_shown = at.is_some_and(|at| at + 1 == live.tool_names.len());
             let tool = at
                 .map(|at| live.tool_names.remove(at).1)
                 .unwrap_or_default();
+            let running = live.tool_names.last().filter(|(_, _, at, _)| at.is_some());
+            if was_shown && running.is_some() {
+                live.progress.clear();
+            }
+            live.tool = running.and_then(|(_, name, at, _)| at.map(|at| (first_line(name), at)));
+            live.tool_summary = running
+                .map(|(_, _, _, summary)| summary.clone())
+                .unwrap_or_default();
             let tool = tool.as_str();
             let doc = json_doc(v.get("output"));
+            let out = str_of(&v, "output");
+            let bash = tool == "bash" && doc["stdout"].is_string();
+            let stderr = if bash {
+                str_of(&doc, "stderr")
+            } else {
+                String::new()
+            };
+            let diff = !bash && looks_like_diff(&out);
+            let quiet = if live.tool_group.has_call(&id) {
+                let bash_diff =
+                    bash && (looks_like_diff(&str_of(&doc, "stdout")) || looks_like_diff(&stderr));
+                crate::tool_rows::quiet_count(tool, &v, &doc, diff || bash_diff)
+            } else {
+                None
+            };
+            let mut before = if quiet.is_none() {
+                live.flush_tools()
+            } else {
+                Vec::new()
+            };
             let style = if is_error { fg(Color::Red) } else { dim() };
             // The `agent` tool answers with a JSON round report: say what it started.
             if let Some(spawned) = doc["spawned"].as_array().filter(|_| tool == "agent") {
@@ -1120,18 +1241,21 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                         n => text.push_str(&format!(", {n} {said}")),
                     }
                 }
-                return vec![vec![s(text, style)]];
+                before.push(vec![s(text, style)]);
+                return before;
             }
             // `bash` answers with a JSON envelope: the command's own text is what is shown,
             // stdout and then stderr, through `str_of` like every other output. It never
             // takes the diff route: its rows stay indented kept output.
-            let envelope = (tool == "bash" && doc["stdout"].is_string()).then(|| {
-                let part = |key: &str| {
-                    let text = Some(str_of(&doc, key)).filter(|t| !t.trim().is_empty());
-                    let text = text.unwrap_or_default();
-                    text.lines().map(bound).collect::<Vec<_>>()
+            let envelope = bash.then(|| {
+                let part = |text: &str| {
+                    if text.trim().is_empty() {
+                        Vec::new()
+                    } else {
+                        text.lines().map(bound).collect()
+                    }
                 };
-                let (mut rows, mut err) = (part("stdout"), part("stderr"));
+                let (mut rows, mut err) = (part(&str_of(&doc, "stdout")), part(&stderr));
                 // The stderr rows always say so: after a `stderr:` row, or in the first row
                 // when stdout printed nothing.
                 let tail = err.len() + usize::from(!rows.is_empty() && !err.is_empty());
@@ -1154,28 +1278,46 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                         });
                 (rows, tail, code.unwrap_or_default())
             });
-            let out = str_of(&v, "output");
-            if envelope.is_none() && !is_error && (width as usize) < 100 && looks_like_diff(&out) {
+            if !is_error && width < 100 && diff {
                 let n = out.lines().count();
                 live.last_collapsed_diff = Some(diff_lines(&out));
                 live.last_output = None;
-                vec![vec![s(
+                before.push(vec![s(
                     format!(
                         "  {}  diff collapsed ({n} lines) — ctrl+o to expand",
                         glyph("⎿", "L")
                     ),
                     dim(),
-                )]]
+                )]);
             } else {
                 let (lines, tail, code) = envelope
                     .unwrap_or_else(|| (out.lines().map(bound).collect(), 0, String::new()));
-                let first = lines.first().cloned().unwrap_or_default();
-                let more = keep_output(live, &lines, tail, style);
-                vec![vec![s(
-                    format!("  {}  {first}{more}{code}", glyph("⎿", "L")),
-                    style,
-                )]]
+                if let Some(n) = quiet {
+                    let output = if lines.is_empty() {
+                        vec![vec![s("    (no output)", style)]]
+                    } else {
+                        lines
+                            .iter()
+                            .take(OUTPUT_ROWS)
+                            .map(|line| vec![s(format!("    {line}"), style)])
+                            .collect()
+                    };
+                    if live
+                        .tool_group
+                        .complete(&id, n, output, lines.len().max(1), tail > 0)
+                    {
+                        before.extend(live.flush_tools());
+                    }
+                } else {
+                    let first = lines.first().cloned().unwrap_or_default();
+                    let more = keep_output(live, &lines, tail, style);
+                    before.push(vec![s(
+                        format!("  {}  {first}{more}{code}", glyph("⎿", "L")),
+                        style,
+                    )]);
+                }
             }
+            before
         }
         "policy_block" => {
             // No `tier` field exists on this event (`PolicyBlock { policy_id, reason }`
@@ -1488,6 +1630,10 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             }
             live.settle();
             live.tool = None;
+            // Keep the names for late results, but do not show these calls as running.
+            live.tool_names
+                .iter_mut()
+                .for_each(|(_, _, at, _)| *at = None);
             match v.get("cost_usd").and_then(Value::as_f64) {
                 Some(c) => {
                     let priced = priced_calls(&v, c);
@@ -1697,6 +1843,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             close_marks_partial(live, &v, "total_cost_usd", live.process_counted);
             (live.task_counted, live.process_counted) = ((0.0, 0), (0.0, 0));
             live.exit_code = v["exit_code"].as_i64();
+            live.stop_tools();
             live.batches.retain(|batch| batch != ASKED); // it answered every command it ran
             vec![vec![s(
                 format!("process end · exit {}", str_of(&v, "exit_code")),
@@ -1912,6 +2059,12 @@ fn answer_refused(live: &mut Live, card: PendingApproval, reason: &str) -> Logic
 mod tests {
     use super::*;
 
+    #[test]
+    fn bound_to_keeps_thai_clusters_whole() {
+        let text = format!("{}น้ำnext", "x".repeat(198));
+        assert_eq!(bound_to(&text, 200), format!("{}…", "x".repeat(198)));
+    }
+
     fn line(json: &str, live: &mut Live) -> Vec<Logical> {
         apply(json, live, 200)
     }
@@ -2090,13 +2243,13 @@ mod tests {
     fn tool_summary_counts_the_lines_it_does_not_show() {
         let _guard = display_test_lock();
         let one = serde_json::json!({"command": "ls"});
-        assert_eq!(tool_summary("bash", Some(&one)), "ls");
+        assert_eq!(tool_summary("bash", &one), "ls");
         let three = serde_json::json!({"command": "ls\nrm -rf ~\r\necho"});
-        assert_eq!(tool_summary("bash", Some(&three)), "ls … +2 more lines");
+        assert_eq!(tool_summary("bash", &three), "ls … +2 more lines");
         let two = serde_json::json!({"command": "ls\nrm -rf ~"});
-        assert_eq!(tool_summary("bash", Some(&two)), "ls … +1 more line");
+        assert_eq!(tool_summary("bash", &two), "ls … +1 more line");
         let trailing = serde_json::json!({"command": "ls\n"});
-        assert_eq!(tool_summary("bash", Some(&trailing)), "ls");
+        assert_eq!(tool_summary("bash", &trailing), "ls");
     }
 
     /// #981, #984, chela#471: the pending action is the raw wire action (what y/a approve). An
@@ -4148,7 +4301,7 @@ mod tests {
     /// until someone decides how it is shown.
     #[test]
     fn every_kernel_event_is_drawn_or_silent_by_choice() {
-        const SILENT: [&str; 15] = [
+        const SILENT: [&str; 16] = [
             // State only: the strip, the panel, the cost or the input queue shows it.
             "turn_start",
             "task_start",
@@ -4166,6 +4319,7 @@ mod tests {
             "policy_evaluated",
             "budget_charge",
             "plan_step_status",
+            "turn_files",
         ];
         let source = include_str!("../../chela-transport/src/lib.rs");
         let body = source

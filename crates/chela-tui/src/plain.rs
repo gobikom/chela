@@ -2,13 +2,14 @@
 //! `chela --interactive` with the same arguments. Nothing is written before the exec.
 
 /// chela-tui's own options (the first three take no value).
-const OWN: [&str; 6] = [
+const OWN: [&str; 7] = [
     "--plain",
     "--answer-approvals",
     "--no-answer-approvals",
     "--replay",
     "--delay-ms",
     "--sara-am",
+    "--tool-rows",
 ];
 
 /// How many leading arguments chela-tui owns: its own options (and their values) and
@@ -19,7 +20,7 @@ fn lead(argv: &[String]) -> usize {
     while let Some(a) = argv.get(i) {
         match a.as_str() {
             "-h" | "--help" | "--plain" | "--answer-approvals" | "--no-answer-approvals" => i += 1,
-            "--replay" | "--delay-ms" | "--sara-am" => i += 2,
+            "--replay" | "--delay-ms" | "--sara-am" | "--tool-rows" => i += 2,
             _ => break,
         }
     }
@@ -27,10 +28,8 @@ fn lead(argv: &[String]) -> usize {
 }
 
 /// Arguments for `chela --interactive` when the plain REPL must run, else `None`.
-/// Invariant: the same rule as the TUI path. chela-tui's own options (`--plain`, `--sara-am`,
-/// `--answer-approvals`, `--delay-ms`, `--replay`, each with its value) count only before the first argument that
-/// is chela's, and are dropped; that argument and the rest reach chela verbatim (a leading
-/// `--` is consumed).
+/// Invariant: the same rule as the TUI path. Leading chela-tui options and their values
+/// are dropped; chela's first argument and the rest reach it verbatim (a leading `--` is consumed).
 pub fn plain_args(argv: &[String], tty: bool) -> Option<Vec<String>> {
     let n = lead(argv);
     let (head, rest) = argv.split_at(n);
@@ -65,7 +64,7 @@ pub fn wants_help(argv: &[String]) -> bool {
         match a.as_str() {
             "-h" | "--help" => return true,
             "--plain" | "--answer-approvals" | "--no-answer-approvals" => i += 1,
-            "--replay" | "--delay-ms" | "--sara-am" => i += 2,
+            "--replay" | "--delay-ms" | "--sara-am" | "--tool-rows" => i += 2,
             _ => return false,
         }
     }
@@ -91,6 +90,23 @@ pub fn mistyped_option(argv: &[String]) -> Option<(&str, &'static str, bool)> {
             .find(|o| a == **o || a.strip_prefix(**o).is_some_and(|r| r.starts_with('=')))?;
         Some((a.as_str(), *own, true))
     })
+}
+
+pub fn grouped_tools(argv: &[String]) -> Result<bool, &'static str> {
+    let mut args = argv[..lead(argv)].iter();
+    let mut grouped = true;
+    while let Some(arg) = args.next() {
+        if arg == "--tool-rows" {
+            grouped = match args.next().map(String::as_str) {
+                Some("grouped") => true,
+                Some("all") => false,
+                _ => return Err("--tool-rows takes all|grouped"),
+            };
+        } else if OWN[3..].contains(&arg.as_str()) {
+            args.next();
+        }
+    }
+    Ok(grouped)
 }
 
 pub fn chela_bin() -> String {
@@ -119,6 +135,27 @@ mod tests {
 
     fn v(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn tool_rows_is_owned_and_validated_in_plain_mode() {
+        assert_eq!(grouped_tools(&[]), Ok(true));
+        assert_eq!(grouped_tools(&v(&["--tool-rows", "all"])), Ok(false));
+        assert_eq!(grouped_tools(&v(&["--tool-rows", "grouped"])), Ok(true));
+        assert_eq!(
+            grouped_tools(&v(&["--plain", "--tool-rows", "bad"])),
+            Err("--tool-rows takes all|grouped")
+        );
+        assert!(grouped_tools(&v(&["--tool-rows"])).is_err());
+        assert_eq!(
+            plain_args(&v(&["--plain", "--tool-rows", "all", "--model", "m"]), true),
+            Some(v(&["--interactive", "--model", "m"]))
+        );
+        assert!(
+            mistyped_option(&v(&["--model", "m", "--tool-rows", "all"]))
+                .unwrap()
+                .2
+        );
     }
 
     #[test]

@@ -975,6 +975,85 @@ fn framed_reports_budget_closed_after_wake_turn() {
     chat.finish();
 }
 
+#[test]
+fn both_chat_loops_replay_workspace_files_and_notify_the_model() {
+    for kind in BOTH {
+        let sandbox = Sandbox::new();
+        let mock = Mock::start(|_, n| match n {
+            0 | 3 | 5 => Reply::tool(
+                "write_file",
+                &json!({"path": "บันทึก งาน", "content": match n {
+                    0 => "original turn bytes",
+                    3 => "B",
+                    _ => "D",
+                }}),
+            ),
+            4 => Reply::error("bad request"),
+            _ => Reply::text("ok"),
+        });
+        let mut chat = Chat::start(kind, &sandbox, &mock, &["--policy", "allow-all"]);
+        chat.say("create a file");
+        chat.wait_turns(1);
+        let path = sandbox.path("ws/บันทึก งาน");
+        assert_eq!(std::fs::read(&path).unwrap(), b"original turn bytes");
+        send_command(&mut chat, kind, "changes", "");
+        chat.wait_evidence(Evidence::Reply("changes", "\"บันทึก งาน\": created"));
+        send_command(&mut chat, kind, "diff", r#"1 "บันทึก งาน""#);
+        chat.wait_evidence(Evidence::Reply("diff", "+original turn bytes"));
+        let events = chat.events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["type"] == "command_reply" && e["command"] == "diff")
+                .count(),
+            1
+        );
+        assert!(!events.iter().any(|e| e["type"] == "turn_files"));
+        send_command(&mut chat, kind, "diff", "\"unclosed");
+        chat.wait_evidence(Evidence::Reply("diff", "Usage: /diff [N] [path ...]"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"original turn bytes");
+        send_command(&mut chat, kind, "undo", r#"1 "บันทึก งาน""#);
+        chat.wait_evidence(Evidence::Reply("undo", "\"บันทึก งาน\": undone"));
+        assert!(!path.exists());
+        send_command(&mut chat, kind, "redo", r#"1 "บันทึก งาน""#);
+        chat.wait_evidence(Evidence::Reply("redo", "\"บันทึก งาน\": redone"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"original turn bytes");
+        let audit: Vec<_> = chat
+            .events()
+            .into_iter()
+            .filter(|e| e["type"] == "turn_files")
+            .collect();
+        assert_eq!(audit.len(), 2);
+        for (e, action, result) in [(&audit[0], "undo", "undone"), (&audit[1], "redo", "redone")] {
+            assert_eq!(e["turn"], 1);
+            assert_eq!(e["action"], action);
+            assert_eq!(e["files"], json!([{"path": "บันทึก งาน", "result": result}]));
+        }
+        chat.say("what changed?");
+        chat.wait_turns(2);
+        assert!(!mock
+            .bodies()
+            .last()
+            .unwrap()
+            .contains("+original turn bytes"));
+        assert!(!mock.bodies().last().unwrap().contains("@@ -0,0"));
+        chat.wait_evidence(Evidence::Request("undid 1 file(s) from turn 1"));
+        chat.wait_evidence(Evidence::Request("redid 1 file(s) from turn 1"));
+
+        chat.say("write before the provider fails");
+        chat.wait_turns(3);
+        assert_eq!(std::fs::read(&path).unwrap(), b"B");
+        std::fs::write(&path, b"C").unwrap();
+        chat.say("write again");
+        chat.wait_turns(4);
+        assert_eq!(std::fs::read(&path).unwrap(), b"D");
+        send_command(&mut chat, kind, "undo", r#"3 "บันทึก งาน""#);
+        chat.wait_evidence(Evidence::Reply("undo", "Turn 3"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"C");
+        chat.finish();
+    }
+}
+
 fn send_command(chat: &mut Chat<'_>, kind: Loop, name: &str, args: &str) {
     match kind {
         Loop::Plain => chat.say(&format!("/{name} {args}")),
@@ -1118,9 +1197,13 @@ fn hard_stop_refuses_every_approval(kind: Loop) {
     std::fs::remove_file(&stop).unwrap();
     assert!(!approve(&mut chat, 2), "{}", chat.report());
     if kind == Loop::Framed {
-        let codes = codes(&chat, "proposals");
-        let refused = codes.iter().filter(|c| *c == "refused").count();
-        assert_eq!(refused, 3, "{}", chat.report());
+        // The row is stored before its answer is written.
+        let refused = |c: &Chat<'_>| {
+            let codes = codes(c, "proposals");
+            codes.iter().filter(|c| *c == "refused").count()
+        };
+        chat.wait("the third refusal", |c| refused(c) >= 3);
+        assert_eq!(refused(&chat), 3, "{}", chat.report());
     }
     let stored: i64 = db
         .query_row(

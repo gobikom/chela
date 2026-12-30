@@ -12,6 +12,32 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::thai_words;
 
+use std::ops::Range;
+
+/// Byte ranges for the draft's rows. The cursor-only row is added by the editor.
+pub fn input_rows(text: &str, width: usize) -> Vec<Range<usize>> {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    let (mut start, mut at, mut used) = (0, 0, 0);
+    for unit in thai_words::units(text) {
+        if unit.ends_with('\n') {
+            rows.push(start..at);
+            (start, used) = (at + unit.len(), 0);
+        } else {
+            let w = crate::cells(unit);
+            // A tab or CR (width 0) after a full row starts the next one, as the cursor before it does.
+            if used > 0 && (used + w > width || w == 0 && used == width) {
+                rows.push(start..at);
+                (start, used) = (at, 0);
+            }
+            used += w.min(width);
+        }
+        at += unit.len();
+    }
+    rows.push(start..at);
+    rows
+}
+
 /// Split one logical line (spans, may contain '\n') into rows no wider than `width`.
 /// The floor is 2 cells, the widest grapheme the painter keeps (`MAX_UNIT_CELLS`), so
 /// a row is never wider than a terminal of 2 or more columns. The old floor of 8 made
@@ -105,6 +131,11 @@ fn flush_chunk(row: &mut Vec<Span<'static>>, chunk: &mut String, like: &Span<'st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_rows_at_width_0_are_one_cell_wide() {
+        assert_eq!(input_rows("ab", 0), [0..1, 1..2]);
+    }
     use unicode_width::UnicodeWidthStr;
 
     fn text(rows: &[Line<'static>]) -> Vec<String> {

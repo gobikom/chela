@@ -1,0 +1,640 @@
+//! Bounded unified hunks over the redacted before and after images.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::ops::Range;
+use std::sync::Arc;
+
+use super::{escaped_control, Image, SecretRedactor, COVERAGE};
+
+const FILE_LINES: usize = 400;
+const COMMAND_LINES: usize = 2000;
+const LINE_CHARS: usize = 500;
+const LCS_CELLS: usize = 4_000_000;
+const CONTEXT: usize = 3;
+// The emitter and attach/TUI readers accept complete NDJSON lines (the 64 KiB
+// limit is for input frames). Bound the reply separately, including file labels.
+const REPLY_BYTES: usize = 512 * 1024;
+const FOOTER_BYTES: usize = 512;
+const NO_NEWLINE: &str = "\\ No newline at end of file";
+
+pub(super) struct Reply {
+    text: String,
+    remaining: usize,
+    hidden: usize,
+    hidden_files: usize,
+    shown: usize,
+    skipped: usize,
+}
+
+impl Reply {
+    pub(super) fn new(turn: u32) -> Self {
+        Self {
+            text: format!("Turn {turn}\n"),
+            remaining: COMMAND_LINES,
+            hidden: 0,
+            hidden_files: 0,
+            shown: 0,
+            skipped: 0,
+        }
+    }
+
+    fn push(&mut self, line: &str, reserve: usize) -> bool {
+        if self.text.len() + line.len() + 1 > REPLY_BYTES - FOOTER_BYTES - reserve {
+            return false;
+        }
+        self.text.push_str(line);
+        self.text.push('\n');
+        true
+    }
+
+    pub(super) fn file(
+        &mut self,
+        label: &str,
+        images: Result<(Option<Arc<Image>>, Image), String>,
+        redactor: &SecretRedactor,
+    ) {
+        let (before, after) = match images {
+            Ok(images) => images,
+            Err(reason) => {
+                self.skip(label, &reason);
+                return;
+            }
+        };
+        let kind = if before.is_none() {
+            "created"
+        } else {
+            "edited"
+        };
+        let old = before.as_ref().map_or(&[][..], |image| &image.bytes);
+        let new = after.bytes.as_ref();
+        let mode = before
+            .as_ref()
+            .filter(|image| image.mode != after.mode)
+            .map_or(String::new(), |image| {
+                format!(", mode {:o} -> {:o}", image.mode, after.mode)
+            });
+        let mut header = format!("  {label}: {kind}");
+        let Some((old_text, new_text)) = text(old).zip(text(new)) else {
+            let _ = write!(
+                header,
+                ", binary file, {} -> {} bytes{mode}",
+                old.len(),
+                new.len()
+            );
+            self.header(&header);
+            return;
+        };
+        if old == new {
+            self.header(&format!("{header} +0 -0{mode}"));
+            return;
+        }
+        // Redact whole images before diff markers, escaping, or any cuts. This
+        // also means +A -D describes the redacted text, not the original bytes.
+        let a = redactor.redact_for_display_json(old_text);
+        let b = redactor.redact_for_display_json(new_text);
+        if a == b {
+            self.header(&format!(
+                "{header} +0 -0{mode}, changed only in masked values"
+            ));
+            return;
+        }
+        // Repeated masks can grow an image. Never index a redacted result larger
+        // than the recorder's input bound; do not fall back to unmasked text.
+        if a.len().max(b.len()) > super::FILE_LIMIT {
+            self.skip(label, "redacted text is too large to show");
+            return;
+        }
+        let a = Lines::new(&a);
+        let b = Lines::new(&b);
+        let edits = edits(&a, &b);
+        let added: usize = edits.iter().map(|e| e.new.len()).sum();
+        let removed: usize = edits.iter().map(|e| e.old.len()).sum();
+        let _ = write!(header, " +{added} -{removed}{mode}");
+        let show = self.header(&header);
+        let mut left = if show {
+            FILE_LINES.min(self.remaining)
+        } else {
+            0
+        };
+        let mut hidden = 0;
+        for group in edits.chunk_by(|a, b| b.old.start - a.old.end <= 2 * CONTEXT) {
+            let hunk = Hunk::new(group, &a, &b);
+            let shown = if left == 0 { 0 } else { hunk.show(self, left) };
+            hidden += hunk.len() - shown;
+            left -= shown;
+            self.remaining -= shown;
+            if hidden > 0 {
+                left = 0;
+            }
+        }
+        if hidden != 0 && !(show && self.push(&format!("  … {hidden} diff lines not shown"), 0)) {
+            self.hidden += hidden;
+        }
+    }
+
+    fn skip(&mut self, label: &str, reason: &str) {
+        self.skipped += 1;
+        if !self.push(&format!("  {label}: {reason}"), 0) {
+            self.hidden_files += 1;
+        }
+    }
+
+    fn header(&mut self, header: &str) -> bool {
+        if self.push(header, 80) {
+            self.shown += 1;
+            true
+        } else {
+            self.hidden_files += 1;
+            false
+        }
+    }
+
+    pub(super) fn finish(mut self) -> (&'static str, String) {
+        if self.hidden != 0 {
+            let _ = writeln!(self.text, "… {} more diff lines not shown", self.hidden);
+        }
+        if self.hidden_files != 0 {
+            let _ = writeln!(
+                self.text,
+                "… {} file summaries not shown",
+                self.hidden_files
+            );
+        }
+        self.text.push_str(COVERAGE);
+        let code = if self.shown == 0 {
+            "refused"
+        } else if self.skipped + self.hidden_files != 0 {
+            "partial"
+        } else {
+            "ok"
+        };
+        (code, self.text)
+    }
+}
+
+fn text(bytes: &[u8]) -> Option<&str> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .filter(|s| !s.contains('\0'))
+}
+
+// Store offsets rather than one fat slice per line. Even an image made entirely
+// of newlines needs just one offset per input byte.
+struct Lines<'a> {
+    text: &'a str,
+    ends: Vec<u32>,
+}
+
+impl<'a> Lines<'a> {
+    fn new(text: &'a str) -> Self {
+        // Images (including redacted images) are at most FILE_LIMIT bytes.
+        let mut ends = Vec::with_capacity(text.bytes().filter(|&b| b == b'\n').count() + 2);
+        ends.push(0);
+        ends.extend(text.split_inclusive('\n').scan(0, |end, line| {
+            *end += line.len() as u32;
+            Some(*end)
+        }));
+        Self { text, ends }
+    }
+
+    fn len(&self) -> usize {
+        self.ends.len() - 1
+    }
+
+    fn at(&self, i: usize) -> &'a str {
+        &self.text[self.ends[i] as usize..self.ends[i + 1] as usize]
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Edit {
+    old: Range<usize>,
+    new: Range<usize>,
+}
+
+fn edits(a: &Lines<'_>, b: &Lines<'_>) -> Vec<Edit> {
+    let start = (0..a.len().min(b.len()))
+        .take_while(|&i| a.at(i) == b.at(i))
+        .count();
+    let (mut x, mut y) = (a.len(), b.len());
+    while x > start && y > start && a.at(x - 1) == b.at(y - 1) {
+        x -= 1;
+        y -= 1;
+    }
+    let (m, n) = (x - start, y - start);
+    if m == 0 && n == 0 {
+        return vec![];
+    }
+    let stride = n + 1;
+    if m == 0 || n == 0 || (m + 1).saturating_mul(stride) > LCS_CELLS {
+        return vec![Edit {
+            old: start..x,
+            new: start..y,
+        }];
+    }
+    // Intern only the bounded middle: a cell compares integers, not potentially
+    // megabyte-long lines with a long shared prefix.
+    let mut ids = HashMap::new();
+    let mut id = |line| {
+        let next = ids.len();
+        *ids.entry(line).or_insert(next)
+    };
+    let old: Vec<_> = (start..x).map(|i| id(a.at(i))).collect();
+    let new: Vec<_> = (start..y).map(|i| id(b.at(i))).collect();
+    let mut dp = vec![0u32; (m + 1) * stride];
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            let k = i * stride + j;
+            dp[k] = if old[i] == new[j] {
+                1 + dp[k + stride + 1]
+            } else {
+                dp[k + stride].max(dp[k + 1])
+            };
+        }
+    }
+    let (mut i, mut j, mut prev_i, mut prev_j) = (0, 0, 0, 0);
+    let mut edits = Vec::new();
+    loop {
+        if i == m || j == n {
+            (i, j) = (m, n);
+        } else if old[i] != new[j] {
+            let k = i * stride + j;
+            if dp[k + stride] >= dp[k + 1] {
+                i += 1;
+            } else {
+                j += 1;
+            }
+            continue;
+        }
+        if (prev_i, prev_j) != (i, j) {
+            edits.push(Edit {
+                old: start + prev_i..start + i,
+                new: start + prev_j..start + j,
+            });
+        }
+        if i == m || j == n {
+            break;
+        }
+        i += 1;
+        j += 1;
+        (prev_i, prev_j) = (i, j);
+    }
+    edits
+}
+
+struct Hunk<'a> {
+    edits: &'a [Edit],
+    a: &'a Lines<'a>,
+    b: &'a Lines<'a>,
+    old: Range<usize>,
+    new: Range<usize>,
+}
+
+impl<'a> Hunk<'a> {
+    fn new(edits: &'a [Edit], a: &'a Lines<'a>, b: &'a Lines<'a>) -> Self {
+        let first = &edits[0];
+        let last = edits.last().unwrap();
+        Self {
+            edits,
+            a,
+            b,
+            old: first.old.start.saturating_sub(CONTEXT)..(last.old.end + CONTEXT).min(a.len()),
+            new: first.new.start.saturating_sub(CONTEXT)..(last.new.end + CONTEXT).min(b.len()),
+        }
+    }
+
+    fn len(&self) -> usize {
+        let added: usize = self.edits.iter().map(|e| e.new.len()).sum();
+        let old_marker =
+            !self.old.is_empty() && self.old.end == self.a.len() && !self.a.text.ends_with('\n');
+        let new_marker =
+            !self.new.is_empty() && self.new.end == self.b.len() && !self.b.text.ends_with('\n');
+        let shared_marker =
+            old_marker && new_marker && self.old.end > self.edits.last().unwrap().old.end;
+        1 + self.old.len()
+            + added
+            + usize::from(old_marker)
+            + usize::from(new_marker && !shared_marker)
+    }
+
+    fn show(&self, reply: &mut Reply, limit: usize) -> usize {
+        let line_number = |r: &Range<usize>| r.start + usize::from(!r.is_empty());
+        let header = format!(
+            "@@ -{},{} +{},{} @@",
+            line_number(&self.old),
+            self.old.len(),
+            line_number(&self.new),
+            self.new.len()
+        );
+        if !reply.push(&header, 80) {
+            return 0;
+        }
+        let mut used = 1;
+        let mut emit = |marker, lines: &Lines<'_>, range: Range<usize>| {
+            for i in range {
+                if used == limit {
+                    return false;
+                }
+                let raw = lines.at(i);
+                let line = raw.strip_suffix('\n');
+                let rendered = render_line(marker, line.unwrap_or(raw));
+                if !reply.push(&rendered, 80) {
+                    return false;
+                }
+                used += 1;
+                if line.is_none() {
+                    if used == limit || !reply.push(NO_NEWLINE, 80) {
+                        return false;
+                    }
+                    used += 1;
+                }
+            }
+            true
+        };
+        let mut old = self.old.start;
+        for edit in self.edits {
+            if !emit(' ', self.a, old..edit.old.start)
+                || !emit('-', self.a, edit.old.clone())
+                || !emit('+', self.b, edit.new.clone())
+            {
+                return used;
+            }
+            old = edit.old.end;
+        }
+        emit(' ', self.a, old..self.old.end);
+        used
+    }
+}
+
+fn render_line(marker: char, text: &str) -> String {
+    let mut line = String::from(marker);
+    let mut chars = text.chars();
+    for ch in chars.by_ref().take(LINE_CHARS) {
+        match ch {
+            '\\' => line.push_str("\\\\"),
+            ch if escaped_control(ch) => line.extend(ch.escape_debug()),
+            ch => line.push(ch),
+        }
+    }
+    if chars.next().is_some() {
+        line.push_str(" …[line truncated]");
+        if text.ends_with('\r') {
+            line.push_str("\\r");
+        }
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image(bytes: &[u8], mode: u32) -> Image {
+        Image {
+            bytes: bytes.into(),
+            mode,
+        }
+    }
+
+    fn show(old: Option<&[u8]>, new: &[u8], mode: u32, r: &SecretRedactor) -> String {
+        let mut reply = Reply::new(1);
+        reply.file(
+            "\"file\"",
+            Ok((old.map(|b| Arc::new(image(b, 0o644))), image(new, mode))),
+            r,
+        );
+        let (code, text) = reply.finish();
+        assert_eq!(code, "ok");
+        text
+    }
+
+    #[test]
+    fn empty_mode_only_binary_and_line_endings() {
+        let r = SecretRedactor::new(&HashMap::new());
+        assert!(show(None, b"", 0o644, &r).contains("created +0 -0\n"));
+        assert!(
+            show(Some(b"text\n"), b"text\n", 0o755, &r).contains("edited +0 -0, mode 644 -> 755\n")
+        );
+        for (a, b) in [(b"\0".as_slice(), b"plain".as_slice()), (b"plain", b"\xff")] {
+            let text = show(Some(a), b, 0o644, &r);
+            assert!(text.contains(&format!("binary file, {} -> {} bytes", a.len(), b.len())));
+            assert!(!text.contains("plain") && !text.contains("@@"));
+        }
+        let text = show(Some(b"line\r\n"), b"line\n", 0o644, &r);
+        assert!(text.contains("@@ -1,1 +1,1 @@\n-line\\r\n+line\n"));
+        let long = "a".repeat(LINE_CHARS + 1);
+        assert!(render_line('-', &format!("{long}\r")).ends_with("[line truncated]\\r"));
+        assert!(render_line('+', &long).ends_with("[line truncated]"));
+        for (a, b, count) in [
+            ("old", "new\n", 1),
+            ("old\n", "new", 1),
+            ("old", "new", 2),
+            ("old\nlast", "new\nlast", 1),
+        ] {
+            let text = show(Some(a.as_bytes()), b.as_bytes(), 0o644, &r);
+            assert_eq!(text.matches(NO_NEWLINE).count(), count, "{text}");
+        }
+        let text = show(Some(b"only\n"), b"", 0o644, &r);
+        assert!(text.contains("@@ -1,1 +0,0 @@\n-only\n"));
+    }
+
+    #[test]
+    fn redacts_whole_images_before_context_markers_and_cuts() {
+        let secret = "dummy fixture value";
+        let r = SecretRedactor::new(&HashMap::from([("TEST".into(), secret.into())]));
+        let pad = "ก".repeat(495);
+        let old = format!("context={secret}\n{secret} old\nfixture\n");
+        let new = format!("context={secret}\n{secret} new\n{pad}{secret}\n\u{1b}[31mไทย\u{202e}\n");
+        let text = show(Some(old.as_bytes()), new.as_bytes(), 0o644, &r);
+        for expected in [
+            " context=[REDACTED:TEST]",
+            "-[REDACTED:TEST] old",
+            "+[REDACTED:TEST] new",
+            "…[line truncated]",
+            "+\\u{1b}[31mไทย\\u{202e}",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in {text}");
+        }
+        assert!(!text.contains("dummy") && !text.contains('\u{1b}') && !text.contains('\u{202e}'));
+        assert!(text.contains(&pad));
+        let split = show(Some(b"dummy fixture\n value\n"), b"other\n", 0o644, &r);
+        assert!(
+            split.contains("[REDACTED:TEST]")
+                && !split.contains("dummy fixture")
+                && !split.contains(" value")
+        );
+        let key = |body| {
+            format!(
+                "-----BEGIN {}-----\n{body}\n-----END {}-----\n",
+                "PRIVATE KEY", "PRIVATE KEY"
+            )
+        };
+        let a = key("fixture-body-a");
+        let b = key("fixture-body-b");
+        let masked = show(Some(a.as_bytes()), b.as_bytes(), 0o644, &r);
+        assert!(masked.contains("changed only in masked values") && !masked.contains("@@"));
+        let created = show(None, a.as_bytes(), 0o644, &r);
+        assert!(created.contains("[REDACTED:private-key]") && !created.contains("fixture-body-a"));
+    }
+
+    #[test]
+    fn hunks_join_only_when_their_contexts_touch() {
+        let r = SecretRedactor::new(&HashMap::new());
+        let old: String = (0..18).map(|n| format!("line {n}\n")).collect();
+        let first = old.replace("line 1\n", "first\n");
+        let near = first.replace("line 8\n", "second\n");
+        let far = first.replace("line 9\n", "second\n");
+        let near = show(Some(old.as_bytes()), near.as_bytes(), 0o644, &r);
+        let far = show(Some(old.as_bytes()), far.as_bytes(), 0o644, &r);
+        assert_eq!(near.lines().filter(|l| l.starts_with("@@")).count(), 1);
+        assert!(near.contains("@@ -1,12 +1,12 @@"));
+        assert_eq!(far.lines().filter(|l| l.starts_with("@@")).count(), 2);
+        assert!(far.contains("@@ -7,7 +7,7 @@"));
+        assert!(!far.contains(" line 5\n"));
+    }
+
+    #[test]
+    fn file_and_command_limits_count_hidden_diff_lines() {
+        let r = SecretRedactor::new(&HashMap::new());
+        let bytes = b"row\n".repeat(500);
+        let mut reply = Reply::new(1);
+        for i in 0..6 {
+            reply.file(&format!("\"f{i}\""), Ok((None, image(&bytes, 0o644))), &r);
+        }
+        let (_, text) = reply.finish();
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.starts_with("@@") || l.starts_with('+'))
+                .count(),
+            COMMAND_LINES
+        );
+        assert_eq!(text.matches("101 diff lines not shown").count(), 5);
+        assert_eq!(text.matches("501 diff lines not shown").count(), 1);
+        assert_eq!(text.matches("+row\n").count(), 5 * (FILE_LINES - 1));
+    }
+
+    #[test]
+    fn byte_budget_counts_omitted_hunk_lines_and_keeps_coverage() {
+        let r = SecretRedactor::new(&HashMap::new());
+        let bytes = format!("{}\n", "ก".repeat(LINE_CHARS)).repeat(500);
+        let mut reply = Reply::new(1);
+        reply.file(
+            "\"large reply\"",
+            Ok((None, image(bytes.as_bytes(), 0o644))),
+            &r,
+        );
+        let (code, text) = reply.finish();
+        assert_eq!(code, "ok");
+        let shown = text
+            .lines()
+            .filter(|l| l.starts_with("@@") || l.starts_with('+'))
+            .count();
+        assert!(shown < FILE_LINES);
+        assert!(text.contains(&format!("{} diff lines not shown", 501 - shown)));
+        assert!(text.len() <= REPLY_BYTES);
+        assert!(text.ends_with(COVERAGE));
+    }
+
+    #[test]
+    fn oversized_middle_uses_one_replacement_and_long_lines_are_interned() {
+        let a = "old\nshared\n".repeat(700_000);
+        let b = "new\nshared\n".repeat(700_000);
+        let (a, b) = (Lines::new(&a), Lines::new(&b));
+        assert!(a.len() * b.len() > LCS_CELLS);
+        assert_eq!(
+            edits(&a, &b),
+            [Edit {
+                old: 0..a.len() - 1,
+                new: 0..b.len() - 1
+            }]
+        );
+        let a = format!("{}old\n", "x".repeat(super::super::FILE_LIMIT - 4));
+        let b = format!("{}new\n", "x".repeat(super::super::FILE_LIMIT - 4));
+        assert_eq!(
+            edits(&Lines::new(&a), &Lines::new(&b)),
+            [Edit {
+                old: 0..1,
+                new: 0..1
+            }]
+        );
+    }
+
+    #[test]
+    fn applying_generated_unified_hunks_yields_the_new_text() {
+        fn apply(mut old: Vec<String>, patch: &str) -> String {
+            let mut offset = 0;
+            let mut at = 0;
+            let mut lines = patch.lines().peekable();
+            while let Some(line) = lines.next() {
+                if let Some(header) = line.strip_prefix("@@ -") {
+                    let (start, rest) = header.split_once(',').unwrap();
+                    let count = rest.split_once(' ').unwrap().0.parse::<usize>().unwrap();
+                    at = (start.parse::<usize>().unwrap() - usize::from(count != 0))
+                        .checked_add_signed(offset)
+                        .unwrap();
+                } else if let Some(marker) = line
+                    .as_bytes()
+                    .first()
+                    .filter(|m| matches!(m, b' ' | b'-' | b'+'))
+                {
+                    let expected = &line[1..];
+                    let no_newline = lines.next_if_eq(&NO_NEWLINE).is_some();
+                    if *marker != b'+' {
+                        assert_eq!(old[at].strip_suffix('\n').unwrap_or(&old[at]), expected);
+                        assert_eq!(old[at].ends_with('\n'), !no_newline);
+                    }
+                    match marker {
+                        b'-' => {
+                            old.remove(at);
+                            offset -= 1;
+                        }
+                        b'+' => {
+                            old.insert(
+                                at,
+                                format!("{expected}{}", if no_newline { "" } else { "\n" }),
+                            );
+                            at += 1;
+                            offset += 1;
+                        }
+                        _ => at += 1,
+                    }
+                }
+            }
+            old.concat()
+        }
+        let r = SecretRedactor::new(&HashMap::new());
+        let mut seed = 17u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 16
+        };
+        for _ in 0..240 {
+            let mut generate = || {
+                let mut text = (0..next() % 26)
+                    .map(|_| ["a\n", "b\n", "c\n", "\n"][next() as usize % 4])
+                    .collect::<String>();
+                if next() % 2 == 0 {
+                    text.pop();
+                }
+                text
+            };
+            let (a, b) = (generate(), generate());
+            let reply = show(Some(a.as_bytes()), b.as_bytes(), 0o644, &r);
+            let patch = reply
+                .split_once('\n')
+                .unwrap()
+                .1
+                .split_once('\n')
+                .unwrap()
+                .1
+                .strip_suffix(COVERAGE)
+                .unwrap();
+            assert_eq!(
+                apply(a.split_inclusive('\n').map(str::to_owned).collect(), patch),
+                b,
+                "{a:?}\n{reply}"
+            );
+        }
+    }
+}

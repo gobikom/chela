@@ -47,9 +47,9 @@ pub use compact::{
     CompactionResult, COMPACT_SUMMARY_SYSTEM,
 };
 pub use config::{
-    agent_config, default_home, event_log_config_if_enabled, event_log_path, ChelaConfig,
-    ConfigError, EventLogConfig, LoopConfig, MemoryConfig, MemoryServerConfig, OAuthConfig,
-    VerifyConfig, CHELA_HOME_ENV,
+    agent_config, default_home, event_log_config_if_enabled, event_log_path, hooks_fingerprint,
+    ChelaConfig, ConfigError, EventLogConfig, LoopConfig, MemoryConfig, MemoryServerConfig,
+    OAuthConfig, VerifyConfig, CHELA_HOME_ENV,
 };
 pub use conversation::{
     apply_task_tool_call, attachment_placeholder, done_reported_success, evaluate_policy,

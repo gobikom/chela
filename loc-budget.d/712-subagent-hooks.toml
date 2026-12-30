@@ -1,0 +1,9 @@
+# Refs chela#712: pass a hooks fingerprint to sub-agents and refuse mismatched hooks before
+# validation. Recognize startup refusals without masking credit stops or later failures.
+# This gates what a sub-agent may do, so it cannot move to an MCP server.
+# Production LOC (scripts/loc-count.py), cap before #712 to measured count: chela-kernel
+# 23472 to 23534, chela-tools 28633 to 28698, chela 32252 to 32312. Together +187.
+[budgets]
+chela-kernel = 62
+chela-tools = 65
+chela = 60

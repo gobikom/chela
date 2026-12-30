@@ -1,0 +1,9 @@
+# Refs #30: reuse the replay resolver and snapshot for bounded, redacted turn diffs.
+# chela-tools 29486 -> 29952: replay order, verified inspection, hunks and output bounds.
+# chela 32487 -> 32501: typed command routing and replies.
+# chela-transport 12899 -> 12900 and chela-tui 8761 -> 8762: advertise the command.
+[budgets]
+chela-tools = 466
+chela = 14
+chela-transport = 1
+chela-tui = 1

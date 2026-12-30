@@ -468,15 +468,34 @@ achieves nothing is not.
 A proactive one-shot requires `--proactive-max-wall <duration>` and accepts
 `-p -` for stdin. STOP exits 8; max-wall exits 9. The deadline covers prompt
 input, startup, the turn and finalization. Cooperative exit records `process_end`.
-If the process is still blocked 35 seconds after the deadline, it exits 9 with
-only a best-effort stderr diagnostic. Uninterruptible kernel waits are outside
-this bound. Before that exit, every tracked child process group (stdio MCP
-servers, bash and agent trees) gets SIGTERM, then SIGKILL after up to 2 seconds
-(chela#1156), so the exit can land up to about 2 seconds after the 35-second
-mark. Only tracked groups are swept: a child that left its group (`setsid`) or a
-`kill -9` of chela itself is not covered. A dropped stdio MCP client does the
-same TERM then KILL to its server's group, blocking the dropping thread up to
-2 seconds while a member survives SIGTERM.
+If the process is still blocked 35 seconds after the deadline, the watchdog
+starts the exit sweep, then exits 9 with only a best-effort stderr diagnostic.
+Before SIGTERM or SIGKILL, chela normally freezes each tracked process group
+(stdio MCP servers, bash and agent trees) with SIGSTOP so a shell cannot start
+its next statement when its child dies. SIGTERM is followed by SIGCONT so TERM
+traps can run.
+On Linux and macOS, if the leader is already exiting but not yet a zombie, the
+SIGTERM path skips the freeze or cuts its wait short to avoid an orphaned-group
+SIGHUP. The leader can still start exiting between the check and SIGSTOP.
+SIGKILL still freezes surviving members even if the leader is exiting or gone:
+SIGHUP does not change the intent to kill the whole group. SIGKILL needs no
+SIGCONT on success; on failure chela tries SIGCONT if SIGSTOP succeeded.
+
+Each freeze polls for at most 50 ms per group, not counting scheduling and
+process inspection overhead. If chela cannot inspect the member list, it waits
+only one short poll interval. This is best effort: a group not confirmed stopped
+by then still gets the terminating signal. The 2 s sweep grace includes the
+SIGTERM pass and its freeze time; that serial pass can itself take longer than
+the grace. After it, allow up to another 50 ms per surviving group for the
+serial SIGKILL pass, plus up to 300 ms each for the refused-group and post-kill
+polling windows. A subagent that has exited but left live members can also get
+SIGKILL during a liveness check; a check already in progress can finish after
+its polling window. The 35-second mark starts the sweep, not the final exit.
+Only tracked groups are swept: children that leave their group (`setsid`) are
+not covered. `kill -9` of chela itself during a freeze can leave the group
+stopped until someone resumes or kills it. A dropped stdio MCP client uses the
+same TERM then KILL sequence, blocking the dropping thread for the 2 s grace
+and up to another 50 ms of stop polling before SIGKILL.
 Once armed, the one-shot body, including building its output emitter, runs inside
 one panic boundary. A panic that unwinds out of it before finalization claims the
 terminal resolves to exit 10 (`task_error`), or to an outcome latched earlier. The
@@ -964,9 +983,10 @@ resume(session_id) -> session                           # reattach from SQLite s
     like a successful one, so a one-shot run that errors resumes from its partial spend, not 0.
     A compaction summariser answer without usage counts as `usage_missing`; one with a cost
     tail (an `agent/` answer) counts the tail as its own call, as the turn loop does. The
-    worker result for a run that made no call (startup failure, an error before any call) is
-    exactly `usd: 0.0` (`CostSummary::ZERO`). `subagent_end` omits a partial child cost rather
-    than report it as exact. `chela logs` on a run with no `process_end` sums its `turn_end`
+    worker result for a run that made no call, if written, has exactly `usd: 0.0`
+    (`CostSummary::ZERO`). A hooks fingerprint refusal writes no result. `subagent_end` omits
+    a partial child cost rather than report it as exact. `chela logs` on a run with no `process_end`
+    sums its `turn_end`
     lines (honouring their counters) and marks the total partial (the row too, even when cut
     before its first turn close) — before reading it, so a
     tail with nothing priced (a zero-call turn) is unknown, never `$0.00 + n/a`. Its
@@ -1048,9 +1068,12 @@ resume(session_id) -> session                           # reattach from SQLite s
     and chela's own active default `workspace-write` sandbox, the set instead respects the
     tiers and `--profile` for command tools. The child can then run allowed commands without
     asking. It cannot spawn further children, and git-safety, the credential-command rule and
-    the parent's sandbox hold in it. Hooks hold only while `config.json` is unchanged: a child
-    reads them when it starts, and the session keeps those it started with, so a hook removed
-    during the session does not bind a later child (`--sandbox workspace-write` keeps commands
+    the parent's sandbox hold in it. Hooks hold in a sub-agent only when they match the
+    session that started it: the session passes a fingerprint of its hooks (sha256 of the
+    canonical `hooks` value, key order ignored, no hooks equal to an empty section), and a
+    sub-agent whose own hooks differ refuses to start before any model call or tool. A hook
+    added, removed or edited in `config.json` during the session therefore refuses later
+    sub-agents; restart chela to use the new hooks (`--sandbox workspace-write` keeps commands
     from writing chela's config, as long as chela's home is outside the workspace and
     `--allow-tmux` is not used).
     The default tier only adds an Ask: when credentials are on disk and no

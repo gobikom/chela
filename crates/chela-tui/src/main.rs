@@ -20,6 +20,7 @@ mod signals;
 mod slash;
 mod thai;
 mod thai_words;
+mod tool_rows;
 mod wire;
 mod wrap;
 
@@ -54,6 +55,7 @@ usage: chela-tui [OPTIONS] [<chela options>]
   Approvals can be answered here by default on Linux and macOS, when supported.
   --answer-approvals   also ask before commands that would otherwise run without asking
   --no-answer-approvals  turn off answering approvals here
+  --tool-rows all|grouped  show every tool row or group quiet calls (default: grouped)
   --sara-am on|off     display-only U+0E33 -> U+0E4D U+0E32 (default on; Terminal.app fix)
   <chela options>      pass options to chela (for example --model X); -- also works.
                        The first one starts the pass-through: put chela-tui's own options before it.
@@ -64,9 +66,11 @@ env:
 keys:
   enter                send (while chela works, the line waits in the queue strip)
   shift/alt+enter, ctrl+j  newline (alt+enter steers a one-line draft while chela works)
+  home/end             ends of the shown row; delete removes the next character cluster
+  up/down              move by shown rows, then recall session history at the edges
   esc                  cancel the running turn (sends STOP; the queue is kept)
   ctrl+c               cancel while chela works; again within 2 s, or when idle, quit
-  ctrl+o               open the last tool output or collapsed diff
+  ctrl+o               open the last tool group, output or collapsed diff
   ctrl+t               work panel: sub-agents, skills, tasks, MCP servers (1-4 tab, enter uses a skill, r reads again, esc closes)
                        on a task: a approve, d deny, c cancel; on a server: e enable, x disable, t test; then y (runs chela as you, outside the session's sandbox)
   /                    list commands and skills (tab completes, up/down then enter chooses)
@@ -77,15 +81,19 @@ const HELP_ROWS: &[&str] = &[
     "keys:",
     "  enter                send (while chela works, the line waits in the queue strip)",
     "  shift/alt+enter, ctrl+j  newline (alt+enter steers a one-line draft while chela works)",
+    "  home/end             ends of the shown row; delete removes the next character cluster",
+    "  up/down              move by shown rows, then recall session history at the edges",
     "  esc                  cancel the running turn (sends STOP; the queue is kept)",
     "  ctrl+c               cancel while chela works; again within 2 s, or when idle, quit",
-    "  ctrl+o               open the last tool output or collapsed diff",
+    "  ctrl+o               open the last tool group, output or collapsed diff",
     "  ctrl+t               work panel: sub-agents, skills, tasks, MCP servers (1-4 tab, enter uses a skill, r reads again, esc closes)",
     "                       on a task: a approve, d deny, c cancel; on a server: e enable, x disable, t test; then y (runs chela as you, outside the session's sandbox)",
     "  /                    list commands and skills (tab completes, up/down then enter chooses)",
     "commands:",
     "  /model [--list|<name>]   /retry   /compact [text]   /goal [text]   /skills [prefix]",
     "  /status   /bg   /tasks   /steer <text>   /stop   /orchestrate [text]   /exit   /quit",
+    "  /changes   /diff [turn] [path ...]   /undo [turn] [path ...]   /redo [turn] [path ...]",
+    "  Without a turn, undo picks the newest eligible turn; redo picks the turn undone last.",
     "approvals:",
     "  On Linux and macOS, answer requests here when supported. Restart with --no-answer-approvals to turn this off. If you cannot answer here: Restart with --sandbox workspace-write, or with --policy allow-all (runs commands without asking).",
 ];
@@ -114,7 +122,7 @@ fn announced(live: &events::Live) -> Option<&[String]> {
 /// What `/help` prints, as rows of at most `width` cells that break at spaces (the key
 /// column hangs), with the approvals row not advising `--sandbox` when one is already on.
 fn help_rows(boxed: bool, wired: Option<&[String]>, width: u16) -> Vec<String> {
-    let (keys, rest) = HELP_ROWS.split_at(HELP_ROWS.len() - 5);
+    let (keys, rest) = HELP_ROWS.split_at(HELP_ROWS.len() - 7);
     let (commands, approvals) = if wired.is_some() { WIRED_ROWS } else { rest }.split_at(2);
     let also = wired.filter(|names| !names.is_empty());
     let also = also.map(|names| format!("  /{}", names.join("   /")));
@@ -185,7 +193,7 @@ fn notice(app: &mut App, text: &str) {
         return;
     }
     app.last_notice = Some(text.to_string());
-    app.pending.push(vec![Span::styled(
+    app.push_row(vec![Span::styled(
         format!("  ↳ {text}"),
         events::fg(Color::Yellow),
     )]);
@@ -242,6 +250,7 @@ const APPROVAL_CARD_HEIGHT: u16 = APPROVAL_CARD_CONTENT_LINES + 2;
 /// test used a TestBackend one row taller than production and never caught it (chela#651
 /// T2 R5/R6).
 const VIEWPORT_ROWS: u16 = 1 + APPROVAL_CARD_HEIGHT + 1;
+const MAX_DRAFT_ROWS: u16 = 6;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPINNER_ASCII: [&str; 4] = ["|", "/", "-", "\\"];
 
@@ -294,6 +303,9 @@ fn parse_args(args: Vec<String>) -> Result<(Mode, Option<bool>), String> {
                     .next()
                     .and_then(|d| d.parse().ok())
                     .ok_or("--delay-ms needs a number")?
+            }
+            "--tool-rows" => {
+                it.next();
             }
             "--sara-am" => match it.next().as_deref() {
                 Some("on") => sara = Some(true),
@@ -542,6 +554,7 @@ impl Drop for TermGuard {
 struct App {
     live: events::Live,
     input: input::Input,
+    history: input::History,
     live_mode: bool,
     closed: bool,
     pending: Vec<events::Logical>,
@@ -608,6 +621,24 @@ struct App {
     unwire: Option<String>,
 }
 
+impl App {
+    fn flush_tools(&mut self) {
+        self.pending.extend(self.live.flush_tools());
+    }
+
+    fn push_row(&mut self, row: events::Logical) {
+        self.flush_tools();
+        self.pending.push(row);
+    }
+
+    fn push_rows(&mut self, rows: Vec<events::Logical>) {
+        if !rows.is_empty() {
+            self.flush_tools();
+            self.pending.extend(rows);
+        }
+    }
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
@@ -627,6 +658,13 @@ fn main() {
         );
         std::process::exit(2);
     }
+    let grouped = match plain::grouped_tools(&argv) {
+        Ok(grouped) => grouped,
+        Err(why) => {
+            eprintln!("error: {why}");
+            std::process::exit(2);
+        }
+    };
     let answers = plain::wants_answers(&argv);
     if let Some(plain_args) = plain::plain_args(&argv, tty) {
         if answers == Some(true) {
@@ -655,7 +693,7 @@ fn main() {
     // AC-649-G/H: both are startup-only — a value changed mid-session is not watched.
     events::set_no_color(std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()));
     events::set_ascii(locale_is_not_utf8());
-    if let Err(e) = run(mode, answers) {
+    if let Err(e) = run(mode, answers, grouped) {
         // #1076: a panic message or a child's error text is escaped like E8.
         eprintln!("chela-tui: {}", stderr_safe(&e.to_string()));
         std::process::exit(1);
@@ -681,6 +719,7 @@ fn start_app(mode: &Mode, work: ledger::Reads) -> App {
     let mut app = App {
         live: events::Live::default(),
         input: input::Input::default(),
+        history: input::History::default(),
         live_mode: matches!(mode, Mode::Live(_)),
         closed: false,
         pending: Vec::new(),
@@ -796,10 +835,15 @@ fn unwired_row(why: &str) -> events::Logical {
 }
 
 fn unwire(app: &mut App, mode: &Mode, why: &str) {
+    app.flush_tools();
     let work = std::mem::take(&mut app.live.work);
     let old = std::mem::replace(app, start_app(mode, work));
+    app.live.grouped_tools = old.live.grouped_tools;
+    app.live.last_output = old.live.last_output;
+    app.live.last_collapsed_diff = old.live.last_collapsed_diff;
     (app.pending, app.input, app.width, app.startup_lines) =
         (old.pending, old.input, old.width, old.startup_lines);
+    app.history = old.history;
     app.pending.push(unwired_row(why));
 }
 
@@ -929,7 +973,7 @@ fn claim_child() -> signals::PanelChild {
     counted
 }
 
-fn run(mode: Mode, answers: Option<bool>) -> std::io::Result<()> {
+fn run(mode: Mode, answers: Option<bool>, grouped: bool) -> std::io::Result<()> {
     let (tx, mut rx) = mpsc::channel();
     let bin = plain::chela_bin();
     let work = work_reads(&mode, &bin, std::env::var_os("PATH"));
@@ -951,6 +995,7 @@ fn run(mode: Mode, answers: Option<bool>) -> std::io::Result<()> {
         guard.kbd = true;
     }
     let mut app = first.app(work);
+    app.live.grouped_tools = grouped;
     let result = sessions(
         &mut app,
         (&mode, &bin),
@@ -1072,7 +1117,7 @@ fn exit_error(result: std::io::Result<()>, died: Option<String>) -> std::io::Res
 fn apply_msg(app: &mut App, msg: Msg, width: u16) {
     match msg {
         Msg::Line(l) => on_line(app, &l, width),
-        Msg::Note(n) => app.pending.push(vec![Span::styled(n, events::dim())]),
+        Msg::Note(n) => app.push_row(vec![Span::styled(n, events::dim())]),
         Msg::ApprovalRefused(why) if !app.quit => app.unwire = Some(why),
         Msg::ApprovalRefused(why) => on_closed(app, why),
         Msg::Closed(n) => on_closed(app, n),
@@ -1124,7 +1169,7 @@ fn event_loop(
             app.tick += 1;
             last_tick = Instant::now();
             if let Some(card) = events::check_stuck(&mut app.live) {
-                app.pending.push(card);
+                app.push_row(card);
             }
             check_start_wait(app, Instant::now());
         }
@@ -1203,7 +1248,7 @@ fn last_frame<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(
 }
 
 /// What the shell finds at exit. No draft: the box is blanked and the cursor is on its first
-/// row, so the prompt starts where the box was. An unsent draft: the last frame stays as
+/// row, so the prompt starts at the old viewport top. An unsent draft: the last frame stays as
 /// drawn (the draft is kept for the user to read or copy) and the prompt starts below it.
 fn leave_screen<B: Backend>(terminal: &mut Terminal<B>, no_draft: bool) -> Result<(), B::Error> {
     if no_draft {
@@ -1215,8 +1260,8 @@ fn leave_screen<B: Backend>(terminal: &mut Terminal<B>, no_draft: bool) -> Resul
     screen.append_lines(1)
 }
 
-/// Blanks the inline viewport and puts the cursor on its first row, so what the shell
-/// prints next starts where the box was, with no box left around the prompt.
+/// Blanks the inline viewport and puts the cursor on its first row, where the
+/// shell can show its next prompt.
 fn clear_viewport<B: Backend>(terminal: &mut Terminal<B>) -> Result<(), B::Error> {
     let top = terminal.get_frame().area().as_position();
     let screen = terminal.backend_mut();
@@ -1255,6 +1300,7 @@ fn quit(app: &mut App) {
 /// lines still queued after it are listed as not run (BUX-2 review r1).
 fn exit_drain(app: &mut App, rx: &Receiver<Msg>, width: u16) {
     drain(app, rx, width, None);
+    app.flush_tools();
     // A chela without input events does not say what it still holds.
     let known = app.live.input_events || !app.live.started;
     app.nothing_left = known && !app.queue.may_run_more();
@@ -1323,6 +1369,7 @@ fn drain_failure(f: impl FnOnce() -> std::io::Result<()>) -> Option<String> {
 }
 
 fn leftover(app: &mut App) -> Vec<String> {
+    app.flush_tools();
     close_startup_lines(app, "tui error");
     let rows = app.queue.closed("tui error", false);
     let r = app.pending.drain(..).chain(rows);
@@ -1334,8 +1381,9 @@ fn on_closed(app: &mut App, why: String) {
     app.closed = true;
     app.awaiting_start = None;
     app.deferred.clear(); // the queue lists those lines as not run
+    app.flush_tools();
     app.live.busy = false;
-    app.live.tool = None;
+    app.live.stop_tools();
     app.live.agents.clear(); // no helper outlives chela
     app.live.agent_runs.retain(|run| !run.running);
     let rows = app.queue.closed("chela exited", true);
@@ -1377,12 +1425,13 @@ fn on_line(app: &mut App, line: &str, width: u16) {
             if failed_turn {
                 app.live.input_turn_failed();
             }
-            app.pending.extend(rows);
+            app.push_rows(rows);
         } else {
             if matches!(&fact, queue::InputFact::Taken { kind, .. } if kind == "turn") {
                 app.live.busy = true;
             }
-            app.pending.extend(app.queue.apply(fact));
+            let rows = app.queue.apply(fact);
+            app.push_rows(rows);
         }
     }
     if app.wire.is_some() && app.live.input_events && !app.closed {
@@ -1428,8 +1477,8 @@ fn settle_legacy(app: &mut App) {
     if n > 0 && app.wire.is_none() {
         app.live.busy = true; // chela#471: a framed line set it when sent, and `/stop` does not
     }
-    app.pending
-        .extend(app.deferred.drain(..).map(|(_, row)| row));
+    let rows = app.deferred.drain(..).map(|(_, row)| row).collect();
+    app.push_rows(rows);
 }
 
 /// BUX-2 r1: no `process_start` within `START_WAIT` of the session start: an older chela.
@@ -1569,6 +1618,9 @@ fn opened_bar(width: u16) -> Option<Span<'static>> {
 }
 
 fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
+    if !matches!(k.code, KeyCode::Up | KeyCode::Down) {
+        app.input.forget_column();
+    }
     let last = app.last_key.replace(Instant::now());
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
     if ctrl || app.live.pending_approval.is_some() {
@@ -1584,8 +1636,7 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io:
         if app.live.busy && !app.closed && stdin.is_some() && !again && !card {
             app.last_ctrl_c = Some(Instant::now());
             cancel(app, stdin);
-            app.pending
-                .push(queue::note("ctrl+c again within 2 s quits".into()));
+            app.push_row(queue::note("ctrl+c again within 2 s quits".into()));
         } else {
             // The second ctrl+c of a running turn: the exit shows a settled turn (`exit_drain`).
             app.cancelled_quit = app.live.busy && !app.closed && stdin.is_some() && again && !card;
@@ -1597,11 +1648,12 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io:
     // already-flushed row), so "expand" appends the full diff as new rows rather
     // than toggling the collapsed one back and forth.
     if ctrl && k.code == KeyCode::Char('o') {
-        // #456: the two are never both set (`events::apply`): the most recent one opens.
+        // Close the current group first: it is the most recent one.
+        app.flush_tools();
         let diff = app.live.last_collapsed_diff.take();
         if let Some(full) = diff.or_else(|| app.live.last_output.take()) {
             let mark = |row: events::Logical| std::iter::once(opened_mark()).chain(row).collect();
-            app.pending.extend(full.into_iter().map(mark));
+            app.push_rows(full.into_iter().map(mark).collect());
         }
         return Ok(());
     }
@@ -1630,15 +1682,29 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io:
             app.input.insert("\n")
         }
         KeyCode::Enter => submit(app, stdin)?,
-        KeyCode::Char(_) => key_text(&k).iter().for_each(|c| app.input.insert(c)),
-        KeyCode::Backspace => app.input.backspace(),
-        KeyCode::Left => app.input.left(),
-        KeyCode::Right => app.input.right(),
-        KeyCode::Home => app.input.home(),
-        KeyCode::End => app.input.end(),
-        _ => {}
+        _ => on_edit_key(k, app, false),
     }
     Ok(())
+}
+
+fn on_edit_key(k: KeyEvent, app: &mut App, card: bool) {
+    let width = draft_width(app.width);
+    let plain = k.modifiers.is_empty();
+    match k.code {
+        KeyCode::Char(_) => key_text(&k).iter().for_each(|c| app.input.insert(c)),
+        KeyCode::Backspace => app.input.backspace(),
+        KeyCode::Delete if plain => app.input.delete(),
+        KeyCode::Left => app.input.left(),
+        KeyCode::Right => app.input.right(),
+        KeyCode::Home if card => app.input.home(),
+        KeyCode::End if card => app.input.end(),
+        KeyCode::Home | KeyCode::End => app.input.row_edge(width, k.code == KeyCode::End),
+        KeyCode::Up | KeyCode::Down if plain && !card => {
+            app.input
+                .vertical(width, k.code == KeyCode::Up, &app.history);
+        }
+        _ => {}
+    }
 }
 
 /// The text a character key types: none for a ctrl or alt chord (ctrl+u, ctrl+d on a draft,
@@ -1656,15 +1722,24 @@ fn key_text(k: &KeyEvent) -> Option<String> {
     (!chord).then(|| c.to_string())
 }
 
+fn slash_items(app: &mut App) -> Vec<slash::Item> {
+    // A recalled slash command is a whole history entry, not a completion prefix.
+    if app.input.is_recalled() {
+        app.slash.wanted = false;
+        return Vec::new();
+    }
+    app.slash.open(
+        app.input.text(),
+        &app.live.skills,
+        taken(&app.wire, &app.live),
+    )
+}
+
 /// #467: the keys the open slash list takes (`true`: it took this one). Tab completes the
 /// selected row; a plain Enter does only after Up or Down chose one, else it sends the
 /// draft as typed. Nothing is written to chela here.
 fn on_slash_key(k: KeyEvent, app: &mut App) -> bool {
-    let found = app.slash.open(
-        app.input.text(),
-        &app.live.skills,
-        taken(&app.wire, &app.live),
-    );
+    let found = slash_items(app);
     let at = app.slash.selected;
     let Some(item) = found.get(at) else {
         return false;
@@ -1672,6 +1747,8 @@ fn on_slash_key(k: KeyEvent, app: &mut App) -> bool {
     match k.code {
         KeyCode::Up => app.slash.step(at.saturating_sub(1)),
         KeyCode::Down => app.slash.step((at + 1).min(found.len() - 1)),
+        KeyCode::Home => app.slash.step(0),
+        KeyCode::End => app.slash.step(found.len() - 1),
         KeyCode::Esc => app.slash.close(),
         KeyCode::Enter if !k.modifiers.is_empty() || !app.slash.moved => return false,
         KeyCode::Tab | KeyCode::Enter => app.input.set(&format!("/{} ", item.name)),
@@ -1805,7 +1882,9 @@ fn on_card_key(
         }
     }
     if editing {
-        if matches!(k.code, KeyCode::Esc | KeyCode::Char(_) | KeyCode::Backspace) {
+        if matches!(k.code, KeyCode::Esc | KeyCode::Char(_) | KeyCode::Backspace)
+            || k.code == KeyCode::Delete && k.modifiers.is_empty()
+        {
             // A changed edit, or leaving it, is a new act: its refusal shows again.
             app.last_notice = None;
         }
@@ -1845,13 +1924,7 @@ fn on_card_key(
                     app.input.insert(&draft);
                 }
             }
-            KeyCode::Char(_) => key_text(&k).iter().for_each(|c| app.input.insert(c)),
-            KeyCode::Backspace => app.input.backspace(),
-            KeyCode::Left => app.input.left(),
-            KeyCode::Right => app.input.right(),
-            KeyCode::Home => app.input.home(),
-            KeyCode::End => app.input.end(),
-            _ => {}
+            _ => on_edit_key(k, app, true),
         }
         return Ok(());
     }
@@ -1927,7 +2000,7 @@ fn on_card_key(
         }
         KeyCode::Esc => {
             if let Some(appr) = app.live.pending_approval.take() {
-                app.pending.push(vec![Span::styled(
+                app.push_row(vec![Span::styled(
                     format!(
                         "  ↳ {} dismissed — no answer sent",
                         thai_words::field_display(&appr.tool)
@@ -2009,7 +2082,7 @@ fn send_approval_answer(
                 }
             ),
         };
-        app.pending.push(vec![Span::styled(
+        app.push_row(vec![Span::styled(
             format!("  ↳ {tool} {decision} — {how}"),
             events::dim(),
         )]);
@@ -2109,6 +2182,7 @@ fn send_input(app: &mut App, stdin: Option<&mut dyn Write>, line: &str, typed: b
                         if app.awaiting_start.is_some() {
                             app.deferred.extend(rows.map(|row| (immediate, row)));
                         } else {
+                            app.pending.extend(app.live.flush_tools());
                             app.pending.extend(rows);
                         }
                     }
@@ -2159,7 +2233,7 @@ fn send_input(app: &mut App, stdin: Option<&mut dyn Write>, line: &str, typed: b
     } else {
         String::new()
     };
-    app.pending.push(vec![Span::styled(
+    app.push_row(vec![Span::styled(
         format!("  ({why}){tail}"),
         events::dim(),
     )]);
@@ -2177,10 +2251,11 @@ fn close_startup_lines(app: &mut App, reason: &str) {
 fn send_startup_lines(app: &mut App, mut stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
     if !app.closed && (app.live.started || app.wire.is_none()) {
         if let Some(lines) = app.startup_lines.take() {
-            let draft = std::mem::take(&mut app.input);
+            let mut draft = std::mem::take(&mut app.input);
             for line in lines {
                 app.input.insert(&line);
                 submit(app, stdin.as_mut().map(|w| &mut **w as &mut dyn Write))?;
+                draft.restart_recall(&app.history);
                 let unsent = app.input.take();
                 if !unsent.is_empty() {
                     let unsent = queue::shown(&unsent);
@@ -2204,6 +2279,7 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
         return Ok(());
     }
     if is_local_help(&text) {
+        app.flush_tools();
         let boxed = app.live.sandbox_failed || app.live.sandboxed.unwrap_or(app.sandboxed);
         let rows = help_rows(boxed, taken(&app.wire, &app.live), app.width)
             .into_iter()
@@ -2213,6 +2289,7 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
             let more = "  chela is still starting; it may take more commands once it has started";
             app.pending.push(vec![Span::styled(more, events::dim())]);
         }
+        app.history.record(text);
         return Ok(());
     }
     if let Some(lines) = app.startup_lines.as_mut().filter(|_| !app.closed) {
@@ -2220,7 +2297,7 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
         return Ok(());
     }
     if app.wire.is_some() {
-        submit_framed(app, stdin, &text);
+        submit_framed(app, stdin, text);
         return Ok(());
     }
     // BUX-2 r1: before `process_start` nothing is echoed yet; an older chela's echo waits.
@@ -2228,7 +2305,7 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
     let legacy = !app.live.input_events && !waiting;
     if legacy {
         // An older chela (B7): echo at submit, as before chela#1013.
-        app.pending.push(queue::echo_row(&text));
+        app.push_row(queue::echo_row(&text));
     }
     let writable = stdin.is_some() && !app.closed;
     let sent = send_line(app, stdin, &text);
@@ -2245,20 +2322,25 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
         app.deferred
             .extend([(false, queue::echo_row(&text)), (false, vec![])]);
     }
+    if sent {
+        app.history.record(text);
+    }
     Ok(())
 }
 
 /// An unwritten line goes back to the box, unless the child does not offer its command.
-fn submit_framed(app: &mut App, stdin: Option<&mut dyn Write>, text: &str) {
+fn submit_framed(app: &mut App, stdin: Option<&mut dyn Write>, text: String) {
     if text.trim().is_empty() {
         return; // chela refuses an empty prompt
     }
-    if !send_input(app, stdin, text, true) {
+    if send_input(app, stdin, &text, true) {
+        app.history.record(text);
+    } else {
         let name = text.trim().strip_prefix('/');
         let later = |name| !app.live.started && wire::may_come(name);
         let has = |name| later(name) || wire::offered(name, &app.live.commands);
         if !app.closed && name.is_none_or(has) {
-            app.input.insert(text);
+            app.input.insert(&text);
         }
     }
 }
@@ -2268,13 +2350,14 @@ fn legacy_row(app: &mut App, row: events::Logical, keep: bool) {
     if app.awaiting_start.is_some() {
         app.deferred.push((keep, row));
     } else {
-        app.pending.push(row);
+        app.push_row(row);
     }
 }
 
 /// esc / first ctrl+c while busy: `STOP` cancels the running turn; chela keeps the
 /// queue (B3). An older chela reads `STOP` the same way (#836).
 fn cancel(app: &mut App, stdin: Option<&mut dyn Write>) {
+    app.flush_tools();
     if send_line(app, stdin, "STOP") && (!app.live.input_events || app.wire.is_some()) {
         legacy_row(
             app,
@@ -2291,7 +2374,7 @@ fn steer(app: &mut App, stdin: Option<&mut dyn Write>) {
         return;
     }
     if !wire::one_typed_line(app.input.text()) {
-        app.pending.push(vec![Span::styled(
+        app.push_row(vec![Span::styled(
             "  (steer is one line, without control characters; draft kept — enter queues it instead)",
             events::dim(),
         )]);
@@ -2301,7 +2384,10 @@ fn steer(app: &mut App, stdin: Option<&mut dyn Write>) {
     let sent = send_line(app, stdin, &format!("/steer {text}"));
     if !sent {
         app.input.insert(&text);
-    } else if !app.live.input_events || app.wire.is_some() {
+        return;
+    }
+    app.history.record(text.clone());
+    if !app.live.input_events || app.wire.is_some() {
         legacy_row(
             app,
             queue::note(format!(
@@ -2313,16 +2399,13 @@ fn steer(app: &mut App, stdin: Option<&mut dyn Write>) {
     }
 }
 
+fn draft_width(width: u16) -> usize {
+    usize::from(width.saturating_sub(2))
+}
+
 fn draw(f: &mut Frame, app: &mut App) {
-    // Non-approval input keeps its original 5-row box; the approval card needs
-    // APPROVAL_CARD_HEIGHT. VIEWPORT_ROWS is sized for the taller case, so the
-    // non-approval layout stays pinned to the top (strip/input/status unchanged) with
-    // any leftover rows absorbed by a trailing, unrendered spacer area instead of being
-    // redistributed by the layout solver across strip/input/status.
-    // #467: the slash list takes `slash::HEIGHT` rows above an input box of one text row.
-    // It has no room over an approval card, or in a viewport shorter than `VIEWPORT_ROWS`.
-    // #468: the work panel takes every row between the strip and the footer. An approval
-    // card closes it, and so does a shorter viewport, where it would hide the draft.
+    // The slash list needs a full viewport and a one-row draft.
+    // The work panel keeps every row between the strip and the footer.
     let card = app.live.pending_approval.is_some();
     let short = f.area().height < VIEWPORT_ROWS;
     if (card || short) && app.panel.take().is_some() {
@@ -2334,27 +2417,36 @@ fn draw(f: &mut Frame, app: &mut App) {
     app.short_told &= short;
     let work = app.panel.is_some();
     app.slash.hidden = card || short || work;
-    let found = app.slash.open(
-        app.input.text(),
-        &app.live.skills,
-        taken(&app.wire, &app.live),
-    );
+    let found = slash_items(app);
     app.slash.shown = !found.is_empty();
-    let (list_height, input_height) = match (card, work, app.slash.shown) {
-        (true, ..) => (0, APPROVAL_CARD_HEIGHT),
-        (false, true, _) => (0, VIEWPORT_ROWS - 2),
-        (false, false, false) => (0, 5),
-        (false, false, true) => (slash::HEIGHT, 3),
+    let area = f.area();
+    app.width = area.width;
+    let draft = (!card && !work).then(|| app.input.wrapped(draft_width(area.width)));
+    let [strip, list_area, input_area, status] = if let Some((rows, ..)) = &draft {
+        let (list, cap) = if app.slash.shown {
+            (slash::HEIGHT, 1)
+        } else {
+            (0, MAX_DRAFT_ROWS)
+        };
+        let strip = area.height.min(1);
+        let footer = (area.height - strip).min(1);
+        let room = area.height - strip - footer - list;
+        let box_height = (rows.len().min(usize::from(cap)) as u16 + 2).min(room);
+        let [_, strip, list, input, footer] = Layout::vertical(
+            [room - box_height, strip, list, box_height, footer].map(Constraint::Length),
+        )
+        .areas(area);
+        [strip, list, input, footer]
+    } else {
+        let height = if card {
+            APPROVAL_CARD_HEIGHT
+        } else {
+            VIEWPORT_ROWS - 2
+        };
+        let [strip, list, input, footer, _] =
+            Layout::vertical([1, 0, height, 1, 0].map(Constraint::Length)).areas(area);
+        [strip, list, input, footer]
     };
-    let spacer_height = VIEWPORT_ROWS - 1 - list_height - input_height - 1;
-    let [strip, list_area, input_area, status, _spacer] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(list_height),
-        Constraint::Length(input_height),
-        Constraint::Length(1),
-        Constraint::Length(spacer_height),
-    ])
-    .areas(f.area());
     let dim = events::dim();
 
     let mut strip_line = match (&app.live.tool, app.live.busy) {
@@ -2363,7 +2455,7 @@ fn draw(f: &mut Frame, app: &mut App) {
                 format!("{} ", spinner_frame(app.tick)),
                 Style::new().fg(Color::Cyan),
             ),
-            Span::raw(name.clone()),
+            Span::raw(thai::display(&thai_words::paint_safe(name)).into_owned()),
             Span::styled(format!(" {}s", at.elapsed().as_secs()), dim),
         ],
         (None, true) => vec![Span::styled(
@@ -2403,20 +2495,33 @@ fn draw(f: &mut Frame, app: &mut App) {
             Style::new().fg(Color::Yellow),
         ));
     }
-    strip_line.push(Span::styled(
-        format!(
-            "   turn {} · {} · events {}",
-            app.live.turn,
-            app.live.session_cost(),
-            app.live.events
-        ),
-        dim,
-    ));
+    let width = usize::from(strip.width);
+    let priority_width: usize = strip_line.iter().map(|span| cells(&span.content)).sum();
+    let turn = format!("   turn {}", app.live.turn);
+    let cost = format!(" · {}", app.live.session_cost());
+    let mut figures_width = priority_width + cells(&turn);
+    strip_line.push(Span::styled(turn, dim));
+    // Reserve the whole cost before giving any space to the command.
+    if figures_width + cells(&cost) <= width {
+        figures_width += cells(&cost);
+        strip_line.push(Span::styled(cost, dim));
+    }
+    strip_line.push(Span::styled(format!(" · events {}", app.live.events), dim));
     // #609: what the running tool printed last. At the end, so a narrow terminal cuts only it.
     if app.live.tool.is_some() && !app.live.progress.is_empty() {
         let text = thai::display(&app.live.progress);
         let last = format!("   {} {text}", events::glyph("⎿", "L"));
         strip_line.push(Span::styled(last, dim));
+    }
+    // Events and progress give way first, then shorten the command to fit.
+    if app.live.tool.is_some() && !app.live.tool_summary.is_empty() {
+        let used: usize = strip_line.iter().map(|span| cells(&span.content)).sum();
+        let room = width.saturating_sub(used + 3);
+        let spare = width.saturating_sub(figures_width + 3);
+        let short = take_strip_summary(&app.live.tool_summary, room.max(spare.min(12)));
+        if !short.is_empty() {
+            strip_line.insert(3, Span::styled(format!(" · {short}"), dim));
+        }
     }
     f.render_widget(Paragraph::new(Line::from(strip_line)), strip);
 
@@ -2522,26 +2627,41 @@ fn draw(f: &mut Frame, app: &mut App) {
         let rows = slash::rows(&found, app.slash.selected, usize::from(list_area.width));
         f.render_widget(Paragraph::new(rows), list_area);
     }
-    let (lines, row, col) = app.input.view();
-    let first = row.saturating_sub(2);
-    // Display form only; the prompt sent to chela keeps U+0E33. Cell count is identical,
-    // so the cursor column computed on the real text still applies.
-    let shown: Vec<Line> = lines
-        .iter()
-        .skip(first)
-        .take(3)
-        .map(|l| Line::raw(thai::display(l).into_owned()))
-        .collect();
-    let block = Block::bordered()
+    let (lines, row, col) = draft.expect("draft layout");
+    let mut block = Block::bordered()
         .border_style(Style::new().fg(Color::Cyan))
         .title(Span::styled(
             " ❯ ",
             Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
         ));
     let inner = block.inner(input_area);
+    let count = usize::from(inner.height);
+    if count > 0 && lines.len() > count {
+        let label = format!("row {}/{}", row + 1, lines.len());
+        if label.len() <= usize::from(inner.width) {
+            block = block.title_bottom(label);
+        }
+    }
+    let first = (row + 1)
+        .saturating_sub(count)
+        .min(lines.len().saturating_sub(count));
+    let shown: Vec<Line> = lines[first..]
+        .iter()
+        .take(count)
+        // A cluster wider than the entire interior cannot be shown whole.
+        .map(|l| {
+            if cells(l) <= usize::from(inner.width) {
+                Line::raw(thai::display(l))
+            } else {
+                Line::default()
+            }
+        })
+        .collect();
     f.render_widget(Paragraph::new(shown).block(block), input_area);
-    let col = (col as u16).min(inner.width.saturating_sub(1));
-    f.set_cursor_position((inner.x + col, inner.y + (row - first) as u16));
+    if !inner.is_empty() {
+        let col = col.min(usize::from(inner.width - 1)) as u16;
+        f.set_cursor_position((inner.x + col, inner.y + (row - first) as u16));
+    }
 
     let model = if app.live.model.is_empty() {
         "—"
@@ -2643,6 +2763,32 @@ fn footer_hints(mut hints: Vec<(&str, u8)>, budget: usize) -> String {
 /// row look shorter than it is (#968 R2, security).
 fn cells(s: &str) -> usize {
     thai_words::width(s)
+}
+
+fn take_strip_summary(s: &str, mut budget: usize) -> String {
+    let mut tokens = Vec::new();
+    let painted = thai_words::paint_safe_tracking(s, |token| tokens.push(token));
+    let mut out = String::new();
+    let mut start = 0;
+    // Split only at generated tokens, not at user text that looks like one.
+    for token in tokens
+        .into_iter()
+        .chain(std::iter::once(painted.len()..painted.len()))
+    {
+        let text = thai::display(&painted[start..token.start]);
+        for unit in thai_words::units(&text)
+            .into_iter()
+            .chain([&painted[token.clone()]])
+        {
+            let Some(left) = budget.checked_sub(cells(unit)) else {
+                return out;
+            };
+            budget = left;
+            out.push_str(unit);
+        }
+        start = token.end;
+    }
+    out
 }
 
 /// The longest prefix of `s` within `budget` cells, cut between graphemes. An
@@ -3163,6 +3309,328 @@ fn draw_approval(
 }
 
 #[cfg(test)]
+mod input_box_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn key(app: &mut App, code: KeyCode, out: Option<&mut dyn Write>) {
+        on_key(KeyEvent::from(code), app, out).unwrap();
+    }
+
+    #[test]
+    fn delete_removes_the_same_clusters_as_right() {
+        let mut app = queue_tests::new_app(true);
+        for width in [6, 80] {
+            app.width = width;
+            for cluster in ["a", "น้ำ", "界", "👩🏽‍💻", "\n"] {
+                app.input.set(&format!("{cluster}z"));
+                app.input.left();
+                key(&mut app, KeyCode::Left, None);
+                key(&mut app, KeyCode::Delete, None);
+                assert_eq!(app.input.text(), "z", "{cluster:?}, width {width}");
+                key(&mut app, KeyCode::Right, None);
+                key(&mut app, KeyCode::Delete, None);
+                assert_eq!(app.input.text(), "z");
+            }
+        }
+    }
+
+    #[test]
+    fn row_keys_keep_the_display_column_until_another_key() {
+        for width in [6, 80] {
+            let mut app = queue_tests::new_app(true);
+            app.width = width;
+            app.input.set("aน้ำ界\n短\naน้ำ");
+            key(&mut app, KeyCode::Up, None);
+            assert_eq!(app.input.view().2, 2);
+            key(&mut app, KeyCode::Up, None);
+            if width == 6 {
+                assert_eq!(app.input.wrapped(4).1, 1);
+                key(&mut app, KeyCode::Up, None);
+            }
+            assert_eq!(app.input.view().2, 3);
+            key(&mut app, KeyCode::Down, None);
+            if width == 6 {
+                key(&mut app, KeyCode::Down, None);
+            }
+            key(&mut app, KeyCode::Null, None);
+            key(&mut app, KeyCode::Down, None);
+            assert_eq!(app.input.view().2, 1, "do not split น้ำ at column 2");
+        }
+    }
+
+    #[test]
+    fn home_and_end_use_the_row_drawn_at_the_current_width() {
+        let mut app = queue_tests::new_app(true);
+        app.input.set("aน้ำ界bc\nlast");
+        app.input.home();
+        app.input.left();
+        app.input.left();
+        for (width, home) in [(6, 3), (80, 0)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            key(&mut app, KeyCode::Home, None);
+            assert_eq!(app.input.view().2, home);
+            key(&mut app, KeyCode::End, None);
+            assert_eq!(app.input.view().2, 7);
+        }
+        app.width = 6;
+        app.input.home();
+        key(&mut app, KeyCode::End, None);
+        assert_eq!(app.input.view().2, 3);
+        assert_eq!(app.input.wrapped(4).1, 0, "stay on the first shown row");
+    }
+
+    #[test]
+    fn history_restores_the_draft_and_skips_refused_and_duplicate_lines() {
+        let mut app = queue_tests::new_app(true);
+        let mut out = Vec::new();
+        for line in ["aน้ำ界", "/status", "!pwd", "!pwd"] {
+            app.input.set(line);
+            key(&mut app, KeyCode::Enter, Some(&mut out));
+        }
+        app.input.set("refused");
+        key(&mut app, KeyCode::Enter, None);
+        assert_eq!(app.input.text(), "refused");
+        app.input.set("aน้ำ\n界 draft");
+        key(&mut app, KeyCode::Up, None);
+        assert_eq!(app.input.text(), "aน้ำ\n界 draft");
+        for expected in ["!pwd", "/status", "aน้ำ界", "aน้ำ界"] {
+            key(&mut app, KeyCode::Up, None);
+            assert_eq!(app.input.text(), expected);
+        }
+        for expected in ["/status", "!pwd", "aน้ำ\n界 draft"] {
+            key(&mut app, KeyCode::Down, None);
+            assert_eq!(app.input.text(), expected);
+        }
+        assert_eq!(app.input.view().1, 0);
+    }
+
+    #[test]
+    fn multiline_recall_walks_rows_and_editing_detaches_it() {
+        for width in [6, 80] {
+            let mut app = queue_tests::new_app(true);
+            app.width = width;
+            let mut out = Vec::new();
+            for text in ["go", "aน้ำ\n界"] {
+                app.input.set(text);
+                key(&mut app, KeyCode::Enter, Some(&mut out));
+            }
+            app.input.set("draft");
+            app.input.home();
+            key(&mut app, KeyCode::Up, None);
+            assert_eq!(app.input.view().1, 1, "recall starts at the end");
+            key(&mut app, KeyCode::Up, None);
+            assert_eq!(app.input.text(), "aน้ำ\n界");
+            assert_eq!(app.input.view().1, 0);
+            key(&mut app, KeyCode::Up, None);
+            assert_eq!(app.input.text(), "go");
+            key(&mut app, KeyCode::Char('!'), None);
+            key(&mut app, KeyCode::Down, None);
+            assert_eq!(app.input.text(), "go!");
+            for expected in ["aน้ำ\n界", "aน้ำ\n界", "go"] {
+                key(&mut app, KeyCode::Up, None);
+                assert_eq!(app.input.text(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn overlays_take_navigation_and_approval_edits_stay_out_of_history() {
+        let mut app = queue_tests::new_app(true);
+        app.width = 6;
+        app.input.set("old");
+        key(&mut app, KeyCode::Enter, Some(&mut Vec::new()));
+        app.input.set("/stat");
+        let before = app.input.view();
+        let cursor = (before.1, before.2);
+        for code in [KeyCode::Up, KeyCode::Down, KeyCode::Home, KeyCode::End] {
+            key(&mut app, code, None);
+            assert_eq!(app.input.text(), "/stat");
+            let (_, row, col) = app.input.view();
+            assert_eq!((row, col), cursor);
+        }
+        app.panel = Some(panel::Panel::default());
+        app.input.set("aน้ำ界");
+        for code in [KeyCode::Up, KeyCode::Down, KeyCode::Home, KeyCode::End] {
+            key(&mut app, code, None);
+            assert_eq!(app.input.text(), "aน้ำ界");
+            assert_eq!(app.input.view().2, 5);
+        }
+        app.panel = None;
+        app.live.pending_approval = approval_card_tests::app_with_pending("ls")
+            .live
+            .pending_approval;
+        app.live.pending_approval.as_mut().unwrap().editing = true;
+        app.card_fits = true;
+        app.input.set("น้ำ界");
+        key(&mut app, KeyCode::Up, None);
+        assert_eq!(app.input.view().2, 4);
+        key(&mut app, KeyCode::Home, None);
+        app.last_notice = Some("refused".into());
+        let held = KeyEvent::new(KeyCode::Delete, KeyModifiers::SHIFT);
+        on_key(held, &mut app, None).unwrap();
+        assert!(app.last_notice.is_some(), "nothing was edited");
+        key(&mut app, KeyCode::Delete, None);
+        assert_eq!(app.input.text(), "界");
+        assert!(app.last_notice.is_none(), "a changed edit is a new act");
+        key(&mut app, KeyCode::End, None);
+        assert_eq!(app.input.view().2, 2);
+        key(&mut app, KeyCode::Enter, Some(&mut Vec::new()));
+        app.live.pending_approval = None;
+        key(&mut app, KeyCode::Up, None);
+        assert_eq!(app.input.text(), "old");
+    }
+
+    #[test]
+    fn up_down_and_delete_with_a_modifier_do_nothing() {
+        let mut app = queue_tests::new_app(true);
+        app.input.set("old");
+        key(&mut app, KeyCode::Enter, Some(&mut Vec::new()));
+        app.input.set("ab");
+        app.input.left();
+        for code in [KeyCode::Up, KeyCode::Down, KeyCode::Delete] {
+            for held in [
+                KeyModifiers::SHIFT,
+                KeyModifiers::ALT,
+                KeyModifiers::CONTROL,
+            ] {
+                on_key(KeyEvent::new(code, held), &mut app, None).unwrap();
+                assert_eq!((app.input.text(), app.input.view().2), ("ab", 1));
+            }
+        }
+        key(&mut app, KeyCode::Up, None);
+        assert_eq!(app.input.text(), "old");
+    }
+
+    #[test]
+    fn startup_lines_sent_under_a_recalled_line_keep_the_draft() {
+        let mut app = queue_tests::new_app(true);
+        app.history.record("first".into());
+        app.input.set("draft");
+        key(&mut app, KeyCode::Up, None);
+        assert_eq!(app.input.text(), "first");
+        app.startup_lines = Some((0..101).map(|n| format!("l{n}")).collect());
+        send_startup_lines(&mut app, Some(&mut Vec::new())).unwrap();
+        assert_eq!(app.input.text(), "first");
+        key(&mut app, KeyCode::Down, None);
+        assert_eq!(app.input.text(), "draft");
+        key(&mut app, KeyCode::Up, None);
+        assert_eq!(app.input.text(), "l100");
+    }
+
+    #[test]
+    fn arrow_escape_in_a_paste_is_text_not_history_navigation() {
+        let mut app = queue_tests::new_app(true);
+        app.input.set("old");
+        key(&mut app, KeyCode::Enter, Some(&mut Vec::new()));
+        on_paste(&mut app, "aน้ำ界\x1b[A");
+        assert_eq!(app.input.text(), "aน้ำ界\x1b[A");
+    }
+
+    #[test]
+    fn draft_height_tracks_displays_up_to_six_rows() {
+        let _g = events::display_test_lock();
+        let mut app = queue_tests::new_app(true);
+        let mut terminal = Terminal::new(TestBackend::new(40, VIEWPORT_ROWS)).unwrap();
+        for (draft, rows, label) in [
+            ("", 1, ""),
+            ("one", 1, ""),
+            ("one\ntwo", 2, ""),
+            ("1\n2\n3\n4\n5\n6", 6, ""),
+            ("1\n2\n3\n4\n5\n6\n7", 6, "row 7/7"),
+            ("", 1, ""),
+        ] {
+            app.input.set(draft);
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            let grid = terminal.backend().buffer();
+            let top = VIEWPORT_ROWS - rows - 3;
+            assert_eq!(grid[(0, top)].symbol(), "┌", "draft {draft:?}");
+            assert_eq!(grid[(0, top - 1)].symbol(), "○");
+            for y in 0..top - 1 {
+                assert!((0..40).all(|x| grid[(x, y)].symbol() == " "));
+            }
+            let bottom: String = (0..40)
+                .map(|x| grid[(x, VIEWPORT_ROWS - 2)].symbol())
+                .collect();
+            assert_eq!(bottom.contains("row "), !label.is_empty());
+            assert!(bottom.contains(label));
+            assert_eq!(grid[(0, VIEWPORT_ROWS - 1)].symbol(), "c");
+        }
+    }
+
+    #[test]
+    fn wrapped_draft_shrinks_after_send_and_clear() {
+        let _g = events::display_test_lock();
+        let mut app = queue_tests::new_app(false);
+        let mut terminal = Terminal::new(TestBackend::new(12, VIEWPORT_ROWS)).unwrap();
+        let mut fresh = Terminal::new(TestBackend::new(12, VIEWPORT_ROWS)).unwrap();
+        let draft = "aน้ำ👩🏽‍💻界bcdefghijk";
+        let mut sent = Vec::new();
+        for send in [true, false] {
+            app.input.set(draft);
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            let grid = terminal.backend().buffer();
+            assert_eq!(grid[(0, VIEWPORT_ROWS - 5)].symbol(), "┌");
+            assert_eq!(grid[(1, VIEWPORT_ROWS - 3)].symbol(), "e");
+            if send {
+                let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+                on_key(enter, &mut app, Some(&mut sent)).unwrap();
+            } else {
+                app.input.set("");
+            }
+            assert!(app.input.is_empty());
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            fresh.draw(|f| draw(f, &mut app)).unwrap();
+            assert_eq!(terminal.backend().buffer(), fresh.backend().buffer());
+        }
+        assert_eq!(sent, format!("{draft}\n").as_bytes());
+    }
+
+    #[test]
+    fn draft_at_every_small_viewport_size() {
+        let _g = events::display_test_lock();
+        let mut app = queue_tests::new_app(true);
+        app.input.set("น้ํา👩🏽‍💻界\n2\n3\n4\n5\n6\n7");
+        app.input.left();
+        for w in 1..=120 {
+            for h in 1..=12 {
+                let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+                terminal.draw(|f| draw(f, &mut app)).unwrap();
+                if h >= 5 && w >= 3 {
+                    let rows = (h - 4).min(MAX_DRAFT_ROWS);
+                    let grid = terminal.backend().buffer();
+                    assert_eq!(grid[(0, h - rows - 3)].symbol(), "┌", "{w}x{h}");
+                    assert_eq!(grid[(1, h - 3)].symbol(), "7", "{w}x{h}");
+                    terminal.backend_mut().assert_cursor_position((1, h - 3));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn slash_list_keeps_one_row_scrolled_to_cursor() {
+        let _g = events::display_test_lock();
+        let mut app = queue_tests::new_app(true);
+        app.input.set("/compact");
+        let mut terminal = Terminal::new(TestBackend::new(8, VIEWPORT_ROWS)).unwrap();
+        let y = VIEWPORT_ROWS - 3;
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(app.slash.shown);
+        let grid = terminal.backend().buffer();
+        assert_eq!(grid[(0, y - 1)].symbol(), "┌");
+        assert_eq!(grid[(1, y)].symbol(), "c");
+        assert_eq!(grid[(0, y + 1)].symbol(), "└");
+        assert_eq!(grid[(1, y + 1)].symbol(), "─"); // no room for the row label
+        terminal.backend_mut().assert_cursor_position((3, y));
+        app.input.home();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(terminal.backend().buffer()[(1, y)].symbol(), "/");
+        terminal.backend_mut().assert_cursor_position((1, y));
+    }
+}
+
+#[cfg(test)]
 mod approval_card_tests {
     use super::*;
     use ratatui::backend::TestBackend;
@@ -3182,6 +3650,7 @@ mod approval_card_tests {
         App {
             live: events::Live::test_with_pending(appr),
             input: input::Input::default(),
+            history: input::History::default(),
             live_mode: true,
             closed: false,
             pending: Vec::new(),
@@ -3277,11 +3746,15 @@ mod approval_card_tests {
         ] {
             events::apply(event, &mut app.live, 80);
         }
-        let text = rendered_text_at(&mut app, 80, VIEWPORT_ROWS);
-        let (figures, tail) = (text.find("events 2"), text.find("last-line-seen"));
+        let mut terminal = Terminal::new(TestBackend::new(80, VIEWPORT_ROWS)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let strip: String = (0..80)
+            .map(|x| terminal.backend().buffer()[(x, VIEWPORT_ROWS - 5)].symbol())
+            .collect();
+        let (figures, tail) = (strip.find("events 2"), strip.find("last-line-seen"));
         assert!(
-            figures.is_some() && figures < tail && tail < Some(90),
-            "{text}"
+            figures.is_some() && figures < tail && tail.is_some(),
+            "{strip}"
         );
         let narrow = rendered_text_at(&mut app, 45, VIEWPORT_ROWS);
         assert!(narrow.contains("events 2"), "{narrow}");
@@ -5170,6 +5643,813 @@ mod queue_tests {
         assert!(footer(&mut app, 56).ends_with("· enter send · ctrl+t work · ctrl+c quit"));
     }
 
+    fn grouped_app() -> App {
+        let mut app = new_app(true);
+        app.live.grouped_tools = true;
+        app
+    }
+
+    fn tool_call(app: &mut App, id: &str, name: &str, input: serde_json::Value) {
+        let event = serde_json::json!({"type":"tool_call", "id":id, "name":name, "input":input.to_string()});
+        on_line(app, &event.to_string(), 80);
+    }
+
+    /// The grouped tools answer with a JSON object, so plain text is wrapped in one.
+    fn tool_output(app: &mut App, id: &str, output: &str, is_error: bool) {
+        let plain = !is_error && serde_json::from_str::<serde_json::Value>(output).is_err();
+        let output = if plain {
+            serde_json::json!({"content":output}).to_string()
+        } else {
+            output.to_string()
+        };
+        let event = serde_json::json!({"type":"tool_result", "id":id, "output":output, "is_error":is_error});
+        on_line(app, &event.to_string(), 80);
+    }
+
+    fn quiet_read(app: &mut App) {
+        tool_call(app, "r", "read_file", serde_json::json!({"path":"a.rs"}));
+        tool_output(app, "r", "contents", false);
+    }
+
+    fn open_output(app: &mut App) -> Vec<String> {
+        app.pending.clear();
+        press(app, KeyCode::Char('o'), KeyModifiers::CONTROL, None);
+        pending_text(app)
+    }
+
+    #[test]
+    fn quiet_tool_rows_wait_for_the_message() {
+        let mut app = grouped_app();
+        quiet_read(&mut app);
+        assert!(
+            app.pending.is_empty(),
+            "quiet rows must not reach scrollback yet"
+        );
+        on_line(&mut app, r#"{"type":"message","text":"Done"}"#, 80);
+        assert_eq!(pending_text(&app), ["Read 1 file", "Done", ""]);
+    }
+
+    #[test]
+    fn quiet_tool_rows_count_mixed_tools_in_first_use_order_and_skip_thinking() {
+        let mut app = grouped_app();
+        tool_call(
+            &mut app,
+            "g",
+            "glob_search",
+            serde_json::json!({"pattern":"*.rs"}),
+        );
+        tool_output(&mut app, "g", "a.rs", false);
+        on_line(&mut app, r#"{"type":"thinking"}"#, 80);
+        tool_call(
+            &mut app,
+            "r",
+            "read_files",
+            serde_json::json!({"files":[{"path":"a"},{"path":"b"}]}),
+        );
+        assert_eq!(app.live.tool_summary, "a (+1 more)");
+        tool_output(
+            &mut app,
+            "r",
+            r#"{"results":[{"content":"a"},{"content":"b"}]}"#,
+            false,
+        );
+        for id in ["s1", "s2"] {
+            tool_call(&mut app, id, "bash", serde_json::json!({"command":"pwd"}));
+            tool_output(
+                &mut app,
+                id,
+                r#"{"stdout":"here","returnCodeInterpretation":null}"#,
+                false,
+            );
+        }
+        quiet_read(&mut app);
+        tool_call(
+            &mut app,
+            "g2",
+            "grep_search",
+            serde_json::json!({"pattern":"needle"}),
+        );
+        tool_output(&mut app, "g2", "match", false);
+        assert!(app.pending.is_empty());
+        on_line(
+            &mut app,
+            r#"{"type":"command_reply","lines":["reply"]}"#,
+            80,
+        );
+        assert_eq!(
+            pending_text(&app),
+            [
+                "Searched 2 times, read 3 files, ran 2 shell commands",
+                "reply"
+            ]
+        );
+    }
+
+    #[test]
+    fn quiet_tool_rows_keep_failed_shell_calls_and_results_between_groups() {
+        let _g = events::display_test_lock();
+        for code in ["exit_code:2", "timeout"] {
+            let mut app = grouped_app();
+            quiet_read(&mut app);
+            tool_call(
+                &mut app,
+                "s",
+                "bash",
+                serde_json::json!({"command":"false"}),
+            );
+            tool_output(
+                &mut app,
+                "s",
+                &serde_json::json!({"stdout":"failed\nmore","returnCodeInterpretation":code})
+                    .to_string(),
+                false,
+            );
+            assert_eq!(pending_text(&app)[..2], ["Read 1 file", "● bash false"]);
+            assert!(pending_text(&app)[2].contains("failed"));
+            assert!(pending_text(&app)[2].contains(if code == "timeout" {
+                "timeout"
+            } else {
+                "exit code 2"
+            }));
+            assert_eq!(open_output(&mut app), ["    failed", "    more"]);
+            quiet_read(&mut app);
+            on_line(&mut app, r#"{"type":"turn_end","stop_reason":"done"}"#, 80);
+            assert_eq!(pending_text(&app)[2], "Read 1 file");
+            assert!(pending_text(&app)[3].contains("done"));
+        }
+    }
+
+    #[test]
+    fn failed_call_ends_a_parallel_tool_group() {
+        let _g = events::display_test_lock();
+        let mut app = grouped_app();
+        for (id, command) in [("a", "echo A"), ("b", "false"), ("c", "echo C")] {
+            tool_call(&mut app, id, "bash", serde_json::json!({"command":command}));
+        }
+        tool_output(&mut app, "a", r#"{"stdout":"A"}"#, false);
+        tool_output(&mut app, "b", "failed", true);
+        tool_output(&mut app, "c", r#"{"stdout":"C"}"#, false);
+        assert_eq!(
+            pending_text(&app),
+            [
+                "Ran 1 shell command",
+                "● bash false",
+                "● bash echo C",
+                "  ⎿  failed",
+                "  ⎿  C"
+            ]
+        );
+    }
+
+    #[test]
+    fn quiet_tool_rows_keep_unknown_mcp_blocked_and_edit_rows() {
+        let _g = events::display_test_lock();
+        for name in [
+            "unknown",
+            "mcp__local__read_file",
+            "edit_file",
+            "read_file",
+            "rea\u{1b}d_file",
+        ] {
+            let mut app = grouped_app();
+            quiet_read(&mut app);
+            tool_call(&mut app, "x", name, serde_json::json!({"path":"own.rs"}));
+            if name == "read_file" {
+                on_line(
+                    &mut app,
+                    r#"{"type":"tool_result","id":"x","output":"refused","status":{"code":"blocked"}}"#,
+                    80,
+                );
+            } else {
+                tool_output(&mut app, "x", "own result", false);
+            }
+            let rows = pending_text(&app);
+            assert_eq!(rows[0], "Read 1 file");
+            let shown = events::sanitize(name.to_string());
+            assert_eq!(rows[1], format!("● {shown} own.rs"));
+            assert!(rows[2].contains(if name == "read_file" {
+                "refused"
+            } else {
+                "own result"
+            }));
+        }
+    }
+
+    #[test]
+    fn quiet_tool_rows_flush_before_approval_and_late_result_keeps_its_row() {
+        let _g = events::display_test_lock();
+        let mut app = grouped_app();
+        quiet_read(&mut app);
+        tool_call(&mut app, "s", "bash", serde_json::json!({"command":"pwd"}));
+        on_line(
+            &mut app,
+            r#"{"type":"approval_request","id":"ask","tool":"bash","action":"pwd"}"#,
+            80,
+        );
+        let rows = pending_text(&app);
+        assert_eq!(rows[..2], ["Read 1 file", "● bash pwd"]);
+        assert!(app.live.pending_approval.is_some());
+        tool_output(&mut app, "s", r#"{"stdout":"here"}"#, false);
+        assert_eq!(pending_text(&app).last().unwrap(), "  ⎿  here");
+    }
+
+    #[test]
+    fn quiet_tool_rows_keep_open_call_on_interrupt_eof_or_exit() {
+        let _g = events::display_test_lock();
+        for boundary in [
+            "cancel",
+            "interrupt_pending",
+            "closed",
+            "disconnect",
+            "quit",
+            "error",
+            "process_end",
+        ] {
+            let mut app = grouped_app();
+            app.live.busy = true;
+            quiet_read(&mut app);
+            tool_call(
+                &mut app,
+                "s",
+                "bash",
+                serde_json::json!({"command":"sleep 10"}),
+            );
+            let (tx, rx) = mpsc::channel();
+            match boundary {
+                "cancel" => ctrl_c(&mut app, Some(&mut Vec::new())),
+                "interrupt_pending" => on_line(
+                    &mut app,
+                    r#"{"type":"interrupt_pending","tool":"bash"}"#,
+                    80,
+                ),
+                "closed" => apply_msg(&mut app, Msg::Closed("output closed".into()), 80),
+                "disconnect" => {
+                    drop(tx);
+                    super::drain(&mut app, &rx, 80, Some(1));
+                }
+                "quit" => exit_drain(&mut app, &rx, 80),
+                "error" => {
+                    assert_eq!(
+                        error_exit_rows(&mut app, &rx),
+                        ["Read 1 file", "● bash sleep 10"]
+                    );
+                    continue;
+                }
+                _ => on_line(&mut app, r#"{"type":"process_end","exit_code":1}"#, 80),
+            }
+            assert_eq!(
+                pending_text(&app)[..2],
+                ["Read 1 file", "● bash sleep 10"],
+                "{boundary}"
+            );
+        }
+    }
+
+    #[test]
+    fn quiet_tool_rows_flush_before_echo_or_notice() {
+        for boundary in ["echo", "notice"] {
+            let mut app = grouped_app();
+            quiet_read(&mut app);
+            if boundary == "echo" {
+                app.live.input_events = false;
+                app.input.insert("user line");
+                submit(&mut app, Some(&mut Vec::new())).unwrap();
+            } else {
+                apply_msg(&mut app, Msg::Note("notice".into()), 80);
+            }
+            assert_eq!(pending_text(&app)[0], "Read 1 file");
+            assert!(pending_text(&app)[1].contains(if boundary == "echo" {
+                "user line"
+            } else {
+                "notice"
+            }));
+        }
+    }
+
+    #[test]
+    fn quiet_tool_rows_use_call_order_and_keep_the_newest_running_tool() {
+        let _g = events::display_test_lock();
+        for newest_finishes_first in [true, false] {
+            let mut app = grouped_app();
+            tool_call(
+                &mut app,
+                "r",
+                "read_file",
+                serde_json::json!({"path":"a.rs"}),
+            );
+            let first = app.live.tool.clone();
+            tool_call(
+                &mut app,
+                "g",
+                "grep_search",
+                serde_json::json!({"pattern":"needle"}),
+            );
+            let newest = app.live.tool.clone();
+            let done = |app: &mut App, read| {
+                if read {
+                    tool_output(app, "r", "first", false);
+                } else {
+                    tool_output(app, "g", "second", false);
+                }
+            };
+            assert_eq!(app.live.tool_summary, "needle");
+            done(&mut app, !newest_finishes_first);
+            if newest_finishes_first {
+                assert_eq!(app.live.tool, first);
+                assert_eq!(app.live.tool_summary, "a.rs");
+            } else {
+                assert_eq!(app.live.tool, newest);
+                assert_eq!(app.live.tool_summary, "needle");
+            }
+            done(&mut app, newest_finishes_first);
+            assert!(app.live.tool.is_none());
+            on_line(&mut app, r#"{"type":"message","text":"Done"}"#, 80);
+            assert_eq!(pending_text(&app)[0], "Read 1 file, searched 1 time");
+            assert_eq!(
+                open_output(&mut app),
+                [
+                    "● read_file a.rs",
+                    r#"    {"content":"first"}"#,
+                    "● grep_search needle",
+                    r#"    {"content":"second"}"#
+                ]
+            );
+        }
+    }
+
+    fn quiet_bash(app: &mut App, command: &str, stdout: &str) {
+        tool_call(app, "s", "bash", serde_json::json!({"command":command}));
+        tool_output(
+            app,
+            "s",
+            &serde_json::json!({"stdout":stdout}).to_string(),
+            false,
+        );
+    }
+
+    #[test]
+    fn quiet_tool_rows_keep_sandbox_overrides_visible() {
+        use serde_json::json;
+        for override_in_input in [true, false] {
+            let mut app = grouped_app();
+            tool_call(
+                &mut app,
+                "s",
+                "bash",
+                json!({"command":"pwd", "dangerouslyDisableSandbox":override_in_input}),
+            );
+            let output = json!({"stdout":"here", "dangerouslyDisableSandbox":!override_in_input});
+            tool_output(&mut app, "s", &output.to_string(), false);
+            let rows = pending_text(&app);
+            assert_eq!(
+                rows.len(),
+                2,
+                "override_in_input={override_in_input}: {rows:?}"
+            );
+            assert!(rows[0].contains("bash pwd") && rows[1].contains("here"));
+        }
+    }
+
+    #[test]
+    fn tool_row_review_keeps_sandbox_override_requests_and_results_visible() {
+        use serde_json::json;
+        for (input, output, own_call, own_result) in [
+            (
+                json!({"command":"pwd","dangerouslyDisableSandbox":null}),
+                json!({"stdout":"here"}),
+                true,
+                true,
+            ),
+            (
+                json!({"command":"pwd","dangerouslyDisableSandbox":"true"}),
+                json!({"stdout":"here"}),
+                true,
+                true,
+            ),
+            (
+                json!({"command":"pwd","filesystemMode":null}),
+                json!({"stdout":"here"}),
+                true,
+                true,
+            ),
+            (
+                json!({"command":"pwd","filesystemMode":"allow-list"}),
+                json!({"stdout":"here"}),
+                true,
+                true,
+            ),
+            (
+                json!({"command":"pwd","dangerouslyDisableSandbox":false,"filesystemMode":"workspace-only"}),
+                json!({"stdout":"here"}),
+                false,
+                false,
+            ),
+            (
+                json!({"command":"pwd"}),
+                json!({"stdout":"here","dangerouslyDisableSandbox":null}),
+                false,
+                false,
+            ),
+            (
+                json!({"command":"pwd"}),
+                json!({"stdout":"here","dangerouslyDisableSandbox":false}),
+                false,
+                false,
+            ),
+            (
+                json!({"command":"pwd"}),
+                json!({"stdout":"here","dangerouslyDisableSandbox":1}),
+                false,
+                true,
+            ),
+        ] {
+            let mut app = grouped_app();
+            tool_call(&mut app, "s", "bash", input.clone());
+            assert_eq!(pending_text(&app).len(), usize::from(own_call), "{input}");
+            tool_output(&mut app, "s", &output.to_string(), false);
+            let rows = pending_text(&app);
+            assert_eq!(
+                rows.len(),
+                if own_result { 2 } else { 0 },
+                "{input} {output}: {rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quiet_tool_rows_count_stderr_writers() {
+        let mut app = grouped_app();
+        quiet_bash(&mut app, "echo A", "A");
+        tool_call(&mut app, "s", "bash", serde_json::json!({"command":"warn"}));
+        tool_output(&mut app, "s", r#"{"stdout":"","stderr":"warning"}"#, false);
+        quiet_bash(&mut app, "echo B", "B");
+        assert!(app.pending.is_empty());
+        on_line(&mut app, r#"{"type":"message","text":"Done"}"#, 80);
+        assert_eq!(
+            pending_text(&app)[0],
+            "Ran 3 shell commands (1 wrote to stderr)"
+        );
+        assert!(open_output(&mut app)
+            .iter()
+            .any(|row| row.contains("stderr: warning")));
+    }
+
+    #[test]
+    fn quiet_tool_rows_keep_stderr_diffs_visible() {
+        let mut app = grouped_app();
+        tool_call(&mut app, "s", "bash", serde_json::json!({"command":"diff"}));
+        tool_output(
+            &mut app,
+            "s",
+            r#"{"stdout":"","stderr":"-old\n+new"}"#,
+            false,
+        );
+        let rows = pending_text(&app);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[1].contains("stderr: -old"));
+    }
+
+    #[test]
+    fn quiet_tool_rows_close_at_256_finished_calls() {
+        let mut app = grouped_app();
+        for _ in 0..255 {
+            quiet_read(&mut app);
+        }
+        assert!(app.pending.is_empty());
+        quiet_read(&mut app);
+        assert_eq!(pending_text(&app), ["Read 256 files"]);
+        quiet_read(&mut app);
+        on_line(&mut app, r#"{"type":"message","text":"Done"}"#, 80);
+        assert_eq!(
+            pending_text(&app),
+            ["Read 256 files", "Read 1 file", "Done", ""]
+        );
+    }
+
+    #[test]
+    fn quiet_tool_rows_bound_the_command_rows() {
+        let mut app = grouped_app();
+        quiet_bash(
+            &mut app,
+            &format!("echo {} tail", "x".repeat(1024)),
+            "output",
+        );
+        let rows = open_output(&mut app);
+        assert!(rows[1].contains("bash echo ") && rows[1].ends_with('…'));
+        assert!(rows[1].len() > 1000 && rows[1].len() < 1100);
+    }
+
+    #[test]
+    fn quiet_tool_rows_keep_literal_tokens_on_the_strip() {
+        let _g = events::display_test_lock();
+        for (ascii, marker) in [(false, "⟨abcdefghijk⟩"), (true, "<U+abcdefghijk>")] {
+            events::set_ascii(ascii);
+            let mut app = grouped_app();
+            tool_call(
+                &mut app,
+                "s",
+                "bash",
+                serde_json::json!({"command":format!("echo {marker} && pwd")}),
+            );
+            let row = approval_card_tests::row_containing(&mut app, 40, "bash");
+            events::set_ascii(false);
+            assert!(
+                row.contains(&format!("echo {}a", if ascii { "<U+" } else { "⟨" })),
+                "{row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quiet_tool_rows_name_the_first_batched_file() {
+        let mut app = grouped_app();
+        let token = format!("ghp_{}", "x".repeat(36));
+        tool_call(
+            &mut app,
+            "r",
+            "read_files",
+            serde_json::json!({"files":[{"path":format!("first-{token}\nhidden")},{"path":"second"},{"path":"third"}]}),
+        );
+        tool_output(
+            &mut app,
+            "r",
+            r#"{"results":[{"content":"a"},{"content":"b"},{"content":"c"}]}"#,
+            false,
+        );
+        let rows = open_output(&mut app);
+        assert!(
+            rows[1].contains("read_files first-[REDACTED:") && rows[1].ends_with(" (+2 more)"),
+            "{rows:?}"
+        );
+        assert!(!rows[1].contains(&token) && !rows[1].contains("hidden"));
+    }
+
+    #[test]
+    fn quiet_tool_rows_name_calls_after_seq_250() {
+        let _g = events::display_test_lock();
+        let mut app = grouped_app();
+        let seq = (1..=250).map(|n| format!("{n}\n")).collect::<String>();
+        quiet_bash(&mut app, "seq 1 250", &seq);
+        quiet_bash(&mut app, "echo A", "A\n");
+        quiet_bash(&mut app, "echo B", "B\n");
+        on_line(&mut app, r#"{"type":"turn_end","stop_reason":"done"}"#, 80);
+        assert_eq!(pending_text(&app)[0], "Ran 3 shell commands");
+        let rows = open_output(&mut app);
+        assert!(rows.len() <= 200);
+        assert_eq!(rows[..2], ["● bash seq 1 250", "    1"]);
+        assert!(rows.ends_with(&[
+            "● bash echo A".into(),
+            "    A".into(),
+            "● bash echo B".into(),
+            "    B".into()
+        ]));
+        assert_eq!(
+            rows[rows.len() - 5],
+            format!("    {} more rows not shown", 250 - (rows.len() - 6))
+        );
+        assert!(open_output(&mut app).is_empty());
+    }
+
+    #[test]
+    fn quiet_tool_rows_share_output_between_long_calls() {
+        let _g = events::display_test_lock();
+        let mut app = grouped_app();
+        for (command, line) in [("first", "a\n"), ("second", "b\n"), ("third", "c\n")] {
+            quiet_bash(&mut app, command, &line.repeat(250));
+        }
+        on_line(&mut app, r#"{"type":"message","text":"Done"}"#, 80);
+        let rows = open_output(&mut app);
+        assert!((190..=200).contains(&rows.len()));
+        let calls: Vec<_> = rows
+            .split_inclusive(|row| row.ends_with("more rows not shown"))
+            .collect();
+        assert_eq!(calls.len(), 3);
+        for (call, (command, line)) in
+            calls
+                .into_iter()
+                .zip([("first", "a"), ("second", "b"), ("third", "c")])
+        {
+            assert_eq!(call[0], format!("● bash {command}"));
+            let kept = call.len() - 2;
+            assert!((63..=65).contains(&kept));
+            assert!(call[1..=kept].iter().all(|row| row.trim() == line));
+            assert_eq!(
+                call[kept + 1],
+                format!("    {} more rows not shown", 250 - kept)
+            );
+        }
+    }
+
+    #[test]
+    fn tool_row_review_uses_singular_omission_notice() {
+        let _g = events::display_test_lock();
+        let mut app = grouped_app();
+        for i in 0..205 {
+            quiet_bash(&mut app, &format!("echo {i}"), &i.to_string());
+        }
+        on_line(&mut app, r#"{"type":"message","text":"Done"}"#, 80);
+        assert_eq!(pending_text(&app)[0], "Ran 205 shell commands");
+        let rows = open_output(&mut app);
+        assert_eq!(rows.len(), 205);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row, &format!("● bash echo {i}    1 more row not shown"));
+        }
+    }
+
+    #[test]
+    fn tool_row_review_strip_keeps_escape_tokens_whole() {
+        let _g = events::display_test_lock();
+        let mut app = grouped_app();
+        for (command, expected) in [
+            ("echo 1234\u{202E}x", "echo 1234"),
+            ("echo 1234⟨U+202E⟩x", "echo 1234⟨U"),
+        ] {
+            tool_call(
+                &mut app,
+                "s",
+                "bash",
+                serde_json::json!({"command":command}),
+            );
+            let row = approval_card_tests::row_containing(&mut app, 40, "bash");
+            assert!(row.contains(&format!(" · {expected}   turn")), "{row:?}");
+        }
+    }
+
+    #[test]
+    fn tool_row_review_strip_shows_the_whole_cost_or_none() {
+        let _g = events::display_test_lock();
+        let mut app = grouped_app();
+        on_line(&mut app, r#"{"type":"turn_start","turn":1}"#, 80);
+        on_line(&mut app, r#"{"type":"turn_end","cost_usd":0.09}"#, 80);
+        tool_call(
+            &mut app,
+            "s",
+            "bash",
+            serde_json::json!({"command":"echo a long command"}),
+        );
+        for width in 40..=42 {
+            let row = approval_card_tests::row_containing(&mut app, width, "bash");
+            assert!(row.contains("turn 1 · $0.09"), "{width}: {row:?}");
+            assert!(row.contains(" · echo"), "{width}: {row:?}");
+        }
+        let row = approval_card_tests::row_containing(&mut app, 22, "bash");
+        assert!(!row.contains('$'), "{row:?}");
+    }
+
+    #[test]
+    fn quiet_tool_rows_show_command_at_40_and_45_columns() {
+        let _g = events::display_test_lock();
+        let mut app = grouped_app();
+        let command = format!("echo {}", "น้ำ".repeat(50));
+        tool_call(
+            &mut app,
+            "s",
+            "bash",
+            serde_json::json!({"command":command}),
+        );
+        for width in [40, 45] {
+            let row = approval_card_tests::row_containing(&mut app, width, "bash");
+            assert!(row.contains(" · echo "), "{width}: {row:?}");
+            let shown = row
+                .split_once(" · echo ")
+                .unwrap()
+                .1
+                .split_whitespace()
+                .next()
+                .unwrap_or_default();
+            assert!(
+                !shown.is_empty() && shown.replace("น้ํา", "").is_empty(),
+                "{width}: {row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quiet_tool_rows_expansion_has_row_and_byte_bounds_and_yields_to_later_diff() {
+        let _g = events::display_test_lock();
+        for (body, expected) in [
+            ("x".to_string(), "x".to_string()),
+            ("น้ำ".repeat(334), format!("{}…", "น้ำ".repeat(333))),
+        ] {
+            let mut app = grouped_app();
+            let output = format!("{body}\n").repeat(9);
+            for _ in 0..40 {
+                quiet_bash(&mut app, "a", &output);
+            }
+            on_line(&mut app, r#"{"type":"message","text":"Done"}"#, 80);
+            assert_eq!(pending_text(&app)[0], "Ran 40 shell commands");
+            let rows = open_output(&mut app);
+            assert!((2..=200).contains(&rows.len()));
+            assert!(rows.iter().map(String::len).sum::<usize>() <= 64 * 1024);
+            let calls: Vec<_> = rows.split(|row| row == "● bash a").skip(1).collect();
+            assert_eq!(calls.len(), 40);
+            let mut shown = 0;
+            for call in calls {
+                let (notice, kept) = call.split_last().unwrap();
+                assert_eq!(
+                    notice,
+                    &format!("    {} more rows not shown", 9 - kept.len())
+                );
+                assert!(kept.iter().all(|row| row.trim_start() == expected));
+                shown += kept.len();
+            }
+            assert!(shown > 0);
+            assert!(open_output(&mut app).is_empty());
+            quiet_read(&mut app);
+            tool_call(&mut app, "e", "edit_file", serde_json::json!({"path":"a"}));
+            on_line(
+                &mut app,
+                r#"{"type":"tool_result","id":"e","output":"+new\n-old","is_error":false}"#,
+                80,
+            );
+            assert_eq!(open_output(&mut app), ["+new", "-old"]);
+        }
+    }
+
+    #[test]
+    fn ctrl_o_opens_the_group_that_is_still_collecting() {
+        let mut app = grouped_app();
+        app.live.last_output = Some(vec![vec![Span::raw("older")]]);
+        quiet_read(&mut app);
+        assert_eq!(
+            open_output(&mut app),
+            [
+                "Read 1 file",
+                "● read_file a.rs",
+                r#"    {"content":"contents"}"#
+            ]
+        );
+        assert!(open_output(&mut app).is_empty());
+    }
+
+    #[test]
+    fn quiet_tool_rows_scrub_the_strip_and_expansion() {
+        let _g = events::display_test_lock();
+        let mut app = grouped_app();
+        app.allow_all = true;
+        app.queue.sent("queued prompt");
+        on_line(
+            &mut app,
+            r#"{"type":"input_received","input_seq":1,"disposition":"queue","waiting":1}"#,
+            80,
+        );
+        let token = format!("ghp_{}", "x".repeat(36));
+        tool_call(
+            &mut app,
+            "s",
+            "bash",
+            serde_json::json!({"command":format!("echo {token} {}", "y".repeat(180))}),
+        );
+        let wide = approval_card_tests::row_containing(&mut app, 300, "policy allow-all");
+        assert!(
+            wide.contains("bash 0s · echo") && !wide.contains(&token),
+            "{wide}"
+        );
+        let narrow = approval_card_tests::row_containing(&mut app, 58, "policy allow-all");
+        assert!(!narrow.contains("echo"));
+        let queue = app.queue.strip_text().unwrap();
+        assert!(narrow.contains(&queue), "{narrow}");
+        tool_output(
+            &mut app,
+            "s",
+            &serde_json::json!({"stdout":format!("out {token}\nsecond")}).to_string(),
+            false,
+        );
+        on_line(&mut app, r#"{"type":"message","text":"Done"}"#, 80);
+        assert_eq!(pending_text(&app)[0], "Ran 1 shell command");
+        let rows = open_output(&mut app);
+        assert!(rows[0].contains("echo") && rows[1].contains("out"));
+        assert!(
+            rows[..2]
+                .iter()
+                .all(|row| row.contains("[REDACTED:") && !row.contains(&token)),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn tool_rows_all_prints_the_original_rows() {
+        let _g = events::display_test_lock();
+        let mut app = new_app(true);
+        app.live.grouped_tools =
+            plain::grouped_tools(&["--tool-rows".into(), "all".into()]).unwrap();
+        quiet_read(&mut app);
+        on_line(&mut app, r#"{"type":"thinking"}"#, 80);
+        tool_call(&mut app, "b", "bash", serde_json::json!({"command":"pwd"}));
+        tool_output(&mut app, "b", r#"{"stdout":"here\nthere"}"#, false);
+        assert_eq!(
+            pending_text(&app),
+            [
+                "● read_file a.rs",
+                r#"  ⎿  {"content":"contents"}"#,
+                "∴ thinking …",
+                "● bash pwd",
+                "  ⎿  here  (+1 lines · ctrl+o)"
+            ]
+        );
+        assert_eq!(open_output(&mut app), ["    here", "    there"]);
+    }
+
     /// #456: ctrl+o appends the kept tool output once; with nothing kept it does nothing.
     #[test]
     fn ctrl_o_opens_the_last_tool_result_output() {
@@ -5252,7 +6532,8 @@ mod queue_tests {
                 .map(row)
                 .collect();
             assert!(
-                frame[0].contains("idle") && !frame.join("").contains("working"),
+                frame[usize::from(VIEWPORT_ROWS - 5)].contains("idle")
+                    && !frame.join("").contains("working"),
                 "{frame:?}"
             );
             assert!(
@@ -7248,27 +8529,27 @@ mod slash_tests {
         assert!(!list_open(&mut app));
         type_text(&mut app, "/", &mut w);
         let rows = viewport(&mut app, 80);
-        assert_eq!(rows[1], "▸ /model        switch or list models", "{rows:?}");
-        assert!(rows[4].contains("1 of 17 · tab complete"), "{rows:?}");
+        assert_eq!(rows[2], "▸ /model        switch or list models", "{rows:?}");
+        assert!(rows[5].contains("1 of 21 · tab complete"), "{rows:?}");
         assert!(
-            rows[5].starts_with('┌') && rows[7].starts_with('└'),
+            rows[6].starts_with('┌') && rows[8].starts_with('└'),
             "{rows:?}"
         );
-        assert_eq!(rows[6].trim_end_matches('│').trim_end(), "│/");
+        assert_eq!(rows[7].trim_end_matches('│').trim_end(), "│/");
         type_text(&mut app, "h", &mut w);
         let rows = viewport(&mut app, 80);
-        assert_eq!(rows[1], "▸ /help   keys and commands");
-        assert_eq!(rows[2], "  /hello  skill · say hello in a fixed format");
-        assert!(rows[4].contains("1 of 2"), "{rows:?}");
+        assert_eq!(rows[2], "▸ /help   keys and commands");
+        assert_eq!(rows[3], "  /hello  skill · say hello in a fixed format");
+        assert!(rows[5].contains("1 of 2"), "{rows:?}");
         // An older chela's entry has no description: the name alone is listed.
         key(&mut app, KeyCode::Backspace, &mut w);
         type_text(&mut app, "old", &mut w);
-        assert_eq!(viewport(&mut app, 80)[1], "▸ /old-style  skill");
+        assert_eq!(viewport(&mut app, 80)[2], "▸ /old-style  skill");
         key(&mut app, KeyCode::Esc, &mut w);
         assert!(!list_open(&mut app), "esc closes it");
         let rows = viewport(&mut app, 80);
         assert!(
-            rows[1].starts_with('┌') && rows[5].starts_with('└'),
+            rows[6].starts_with('┌') && rows[8].starts_with('└'),
             "{rows:?}"
         );
         key(&mut app, KeyCode::Char('-'), &mut w);
@@ -7334,7 +8615,7 @@ mod slash_tests {
         key(&mut app, KeyCode::Down, &mut w);
         key(&mut app, KeyCode::Down, &mut w); // stays on the last row
         assert_eq!(
-            viewport(&mut app, 80)[2],
+            viewport(&mut app, 80)[3],
             "▸ /hello  skill · say hello in a fixed format"
         );
         key(&mut app, KeyCode::Enter, &mut w);
@@ -7386,8 +8667,12 @@ mod slash_tests {
             w.is_empty(),
             "the first esc closes the list, it does not cancel"
         );
-        key(&mut app, KeyCode::Up, &mut w);
+        // Tab still does not complete a closed list. Up now belongs to history.
         key(&mut app, KeyCode::Tab, &mut w);
+        assert_eq!(app.input.text(), "/st");
+        key(&mut app, KeyCode::Up, &mut w);
+        assert_eq!(app.input.text(), "/he");
+        key(&mut app, KeyCode::Down, &mut w);
         assert_eq!(app.input.text(), "/st");
         key(&mut app, KeyCode::Esc, &mut w);
         assert_eq!(
@@ -7636,7 +8921,7 @@ mod slash_tests {
             }
         }
         app.input.set("/bi");
-        assert!(viewport(&mut app, 80)[1].contains("a⟨U+202E⟩txt.exe"));
+        assert!(viewport(&mut app, 80)[2].contains("a⟨U+202E⟩txt.exe"));
         // More than 200 entries: the rest are not read.
         let many: Vec<_> = (0..300)
             .map(|i| serde_json::json!({"name": format!("s{i}")}))
@@ -7660,14 +8945,14 @@ mod slash_tests {
             on_line(&mut app, start, 200);
             assert!(app.live.skills.is_empty(), "{start}");
             type_text(&mut app, "/", &mut w);
-            assert!(viewport(&mut app, 80)[4].contains("1 of 14"), "{start}");
+            assert!(viewport(&mut app, 80)[5].contains("1 of 18"), "{start}");
             app.input.set("/hel");
-            assert_eq!(viewport(&mut app, 80)[1], "▸ /help  keys and commands");
+            assert_eq!(viewport(&mut app, 80)[2], "▸ /help  keys and commands");
         }
         // Before any `process_start` the commands are listed too.
         let mut app = queue_tests::unstarted_app();
         type_text(&mut app, "/mo", &mut w);
-        assert_eq!(viewport(&mut app, 80)[1], "▸ /model  switch or list models");
+        assert_eq!(viewport(&mut app, 80)[2], "▸ /model  switch or list models");
         assert!(w.is_empty());
     }
 
@@ -7721,18 +9006,18 @@ mod slash_tests {
             app.input.set("/deploy");
             let open = drawn(&mut terminal, &mut app);
             assert!(
-                open[1].starts_with("▸ /deploy-prod  skill · ⟨U+26A0⟩"),
+                open[2].starts_with("▸ /deploy-prod  skill · ⟨U+26A0⟩"),
                 "{open:?}"
             );
             assert!(
-                width < 80 || open[1].contains("⟨U+FE0F⟩ production ⟨U+2764⟩⟨U+FE0F⟩"),
+                width < 80 || open[2].contains("⟨U+FE0F⟩ production ⟨U+2764⟩⟨U+FE0F⟩"),
                 "{open:?}"
             );
             assert!(
-                open[2].starts_with("  /deploy       skill · ไทย ok"),
+                open[3].starts_with("  /deploy       skill · ไทย ok"),
                 "{open:?}"
             );
-            for row in &open[1..5] {
+            for row in &open[2..6] {
                 let plain = |c: char| c.is_ascii() || "▸·…⟨⟩↑↓ไทย".contains(c);
                 assert!(row.chars().all(plain), "{row:?}");
                 assert_eq!(cells(row), usize::from(width), "{row:?}");
@@ -7827,20 +9112,20 @@ mod slash_tests {
             app.input.set("/th-");
             let open = drawn(&mut terminal, &mut app);
             assert!(
-                open[1].starts_with("▸ /th-clean  skill · ทําความสะอาด build"),
+                open[2].starts_with("▸ /th-clean  skill · ทําความสะอาด build"),
                 "{open:?}"
             );
-            assert!(open[2].starts_with("  /th-water  skill · น้ํา "), "{open:?}");
+            assert!(open[3].starts_with("  /th-water  skill · น้ํา "), "{open:?}");
             let plain = if width < 80 {
                 "ภาษาไทย ทดสอบ ที่นี่"
             } else {
                 "ภาษาไทย ทดสอบ ที่นี่ น้ําใจ "
             };
             assert!(
-                open[3].starts_with(&format!("  /th-plain  skill · {plain}")),
+                open[4].starts_with(&format!("  /th-plain  skill · {plain}")),
                 "{open:?}"
             );
-            for row in &open[1..4] {
+            for row in &open[2..5] {
                 assert!(!row.contains('\u{E33}') && !row.contains('⟨'), "{row:?}");
                 assert_eq!(cells(row), usize::from(width), "{row:?}");
             }
@@ -7871,7 +9156,10 @@ mod slash_tests {
                     .any(|r| r.contains("/compact") || r.contains(" of ")),
                 "{rows:?}"
             );
-            assert!(h < 8 || rows[2].contains("/co"), "{w}x{h}: {rows:?}");
+            assert!(
+                h < 5 || rows[usize::from(h - 3)].contains("/co"),
+                "{w}x{h}: {rows:?}"
+            );
             assert!(!app.slash.shown);
             for code in [KeyCode::Down, KeyCode::Tab] {
                 key(&mut app, code, &mut out);
@@ -7889,11 +9177,11 @@ mod slash_tests {
         app.input.set("/co");
         let rows = drawn(&mut terminal, &mut app);
         assert!(
-            rows[1].starts_with("▸ /compact") && rows[4].contains("1 of 2"),
+            rows[2].starts_with("▸ /compact") && rows[5].contains("1 of 2"),
             "{rows:?}"
         );
         assert!(
-            rows[6].contains("/co") && rows[8].starts_with("chela-tui"),
+            rows[7].contains("/co") && rows[9].starts_with("chela-tui"),
             "{rows:?}"
         );
         assert!(
@@ -7914,10 +9202,10 @@ mod slash_tests {
                 app.input.set("/");
                 let rows = viewport(&mut app, width);
                 assert_eq!(rows.len(), usize::from(VIEWPORT_ROWS));
-                assert!(rows[0].contains("idle"), "{rows:?}");
-                assert!(rows[6].contains('/'), "{rows:?}");
-                assert!(rows[8].starts_with("chela-tui"), "{rows:?}");
-                assert_eq!(rows[9], "");
+                assert_eq!(rows[0], "");
+                assert!(rows[1].contains("idle"), "{rows:?}");
+                assert!(rows[7].contains('/'), "{rows:?}");
+                assert!(rows[9].starts_with("chela-tui"), "{rows:?}");
             }
         }
         events::set_ascii(false);
@@ -7932,7 +9220,7 @@ mod slash_tests {
             type_text(&mut app, "/h", &mut out);
             key(&mut app, KeyCode::Down, &mut out);
             let (_, viewport) = screen_parts(&mut app, w, h);
-            assert!(viewport[2].starts_with("▸ /hello"), "{viewport:?}");
+            assert!(viewport[3].starts_with("▸ /hello"), "{viewport:?}");
             assert_golden(&format!("slash-open.{w}x{h}.txt"), &screen(&mut app, w, h));
         }
     }
@@ -8015,7 +9303,7 @@ mod panel_tests {
         app.pending.clear();
         app.input.set("draft for later");
         let closed = viewport(&mut app, 80);
-        assert!(closed[1].starts_with("┌ ❯ ") && closed[2].contains("draft for later"));
+        assert!(closed[6].starts_with("┌ ❯ ") && closed[7].contains("draft for later"));
         ctrl(&mut app, 't', &mut w);
         let rows = viewport(&mut app, 80);
         assert!(rows[0].contains("idle · 2 agents"), "{rows:?}");
@@ -8262,7 +9550,10 @@ mod panel_tests {
                 rows, before,
                 "{w}x{h}: the frame is the one without a panel"
             );
-            assert!(h < 8 || rows[2].contains("my draft"), "{w}x{h}: {rows:?}");
+            assert!(
+                h < 5 || rows[usize::from(h - 3)].contains("my draft"),
+                "{w}x{h}: {rows:?}"
+            );
             assert_eq!(
                 notices(&app),
                 ["  ↳ the terminal is too short for the work panel"],
@@ -8289,7 +9580,7 @@ mod panel_tests {
         let rows = drawn(&mut short, &mut app);
         assert!(app.panel.is_none());
         assert!(
-            rows[1].starts_with("┌ ❯ ") && rows[2].contains("my draft"),
+            rows[5].starts_with("┌ ❯ ") && rows[6].contains("my draft"),
             "{rows:?}"
         );
         assert_eq!(notices(&app).len(), 1);
@@ -8766,7 +10057,7 @@ mod panel_tests {
                 );
             }
             assert!(
-                screen_of(&terminal)[2].ends_with('│'),
+                screen_of(&terminal)[usize::from(VIEWPORT_ROWS - 3)].ends_with('│'),
                 "{draft:?}: the right border"
             );
         }
@@ -8960,7 +10251,7 @@ mod panel_tests {
         let rows = viewport(&mut app, 80);
         assert!(app.panel.is_none());
         assert!(
-            rows[1].starts_with("┌ ❯ ") && rows[2].contains("my draft"),
+            rows[6].starts_with("┌ ❯ ") && rows[7].contains("my draft"),
             "{rows:?}"
         );
         // A key read before any frame drew the card still goes to the card, not the panel.
@@ -9020,7 +10311,7 @@ mod panel_tests {
         let _g = events::display_test_lock();
         let (mut app, mut w) = (app_with(START), Vec::new());
         app.input.set("/he");
-        assert!(viewport(&mut app, 80)[4].contains("tab complete"));
+        assert!(viewport(&mut app, 80)[5].contains("tab complete"));
         ctrl(&mut app, 't', &mut w);
         let rows = viewport(&mut app, 80);
         assert!(!rows.iter().any(|r| r.contains("tab complete")), "{rows:?}");
@@ -9028,7 +10319,7 @@ mod panel_tests {
         key(&mut app, KeyCode::Tab, &mut w);
         assert_eq!(app.input.text(), "/he", "the hidden list takes no key");
         key(&mut app, KeyCode::Esc, &mut w);
-        assert!(viewport(&mut app, 80)[4].contains("tab complete"));
+        assert!(viewport(&mut app, 80)[5].contains("tab complete"));
         assert_eq!(app.input.text(), "/he");
     }
 
@@ -12231,6 +13522,24 @@ mod wire_tests {
         );
         app.pending.clear();
         (app, out)
+    }
+
+    #[test]
+    fn framed_input_history_records_sent_lines_but_not_a_local_refusal() {
+        let (mut app, mut out) = wired();
+        for line in ["aน้ำ界", "/model opus", "!pwd"] {
+            type_line(&mut app, line, &mut out);
+        }
+        let sent = out.len();
+        let refused = "/steer bad\x1bline";
+        app.input.set(refused);
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE, &mut out);
+        assert_eq!(out.len(), sent);
+        assert_eq!(app.input.text(), refused);
+        for expected in ["!pwd", "/model opus", "aน้ำ界"] {
+            key(&mut app, KeyCode::Up, KeyModifiers::NONE, &mut out);
+            assert_eq!(app.input.text(), expected);
+        }
     }
 
     /// The same, with a turn that waits for the answer to `ls` (request `req1`).

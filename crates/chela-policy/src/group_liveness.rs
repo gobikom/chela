@@ -97,15 +97,39 @@ const PROC_SCAN_MAX_ENTRIES: usize = 1 << 16;
 #[cfg(any(target_os = "linux", target_os = "android", test))]
 const PROC_STAT_MAX_BYTES: usize = 512;
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// What a member must be for [`members_in_state`] to count it done.
+#[derive(Clone, Copy)]
+enum MemberCheck {
+    Exited,
+    Stopped,
+}
+
+/// Whether every member of `pgid` is stopped or gone, so SIGCONT after SIGTERM cannot
+/// cancel a pending SIGSTOP. `None` when no member list can be read or it shows no member.
+pub(crate) fn all_members_stopped(pgid: i32) -> Option<bool> {
+    if pgid <= 1 {
+        return None;
+    }
+    members_all_stopped(pgid)
+}
+
 fn members_all_exited(pgid: i32) -> Option<bool> {
-    proc_members_all_exited(std::path::Path::new("/proc"), pgid)
+    members_in_state(pgid, MemberCheck::Exited)
+}
+
+fn members_all_stopped(pgid: i32) -> Option<bool> {
+    members_in_state(pgid, MemberCheck::Stopped)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn members_in_state(pgid: i32, check: MemberCheck) -> Option<bool> {
+    proc_members_in_state(std::path::Path::new("/proc"), pgid, check)
 }
 
 /// macOS: `proc_listpgrppids` lists zombies too; a zombie has no task info left
-/// (`proc_pidinfo` fails with ESRCH) or reports `SZOMB`.
+/// (`proc_pidinfo` fails with ESRCH) or reports `SZOMB`. A stopped member reports `SSTOP`.
 #[cfg(target_os = "macos")]
-fn members_all_exited(pgid: i32) -> Option<bool> {
+fn members_in_state(pgid: i32, check: MemberCheck) -> Option<bool> {
     const CAP: usize = 256;
     let mut pids = [0 as libc::pid_t; CAP];
     let bytes = libc::c_int::try_from(std::mem::size_of_val(&pids)).ok()?;
@@ -135,7 +159,9 @@ fn members_all_exited(pgid: i32) -> Option<bool> {
             if info.pbsi_pgid != pgid as u32 {
                 continue; // it left the group
             }
-            if info.pbsi_status != libc::SZOMB {
+            let done = info.pbsi_status == libc::SZOMB
+                || (matches!(check, MemberCheck::Stopped) && info.pbsi_status == libc::SSTOP);
+            if !done {
                 return Some(false);
             }
         } else if got > 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
@@ -147,16 +173,15 @@ fn members_all_exited(pgid: i32) -> Option<bool> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-fn members_all_exited(_pgid: i32) -> Option<bool> {
+fn members_in_state(_pgid: i32, _check: MemberCheck) -> Option<bool> {
     None
 }
 
-/// Linux: whether every process under `root` (a `/proc`) in group `pgid` has exited. `None`
-/// when the list cannot be read whole (an unreadable root or entry, an unparsable `stat`, a
-/// scan past [`PROC_SCAN_MAX_ENTRIES`]) or shows no member of the group.
+/// Linux: whether every process under `root` (a `/proc`) in group `pgid` is done by
+/// `check`. `None` when the list cannot be read whole (an unreadable root or entry, an
+/// unparsable `stat`, a scan past [`PROC_SCAN_MAX_ENTRIES`]) or shows no member.
 #[cfg(any(target_os = "linux", target_os = "android", test))]
-fn proc_members_all_exited(root: &std::path::Path, pgid: i32) -> Option<bool> {
-    use std::io::Read as _;
+fn proc_members_in_state(root: &std::path::Path, pgid: i32, check: MemberCheck) -> Option<bool> {
     let mut shown = false;
     for (seen, entry) in std::fs::read_dir(root).ok()?.enumerate() {
         if seen >= PROC_SCAN_MAX_ENTRIES {
@@ -172,8 +197,7 @@ fn proc_members_all_exited(root: &std::path::Path, pgid: i32) -> Option<bool> {
         }
         let dir = entry.path();
         let mut buf = [0u8; PROC_STAT_MAX_BYTES];
-        let read = std::fs::File::open(dir.join("stat")).and_then(|mut file| file.read(&mut buf));
-        let read = match read {
+        let read = match read_stat(&dir, &mut buf) {
             Ok(read) => read,
             // The process exited between the listing and the read.
             Err(e)
@@ -187,13 +211,77 @@ fn proc_members_all_exited(root: &std::path::Path, pgid: i32) -> Option<bool> {
         if group != pgid {
             continue;
         }
-        // A zombie leader whose other threads still run is not exited.
-        if !matches!(state, b'Z' | b'X' | b'x') || !single_task(&dir)? {
+        // A zombie leader whose other threads still run is not exited; a stopped leader
+        // counts as stopped only for the stopped check.
+        let done = match state {
+            b'Z' | b'X' | b'x' => single_task(&dir)?,
+            b'T' | b't' if matches!(check, MemberCheck::Stopped) => true,
+            _ => false,
+        };
+        if !done {
             return Some(false);
         }
         shown = true;
     }
     shown.then_some(true)
+}
+
+/// Whether the leader is in exit(), but has not yet become a zombie.
+#[cfg(target_os = "linux")]
+pub(crate) fn leader_is_exiting(pgid: i32) -> bool {
+    proc_leader_is_exiting(std::path::Path::new("/proc"), pgid)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn leader_is_exiting(pgid: i32) -> bool {
+    // Defined in the macOS SDK's sys/proc_info.h.
+    const PROC_FLAG_INEXIT: u32 = 4;
+    // SAFETY: a plain C struct; all-zero is a valid value.
+    let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as libc::c_int;
+    // SAFETY: `info` is `size` bytes long.
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pgid,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            0,
+            std::ptr::addr_of_mut!(info).cast(),
+            size,
+        )
+    };
+    got == size
+        && info.pbsi_pgid == pgid as u32
+        && info.pbsi_status != libc::SZOMB
+        && info.pbsi_flags & PROC_FLAG_INEXIT != 0
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn leader_is_exiting(_pgid: i32) -> bool {
+    false
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn proc_leader_is_exiting(root: &std::path::Path, pgid: i32) -> bool {
+    const PF_EXITING: u32 = 0x4;
+    let mut buf = [0; PROC_STAT_MAX_BYTES];
+    let Ok(read) = read_stat(&root.join(pgid.to_string()), &mut buf) else {
+        return false;
+    };
+    stat_fields(&buf[..read]).is_some_and(|(state, group, mut fields)| {
+        // After pgrp: session, tty_nr, tpgid, flags (field 9).
+        group == pgid
+            && !matches!(state, b'Z' | b'X' | b'x')
+            && fields
+                .nth(3)
+                .and_then(|flags| flags.parse::<u32>().ok())
+                .is_some_and(|flags| flags & PF_EXITING != 0)
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn read_stat(dir: &std::path::Path, buf: &mut [u8]) -> io::Result<usize> {
+    use std::io::Read as _;
+    std::fs::File::open(dir.join("stat"))?.read(buf)
 }
 
 /// Whether `dir/task` lists one thread at most (read at most two entries).
@@ -204,10 +292,16 @@ fn single_task(dir: &std::path::Path) -> Option<bool> {
     Some(tasks.next().is_none())
 }
 
-/// `(state, pgrp)` from a `/proc/<pid>/stat` prefix: `pid (comm) state ppid pgrp ...`. The
-/// comm may hold spaces and `)`, so the fields start after the LAST `)`.
+/// `(state, pgrp)` from a `/proc/<pid>/stat` prefix: `pid (comm) state ppid pgrp ...`.
 #[cfg(any(target_os = "linux", target_os = "android", test))]
 fn parse_stat(stat: &[u8]) -> Option<(u8, i32)> {
+    let (state, pgrp, _) = stat_fields(stat)?;
+    Some((state, pgrp))
+}
+
+/// The comm may hold spaces and `)`, so the fields start after the LAST `)`.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn stat_fields(stat: &[u8]) -> Option<(u8, i32, std::str::SplitAsciiWhitespace<'_>)> {
     let close = stat.iter().rposition(|&b| b == b')')?;
     let rest = std::str::from_utf8(&stat[close + 1..]).ok()?;
     let mut fields = rest.split_ascii_whitespace();
@@ -216,7 +310,7 @@ fn parse_stat(stat: &[u8]) -> Option<(u8, i32)> {
     };
     let _ppid = fields.next()?;
     let pgrp = fields.next()?.parse::<i32>().ok()?;
-    Some((*state, pgrp))
+    Some((*state, pgrp, fields))
 }
 
 #[cfg(test)]
@@ -241,6 +335,25 @@ mod tests {
         for t in 0..tasks {
             std::fs::create_dir_all(dir.join("task").join((pid + t).to_string())).unwrap();
         }
+    }
+
+    fn proc_members_all_exited(root: &Path, pgid: i32) -> Option<bool> {
+        proc_members_in_state(root, pgid, MemberCheck::Exited)
+    }
+
+    #[test]
+    fn proc_leader_exit_requires_the_flag_and_a_live_leader() {
+        let root = fake_proc("leader-exit");
+        add(&root, 100, "100 (a b) c)) R 1 100 99 0 -1 4194308", 1);
+        add(&root, 101, "101 (sh) Z 1 101 99 0 -1 4", 1);
+        add(&root, 102, "102 (sh) S 1 102 99 0 4 4194304", 1);
+        add(&root, 103, "103 (sh) R 1 100 99 0 -1 4", 1);
+        std::fs::create_dir_all(root.join("104/stat")).unwrap();
+        assert!(proc_leader_is_exiting(&root, 100));
+        for pgid in 101..=105 {
+            assert!(!proc_leader_is_exiting(&root, pgid), "{pgid}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -299,6 +412,49 @@ mod tests {
         add(&root, 102, "102 (sleep) S 101 100 100 0", 1);
         assert_eq!(proc_members_all_exited(&root, 100), Some(false));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Stopped members count only for the stopped check, never as exited.
+    #[test]
+    fn proc_scan_distinguishes_stopped_from_running_members() {
+        let root = fake_proc("stopped");
+        add(&root, 100, "100 (sh) T 1 100 100 0", 1);
+        add(&root, 101, "101 (sleep) t 100 100 100 0", 1);
+        assert_eq!(
+            proc_members_in_state(&root, 100, MemberCheck::Stopped),
+            Some(true)
+        );
+        assert_eq!(proc_members_all_exited(&root, 100), Some(false));
+        add(&root, 102, "102 (run) S 100 100 100 0", 1);
+        assert_eq!(
+            proc_members_in_state(&root, 100, MemberCheck::Stopped),
+            Some(false)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The real member list: a group counts as stopped only once SIGSTOP has reached it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_real_group_is_seen_stopped_and_running() {
+        use std::os::unix::process::CommandExt as _;
+        let mut child = std::process::Command::new("sleep")
+            .arg("1000")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = child.id() as i32;
+        let before = all_members_stopped(pgid);
+        // SAFETY: the group is this test's own child, not reaped yet.
+        unsafe { libc::kill(-pgid, libc::SIGSTOP) };
+        let stopped = (0..500).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            all_members_stopped(pgid) == Some(true)
+        });
+        // SAFETY: as above.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        child.wait().unwrap();
+        assert_eq!((before, stopped), (Some(false), true));
     }
 
     /// An unparsable entry makes the list unknown. Every other member is a zombie, so the

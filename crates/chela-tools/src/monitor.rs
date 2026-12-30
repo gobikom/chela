@@ -744,7 +744,8 @@ const SIGTERM: i32 = 15;
 #[cfg(unix)]
 fn kill_group(pgid: i32, sig: libc::c_int) {
     if pgid > 0 {
-        unsafe { libc::kill(-pgid, sig) };
+        // Shared group stop (chela#711): SIGTERM freezes the group before it.
+        chela_policy::process_registry::signal(pgid, sig);
     }
 }
 
@@ -1087,9 +1088,8 @@ impl MonitorSupervisor {
     }
 
     /// Stop a monitor: SIGTERM → grace → SIGKILL the entire group, bounded EOF
-    /// drain, then return the final redacted result. Blocking and bounded by
-    /// grace (≤5s) + drain (≤2s) + joins. The monitor leaves `active` and enters
-    /// the finished list.
+    /// drain, then return the final redacted result. Blocking: stop polling (up to 50 ms
+    /// per signal), grace (≤5s), drain (≤2s), then joins. Moves the monitor to the finished list.
     pub fn stop(&mut self, monitor_id: &str) -> Result<FinishedResult, String> {
         let shared = Arc::clone(&self.shared);
         let mut inner = self.shared.inner.lock().unwrap_or_else(poisoned);
@@ -1104,7 +1104,8 @@ impl MonitorSupervisor {
         // SIGTERM now; the inline grace path below handles grace + SIGKILL + drain.
         kill_group(handle.pgid, SIGTERM);
         // (Registry lock still held ONLY for the tombstone-race re-insert below;
-        // every wait happens after `drop(inner)` in the success path.)
+        // every longer wait happens after `drop(inner)` in the success path. SIGTERM itself
+        // may take up to 50 ms, for a member that cannot stop at once.)
         let child = handle.child.take();
         let stdout = handle.stdout.take();
         let stderr = handle.stderr.take();
@@ -1172,7 +1173,7 @@ impl Drop for MonitorSupervisor {
     fn drop(&mut self) {
         // 1. Closed rejects new starts and tells grace workers to skip waiting.
         self.shared.closed.store(true, Ordering::SeqCst);
-        // 2. SIGKILL ALL active groups immediately (Running + Terminating + tombstones).
+        // 2. SIGKILL all active groups in order (up to 50 ms of stop polling each).
         {
             let inner = self.shared.inner.lock().unwrap_or_else(poisoned);
             for handle in inner.active.values() {
@@ -1672,7 +1673,8 @@ fn reaper_loop(shared: Arc<SupervisorShared>, grace: Duration) {
                 .map(|(id, _)| id.clone())
                 .collect()
         };
-        // SIGTERM all expired groups under lock (signal only, no wait).
+        // SIGTERM all expired groups under lock (no wait for them to end; each signal may take
+        // up to 50 ms, for a member that cannot stop at once).
         {
             let inner = shared.inner.lock().unwrap_or_else(poisoned);
             for id in &expired {
@@ -2446,6 +2448,80 @@ mod tests_lifecycle {
             .start(&start_input("sleep 30", 30), None)
             .expect_err("capacity");
         assert!(err.contains("capacity"), "{err}");
+    }
+
+    /// chela#711: a teardown must never let the step after the running one start. The
+    /// first step is ended by SIGTERM, never by itself; 60 runs in parallel batches, with
+    /// no marker allowed to appear.
+    #[cfg(unix)]
+    #[test]
+    fn stop_never_lets_the_next_step_of_a_command_start() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const RUNS: usize = 60;
+        const WORKERS: usize = 12;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hits = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for worker in 0..WORKERS {
+                let (dir, hits) = (dir.path(), &hits);
+                scope.spawn(move || {
+                    let mut sup = MonitorSupervisor::new();
+                    for k in (worker..RUNS).step_by(WORKERS) {
+                        let marker = dir.join(format!("next-{k}"));
+                        let ready = dir.join(format!("ready-{k}"));
+                        let command = format!(
+                            "touch '{}'; sleep 1000; touch '{}'",
+                            ready.display(),
+                            marker.display()
+                        );
+                        let id = sup.start(&start_input(&command, 60), None).expect("start");
+                        // Let the shell reach its long step before the teardown.
+                        for _ in 0..1500 {
+                            if ready.exists() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        assert!(ready.exists(), "the shell did not start");
+                        std::thread::sleep(Duration::from_millis(20));
+                        let _ = sup.stop(&id).expect("stop");
+                        if marker.exists() {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+        let hits = hits.load(Ordering::SeqCst);
+        assert_eq!(hits, 0, "the step after sleep ran in {hits}/{RUNS} runs");
+    }
+
+    /// chela#711: the freeze before SIGTERM must still let a TERM trap clean up.
+    #[cfg(unix)]
+    #[test]
+    fn stop_still_runs_a_term_trap_before_the_shell_dies() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cleaned = dir.path().join("cleaned");
+        let next = dir.path().join("next");
+        let ready = dir.path().join("ready");
+        let command = format!(
+            "trap \"touch '{}'; exit\" TERM; touch '{}'; sleep 1000; touch '{}'",
+            cleaned.display(),
+            ready.display(),
+            next.display()
+        );
+        let mut sup = MonitorSupervisor::new();
+        let id = sup.start(&start_input(&command, 60), None).expect("start");
+        for _ in 0..1500 {
+            if ready.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ready.exists(), "the shell did not set its trap");
+        let _ = sup.stop(&id).expect("stop");
+        assert!(cleaned.exists(), "the TERM trap did not run");
+        assert!(!next.exists(), "the step after the trapped sleep ran");
     }
 }
 
