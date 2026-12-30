@@ -2113,6 +2113,8 @@ impl AgentSession {
                         // R13: a usage-less delta, or one leaving no input side reported, is
                         // not final: a later frame still has its say.
                         if let Some(delta) = v.pointer("/event/usage").filter(|_| is_delta) {
+                            // Its counts are cumulative: a later delta replaces an earlier one.
+                            call.final_usage = false;
                             call.take_reading(Some(delta), true, true);
                             let usage = call.usage.filter(|u| occupancy_of(*u) > 0);
                             latest_turn_usage = usage.or(latest_turn_usage);
@@ -2304,7 +2306,9 @@ impl AgentSession {
         // R15: a clean EOF after only `<synthetic>` frames is a rejection, as with a non-zero
         // exit or an `is_error` result: an error, so the turn counts no call.
         // R16: it names the synthetic message, an auth one an auth failure (as `is_error`).
-        if !saw_result && self.turn_rejected && !self.turn_model_output {
+        // chela#747: a call that only started gave no answer either (it stays counted).
+        let unanswered = self.turn_calls.iter().all(|call| call.started_only);
+        if !saw_result && self.turn_rejected && (!self.turn_model_output || unanswered) {
             let what = synthetic_text.describe();
             let full_msg = format!(
                 "agent_sdk: claude rejected the turn ({what}) and exited without a result event"

@@ -1,4 +1,5 @@
-# Final output count of agent-model calls (chela#747): one more argument at spawn.
+# Final output count of agent-model calls (chela#747): one more argument at spawn, the last
+# count wins, and a call that only started is no answer.
 # Production delta against dcb8eb2d, measured with scripts/loc-count.py (tests excluded).
 [budgets]
-chela-providers = 3
+chela-providers = 7
