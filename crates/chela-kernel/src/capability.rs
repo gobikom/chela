@@ -59,6 +59,15 @@ pub const PARENT_SESSION_ENV: &str = "CHELA_PARENT_SESSION_ID";
 /// Set to `1` on every rendered launch, last, so no caller sets or clears it: the child knows
 /// it is a subagent and takes its `--trusted-path` roots only in canonical form (chela main).
 pub const SUBAGENT_ENV: &str = "CHELA_SUBAGENT";
+/// chela#712: the child flag carrying the parent session's hooks fingerprint.
+pub const HOOKS_FINGERPRINT_FLAG: &str = "--hooks-fingerprint";
+/// chela#712: the child's refusal when its hooks differ from the session's.
+pub const HOOKS_CHANGED: &str = "the hooks in config.json changed since this session started, so the sub-agent was not started; restart chela to use the new hooks";
+/// chela#712: the child's refusal when an older parent did not pass a fingerprint.
+pub const HOOKS_FINGERPRINT_MISSING: &str = "the sub-agent was started without a hooks fingerprint (the parent chela is older); restart chela";
+/// chela#712: the parent's clear error when an older child rejects the flag.
+pub const HOOKS_UNSUPPORTED: &str =
+    "the sub-agent binary is older than this session and cannot check the hooks; restart chela";
 /// Render-owned: the parent's canonical default task-state root, set by `render` (removed when
 /// the parent holds none). A subagent confines to this exact string and refuses to start unless
 /// its own default root resolves to it.
@@ -597,6 +606,9 @@ pub struct Ceiling {
     /// [`Self::with_budget_uncapped`]; a [`Self::with_budget`] guard, when also present,
     /// still decides the carve normally.
     budget_uncapped: bool,
+    /// chela#712: the hooks fingerprint the parent session froze at its start; rendered as
+    /// `--hooks-fingerprint` so a child whose own hooks differ refuses to start.
+    hooks_fingerprint: Option<String>,
 }
 
 impl Ceiling {
@@ -627,7 +639,15 @@ impl Ceiling {
             tools_unrestricted: false,
             run_capped: false,
             budget_uncapped: false,
+            hooks_fingerprint: None,
         }
+    }
+
+    /// chela#712: carry the session's hooks fingerprint to every child it renders.
+    #[must_use]
+    pub fn with_hooks_fingerprint(mut self, fingerprint: String) -> Self {
+        self.hooks_fingerprint = Some(fingerprint);
+        self
     }
 
     /// The parent tools [`Self::new`] dropped because they are not one CLI token (as given),
@@ -872,6 +892,7 @@ impl Ceiling {
             ceiling_tools_unrestricted: self.tools_unrestricted,
             run_capped: self.run_capped,
             exe: self.exe.clone(),
+            hooks_fingerprint: self.hooks_fingerprint.clone(),
             budget,
         })
     }
@@ -1259,6 +1280,8 @@ pub struct Granted {
     /// [`Self::foreign_admissible_with`] refuses `run-budget`.
     run_capped: bool,
     exe: Result<PathBuf, std::io::ErrorKind>,
+    /// chela#712: the parent's hooks fingerprint, rendered as `--hooks-fingerprint` when set.
+    hooks_fingerprint: Option<String>,
     /// The task-budget outcome for this child (I2-budget, D-a; chela#139 fix round 1, A1).
     /// A carve is charged by `spawn_with` on its final `Ok` and refunded by drop on every
     /// other exit; the other outcomes only decide what `render` does with the env key.
@@ -1335,6 +1358,7 @@ impl Granted {
             || !self.tmux_flags.is_empty()
             || !self.programs.is_empty()
             || self.exe.is_err()
+            || self.hooks_fingerprint.is_some()
     }
 
     /// The dimensions of this grant that need enforcement (chela#43 P4-a, X4). Full
@@ -1425,6 +1449,9 @@ impl Granted {
         }
         if self.mailbox.is_some() {
             return Err("mailbox");
+        }
+        if self.hooks_fingerprint.is_some() {
+            return Err("hooks");
         }
         if self.exe.is_err() {
             return Err("exe");
@@ -1525,6 +1552,9 @@ impl Granted {
                 .collect::<Vec<_>>()
                 .join(",");
             argv.extend(["--approval-parent-tools".to_owned(), set]);
+        }
+        if let Some(fingerprint) = self.hooks_fingerprint {
+            argv.extend([HOOKS_FINGERPRINT_FLAG.to_owned(), fingerprint]);
         }
         let (mut env_set, mut env_remove) = match self.mailbox {
             Some(c) => (
@@ -2781,6 +2811,34 @@ mod tests {
     }
 
     #[test]
+    fn hooks_fingerprint_is_rendered_only_when_the_ceiling_holds_one() {
+        let plain = argv(parent(), &req(json!({"tools": ["bash"]})));
+        assert!(!plain.iter().any(|a| a == "--hooks-fingerprint"));
+        let ceiling = Ceiling::new(parent(), norm).with_hooks_fingerprint("abc123".into());
+        let a = ceiling
+            .admit(&Request::default())
+            .unwrap()
+            .render()
+            .argv()
+            .to_vec();
+        assert_eq!(a[a.len() - 2..], strs(&["--hooks-fingerprint", "abc123"]));
+        // Attended and not, the fingerprint is rendered.
+        let mut p = parent();
+        p.attended = true;
+        let ceiling = Ceiling::new(p, norm).with_hooks_fingerprint("abc123".into());
+        let a = ceiling
+            .admit(&Request::default())
+            .unwrap()
+            .render()
+            .argv()
+            .to_vec();
+        assert_eq!(a[a.len() - 2..], strs(&["--hooks-fingerprint", "abc123"]));
+        assert!(a
+            .windows(2)
+            .any(|w| w == ["--approval-parent-tools", "bash"]));
+    }
+
+    #[test]
     fn admit_c12_c13_c29_unmodelled_fields_fail_closed() {
         for key in ["env", "attended", "mailbox", "channel", "task_state_root"] {
             let v = json!({ key: 1 });
@@ -3185,7 +3243,7 @@ mod tests {
     /// Every flag `render` can emit: its own seven, plus the `SandboxGh::flags()` /
     /// `SandboxTmux::flags()` outputs (config.rs) that arrive as the opaque `gh_flags` /
     /// `tmux_flags`.
-    const RENDER_FLAGS: [&str; 10] = [
+    const RENDER_FLAGS: [&str; 11] = [
         "--tools",
         "--trusted-path",
         "--sandbox",
@@ -3193,6 +3251,7 @@ mod tests {
         "--profile",
         "--auth",
         "--approval-parent-tools",
+        "--hooks-fingerprint",
         "--no-gh",
         "--gh-token-file",
         "--allow-tmux",

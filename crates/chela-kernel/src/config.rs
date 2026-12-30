@@ -2341,6 +2341,41 @@ fn non_empty_env(key: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// chela#712: sort object keys at every depth, ignoring empty lists of hook kinds.
+fn canonical_hooks(value: &Value, top_level: bool) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = serde_json::Map::new();
+            for key in keys {
+                let value = &map[key];
+                if top_level && matches!(value, Value::Array(items) if items.is_empty()) {
+                    continue;
+                }
+                out.insert(key.clone(), canonical_hooks(value, false));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => {
+            Value::Array(items.iter().map(|v| canonical_hooks(v, false)).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// chela#712: sha256 (lowercase hex) of the hooks section in canonical form. A sub-agent
+/// compares this with the session's fingerprint and refuses to start when they differ.
+#[must_use]
+pub fn hooks_fingerprint(hooks: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let empty = Value::Object(serde_json::Map::new());
+    let value = if hooks.is_null() { &empty } else { hooks };
+    let canonical = canonical_hooks(value, true);
+    let bytes = serde_json::to_vec(&canonical).expect("a JSON value serializes");
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 #[cfg(test)]
 mod tests {
     /// chela#218 B8: `SandboxPreset::ALL` lists every variant and round-trips through FromStr.
@@ -5348,5 +5383,54 @@ mod tests {
             let err = config.apply_env().expect_err("must reject invalid bool");
             assert!(err.to_string().contains("refusing to guess"));
         });
+    }
+
+    #[test]
+    fn hooks_fingerprint_keeps_nested_empty_arrays() {
+        use super::hooks_fingerprint;
+        use serde_json::json;
+
+        let absent = json!({"PreToolUse": [{"tool": "bash"}]});
+        let empty = json!({"PreToolUse": [{"tool": "bash", "command": []}]});
+        let reordered = json!({"PostToolUse": [], "PreToolUse": [{"command": [], "tool": "bash"}]});
+        assert_ne!(hooks_fingerprint(&absent), hooks_fingerprint(&empty));
+        assert_eq!(hooks_fingerprint(&empty), hooks_fingerprint(&reordered));
+    }
+
+    #[test]
+    fn hooks_fingerprint_is_canonical_and_detects_changes() {
+        use super::hooks_fingerprint;
+        let null = serde_json::Value::Null;
+        // No hooks and an empty section are the same.
+        assert_eq!(hooks_fingerprint(&null), hooks_fingerprint(&json!({})));
+        assert_eq!(
+            hooks_fingerprint(&null),
+            hooks_fingerprint(&json!({"PreToolUse": []}))
+        );
+        assert_eq!(hooks_fingerprint(&null).len(), 64);
+        // Key order at every depth does not matter.
+        let a = json!({
+            "PreToolUse": [{"tool": "bash", "command": ["/bin/true"], "timeout_secs": 5}],
+            "PostToolUse": []
+        });
+        let reordered = json!({
+            "PostToolUse": [],
+            "PreToolUse": [{"timeout_secs": 5, "command": ["/bin/true"], "tool": "bash"}]
+        });
+        assert_eq!(hooks_fingerprint(&a), hooks_fingerprint(&reordered));
+        // Removed, added and edited hooks all differ.
+        let removed = json!({"PostToolUse": []});
+        let added = json!({
+            "PreToolUse": [{"tool": "bash", "command": ["/bin/true"], "timeout_secs": 5}],
+            "PostToolUse": [],
+            "PreCompact": [{"matcher": "auto", "command": ["/bin/true"]}]
+        });
+        let edited = json!({
+            "PreToolUse": [{"tool": "bash", "command": ["/bin/false"], "timeout_secs": 5}],
+            "PostToolUse": []
+        });
+        for changed in [&removed, &added, &edited] {
+            assert_ne!(hooks_fingerprint(&a), hooks_fingerprint(changed));
+        }
     }
 }
