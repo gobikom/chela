@@ -66,7 +66,8 @@ pub fn confinement_override(doc: &Value, is_result: bool) -> bool {
 
 pub fn quiet_count(name: &str, result: &Value, doc: &Value, diff: bool) -> Option<usize> {
     if result["is_error"].as_bool() != Some(false)
-        || result["output"].is_null()
+        // The kernel cuts long output in the middle, which leaves no JSON object.
+        || !doc.is_object()
         || doc["truncated"] == true
         || (!result["status"].is_null() && result["status"]["code"] != "ok")
         || diff
@@ -224,6 +225,26 @@ mod tests {
                 quiet_count(name, &json!({"is_error":false,"output":doc}), &doc, false),
                 None,
                 "{name}: {doc}"
+            );
+        }
+    }
+
+    #[test]
+    fn output_that_is_no_json_object_is_not_quiet() {
+        let cut = "{\"type\":\"text\",\"file\":{\"content\":\"a\n\n[chela: tool output truncated — 5 of 9 chars dropped from the middle]\n\nb\"}}";
+        assert!(serde_json::from_str::<Value>(cut).is_err());
+        for name in [
+            "read_file",
+            "read_files",
+            "grep_search",
+            "glob_search",
+            "bash",
+        ] {
+            let result = json!({"is_error":false,"output":cut});
+            assert_eq!(
+                quiet_count(name, &result, &Value::Null, false),
+                None,
+                "{name}"
             );
         }
     }

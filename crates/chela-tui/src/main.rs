@@ -5395,7 +5395,14 @@ mod queue_tests {
         on_line(app, &event.to_string(), 80);
     }
 
+    /// The grouped tools answer with a JSON object, so plain text is wrapped in one.
     fn tool_output(app: &mut App, id: &str, output: &str, is_error: bool) {
+        let plain = !is_error && serde_json::from_str::<serde_json::Value>(output).is_err();
+        let output = if plain {
+            serde_json::json!({"content":output}).to_string()
+        } else {
+            output.to_string()
+        };
         let event = serde_json::json!({"type":"tool_result", "id":id, "output":output, "is_error":is_error});
         on_line(app, &event.to_string(), 80);
     }
@@ -5703,9 +5710,9 @@ mod queue_tests {
                 open_output(&mut app),
                 [
                     "● read_file a.rs",
-                    "    first",
+                    r#"    {"content":"first"}"#,
                     "● grep_search needle",
-                    "    second"
+                    r#"    {"content":"second"}"#
                 ]
             );
         }
@@ -6068,15 +6075,14 @@ mod queue_tests {
             let mut app = grouped_app();
             let output = format!("{body}\n").repeat(9);
             for _ in 0..40 {
-                tool_call(&mut app, "r", "read_file", serde_json::json!({"path":"a"}));
-                tool_output(&mut app, "r", &output, false);
+                quiet_bash(&mut app, "a", &output);
             }
             on_line(&mut app, r#"{"type":"message","text":"Done"}"#, 80);
-            assert_eq!(pending_text(&app)[0], "Read 40 files");
+            assert_eq!(pending_text(&app)[0], "Ran 40 shell commands");
             let rows = open_output(&mut app);
             assert!((2..=200).contains(&rows.len()));
             assert!(rows.iter().map(String::len).sum::<usize>() <= 64 * 1024);
-            let calls: Vec<_> = rows.split(|row| row == "● read_file a").skip(1).collect();
+            let calls: Vec<_> = rows.split(|row| row == "● bash a").skip(1).collect();
             assert_eq!(calls.len(), 40);
             let mut shown = 0;
             for call in calls {
@@ -6092,7 +6098,11 @@ mod queue_tests {
             assert!(open_output(&mut app).is_empty());
             quiet_read(&mut app);
             tool_call(&mut app, "e", "edit_file", serde_json::json!({"path":"a"}));
-            tool_output(&mut app, "e", "+new\n-old", false);
+            on_line(
+                &mut app,
+                r#"{"type":"tool_result","id":"e","output":"+new\n-old","is_error":false}"#,
+                80,
+            );
             assert_eq!(open_output(&mut app), ["+new", "-old"]);
         }
     }
@@ -6104,7 +6114,11 @@ mod queue_tests {
         quiet_read(&mut app);
         assert_eq!(
             open_output(&mut app),
-            ["Read 1 file", "● read_file a.rs", "    contents"]
+            [
+                "Read 1 file",
+                "● read_file a.rs",
+                r#"    {"content":"contents"}"#
+            ]
         );
         assert!(open_output(&mut app).is_empty());
     }
@@ -6168,7 +6182,7 @@ mod queue_tests {
             pending_text(&app),
             [
                 "● read_file a.rs",
-                "  ⎿  contents",
+                r#"  ⎿  {"content":"contents"}"#,
                 "∴ thinking …",
                 "● bash pwd",
                 "  ⎿  here  (+1 lines · ctrl+o)"
