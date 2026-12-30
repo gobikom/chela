@@ -195,7 +195,7 @@ fn notice(app: &mut App, text: &str) {
     app.last_notice = Some(text.to_string());
     app.push_row(vec![Span::styled(
         format!("  ↳ {text}"),
-        events::fg(Color::Yellow),
+        events::notice_style(events::fg(Color::Yellow)),
     )]);
 }
 
@@ -1121,7 +1121,7 @@ fn exit_error(result: std::io::Result<()>, died: Option<String>) -> std::io::Res
 fn apply_msg(app: &mut App, msg: Msg, width: u16) {
     match msg {
         Msg::Line(l) => on_line(app, &l, width),
-        Msg::Note(n) => app.push_row(vec![Span::styled(n, events::dim())]),
+        Msg::Note(n) => app.push_row(vec![Span::styled(n, events::notice_style(events::dim()))]),
         Msg::ApprovalRefused(why) if !app.quit => app.unwire = Some(why),
         Msg::ApprovalRefused(why) => on_closed(app, why),
         Msg::Closed(n) => on_closed(app, n),
@@ -1554,6 +1554,9 @@ fn transcript_rows(
         .into_iter()
         .flat_map(|l| {
             let opened = l.first() == Some(&mark);
+            let notice = l
+                .first()
+                .is_some_and(|s| s.style.sub_modifier.contains(Modifier::UNDERLINED));
             let bar = opened.then(|| opened_bar(width)).flatten();
             let room = width.saturating_sub(bar.as_ref().map_or(0, |b| cells(&b.content) as u16));
             let l: Vec<Span<'static>> = l
@@ -1561,12 +1564,20 @@ fn transcript_rows(
                 .skip(usize::from(opened))
                 .map(|s| {
                     let text = thai_words::paint_safe(&s.content);
-                    Span::styled(thai::display(&text).into_owned(), s.style)
+                    let mut style = s.style;
+                    // The wrapping flag is not a terminal style.
+                    style.sub_modifier.remove(Modifier::UNDERLINED);
+                    Span::styled(thai::display(&text).into_owned(), style)
                 })
                 .collect();
-            wrap::wrap(&l, room)
+            let wrap = if notice {
+                wrap::wrap_notice
+            } else {
+                wrap::wrap
+            };
+            wrap(&l, room)
                 .into_iter()
-                .flat_map(|row| events::fence_row(row, room))
+                .flat_map(|row| events::fence_row(row, room, wrap))
                 .map(|row| match &bar {
                     Some(bar) => Line::from(
                         std::iter::once(bar.clone())
@@ -1609,7 +1620,7 @@ fn flush<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B:
             line.set_line(0, 0, &rows[0], width);
             let screen = terminal.backend_mut();
             let scroll = |screen: &mut B| {
-                screen.set_cursor_position((0, height - 1))?;
+                screen.set_cursor_position((0, height.saturating_sub(1)))?;
                 screen.append_lines(1)
             };
             if area.y == 1 {
@@ -1741,6 +1752,7 @@ fn on_edit_key(k: KeyEvent, app: &mut App, card: bool) {
     let width = draft_width(app.width);
     let plain = k.modifiers.is_empty();
     match k.code {
+        KeyCode::Tab if plain && !card => app.input.insert("\t"),
         KeyCode::Char(_) => key_text(&k).iter().for_each(|c| app.input.insert(c)),
         KeyCode::Backspace => app.input.backspace(),
         KeyCode::Delete if plain => app.input.delete(),
@@ -1932,7 +1944,11 @@ fn on_card_key(
         }
     }
     if editing {
-        if matches!(k.code, KeyCode::Esc | KeyCode::Char(_) | KeyCode::Backspace)
+        if k.code == KeyCode::Backspace && !k.modifiers.difference(KeyModifiers::SHIFT).is_empty() {
+            return Ok(());
+        }
+        if matches!(k.code, KeyCode::Esc | KeyCode::Backspace)
+            || key_text(&k).is_some()
             || k.code == KeyCode::Delete && k.modifiers.is_empty()
         {
             // A changed edit, or leaving it, is a new act: its refusal shows again.
@@ -2566,20 +2582,30 @@ fn draw(f: &mut Frame, app: &mut App) {
         strip_line.push(Span::styled(cost, dim));
     }
     strip_line.push(Span::styled(format!(" · events {}", app.live.events), dim));
-    // #609: what the running tool printed last. At the end, so a narrow terminal cuts only it.
-    if app.live.tool.is_some() && !app.live.progress.is_empty() {
-        let text = thai::display(&app.live.progress);
-        let last = format!("   {} {text}", events::glyph("⎿", "L"));
-        strip_line.push(Span::styled(last, dim));
-    }
     // Events and progress give way first, then shorten the command to fit.
+    let progress = (app.live.tool.is_some() && !app.live.progress.is_empty()).then(|| {
+        let text = thai::display(&app.live.progress);
+        (format!("   {} ", events::glyph("⎿", "L")), text)
+    });
     if app.live.tool.is_some() && !app.live.tool_summary.is_empty() {
         let used: usize = strip_line.iter().map(|span| cells(&span.content)).sum();
+        let used = used
+            + progress
+                .as_ref()
+                .map_or(0, |(mark, text)| cells(mark) + cells(text));
         let room = width.saturating_sub(used + 3);
         let spare = width.saturating_sub(figures_width + 3);
         let short = take_strip_summary(&app.live.tool_summary, room.max(spare.min(12)));
         if !short.is_empty() {
             strip_line.insert(3, Span::styled(format!(" · {short}"), dim));
+        }
+    }
+    if let Some((mark, text)) = progress {
+        let used: usize = strip_line.iter().map(|span| cells(&span.content)).sum();
+        let room = width.saturating_sub(used + cells(&mark));
+        let text = wrap::word_prefix(&text, room);
+        if !text.is_empty() {
+            strip_line.push(Span::styled(format!("{mark}{text}"), dim));
         }
     }
     f.render_widget(Paragraph::new(Line::from(strip_line)), strip);
@@ -2709,10 +2735,15 @@ fn draw(f: &mut Frame, app: &mut App) {
         .take(count)
         // A cluster wider than the entire interior cannot be shown whole.
         .map(|l| {
-            if cells(l) <= usize::from(inner.width) {
-                Line::raw(thai::display(l))
-            } else {
+            let width = usize::from(inner.width);
+            let expanded = wrap::expand_tabs(l, width);
+            if cells(&expanded) > width {
                 Line::default()
+            } else {
+                Line::raw(match expanded {
+                    std::borrow::Cow::Borrowed(text) => thai::display(text),
+                    std::borrow::Cow::Owned(text) => thai::display(&text).into_owned().into(),
+                })
             }
         })
         .collect();
@@ -3377,6 +3408,69 @@ mod input_box_tests {
     }
 
     #[test]
+    fn display_715_typed_tab_is_sent_as_a_tab() {
+        let mut app = queue_tests::new_app(false);
+        let mut out = Vec::new();
+        app.input.set("a");
+        key(&mut app, KeyCode::Tab, None);
+        key(&mut app, KeyCode::Char('b'), None);
+        key(&mut app, KeyCode::Enter, Some(&mut out));
+        assert_eq!(out, b"a\tb\n");
+    }
+
+    #[test]
+    fn display_715_pasted_tab_wraps_and_moves_by_display_columns() {
+        let mut app = queue_tests::new_app(false);
+        app.width = 7;
+        on_paste(&mut app, "a\tbcd");
+        key(&mut app, KeyCode::Up, None);
+        assert_eq!((app.input.wrapped(5).1, app.input.wrapped(5).2), (0, 1));
+        key(&mut app, KeyCode::Down, None);
+        assert_eq!((app.input.wrapped(5).1, app.input.wrapped(5).2), (1, 2));
+        let mut terminal = Terminal::new(TestBackend::new(7, VIEWPORT_ROWS)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let screen = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(Cell::symbol)
+            .collect::<String>();
+        assert!(screen.contains("a   b"), "{screen}");
+        assert_eq!(app.input.text(), "a\tbcd");
+    }
+
+    #[test]
+    fn display_715_approval_chords_do_not_reset_a_refusal() {
+        let mut app = approval_card_tests::app_with_pending("ls");
+        app.live.pending_approval.as_mut().unwrap().editing = true;
+        app.input.set("ls");
+        app.last_notice = Some("refused".into());
+        for modifier in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            for code in [KeyCode::Char('x'), KeyCode::Backspace] {
+                on_key(KeyEvent::new(code, modifier), &mut app, None).unwrap();
+                assert_eq!(app.last_notice.as_deref(), Some("refused"));
+                assert_eq!(app.input.text(), "ls");
+            }
+        }
+        key(&mut app, KeyCode::Backspace, None);
+        assert_eq!(app.input.text(), "l");
+        assert!(app.last_notice.is_none());
+        let shifted = KeyEvent::new(KeyCode::Backspace, KeyModifiers::SHIFT);
+        on_key(shifted, &mut app, None).unwrap();
+        assert!(app.input.is_empty());
+        app.input.set("l");
+        app.live.pending_approval = None;
+        on_key(
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT),
+            &mut app,
+            None,
+        )
+        .unwrap();
+        assert!(app.input.is_empty());
+    }
+
+    #[test]
     fn delete_removes_the_same_clusters_as_right() {
         let mut app = queue_tests::new_app(true);
         for width in [6, 80] {
@@ -3425,13 +3519,13 @@ mod input_box_tests {
         app.input.home();
         app.input.left();
         app.input.left();
-        for (width, home) in [(6, 3), (80, 0)] {
+        for (width, home, end) in [(6, 3, 6), (80, 0, 7)] {
             let mut terminal = Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
             terminal.draw(|f| draw(f, &mut app)).unwrap();
             key(&mut app, KeyCode::Home, None);
             assert_eq!(app.input.view().2, home);
             key(&mut app, KeyCode::End, None);
-            assert_eq!(app.input.view().2, 7);
+            assert_eq!(app.input.view().2, end);
         }
         app.width = 6;
         app.input.home();
@@ -3791,6 +3885,122 @@ mod approval_card_tests {
 
     fn rendered_text(app: &mut App) -> String {
         rendered_text_at(app, 60, VIEWPORT_ROWS)
+    }
+
+    #[test]
+    fn display_715_notices_wrap_at_spaces_and_keep_thai_whole() {
+        let _g = events::display_test_lock();
+        for ascii in [false, true] {
+            events::set_ascii(ascii);
+            let mut app = queue_tests::new_app(false);
+            notice(&mut app, &format!("{} wrapme next", "a".repeat(32)));
+            notice(&mut app, &"น้ำ".repeat(30));
+            let rows = transcript_rows(app.pending, 40);
+            let text: Vec<_> = rows
+                .iter()
+                .map(|r| {
+                    r.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect();
+            assert_eq!(text[1], "wrapme next", "{text:?}");
+            assert!(text.iter().all(|r| !r.starts_with('า')), "{text:?}");
+        }
+        events::set_ascii(false);
+    }
+
+    #[test]
+    fn display_715_notice_rows_keep_enden_whole_at_40_columns() {
+        let _g = events::display_test_lock();
+        let tail = "firefly marigold dragonfly ENDEN";
+        events::set_ascii(false);
+        let mut app = queue_tests::new_app(false);
+        for (code, fatal, lead) in [
+            ("provider_warning", false, "a ".repeat(10)),
+            ("provider_error", true, "a ".repeat(11)),
+        ] {
+            on_line(
+                &mut app,
+                &serde_json::json!({
+                    "type": "error", "code": code, "fatal": fatal,
+                    "message": format!("{lead}moonbeam {tail}")
+                })
+                .to_string(),
+                40,
+            );
+        }
+        on_line(
+            &mut app,
+            &format!(r#"{{"type":"turn_retry","attempt":1,"max":2,"reason":"{tail}"}}"#),
+            40,
+        );
+        app.queue
+            .sent(&format!("{}moonbeam {tail}", "a ".repeat(12)));
+        app.pending.extend(app.queue.closed("quit", false));
+        for logical in app.pending {
+            let rows = transcript_rows([logical], 40);
+            assert!(
+                rows.iter().any(|r| r.to_string().contains("ENDEN")),
+                "{rows:?}"
+            );
+            assert!(rows
+                .iter()
+                .flat_map(|r| &r.spans)
+                .all(|s| !s.style.sub_modifier.contains(Modifier::UNDERLINED)));
+        }
+    }
+
+    #[test]
+    fn display_715_fenced_notice_keeps_the_word_whole() {
+        let _g = events::display_test_lock();
+        events::set_ascii(false);
+        let row = Span::styled("▍ ENDEN", events::notice_style(events::dim()));
+        let rows = transcript_rows([vec![row]], 7);
+        assert_eq!(
+            rows.iter().map(Line::to_string).collect::<Vec<_>>(),
+            ["\\▍ ", "ENDEN"]
+        );
+    }
+
+    #[test]
+    fn display_715_notice_paints_a_combining_mark_on_a_space() {
+        assert_eq!(
+            wrap::word_prefix("uvwxy \u{301}letters", 6),
+            "uvwxy \u{301}"
+        );
+        let rows = wrap::wrap_notice(&[Span::raw("uvwxy \u{301}letters")], 7);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 7, rows.len() as u16));
+        for (y, line) in rows.iter().enumerate() {
+            buffer.set_line(0, y as u16, line, 7);
+        }
+        assert!(buffer
+            .content
+            .iter()
+            .any(|cell| cell.symbol() == " \u{301}"));
+    }
+
+    #[test]
+    fn display_715_progress_does_not_cut_a_fitting_word() {
+        let _g = events::display_test_lock();
+        let mut app = app_with_pending("x");
+        app.live.pending_approval = None;
+        app.live.tool = Some(("bash".into(), Instant::now()));
+        for ascii in [false, true] {
+            events::set_ascii(ascii);
+            app.live.progress = "ok".into();
+            let wide = rendered_text_at(&mut app, 80, VIEWPORT_ROWS);
+            let end = wide[..wide.find("ok").unwrap() + 2].chars().count() % 80;
+            app.live.progress = "ok pineapple".into();
+            let narrow = rendered_text_at(&mut app, (end + 4) as u16, VIEWPORT_ROWS);
+            assert!(narrow.contains("ok"), "{narrow}");
+            assert!(!narrow.contains("pin"), "{narrow}");
+            app.live.progress = "น้ำ".repeat(60);
+            let narrow = rendered_text_at(&mut app, (end + 3) as u16, VIEWPORT_ROWS);
+            assert!(narrow.contains(&thai::display("น้ำ").repeat(2)), "{narrow}");
+        }
+        events::set_ascii(false);
     }
 
     /// #609: the strip shows what the running tool printed last, after its own figures, and
@@ -6822,7 +7032,7 @@ mod queue_tests {
                     vec![Span::styled("", tag), Span::raw(fake.clone())],
                     vec![Span::raw(fake.clone()), Span::styled("x", tag)],
                 ] {
-                    let fenced = events::fence_row(Line::from(row), width);
+                    let fenced = events::fence_row(Line::from(row), width, wrap::wrap);
                     let first = fenced[0].spans.iter().find(|s| !s.content.is_empty());
                     assert!(first.is_some_and(|s| s.content.starts_with('\\')));
                 }
@@ -7796,6 +8006,26 @@ mod queue_tests {
     }
 
     #[test]
+    fn display_715_waiting_steer_gets_a_row_at_exit() {
+        let mut app = new_app(true);
+        on_line(
+            &mut app,
+            r#"{"type":"process_start","input_events":true}"#,
+            80,
+        );
+        let mut out = Vec::new();
+        send(&mut app, "/steer use rg", &mut out);
+        fact(&mut app, 1, "steer", "", 0);
+        drain(&mut app);
+        send(&mut app, "/exit", &mut out);
+        let (_tx, rx) = mpsc::channel();
+        exit_drain(&mut app, &rx, 80);
+        assert!(drain(&mut app)
+            .iter()
+            .any(|r| r.contains("steer not confirmed sent (quit): use rg")));
+    }
+
+    #[test]
     fn older_chela_steer_row_masks_before_shortening() {
         let _g = events::display_test_lock();
         let (mut app, mut w) = (new_app(false), Vec::new());
@@ -8726,13 +8956,13 @@ mod slash_tests {
             w.is_empty(),
             "the first esc closes the list, it does not cancel"
         );
-        // Tab still does not complete a closed list. Up now belongs to history.
+        // Tab inserts a tab when completion is closed. Up now belongs to history.
         key(&mut app, KeyCode::Tab, &mut w);
-        assert_eq!(app.input.text(), "/st");
+        assert_eq!(app.input.text(), "/st\t");
         key(&mut app, KeyCode::Up, &mut w);
         assert_eq!(app.input.text(), "/he");
         key(&mut app, KeyCode::Down, &mut w);
-        assert_eq!(app.input.text(), "/st");
+        assert_eq!(app.input.text(), "/st\t");
         key(&mut app, KeyCode::Esc, &mut w);
         assert_eq!(
             String::from_utf8_lossy(&w),
@@ -9225,11 +9455,11 @@ mod slash_tests {
             }
             assert_eq!(
                 app.input.text(),
-                "/co",
+                "/co\t",
                 "{w}x{h}: the hidden list takes no key"
             );
             key(&mut app, KeyCode::Enter, &mut out);
-            assert_eq!(String::from_utf8_lossy(&out), "/co\n");
+            assert_eq!(String::from_utf8_lossy(&out), "/co\t\n");
         }
         let mut app = app_with(START);
         let mut terminal = Terminal::new(TestBackend::new(20, VIEWPORT_ROWS)).unwrap();
@@ -9659,6 +9889,8 @@ mod panel_tests {
         at: (u16, u16),
         fail_query: bool,
         clears: usize,
+        queries: std::cell::Cell<usize>,
+        height: Option<u16>,
         off: Vec<String>,
     }
 
@@ -9671,6 +9903,8 @@ mod panel_tests {
                 at: (0, row),
                 fail_query: false,
                 clears: 0,
+                queries: std::cell::Cell::new(0),
+                height: None,
                 off: Vec::new(),
             }
         }
@@ -9745,6 +9979,7 @@ mod panel_tests {
             Ok(())
         }
         fn get_cursor_position(&mut self) -> std::io::Result<Position> {
+            self.queries.set(self.queries.get() + 1);
             match self.fail_query {
                 true => Err(std::io::Error::other("the terminal gave no answer")),
                 false => Ok(Position::new(self.at.0, self.at.1)),
@@ -9780,7 +10015,7 @@ mod panel_tests {
         fn size(&self) -> std::io::Result<ratatui::layout::Size> {
             Ok(ratatui::layout::Size::new(
                 self.grid[0].len() as u16,
-                self.grid.len() as u16,
+                self.height.unwrap_or(self.grid.len() as u16),
             ))
         }
         fn window_size(&mut self) -> std::io::Result<ratatui::backend::WindowSize> {
@@ -9827,6 +10062,35 @@ mod panel_tests {
             .chunks(width)
             .map(row)
             .collect()
+    }
+
+    #[test]
+    fn display_715_repaint_queries_cursor_only_once_on_resize() {
+        let mut app = app_with(START);
+        app.input.set("kept draft");
+        let mut terminal = inline(Probe::new(40, VIEWPORT_ROWS, 0));
+        repaint(&mut terminal, &mut app).unwrap();
+        for row in &mut terminal.backend_mut().grid {
+            row.push(" ".into());
+        }
+        let before = terminal.backend().queries.get();
+        repaint(&mut terminal, &mut app).unwrap();
+        assert_eq!(terminal.backend().queries.get() - before, 1);
+        assert!(terminal
+            .backend()
+            .rows()
+            .iter()
+            .any(|row| row.contains("kept draft")));
+    }
+
+    #[test]
+    fn display_715_flush_does_not_underflow_at_zero_height() {
+        let mut app = app_with(START);
+        let mut terminal = inline(Probe::new(40, VIEWPORT_ROWS, 0));
+        terminal.backend_mut().height = Some(0);
+        app.push_row(vec![Span::raw("row to flush")]);
+        flush(&mut terminal, &mut app).unwrap();
+        assert!(app.pending.is_empty());
     }
 
     /// 514-1, 514-2, 514-5: on an inline viewport with a cell above it, `repaint` leaves that

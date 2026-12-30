@@ -208,7 +208,7 @@ fn own(style: Style) -> Style {
 
 /// The closing mark's style: dim, tagged as chela-tui's own.
 fn closing_style() -> Style {
-    own(dim())
+    own(notice_style(dim()))
 }
 
 /// A row of the closing report: the mark, then `text` dim.
@@ -235,7 +235,11 @@ fn mark_like(c: char) -> bool {
 /// whatever the text and wherever it wrapped. Leading chars that some terminal may draw as
 /// nothing (anything but the approval card's allowlist: format, prepend, marks) are looked
 /// through. A `\` goes in front; a full row is wrapped one cluster earlier.
-pub fn fence_row(mut row: Line<'static>, width: u16) -> Vec<Line<'static>> {
+pub fn fence_row(
+    mut row: Line<'static>,
+    width: u16,
+    wrap: fn(&[Span<'static>], u16) -> Vec<Line<'static>>,
+) -> Vec<Line<'static>> {
     let mut chars = row.spans.iter().flat_map(|s| s.content.chars());
     let drawn = chars.find(|&c| mark_like(c) || crate::thai_words::spacing_char(c));
     let first = row.spans.iter_mut().find(|s| !s.content.is_empty());
@@ -246,11 +250,22 @@ pub fn fence_row(mut row: Line<'static>, width: u16) -> Vec<Line<'static>> {
         return vec![row];
     }
     first.content = format!("\\{}", first.content).into();
-    let mut rows = crate::wrap::wrap(&row.spans, width).into_iter();
-    let head = rows.next().unwrap_or_default();
+    let mut rows = wrap(&row.spans, width).into_iter();
+    let mut head = rows.next().unwrap_or_default();
+    if head.width() == 1 {
+        // Keep the fence with the mark even if moving the whole word would separate them.
+        rows = crate::wrap::wrap(&row.spans, width).into_iter();
+        head = rows.next().unwrap_or_default();
+    }
     // Only a 2-cell mark on a 2-cell terminal leaves no room after the `\`; no row fits there.
     let fence = head.width() > 1;
-    let rest = rows.flat_map(|r| if fence { fence_row(r, width) } else { vec![r] });
+    let rest = rows.flat_map(|r| {
+        if fence {
+            fence_row(r, width, wrap)
+        } else {
+            vec![r]
+        }
+    });
     std::iter::once(head).chain(rest).collect()
 }
 
@@ -533,6 +548,11 @@ fn short(v: &Value, key: &str) -> String {
         row.push('…');
     }
     row
+}
+
+/// Tags a notice for wrapping. The transcript removes the flag before painting.
+pub fn notice_style(style: Style) -> Style {
+    style.remove_modifier(Modifier::UNDERLINED)
 }
 
 /// #609: one notice row. Only chela-tui's own words (`label`) get the colour and the own tag;
@@ -936,7 +956,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                     "[non-json] {}",
                     crate::scrub::scrub(&sanitize(line.to_string()))
                 ),
-                fg(Color::Red),
+                notice_style(fg(Color::Red)),
             )]);
             return rows;
         }
@@ -953,20 +973,43 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
     {
         return Vec::new();
     }
-    if matches!(kind.as_str(), "tool_call" | "tool_result") || !live.tool_group.is_open() {
-        return render_event(v, kind, live, width);
-    }
-    // These events can replace the expandable output or end a session even without a row.
-    let mut before = if matches!(
+    let ungrouped =
+        matches!(kind.as_str(), "tool_call" | "tool_result") || !live.tool_group.is_open();
+    let thinking = kind == "thinking";
+    let flush_first = matches!(
         kind.as_str(),
         "user_shell_result" | "read_file_result" | "process_start" | "approval_request"
-    ) {
+    );
+    // Keep literal output and its previews on the original wrapping path.
+    let render = |live: &mut Live| {
+        let literal = matches!(
+            kind.as_str(),
+            "message"
+                | "tool_call"
+                | "tool_result"
+                | "command_reply"
+                | "approval_request"
+                | "user_shell_result"
+                | "read_file_result"
+        );
+        let mut rows = render_event(v, kind, live, width);
+        if !literal {
+            for first in rows.iter_mut().filter_map(|row| row.first_mut()) {
+                first.style = notice_style(first.style);
+            }
+        }
+        rows
+    };
+    if ungrouped {
+        return render(live);
+    }
+    // These events can replace the expandable output or end a session even without a row.
+    let mut before = if flush_first {
         live.flush_tools()
     } else {
         Vec::new()
     };
-    let thinking = kind == "thinking";
-    let rows = render_event(v, kind, live, width);
+    let rows = render(live);
     if thinking {
         return Vec::new();
     }
@@ -1851,7 +1894,7 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
                 || (code == "bash_unavailable"
                     && (live.sandbox_off || text.contains("Could not start the sandbox")));
             vec![vec![s(
-                format!("{mark} {} · {}", str_of(&v, "code"), str_of(&v, "message")),
+                format!("{mark} {code} · {text}"),
                 fg(colour),
             )]]
         }
@@ -3139,7 +3182,7 @@ mod tests {
             &mut live,
         );
         assert_eq!(plain(&end), "  ◂ agent Explore ok · 4s · $0.25");
-        assert_eq!(end[0][0].style, dim());
+        assert_eq!(end[0][0].style, notice_style(dim()));
         line(
             r#"{"type":"subagent_end","call_id":"c2","status":"ok","duration_secs":1.0}"#,
             &mut live,

@@ -6,7 +6,7 @@ use std::{collections::VecDeque, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::{cells, wrap};
+use crate::wrap;
 
 #[derive(Default)]
 pub struct Input {
@@ -155,8 +155,10 @@ impl Input {
         if self.row_end && row > 0 && rows[row - 1].end == self.cursor {
             row -= 1;
         }
-        let col = cells(&self.text[rows[row].start..self.cursor]).min(width);
-        let extra = !self.row_end && col == width && self.cursor == rows[row].end;
+        let col = wrap::input_columns(&self.text[rows[row].start..self.cursor], width);
+        let extra = (!self.row_end || self.cursor == self.text.len())
+            && col == width
+            && self.cursor == rows[row].end;
         (row, col, extra)
     }
 
@@ -182,12 +184,10 @@ impl Input {
         if !extra {
             self.cursor = if end { rows[row].end } else { rows[row].start };
             self.row_end = end && !rows[row].is_empty();
-            // There is no cursor cell between a full row and its soft wrap.
+            // A full row before another row has no cell after its last cluster.
             if self.row_end
-                && rows
-                    .get(row + 1)
-                    .is_some_and(|next| next.start == self.cursor)
-                && cells(&self.text[rows[row].clone()]) >= width
+                && row + 1 < rows.len()
+                && wrap::input_columns(&self.text[rows[row].clone()], width) == width
             {
                 self.left();
             }
@@ -210,7 +210,7 @@ impl Input {
         if let Some(range) = target.and_then(|row| rows.get(row)) {
             let (mut at, mut used) = (range.start, 0);
             for g in self.text[range.clone()].graphemes(true) {
-                used += cells(g);
+                used += wrap::input_cells(g, used, width);
                 if used > column {
                     break;
                 }
@@ -218,7 +218,10 @@ impl Input {
             }
             self.cursor = at;
             self.row_end = at == range.end && !range.is_empty();
-        } else if !up && !extra && cells(&self.text[rows[row].clone()]) >= width {
+        } else if !up
+            && !extra
+            && wrap::input_columns(&self.text[rows[row].clone()], width) == width
+        {
             // Down from the last text row can reach its cursor-only row.
             self.cursor = self.text.len();
             self.row_end = false;
@@ -339,6 +342,31 @@ mod tests {
     }
 
     #[test]
+    fn display_715_end_after_up_on_a_full_last_row() {
+        let mut i = Input::default();
+        let history = History::default();
+        i.set("abcdefgh");
+        i.vertical(4, true, &history);
+        i.row_edge(4, true);
+        assert_eq!(i.wrapped(4), (vec!["abcd", "efgh", ""], 2, 0));
+        i.vertical(4, true, &history);
+        i.vertical(4, true, &history);
+        i.row_edge(4, true);
+        assert_eq!(i.wrapped(4), (vec!["abcd", "efgh"], 0, 3));
+    }
+
+    #[test]
+    fn display_715_end_on_a_full_row_before_newline() {
+        let mut i = Input::default();
+        for row in ["abcd", "abc\t"] {
+            i.set(&format!("{row}\nxy"));
+            i.vertical(4, true, &History::default());
+            i.row_edge(4, true);
+            assert_eq!(i.wrapped(4), (vec![row, "xy"], 0, 3));
+        }
+    }
+
+    #[test]
     fn display_wrap_tracks_every_cluster_edge() {
         let mut i = Input::default();
         for thai in ["น้ำ", "น้ํา"] {
@@ -421,10 +449,10 @@ mod tests {
     }
 
     #[test]
-    fn cursor_before_a_zero_width_cluster_leaves_the_full_row() {
+    fn cursor_before_a_cluster_leaves_the_full_row() {
         let mut i = Input::default();
         for (text, rows) in [
-            ("ab\tc", vec!["ab", "\tc"]),
+            ("ab\tc", vec!["ab", "\t", "c"]),
             ("ab\t\nc", vec!["ab", "\t", "c"]),
             ("ab\rc\r\nd", vec!["ab", "\rc", "d"]),
             ("ab\t", vec!["ab", "\t"]),
