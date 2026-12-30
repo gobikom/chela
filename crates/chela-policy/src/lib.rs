@@ -2382,39 +2382,18 @@ impl PolicyEngine for PolicyChain {
     }
 }
 
-/// chela#286: blocks `git push` to main/master, `git push --force`, and
-/// direct `gh pr merge` (require safe-merge). Only inspects `bash` tool
-/// calls — non-bash tools pass through.
+/// chela#286: blocks pushes to main/master, force pushes, and direct PR
+/// merges (require safe-merge) in command tools such as `bash` and `monitor_start`.
 ///
-/// # Known Limitations (same class as HeadlessPolicy L2)
+/// The whitespace and simple-command readings are additive. Simple commands are
+/// also read with quote removal, path-qualified git and gh names, and bounded
+/// recursion into a command string given to a nested shell. Only the outer
+/// whitespace reading supplies the `safe-merge` exemption; a delete flag excuses
+/// a protected ref only in the whitespace reading.
 ///
-/// This policy operates on tokenized command strings, NOT parsed shell AST.
-/// Each check reads the command twice and refuses if either reading does: split
-/// on whitespace only, then split into simple commands at unquoted `;` `&` `|`
-/// `(` `)` and newline, with redirects ending a word (chela#637). The `safe-merge`
-/// exemption is read from the whitespace split alone. Each simple command is also
-/// read with the options before a git or gh subcommand dropped, and with `f` in a
-/// `git push` short-flag group taken as `-f` (chela#639). The simple commands are
-/// also read with each unquoted `$(...)` kept as one word of the command around it,
-/// and a delete flag excuses a protected ref only in the whitespace split
-/// (chela#645). The following bypass classes are not seen:
-/// - Variable indirection: `REF=main; git push origin $REF`
-/// - Shell quoting: `git push origin "main"`
-/// - Backticks, a command inside double quotes (`"$(...)"`), and here-document
-///   text or nested double quotes that throw off the quote reading
-///   (`x="$(foo "n #1")"; git push origin main; echo done` is allowed)
-/// - Path-qualified binary: `/usr/bin/git push origin main`
-/// - A global option not listed in `plain_words` that takes its value as the next
-///   word, an alias (`git -c alias.p=push p`), or a redirect before the subcommand
-/// - The chela#639 and chela#645 shapes wherever only the whitespace split would reach them
-///   (inside quotes, or after quoting that throws off the quote reading)
-/// - A substitution that yields a word that matters (`git $(echo push) origin
-///   main`), or that stands where an option or its value is not expected
-///   (`git $(x) push origin main`)
-/// - An unquoted `)` inside a `$(...)` that does not close a `(`, as in `case`
-///
-/// Here-document prose, a redirect to a file named `main`, and a delete whose
-/// backticks name `main` before a `|` (use `$(...)`) can be refused; that is accepted.
+/// Not modeled: variables, substitutions that yield relevant words, backticks,
+/// command substitutions inside double quotes, scripts read from a file or stdin
+/// (including here-documents and pipes), aliases, and options not in `plain_words`.
 ///
 /// Text-level command scanning is a best-effort guardrail, not a security
 /// boundary. For stronger enforcement, use git server-side hooks or branch
@@ -4449,6 +4428,88 @@ fn either_reading(command: &str, whole: fn(&[&str]) -> bool, each: fn(&[&str]) -
                 each(&words) || each(&plain_words(&words))
             })
         })
+        || nested_git_reading(command, whole, each, 8)
+}
+
+fn git_unquote(word: &str) -> AgentWord {
+    let mut out = AgentWord::default();
+    let mut quote = None;
+    let mut chars = word.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                out.quoted = true;
+            }
+            (Some(q), _) if q == c => quote = None,
+            (None | Some('"'), '\\') => {
+                if let Some(next) = chars.next() {
+                    if next != '\n' {
+                        if quote.is_some() && !matches!(next, '\\' | '"' | '$' | '`') {
+                            out.text.push(c);
+                        }
+                        out.text.push(next);
+                        out.quoted = true;
+                    }
+                } else {
+                    out.text.push(c);
+                }
+            }
+            _ => out.text.push(c),
+        }
+    }
+    if quote.is_some() {
+        out.text = word.to_owned();
+        out.quoted = false;
+    }
+    out
+}
+
+fn nested_git_reading(
+    command: &str,
+    whole: fn(&[&str]) -> bool,
+    each: fn(&[&str]) -> bool,
+    depth: usize,
+) -> bool {
+    if depth == 0 {
+        return whole(&command.split_whitespace().collect::<Vec<_>>());
+    }
+    // Both separator modes can find the same payload. Scan it just once at this depth.
+    let mut seen = HashSet::new();
+    let mut read = |text: &str| {
+        seen.insert(text.to_owned()) && nested_git_reading(text, whole, each, depth - 1)
+    };
+    [false, true].into_iter().any(|opaque| {
+        separated_words(command, true, opaque).iter().any(|raw| {
+            let argv: Vec<_> = raw.iter().map(|word| git_unquote(word)).collect();
+            let words: Vec<_> = argv
+                .iter()
+                .map(|word| match shell_basename(&word.text) {
+                    name @ ("git" | "gh") => name,
+                    _ => word.text.as_str(),
+                })
+                .collect();
+            if each(&words) || each(&plain_words(&words)) {
+                return true;
+            }
+            // Once a shell or eval takes the argv tail, its arguments are not launchers
+            // in this command. Read only the command strings selected from those arguments.
+            for (i, word) in argv.iter().enumerate() {
+                let args = &argv[i + 1..];
+                if shell_word(&word.text) {
+                    return match shell_args(&word.text, args).payload {
+                        Payload::Word(at) => at.is_some_and(|at| read(&args[at].text)),
+                        Payload::From(at) => args[at..].iter().any(|arg| read(&arg.text)),
+                    };
+                }
+                if word.text == "eval" {
+                    let text = args.iter().map(|arg| arg.text.as_str()).collect::<Vec<_>>();
+                    return read(&text.join(" "));
+                }
+            }
+            false
+        })
+    })
 }
 
 /// chela#639: a simple command without the options before a git or gh subcommand,
@@ -10014,6 +10075,120 @@ mod tests {
                 "safe-merge $(gh pr view --json number -q .number)",
             ],
         );
+    }
+
+    #[test]
+    fn git_safety_reads_nested_protected_pushes() {
+        assert_git_rows(
+            Some("git-safety.push-main"),
+            &[
+                "sh -c 'git push origin main'",
+                r#"sh -c "git push origin master""#,
+                r"sh -c git\ push\ origin\ main",
+                "bash -lc 'git push origin main'",
+                "bash -o errexit -c 'git push origin main'",
+                r#"sh -c "sh -c 'git push origin main'""#,
+                "env FOO=bar timeout 1 sh -c 'git push origin main'",
+                "/bin/sh -c 'git push origin main'",
+                "eval 'git' 'push origin main'",
+                "bash --unknown 'echo ok' 'git push origin main'",
+                "sh -c 'git push -d origin main'",
+                "'git' pu\"sh\" origin 'main'",
+                "'/usr/bin/git' -C 'work tree' push origin 'main'",
+            ],
+        );
+    }
+
+    #[test]
+    fn git_safety_reads_nested_force_pushes() {
+        assert_git_rows(
+            Some("git-safety.force-push"),
+            &[
+                "sh -c 'git push --force origin feature'",
+                r#"sh -c "git push --force origin feature""#,
+                r"sh -c git\ push\ --force\ origin\ feature",
+                "bash -lc 'git push -f origin feature'",
+                "bash -o errexit -c 'git push -f origin feature'",
+                r#"sh -c "sh -c 'git push -f origin feature'""#,
+                "sudo sh -c 'git push -f origin feature'",
+                "/bin/sh -c 'git push -f origin feature'",
+                "eval 'git' 'push -f origin feature'",
+                "'/usr/bin/git' push '-uf' origin feature",
+            ],
+        );
+    }
+
+    #[test]
+    fn git_safety_reads_nested_direct_merges() {
+        assert_git_rows(
+            Some("git-safety.direct-merge"),
+            &[
+                "sh -c 'gh pr merge 42'",
+                r#"sh -c "gh pr merge 42""#,
+                r"sh -c gh\ pr\ merge\ 42",
+                "bash -lc 'gh pr merge 42'",
+                "bash -o errexit -c 'gh pr merge 42'",
+                r#"sh -c "sh -c 'gh pr merge 42'""#,
+                "timeout 1 sh -c 'gh pr merge 42'",
+                "/bin/sh -c 'gh pr merge 42'",
+                "eval 'gh' 'pr merge 42'",
+                "'/usr/bin/gh' -R 'owner/repo' pr merge 42",
+                r#"bash -c 'safe-merge && "gh" pr merge 42'"#,
+            ],
+        );
+    }
+
+    #[test]
+    fn git_safety_nested_reading_allows_prose_and_safe_pushes() {
+        assert_git_rows(
+            None,
+            &[
+                "git commit -m 'git push origin main'",
+                r#"git commit -m "sh -c 'git push origin main'""#,
+                "echo 'git push origin main'",
+                "grep 'git push origin main' notes.txt",
+                "gh pr create --body 'git push origin main'",
+                "cat 'git push origin main'",
+                r#"sh -c "echo 'git push origin main'""#,
+                "sh -c 'git push origin feature'",
+                "sh -c 'git push --force-with-lease origin feature'",
+                "sh -c 'git push -d origin stale && git checkout main'",
+                "sh -c 'echo ok' 'git push origin main'",
+                "bash --rcfile 'git push origin main' -c 'echo ok'",
+                "sh ./script 'git push origin main'",
+                "safe-merge 42; sh -c 'gh pr merge 42'",
+            ],
+        );
+    }
+
+    #[test]
+    fn git_safety_reads_nested_monitor_start() {
+        let input = json!({"command": "sh -c 'git push origin main'"});
+        assert!(matches!(
+            GitSafetyPolicy.check("monitor_start", &input, None),
+            PolicyDecision::Deny { policy_id, .. } if policy_id == "git-safety.push-main"
+        ));
+    }
+
+    #[test]
+    fn git_safety_bounds_deep_and_wide_nested_reading() {
+        let nest = |mut text: String, depth| {
+            for _ in 0..depth {
+                text = format!(
+                    r#"sh -c "{}""#,
+                    text.replace('\\', "\\\\").replace('"', "\\\"")
+                );
+            }
+            text
+        };
+        let safe = nest("echo ok".into(), 10);
+        let wide = format!("sh --unknown {}", format!("'{safe}' ").repeat(2_000));
+        assert_git_rows(None, &[&wide]);
+        assert_git_rows(
+            Some("git-safety.push-main"),
+            &[&nest("git push origin main".into(), 8)],
+        );
+        assert_git_rows(None, &[&nest("'git' push origin main".into(), 8)]);
     }
 
     #[test]
