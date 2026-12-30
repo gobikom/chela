@@ -16,6 +16,16 @@ advisory. No hook (tool or compaction) inherits provider API keys: the shared
 `CREDENTIAL_ENV_KEYS` list (including `CLAUDE_CONFIG_HOME`) and every `ANTHROPIC_*`
 variable are removed, as for `bash` (unlike `bash`, `CHELA_*` variables are kept).
 
+On Linux and macOS, the time limit covers the hook and its pipe I/O. On timeout, chela
+kills the hook's process group and closes its pipes without waiting for any
+process that left the group. If the hook exits on its own, chela keeps its exit
+code and the output it has read, waits up to 100 ms more for output, and leaves
+any background child alone. Chela's exit sweep stops running hook groups; a
+hook requested after the sweep starts still runs with its own time limit, but
+is not part of that sweep. The first Ctrl-C in the plain chat is passed on to a running
+hook. A hook runs in its own process group, so it cannot read answers from the terminal
+(`/dev/tty`): it would stop there until its time limit.
+
 `PreCompact` hooks use `matcher: "manual" | "auto"` instead of `tool`/`match`;
 omit `matcher` to run for both. The stdin JSON contains
 `hook_event_name: "PreCompact"`, `trigger`, `session_id` (empty without a

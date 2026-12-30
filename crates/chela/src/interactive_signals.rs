@@ -729,6 +729,7 @@ fn sigint_is_second(
     }
     *last = Some(now);
     drop(last);
+    chela_policy::process_registry::interrupt_hooks();
     cancel_running_turn_or_hint(token, turn_running, note);
     false
 }

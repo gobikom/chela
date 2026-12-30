@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use chela_policy::{is_command_tool, Approval, PolicyContext, PolicyDecision, PolicyEngine};
 use serde_json::Value;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use wait_timeout::ChildExt;
 
 /// When the hook process fails (non-zero exit, timeout, crash).
@@ -688,6 +689,32 @@ fn run_hook_command(
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
+    let timeout_secs = timeout_secs.clamp(1, 30);
+    let timeout = Duration::from_secs(timeout_secs);
+    let result = run_hook_child(cmd, timeout, input, max_output);
+    if result.as_ref().is_err_and(|e| e == "hook timed out") {
+        let line = format!(
+            "[chela] HOOK-TIMEOUT: tool={} hook={} timeout={}s",
+            tool_name, command[0], timeout_secs
+        );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        chela_policy::bounded_stderr::bounded_stderr_line(
+            &chela_transport::scrub::final_mask(&line),
+            chela_policy::bounded_stderr::FORCE_EXIT_STDERR_WAIT,
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        chela_transport::feprintln!("{line}");
+    }
+    result
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn run_hook_child(
+    mut cmd: Command,
+    timeout: Duration,
+    input: &str,
+    max_output: usize,
+) -> Result<HookRun, String> {
     let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
     let stdin_handle = {
         let mut stdin = child.stdin.take();
@@ -724,8 +751,6 @@ fn run_hook_command(
 
     let stdout_handle = drain_capped(child.stdout.take(), max_output);
     let stderr_handle = drain_capped(child.stderr.take(), max_output);
-    let timeout_secs = timeout_secs.clamp(1, 30);
-    let timeout = Duration::from_secs(timeout_secs);
     match child.wait_timeout(timeout) {
         Ok(Some(status)) => {
             let _ = stdin_handle.join();
@@ -738,12 +763,6 @@ fn run_hook_command(
             })
         }
         Ok(None) => {
-            chela_transport::feprintln!(
-                "[chela] HOOK-TIMEOUT: tool={} hook={} timeout={}s",
-                tool_name,
-                command.first().map_or("?", String::as_str),
-                timeout_secs
-            );
             let _ = child.kill();
             let _ = child.wait();
             let _ = stdin_handle.join();
@@ -752,6 +771,270 @@ fn run_hook_command(
             Err("hook timed out".into())
         }
         Err(e) => Err(format!("wait failed: {e}")),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use unix_hook::run_hook_child;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix_hook {
+    use super::*;
+
+    /// A sweep can retain this owner after unregistration. The owner marks itself
+    /// finished before reaping so a stale snapshot cannot signal a reused ID.
+    struct HookGroup {
+        pgid: i32,
+        state: std::sync::Mutex<HookGroupState>,
+    }
+
+    #[derive(Default)]
+    struct HookGroupState {
+        finished: bool,
+        swept: bool,
+    }
+
+    impl HookGroup {
+        fn state(&self) -> std::sync::MutexGuard<'_, HookGroupState> {
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        fn sweep_signal(&self, sig: i32, budget: &std::cell::Cell<Duration>) -> Result<(), i32> {
+            let mut state = self.state();
+            if state.finished {
+                return Err(libc::ESRCH);
+            }
+            state.swept = true;
+            chela_policy::process_registry::signal_group_with_budget(self.pgid, sig, budget)
+        }
+    }
+
+    impl chela_policy::process_registry::SweepTarget for HookGroup {
+        fn sweep_term(&self, budget: &std::cell::Cell<Duration>) -> Result<(), i32> {
+            self.sweep_signal(libc::SIGTERM, budget)
+        }
+
+        fn sweep_kill(&self, budget: &std::cell::Cell<Duration>) -> Result<(), i32> {
+            self.sweep_signal(libc::SIGKILL, budget)
+        }
+
+        fn sweep_gone(&self, _: &std::cell::Cell<Duration>) -> bool {
+            let state = self.state();
+            state.finished
+                || chela_policy::process_registry::group_state(self.pgid)
+                    == chela_policy::process_registry::GroupState::Gone
+        }
+
+        fn interrupt_hook(&self) {
+            if !self.state().finished {
+                chela_policy::process_registry::signal(self.pgid, libc::SIGINT);
+            }
+        }
+    }
+
+    fn hook_exited(pid: u32) -> std::io::Result<bool> {
+        // SAFETY: WNOWAIT observes our own leader without releasing its pid.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            if libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            ) == 0
+            {
+                Ok(info.si_pid() != 0)
+            } else {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    Ok(false)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    pub(super) fn run_hook_child(
+        mut cmd: Command,
+        timeout: Duration,
+        input: &str,
+        max_output: usize,
+    ) -> Result<HookRun, String> {
+        use chela_policy::process_registry::{
+            begin_group_spawn, signal_group, track_hook_group, SweepTarget,
+        };
+        use std::os::unix::process::CommandExt;
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        const TICK: Duration = Duration::from_millis(10);
+        const DRAIN: Duration = Duration::from_millis(100);
+
+        cmd.process_group(0);
+        // A hook requested after shutdown still runs, but is not in the sweep.
+        let gate = begin_group_spawn().ok();
+        let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+        let deadline = Instant::now() + timeout;
+        let pid = child.id();
+        let owner = Arc::new(HookGroup {
+            pgid: pid as i32,
+            state: Default::default(),
+        });
+        let target: Arc<dyn SweepTarget> = owner.clone();
+        let group = track_hook_group(pid, gate, Arc::downgrade(&target));
+        let mut stdin = child.stdin.take();
+        let mut stdout = child.stdout.take();
+        let mut stderr = child.stderr.take();
+        let mut input = input.as_bytes();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut until = deadline;
+        let (group, ready) = match group {
+            Ok(group) => (group, Ok(())),
+            Err(e) => (None, Err(format!("spawn failed: {e}"))),
+        };
+        let done = ready.and_then(|()| {
+            for fd in [
+                stdin.as_ref().map(raw_fd),
+                stdout.as_ref().map(raw_fd),
+                stderr.as_ref().map(raw_fd),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                // SAFETY: these are the parent's own pipe ends; only they become nonblocking.
+                if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+                    return Err(format!("hook pipe: {}", std::io::Error::last_os_error()));
+                }
+            }
+            let mut exited = false;
+            loop {
+                if !exited && hook_exited(pid).map_err(|e| format!("wait failed: {e}"))? {
+                    exited = true;
+                    stdin = None;
+                    until = Instant::now() + DRAIN;
+                }
+                if Instant::now() >= until {
+                    return if exited {
+                        Ok(())
+                    } else {
+                        Err("hook timed out".into())
+                    };
+                }
+                if let Some(w) = &mut stdin {
+                    match w.write(input) {
+                        Ok(n) => input = &input[n..],
+                        Err(e) if retry_pipe(&e) => (),
+                        Err(_) => stdin = None,
+                    }
+                    if input.is_empty() {
+                        stdin = None;
+                    }
+                }
+                read_hook_pipe(&mut stdout, &mut out, max_output);
+                read_hook_pipe(&mut stderr, &mut err, max_output);
+                if exited && stdout.is_none() && stderr.is_none() {
+                    return Ok(());
+                }
+                wait_hook_pipes(
+                    &stdin,
+                    &stdout,
+                    &stderr,
+                    TICK.min(until.saturating_duration_since(Instant::now())),
+                );
+            }
+        });
+        // Kill before closing pipes so SIGPIPE cannot let the leader exit first.
+        // A sweep snapshot sees `finished` under this lock even after the reap.
+        let mut state = owner.state();
+        let swept = state.swept;
+        if done.is_err() || swept {
+            let _ = signal_group(owner.pgid, libc::SIGKILL);
+            let _ = child.kill();
+        }
+        state.finished = true;
+        drop(state);
+        drop(group);
+        drop((stdin, stdout, stderr));
+        if done.is_err() {
+            // Reap asynchronously if the kernel has not finished killing the leader.
+            if matches!(child.try_wait(), Ok(None)) {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+        } else {
+            let status = child.wait().map_err(|e| format!("wait failed: {e}"))?;
+            if !swept {
+                return Ok(HookRun {
+                    code: status.code().unwrap_or(1),
+                    stdout: String::from_utf8_lossy(&out).into_owned(),
+                    stderr: String::from_utf8_lossy(&err).into_owned(),
+                });
+            }
+        }
+        if swept {
+            // An exit trap can return zero; that is not approval, even in fail-open mode.
+            Ok(HookRun {
+                code: 1,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        } else {
+            Err(done.unwrap_err())
+        }
+    }
+
+    fn raw_fd(fd: &impl std::os::fd::AsRawFd) -> libc::c_int {
+        fd.as_raw_fd()
+    }
+
+    fn retry_pipe(e: &std::io::Error) -> bool {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+        )
+    }
+
+    fn read_hook_pipe(pipe: &mut Option<impl std::io::Read>, out: &mut Vec<u8>, cap: usize) {
+        if let Some(r) = pipe {
+            let mut buf = [0_u8; 8192];
+            match r.read(&mut buf) {
+                Ok(0) => *pipe = None,
+                Ok(n) => out.extend_from_slice(&buf[..n.min(cap.saturating_sub(out.len()))]),
+                Err(e) if retry_pipe(&e) => (),
+                Err(_) => *pipe = None,
+            }
+        }
+    }
+
+    fn wait_hook_pipes(
+        stdin: &Option<std::process::ChildStdin>,
+        stdout: &Option<std::process::ChildStdout>,
+        stderr: &Option<std::process::ChildStderr>,
+        timeout: Duration,
+    ) {
+        let mut fds = [
+            (stdin.as_ref().map(raw_fd), libc::POLLOUT),
+            (stdout.as_ref().map(raw_fd), libc::POLLIN),
+            (stderr.as_ref().map(raw_fd), libc::POLLIN),
+        ]
+        .map(|(fd, events)| libc::pollfd {
+            fd: fd.unwrap_or(-1),
+            events,
+            revents: 0,
+        });
+        // SAFETY: fds is live for this poll; negative descriptors are ignored.
+        unsafe {
+            libc::poll(
+                fds.as_mut_ptr(),
+                fds.len() as libc::nfds_t,
+                timeout.as_millis() as i32,
+            );
+        }
     }
 }
 
@@ -1683,6 +1966,294 @@ mod tests {
             env.get("CHELA_EVENT").map(String::as_str),
             Some("PreToolUse")
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod process_tests {
+        use super::*;
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+        use std::path::Path;
+        use std::process::Child;
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        const LIMIT: Duration = Duration::from_secs(30);
+
+        fn shell(script: &str, marker: &Path) -> Vec<String> {
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                script.into(),
+                "hook".into(),
+                marker.to_str().unwrap().into(),
+            ]
+        }
+
+        fn started(marker: &Path) -> Vec<i32> {
+            let start = Instant::now();
+            loop {
+                if let Ok(text) = std::fs::read_to_string(marker) {
+                    if text.ends_with('\n') {
+                        return text
+                            .split_whitespace()
+                            .map(|id| id.parse().unwrap())
+                            .collect();
+                    }
+                }
+                assert!(start.elapsed() < LIMIT, "hook did not start");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn pid_alive(pid: i32) -> bool {
+            // SAFETY: probe the exact pid of a process this test started.
+            (unsafe { libc::kill(pid, 0) }) == 0
+                && !Command::new("ps")
+                    .args(["-o", "stat=", "-p", &pid.to_string()])
+                    .output()
+                    .is_ok_and(|out| {
+                        !out.status.success()
+                            || String::from_utf8_lossy(&out.stdout)
+                                .trim_start()
+                                .starts_with('Z')
+                    })
+        }
+
+        fn kill(pid: i32) {
+            if pid_alive(pid) {
+                // SAFETY: this is the exact pid reported by our test hook.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+
+        fn hold_pipes(
+            tag: &str,
+            script: &str,
+            timeout: u64,
+            input: String,
+        ) -> (Result<HookRun, String>, bool) {
+            let dir = capture_dir(tag);
+            let marker = dir.join("started");
+            let command = shell(script, &marker);
+            let (tx, rx) = mpsc::channel();
+            let run = std::thread::spawn(move || {
+                let _ = tx.send(run_hook_command(
+                    &command,
+                    timeout,
+                    "test",
+                    "PostToolUse",
+                    &input,
+                    4096,
+                ));
+            });
+            let pids = started(&marker);
+            let result = rx.recv_timeout(LIMIT);
+            let alive = pid_alive(pids[0]);
+            kill(pids[0]);
+            let _ = run.join();
+            std::fs::remove_dir_all(dir).unwrap();
+            (result.expect("hook waited for an inherited pipe"), alive)
+        }
+
+        #[test]
+        fn timeout_kills_the_hook_group() {
+            let (run, alive) = hold_pipes(
+                "timeout-group",
+                "sleep 300 & echo $! > \"$1\"; wait",
+                1,
+                String::new(),
+            );
+            assert_eq!(run.err().as_deref(), Some("hook timed out"));
+            assert!(!alive, "the hook's background child survived timeout");
+        }
+
+        #[test]
+        fn normal_exit_returns_output_without_waiting_for_background_child() {
+            let (run, alive) = hold_pipes(
+                "keep-background",
+                "printf stdout; printf stderr >&2; sleep 300 & echo $! > \"$1\"; exit 7",
+                30,
+                String::new(),
+            );
+            let run = run.unwrap();
+            assert_eq!(
+                (run.code, run.stdout.as_str(), run.stderr.as_str()),
+                (7, "stdout", "stderr")
+            );
+            assert!(alive, "normal exit killed the background child");
+        }
+
+        #[test]
+        fn timeout_closes_pipes_even_if_the_holder_left_the_group() {
+            let dir = capture_dir("escaped-pipes");
+            let marker = dir.join("started");
+            let command = vec![
+                "/bin/sh".into(), "-c".into(),
+                "\"$1\" --ignored --exact tests::process_tests::isolated_hook_process --nocapture & wait".into(),
+                "hook".into(), std::env::current_exe().unwrap().to_str().unwrap().into(),
+            ];
+            // Set the helper's environment on a wrapper command, not the test process.
+            let mut wrapped = vec![
+                "/usr/bin/env".into(),
+                format!("HOOK_TEST_MARKER={}", marker.display()),
+                "HOOK_TEST_SCENARIO=escaped".into(),
+            ];
+            wrapped.extend(command);
+            let (tx, rx) = mpsc::channel();
+            let run = std::thread::spawn(move || {
+                let _ = tx.send(run_hook_command(
+                    &wrapped,
+                    5,
+                    "test",
+                    "PostToolUse",
+                    "",
+                    4096,
+                ));
+            });
+            let pid = started(&marker)[0];
+            let result = rx.recv_timeout(LIMIT);
+            let alive = pid_alive(pid);
+            kill(pid);
+            run.join().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert_eq!(
+                result
+                    .expect("escaped process kept the pipe open")
+                    .err()
+                    .as_deref(),
+                Some("hook timed out")
+            );
+            assert!(alive, "the escaped holder should be outside the group");
+        }
+
+        #[test]
+        fn normal_exit_does_not_wait_for_unread_stdin() {
+            let (run, alive) = hold_pipes(
+                "unread-stdin",
+                "exec 3<&0; sleep 300 0<&3 >/dev/null 2>&1 & echo $! > \"$1\"; exit 7",
+                30,
+                "x".repeat(1 << 20),
+            );
+            assert_eq!(run.unwrap().code, 7);
+            assert!(alive);
+        }
+
+        fn isolated(marker: &Path, scenario: &str) -> Child {
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "tests::process_tests::isolated_hook_process",
+                    "--nocapture",
+                ])
+                .env("HOOK_TEST_MARKER", marker)
+                .env("HOOK_TEST_SCENARIO", scenario)
+                .process_group(0)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap()
+        }
+
+        #[test]
+        fn exit_sweep_kills_hook_and_cannot_approve() {
+            let dir = capture_dir("exit-sweep");
+            let marker = dir.join("started");
+            let mut process = isolated(&marker, "exit");
+            let pids = started(&marker);
+            let (tx, rx) = mpsc::channel();
+            let output = process.stdout.take().unwrap();
+            let reader = std::thread::spawn(move || {
+                for line in BufReader::new(output).lines().map_while(Result::ok) {
+                    if line == "sweep complete" {
+                        let _ = tx.send(());
+                    }
+                }
+            });
+            std::fs::write(marker.with_extension("signal"), "1\n").unwrap();
+            let swept = rx.recv_timeout(LIMIT);
+            let survived = pids.iter().any(|pid| pid_alive(*pid));
+            for pid in pids {
+                kill(pid);
+            }
+            let status = process.wait().unwrap();
+            reader.join().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            swept.expect("exit sweep did not finish");
+            assert!(!survived, "hook or its background child survived the sweep");
+            assert!(status.success(), "a swept pre-tool hook must deny");
+        }
+
+        #[test]
+        #[ignore = "runs in its own test process to isolate the exit sweep"]
+        fn isolated_hook_process() {
+            let marker = std::path::PathBuf::from(std::env::var_os("HOOK_TEST_MARKER").unwrap());
+            if std::env::var("HOOK_TEST_SCENARIO").as_deref() == Ok("escaped") {
+                // SAFETY: this subprocess is not a group leader and leaves the hook group.
+                assert!(unsafe { libc::setsid() } > 0);
+                std::fs::write(marker, format!("{}\n", std::process::id())).unwrap();
+                std::thread::sleep(Duration::from_secs(300));
+                return;
+            }
+            // SAFETY: initialize a private signal set and block SIGTERM in this thread.
+            let set = unsafe {
+                let mut set = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGTERM);
+                assert_eq!(
+                    libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()),
+                    0
+                );
+                set
+            };
+            // SAFETY: user-generated test signal, sent only to the waiting test thread.
+            let target = unsafe { libc::pthread_self() };
+            let trigger = marker.with_extension("signal");
+            std::thread::spawn(move || {
+                started(&trigger);
+                assert_eq!(unsafe { libc::pthread_kill(target, libc::SIGTERM) }, 0);
+            });
+            let ready = marker.with_extension("ready");
+            let mut config = hook(
+                "test",
+                shell(
+                    "trap 'exit 0' TERM; sleep 300 & echo $$ $! > \"$1\"; wait",
+                    &ready,
+                ),
+            );
+            config.timeout_secs = 30;
+            config.fail_mode = Some(FailMode::Open);
+            let hook = std::thread::spawn(move || {
+                HookEngine::new(HooksSection {
+                    pre_tool_use: vec![config],
+                    ..Default::default()
+                })
+                .run_pre_tool_use("test", "")
+            });
+            started(&ready);
+            std::fs::rename(ready, &marker).unwrap();
+            // SAFETY: the helper thread sends SIGTERM to this waiting thread only.
+            let mut signal = 0;
+            assert_eq!(unsafe { libc::sigwait(&set, &mut signal) }, 0);
+            let (failures, _gate) =
+                chela_policy::process_registry::sweep_for_exit(Duration::from_millis(250));
+            assert!(failures.is_empty(), "{failures:?}");
+            println!("sweep complete");
+            assert!(
+                hook.join().unwrap().is_err(),
+                "a zero-exit TERM trap must not approve"
+            );
+            let late = run_hook_command(
+                &shell("printf '%s:' \"$CHELA_EVENT\"; cat", &marker),
+                5,
+                "test",
+                "PostToolUse",
+                "late input",
+                4096,
+            )
+            .unwrap();
+            assert_eq!(late.stdout, "PostToolUse:late input");
+        }
     }
 
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

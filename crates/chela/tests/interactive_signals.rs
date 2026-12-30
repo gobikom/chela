@@ -272,17 +272,17 @@ impl PlainSession {
     /// exec, mimicking a parent (e.g. agent-runner) that launched chela that
     /// way (AC-A5 / test A4).
     fn start(tag: &str, url: &str, ignore_terminal_signals: bool) -> Self {
-        Self::launch(tag, url, ignore_terminal_signals, None, false)
+        Self::launch(Sandbox::new(tag), url, ignore_terminal_signals, None, false)
     }
 
     /// chela#843: stderr on a PTY, so chela's tty-only acks (`steering: …`,
     /// `no turn running; …`) are emitted — they name which branch ran.
     fn start_stderr_tty(tag: &str, url: &str) -> Self {
-        Self::launch(tag, url, false, None, true)
+        Self::launch(Sandbox::new(tag), url, false, None, true)
     }
 
     fn launch(
-        tag: &str,
+        sandbox: Sandbox,
         url: &str,
         ignore_terminal_signals: bool,
         slave: Option<std::os::fd::OwnedFd>,
@@ -295,7 +295,6 @@ impl PlainSession {
         } else {
             (Stdio::piped(), None)
         };
-        let sandbox = Sandbox::new(tag);
         let root = sandbox.0.clone();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
         cmd.args([
@@ -795,6 +794,53 @@ fn a3_two_sigints_within_the_window_force_exit_130() {
         wait_marker_gone(&marker, Duration::from_secs(2)),
         "a tracked process group survived the forced exit"
     );
+}
+
+// A first Ctrl-C cancels the turn and also reaches a hook in its own group.
+#[test]
+fn first_terminal_ctrl_c_reaches_an_isolated_pre_tool_hook() {
+    let (url, _) = mock(vec![(
+        Duration::ZERO,
+        tool_call_sse("hook", "bash", &json!({"command": ":"})),
+    )]);
+    let sandbox = Sandbox::new("hook-ctrl-c");
+    let root = &sandbox.0;
+    let ready = root.join("hook-ready");
+    let interrupted = root.join("hook-interrupted");
+    std::fs::write(
+        root.join("chela-home/config.json"),
+        json!({"hooks": {"PreToolUse": [{
+            "tool": "bash", "timeout_secs": 30,
+            "command": ["/bin/sh", "-c", concat!(
+                "sleep 300 </dev/null >/dev/null 2>&1 & child=$!; ",
+                "trap 'kill \"$child\"; wait \"$child\"; echo interrupted > \"$2\"; exit 1' INT; ",
+                "echo ready > \"$1\"; wait"
+            ), "hook", &ready, &interrupted]
+        }]}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut session = PlainSession::launch_pty(sandbox, &url, true, false);
+    session.wait_ready();
+    session.type_bytes(b"run it\r");
+    let limit = Duration::from_secs(30);
+    let start = Instant::now();
+    loop {
+        if ready.exists() {
+            break;
+        }
+        assert!(
+            start.elapsed() < limit,
+            "pre-tool hook did not start: {:?}",
+            session.stderr
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    session.type_bytes(b"\x03");
+    let ended = session.turn_end_with(limit, "interrupted");
+    assert!(interrupted.exists(), "first Ctrl-C did not reach the hook");
+    assert!(ended.is_some(), "the turn was not interrupted");
+    assert!(session.is_alive(), "first Ctrl-C exited the REPL");
 }
 
 /// Test A4 / AC-A5: launched with HUP and INT inherited as `SIG_IGN`, chela
@@ -2533,6 +2579,10 @@ impl PlainSession {
     /// `drain` off leaves the echo unread (back-pressure); `read_only` hands
     /// the child a read-only handle on the slave as stdin.
     fn start_pty(tag: &str, url: &str, drain: bool, read_only: bool) -> Self {
+        Self::launch_pty(Sandbox::new(tag), url, drain, read_only)
+    }
+
+    fn launch_pty(sandbox: Sandbox, url: &str, drain: bool, read_only: bool) -> Self {
         use std::os::fd::{FromRawFd, OwnedFd};
         let (mut m, mut s) = (0, 0);
         // SAFETY: openpty fills two fresh fds; no termios/winsize/name requested.
@@ -2571,7 +2621,7 @@ impl PlainSession {
         } else {
             slave
         };
-        let mut session = Self::launch(tag, url, false, Some(slave), false);
+        let mut session = Self::launch(sandbox, url, false, Some(slave), false);
         if drain {
             // Drain the tty echo so the master never back-pressures the child.
             let mut drain = master.try_clone().expect("clone master");
