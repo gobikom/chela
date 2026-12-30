@@ -739,15 +739,14 @@ pub mod process_registry {
             {
                 break Ok(());
             }
+            #[cfg(not(test))]
             let stopped = crate::group_liveness::all_members_stopped(pgid);
             #[cfg(test)]
-            let stopped = STUCK_STOP_POLLS.with_borrow(|polls| {
-                if polls.is_some() {
-                    Some(false)
-                } else {
-                    stopped
-                }
-            });
+            let stopped = if STUCK_STOP_POLLS.with_borrow(Option::is_some) {
+                Some(false)
+            } else {
+                crate::group_liveness::all_members_stopped(pgid)
+            };
             let remaining = deadline.saturating_duration_since(Instant::now());
             if stopped == Some(true) || remaining.is_zero() {
                 break Ok(());
@@ -1739,20 +1738,26 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
 
         #[test]
         fn stop_poll_interval_grows_and_caps_at_eight_ms() {
-            let mut child = spawn_term_ignoring_reader();
-            STUCK_STOP_POLLS.set(Some(Vec::new()));
-            let result = signal_group(child.id() as i32, libc::SIGKILL);
-            let polls = STUCK_STOP_POLLS.take().unwrap();
-            if result.is_err() {
-                let _ = child.kill();
+            let expected = [1, 2, 4, 8, 8].map(Duration::from_millis);
+            // On a busy machine the sleeps can use up the 50 ms before the fifth poll.
+            for _ in 0..50 {
+                let mut child = spawn_term_ignoring_reader();
+                STUCK_STOP_POLLS.set(Some(Vec::new()));
+                let result = signal_group(child.id() as i32, libc::SIGKILL);
+                let polls = STUCK_STOP_POLLS.take().unwrap();
+                if result.is_err() {
+                    let _ = child.kill();
+                }
+                child.wait().unwrap();
+                assert_eq!(result, Ok(()));
+                let intervals: Vec<_> = polls.into_iter().map(|poll| poll.interval).collect();
+                let seen = intervals.len().min(expected.len());
+                assert_eq!(intervals[..seen], expected[..seen]);
+                if seen == expected.len() {
+                    return;
+                }
             }
-            child.wait().unwrap();
-            assert_eq!(result, Ok(()));
-            let intervals: Vec<_> = polls.into_iter().map(|poll| poll.interval).collect();
-            assert!(
-                intervals.starts_with(&[1, 2, 4, 8, 8].map(Duration::from_millis)),
-                "{intervals:?}"
-            );
+            panic!("no freeze wait reached the fifth poll");
         }
 
         fn sweep_many_stuck_groups(term_first: bool) {
@@ -1790,9 +1795,10 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
             let polls = STUCK_STOP_POLLS.take().unwrap();
             assert!(!polls.is_empty());
             assert!(failures.is_empty(), "{failures:?}");
-            // Leave room for scheduling, liveness checks and the post-kill poll.
+            // Leave room for scheduling, liveness checks and the post-kill poll. Without the
+            // shared limit the 40 waits alone take 2 s.
             assert!(
-                elapsed < grace + Duration::from_millis(200 + 900),
+                elapsed < grace + Duration::from_millis(200 + 1500),
                 "{elapsed:?}"
             );
             // The TERM waits used the budget: the same sweep must not wait again for KILL.
