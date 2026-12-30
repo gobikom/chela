@@ -676,6 +676,42 @@ mod tests {
         h.delivered(m);
     }
 
+    /// chela#716: two mail wakes render the same wake text; the user-input dedup must not
+    /// skip the second wake, and each mail is delivered once.
+    #[test]
+    fn second_mail_wake_with_the_same_text_runs_and_delivers_once() {
+        let mut h = h();
+        let first = h.put("one");
+        let mut w = h.waker();
+        let mut second = None;
+        for sec in 0..600u64 {
+            let now = w.t0 + Duration::from_secs(sec);
+            let (st, probe) = (h.status(), &w.probe);
+            let _ = w.trig.poll(now, &st, &w.hub, |ex| probe.eligible(ex));
+            if let Some(event) = w.hub.take(now, &Stop::None) {
+                w.wakes.push(event.clone());
+                assert_eq!(event.sources, [WakeSource::Mail]);
+                // The REPL opens the goal check before every wake turn.
+                h.rt.begin_wake_check();
+                let summary = h.rt.run_turn(wake::render(&event)).unwrap();
+                assert_ne!(
+                    summary.ended,
+                    crate::TurnEnd::DuplicateSkipped,
+                    "wake {}",
+                    w.wakes.len()
+                );
+                if second.is_none() {
+                    second = Some(h.put("two"));
+                }
+            }
+        }
+        assert_eq!(w.wakes.len(), 2, "both mail wakes ran");
+        let second = second.expect("second mail");
+        h.delivered(first);
+        h.delivered(second);
+        assert_eq!((h.shown(first), h.shown(second)), (1, 1));
+    }
+
     /// chela#129: the injected mail message carries the framing line FIRST, before any block —
     /// a reader meeting the message sees the boundary rule before the mail's first header.
     #[test]

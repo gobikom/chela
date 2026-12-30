@@ -1076,7 +1076,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     refuse `bash` without it; no decision or exit code changes. A prompt re-sent
     inside the 300 s dedup window makes no provider call: its `input_ack` (accepted) is
     followed directly by `turn_end {stop_reason: "duplicate_skipped"}`, with no `turn_start`
-    and no `message`; `policy_evaluated {tool_name, verdict, policy_id, reason?, input_summary?}` is emitted for every tool-call policy outcome (allows and denials);
+    and no `message`; a wake turn is not user input and is never dedup-skipped (two separate
+    events can render the same wake text); `policy_evaluated {tool_name, verdict, policy_id, reason?, input_summary?}` is emitted for every tool-call policy outcome (allows and denials);
     **kernel notes** (chela#1192 K4): the advisory notes the kernel adds to a tool result for the
     model (several turns without a task goal; an edit without a plan) are not part of
     `tool_result.output`. Each is emitted once as `error {code: "goal_nudge" |
