@@ -1,6 +1,6 @@
 # Refs #740: /diff compares original text only for redacted matches, without new line tables.
 # The display redactor guards against line breaks introduced by labels: chela-context 14664 -> 14668.
-# With shifted edits, check uniqueness only for differing masked rows: chela-tools 29998 -> 30129.
+# Count only matched rows unique without line endings: chela-tools 29998 -> 30115.
 [budgets]
 chela-context = 4
-chela-tools = 131
+chela-tools = 117

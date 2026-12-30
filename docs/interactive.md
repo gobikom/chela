@@ -54,8 +54,10 @@ the same path quoting as `/undo` and only shows diffs for files that still match
 result. Undone, missing, or changed files are reported without their contents; binary files
 show only byte counts. Added and removed line counts and hunks describe redacted text.
 The file header also notes lines changed only in masked values when it can identify them,
-there is room, and the note does not change how the header is redacted. It omits the count
-if masking prevents a line-by-line comparison. Long lines and large replies are clipped.
+there is room, and the note does not change how the header is redacted. In a diff with
+visible edits, a masked row is only counted if its redacted text (ignoring the line ending)
+appears once in each version. The note may be unnumbered or omitted when changes cannot
+be counted reliably. Long lines and large replies are clipped.
 `/diff` is read-only and does not tell the model what it showed.
 
 Only `write_file` and `edit_file` in the work folder are recorded, not shell or monitor
