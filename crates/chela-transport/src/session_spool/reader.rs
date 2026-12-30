@@ -692,7 +692,7 @@ fn model_shape_ok(model: &str) -> bool {
 }
 
 /// chela#609: the commands a `command` frame may name; `process_start.commands` lists them.
-pub const COMMAND_NAMES: [&str; 11] = [
+pub const COMMAND_NAMES: [&str; 14] = [
     "status",
     "bg",
     "skills",
@@ -704,6 +704,9 @@ pub const COMMAND_NAMES: [&str; 11] = [
     "retry",
     "proactive",
     "proposals",
+    "changes",
+    "undo",
+    "redo",
 ];
 
 /// chela#609: `args` is one typed line ([`command_args_ok`]). `model` takes nothing or `--list`:

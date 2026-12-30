@@ -279,6 +279,13 @@ pub enum ToolStatus {
     Error,
 }
 
+/// One path and outcome from a file replay command.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TurnFileResult {
+    pub path: String,
+    pub result: String,
+}
+
 /// ARI stream events.
 ///
 /// `#[non_exhaustive]`: additive variants must not break consumers (binding requirement
@@ -575,6 +582,12 @@ pub enum Event {
         lines: Vec<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         code: Option<String>,
+    },
+    /// Result of replaying a turn's files; relative paths and outcomes only.
+    TurnFiles {
+        turn: Option<u32>,
+        action: String,
+        files: Vec<TurnFileResult>,
     },
     /// chela#651 P1d (K7): `propose_plan` put this plan to the human. A
     /// proposal answer must name `plan_id` AND echo `plan_hash`.
@@ -1053,6 +1066,7 @@ impl Event {
             Self::SessionNote { .. } => "session_note",
             Self::SkillLoaded { .. } => "skill_loaded",
             Self::CommandReply { .. } => "command_reply",
+            Self::TurnFiles { .. } => "turn_files",
             Self::PlanProposed { .. } => "plan_proposed",
             Self::PlanResolved { .. } => "plan_resolved",
             Self::PlanProgress { .. } => "plan_progress",

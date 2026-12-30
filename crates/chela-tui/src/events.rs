@@ -1109,7 +1109,9 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
         | "message_delta"
         | "message_delta_reset"
         | "budget_charge"
-        | "plan_step_status" => vec![],
+        | "plan_step_status"
+        // The command_reply beside it lists the files.
+        | "turn_files" => vec![],
         // #609: in place, on the strip. A chunk for any call but the one shown there (a late
         // one, after its `tool_result`) is dropped.
         "tool_progress" => {
@@ -4299,7 +4301,7 @@ mod tests {
     /// until someone decides how it is shown.
     #[test]
     fn every_kernel_event_is_drawn_or_silent_by_choice() {
-        const SILENT: [&str; 15] = [
+        const SILENT: [&str; 16] = [
             // State only: the strip, the panel, the cost or the input queue shows it.
             "turn_start",
             "task_start",
@@ -4317,6 +4319,7 @@ mod tests {
             "policy_evaluated",
             "budget_charge",
             "plan_step_status",
+            "turn_files",
         ];
         let source = include_str!("../../chela-transport/src/lib.rs");
         let body = source
