@@ -6926,33 +6926,39 @@ where
         // body 7 times, each processed as a fresh instruction. A duplicate
         // is skipped ENTIRELY — no recall, no session push (an orphan user
         // role with no assistant reply is a provider 400), no provider call.
+        // chela#716: a wake turn is not user input; two separate events render the same
+        // wake text, and the goal self-check must run for each. Skipping the second wake
+        // blocks the goal for no answer and leaves waiting mail undelivered.
+        let dedup = self.wake_check.is_none();
         let input_hash = hash_input_with_attachments(
             &input_str,
             &self.turn_attachment_block,
             self.turn_skill.as_deref(),
         );
         let now = std::time::Instant::now();
-        while let Some((_, at)) = self.seen_user_inputs.front() {
-            if now.duration_since(*at).as_secs() >= INPUT_DEDUP_WINDOW_SECS {
-                self.seen_user_inputs.pop_front();
-            } else {
-                break;
+        if dedup {
+            while let Some((_, at)) = self.seen_user_inputs.front() {
+                if now.duration_since(*at).as_secs() >= INPUT_DEDUP_WINDOW_SECS {
+                    self.seen_user_inputs.pop_front();
+                } else {
+                    break;
+                }
             }
-        }
-        if self.seen_user_inputs.iter().any(|(h, _)| *h == input_hash) {
-            let _ = writeln!(
-                std::io::stderr(),
-                "[chela] duplicate message skipped (content match within {}m)",
-                INPUT_DEDUP_WINDOW_SECS / 60
-            );
-            return Ok(TurnSummary {
-                assistant_messages: vec![],
-                tool_results: vec![],
-                iterations: 0,
-                usage: chela_context::TokenUsage::default(),
-                context_exhausted: false,
-                ended: TurnEnd::DuplicateSkipped,
-            });
+            if self.seen_user_inputs.iter().any(|(h, _)| *h == input_hash) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[chela] duplicate message skipped (content match within {}m)",
+                    INPUT_DEDUP_WINDOW_SECS / 60
+                );
+                return Ok(TurnSummary {
+                    assistant_messages: vec![],
+                    tool_results: vec![],
+                    iterations: 0,
+                    usage: chela_context::TokenUsage::default(),
+                    context_exhausted: false,
+                    ended: TurnEnd::DuplicateSkipped,
+                });
+            }
         }
         if let Some((state, reset_budget)) = retry {
             if let Some(state) = state {
@@ -6962,9 +6968,11 @@ where
                 self.reset_task_budget();
             }
         }
-        self.seen_user_inputs.push_back((input_hash, now));
-        if self.seen_user_inputs.len() > INPUT_DEDUP_MAX_ENTRIES {
-            self.seen_user_inputs.pop_front();
+        if dedup {
+            self.seen_user_inputs.push_back((input_hash, now));
+            if self.seen_user_inputs.len() > INPUT_DEDUP_MAX_ENTRIES {
+                self.seen_user_inputs.pop_front();
+            }
         }
         // chela#560 (AC2): everything pushed from here on — turn-start
         // recall, retry hints, phase-transition recall — is turn-scoped.
@@ -21155,7 +21163,7 @@ for line in sys.stdin:
 
         use super::super::{
             apply_task_tool_call, ApiClient, ApiRequest, AssistantEvent, ConversationRuntime,
-            RuntimeError, StaticToolExecutor, StreamOutcome, MAX_GOAL_CHARS,
+            RuntimeError, StaticToolExecutor, StreamOutcome, TurnEnd, MAX_GOAL_CHARS,
         };
         use super::DenyAllPolicy;
         use crate::permissions::PermissionPolicy;
@@ -21742,6 +21750,64 @@ for line in sys.stdin:
             rt.run_turn("[chela wake] 1 event(s)").unwrap();
             assert_eq!(rt.end_wake_check(false), Ok(false));
             assert_eq!(stored(&rt), "active");
+        }
+
+        /// chela#716: two wake turns that render the same text are two separate events. The
+        /// user-input dedup must not skip the second one: a skipped wake answers no
+        /// goal_status, which blocks the goal, and waiting mail stays undelivered.
+        #[test]
+        fn identical_wake_turns_are_not_deduped_and_keep_the_goal_active() {
+            struct ContinueApi;
+            impl ApiClient for ContinueApi {
+                fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                    let answered = request.messages.last().is_some_and(|m| {
+                        m.blocks
+                            .iter()
+                            .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+                    });
+                    let events = if answered {
+                        vec![
+                            AssistantEvent::TextDelta("ok".to_string()),
+                            AssistantEvent::MessageStop,
+                        ]
+                    } else {
+                        vec![
+                            AssistantEvent::ToolUse {
+                                id: "g1".to_string(),
+                                name: "goal_status".to_string(),
+                                input: r#"{"status":"continue"}"#.to_string(),
+                            },
+                            AssistantEvent::MessageStop,
+                        ]
+                    };
+                    Ok(finished(events))
+                }
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let store =
+                SessionStore::open_or_create(&db_in(&dir), "m", "/tmp/chela-goal-wake").unwrap();
+            let mut rt = ConversationRuntime::new(
+                Session::new(),
+                ContinueApi,
+                StaticToolExecutor::new(),
+                PermissionPolicy::allow_all(),
+                vec!["base".to_string()],
+            )
+            .with_session_store(store);
+            rt.enable_goal_check();
+            rt.set_goal("ship", "operator").unwrap();
+            let wake = "[chela wake] 1 event(s): mail pending\nGoal self-check";
+            for turn in 0..2 {
+                rt.begin_wake_check();
+                let summary = rt.run_turn(wake).unwrap();
+                assert_ne!(summary.ended, TurnEnd::DuplicateSkipped, "wake turn {turn}");
+                assert_eq!(
+                    rt.end_wake_check(false),
+                    Ok(false),
+                    "wake turn {turn} answered"
+                );
+            }
+            assert_eq!(rt.goal_state(), Some(&GoalState::Active));
         }
 
         #[test]
