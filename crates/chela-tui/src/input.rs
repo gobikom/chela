@@ -149,14 +149,14 @@ impl Input {
         }
     }
 
-    // After a full row the cursor gets a row of its own, unless a visible cluster starts one there.
+    // A full row before a newline or at draft end still gets space for the cursor.
     fn position(&self, width: usize, rows: &[Range<usize>]) -> (usize, usize, bool) {
         let mut row = rows.partition_point(|r| r.start <= self.cursor) - 1;
         if self.row_end && row > 0 && rows[row - 1].end == self.cursor {
             row -= 1;
         }
         let col = cells(&self.text[rows[row].start..self.cursor]).min(width);
-        let extra = !self.row_end && col == width;
+        let extra = !self.row_end && col == width && self.cursor == rows[row].end;
         (row, col, extra)
     }
 
@@ -168,10 +168,7 @@ impl Input {
         let (row, col, extra) = self.position(width, rows);
         let mut lines: Vec<_> = rows.iter().map(|r| &self.text[r.clone()]).collect();
         if extra {
-            // Only clusters of width 0 can follow on the row; they move with the cursor.
-            let (full, rest) = lines[row].split_at(self.cursor - rows[row].start);
-            lines[row] = full;
-            lines.insert(row + 1, rest);
+            lines.insert(row + 1, "");
             return (lines, row + 1, 0);
         }
         (lines, row, col)
@@ -376,23 +373,22 @@ mod tests {
     #[test]
     fn cursor_before_a_zero_width_cluster_leaves_the_full_row() {
         let mut i = Input::default();
-        let history = History::default();
         for (text, rows) in [
             ("ab\tc", vec!["ab", "\tc"]),
             ("ab\t\nc", vec!["ab", "\t", "c"]),
             ("ab\rc\r\nd", vec!["ab", "\rc", "d"]),
+            ("ab\t", vec!["ab", "\t"]),
         ] {
             i.set(text);
             i.cursor = 2;
-            let (shown, row, col) = i.wrapped(2);
-            assert_eq!(
-                (shown.concat(), row, col),
-                (text.replace("\r\n", "").replace('\n', ""), 1, 0)
-            );
-            assert_eq!(shown[0], rows[0]);
-            i.vertical(2, true, &history);
-            assert_eq!((i.wrapped(2).1, i.wrapped(2).2), (0, 0));
+            assert_eq!(i.wrapped(2), (rows.clone(), 1, 0));
+            i.cursor = 0;
+            assert_eq!(i.wrapped(2), (rows, 0, 0), "the rows do not move");
         }
+        // A cursor inside a decomposed sara am does not split its row.
+        i.set("界\u{0E4D}\u{0E32}");
+        i.cursor = 6;
+        assert_eq!(i.wrapped(2), (vec!["界\u{0E4D}\u{0E32}"], 0, 2));
     }
 
     #[test]

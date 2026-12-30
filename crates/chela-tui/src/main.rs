@@ -1880,10 +1880,9 @@ fn on_card_key(
         }
     }
     if editing {
-        if matches!(
-            k.code,
-            KeyCode::Esc | KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
-        ) {
+        if matches!(k.code, KeyCode::Esc | KeyCode::Char(_) | KeyCode::Backspace)
+            || k.code == KeyCode::Delete && k.modifiers.is_empty()
+        {
             // A changed edit, or leaving it, is a new act: its refusal shows again.
             app.last_notice = None;
         }
@@ -3467,6 +3466,9 @@ mod input_box_tests {
         assert_eq!(app.input.view().2, 4);
         key(&mut app, KeyCode::Home, None);
         app.last_notice = Some("refused".into());
+        let held = KeyEvent::new(KeyCode::Delete, KeyModifiers::SHIFT);
+        on_key(held, &mut app, None).unwrap();
+        assert!(app.last_notice.is_some(), "nothing was edited");
         key(&mut app, KeyCode::Delete, None);
         assert_eq!(app.input.text(), "界");
         assert!(app.last_notice.is_none(), "a changed edit is a new act");

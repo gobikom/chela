@@ -1,4 +1,4 @@
 # Refs chela#715: draft keys, cached display rows, and in-memory session history belong to the terminal editor.
-# Production LOC from scripts/loc-count.py: chela-tui 8754 to 8936.
+# Production LOC from scripts/loc-count.py: chela-tui 8754 to 8933.
 [budgets]
-chela-tui = 182
+chela-tui = 179
