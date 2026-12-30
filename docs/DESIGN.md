@@ -470,7 +470,7 @@ A proactive one-shot requires `--proactive-max-wall <duration>` and accepts
 input, startup, the turn and finalization. Cooperative exit records `process_end`.
 If the process is still blocked 35 seconds after the deadline, the watchdog
 takes the exit lock, tries for up to 100 ms to write a stderr diagnostic, runs the
-exit sweep, then exits 9, or 8 when STOP came first.
+exit sweep, then exits 9, or with the outcome that was already decided (8 for STOP).
 Before SIGTERM or SIGKILL, chela normally freezes each tracked process group
 (stdio MCP servers, bash and agent trees) with SIGSTOP so a shell cannot start
 its next statement when its child dies. SIGTERM is followed by SIGCONT so TERM
@@ -1515,9 +1515,9 @@ resume(session_id) -> session                           # reattach from SQLite s
 - **Forced framed exit:** A second TERM kills tracked command groups without a TERM grace.
   Chela sub-agents share up to 250 ms from the start of the request pass to kill their own
   tracked groups. Busy sub-agents are retried after ordinary groups are killed. At the
-  deadline the parent sends SIGKILL to any sub-agent groups that remain, busy ones last
-  because their signal waits until the owner is free. This is a sweep window, not the total
-  time to exit.
+  deadline the parent sends SIGKILL to any sub-agent groups that remain. One whose
+  owner is busy gets it as soon as the owner is free, without holding up the others. This
+  is a sweep window, not the total time to exit.
   The TUI still sends SIGKILL to the session 500 ms after its second TERM if the session is
   still running. A sub-agent that cannot run its cleanup can still leave separate command
   groups behind.

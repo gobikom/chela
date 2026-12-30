@@ -526,9 +526,19 @@ impl ReapOwner {
     /// Sends `sig` while the leader still pins the group; ESRCH if already reaped.
     #[cfg(unix)]
     fn signal_live(&self, sig: libc::c_int, stop_budget: &Cell<Duration>) -> Result<(), i32> {
-        let Ok(mut inner) = self.live() else {
+        let Ok(inner) = self.live() else {
             return Err(libc::ESRCH);
         };
+        self.signal_pinned(inner, sig, stop_budget)
+    }
+
+    #[cfg(unix)]
+    fn signal_pinned(
+        &self,
+        mut inner: MutexGuard<'_, Inner>,
+        sig: libc::c_int,
+        stop_budget: &Cell<Duration>,
+    ) -> Result<(), i32> {
         signal_group_with_budget(self.pgid, sig, stop_budget).inspect_err(|&errno| {
             if errno == libc::ESRCH {
                 let _ = inner.reap_step();
@@ -718,6 +728,15 @@ impl SweepTarget for ReapOwner {
         #[cfg(not(unix))]
         {
             Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    fn try_sweep_kill(&self, stop_budget: &Cell<Duration>) -> Option<Result<(), i32>> {
+        match self.try_live() {
+            Ok(Some(inner)) => Some(self.signal_pinned(inner, libc::SIGKILL, stop_budget)),
+            Ok(None) => None,
+            Err(_) => Some(Err(libc::ESRCH)),
         }
     }
 
@@ -1062,15 +1081,18 @@ pub(crate) mod tests {
             scope.spawn(move || {
                 let request = owner.request_fast_exit();
                 let gone = owner.sweep_gone(&Cell::new(Duration::ZERO));
-                send.send((request, gone)).unwrap();
+                let killed = owner.try_sweep_kill(&Cell::new(Duration::ZERO));
+                send.send((request, gone, killed)).unwrap();
             });
             recv.recv_timeout(Duration::from_secs(5))
         });
+        let killed = owner.try_sweep_kill(&Cell::new(Duration::ZERO));
         owner.panic_cleanup();
         assert_eq!(
             reply.expect("blocked on the owner lock"),
-            (FastExitRequest::Busy, false)
+            (FastExitRequest::Busy, false, None)
         );
+        assert_eq!(killed, Some(Ok(())));
     }
 
     #[test]
