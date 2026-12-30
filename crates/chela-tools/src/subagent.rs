@@ -2191,7 +2191,7 @@ impl SubagentContext {
         };
         let pid = child.id();
         // chela#59: from the spawn on, ONE owner signals and reaps the leader.
-        let owner = ReapOwner::new(child);
+        let owner = ReapOwner::with_fast_exit(child, true);
         // chela#1440: from the spawn on, a panic in this frame must not orphan the child.
         let mut panic_guard = ReapGuard::new(&owner);
         chela_policy::process_registry::seam("subagent-spawned");
@@ -2968,7 +2968,11 @@ pub fn watch_parent_from_env() -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn die_with_group() -> ! {
-    chela_providers::process_group::kill_all();
+    chela_policy::process_registry::fast_sweep_for_exit(exit_parent_watch)
+}
+
+#[cfg(target_os = "macos")]
+fn exit_parent_watch() -> ! {
     // SAFETY: getpgrp/getpid take no arguments; kill(0) signals this process's own group,
     // and only when it leads that group (spawned with process_group(0)), so a hand-set
     // variable cannot signal a shell's job.
@@ -8390,7 +8394,7 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
     fn a_child_stopped_by_cancel_halt_or_cap_has_an_unknown_cost() {
         let reason =
             Some("cost unknown (a child was stopped before it exited) with a max_usd cap set");
-        let script = format!("{}\nsleep 30", writes("x"));
+        let script = format!("{}\n: > \"${{0%/*}}/staged\"\nexec sleep 30", writes("x"));
         let capped = || {
             Arc::new(ProactiveBudget::new(Limits {
                 max_usd: Some(100.0),
@@ -8404,14 +8408,15 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
         ctx.budget = Some(Arc::clone(&budget));
         let token = CancellationToken::new();
         ctx.cancel = Some(token.clone());
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(500));
+        let staged = f.dir.join("staged");
+        let trigger = std::thread::spawn(move || {
+            wait_for_file(&staged);
+            assert!(staged.exists(), "child did not stage its result");
             token.cancel();
         });
-        assert_eq!(
-            ctx.run_blocking("c", CALL).expect_err("cancel").to_string(),
-            "interrupted"
-        );
+        let error = ctx.run_blocking("c", CALL).expect_err("cancel").to_string();
+        trigger.join().unwrap();
+        assert_eq!(error, "interrupted");
         assert_eq!(
             (budget.exhausted().as_deref(), budget.spent().usd),
             (reason, 0.5)
@@ -8422,11 +8427,14 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
         let mut ctx = f.ctx();
         ctx.budget = Some(Arc::clone(&budget));
         let background = Arc::clone(&ctx.background);
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(500));
+        let staged = f.dir.join("staged");
+        let trigger = std::thread::spawn(move || {
+            wait_for_file(&staged);
+            assert!(staged.exists(), "child did not stage its result");
             background.set_halted(true);
         });
         let error = ctx.run_blocking("h", CALL).expect_err("halt").to_string();
+        trigger.join().unwrap();
         assert!(error.starts_with("proactive_hard_stop:"), "{error}");
         assert_eq!(
             (budget.exhausted().as_deref(), budget.spent().usd),
