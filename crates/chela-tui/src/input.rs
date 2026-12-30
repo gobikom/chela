@@ -182,6 +182,15 @@ impl Input {
         if !extra {
             self.cursor = if end { rows[row].end } else { rows[row].start };
             self.row_end = end && !rows[row].is_empty();
+            // There is no cursor cell between a full row and its soft wrap.
+            if self.row_end
+                && rows
+                    .get(row + 1)
+                    .is_some_and(|next| next.start == self.cursor)
+                && cells(&self.text[rows[row].clone()]) >= width
+            {
+                self.left();
+            }
         }
     }
 
@@ -209,6 +218,10 @@ impl Input {
             }
             self.cursor = at;
             self.row_end = at == range.end && !range.is_empty();
+        } else if !up && !extra && cells(&self.text[rows[row].clone()]) >= width {
+            // Down from the last text row can reach its cursor-only row.
+            self.cursor = self.text.len();
+            self.row_end = false;
         } else {
             self.recall(history, up);
         }
@@ -226,14 +239,10 @@ impl Input {
                     self.row_end,
                 )
             });
-            let column = self.column;
             self.set(line);
-            self.column = column;
             self.recalled = Some((index, saved.1, saved.2, saved.3));
         } else if let Some((_, text, cursor, row_end)) = self.recalled.take_if(|_| !up) {
-            let column = self.column;
             self.changed();
-            self.column = column;
             (self.text, self.cursor, self.row_end) = (text, cursor, row_end);
         }
     }
@@ -355,6 +364,47 @@ mod tests {
             }
             assert_eq!(i.take(), text);
         }
+    }
+
+    #[test]
+    fn daily_end_and_delete_agree_on_a_full_wrapped_row() {
+        let mut input = Input::default();
+        for cluster in ["ab", "น้ำ", "界"] {
+            input.set(&format!("xy{cluster}z"));
+            input.home();
+            input.row_edge(4, true);
+            let (_, row, col) = input.wrapped(4);
+            assert_eq!((row, col), (0, if cluster == "ab" { 3 } else { 2 }));
+            input.delete();
+            assert_eq!(input.text(), if cluster == "ab" { "xyaz" } else { "xyz" });
+        }
+    }
+
+    #[test]
+    fn daily_a_recall_starts_a_new_vertical_column() {
+        let mut input = Input::default();
+        let mut history = History::default();
+        history.record("abcd\nxyz".into());
+        input.vertical(8, true, &history);
+        assert_eq!(input.view().2, 3);
+        input.vertical(8, true, &history);
+        assert_eq!((input.view().1, input.view().2), (0, 3));
+        input.vertical(8, false, &history);
+        assert_eq!((input.view().1, input.view().2), (1, 3));
+    }
+
+    #[test]
+    fn daily_down_returns_to_the_cursor_row_at_a_full_draft_end() {
+        let mut input = Input::default();
+        let history = History::default();
+        input.set("abcdab界");
+        assert_eq!(input.wrapped(4).1, 2);
+        input.vertical(4, true, &history);
+        assert_eq!((input.wrapped(4).1, input.wrapped(4).2), (1, 0));
+        input.vertical(4, false, &history);
+        assert_eq!((input.wrapped(4).1, input.wrapped(4).2), (2, 0));
+        input.insert("!");
+        assert_eq!(input.text(), "abcdab界!");
     }
 
     #[test]
