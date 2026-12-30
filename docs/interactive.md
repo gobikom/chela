@@ -24,8 +24,9 @@ With `--proactive`, background work, timers and mail can start a turn while the 
 idle and its goal is active. Your queued input goes first. A wake is a prompt, not a command,
 and `/retry` never retries it. Use `/proactive status`, `/proactive pause 5m` or
 `/proactive off` to control wakes. A hard STOP stays in force after the file is removed;
-use `/proactive resume` to release it. If a STOP file is present at startup, wakes are
-never armed in that session, even after `/proactive resume`.
+use `/proactive resume` to release it. If a hard STOP is present at startup, wakes arm
+only after a successful resume, unless you turned them off or the budget is closed.
+A soft STOP at startup still leaves wakes unarmed for that session.
 
 For framed input, this works only over stdin with `--approval-channel`, not with
 `--session-dir`, `--detach` or `--attach`. `chela-tui` keeps answering approvals on by
@@ -33,8 +34,9 @@ default for `--proactive` and the interactive proactive flags beside it; only
 `--no-answer-approvals` turns it off. With `--unattended`, calls that need approval
 are saved as proposals while you are idle. Use `/proposals` to list them and
 `/proposals approve <id>` to run one you have reviewed. While a hard STOP is in force an approval
-is refused, nothing runs, and that proposal is used up. This holds in both the plain and the
-framed chat.
+is refused, nothing runs, and that proposal is used up. An approved command that exits
+with an error or is killed reports why it failed, and the proposal is still used up.
+This holds in both plain and framed chat.
 
 ## Commands
 

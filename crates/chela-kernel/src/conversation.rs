@@ -4340,8 +4340,19 @@ where
         };
         // chela#10: a replay never enters the model's context, nor do its images.
         drop(self.tool_executor.take_images());
+        let display = self.tool_executor.take_display();
         match result {
-            Ok(output) => ApprovedOutcome::Ran { ok: true, output },
+            Ok(output) => match display
+                .map(|display| display.status)
+                .filter(|status| status.failed())
+                .and_then(chela_context::ResultStatus::label)
+            {
+                Some(reason) => ApprovedOutcome::Ran {
+                    ok: false,
+                    output: format!("command failed: {reason}\n{output}"),
+                },
+                None => ApprovedOutcome::Ran { ok: true, output },
+            },
             Err(error) => ApprovedOutcome::Ran {
                 ok: false,
                 output: error.to_string(),
@@ -6162,6 +6173,7 @@ where
         self.mail.reset(self.session_store.as_mut());
         self.turn_number = 0;
         self.task_state = None;
+        self.pending_retry = None;
         // chela#554 review I1 (dev-glm): step tracking is task-scoped — a
         // reset between tasks must not leave the previous task's phase/step
         // armed to auto-infer into whatever task the next input creates.
@@ -10621,6 +10633,32 @@ mod tests {
         runtime.retry_with(None, true);
         runtime.run_turn("new retry").unwrap();
         assert_eq!(runtime.api_client.0, 0);
+    }
+
+    #[test]
+    fn reset_discards_a_pending_retry_without_resetting_the_next_framed_budget() {
+        struct Budget(u32);
+        impl ApiClient for Budget {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                SimpleApi.stream(request)
+            }
+            fn reset_task_budget(&mut self) -> TaskBudgetReset {
+                self.0 = 0;
+                TaskBudgetReset::Applied
+            }
+        }
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            Budget(42),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec![],
+        );
+        runtime.retry_with(Some(TaskState::new("old task")), true);
+        runtime.reset().unwrap();
+        runtime.set_framed_prompt("new prompt");
+        runtime.run_turn("new prompt").unwrap();
+        assert_eq!((runtime.task_state(), runtime.api_client.0), (None, 42));
     }
 
     #[test]

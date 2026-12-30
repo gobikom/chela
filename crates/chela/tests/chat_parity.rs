@@ -612,7 +612,7 @@ fn framed_proactive_commands_follow_the_start_flags() {
                 if !enabled {
                     "needs --"
                 } else if name == "proactive" {
-                    "not armed"
+                    "wakes held"
                 } else {
                     "usage:"
                 },
@@ -624,10 +624,12 @@ fn framed_proactive_commands_follow_the_start_flags() {
                 .unwrap();
             assert_eq!(
                 reply["code"],
-                if proposals && name == "proposals" {
-                    "failed"
-                } else {
+                if !enabled {
                     "unavailable"
+                } else if name == "proactive" {
+                    "ok"
+                } else {
+                    "failed"
                 }
             );
         }
@@ -642,8 +644,13 @@ fn framed_proactive_commands_follow_the_start_flags() {
         if proactive {
             chat.frame(command_frame("proactive", "resume"));
             chat.wait_evidence(Evidence::Reply("proactive", "still says `hard`"));
-            assert_eq!(codes(&chat, "proactive"), ["unavailable", "refused"]);
-            assert!(!chat.has(Evidence::Event("killed_by_switch", "")));
+            assert_eq!(codes(&chat, "proactive"), ["ok", "refused"]);
+            let stop = sandbox.path("chela-home/proactive/STOP");
+            std::fs::remove_file(stop).unwrap();
+            chat.frame(command_frame("proactive", "resume"));
+            chat.wait_evidence(Evidence::Reply("proactive", "hard STOP released"));
+            chat.frame(command_frame("proactive", "status"));
+            chat.wait_evidence(Evidence::Reply("proactive", "[proactive] armed ·"));
         }
         assert!(mock.bodies().is_empty());
         chat.finish();
@@ -976,6 +983,45 @@ fn framed_reports_budget_closed_after_wake_turn() {
 }
 
 #[test]
+fn identical_timer_firings_each_run_and_charge_once() {
+    let sandbox = Sandbox::new();
+    let timer = || {
+        Reply::tool(
+            "wake_after",
+            &json!({"seconds": 10, "label": "check again"}),
+        )
+    };
+    let mock = Mock::start(move |body, n| match n {
+        0 | 3 => timer(),
+        2 | 5 => {
+            assert!(is_wake(body));
+            Reply::tool("goal_status", &json!({"status": "continue"}))
+        }
+        _ => Reply::text("ok"),
+    });
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &["--proactive"]);
+    chat.frame(command_frame("goal", "ship it"));
+    chat.wait_evidence(Evidence::Reply("goal", "goal set"));
+    chat.say("set the repeating check");
+    chat.wait_turns(3);
+    let events = chat.events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["type"] == "task_start" && e["wake_source"] == "timer")
+            .count(),
+        2
+    );
+    let charges: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "budget_charge" && e["kind"] == "wake")
+        .map(|e| e["spent"].clone())
+        .collect();
+    assert_eq!(charges, [json!(1), json!(2)]);
+    chat.finish();
+}
+
+#[test]
 fn both_chat_loops_replay_workspace_files_and_notify_the_model() {
     for kind in BOTH {
         let sandbox = Sandbox::new();
@@ -1070,6 +1116,67 @@ fn command_text(kind: Loop, name: &'static str, text: &'static str) -> Evidence 
 }
 
 #[test]
+fn failed_proposal_reports_exit_and_signal_and_is_used_up() {
+    for kind in BOTH {
+        let sandbox = Sandbox::new();
+        let mock = Mock {
+            url: "http://127.0.0.1:1".into(),
+            bodies: Arc::default(),
+        };
+        let mut chat = Chat::start(
+            kind,
+            &sandbox,
+            &mock,
+            &["--policy", "allow-all", "--proactive", "--unattended"],
+        );
+        send_command(&mut chat, kind, "proposals", "list");
+        chat.wait_evidence(command_text(kind, "proposals", "none in this session"));
+        let db = rusqlite::Connection::open(sandbox.path("chela-home/sessions.db")).unwrap();
+        let wait_reply = |chat: &mut Chat<'_>, text: &str| {
+            chat.wait(text, |c| match kind {
+                Loop::Plain => c.stderr.lock().unwrap().contains(text),
+                Loop::Framed => c.events().iter().any(|e| {
+                    e["type"] == "command_reply"
+                        && e["command"] == "proposals"
+                        && e["lines"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|line| line.as_str().is_some_and(|line| line.contains(text)))
+                }),
+            });
+        };
+        for (command, reason) in [("exit 7", "exit 7"), ("kill -TERM $$", "signal 15")] {
+            let input = json!({"command": command}).to_string();
+            assert_eq!(db.execute(
+                "INSERT INTO proposals (session_id, tool, input, reason, risk, status, created_at)
+                 SELECT id, 'bash', ?1, 'test', 'test', 'open', 'test' FROM sessions",
+                [&input],
+            ).unwrap(), 1);
+            let id = db.last_insert_rowid();
+            send_command(&mut chat, kind, "proposals", &format!("show {id}"));
+            chat.wait_evidence(command_text(kind, "proposals", command));
+            send_command(&mut chat, kind, "proposals", &format!("approve {id}"));
+            assert!(
+                chat.poll(Duration::from_secs(10), |c| match kind {
+                    Loop::Plain => c.stderr.lock().unwrap().contains(&format!("#{id} failed")),
+                    Loop::Framed => codes(c, "proposals")
+                        .last()
+                        .is_some_and(|code| code == "failed"),
+                }),
+                "{}",
+                chat.report()
+            );
+            wait_reply(&mut chat, &format!("#{id} failed"));
+            wait_reply(&mut chat, &format!("command failed: {reason}"));
+            send_command(&mut chat, kind, "proposals", &format!("approve {id}"));
+            wait_reply(&mut chat, &format!("#{id} is failed"));
+        }
+        chat.finish();
+    }
+}
+
+#[test]
 fn a_proposal_approval_runs_once_and_can_be_interrupted() {
     for kind in BOTH {
         proposal_approval_runs_once(kind);
@@ -1116,9 +1223,13 @@ fn proposal_approval_runs_once(kind: Loop) {
     } else {
         chat.stop();
     }
-    chat.wait_evidence(command_text(kind, "proposals", "\"interrupted\": true"));
+    chat.wait_evidence(command_text(
+        kind,
+        "proposals",
+        "command failed: interrupted",
+    ));
     send_command(&mut chat, kind, "proposals", &format!("approve {id}"));
-    chat.wait_evidence(command_text(kind, "proposals", "is executed"));
+    chat.wait_evidence(command_text(kind, "proposals", "is failed"));
     assert_eq!(std::fs::read_to_string(marker).unwrap(), "ran\n");
     assert!(mock.bodies().is_empty());
     chat.finish();

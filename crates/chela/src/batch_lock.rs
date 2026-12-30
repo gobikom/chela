@@ -82,23 +82,37 @@ pub(crate) fn strictest(
     }
 }
 
-/// The strictest level in a record of one preset per line; empty means none was recorded.
-/// Anything else is an error, so a damaged record never reads as a looser level.
-fn parse_record(bytes: &[u8]) -> Result<Option<SandboxPreset>, &'static str> {
+/// Return the strictest level and the suffix needed to finish a cut append.
+fn parse_record(
+    bytes: &[u8],
+) -> Result<(Option<SandboxPreset>, Option<&'static str>), &'static str> {
     const BAD: &str = "the batch's sandbox record is not readable; use a new batch_id";
-    if bytes.is_empty() {
-        return Ok(None);
-    }
     let text = std::str::from_utf8(bytes).map_err(|_| BAD)?;
-    let lines = text.strip_suffix('\n').ok_or(BAD)?;
-    lines.split('\n').try_fold(None, |level, line| {
-        let next = line.parse::<SandboxPreset>().map_err(|_| BAD)?;
-        Ok(strictest(level, Some(next)))
-    })
+    let (lines, tail) = text
+        .rfind('\n')
+        .map_or(("", text), |i| text.split_at(i + 1));
+    let mut level = None;
+    for line in lines.split_terminator('\n') {
+        level = strictest(level, Some(line.parse().map_err(|_| BAD)?));
+    }
+    if tail.is_empty() {
+        return Ok((level, None));
+    }
+    // A cut append leaves a prefix. Keep the strongest level it could have written.
+    for preset in [
+        SandboxPreset::ReadOnly,
+        SandboxPreset::WorkspaceWrite,
+        SandboxPreset::DangerFullAccess,
+    ] {
+        if let Some(suffix) = preset.as_str().strip_prefix(tail) {
+            return Ok((strictest(level, Some(preset)), Some(suffix)));
+        }
+    }
+    Err(BAD)
 }
 
-/// The level recorded in an open lock file; leaves the position at the end of the record.
-fn read_level(file: &mut File) -> Result<Option<SandboxPreset>, String> {
+/// Read an open record and leave the position at its end.
+fn read_record(file: &mut File) -> Result<(Option<SandboxPreset>, Option<&'static str>), String> {
     file.rewind()
         .map_err(|e| format!("seek the batch's sandbox record: {e}"))?;
     let mut bytes = Vec::new();
@@ -108,7 +122,18 @@ fn read_level(file: &mut File) -> Result<Option<SandboxPreset>, String> {
     if bytes.len() as u64 > RECORD_MAX {
         return Err("the batch's sandbox record is too long; use a new batch_id".into());
     }
-    parse_record(&bytes).map_err(Into::into)
+    let record = parse_record(&bytes)?;
+    if record
+        .1
+        .is_some_and(|suffix| bytes.len() + suffix.len() + 1 > RECORD_MAX as usize)
+    {
+        return Err("the batch's sandbox record is too long; use a new batch_id".into());
+    }
+    Ok(record)
+}
+
+fn read_level(file: &mut File) -> Result<Option<SandboxPreset>, String> {
+    read_record(file).map(|(level, _)| level)
 }
 
 fn open_existing(path: &Path) -> io::Result<Option<File>> {
@@ -156,20 +181,25 @@ impl BatchLock {
         &mut self,
         level: Option<SandboxPreset>,
     ) -> Result<Option<u64>, String> {
-        let recorded = read_level(&mut self.current)?;
+        let (recorded, suffix) = read_record(&mut self.current)?;
+        if let Some(suffix) = suffix {
+            self.append_level(suffix)?;
+        }
         if strictest(recorded, level) == recorded {
             return Ok(None);
         }
         let len = (self.current)
             .stream_position()
             .map_err(|e| format!("locate the batch's sandbox record: {e}"))?;
-        let line = format!("{}\n", level.map_or("", SandboxPreset::as_str));
-        (self
-            .current
-            .write_all(line.as_bytes())
-            .and_then(|()| self.current.sync_all()))
-        .map_err(|e| format!("write the batch's sandbox record: {e}"))?;
+        self.append_level(level.map_or("", SandboxPreset::as_str))?;
         Ok(Some(len))
+    }
+
+    fn append_level(&mut self, text: &str) -> Result<(), String> {
+        self.current
+            .write_all(format!("{text}\n").as_bytes())
+            .and_then(|()| self.current.sync_all())
+            .map_err(|e| format!("write the batch's sandbox record: {e}"))
     }
 
     pub(crate) fn restore_record(&self, len: u64) -> io::Result<()> {
@@ -376,12 +406,34 @@ mod tests {
     }
 
     #[test]
+    fn cut_level_writes_reopen_at_the_strictest_possible_level() {
+        for (older, level) in [(None, FULL), (FULL, WW), (WW, RO), (RO, WW)] {
+            let level = level.unwrap();
+            let name = level.as_str();
+            for cut in 1..=name.len() {
+                let home = tempfile::tempdir().unwrap();
+                let (mut lock, path) = acquire(home.path(), "/w", "rel").unwrap();
+                lock.record_level(older).unwrap();
+                lock.current.write_all(&name.as_bytes()[..cut]).unwrap();
+                drop(lock);
+                let expected = strictest(older, Some(level));
+                assert_eq!(peek_level(home.path(), "/w", "rel"), Ok(expected));
+                let (mut lock, _) = acquire(home.path(), "/w", "rel").unwrap();
+                assert_eq!(lock.read_level(), Ok(expected));
+                lock.record_level(RO).unwrap();
+                assert_eq!(std::fs::read(&path).unwrap().last(), Some(&b'\n'));
+                assert_eq!(peek_level(home.path(), "/w", "rel"), Ok(RO));
+            }
+        }
+    }
+
+    #[test]
     fn a_damaged_record_is_refused() {
         for bytes in [
-            "read-only".as_bytes(),
-            b"\n",
+            b"\n".as_slice(),
             b"read-only\n\n",
-            b"read-only\nworkspace",
+            b"read-only\nunknown",
+            b"read\nworkspace-write\n",
             b"Read-Only\n",
             b"read-only\r\n",
             b"\xff\n",

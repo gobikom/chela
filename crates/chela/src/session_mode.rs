@@ -3458,6 +3458,28 @@ mod tests {
     }
 
     #[test]
+    fn framed_resume_does_not_arm_a_startup_hard_stop_with_a_closed_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let stop = dir.path().join("proactive/STOP");
+        std::fs::create_dir(stop.parent().unwrap()).unwrap();
+        std::fs::write(&stop, "hard").unwrap();
+        let hub = Arc::new(chela_kernel::wake::WakeHub::new(Duration::ZERO));
+        let budget = Arc::new(chela_tools::budget::ProactiveBudget::new(Default::default()));
+        budget.close("test budget exhausted");
+        let setup = proactive::setup(hub.clone(), dir.path().into(), "test", None, Some(budget));
+        let halt = setup.control();
+        let proactive::Setup::Armed(p) = setup else {
+            panic!("startup hard STOP must keep the wake thread available");
+        };
+        std::fs::remove_file(stop).unwrap();
+        let reply =
+            proactive::framed_command_reply("resume", Some(&p), Some(&halt), Instant::now());
+        assert_eq!(reply.unwrap().0, "ok");
+        assert!(!halt.held());
+        assert!(!hub.armed());
+    }
+
+    #[test]
     fn framed_budget_close_reports_once_and_never_for_an_unarmed_session() {
         let dir = tempfile::tempdir().unwrap();
         let hub = Arc::new(chela_kernel::wake::WakeHub::new(Duration::ZERO));

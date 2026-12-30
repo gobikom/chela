@@ -44,7 +44,9 @@ are not refused, and symlinks deeper inside a settings folder are not checked. A
 in `config.json` is in force. A rerun or resume needs no flag, a stricter level tightens the
 record from then on, and a looser one changes nothing. If only the config sets a level, nothing
 is recorded. Deleting or emptying the batch's lock records under `orchestrate-locks/` forgets the
-level; an unreadable record refuses the run. A chela without this feature ignores the kept level.
+level. A cut final line is read as the strongest level it could have recorded; the batch
+still keeps all stricter levels from complete lines. If the record cannot be read safely,
+the run refuses and asks for a new `batch_id`. A chela without this feature ignores the kept level.
 If the sandbox cannot start, the batch exits `1` with the reason in fixed words before recording
 any tasks, though `--issues` fetches the issues first. This sandbox option needs the
 in-process worker: `exec-claude` and named workers are refused, also for a batch that already

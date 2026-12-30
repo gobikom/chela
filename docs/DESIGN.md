@@ -1284,8 +1284,9 @@ resume(session_id) -> session                           # reattach from SQLite s
     reader goes on. A client sends the frame only when `commands` lists the name.
     `goal`, `compact`, `proactive` and `proposals` answer with one `command_reply` each, which has a
     `code`: `ok`, `refused` (the goal was not changed, the approval was refused, or a STOP file holds
-    `resume`), `failed` (also a goal that cannot be stored, or wrong usage), `unavailable` (the session
-    was not started with the flag), `nothing_to_compact`, `interrupted` or `blocked` (a PreCompact
+    `resume`), `failed` (an approved command failed, the goal could not be stored, or wrong usage),
+    `unavailable` (the session was not started with the flag), `nothing_to_compact`, `interrupted`
+    or `blocked` (a PreCompact
     hook or an unreadable goal); no other reply has one. A turn counts as running while `compact`
     works, so an `interrupt` cancels it and leaves the history; one that comes later is refused
     `no_turn_running`. A billing error is the plain REPL's `credits_exhausted` `error` event, then

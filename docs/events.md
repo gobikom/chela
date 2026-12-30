@@ -58,7 +58,8 @@ A `/diff` reply has code `ok`, `partial` if some selected files could not be sho
 or `refused` if none could be shown. Its lines can include redacted hunks.
 
 A wake turn uses the normal turn events and adds `wake_source` to `task_start`.
-It emits no `input_taken`. A STOP switch reports `killed_by_switch`, a held goal
+It emits no `input_taken`. A STOP switch reports `killed_by_switch`; a hard STOP does not
+report a second event when its file disappears while the STOP is latched. A held goal
 reports `goal_wake_held`, and an exhausted wake budget reports `budget_exhausted`.
 
 A key is left out when there is nothing to report or the value is not known. The path and
