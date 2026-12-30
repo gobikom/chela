@@ -4,6 +4,12 @@
 
 The draft box starts at one text row and grows to six, with fewer rows on short terminals. The status strip, draft box, and footer sit at the bottom of the inline viewport. Long lines wrap on screen without changing what Enter sends; `ctrl+j` inserts a real newline. If the draft is taller than the box, it scrolls to keep the cursor visible and shows the cursor row and total rows on the bottom border when there is room. With the slash list open, the box stays at one text row.
 
+## Tool rows
+
+Successful file reads, searches and file listings, and clean shell commands share one dim summary row. The summary appears before the next transcript entry or when the turn ends. Failed and unfinished calls keep their own rows. The status strip shows the newest running tool and, when there is room, its command or path.
+
+Press `ctrl+o` to open the most recent group, expandable tool output, or collapsed diff. For a group, it shows the call rows and their kept output in call order and reports how many rows did not fit. Use `chela-tui --tool-rows all` to show each call and result separately; `--tool-rows grouped` is the default. Put this option before chela's options. It does not change `--plain` output.
+
 ## Work panel
 
 ctrl+t opens a work panel in place of the input box. It has four tabs:
