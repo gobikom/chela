@@ -282,7 +282,7 @@ pub fn read_file_fingerprinted_with_ctx(
         start_index.saturating_add(limit).min(lines.len())
     });
     let selected = lines[start_index..end_index].join("\n");
-    crate::turn_files::begin_write().note_read(&absolute_path, witness);
+    crate::turn_files::note_read(&absolute_path, witness);
 
     Ok((
         ReadFileOutput {
@@ -336,7 +336,8 @@ pub fn edit_file_with_ctx(
     // reintroduce the same check-then-use gap this function just closed for the read.
     let recording = crate::turn_files::begin_write();
     let (mut file, absolute_path) = open_confined_for_write(path, ctx)?;
-    recording.require_read(&absolute_path, fingerprint_of(&file.metadata()?))?;
+    let path_lock = recording.lock_path(&absolute_path);
+    path_lock.require_read(fingerprint_of(&file.metadata()?))?;
     let mut original_file = String::new();
     file.read_to_string(&mut original_file)?;
     if old_string == new_string {
@@ -363,8 +364,7 @@ pub fn edit_file_with_ctx(
     let pin = crate::user_read_gate::installed_read_pin();
     let servable = crate::user_read_gate::servable(pin, &file, original_file.as_bytes());
     file.seek(io::SeekFrom::Start(0))?;
-    recording.record(
-        &absolute_path,
+    path_lock.record(
         &mut file,
         Some(original_file.as_bytes()),
         updated.as_bytes(),
@@ -375,7 +375,8 @@ pub fn edit_file_with_ctx(
     } else {
         crate::user_read_gate::forget_written(&file);
     }
-
+    drop(path_lock);
+    drop(recording);
     Ok(EditFileOutput {
         file_path: absolute_path.to_string_lossy().into_owned(),
         old_string: old_string.to_owned(),
@@ -2094,10 +2095,11 @@ fn open_confined_for_write(path: &str, ctx: &ConfinementContext) -> io::Result<(
 /// `openat` create is anchored to that VERIFIED parent handle exactly as the
 /// workspace case is.
 #[cfg(unix)]
-fn create_file_confined_with_ctx(
+fn create_file_confined_with_ctx<'a>(
     path: &str,
     ctx: &ConfinementContext,
-) -> io::Result<(File, PathBuf, bool)> {
+    recording: &'a crate::turn_files::Recording<'_>,
+) -> io::Result<(File, PathBuf, bool, crate::turn_files::PathLock<'a>)> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::io::{AsRawFd, FromRawFd};
@@ -2144,6 +2146,9 @@ fn create_file_confined_with_ctx(
     refuse_git_internals(&target)?; // canonical parent: a symlink into `.git/` is caught here
     refuse_vendored_copy(&target)?;
 
+    // Reserve the canonical target before O_EXCL so another writer cannot record
+    // an empty newly created file as the first state of the turn.
+    let path_lock = recording.lock_path(&target);
     // SAFETY: `openat(2)` with O_CREAT|O_EXCL|O_NOFOLLOW relative to the
     // verified parent FD. O_NOFOLLOW refuses a leaf that is a symlink, closing
     // the create-side of the swap race; O_EXCL makes creation atomic.
@@ -2174,14 +2179,20 @@ fn create_file_confined_with_ctx(
         // Verify the created object is what the canonical path now names.
         verify_handle_matches_path(&file, &target, ctx)?;
         created.disarm();
-        Ok((file, target, true))
+        Ok((file, target, true, path_lock))
     } else {
         let error = create_error.expect("fd < 0 implies create_error was captured");
         if error.kind() == io::ErrorKind::AlreadyExists {
             // Existing file: the standard write-open discipline applies.
             let (file, checked) = open_confined_for_write(&target.to_string_lossy(), ctx)?;
             created.disarm();
-            Ok((file, checked, false))
+            let path_lock = if checked == target {
+                path_lock
+            } else {
+                drop(path_lock);
+                recording.lock_path(&checked)
+            };
+            Ok((file, checked, false, path_lock))
         } else {
             Err(error)
         }
@@ -2194,10 +2205,11 @@ fn create_file_confined_with_ctx(
 /// chela's target is Linux; see `same_object`'s non-unix note for the same
 /// precedent.
 #[cfg(not(unix))]
-fn create_file_confined_with_ctx(
+fn create_file_confined_with_ctx<'a>(
     path: &str,
     ctx: &ConfinementContext,
-) -> io::Result<(File, PathBuf, bool)> {
+    recording: &'a crate::turn_files::Recording<'_>,
+) -> io::Result<(File, PathBuf, bool, crate::turn_files::PathLock<'a>)> {
     crate::user_read::session_root_check()?; // chela#41, as the unix arm
     let ctx = &ConfinementContext {
         root: ctx.root.clone(),
@@ -2227,6 +2239,7 @@ fn create_file_confined_with_ctx(
     refuse_paid_budget_write(&target, ctx)?;
     refuse_git_internals(&target)?;
     refuse_vendored_copy(&target)?;
+    let path_lock = recording.lock_path(&target);
     match fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -2236,12 +2249,18 @@ fn create_file_confined_with_ctx(
         Ok(file) => {
             verify_handle_matches_path(&file, &target, ctx)?;
             created.disarm();
-            Ok((file, target, true))
+            Ok((file, target, true, path_lock))
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             let (file, checked) = open_confined_for_write(&target.to_string_lossy(), ctx)?;
             created.disarm();
-            Ok((file, checked, false))
+            let path_lock = if checked == target {
+                path_lock
+            } else {
+                drop(path_lock);
+                recording.lock_path(&checked)
+            };
+            Ok((file, checked, false, path_lock))
         }
         Err(error) => Err(error),
     }
@@ -2475,7 +2494,8 @@ pub fn write_file_with_ctx(
     ctx: &ConfinementContext,
 ) -> io::Result<WriteFileOutput> {
     let recording = crate::turn_files::begin_write();
-    let (mut file, absolute_path, is_new) = create_file_confined_with_ctx(path, ctx)?;
+    let (mut file, absolute_path, is_new, path_lock) =
+        create_file_confined_with_ctx(path, ctx, &recording)?;
     let original_bytes = if is_new {
         None
     } else {
@@ -2485,8 +2505,7 @@ pub fn write_file_with_ctx(
     };
     // Seek before truncating, so a seek failure cannot discard the baseline.
     let rewind = file.rewind();
-    recording.record(
-        &absolute_path,
+    path_lock.record(
         &mut file,
         original_bytes.as_deref(),
         content.as_bytes(),
@@ -2496,6 +2515,8 @@ pub fn write_file_with_ctx(
         },
     )?;
     crate::user_read_gate::record_written(&file, &absolute_path, content.as_bytes());
+    drop(path_lock);
+    drop(recording);
     let original_file = original_bytes.and_then(|bytes| String::from_utf8(bytes).ok());
 
     Ok(WriteFileOutput {
@@ -2608,13 +2629,13 @@ pub(crate) fn replay_file(
         .ok_or("changed after the turn (file is too large)")?;
     check(Some(&current))?;
     file.rewind().map_err(denied)?;
-    crate::user_read_gate::forget_written(&file);
     // Detect changes during the read and check the directory entry again immediately
     // before mutation. POSIX does not offer an atomic compare-and-unlink/write.
     let now = verify(&file)?;
     if (before.ctime(), before.ctime_nsec()) != (now.ctime(), now.ctime_nsec()) {
         return Err("changed while checking the file");
     }
+    crate::user_read_gate::forget_written(&file);
     if let Some(image) = replacement {
         overwrite(&mut file, &image.bytes)
             .1

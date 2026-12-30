@@ -1,11 +1,11 @@
 # Refs #30: session-local before/after records, confined file replay, and chat commands.
 # Reuses the single-root leaf open, external-edit cache invalidation, and prompt-note path.
 # Production LOC on base and with replay:
-# chela 32252 -> 32416; chela-kernel 23420 -> 23445; chela-tools 28622 -> 29218;
+# chela 32252 -> 32416; chela-kernel 23420 -> 23445; chela-tools 28622 -> 29352;
 # chela-transport 12883 -> 12899; chela-tui 8080 -> 8086.
 [budgets]
 chela = 164
 chela-kernel = 25
-chela-tools = 596
+chela-tools = 730
 chela-transport = 16
 chela-tui = 6

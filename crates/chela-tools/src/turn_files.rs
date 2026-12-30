@@ -1,11 +1,11 @@
-//! In-memory file history for the interactive work folder. Native tool writes and
-//! replay serialize under the same lock; shell commands and other processes do not.
+//! In-memory file history for the interactive work folder. Replay excludes native
+//! tool writes, but not shell commands or other processes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 
 use chela_context::ContentWitness;
 use sha2::{Digest, Sha256};
@@ -16,28 +16,46 @@ const FILE_LIMIT: usize = 8 * 1024 * 1024;
 const TOTAL_LIMIT: usize = 64 * 1024 * 1024;
 const COVERAGE: &str = "Only write_file and edit_file in the work folder are covered. Commands (bash, monitors, MCP), subprocess agents, trusted paths outside it, oversized files, and network effects are not covered. History is not saved on resume.";
 
-static SESSION: OnceLock<(ConfinementContext, Mutex<History>)> = OnceLock::new();
+static SESSION: OnceLock<Session> = OnceLock::new();
 
-/// Enable recording for this process's interactive work folder.
-pub fn install(mut ctx: ConfinementContext) {
-    ctx.trusted_paths.clear();
-    let _ = SESSION.set((ctx, Mutex::default()));
+struct Session {
+    ctx: ConfinementContext,
+    // Lock order: exclusion → path reservation → history. The path table mutex
+    // is only held to acquire/release a reservation, never while taking history.
+    exclusion: RwLock<()>,
+    paths: Mutex<BTreeSet<PathBuf>>,
+    path_free: Condvar,
+    history: Mutex<History>,
 }
 
-/// Use the displayed turn number, not a child runtime's counter.
-pub fn start_turn(turn: u32) {
-    if let Some((_, history)) = SESSION.get() {
-        if let Ok(mut history) = history.lock() {
-            history.active = Some(turn);
+/// Enable recording for this process's interactive work folder.
+pub fn install(ctx: ConfinementContext) {
+    let _ = SESSION.set(Session::new(ctx));
+}
+
+impl Session {
+    fn new(mut ctx: ConfinementContext) -> Self {
+        ctx.trusted_paths.clear();
+        Self {
+            ctx,
+            exclusion: RwLock::default(),
+            paths: Mutex::default(),
+            path_free: Condvar::new(),
+            history: Mutex::default(),
         }
     }
 }
 
+/// Use the displayed turn number, not a child runtime's counter.
+pub fn start_turn(turn: u32) {
+    if let Some(mut history) = SESSION.get().and_then(|s| s.history.lock().ok()) {
+        history.active = Some(turn);
+    }
+}
+
 pub fn end_turn() {
-    if let Some((_, history)) = SESSION.get() {
-        if let Ok(mut history) = history.lock() {
-            history.active = None;
-        }
+    if let Some(mut history) = SESSION.get().and_then(|s| s.history.lock().ok()) {
+        history.active = None;
     }
 }
 
@@ -62,10 +80,11 @@ struct Change {
     undone: bool,
 }
 
+#[derive(Clone)]
 struct Snapshot {
-    before: Option<Image>,
+    before: Option<Arc<Image>>,
     after: Stamp,
-    redo: Option<Image>,
+    redo: Option<Arc<Image>>,
 }
 
 pub(crate) struct Image {
@@ -73,7 +92,7 @@ pub(crate) struct Image {
     pub mode: u32,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Stamp {
     len: usize,
     mode: u32,
@@ -142,10 +161,13 @@ impl Change {
 }
 
 impl History {
-    fn trim(&mut self) {
-        for turn in self.turns.values_mut().filter(|t| !t.evicted) {
-            if self.held <= TOTAL_LIMIT {
+    fn trim(&mut self, limit: usize, protected: Option<u32>) {
+        for (number, turn) in &mut self.turns {
+            if self.held <= limit {
                 break;
+            }
+            if turn.evicted || Some(*number) == protected {
+                continue;
             }
             turn.evicted = true;
             for file in turn.files.values_mut() {
@@ -155,33 +177,79 @@ impl History {
     }
 }
 
-pub(crate) struct Recording(Option<(&'static Path, std::sync::MutexGuard<'static, History>)>);
-
-pub(crate) fn begin_write() -> Recording {
-    Recording(
-        SESSION
-            .get()
-            .and_then(|(ctx, lock)| Some((ctx.root.as_path(), lock.lock().ok()?))),
-    )
+pub(crate) struct Recording<'a> {
+    session: Option<&'a Session>,
+    _exclusion: Option<RwLockReadGuard<'a, ()>>,
 }
 
-impl Recording {
-    pub(crate) fn note_read(mut self, path: &Path, witness: ContentWitness) {
-        if let Some(entry) = self
-            .0
-            .as_mut()
-            .and_then(|(root, history)| history.reread.get_mut(path.strip_prefix(root).ok()?))
+pub(crate) fn begin_write() -> Recording<'static> {
+    Recording::new(SESSION.get())
+}
+
+pub(crate) fn note_read(path: &Path, witness: ContentWitness) {
+    if let Some(session) = SESSION.get() {
+        session.note_read(path, witness);
+    }
+}
+
+impl Session {
+    fn note_read(&self, path: &Path, witness: ContentWitness) {
+        if let (Ok(path), Ok(mut history)) =
+            (path.strip_prefix(&self.ctx.root), self.history.lock())
         {
-            *entry = witness;
+            if let Some(entry) = history.reread.get_mut(path) {
+                *entry = witness;
+            }
+        }
+    }
+}
+
+pub(crate) struct PathLock<'a>(Option<(&'a Session, PathBuf)>);
+
+impl Drop for PathLock<'_> {
+    fn drop(&mut self) {
+        if let Some((session, path)) = &self.0 {
+            session
+                .paths
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(path);
+            session.path_free.notify_all();
+        }
+    }
+}
+
+impl Recording<'_> {
+    fn new(session: Option<&Session>) -> Recording<'_> {
+        let exclusion = session.map(|s| s.exclusion.read());
+        Recording {
+            session: session.filter(|_| exclusion.as_ref().is_some_and(Result::is_ok)),
+            // Keep even a poisoned guard: the native write must still exclude replay.
+            _exclusion: exclusion.map(|guard| guard.unwrap_or_else(PoisonError::into_inner)),
         }
     }
 
-    pub(crate) fn require_read(&self, path: &Path, witness: ContentWitness) -> io::Result<()> {
+    pub(crate) fn lock_path(&self, path: &Path) -> PathLock<'_> {
+        PathLock(self.session.and_then(|session| {
+            let path = path.strip_prefix(&session.ctx.root).ok()?;
+            let paths = session.paths.lock().ok()?;
+            let mut paths = session
+                .path_free
+                .wait_while(paths, |paths| paths.contains(path))
+                .ok()?;
+            paths.insert(path.to_path_buf());
+            Some((session, path.to_path_buf()))
+        }))
+    }
+}
+
+impl PathLock<'_> {
+    pub(crate) fn require_read(&self, witness: ContentWitness) -> io::Result<()> {
         let previous = self
             .0
             .as_ref()
-            .and_then(|(root, history)| history.reread.get(path.strip_prefix(root).ok()?));
-        if previous.is_some_and(|old| *old != witness || witness == ContentWitness::Unavailable) {
+            .and_then(|(session, path)| session.history.lock().ok()?.reread.get(path).copied());
+        if previous.is_some_and(|old| old != witness || witness == ContentWitness::Unavailable) {
             return Err(io::Error::other(
                 "file was replayed; use read_file before editing it",
             ));
@@ -189,72 +257,45 @@ impl Recording {
         Ok(())
     }
 
-    /// Run the mutation even when recording is unavailable. The closure reports
-    /// whether truncation succeeded, even if the subsequent write failed.
+    /// The write closure reports whether truncation succeeded, even if writing failed.
     pub(crate) fn record(
-        self,
-        path: &Path,
+        &self,
         file: &mut File,
         original: Option<&[u8]>,
         content: &[u8],
         write: impl FnOnce(&mut File) -> (bool, io::Result<()>),
     ) -> io::Result<()> {
-        let Some((root, mut history)) = self.0 else {
+        let Some((session, path)) = &self.0 else {
             return write(file).1;
         };
-        let Ok(path) = path.strip_prefix(root) else {
+        let Some(history) = session.history.lock().ok() else {
             return write(file).1;
         };
-        history.record(path, file, original, content, write)
-    }
-}
+        let active = history.active;
+        let existing = active.and_then(|n| history.turns.get(&n));
+        let capture =
+            active.is_some() && !existing.is_some_and(|t| t.evicted || t.files.contains_key(path));
+        drop(history);
 
-impl History {
-    fn record(
-        &mut self,
-        path: &Path,
-        file: &mut File,
-        original: Option<&[u8]>,
-        content: &[u8],
-        write: impl FnOnce(&mut File) -> (bool, io::Result<()>),
-    ) -> io::Result<()> {
         let created = original.is_none();
-        let old_mode = file
-            .metadata()
-            .ok()
+        let old_mode = active
+            .and_then(|_| file.metadata().ok())
             .filter(std::fs::Metadata::is_file)
             .map(|m| mode(&m));
-        let existing = self.active.and_then(|n| self.turns.get(&n));
         let before = match (original, old_mode) {
-            (Some(bytes), Some(mode))
-                if self.active.is_some()
-                    && bytes.len() <= FILE_LIMIT
-                    && !existing.is_some_and(|t| t.evicted || t.files.contains_key(path)) =>
-            {
-                Some(Image {
-                    bytes: bytes.into(),
-                    mode,
-                })
-            }
+            (Some(bytes), Some(mode)) if capture && bytes.len() <= FILE_LIMIT => Some(Image {
+                bytes: bytes.into(),
+                mode,
+            }),
             _ => None,
         };
         let (changed, result) = write(file);
         if !changed && !created {
             return result;
         }
-        for turn in self.turns.values_mut() {
-            if let Some(change) = turn
-                .files
-                .get_mut(path)
-                .filter(|c| c.undone && c.snapshot.is_some())
-            {
-                self.held -= change.release("redo ended by a later tool write");
-            }
-        }
-        let Some(number) = self.active else {
-            return result;
-        };
-        let (after, unavailable) = if result.is_ok() {
+        let (after, unavailable) = if active.is_none() {
+            (None, "could not record file")
+        } else if result.is_ok() {
             let mode = file.metadata().ok().map(|m| mode(&m));
             if content.len() > FILE_LIMIT {
                 (None, "too large to undo")
@@ -274,13 +315,54 @@ impl History {
         let same = original.zip(after.as_ref()).is_some_and(|(old, stamp)| {
             old.len() == stamp.len && old_mode.is_some_and(|m| Stamp::new(old, m) == *stamp)
         });
-        if same {
-            return result;
+        if let Ok(mut history) = session.history.lock() {
+            if result.is_ok() {
+                history.reread.remove(path);
+            }
+            history.end_redo(path);
+            if let Some(number) = active.filter(|_| !same) {
+                history.store(
+                    number,
+                    path,
+                    created,
+                    before,
+                    original.is_some_and(|b| b.len() > FILE_LIMIT),
+                    after,
+                    unavailable,
+                );
+            }
         }
+        result
+    }
+}
+
+impl History {
+    fn end_redo(&mut self, path: &Path) {
+        for turn in self.turns.values_mut() {
+            if let Some(change) = turn
+                .files
+                .get_mut(path)
+                .filter(|c| c.undone && c.snapshot.is_some())
+            {
+                self.held -= change.release("redo ended by a later tool write");
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn store(
+        &mut self,
+        number: u32,
+        path: &Path,
+        created: bool,
+        before: Option<Image>,
+        too_large: bool,
+        after: Option<Stamp>,
+        unavailable: &'static str,
+    ) {
         let turn = self.turns.entry(number).or_default();
         let change = turn.files.entry(path.to_path_buf()).or_insert_with(|| {
-            let too_large = original.is_some_and(|b| b.len() > FILE_LIMIT);
-            let snapshot = if !turn.evicted && old_mode.is_some() && (created || before.is_some()) {
+            let snapshot = if !turn.evicted && (created || before.is_some()) && after.is_some() {
                 if let Some(image) = &before {
                     self.held += image.bytes.len();
                 }
@@ -291,8 +373,8 @@ impl History {
             Change {
                 created,
                 snapshot: snapshot.map(|before| Snapshot {
-                    before,
-                    after: Stamp::new(&[], 0),
+                    before: before.map(Arc::new),
+                    after: after.as_ref().unwrap().clone(),
                     redo: None,
                 }),
                 unavailable: if turn.evicted {
@@ -300,7 +382,7 @@ impl History {
                 } else if too_large {
                     "too large to undo"
                 } else {
-                    "could not record file"
+                    unavailable
                 },
                 undone: false,
             }
@@ -315,8 +397,7 @@ impl History {
         if unavailable == "too large to undo" && !turn.evicted {
             change.unavailable = unavailable;
         }
-        self.trim();
-        result
+        self.trim(TOTAL_LIMIT, None);
     }
 }
 
@@ -328,18 +409,16 @@ pub struct Replay {
 
 pub fn changes() -> String {
     let mut lines = Vec::new();
-    if let Some((_, lock)) = SESSION.get() {
-        if let Ok(history) = lock.lock() {
-            for (n, turn) in history.turns.iter().rev() {
-                let suffix = if turn.evicted {
-                    " — no longer undoable"
-                } else {
-                    ""
-                };
-                lines.push(format!("Turn {n}{suffix}"));
-                for (path, change) in &turn.files {
-                    lines.push(format!("  {:?}: {}", path, change.status()));
-                }
+    if let Some(history) = SESSION.get().and_then(|s| s.history.lock().ok()) {
+        for (n, turn) in history.turns.iter().rev() {
+            let suffix = if turn.evicted {
+                " — no longer undoable"
+            } else {
+                ""
+            };
+            lines.push(format!("Turn {n}{suffix}"));
+            for (path, change) in &turn.files {
+                lines.push(format!("  {:?}: {}", path, change.status()));
             }
         }
     }
@@ -352,21 +431,83 @@ pub fn changes() -> String {
 
 /// Replay all or selected recorded paths. Validate the entire selection first.
 pub fn replay(redo: bool, number: Option<u32>, paths: &[String]) -> Result<Replay, String> {
-    let Some((ctx, lock)) = SESSION.get() else {
-        return Err("File history is unavailable".into());
-    };
-    let mut history = lock.lock().map_err(|_| "File history is unavailable")?;
-    history.replay(ctx, redo, number, paths)
+    SESSION
+        .get()
+        .ok_or("File history is unavailable")?
+        .replay(redo, number, paths, TOTAL_LIMIT)
 }
 
-impl History {
+impl Session {
     fn replay(
-        &mut self,
-        ctx: &ConfinementContext,
+        &self,
         redo: bool,
         number: Option<u32>,
         paths: &[String],
+        limit: usize,
     ) -> Result<Replay, String> {
+        let _exclusive = self
+            .exclusion
+            .write()
+            .map_err(|_| "File history is unavailable")?;
+        let mut history = self
+            .history
+            .lock()
+            .map_err(|_| "File history is unavailable")?;
+        let (number, paths) = history.selection(redo, number, paths)?;
+        let mut files = Vec::new();
+        for path in paths {
+            let result = match history.snapshot(number, &path, redo) {
+                Err(reason) => reason,
+                Ok(mut snapshot) => {
+                    drop(history);
+                    let applied = apply(&self.ctx, &path, &mut snapshot, redo);
+                    history = self
+                        .history
+                        .lock()
+                        .map_err(|_| "File history is unavailable")?;
+                    match applied {
+                        Ok(bytes) => {
+                            if redo {
+                                history.held -= bytes;
+                            } else {
+                                history.held += bytes;
+                            }
+                            let change = history
+                                .turns
+                                .get_mut(&number)
+                                .unwrap()
+                                .files
+                                .get_mut(&path)
+                                .unwrap();
+                            change.snapshot = Some(snapshot);
+                            change.undone = !redo;
+                            history
+                                .reread
+                                .insert(path.clone(), ContentWitness::Unavailable);
+                            history.trim(limit, Some(number));
+                            if redo { "redone" } else { "undone" }.into()
+                        }
+                        Err(reason) => format!("conflict: {reason}"),
+                    }
+                }
+            };
+            files.push((path.to_string_lossy().into_owned(), result));
+        }
+        history.trim(limit, None);
+        Ok(Replay {
+            turn: number,
+            files,
+        })
+    }
+}
+
+impl History {
+    fn selection(
+        &self,
+        redo: bool,
+        number: Option<u32>,
+        paths: &[String],
+    ) -> Result<(u32, Vec<PathBuf>), String> {
         let number = number
             .or_else(|| {
                 self.turns.iter().rev().find_map(|(n, t)| {
@@ -400,57 +541,35 @@ impl History {
             }
             selected
         };
-        let files = paths
-            .into_iter()
-            .map(|path| {
-                let later = self
-                    .turns
-                    .range((
-                        std::ops::Bound::Excluded(number),
-                        std::ops::Bound::Unbounded,
-                    ))
-                    .rev()
-                    .find_map(|(n, t)| t.files.get(&path).is_some_and(|c| !c.undone).then_some(*n));
-                let change = self
-                    .turns
-                    .get_mut(&number)
-                    .unwrap()
-                    .files
-                    .get_mut(&path)
-                    .unwrap();
-                let result = match &mut change.snapshot {
-                    None => format!("not covered: {}", change.unavailable),
-                    Some(_) if change.undone != redo => {
-                        if redo { "not undone" } else { "already undone" }.into()
-                    }
-                    Some(_) if later.is_some() => format!(
-                        "conflict: changed again in turn {}; undo that turn first",
-                        later.unwrap()
-                    ),
-                    Some(snapshot) => match apply(ctx, &path, snapshot, redo) {
-                        Ok(bytes) => {
-                            if redo {
-                                self.held -= bytes;
-                            } else {
-                                self.held += bytes;
-                            }
-                            change.undone = !redo;
-                            self.reread
-                                .insert(path.clone(), ContentWitness::Unavailable);
-                            if redo { "redone" } else { "undone" }.into()
-                        }
-                        Err(reason) => format!("conflict: {reason}"),
-                    },
-                };
-                // Bound retained redo bytes even when a single command names many files.
-                self.trim();
-                (path.to_string_lossy().into_owned(), result)
-            })
-            .collect();
-        Ok(Replay {
-            turn: number,
-            files,
-        })
+        Ok((number, paths))
+    }
+
+    fn snapshot(&self, number: u32, path: &Path, redo: bool) -> Result<Snapshot, String> {
+        let change = &self.turns[&number].files[path];
+        let snapshot = change
+            .snapshot
+            .as_ref()
+            .ok_or_else(|| format!("not covered: {}", change.unavailable))?;
+        if change.undone != redo {
+            return Err(if redo { "not undone" } else { "already undone" }.into());
+        }
+        let later = self
+            .turns
+            .range((
+                std::ops::Bound::Excluded(number),
+                std::ops::Bound::Unbounded,
+            ))
+            .rev()
+            .find_map(|(n, t)| Some((n, t.files.get(path).filter(|c| !c.undone)?)));
+        if let Some((n, later)) = later {
+            let advice = if later.snapshot.is_some() {
+                "; undo that turn first"
+            } else {
+                ", which cannot be undone"
+            };
+            return Err(format!("conflict: changed again in turn {n}{advice}"));
+        }
+        Ok(snapshot.clone())
     }
 }
 
@@ -460,14 +579,18 @@ fn apply(
     snapshot: &mut Snapshot,
     redo: bool,
 ) -> Result<usize, &'static str> {
-    let before = snapshot.before.as_ref();
+    let before = snapshot.before.as_deref();
     let expected = if redo { before.map(Image::stamp) } else { None };
     let expected = if redo {
         expected.as_ref()
     } else {
         Some(&snapshot.after)
     };
-    let replacement = if redo { snapshot.redo.as_ref() } else { before };
+    let replacement = if redo {
+        snapshot.redo.as_deref()
+    } else {
+        before
+    };
     let current =
         crate::file_ops::replay_file(ctx, path, replacement, |image| match (expected, image) {
             (None, None) => Ok(()),
@@ -479,7 +602,7 @@ fn apply(
     if redo {
         Ok(snapshot.redo.take().map_or(0, |r| r.bytes.len()))
     } else {
-        snapshot.redo = current;
+        snapshot.redo = current.map(Arc::new);
         Ok(snapshot.redo.as_ref().map_or(0, |r| r.bytes.len()))
     }
 }
@@ -494,6 +617,170 @@ mod tests {
     use std::fs;
     use std::io::Write as _;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn test_context(dir: &tempfile::TempDir) -> ConfinementContext {
+        ConfinementContext {
+            root: dir.path().canonicalize().unwrap(),
+            trusted_paths: vec![],
+            paid_budget_dir: None,
+            mailbox_root: None,
+            mailbox_off: None,
+        }
+    }
+
+    // Use the real read/write tools against the one installed session. The slow
+    // writer uses their recording closure to pause exactly before mutation.
+    fn concurrent_native_calls(ctx: &ConfinementContext) {
+        use std::sync::mpsc;
+        let session = SESSION.get().unwrap();
+        fs::write(ctx.root.join("same"), "first").unwrap();
+        fs::write(ctx.root.join("readable"), "read me").unwrap();
+        start_turn(15);
+        std::thread::scope(|scope| {
+            let (held, ready) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            let first = scope.spawn(move || {
+                let recording = begin_write();
+                let path = ctx.root.join("same");
+                let mut file = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .unwrap();
+                let lock = recording.lock_path(&path);
+                let mut original = Vec::new();
+                file.read_to_end(&mut original).unwrap();
+                file.rewind().unwrap();
+                lock.record(&mut file, Some(&original), b"middle", |file| {
+                    held.send(()).unwrap();
+                    wait.recv_timeout(WAIT * 2).unwrap();
+                    file.set_len(0).unwrap();
+                    (true, file.write_all(b"middle"))
+                })
+                .unwrap();
+            });
+            ready.recv_timeout(WAIT).unwrap();
+
+            let (read, read_done) = mpsc::channel();
+            scope.spawn(move || {
+                let (out, _) =
+                    read_file_fingerprinted_with_ctx("readable", None, None, ctx).unwrap();
+                read.send(out.file.content).unwrap();
+            });
+            let (written, write_done) = mpsc::channel();
+            scope.spawn(move || {
+                write_file_with_ctx("different", "concurrent", ctx).unwrap();
+                written.send(()).unwrap();
+            });
+            assert_eq!(
+                read_done
+                    .recv_timeout(WAIT)
+                    .expect("read stalled by unrelated write"),
+                "read me"
+            );
+            write_done
+                .recv_timeout(WAIT)
+                .expect("write stalled by unrelated write");
+            assert!(matches!(
+                session.exclusion.try_write(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+
+            let (started, attempting) = mpsc::channel();
+            let (observed, same_done) = mpsc::channel();
+            scope.spawn(move || {
+                started.send(()).unwrap();
+                let out = write_file_with_ctx("same", "last", ctx).unwrap();
+                observed.send(out.original_file).unwrap();
+            });
+            attempting.recv_timeout(WAIT).unwrap();
+            let (started, attempting) = mpsc::channel();
+            let (replayed, replay_done) = mpsc::channel();
+            scope.spawn(move || {
+                started.send(()).unwrap();
+                let out = replay(false, Some(15), &["different".into()]).unwrap();
+                replayed.send(out.files).unwrap();
+            });
+            attempting.recv_timeout(WAIT).unwrap();
+            let blocked = std::time::Duration::from_millis(200);
+            assert_eq!(
+                same_done.recv_timeout(blocked),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            assert_eq!(
+                replay_done.recv_timeout(blocked),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            release.send(()).unwrap();
+            first.join().unwrap();
+            assert_eq!(
+                same_done.recv_timeout(WAIT).unwrap().as_deref(),
+                Some("middle")
+            );
+            assert_eq!(replay_done.recv_timeout(WAIT).unwrap()[0].1, "undone");
+        });
+        end_turn();
+        assert!(session.paths.lock().unwrap().is_empty());
+        assert_eq!(
+            replay(false, Some(15), &["same".into()]).unwrap().files[0].1,
+            "undone"
+        );
+        assert_eq!(fs::read(ctx.root.join("same")).unwrap(), b"first");
+    }
+
+    #[test]
+    fn replay_protects_the_whole_selection_until_final_trim() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::new(test_context(&dir));
+        for (turn, name) in [(1, "a"), (1, "b"), (2, "c")] {
+            let path = session.ctx.root.join(name);
+            fs::write(&path, b"aa").unwrap();
+            let mode = mode(&fs::metadata(path).unwrap());
+            session.history.lock().unwrap().store(
+                turn,
+                Path::new(name),
+                false,
+                Some(Image {
+                    bytes: Box::from(*b"bb"),
+                    mode,
+                }),
+                false,
+                Some(Stamp::new(b"aa", mode)),
+                "could not record file",
+            );
+        }
+        let limit = 6;
+        assert_eq!(session.history.lock().unwrap().held, limit);
+        let files = session.replay(false, Some(1), &[], limit).unwrap().files;
+        assert_eq!(
+            files,
+            [("a".into(), "undone".into()), ("b".into(), "undone".into())]
+        );
+        for name in ["a", "b"] {
+            assert_eq!(fs::read(session.ctx.root.join(name)).unwrap(), b"bb");
+        }
+        let history = session.history.lock().unwrap();
+        assert!(history.turns[&2].evicted);
+        assert!(history.turns[&1].evicted);
+        assert_eq!(history.held, 0);
+    }
+
+    #[test]
+    fn replay_conflict_keeps_the_session_read_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(&dir);
+        let path = ctx.root.join("native");
+        write_file_with_ctx("native", "data", &ctx).unwrap();
+        let written = crate::user_read_gate::written(&path).unwrap();
+        let result = crate::file_ops::replay_file(&ctx, Path::new("native"), None, |_| {
+            fs::hard_link(&path, ctx.root.join("new-link")).unwrap();
+            Ok(())
+        });
+        assert!(matches!(result, Err("path was replaced or is linked")));
+        assert_eq!(crate::user_read_gate::written(&path), Some(written));
+    }
 
     #[test]
     fn native_turn_files_replay() {
@@ -580,6 +867,15 @@ mod tests {
         assert_eq!(named(true, 1, "nested/has spaces"), "redone");
         assert_eq!(bytes("nested/has spaces"), b"created");
         assert_eq!(named(false, 1, "worker"), "undone");
+        write("worker", "recreated");
+        edit("worker", "recreated", "edited").unwrap();
+        assert_eq!(named(false, 2, "editable"), "undone");
+        fresh("editable");
+        assert!(edit("editable", "missing", "ignored").is_err());
+        edit("editable", "three", "first").unwrap();
+        edit("editable", "first", "second").unwrap();
+        // Keep the later scenarios on the same input as before.
+        write("editable", "four");
 
         start_turn(3);
         for name in ["a", "b", "c", "gone", "link"] {
@@ -612,13 +908,20 @@ mod tests {
         write("c", "later tool");
         fresh("editable");
         edit("editable", "four", "five").unwrap();
+        write("covered-earlier", "small");
         end_turn();
         assert!(named(true, 3, "c").contains("later tool write"));
         assert_eq!(bytes("c"), b"later tool");
 
         start_turn(5);
-        write("large", &"x".repeat(FILE_LIMIT + 1));
+        let oversized = "x".repeat(FILE_LIMIT + 1);
+        write("large", &oversized);
+        write("covered-earlier", &oversized);
         end_turn();
+        assert_eq!(
+            named(false, 4, "covered-earlier"),
+            "conflict: changed again in turn 5, which cannot be undone"
+        );
         assert!(named(false, 5, "large").contains("too large"));
         assert_eq!(
             fs::metadata(path("large")).unwrap().len(),
@@ -635,6 +938,7 @@ mod tests {
         assert!(changes().contains("Turn 6 — no longer undoable"));
         assert!(named(false, 6, "large-6").contains("memory limit"));
         assert_eq!(named(false, 14, "large-14"), "undone");
+        concurrent_native_calls(&ctx);
     }
 
     #[test]
@@ -655,32 +959,38 @@ mod tests {
             .write(true)
             .open(root.join(name))
             .unwrap();
-        let mut history = History {
-            active: Some(1),
-            ..History::default()
-        };
+        let session = Session::new(ctx);
+        session.history.lock().unwrap().active = Some(1);
+        let recording = Recording::new(Some(&session));
+        let path_lock = recording.lock_path(&root.join(name));
+        session
+            .history
+            .lock()
+            .unwrap()
+            .reread
+            .insert(name.into(), ContentWitness::Unavailable);
         let fail = || Err(io::Error::other("simulated failure"));
-        assert!(history
-            .record(name, &mut file, Some(b"before"), b"desired", |_| (
-                false,
-                fail()
-            ))
+        assert!(path_lock
+            .record(&mut file, Some(b"before"), b"desired", |_| (false, fail()))
             .is_err());
-        assert!(history.turns.is_empty());
-        assert!(history
-            .record(name, &mut file, Some(b"before"), b"desired", |file| {
+        assert!(session.history.lock().unwrap().turns.is_empty());
+        assert!(path_lock
+            .record(&mut file, Some(b"before"), b"desired", |file| {
                 file.set_len(0).unwrap();
                 file.write_all(b"part").unwrap();
                 (true, fail())
             })
             .is_err());
+        assert!(path_lock.require_read(ContentWitness::Unavailable).is_err());
+        drop(path_lock);
+        drop(recording);
         assert_eq!(
-            history.replay(&ctx, false, None, &[]).unwrap().files[0].1,
+            session.replay(false, None, &[], TOTAL_LIMIT).unwrap().files[0].1,
             "undone"
         );
         assert_eq!(fs::read(root.join(name)).unwrap(), b"before");
         assert_eq!(
-            history.replay(&ctx, true, None, &[]).unwrap().files[0].1,
+            session.replay(true, None, &[], TOTAL_LIMIT).unwrap().files[0].1,
             "redone"
         );
         assert_eq!(fs::read(root.join(name)).unwrap(), b"part");
