@@ -744,7 +744,8 @@ const SIGTERM: i32 = 15;
 #[cfg(unix)]
 fn kill_group(pgid: i32, sig: libc::c_int) {
     if pgid > 0 {
-        unsafe { libc::kill(-pgid, sig) };
+        // Shared group stop (chela#711): SIGTERM freezes the group before it.
+        chela_policy::process_registry::signal(pgid, sig);
     }
 }
 
@@ -2446,6 +2447,60 @@ mod tests_lifecycle {
             .start(&start_input("sleep 30", 30), None)
             .expect_err("capacity");
         assert!(err.contains("capacity"), "{err}");
+    }
+
+    /// chela#711: a teardown must never let the step after the running one start. The
+    /// first step is ended by SIGTERM, never by itself; 60 runs in parallel batches, with
+    /// no marker allowed to appear.
+    #[cfg(unix)]
+    #[test]
+    fn stop_never_lets_the_next_step_of_a_command_start() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const RUNS: usize = 60;
+        const WORKERS: usize = 12;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hits = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for worker in 0..WORKERS {
+                let (dir, hits) = (dir.path(), &hits);
+                scope.spawn(move || {
+                    let mut sup = MonitorSupervisor::new();
+                    for k in (worker..RUNS).step_by(WORKERS) {
+                        let marker = dir.join(format!("next-{k}"));
+                        let command = format!("sleep 1000; touch '{}'", marker.display());
+                        let id = sup.start(&start_input(&command, 60), None).expect("start");
+                        // Let the shell reach its first step before the teardown.
+                        std::thread::sleep(Duration::from_millis(80));
+                        let _ = sup.stop(&id).expect("stop");
+                        if marker.exists() {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+        let hits = hits.load(Ordering::SeqCst);
+        assert_eq!(hits, 0, "the step after sleep ran in {hits}/{RUNS} runs");
+    }
+
+    /// chela#711: the freeze before SIGTERM must still let a TERM trap clean up.
+    #[cfg(unix)]
+    #[test]
+    fn stop_still_runs_a_term_trap_before_the_shell_dies() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cleaned = dir.path().join("cleaned");
+        let next = dir.path().join("next");
+        let command = format!(
+            "trap \"touch '{}'; exit\" TERM; sleep 1000; touch '{}'",
+            cleaned.display(),
+            next.display()
+        );
+        let mut sup = MonitorSupervisor::new();
+        let id = sup.start(&start_input(&command, 60), None).expect("start");
+        std::thread::sleep(Duration::from_millis(80));
+        let _ = sup.stop(&id).expect("stop");
+        assert!(cleaned.exists(), "the TERM trap did not run");
+        assert!(!next.exists(), "the step after the trapped sleep ran");
     }
 }
 

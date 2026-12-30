@@ -1,0 +1,5 @@
+# Refs chela#711: SIGTERM freezes a process group with SIGSTOP before the signal and
+# resumes it with SIGCONT, so a shell cannot start the next step before the signal is
+# handled. Production LOC from scripts/loc-count.py: chela-policy 13433 to 13550.
+[budgets]
+chela-policy = 117

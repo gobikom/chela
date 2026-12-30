@@ -471,9 +471,10 @@ input, startup, the turn and finalization. Cooperative exit records `process_end
 If the process is still blocked 35 seconds after the deadline, it exits 9 with
 only a best-effort stderr diagnostic. Uninterruptible kernel waits are outside
 this bound. Before that exit, every tracked child process group (stdio MCP
-servers, bash and agent trees) gets SIGTERM, then SIGKILL after up to 2 seconds
-(chela#1156), so the exit can land up to about 2 seconds after the 35-second
-mark. Only tracked groups are swept: a child that left its group (`setsid`) or a
+servers, bash and agent trees) is frozen with SIGSTOP, sent SIGTERM and resumed with SIGCONT
+(so no later shell step starts before the signal, while a TERM trap still runs), then gets
+SIGKILL after up to 2 seconds (chela#1156), so the exit can land up to about 2 seconds after
+the 35-second mark. Only tracked groups are swept: a child that left its group (`setsid`) or a
 `kill -9` of chela itself is not covered. A dropped stdio MCP client does the
 same TERM then KILL to its server's group, blocking the dropping thread up to
 2 seconds while a member survives SIGTERM.

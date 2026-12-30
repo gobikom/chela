@@ -625,19 +625,114 @@ pub mod process_registry {
         live().groups.iter().any(|(group, _)| *group == pgid)
     }
 
-    /// `kill(-pgid, signal)`; false when it was not delivered (errno says why).
-    #[cfg(unix)]
-    pub fn signal(pgid: i32, signal: libc::c_int) -> bool {
-        if pgid <= 1 {
-            return false;
-        }
+    /// Test-support: record one group signal, in order.
+    fn record_signal(pgid: i32, signal: libc::c_int) {
         #[cfg(any(test, feature = "test-support"))]
         SIGNALS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((pgid, signal));
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = (pgid, signal);
+    }
+
+    /// `kill(-pgid, sig)` with the errno returned; never `kill(0)` or `kill(-1)`.
+    #[cfg(unix)]
+    fn signal_raw(pgid: i32, sig: libc::c_int) -> Result<(), i32> {
+        if pgid <= 1 {
+            return Err(libc::EINVAL);
+        }
         // SAFETY: kill(2) on a group this process created; ESRCH means it is gone.
-        unsafe { libc::kill(-pgid, signal) == 0 }
+        if unsafe { libc::kill(-pgid, sig) } == 0 {
+            Ok(())
+        } else {
+            Err(last_errno())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_errno(errno: i32) {
+        // SAFETY: libc's errno pointer is valid for this thread.
+        unsafe {
+            *libc::__errno_location() = errno;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_errno(errno: i32) {
+        // SAFETY: libc's errno pointer is valid for this thread.
+        unsafe {
+            *libc::__error() = errno;
+        }
+    }
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    fn set_errno(_errno: i32) {}
+
+    /// How long SIGTERM waits for the group it just froze to actually stop before it
+    /// resumes the group. SIGCONT cancels a pending SIGSTOP, so resuming too early would
+    /// lose the freeze on Linux. A member stuck in the kernel cannot run user code anyway,
+    /// so the wait is bounded.
+    const STOP_WAIT: Duration = Duration::from_millis(50);
+
+    /// SIGSTOP the group, SIGTERM it, then SIGCONT it (chela#711). Freezing first keeps a
+    /// non-interactive shell from starting the next statement before it handles SIGTERM;
+    /// while stopped, SIGTERM stays pending and is delivered on SIGCONT before any user
+    /// code runs, so a TERM trap still runs. Returns SIGTERM's result.
+    #[cfg(unix)]
+    fn stop_then_term(pgid: i32) -> Result<(), i32> {
+        let stopped = signal_raw(pgid, libc::SIGSTOP);
+        if stopped.is_err() {
+            // kill(2) failed for the whole group, so nothing was frozen: no SIGCONT.
+            if stopped == Err(libc::ESRCH) {
+                return stopped;
+            }
+            record_signal(pgid, libc::SIGTERM);
+            return signal_raw(pgid, libc::SIGTERM);
+        }
+        record_signal(pgid, libc::SIGSTOP);
+        let deadline = Instant::now() + STOP_WAIT;
+        while crate::group_liveness::all_members_stopped(pgid) == Some(false)
+            && Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        record_signal(pgid, libc::SIGTERM);
+        let result = signal_raw(pgid, libc::SIGTERM);
+        // Always thaw, even if SIGTERM failed: a stopped group whose sender dies stays
+        // stopped. No fallible step may sit between SIGSTOP and SIGCONT.
+        record_signal(pgid, libc::SIGCONT);
+        let _ = signal_raw(pgid, libc::SIGCONT);
+        result
+    }
+
+    #[cfg(unix)]
+    fn signal_result(pgid: i32, sig: libc::c_int) -> Result<(), i32> {
+        if pgid <= 1 {
+            return Err(libc::EINVAL);
+        }
+        if sig == libc::SIGTERM {
+            return stop_then_term(pgid);
+        }
+        record_signal(pgid, sig);
+        signal_raw(pgid, sig)
+    }
+
+    /// `kill(-pgid, signal)`; false when it was not delivered (errno says why).
+    ///
+    /// SIGTERM freezes and resumes the whole group around the signal (chela#711).
+    #[cfg(unix)]
+    pub fn signal(pgid: i32, signal: libc::c_int) -> bool {
+        if pgid <= 1 {
+            return false;
+        }
+        match signal_result(pgid, signal) {
+            Ok(()) => true,
+            Err(errno) => {
+                set_errno(errno);
+                false
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -650,12 +745,10 @@ pub mod process_registry {
     /// The errno of an undelivered signal.
     #[cfg(unix)]
     pub fn signal_group(pgid: i32, sig: libc::c_int) -> Result<(), i32> {
-        if signal(pgid, sig) {
-            return Ok(());
-        }
-        match last_errno() {
-            libc::EPERM if group_state(pgid) == GroupState::Gone => Err(libc::ESRCH),
-            errno => Err(errno),
+        match signal_result(pgid, sig) {
+            Ok(()) => Ok(()),
+            Err(libc::EPERM) if group_state(pgid) == GroupState::Gone => Err(libc::ESRCH),
+            Err(errno) => Err(errno),
         }
     }
 
@@ -1032,6 +1125,31 @@ pub mod process_registry {
                 std::thread::sleep(Duration::from_millis(10));
             }
             true
+        }
+
+        /// chela#711: SIGTERM freezes the whole group, sends the signal, then resumes it.
+        #[test]
+        fn signal_term_freezes_terms_and_resumes_the_group() {
+            use std::os::unix::process::CommandExt as _;
+            let _serial = serial();
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .expect("spawn");
+            let pgid = child.id() as i32;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !signal(pgid, 0) {
+                assert!(Instant::now() < deadline, "the child never started");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(signal(pgid, libc::SIGTERM));
+            assert_eq!(
+                recorded_signals_for_tests(pgid),
+                [libc::SIGSTOP, libc::SIGTERM, libc::SIGCONT]
+            );
+            let status = child.wait().expect("reap");
+            assert!(!status.success());
         }
 
         /// chela#1062: only a SIGKILL that failed for a reason other than "gone" is reported.
