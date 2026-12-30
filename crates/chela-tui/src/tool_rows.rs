@@ -50,6 +50,20 @@ fn kind(name: &str) -> Option<Kind> {
     })
 }
 
+// Match chela-policy's input check. Bash results use an optional boolean instead.
+pub fn confinement_override(doc: &Value, is_result: bool) -> bool {
+    let disabled = doc.get("dangerouslyDisableSandbox");
+    match disabled {
+        None | Some(Value::Bool(false)) => {}
+        Some(Value::Null) if is_result => {}
+        Some(_) => return true,
+    }
+    !is_result
+        && doc
+            .get("filesystemMode")
+            .is_some_and(|mode| mode != "workspace-only")
+}
+
 pub fn quiet_count(name: &str, result: &Value, doc: &Value, diff: bool) -> Option<usize> {
     if result["is_error"].as_bool() != Some(false)
         || result["output"].is_null()
@@ -65,11 +79,14 @@ pub fn quiet_count(name: &str, result: &Value, doc: &Value, diff: bool) -> Optio
                 || !doc["returnCodeInterpretation"].is_null()
                 || doc["interrupted"] == true
                 || doc["outputTruncated"] == true
-                || doc["dangerouslyDisableSandbox"] == true
+                || confinement_override(doc, true)
                 || !doc["backgroundTaskId"].is_null() =>
         {
             None
         }
+        // Set only when results were left out. A `skipped` count (binary files) or a line
+        // range the model asked for is normal work and stays quiet.
+        "grep_search" if !doc["appliedLimit"].is_null() => None,
         "read_files" => {
             let files = doc["results"].as_array()?;
             (!files.is_empty()
@@ -168,8 +185,11 @@ impl Run {
             spare_bytes = bytes;
             let omitted = total - (rows.len() - start);
             if omitted > 0 {
-                let notice =
-                    Span::styled(format!("    {omitted} more rows not shown"), events::dim());
+                let noun = if omitted == 1 { "row" } else { "rows" };
+                let notice = Span::styled(
+                    format!("    {omitted} more {noun} not shown"),
+                    events::dim(),
+                );
                 if share == 0 {
                     rows[start - 1].push(notice);
                 } else {
@@ -206,6 +226,58 @@ mod tests {
                 "{name}: {doc}"
             );
         }
+    }
+
+    #[test]
+    fn only_a_search_cut_by_its_limit_is_not_quiet() {
+        for (name, doc, expected) in [
+            (
+                "grep_search",
+                json!({"filenames":["a"],"appliedLimit":1}),
+                None,
+            ),
+            (
+                "grep_search",
+                json!({"filenames":["a"],"appliedLimit":null,"skipped":0}),
+                Some(1),
+            ),
+            (
+                "grep_search",
+                json!({"filenames":["a"],"appliedLimit":null,"skipped":1}),
+                Some(1),
+            ),
+            (
+                "read_file",
+                json!({"type":"text","file":{"numLines":1,"startLine":1,"totalLines":2,"content":"partial"}}),
+                Some(1),
+            ),
+            (
+                "read_file",
+                json!({"type":"text","file":{"numLines":1,"startLine":1,"totalLines":1,"content":"complete"}}),
+                Some(1),
+            ),
+        ] {
+            assert_eq!(
+                quiet_count(name, &json!({"is_error":false,"output":doc}), &doc, false),
+                expected,
+                "{name}: {doc}"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_row_review_group_byte_count_saturates() {
+        let mut group = Group {
+            output_bytes: usize::MAX,
+            ..Group::default()
+        };
+        group.call("s".into(), "bash", vec![Span::raw("command")]);
+        group.complete("s", 1, vec![vec![Span::raw("output")]], 1, false);
+        assert_eq!(group.output_bytes, GROUP_BYTES);
+        let [Entry::Done(run)] = group.entries.as_slice() else {
+            panic!("expected one run")
+        };
+        assert!(run.calls[0].output.is_empty());
     }
 
     #[test]
@@ -305,7 +377,7 @@ impl Group {
     ) -> bool {
         let mut keep = 0;
         for row in &output {
-            let bytes = self.output_bytes + row_bytes(row);
+            let bytes = self.output_bytes.saturating_add(row_bytes(row));
             if bytes > GROUP_BYTES {
                 self.output_bytes = GROUP_BYTES;
                 break;

@@ -2452,31 +2452,30 @@ fn draw(f: &mut Frame, app: &mut App) {
             Style::new().fg(Color::Yellow),
         ));
     }
+    let width = usize::from(strip.width);
     let priority_width: usize = strip_line.iter().map(|span| cells(&span.content)).sum();
-    strip_line.push(Span::styled(
-        format!(
-            "   turn {} · {} · events {}",
-            app.live.turn,
-            app.live.session_cost(),
-            app.live.events
-        ),
-        dim,
-    ));
+    let turn = format!("   turn {}", app.live.turn);
+    let cost = format!(" · {}", app.live.session_cost());
+    let mut figures_width = priority_width + cells(&turn);
+    strip_line.push(Span::styled(turn, dim));
+    // Reserve the whole cost before giving any space to the command.
+    if figures_width + cells(&cost) <= width {
+        figures_width += cells(&cost);
+        strip_line.push(Span::styled(cost, dim));
+    }
+    strip_line.push(Span::styled(format!(" · events {}", app.live.events), dim));
     // #609: what the running tool printed last. At the end, so a narrow terminal cuts only it.
     if app.live.tool.is_some() && !app.live.progress.is_empty() {
         let text = thai::display(&app.live.progress);
         let last = format!("   {} {text}", events::glyph("⎿", "L"));
         strip_line.push(Span::styled(last, dim));
     }
-    // Keep policy and queue whole. On narrow screens, give the command a few
-    // cells even if that cuts the figures or progress at the end.
+    // Events and progress give way first, then shorten the command to fit.
     if app.live.tool.is_some() && !app.live.tool_summary.is_empty() {
-        let summary = thai_words::paint_safe(&app.live.tool_summary);
-        let summary = thai::display(&summary);
         let used: usize = strip_line.iter().map(|span| cells(&span.content)).sum();
-        let room = usize::from(strip.width).saturating_sub(used + 3);
-        let spare = usize::from(strip.width).saturating_sub(priority_width + 3);
-        let short = take_strip_summary(&summary, room.max(spare.min(12)));
+        let room = width.saturating_sub(used + 3);
+        let spare = width.saturating_sub(figures_width + 3);
+        let short = take_strip_summary(&app.live.tool_summary, room.max(spare.min(12)));
         if !short.is_empty() {
             strip_line.insert(3, Span::styled(format!(" · {short}"), dim));
         }
@@ -2723,16 +2722,30 @@ fn cells(s: &str) -> usize {
     thai_words::width(s)
 }
 
-fn take_strip_summary(s: &str, mut budget: usize) -> &str {
-    let mut end = 0;
-    for unit in thai_words::units(s) {
-        let Some(left) = budget.checked_sub(cells(unit)) else {
-            break;
-        };
-        budget = left;
-        end += unit.len();
+fn take_strip_summary(s: &str, mut budget: usize) -> String {
+    let mut tokens = Vec::new();
+    let painted = thai_words::paint_safe_tracking(s, |token| tokens.push(token));
+    let mut out = String::new();
+    let mut start = 0;
+    // Split only at generated tokens, not at user text that looks like one.
+    for token in tokens
+        .into_iter()
+        .chain(std::iter::once(painted.len()..painted.len()))
+    {
+        let text = thai::display(&painted[start..token.start]);
+        for unit in thai_words::units(&text)
+            .into_iter()
+            .chain([&painted[token.clone()]])
+        {
+            let Some(left) = budget.checked_sub(cells(unit)) else {
+                return out;
+            };
+            budget = left;
+            out.push_str(unit);
+        }
+        start = token.end;
     }
-    &s[..end]
+    out
 }
 
 /// The longest prefix of `s` within `budget` cells, cut between graphemes. An
@@ -5732,6 +5745,72 @@ mod queue_tests {
     }
 
     #[test]
+    fn tool_row_review_keeps_sandbox_override_requests_and_results_visible() {
+        use serde_json::json;
+        for (input, output, own_call, own_result) in [
+            (
+                json!({"command":"pwd","dangerouslyDisableSandbox":null}),
+                json!({"stdout":"here"}),
+                true,
+                true,
+            ),
+            (
+                json!({"command":"pwd","dangerouslyDisableSandbox":"true"}),
+                json!({"stdout":"here"}),
+                true,
+                true,
+            ),
+            (
+                json!({"command":"pwd","filesystemMode":null}),
+                json!({"stdout":"here"}),
+                true,
+                true,
+            ),
+            (
+                json!({"command":"pwd","filesystemMode":"allow-list"}),
+                json!({"stdout":"here"}),
+                true,
+                true,
+            ),
+            (
+                json!({"command":"pwd","dangerouslyDisableSandbox":false,"filesystemMode":"workspace-only"}),
+                json!({"stdout":"here"}),
+                false,
+                false,
+            ),
+            (
+                json!({"command":"pwd"}),
+                json!({"stdout":"here","dangerouslyDisableSandbox":null}),
+                false,
+                false,
+            ),
+            (
+                json!({"command":"pwd"}),
+                json!({"stdout":"here","dangerouslyDisableSandbox":false}),
+                false,
+                false,
+            ),
+            (
+                json!({"command":"pwd"}),
+                json!({"stdout":"here","dangerouslyDisableSandbox":1}),
+                false,
+                true,
+            ),
+        ] {
+            let mut app = grouped_app();
+            tool_call(&mut app, "s", "bash", input.clone());
+            assert_eq!(pending_text(&app).len(), usize::from(own_call), "{input}");
+            tool_output(&mut app, "s", &output.to_string(), false);
+            let rows = pending_text(&app);
+            assert_eq!(
+                rows.len(),
+                if own_result { 2 } else { 0 },
+                "{input} {output}: {rows:?}"
+            );
+        }
+    }
+
+    #[test]
     fn quiet_tool_rows_count_stderr_writers() {
         let mut app = grouped_app();
         quiet_bash(&mut app, "echo A", "A");
@@ -5896,7 +5975,7 @@ mod queue_tests {
     }
 
     #[test]
-    fn quiet_tool_rows_name_every_call_above_the_row_limit() {
+    fn tool_row_review_uses_singular_omission_notice() {
         let _g = events::display_test_lock();
         let mut app = grouped_app();
         for i in 0..205 {
@@ -5907,8 +5986,48 @@ mod queue_tests {
         let rows = open_output(&mut app);
         assert_eq!(rows.len(), 205);
         for (i, row) in rows.iter().enumerate() {
-            assert_eq!(row, &format!("● bash echo {i}    1 more rows not shown"));
+            assert_eq!(row, &format!("● bash echo {i}    1 more row not shown"));
         }
+    }
+
+    #[test]
+    fn tool_row_review_strip_keeps_escape_tokens_whole() {
+        let _g = events::display_test_lock();
+        let mut app = grouped_app();
+        for (command, expected) in [
+            ("echo 1234\u{202E}x", "echo 1234"),
+            ("echo 1234⟨U+202E⟩x", "echo 1234⟨U"),
+        ] {
+            tool_call(
+                &mut app,
+                "s",
+                "bash",
+                serde_json::json!({"command":command}),
+            );
+            let row = approval_card_tests::row_containing(&mut app, 40, "bash");
+            assert!(row.contains(&format!(" · {expected}   turn")), "{row:?}");
+        }
+    }
+
+    #[test]
+    fn tool_row_review_strip_shows_the_whole_cost_or_none() {
+        let _g = events::display_test_lock();
+        let mut app = grouped_app();
+        on_line(&mut app, r#"{"type":"turn_start","turn":1}"#, 80);
+        on_line(&mut app, r#"{"type":"turn_end","cost_usd":0.09}"#, 80);
+        tool_call(
+            &mut app,
+            "s",
+            "bash",
+            serde_json::json!({"command":"echo a long command"}),
+        );
+        for width in 40..=42 {
+            let row = approval_card_tests::row_containing(&mut app, width, "bash");
+            assert!(row.contains("turn 1 · $0.09"), "{width}: {row:?}");
+            assert!(row.contains(" · echo"), "{width}: {row:?}");
+        }
+        let row = approval_card_tests::row_containing(&mut app, 22, "bash");
+        assert!(!row.contains('$'), "{row:?}");
     }
 
     #[test]

@@ -212,7 +212,12 @@ fn shown_as_is(g: &str) -> bool {
 /// would read as `กำ`, and with a tone mark after the nikhahit `กํ้า` as `ก้ำ` (#972).
 /// `strict` input is raw text: `thai::display` makes that pair out of
 /// every sara am, so it runs after this, never before.
-fn escape_where(s: &str, keep: impl Fn(&str) -> bool, strict: bool) -> std::borrow::Cow<'_, str> {
+fn escape_where(
+    s: &str,
+    keep: impl Fn(&str) -> bool,
+    strict: bool,
+    mut escaped: impl FnMut(std::ops::Range<usize>),
+) -> std::borrow::Cow<'_, str> {
     let ascii = crate::events::ascii();
     let forged = |i: usize, g: &str| strict && ascii && g == "<" && s[i + 1..].starts_with("U+");
     let confusable = |i: usize, g: &str| {
@@ -255,11 +260,13 @@ fn escape_where(s: &str, keep: impl Fn(&str) -> bool, strict: bool) -> std::borr
                 chars.next();
                 n += 1;
             }
+            let start = out.len();
             out.push_str(&format!("{open}U+{:04X}", c as u32));
             if n > 1 {
                 out.push_str(&format!("{times}{n}"));
             }
             out.push_str(close);
+            escaped(start..out.len());
         }
     }
     std::borrow::Cow::Owned(out)
@@ -276,7 +283,7 @@ fn escape_where(s: &str, keep: impl Fn(&str) -> bool, strict: bool) -> std::borr
 /// identically, nikhahit + sara aa vs sara am, is escaped (`escape_where`). The
 /// card shows the action; the policy (#663) is the security boundary.
 pub fn action_display(s: &str) -> std::borrow::Cow<'_, str> {
-    escape_where(s, shown_as_is, true)
+    escape_where(s, shown_as_is, true, |_| {})
 }
 
 /// `action_display` on one row, for an approval's tool, tier, rule and reason: a
@@ -303,7 +310,12 @@ const UI_GLYPHS: &[&str] = &[
 /// `action_display` first, so a glyph here can only come from the TUI itself.
 pub fn card_display(s: &str) -> std::borrow::Cow<'_, str> {
     // Not strict: its input is already `action_display` form, escapes included.
-    escape_where(s, |g| shown_as_is(g) || UI_GLYPHS.contains(&g), false)
+    escape_where(
+        s,
+        |g| shown_as_is(g) || UI_GLYPHS.contains(&g),
+        false,
+        |_| {},
+    )
 }
 
 /// Painter-safe form for every transcript row: only clusters ratatui would drop
@@ -321,10 +333,18 @@ pub fn card_display(s: &str) -> std::borrow::Cow<'_, str> {
 /// it; the explicit check is defence in depth, so a later change to `paints_whole`
 /// cannot let one through.
 pub fn paint_safe(s: &str) -> std::borrow::Cow<'_, str> {
+    paint_safe_tracking(s, |_| {})
+}
+
+pub fn paint_safe_tracking(
+    s: &str,
+    escaped: impl FnMut(std::ops::Range<usize>),
+) -> std::borrow::Cow<'_, str> {
     escape_where(
         s,
         |g| paints_whole(g) && !g.chars().any(bidi_control),
         false,
+        escaped,
     )
 }
 

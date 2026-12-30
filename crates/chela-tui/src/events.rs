@@ -1163,7 +1163,7 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
             ));
             live.called_skill = (name == "skill").then(|| summary.clone());
             let group = live.grouped_tools
-                && !(name == "bash" && input["dangerouslyDisableSandbox"] == true);
+                && !(name == "bash" && crate::tool_rows::confinement_override(&input, false));
             let row = vec![
                 s(format!("{} ", glyph("●", "*")), own(fg(Color::Green))),
                 s(name, bold()),
