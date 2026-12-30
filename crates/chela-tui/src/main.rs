@@ -89,7 +89,7 @@ const HELP_ROWS: &[&str] = &[
     "  /model [--list|<name>]   /retry   /compact [text]   /goal [text]   /skills [prefix]",
     "  /status   /bg   /tasks   /steer <text>   /stop   /orchestrate [text]   /exit   /quit",
     "  /changes   /undo [turn] [path ...]   /redo [turn] [path ...]",
-    "  Without a turn, undo picks the newest eligible turn; redo picks the oldest.",
+    "  Without a turn, undo picks the newest eligible turn; redo picks the turn undone last.",
     "approvals:",
     "  On Linux and macOS, answer requests here when supported. Restart with --no-answer-approvals to turn this off. If you cannot answer here: Restart with --sandbox workspace-write, or with --policy allow-all (runs commands without asking).",
 ];

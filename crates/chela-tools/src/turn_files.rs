@@ -64,6 +64,7 @@ struct History {
     active: Option<u32>,
     turns: BTreeMap<u32, Turn>,
     held: usize,
+    undo_order: u64,
     reread: BTreeMap<PathBuf, ContentWitness>,
 }
 
@@ -78,7 +79,7 @@ struct Change {
     after: Option<Stamp>,
     snapshot: Option<Snapshot>,
     unavailable: &'static str,
-    undone: bool,
+    undone_at: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -140,6 +141,10 @@ impl Image {
 }
 
 impl Change {
+    fn undone(&self) -> bool {
+        self.undone_at.is_some()
+    }
+
     fn release(&mut self, reason: &'static str) -> usize {
         self.unavailable = reason;
         self.snapshot.take().map_or(0, |s| {
@@ -150,7 +155,7 @@ impl Change {
     fn status(&self) -> &'static str {
         if self.snapshot.is_none() {
             self.unavailable
-        } else if self.undone {
+        } else if self.undone() {
             "undone"
         } else if self.created {
             "created"
@@ -168,17 +173,18 @@ impl History {
         if self.held <= limit {
             return redo_lost;
         }
-        for file in self
+        let mut undone: Vec<_> = self
             .turns
             .values_mut()
             .flat_map(|turn| turn.files.values_mut())
-        {
-            if file.undone && file.snapshot.is_some() {
-                self.held -= file.release("undone, can no longer be redone (memory limit)");
-                redo_lost += 1;
-                if self.held <= limit {
-                    return redo_lost;
-                }
+            .filter_map(|file| Some((file.undone_at.filter(|_| file.snapshot.is_some())?, file)))
+            .collect();
+        undone.sort_unstable_by_key(|(order, _)| *order);
+        for (_, file) in undone {
+            self.held -= file.release("undone, can no longer be redone (memory limit)");
+            redo_lost += 1;
+            if self.held <= limit {
+                return redo_lost;
             }
         }
         for turn in self.turns.values_mut() {
@@ -189,7 +195,7 @@ impl History {
                 continue;
             }
             turn.evicted = true;
-            for file in turn.files.values_mut().filter(|c| !c.undone) {
+            for file in turn.files.values_mut().filter(|c| !c.undone()) {
                 self.held -= file.release("no longer undoable (memory limit)");
             }
         }
@@ -296,7 +302,7 @@ impl PathLock<'_> {
         let evicted = turn.is_some_and(|t| t.evicted);
         let existing = turn
             .and_then(|t| t.files.get(path))
-            .map(|c| (c.undone, c.after.clone()));
+            .map(|c| (c.undone(), c.after.clone()));
         drop(history);
 
         let created = original.is_none();
@@ -372,7 +378,7 @@ impl History {
             if let Some(change) = turn
                 .files
                 .get_mut(path)
-                .filter(|c| c.undone && c.snapshot.is_some())
+                .filter(|c| c.undone() && c.snapshot.is_some())
             {
                 self.held -= change.release("redo ended by a later tool write");
             }
@@ -424,7 +430,7 @@ impl History {
                     } else {
                         unavailable
                     },
-                    undone: false,
+                    undone_at: None,
                 },
             );
         }
@@ -519,11 +525,14 @@ impl Session {
                         .map_err(|_| "File history is unavailable")?;
                     match applied {
                         Ok(bytes) => {
-                            if redo {
+                            let undone_at = if redo {
                                 history.held -= bytes;
+                                None
                             } else {
                                 history.held += bytes;
-                            }
+                                history.undo_order += 1;
+                                Some(history.undo_order)
+                            };
                             let change = history
                                 .turns
                                 .get_mut(&number)
@@ -532,7 +541,7 @@ impl Session {
                                 .get_mut(&path)
                                 .unwrap();
                             change.snapshot = Some(snapshot);
-                            change.undone = !redo;
+                            change.undone_at = undone_at;
                             history
                                 .reread
                                 .insert(path.clone(), ContentWitness::Unavailable);
@@ -562,17 +571,23 @@ impl History {
     ) -> Result<(u32, Vec<PathBuf>), String> {
         let number = number
             .or_else(|| {
-                let mut eligible = self.turns.iter().filter(|(_, t)| {
-                    t.files
-                        .values()
-                        .any(|c| c.undone == redo && c.snapshot.is_some())
-                });
                 if redo {
-                    eligible.next()
+                    self.turns
+                        .iter()
+                        .flat_map(|(n, t)| t.files.values().map(move |c| (n, c)))
+                        .filter_map(|(n, c)| {
+                            Some((c.undone_at.filter(|_| c.snapshot.is_some())?, *n))
+                        })
+                        .max()
+                        .map(|(_, n)| n)
                 } else {
-                    eligible.next_back()
+                    self.turns.iter().rev().find_map(|(n, t)| {
+                        t.files
+                            .values()
+                            .any(|c| !c.undone() && c.snapshot.is_some())
+                            .then_some(*n)
+                    })
                 }
-                .map(|(n, _)| *n)
             })
             .ok_or(if redo {
                 "No undone changes to redo"
@@ -610,7 +625,7 @@ impl History {
             .snapshot
             .as_ref()
             .ok_or_else(|| format!("not covered: {}", change.unavailable))?;
-        if change.undone != redo {
+        if change.undone() != redo {
             return Err(if redo { "not undone" } else { "already undone" }.into());
         }
         let later = self
@@ -620,7 +635,7 @@ impl History {
                 std::ops::Bound::Unbounded,
             ))
             .rev()
-            .find_map(|(n, t)| Some((n, t.files.get(path).filter(|c| !c.undone)?)));
+            .find_map(|(n, t)| Some((n, t.files.get(path).filter(|c| !c.undone())?)));
         if let Some((n, later)) = later {
             let advice = if later.snapshot.is_some() {
                 "; undo that turn first"
@@ -927,7 +942,53 @@ mod tests {
     }
 
     #[test]
-    fn bare_redo_reapplies_oldest_turn_first() {
+    fn redo_follows_undo_order_across_turns_and_partial_undos() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::new(test_context(&dir));
+        recorded_write(&session, 1, "a", b"A", b"B");
+        recorded_write(&session, 1, "b", b"C", b"D");
+        assert_files(
+            &session
+                .replay(false, None, &["a".into()], TOTAL_LIMIT)
+                .unwrap(),
+            &["a".into()],
+            "undone",
+        );
+        recorded_write(&session, 2, "c", b"E", b"F");
+        assert_eq!(
+            session.replay(false, None, &[], TOTAL_LIMIT).unwrap().turn,
+            2
+        );
+        let redo = session.replay(true, None, &[], TOTAL_LIMIT).unwrap();
+        assert_eq!(redo.turn, 2);
+        assert_files(&redo, &["c".into()], "redone");
+        assert_eq!(fs::read(session.ctx.root.join("a")).unwrap(), b"A");
+        assert_eq!(fs::read(session.ctx.root.join("b")).unwrap(), b"D");
+        assert_eq!(
+            session.replay(true, None, &[], TOTAL_LIMIT).unwrap().turn,
+            1
+        );
+        assert_eq!(fs::read(session.ctx.root.join("a")).unwrap(), b"B");
+    }
+
+    #[test]
+    fn pressure_drops_the_redo_undone_first_not_the_lowest_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::new(test_context(&dir));
+        recorded_write(&session, 1, "file", b"A", b"B");
+        recorded_write(&session, 2, "file", b"B", b"C");
+        assert_eq!(session.replay(false, None, &[], 3).unwrap().turn, 2);
+        assert_eq!(session.replay(false, None, &[], 3).unwrap().redo_lost, 1);
+        assert_held(&session, 2);
+        let redo = session.replay(true, None, &[], 3).unwrap();
+        assert_eq!(redo.turn, 1);
+        assert_files(&redo, &["file".into()], "redone");
+        assert_eq!(fs::read(session.ctx.root.join("file")).unwrap(), b"B");
+        assert!(session.replay(true, None, &[], 3).is_err());
+    }
+
+    #[test]
+    fn two_undos_and_two_redos_restore_the_same_file() {
         let dir = tempfile::tempdir().unwrap();
         let session = Session::new(test_context(&dir));
         recorded_write(&session, 1, "file", b"A", b"B");

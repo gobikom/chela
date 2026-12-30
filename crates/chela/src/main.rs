@@ -158,7 +158,7 @@ OPTIONS:
                           /compact [instructions] summarises the conversation now (between turns),
                           /bg lists background work; /queue lists queued lines (terminal only).
                           /changes lists turn files; /undo [N] [path ...] and /redo [N] [path ...] replay them.
-                          Without N, undo picks the newest eligible turn and redo picks the oldest.
+                          Without N, undo picks the newest eligible turn and redo picks the turn undone last.
                           A line that is exactly `STOP` or `/stop` cancels the
                           running turn (same as a first Ctrl-C).
                           `/steer <text>` mid-turn injects <text> into the

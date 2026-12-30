@@ -40,7 +40,7 @@ framed chat.
 
 `/changes` lists the files written by each turn, newest first. `/undo [N] [path ...]`
 undoes those changes; `/redo [N] [path ...]` reapplies them. Omit `N` to undo the
-newest turn with changes to undo or redo the oldest turn with changes to redo. Omit paths
+newest turn with changes to undo or redo the turn undone most recently. Omit paths
 to select the whole turn.
 Use double quotes for a path with spaces, for example `/undo 4 "notes for review.md"`.
 These commands run between turns. Files that no longer match the recorded state are
