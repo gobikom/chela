@@ -3628,6 +3628,7 @@ pub struct ConversationRuntime<C, T> {
     /// (no interrupt surface) for every existing construction site — plain
     /// REPL, one-shot, pool — which is the byte-for-byte-unchanged guarantee.
     interrupt_token: Option<crate::interrupt::CancellationToken>,
+    input_ending: Option<Box<dyn Fn() -> bool + Send + Sync>>,
     /// chela#839: the mid-turn steering mailbox (plain `--interactive` only;
     /// the REPL opens/closes it around each turn). `None` (the default)
     /// keeps today's behaviour byte-for-byte for one-shot, framed, pool and
@@ -3868,6 +3869,7 @@ where
             turn_attachment_block: String::new(),
             turn_attachment_slot: None,
             interrupt_token: None,
+            input_ending: None,
             steering: None,
             steers_taken_this_turn: Vec::new(),
             mail: inbound::Inbound::default(),
@@ -4246,6 +4248,12 @@ where
     ) -> &mut Self {
         self.interrupt_token = Some(token);
         self
+    }
+
+    /// Stop waiting for background results once interactive input is ending.
+    /// This does not interrupt model calls or tools in the foreground turn.
+    pub fn set_input_ending(&mut self, input_ending: impl Fn() -> bool + Send + Sync + 'static) {
+        self.input_ending = Some(Box::new(input_ending));
     }
 
     /// chela#839: install the steering mailbox (the REPL opens/closes it
@@ -8198,9 +8206,15 @@ where
                         && self.tool_executor.background_outstanding()
                         && !self.interrupt_ends_turn(false)
                     {
+                        // At the end of the input this waits once: a result that is there,
+                        // or that an agent is just handing over, still goes to the model.
+                        let ending = self.input_ending.as_ref().is_some_and(|ending| ending());
                         ready = self
                             .tool_executor
                             .wait_background(Duration::from_millis(100));
+                        if ending {
+                            break;
+                        }
                     }
                     // An interrupt lands on the top-of-loop check.
                     if ready || self.interrupt_ends_turn(false) {

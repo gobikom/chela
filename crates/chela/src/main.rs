@@ -8268,7 +8268,7 @@ fn build_runtime_with_emitter(
     let executor = match &background {
         Some(background) => {
             if session_store.is_none() {
-                eprintln!("[agents] note: this session has no session store (--no-persist or it could not open), so sub-agents get no mailbox to send to");
+                chela_transport::feprintln!("[agents] note: this session has no session store (--no-persist or it could not open), so sub-agents get no mailbox to send to");
             }
             match build_subagent_context(
                 &options,
@@ -10199,6 +10199,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // chela#1011 UX6: lines waiting; previews and the hint row need a tty on stdin and stderr.
     let tty_pair = steering_ack && std::io::stdin().is_terminal();
     let input_queue = Arc::new(plain_input::InputQueue::new(tty_pair));
+    runtime.set_input_ending({
+        let queue = Arc::clone(&input_queue);
+        move || queue.input_ending()
+    });
     // chela#1345: spawned here, after the queue, so an idle Ctrl-C's note reaches the
     // renderer's note hook (above the pinned block) instead of raw stderr.
     let signal_thread = match interactive_signals::spawn_plain_signal_thread(
@@ -10367,7 +10371,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         wake_hub,
         config.home(),
         &agent_id,
-        background,
+        background.clone(),
         budget,
         &runtime,
         cwd.as_deref(),
@@ -10652,6 +10656,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         let prompt = match action {
             LineAction::Skip => continue,
             LineAction::Quit => {
+                input_queue.request_exit();
                 render_end(&text_renderer);
                 if text_renderer
                     .as_ref()
@@ -11478,6 +11483,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         &Err(chela_kernel::RuntimeError::new("session ended")),
         false,
     );
+    if input_queue.input_ending() {
+        _exit_guard.finish(background.as_deref());
+    }
     final_code = auth_exit_code(final_code, auth_unresolved);
     // Process-level close: exactly one ProcessEnd per process, on every exit
     // path (loop breaks land here) — chela#280.

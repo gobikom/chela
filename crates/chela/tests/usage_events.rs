@@ -190,10 +190,10 @@ fn proactive_closed_stderr_publishes_write_failed_not_a_panic() {
     assert_eq!(code, Some(10));
 }
 
-/// A6.33 boundary 1 (P-ONE-SHOT-PANIC-BOUNDARY): the model never answers the delegation
-/// ping, so its callback is still pending after the turn. With stderr closed, the
-/// callback's stderr line panics before Claim. The boundary still publishes process_end
-/// with the resolved code: exit 10, never 101.
+/// The model never answers the delegation ping, so its callback is still pending after the
+/// turn. With stderr closed the callback's diagnostic line is lost, but the callback runs
+/// and the finished task keeps its result: exit 0, never 101 (chela#705). The panic
+/// boundary itself (A6.33) is tested in `lifetime/tests.rs`.
 #[test]
 fn proactive_pending_callback_with_closed_stderr_publishes_process_end() {
     let root = tempfile::tempdir().unwrap();
@@ -216,7 +216,7 @@ fn proactive_pending_callback_with_closed_stderr_publishes_process_end() {
         "",
     );
     let seen = format!("code {code:?}\nstderr: {stderr}\nevents: {events:?}");
-    assert_eq!(code, Some(10), "{seen}");
+    assert_eq!(code, Some(0), "{seen}");
     let mailbox = std::fs::read_dir(&reply).map(|d| d.flatten().map(|e| e.file_name()).collect());
     let mailbox: Result<Vec<_>, _> = mailbox;
     assert!(
@@ -225,14 +225,14 @@ fn proactive_pending_callback_with_closed_stderr_publishes_process_end() {
     );
     let end = events.last().unwrap();
     assert_eq!(end["type"], "process_end", "{seen}");
-    assert_eq!(end["exit_code"], 10, "{seen}");
-    assert_eq!(end["reason"], "task_error", "{seen}");
+    assert_eq!(end["exit_code"], 0, "{seen}");
+    assert_eq!(end["reason"], "task_finished", "{seen}");
 }
 
 /// A6.34 boundary 1 (P-ONE-SHOT-PANIC-BOUNDARY in `main`): the lifetime arms, then the
 /// stdin read fails (invalid UTF-8) and parse returns Err. Event-log setup fails (`logs`
-/// is a file), and its stderr warning panics on a pipe with no reader. Main's boundary
-/// still publishes process_end with the resolved USAGE: exit 2, never 101.
+/// is a file), and its stderr warning is lost on a pipe with no reader. chela still
+/// publishes process_end with the resolved USAGE: exit 2, never 101.
 #[test]
 fn proactive_stdin_read_error_with_broken_stderr_publishes_process_end() {
     let root = tempfile::tempdir().unwrap();
