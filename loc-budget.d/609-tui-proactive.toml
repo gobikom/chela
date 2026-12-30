@@ -1,6 +1,8 @@
 # Refs chela#609 (loc_bump): chela-tui keeps answering approvals by default with the
 # interactive proactive flags, lists announced /proactive and /proposals, runs a wake turn
 # as busy until its turn_end, and shows a taken line that chela did not deliver once with
-# one not run row. Production LOC from scripts/loc-count.py: chela-tui 8080 to 8140.
+# one not run row. Production LOC from scripts/loc-count.py: chela-tui 8080 to 8151.
+# An idle sub-agent that can run a command is a proposal: chela-tools 28620 to 28624, cap 28622.
 [budgets]
-chela-tui = 60
+chela-tools = 2
+chela-tui = 71

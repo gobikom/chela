@@ -26,6 +26,8 @@ call as a proposal, whereas plain chat runs it inside the sandbox. `chela-tui` a
 `--approval-commands auto` when you did not ask for approvals yourself, so there such a
 `bash` call runs as in the plain chat. Start it with `--answer-approvals` or
 `--approval-commands ask` to have the call stored as a proposal.
+A sub-agent that can write files or run commands is always stored as a proposal while
+you are idle with `--unattended`, whatever `--approval-commands` says.
 An open card keeps its original time limit. Your frames,
 including approval answers, plan answers and interrupts, reset the idle clock; wakes do not.
 A signed `/proposals approve <id>` command runs that proposal between turns and can be
