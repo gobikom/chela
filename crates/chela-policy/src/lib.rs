@@ -1055,6 +1055,8 @@ pub mod process_registry {
                 .get()
                 .min(limit().saturating_duration_since(Instant::now())),
         );
+        // A busy owner's lock can still hold up its own SIGKILL: it must not hold up the rest.
+        pending.sort_by_key(|(_, _, request)| *request == FastExitRequest::Busy);
         for (pgid, owner, _) in pending {
             if let Err(errno) = owner.sweep_kill(stop_budget) {
                 failures
@@ -2023,7 +2025,7 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
                 SWEEP_ORDER
                     .lock()
                     .unwrap()
-                    .push(("child killed", Instant::now()));
+                    .push(("busy killed", Instant::now()));
                 signal_group_with_budget(self.child.0.id() as i32, libc::SIGKILL, budget)
             }
 
@@ -2037,41 +2039,86 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
             let _serial = serial();
             for graceful in [false, true] {
                 for (stays_busy, spend_window) in [(false, false), (true, false), (true, true)] {
-                    let _reset = ShutdownReset;
-                    let child = SweepChild::sleeping(false);
-                    let pid = child.0.id();
-                    let owner: Arc<dyn SweepTarget> = Arc::new(BusyOwner {
-                        child,
-                        stays_busy,
-                        spend_window,
-                    });
-                    let _group = TrackedGroup::with_owner(pid, Arc::downgrade(&owner)).unwrap();
-                    let child = SweepChild::sleeping(false);
-                    let pid = child.0.id();
-                    let ordinary: Arc<dyn SweepTarget> = Arc::new(Ordinary(child));
-                    let _ordinary =
-                        TrackedGroup::with_owner(pid, Arc::downgrade(&ordinary)).unwrap();
-                    SWEEP_ORDER.lock().unwrap().clear();
-                    let started = Instant::now();
-                    let failures = if graceful {
-                        terminate_all(Duration::ZERO)
-                    } else {
-                        kill_all_failures()
-                    };
-                    assert!(failures.is_empty(), "{failures:?}");
-                    let events = SWEEP_ORDER.lock().unwrap();
-                    let order: Vec<_> = events.iter().map(|e| e.0).collect();
-                    let mut expected = vec!["busy", "killed"];
-                    if !stays_busy {
-                        expected.push("told");
+                    // A machine that takes the rest of the window away leaves no time to
+                    // retry: such a run is repeated.
+                    let mut runs = 0;
+                    loop {
+                        runs += 1;
+                        let _reset = ShutdownReset;
+                        let child = SweepChild::sleeping(false);
+                        let pid = child.0.id();
+                        let owner: Arc<dyn SweepTarget> = Arc::new(BusyOwner {
+                            child,
+                            stays_busy,
+                            spend_window,
+                        });
+                        let _group = TrackedGroup::with_owner(pid, Arc::downgrade(&owner)).unwrap();
+                        let child = SweepChild::sleeping(false);
+                        let pid = child.0.id();
+                        let ordinary: Arc<dyn SweepTarget> = Arc::new(Ordinary(child));
+                        let _ordinary =
+                            TrackedGroup::with_owner(pid, Arc::downgrade(&ordinary)).unwrap();
+                        SWEEP_ORDER.lock().unwrap().clear();
+                        let started = Instant::now();
+                        let failures = if graceful {
+                            terminate_all(Duration::ZERO)
+                        } else {
+                            kill_all_failures()
+                        };
+                        assert!(failures.is_empty(), "{failures:?}");
+                        let events = SWEEP_ORDER.lock().unwrap();
+                        let order: Vec<_> = events.iter().map(|e| e.0).collect();
+                        let mut expected = vec!["busy", "killed"];
+                        if !stays_busy && !order.contains(&"told") && runs < 3 {
+                            continue;
+                        }
+                        if !stays_busy {
+                            expected.push("told");
+                        }
+                        expected.push("busy killed");
+                        assert_eq!(
+                            order, expected,
+                            "graceful={graceful}, stays_busy={stays_busy}"
+                        );
+                        assert!(events.last().unwrap().1 - started >= FAST_EXIT_GRACE);
+                        break;
                     }
-                    expected.push("child killed");
-                    assert_eq!(
-                        order, expected,
-                        "graceful={graceful}, stays_busy={stays_busy}"
-                    );
-                    assert!(events.last().unwrap().1 - started >= FAST_EXIT_GRACE);
                 }
+            }
+        }
+
+        #[test]
+        fn a_busy_owner_is_killed_after_the_other_children() {
+            let _serial = serial();
+            for graceful in [false, true] {
+                let _reset = ShutdownReset;
+                let busy = SweepChild::sleeping(false);
+                let told = SweepChild::sleeping(true);
+                let pids = [busy.0.id(), told.0.id()];
+                let owners: [Arc<dyn SweepTarget>; 2] = [
+                    Arc::new(BusyOwner {
+                        child: busy,
+                        stays_busy: true,
+                        spend_window: false,
+                    }),
+                    Arc::new(Unresponsive(Mutex::new(told))),
+                ];
+                let _groups = [0, 1].map(|i| {
+                    TrackedGroup::with_owner(pids[i], Arc::downgrade(&owners[i])).unwrap()
+                });
+                SWEEP_ORDER.lock().unwrap().clear();
+                let failures = if graceful {
+                    terminate_all(Duration::ZERO)
+                } else {
+                    kill_all_failures()
+                };
+                assert!(failures.is_empty(), "{failures:?}");
+                let order: Vec<_> = SWEEP_ORDER.lock().unwrap().iter().map(|e| e.0).collect();
+                assert_eq!(
+                    order,
+                    ["busy", "told", "child killed", "busy killed"],
+                    "graceful: {graceful}"
+                );
             }
         }
 
@@ -2229,35 +2276,40 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
         fn hard_sweep_kills_unresponsive_children_after_the_grace() {
             use std::os::unix::process::ExitStatusExt as _;
             let _serial = serial();
-            let _reset = ShutdownReset;
-            let children: Vec<_> = (0..3)
-                .map(|_| {
-                    let child = SweepChild::sleeping(true);
-                    let pid = child.0.id();
-                    assert!(signal(pid as i32, libc::SIGSTOP));
-                    let mut status = 0;
-                    // SAFETY: wait only for our own child to stop, without reaping it.
+            // All share one window. A loaded machine can delay a run, but not every one.
+            let shared = (0..3).any(|_| {
+                let _reset = ShutdownReset;
+                let children: Vec<_> = (0..3)
+                    .map(|_| {
+                        let child = SweepChild::sleeping(true);
+                        let pid = child.0.id();
+                        assert!(signal(pid as i32, libc::SIGSTOP));
+                        let mut status = 0;
+                        // SAFETY: wait only for our own child to stop, without reaping it.
+                        assert_eq!(
+                            unsafe { libc::waitpid(pid as i32, &mut status, libc::WUNTRACED) },
+                            pid as i32
+                        );
+                        assert!(libc::WIFSTOPPED(status));
+                        let owner = Arc::new(Unresponsive(Mutex::new(child)));
+                        let target: Arc<dyn SweepTarget> = owner.clone();
+                        let group = TrackedGroup::with_owner(pid, Arc::downgrade(&target)).unwrap();
+                        (group, owner)
+                    })
+                    .collect();
+                let start = Instant::now();
+                assert!(kill_all_failures().is_empty());
+                let elapsed = start.elapsed();
+                assert!(elapsed >= FAST_EXIT_GRACE, "{elapsed:?}");
+                for (_, owner) in children {
                     assert_eq!(
-                        unsafe { libc::waitpid(pid as i32, &mut status, libc::WUNTRACED) },
-                        pid as i32
+                        owner.0.lock().unwrap().0.wait().unwrap().signal(),
+                        Some(libc::SIGKILL)
                     );
-                    assert!(libc::WIFSTOPPED(status));
-                    let owner = Arc::new(Unresponsive(Mutex::new(child)));
-                    let target: Arc<dyn SweepTarget> = owner.clone();
-                    let group = TrackedGroup::with_owner(pid, Arc::downgrade(&target)).unwrap();
-                    (group, owner)
-                })
-                .collect();
-            let start = Instant::now();
-            assert!(kill_all_failures().is_empty());
-            let elapsed = start.elapsed();
-            assert!(elapsed >= FAST_EXIT_GRACE, "{elapsed:?}");
-            for (_, owner) in children {
-                assert_eq!(
-                    owner.0.lock().unwrap().0.wait().unwrap().signal(),
-                    Some(libc::SIGKILL)
-                );
-            }
+                }
+                elapsed < FAST_EXIT_GRACE * 2
+            });
+            assert!(shared, "each child got a window of its own");
         }
 
         #[test]
