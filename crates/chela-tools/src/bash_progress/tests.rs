@@ -231,6 +231,28 @@ fn a_known_value_in_its_json_spelling_is_masked_before_a_shape_cuts_it() {
     assert!(!out.contains("PrivateCanary"), "{out}");
 }
 
+/// The same spelling, with the lines of the value arriving seconds apart: no line of it is
+/// sent while the rest can still come, and lines that turn out to be no value are sent then.
+#[test]
+fn lines_of_a_known_value_in_its_json_spelling_are_held_until_it_is_complete() {
+    for (last, sent) in [("OmegaCanary", false), ("unrelated", true)] {
+        let known = r#"Alpha\tCanary\nsay \"Middle\"\nOmegaCanary"#;
+        let (mut sim, t0) = (Sim::new(&[("K", known)]), Instant::now());
+        let mut out = String::new();
+        out.extend(sim.step(Stream::Out, b"before\nAlpha\tCanary\n", t0));
+        out.extend(sim.step(Stream::Err, b"one\n", at(t0, 2)));
+        out.extend(sim.step(Stream::Out, b"say \"Middle\"\n", at(t0, 4)));
+        out.extend(sim.step(Stream::Err, b"two\n", at(t0, 6)));
+        assert!(out.contains("before"), "{out}");
+        assert!(!out.contains("Canary") && !out.contains("Middle"), "{out}");
+        let line = format!("{last}\nafter\n");
+        out.extend(sim.step(Stream::Out, line.as_bytes(), at(t0, 8)));
+        out.extend(sim.step(Stream::Err, b"three\n", at(t0, 10)));
+        assert_eq!(out.contains("Middle"), sent, "{out}");
+        assert!(!out.contains("OmegaCanary"), "{out}");
+    }
+}
+
 /// The result withholds the whole text when a token run beside a mask is split by a hidden
 /// character; progress then shows nothing either.
 #[test]

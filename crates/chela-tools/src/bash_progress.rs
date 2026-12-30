@@ -205,12 +205,21 @@ impl Progress {
                     continue;
                 }
             }
-            if self.stable(lane, text, cut) {
+            if !self.grows_in_json(&text[..cut]) && self.stable(lane, text, cut) {
                 return cut;
             }
             cut = line_start(text, cut - 1);
         }
         0
+    }
+
+    /// Whether the tail of `text`, as the document spells it, can still grow into a known value.
+    /// A key kept with a literal `\n` for each line break matches only in that spelling.
+    fn grows_in_json(&self, text: &str) -> bool {
+        serde_json::to_string(text).map_or(true, |json| {
+            let body = &json[1..json.len() - 1];
+            self.wire.folded_overlap_start(body).is_some()
+        })
     }
 
     fn stop(&mut self) -> Option<String> {
