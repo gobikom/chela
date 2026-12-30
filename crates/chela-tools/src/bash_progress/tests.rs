@@ -21,7 +21,7 @@ impl Sim {
     fn new(known: &[(&str, &str)]) -> Self {
         let r = redactor(known);
         Self {
-            tap: ProgressTap::new(Arc::new(|_, _| {}), "call-1", Some(&r)),
+            tap: ProgressTap::new(Arc::new(|_, _, _| {}), "call-1", Some(&r)),
             work: Progress::new(Some(r.clone()), r),
             cur: Default::default(),
             seq: 0,
@@ -192,6 +192,81 @@ fn a_secret_cut_by_the_byte_bound_is_still_masked() {
     }
 }
 
+/// The ingest scrub and the final wire mask know shapes the display rules do not; a chunk
+/// goes through both, and before the byte cut.
+#[test]
+fn shapes_only_the_ingest_scrub_or_the_final_mask_know_are_masked_before_the_cut() {
+    let t0 = Instant::now();
+    for key in [
+        concat!("xox", "c-1234567890-abcdefGHIJKL"),
+        concat!("sq0", "atp-0123456789abcdefABCDEF"),
+    ] {
+        for pad in [0, 990, 999, 1010] {
+            let mut sim = Sim::new(&[]);
+            let line = format!("{} {key}\n", "p".repeat(pad));
+            sim.step(Stream::Out, line.as_bytes(), t0);
+            let chunk = sim.settle().unwrap();
+            assert!(chunk.len() <= MAX_CHUNK_BYTES);
+            assert!(!chunk.contains(&key[..8]), "pad {pad}: {chunk}");
+        }
+    }
+}
+
+/// A known value spelled with a literal `\n` equals the JSON form of two printed lines. A shape
+/// mask over its first half must not hide the match from the pass that masks both halves.
+#[test]
+fn a_known_value_in_its_json_spelling_is_masked_before_a_shape_cuts_it() {
+    let token = concat!("xox", "c-1234567890-abcdefGHIJKL");
+    let known = format!("{token}\\nPrivateCanary");
+    let (mut sim, t0) = (Sim::new(&[("K", &known)]), Instant::now());
+    let mut out = String::new();
+    out.extend(sim.step(
+        Stream::Out,
+        format!("{token}\nPrivateCanary\n").as_bytes(),
+        t0,
+    ));
+    out.extend(sim.settle());
+    out.extend(sim.step(Stream::Out, b"after\n", at(t0, 4)));
+    out.extend(sim.settle());
+    assert!(!out.contains("PrivateCanary"), "{out}");
+}
+
+/// The same spelling, with the lines of the value arriving seconds apart: no line of it is
+/// sent while the rest can still come, and lines that turn out to be no value are sent then.
+#[test]
+fn lines_of_a_known_value_in_its_json_spelling_are_held_until_it_is_complete() {
+    for (last, sent) in [("OmegaCanary", false), ("unrelated", true)] {
+        let known = r#"Alpha\tCanary\nsay \"Middle\"\nOmegaCanary"#;
+        let (mut sim, t0) = (Sim::new(&[("K", known)]), Instant::now());
+        let mut out = String::new();
+        out.extend(sim.step(Stream::Out, b"before\nAlpha\tCanary\n", t0));
+        out.extend(sim.step(Stream::Err, b"one\n", at(t0, 2)));
+        out.extend(sim.step(Stream::Out, b"say \"Middle\"\n", at(t0, 4)));
+        out.extend(sim.step(Stream::Err, b"two\n", at(t0, 6)));
+        assert!(out.contains("before"), "{out}");
+        assert!(!out.contains("Canary") && !out.contains("Middle"), "{out}");
+        let line = format!("{last}\nafter\n");
+        out.extend(sim.step(Stream::Out, line.as_bytes(), at(t0, 8)));
+        out.extend(sim.step(Stream::Err, b"three\n", at(t0, 10)));
+        assert_eq!(out.contains("Middle"), sent, "{out}");
+        assert!(!out.contains("OmegaCanary"), "{out}");
+    }
+}
+
+/// The result withholds the whole text when a token run beside a mask is split by a hidden
+/// character; progress then shows nothing either.
+#[test]
+fn text_the_result_withholds_as_a_whole_is_not_shown() {
+    let (mut sim, t0) = (Sim::new(&[]), Instant::now());
+    let mut out = String::new();
+    let line = "[REDACTED:github-token]Mint\u{200b}Birch93\n";
+    out.extend(sim.step(Stream::Out, line.as_bytes(), t0));
+    out.extend(sim.settle());
+    out.extend(sim.step(Stream::Out, b"after\n", at(t0, 4)));
+    out.extend(sim.settle());
+    assert_eq!(out, "");
+}
+
 #[test]
 fn a_private_key_block_shows_nothing_of_its_body_on_either_stream() {
     let (mut sim, t0) = (Sim::new(&[]), Instant::now());
@@ -246,7 +321,7 @@ fn a_line_already_sent_that_later_redacts_differently_stops_the_call() {
 
 #[test]
 fn a_panic_in_the_tap_stops_progress_and_does_not_escape() {
-    let mut tap = ProgressTap::new(Arc::new(|_, _| {}), "c", None);
+    let mut tap = ProgressTap::new(Arc::new(|_, _, _| {}), "c", None);
     tap.boom = true;
     tap.feed(Stream::Out, b"a\n", Instant::now());
     assert!(tap.dead);
@@ -271,7 +346,7 @@ fn the_document_reads_back_with_escapes() {
 fn a_slow_sink_does_not_delay_the_feed_or_the_drop() {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = calls.clone();
-    let sink: ProgressSink = Arc::new(move |_, _| {
+    let sink: ProgressSink = Arc::new(move |_, _, _| {
         seen.fetch_add(1, Ordering::SeqCst);
         std::thread::sleep(Duration::from_secs(3));
     });
@@ -299,7 +374,7 @@ fn a_slow_sink_does_not_delay_the_feed_or_the_drop() {
 fn nothing_is_delivered_after_the_tap_is_dropped() {
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     let tx = Mutex::new(tx);
-    let sink: ProgressSink = Arc::new(move |_, chunk| {
+    let sink: ProgressSink = Arc::new(move |_, chunk, _| {
         let _ = tx.lock().unwrap().send(chunk.to_string());
     });
     let mut tap = ProgressTap::new(sink, "c", None);
@@ -604,8 +679,8 @@ fn reads(rng: &mut Lcg, lines: &[(Stream, String)], one_byte: bool) -> Vec<(Stre
     reads
 }
 
-/// The real final: the call's own redaction, the one serialisation, the wire's redaction,
-/// built here from the public pieces and not through `progress_document`.
+/// The real final: the call's own redaction, the one serialisation, the exact pass over it, the
+/// ingest scrub, the wire's whole-text redaction and the final mask, built here from the public pieces and not through `progress_document`.
 fn final_document(r: &SecretRedactor, out: &str, err: &str) -> String {
     let output = BashCommandOutput {
         stdout: r.redact_with_incomplete_guard(out, false),
@@ -625,7 +700,10 @@ fn final_document(r: &SecretRedactor, out: &str, err: &str) -> String {
         sandbox_status: None,
         output_truncated: Some(false),
     };
-    r.redact_for_display_json(&serde_json::to_string_pretty(&output).unwrap())
+    let text = r.redact(&serde_json::to_string_pretty(&output).unwrap());
+    let text = chela_transport::scrub::credential_scrub(&text);
+    let text = chela_transport::scrub::whole_text(|| r.redact_for_display_json(&text));
+    chela_transport::scrub::final_mask(&text).into_owned()
 }
 
 fn streams(lines: &[(Stream, String)]) -> (String, String) {

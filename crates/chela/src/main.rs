@@ -6699,14 +6699,22 @@ fn with_spawn_policy(
 fn tool_progress_sink(
     emitter: StreamEmitter,
     redactor: chela_context::redactor::SecretRedactor,
+    agent: bool,
 ) -> chela_tools::bash_progress::ProgressSink {
-    Arc::new(move |id, chunk| {
-        emitter.emit_lossy(&Event::ToolProgress {
+    // Lossy bridge progress must not overtake a terminal event, even if the worker
+    // entered this callback before the tap closed. Keep direct delivery unchanged.
+    Arc::new(move |id, chunk, closed| {
+        let event = Event::ToolProgress {
             id: wire_id(&redactor, id),
             chunk: chela_tools::bash_progress::truncate_chunk(
                 &redactor.redact_for_display_json(chunk),
             ),
-        });
+        };
+        if agent {
+            emitter.emit_open_progress(&event, closed);
+        } else {
+            emitter.emit_lossy(&event);
+        }
     })
 }
 
@@ -7711,6 +7719,15 @@ fn build_runtime_with_emitter(
         is_agent_model,
         base_executor,
         |bridge_executor| {
+            let bridge_executor = if options.include_tool_progress && !secret_scan_unavailable {
+                bridge_executor.with_progress_sink(tool_progress_sink(
+                    emitter.clone(),
+                    secret_redactor.clone(),
+                    true,
+                ))
+            } else {
+                bridge_executor
+            };
             build_agent_bridge(
                 bridge_executor,
                 agent_bridge_policy(),
@@ -7807,7 +7824,11 @@ fn build_runtime_with_emitter(
     let executor = executor.with_agents_dir(agents_dir());
     // chela#386: the sink exists only under the flag, so flag off means no tap and no change.
     let executor = if options.include_tool_progress {
-        executor.with_progress_sink(tool_progress_sink(emitter.clone(), secret_redactor.clone()))
+        executor.with_progress_sink(tool_progress_sink(
+            emitter.clone(),
+            secret_redactor.clone(),
+            false,
+        ))
     } else {
         executor
     };
@@ -17636,9 +17657,13 @@ mod tests {
         let known = format!("plain{}", "q".repeat(20));
         let (observer, recorder) = redacting_stream_observer(&[("MY_SECRET", &known)], None);
         let redactor = observer.redactor.clone();
-        let sink = super::tool_progress_sink(observer.emitter.clone(), redactor);
+        let sink = super::tool_progress_sink(observer.emitter.clone(), redactor, false);
         let ghp = format!("ghp_{}", "A".repeat(36));
-        sink(&ghp, &format!("a {known} b\n{}", "z".repeat(3000)));
+        sink(
+            &ghp,
+            &format!("a {known} b\n{}", "z".repeat(3000)),
+            &std::sync::atomic::AtomicBool::new(false),
+        );
         let events: Vec<serde_json::Value> = recorder.events().collect();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["type"], "tool_progress");
@@ -17649,6 +17674,30 @@ mod tests {
         let chunk = events[0]["chunk"].as_str().unwrap();
         assert!(chunk.starts_with("a [REDACTED:MY_SECRET] b\n"), "{chunk}");
         assert!(chunk.len() <= 1024, "{}", chunk.len());
+    }
+
+    #[test]
+    fn agent_progress_uses_the_same_wire_id_and_skips_closed_calls() {
+        use chela_kernel::TurnObserver;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (mut observer, recorder) =
+            redacting_stream_observer(&[("ID", "private-call-id")], None);
+        let progress =
+            super::tool_progress_sink(observer.emitter.clone(), observer.redactor.clone(), true);
+        let id = "private-call-id";
+        let closed = AtomicBool::new(false);
+        observer.on_tool_call(id, "bash", "{}");
+        progress(id, "visible", &closed);
+        closed.store(true, Ordering::Release);
+        observer.on_tool_result(id, "done", false);
+        progress(id, "late", &closed);
+        let events: Vec<_> = recorder.events().collect();
+        assert_eq!(events.len(), 3);
+        assert_ne!(events[0]["id"], id);
+        assert_eq!(events[0]["id"], events[1]["id"]);
+        assert_eq!(events[1]["id"], events[2]["id"]);
+        assert_eq!(events[1]["chunk"], "visible");
     }
 
     /// chela#386: an end-to-end catch-all, not a guard for each redaction layer (the unit tests
@@ -17704,6 +17753,7 @@ mod tests {
                 executor = executor.with_progress_sink(super::tool_progress_sink(
                     emitter.clone(),
                     redactor.clone(),
+                    false,
                 ));
             }
             let allow_all: Box<dyn chela_policy::PolicyEngine> =
@@ -17743,6 +17793,15 @@ mod tests {
         let progress: Vec<&serde_json::Value> =
             on.iter().filter(|e| e["type"] == "tool_progress").collect();
         assert!(!progress.is_empty(), "{on:?}");
+        let call_at = kinds(&on).iter().position(|k| k == "tool_call").unwrap();
+        let first_progress = kinds(&on)
+            .iter()
+            .position(|k| k == "tool_progress")
+            .unwrap();
+        assert!(
+            call_at < first_progress,
+            "no progress before the call: {on:?}"
+        );
         let result_at = kinds(&on).iter().position(|k| k == "tool_result").unwrap();
         let last_progress = kinds(&on)
             .iter()
