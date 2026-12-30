@@ -1,5 +1,5 @@
 # Refs #729: keep text after a predicted compaction that cannot fit, retaining image drops.
-# Production LOC: chela-context 14664 to 14692; chela-kernel 23709 to 23736 (1 spare).
+# Production LOC: chela-context 14664 to 14701; chela-kernel 23709 to 23762 (using 1 spare).
 [budgets]
-chela-context = 28
-chela-kernel = 26
+chela-context = 37
+chela-kernel = 52

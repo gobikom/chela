@@ -530,7 +530,11 @@ fn cuttable_text(block: &mut ContentBlock) -> Option<&mut String> {
 /// Restore text after a tentative compaction, keeping any image-drop notes.
 /// The pair must be from the same message before and after `compact_to`, which
 /// can remove image blocks but keeps all other blocks in order.
-pub fn restore_compacted_text(original: &ConversationMessage, compacted: &mut ConversationMessage) {
+pub fn restore_compacted_text(
+    original: &ConversationMessage,
+    compacted: &mut ConversationMessage,
+) -> bool {
+    let mut restored = false;
     let originals = original
         .blocks
         .iter()
@@ -549,11 +553,16 @@ pub fn restore_compacted_text(original: &ConversationMessage, compacted: &mut Co
             continue;
         };
         if text.starts_with(IMAGE_DROPPED_NOTE) && !original.starts_with(IMAGE_DROPPED_NOTE) {
-            *text = format!("{IMAGE_DROPPED_NOTE}{original}");
+            if text.strip_prefix(IMAGE_DROPPED_NOTE) != Some(original.as_str()) {
+                *text = format!("{IMAGE_DROPPED_NOTE}{original}");
+                restored = true;
+            }
         } else if text != original {
             text.clone_from(original);
+            restored = true;
         }
     }
+    restored
 }
 
 fn rescue_text(

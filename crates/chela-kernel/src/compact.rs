@@ -194,9 +194,9 @@ pub struct CompactionResult {
     pub context_exhausted: bool,
     /// The structural fact the token delta could not carry: `true` whenever this
     /// pass rebuilt the session at all — summary head, `FALLBACK_NOTICE` head,
-    /// dropped messages, or the in-place oversized-message rescue. `false` only
-    /// for the [`Self::unchanged`] early returns (`Declined` and the manual B3
-    /// no-op), where `compacted_session` is a clone of the input.
+    /// dropped messages, or the in-place oversized-message rescue. `false` when
+    /// `compacted_session` is a clone of the input, including when a prediction
+    /// postponed the text cut and freed no room.
     ///
     /// chela#844 W3-2 round 2 (I1): the manual report and the `on_compact` gate
     /// used to re-derive this from `tokens_after < tokens_before`, which is
@@ -206,6 +206,7 @@ pub struct CompactionResult {
     /// on exact equality, could suppress an AUTO `on_compact` that base fired
     /// unconditionally). Consumers branch on this field, never on the delta.
     pub rewrote_session: bool,
+    pub(crate) postponed_text_cut: bool,
     /// What the summarisation round-trip itself cost, when one happened.
     ///
     /// The caller folds this in through [`chela_context::UsageTracker::record_side_call`]
@@ -231,6 +232,7 @@ impl CompactionResult {
             tokens_after: tokens,
             context_exhausted: false,
             rewrote_session: false,
+            postponed_text_cut: false,
             summariser_usage: None,
             summariser_tail: None,
             summariser_calls: Vec::new(),
@@ -521,17 +523,27 @@ pub(crate) fn compact_session_with<C: ApiClient>(
     let mut compacted = compaction::compact_to(&messages, target, floor, options);
     let (text, images) = options.parts(&compacted);
     let after_rescue = text + images;
+    let (mut repaired, mut postponed_text_cut) = (0, false);
     if predicted_only && is_estimate_exhausted(after_rescue, target.for_images(images)) {
-        // The fallback can cut twice. Undo both passes together, but keep their
-        // message and image drops. The surviving messages are a suffix after the head.
-        compaction::restore_compacted_text(&messages[0], &mut compacted[0]);
-        for (original, kept) in session
-            .messages
-            .iter()
-            .rev()
-            .zip(compacted[1..].iter_mut().rev())
-        {
-            compaction::restore_compacted_text(original, kept);
+        let mut trial = compacted.clone();
+        let dropped = compaction::drop_unmatched_results(&mut trial);
+        let trial = compaction::compact_to(&trial, target, trial.len(), options);
+        let (text, images) = options.parts(&trial);
+        if !is_estimate_exhausted(text + images, target.for_images(images)) {
+            compacted = trial;
+            repaired = dropped;
+        } else {
+            // Restore before orphan repair: the surviving messages pair by position.
+            postponed_text_cut =
+                compaction::restore_compacted_text(&messages[0], &mut compacted[0]);
+            for (original, kept) in session
+                .messages
+                .iter()
+                .rev()
+                .zip(compacted[1..].iter_mut().rev())
+            {
+                postponed_text_cut |= compaction::restore_compacted_text(original, kept);
+            }
         }
     } else if after_rescue < before_rescue {
         chela_transport::feprintln!(
@@ -546,7 +558,7 @@ pub(crate) fn compact_session_with<C: ApiClient>(
     // together for sessions this kernel's loop produced; this holds for the ones it did
     // not — restored from disk, or assembled through `Session`'s public API — where a
     // plain message can sit between a call and its result.
-    let repaired = compaction::drop_unmatched_results(&mut messages);
+    repaired += compaction::drop_unmatched_results(&mut messages);
     if repaired > 0 {
         // On a session this loop built, this firing means `first_paired_index` mis-cut —
         // a bug in the pairing rule, not routine housekeeping. Say so rather than letting
@@ -557,19 +569,25 @@ pub(crate) fn compact_session_with<C: ApiClient>(
         );
     }
 
-    let compacted_session = compaction::rebuild_session(session, messages);
-    let (text, images) = options.parts(&compacted_session.messages);
+    let (text, images) = options.parts(&messages);
+    let after = text + images;
+    // A paid summary is installed even when it does not shrink the session.
+    let rewrote_session = summarised || !postponed_text_cut || after < before;
+    let compacted_session = if rewrote_session {
+        compaction::rebuild_session(session, messages)
+    } else {
+        session.clone()
+    };
     Ok(CompactionResult {
         // Tokens, not message count: the count is a net figure that reads 0 both when
         // nothing happened and when a message was dropped while the synthetic head was
         // added, and it says nothing about the rescue truncating in place.
         tokens_before: before,
-        tokens_after: text + images,
-        context_exhausted: is_estimate_exhausted(text + images, target.for_images(images)),
-        // Every path that reaches this construction rebuilt the session — the
-        // summary and fallback heads, `compaction::compact`'s drops and the
-        // in-place rescue. `false` belongs to the `unchanged` early returns alone.
-        rewrote_session: true,
+        tokens_after: if rewrote_session { after } else { before },
+        context_exhausted: !rewrote_session
+            || is_estimate_exhausted(after, target.for_images(images)),
+        rewrote_session,
+        postponed_text_cut,
         outcome,
         summary,
         compacted_session,
@@ -2603,6 +2621,95 @@ mod tests {
         assert_eq!(observe_estimate_ratio(23_920, (text, images), window), None);
         assert_eq!(observe_estimate_ratio(provider, (20, images), window), None);
         assert_eq!(calibrated_target(0, ratio).for_images(images), 0);
+    }
+
+    #[test]
+    fn p729_prediction_fits_after_paying_for_last_image_note() {
+        use chela_context::session::{ImageMediaType, ToolImage};
+
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("old prompt"));
+        session.push(ConversationMessage::user_text("p".repeat(48_000)));
+        session.push(ConversationMessage::assistant(vec![
+            ContentBlock::ToolUse {
+                id: "shot".into(),
+                name: "shot".into(),
+                input: serde_json::json!({"text": "x".repeat(82_000)}).to_string(),
+            },
+        ]));
+        let mut shot = ConversationMessage::tool_result("shot", "shot", "", false);
+        shot.attach_tool_images(vec![
+            ToolImage::new(ImageMediaType::Png, "AAAA".into(), 3).unwrap()
+        ]);
+        session.push(shot);
+        let config = CompactionConfig {
+            preserve_recent_messages: 3,
+            ..CompactionConfig::default()
+        };
+        let target = super::calibrated_target(24_000, 1.0);
+        let mut client = ScriptedClient::text("summary");
+        let measured = super::compact_session(
+            &session,
+            config,
+            target,
+            &mut client,
+            &CompactTrigger::Auto,
+            None,
+        )
+        .unwrap();
+        assert!(measured.tokens_after > 24_000);
+        assert!(measured.compacted_session.messages[3]
+            .plain_text()
+            .contains(compaction::IMAGE_DROPPED_NOTE));
+
+        let predicted = super::compact_session_with(
+            &session,
+            config,
+            target,
+            &mut client,
+            &CompactTrigger::Auto,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(
+            !predicted.context_exhausted,
+            "{} tokens",
+            predicted.tokens_after
+        );
+        assert!(predicted.tokens_after <= 24_000);
+        assert!(predicted.compacted_session.messages[3]
+            .plain_text()
+            .contains(compaction::IMAGE_DROPPED_NOTE));
+    }
+
+    #[test]
+    fn p729_prediction_fits_after_dropping_orphaned_result() {
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("p".repeat(10_000)));
+        session.push(ConversationMessage::tool_result(
+            "orphan",
+            "noop",
+            "x".repeat(10_000),
+            false,
+        ));
+        let result = super::compact_session_with(
+            &session,
+            CompactionConfig::default(),
+            super::calibrated_target(500, 1.0),
+            &mut ScriptedClient::failing(),
+            &CompactTrigger::Auto,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(!result.context_exhausted, "{} tokens", result.tokens_after);
+        assert!(result.tokens_after <= 500);
+        assert!(!result
+            .compacted_session
+            .messages
+            .iter()
+            .any(compaction::carries_tool_result));
     }
 
     // ── chela#844 W3-2: manual /compact at the compaction seam (B1, B3, B4, B5) ──
