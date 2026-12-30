@@ -1311,6 +1311,9 @@ impl AgentSession {
             .arg("--input-format")
             .arg("stream-json")
             .arg("--verbose")
+            // chela#747: an `assistant` frame holds only the start's output count. The final
+            // one comes in the `message_delta` stream event, sent only when asked for.
+            .arg("--include-partial-messages")
             .arg("--safe-mode")
             .args(USER_SETTINGS_ONLY)
             .arg("--permission-mode")
@@ -1913,6 +1916,8 @@ impl AgentSession {
         // R16: the `<synthetic>` message's text, named by a clean-EOF rejection. R17: all of
         // it (every block, streamed deltas too), bounded; auth-shaped anywhere is auth.
         let mut synthetic_text = SyntheticText::default();
+        // chela#747: the model said or ran something; a `message_start` alone is no answer.
+        let mut answered = false;
         let mut saw_result = false;
         loop {
             line_buf.clear();
@@ -1977,7 +1982,10 @@ impl AgentSession {
             let is_error_result = kind == "result" && v.get("is_error") == Some(&Value::Bool(true));
             match kind {
                 _ if synthetic || is_error_result => self.turn_rejected = true,
-                "assistant" => self.turn_model_output = true,
+                "assistant" => (self.turn_model_output, answered) = (true, true),
+                "control_request" => {
+                    answered |= v.pointer("/request/message/method") == Some(&json!("tools/call"));
+                }
                 "error" => self.turn_rejected = true,
                 _ => {}
             }
@@ -2077,7 +2085,7 @@ impl AgentSession {
                     {
                         // chela#1004 B6a R1: an event of a shared stream joins no call; its
                         // calls finish once each open one's `message_stop` arrived.
-                        self.turn_model_output = true;
+                        (self.turn_model_output, answered) = (true, true);
                         if start == Some("message_stop") {
                             shared[open].1 -= 1;
                             if shared[open].1 == 0 {
@@ -2103,6 +2111,7 @@ impl AgentSession {
                             || start == Some("message_stop")
                             || start.is_some_and(|t| t.starts_with("content_block_"));
                         call.started_only &= !output;
+                        answered |= output;
                         let stop = v
                             .pointer("/event/delta/stop_reason")
                             .is_some_and(Value::is_string);
@@ -2110,6 +2119,8 @@ impl AgentSession {
                         // R13: a usage-less delta, or one leaving no input side reported, is
                         // not final: a later frame still has its say.
                         if let Some(delta) = v.pointer("/event/usage").filter(|_| is_delta) {
+                            // Its counts are cumulative: a later delta replaces an earlier one.
+                            call.final_usage &= usage_from_json(delta).is_none();
                             call.take_reading(Some(delta), true, true);
                             let usage = call.usage.filter(|u| occupancy_of(*u) > 0);
                             latest_turn_usage = usage.or(latest_turn_usage);
@@ -2301,7 +2312,8 @@ impl AgentSession {
         // R15: a clean EOF after only `<synthetic>` frames is a rejection, as with a non-zero
         // exit or an `is_error` result: an error, so the turn counts no call.
         // R16: it names the synthetic message, an auth one an auth failure (as `is_error`).
-        if !saw_result && self.turn_rejected && !self.turn_model_output {
+        // chela#747: so is one after a call that only started (it stays counted).
+        if !saw_result && self.turn_rejected && !(self.turn_model_output && answered) {
             let what = synthetic_text.describe();
             let full_msg = format!(
                 "agent_sdk: claude rejected the turn ({what}) and exited without a result event"
