@@ -14044,6 +14044,7 @@ mod tests {
         use chela_kernel::capability::{Ceiling, Request};
         use std::collections::BTreeSet;
         use std::sync::Arc;
+        let _lock = test_env_lock(); // build_emitter reads CHELA_EVENT_LOG and CHELA_HOME.
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
         let ts = base.join("ts");
