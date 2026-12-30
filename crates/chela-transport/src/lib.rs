@@ -1589,7 +1589,7 @@ impl StreamEmitter {
     /// with stdout) but its errors are swallowed to stderr rather than returned — see
     /// [`Self::with_log_file`].
     pub fn emit(&self, event: &Event) -> io::Result<()> {
-        self.emit_inner(event, false)
+        self.emit_inner(event, false, None)
     }
 
     /// Deliver an admission decision to every configured event sink.
@@ -1597,10 +1597,22 @@ impl StreamEmitter {
     /// # Errors
     /// A failed write or flush (including a tripped log breaker), or a held or sealed stream.
     pub fn emit_required(&self, event: &Event) -> io::Result<()> {
-        self.emit_inner(event, true)
+        self.emit_inner(event, true, None)
     }
 
-    fn emit_inner(&self, event: &Event, required: bool) -> io::Result<()> {
+    /// Best-effort progress for a tap that may have closed while its worker waited.
+    /// The check is under the writer lock, not under the tap's bounded drop wait.
+    pub fn emit_open_progress(&self, event: &Event, closed: &AtomicBool) {
+        debug_assert!(matches!(event, Event::ToolProgress { .. }));
+        let _ = self.emit_inner(event, false, Some(closed));
+    }
+
+    fn emit_inner(
+        &self,
+        event: &Event,
+        required: bool,
+        closed: Option<&AtomicBool>,
+    ) -> io::Result<()> {
         // chela#1295: first, so the strict branch, the fatal cause and the hold queue all
         // see the scrubbed event.
         let safe = wire_safe(event);
@@ -1617,6 +1629,9 @@ impl StreamEmitter {
         };
         if let Some(recorder) = recorder {
             let mut inner = self.lock_strict_inner(Some(recorder.as_ref()));
+            if closed.is_some_and(|closed| closed.load(Ordering::Acquire)) {
+                return Ok(());
+            }
             return (|| {
                 let line = self
                     .encode(&mut inner, event)
@@ -1647,6 +1662,9 @@ impl StreamEmitter {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if closed.is_some_and(|closed| closed.load(Ordering::Acquire) || inner.held.is_some()) {
+            return Ok(());
+        }
         // Fail-closed latch: after the first spool write error NOTHING more is
         // written — no later turn_end or input_ack, even if the disk recovers.
         if self.spool_failed.load(Ordering::SeqCst) {
@@ -2216,6 +2234,41 @@ mod tests {
     impl FailureRecorder for FailureSpy {
         fn record(&self, failure: DeliveryFailure) {
             self.0.lock().unwrap().push(failure);
+        }
+    }
+
+    #[test]
+    fn progress_rechecks_closure_under_the_writer_lock() {
+        use std::sync::atomic::Ordering;
+
+        for strict in [false, true] {
+            let out = Recorder::default();
+            let mut emitter = StreamEmitter::new(Box::new(out.clone()), "test");
+            if strict {
+                emitter = emitter
+                    .with_strict_delivery(Arc::new(FailureSpy::default()))
+                    .unwrap();
+            }
+            let event = Event::ToolProgress {
+                id: "call".into(),
+                chunk: "visible".into(),
+            };
+            let closed = AtomicBool::new(false);
+            emitter.emit_open_progress(&event, &closed);
+            std::thread::scope(|scope| {
+                let writer = emitter.inner.lock().unwrap();
+                let (ready, waiting) = std::sync::mpsc::channel();
+                let (emitter, event, closed) = (&emitter, &event, &closed);
+                scope.spawn(move || {
+                    assert!(!closed.load(Ordering::Acquire));
+                    ready.send(()).unwrap();
+                    emitter.emit_open_progress(event, closed);
+                });
+                waiting.recv().unwrap();
+                closed.store(true, Ordering::Release);
+                drop(writer);
+            });
+            assert_eq!(out.text().lines().count(), 1);
         }
     }
 

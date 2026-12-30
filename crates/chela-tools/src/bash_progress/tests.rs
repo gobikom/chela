@@ -21,7 +21,7 @@ impl Sim {
     fn new(known: &[(&str, &str)]) -> Self {
         let r = redactor(known);
         Self {
-            tap: ProgressTap::new(Arc::new(|_, _| {}), "call-1", Some(&r)),
+            tap: ProgressTap::new(Arc::new(|_, _, _| {}), "call-1", Some(&r)),
             work: Progress::new(Some(r.clone()), r),
             cur: Default::default(),
             seq: 0,
@@ -246,7 +246,7 @@ fn a_line_already_sent_that_later_redacts_differently_stops_the_call() {
 
 #[test]
 fn a_panic_in_the_tap_stops_progress_and_does_not_escape() {
-    let mut tap = ProgressTap::new(Arc::new(|_, _| {}), "c", None);
+    let mut tap = ProgressTap::new(Arc::new(|_, _, _| {}), "c", None);
     tap.boom = true;
     tap.feed(Stream::Out, b"a\n", Instant::now());
     assert!(tap.dead);
@@ -271,7 +271,7 @@ fn the_document_reads_back_with_escapes() {
 fn a_slow_sink_does_not_delay_the_feed_or_the_drop() {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = calls.clone();
-    let sink: ProgressSink = Arc::new(move |_, _| {
+    let sink: ProgressSink = Arc::new(move |_, _, _| {
         seen.fetch_add(1, Ordering::SeqCst);
         std::thread::sleep(Duration::from_secs(3));
     });
@@ -299,7 +299,7 @@ fn a_slow_sink_does_not_delay_the_feed_or_the_drop() {
 fn nothing_is_delivered_after_the_tap_is_dropped() {
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     let tx = Mutex::new(tx);
-    let sink: ProgressSink = Arc::new(move |_, chunk| {
+    let sink: ProgressSink = Arc::new(move |_, chunk, _| {
         let _ = tx.lock().unwrap().send(chunk.to_string());
     });
     let mut tap = ProgressTap::new(sink, "c", None);

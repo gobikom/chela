@@ -23,9 +23,8 @@
 //! Off the capture loop: the loop only appends to a buffer and hands a bounded copy (at most
 //! [`RAW_CAP`] bytes) to a worker thread, at most once per [`MIN_INTERVAL`] (the clock advances
 //! on every attempt, delivered or dropped). Redaction and the sink run on the worker, which
-//! holds no pipe fds. A client must ignore a `tool_progress` for an id that already has a
-//! `tool_result`: the worker emits under a lock the tap's drop takes, but waits for it only
-//! [`CLOSE_WAIT`].
+//! holds no pipe fds. A writer can check the same closed flag under its event lock: the
+//! worker's own check is not enough once the tap's drop has waited [`CLOSE_WAIT`].
 
 use chela_context::redactor::{SecretRedactor, PROBE_GAPS, PROBE_LINES, PROBE_VALUES};
 use std::cell::RefCell;
@@ -36,8 +35,9 @@ use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
-/// `(call id, redacted chunk)`. Must not block the caller for long; it runs on its own thread.
-pub type ProgressSink = Arc<dyn Fn(&str, &str) + Send + Sync>;
+/// `(call id, redacted chunk, call closed)`. Runs on the tap worker thread. A sink that
+/// serializes events can recheck `closed` under its writer lock before publishing.
+pub type ProgressSink = Arc<dyn Fn(&str, &str, &AtomicBool) + Send + Sync>;
 
 /// At most one snapshot, so one event, per call in this window.
 pub const MIN_INTERVAL: Duration = Duration::from_secs(1);
@@ -404,7 +404,7 @@ impl ProgressTap {
                             if closed.load(Ordering::Acquire) {
                                 break;
                             }
-                            let _ = catch_unwind(AssertUnwindSafe(|| sink(&id, &chunk)));
+                            let _ = catch_unwind(AssertUnwindSafe(|| sink(&id, &chunk, &closed)));
                         }
                     }
                 });
@@ -422,8 +422,8 @@ impl ProgressTap {
 }
 
 impl Drop for ProgressTap {
-    /// The call is over: nothing starts after this, and a delivery already running is waited
-    /// for (at most [`CLOSE_WAIT`]), so no event follows the result.
+    /// The call is over: no new delivery starts, and a delivery already running is waited
+    /// for at most [`CLOSE_WAIT`].
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
         let until = Instant::now() + CLOSE_WAIT;

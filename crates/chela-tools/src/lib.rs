@@ -3984,7 +3984,7 @@ impl chela_kernel::BridgeToolHandler for PolicyAwareBridge {
         &mut self,
         name: &str,
         input: &str,
-        _id: &str,
+        id: &str,
         announce: &mut dyn FnMut(&str),
     ) -> (
         chela_kernel::BridgeCallResult,
@@ -3998,6 +3998,7 @@ impl chela_kernel::BridgeToolHandler for PolicyAwareBridge {
             self.call_tool_inner(
                 name,
                 input,
+                id,
                 announce,
                 chela_kernel::interrupt::session_token(),
             )
@@ -4031,6 +4032,7 @@ impl PolicyAwareBridge {
         &mut self,
         name: &str,
         input: &str,
+        id: &str,
         announce: &mut dyn FnMut(&str),
         token: Option<&chela_kernel::interrupt::CancellationToken>,
     ) -> (chela_kernel::BridgeCallResult, String, String) {
@@ -4134,7 +4136,16 @@ impl PolicyAwareBridge {
                 }
             }
             chela_policy::PolicyDecision::Allow => {
-                match self.executor.execute(&internal_name, input) {
+                // Only an announced, allowed bash has a live id. Reuse the direct capture tap.
+                let executed = if internal_name == "bash"
+                    && !id.is_empty()
+                    && self.executor.progress_sink.is_some()
+                {
+                    self.executor.execute_call(id, &internal_name, input)
+                } else {
+                    self.executor.execute(&internal_name, input)
+                };
+                match executed {
                     Ok(output) => {
                         // chela#346: a successful bridge-mode ping_reply that
                         // answers THIS run's delegation is the callback AC
@@ -10438,6 +10449,7 @@ mod tests {
         let (result, _, _) = bridge.call_tool_inner(
             "write_file",
             &input.to_string(),
+            "",
             &mut |name| {
                 assert_eq!(name, "write_file");
                 assert!(!token.is_cancelled());
