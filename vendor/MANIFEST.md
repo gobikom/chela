@@ -179,6 +179,7 @@ traceability.
 | crates/chela-transport/src/home.rs | the one reader of `CHELA_HOME` (chela#157): absolute kept, empty means unset, relative refused; used by `default_home`, the session store path, the content store and prompt overrides. Written fresh. No claw-code counterpart |
 | crates/chela-tui/src/main.rs | binary entry: arg parsing, inline viewport event loop, strip/input/status draw (epic chela#651 T1; trimmed from the chela#649 spike). No vendored source |
 | crates/chela-tui/src/plain.rs | `--plain` / no-TTY exec of `chela --interactive` with the same arguments (AC-651-E). No vendored source |
+| crates/chela-tui/src/tool_rows.rs | Quiet tool transcript groups and bounded expansion. Written fresh. No vendored source |
 | crates/chela-tui/src/events.rs | stream-json event to transcript lines and live-strip state (from the chela#649 spike). No vendored source |
 | crates/chela-tui/src/input.rs | grapheme-aware multi-line input editor (from the chela#649 spike). No vendored source |
 | crates/chela-tui/src/thai.rs | render-time U+0E33 decomposition (spike F2). No vendored source |

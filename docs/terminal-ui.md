@@ -4,6 +4,12 @@
 
 The draft box starts at one text row and grows to six, with fewer rows on short terminals. The status strip, draft box, and footer sit at the bottom of the inline viewport. Long lines wrap on screen without changing what Enter sends; `ctrl+j` inserts a real newline. If the draft is taller than the box, it scrolls to keep the cursor visible and shows the cursor row and total rows on the bottom border when there is room. With the slash list open, the box stays at one text row.
 
+## Tool rows
+
+Successful file reads, searches, file listings and shell commands can share one dim summary row. Failed, unfinished or truncated calls keep their own rows, as do shell diffs and sandbox overrides. The shell summary counts commands that wrote to stderr. A successful command that otherwise qualifies is grouped whatever it does, including writing files; `--tool-rows all` shows each one. The summary appears before the next transcript entry, when the turn ends, or after 256 finished calls. The status strip shows the newest running tool and, when there is room, its command or path. The command or path gives way before the session cost, which is shown whole or left out.
+
+Press `ctrl+o` to open the most recent group, expandable tool output, or collapsed diff. For a group, it names every call in order, shares the remaining space among their outputs, and reports omitted rows at each call. A group keeps at most 1 MiB of output for expansion; after that it keeps only call rows and line counts. `--tool-rows grouped` is the default. Put this option before chela's options. It does not change `--plain` output.
+
 ## Work panel
 
 ctrl+t opens a work panel in place of the input box. It has four tabs:
