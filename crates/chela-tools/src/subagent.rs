@@ -1540,12 +1540,13 @@ impl SubagentContext {
             unattended: !approved && attendance.is_some_and(|a| a.attendance.unattended()),
             write_capable: def.as_ref().is_ok_and(|d| {
                 let approval = self.ceiling.approval_tools();
-                // `--approval-commands auto` opens command tools for a sub-agent, not for an
-                // idle session: a sub-agent that can run a command is write-capable there.
-                allowed_for(d, parent_tools)
-                    .0
-                    .iter()
-                    .any(|t| approval.contains(t) || chela_policy::is_command_tool(t))
+                // A policy or `--approval-commands auto` can open these tools for a sub-agent,
+                // but never for an idle session: whoever can use one is write-capable there.
+                allowed_for(d, parent_tools).0.iter().any(|t| {
+                    approval.contains(t)
+                        || chela_policy::is_command_tool(t)
+                        || matches!(t.as_str(), "write_file" | "edit_file")
+                })
             }),
             chosen,
         });
@@ -7558,6 +7559,32 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
             assert_eq!(out.is_ok_and(|o| o == proposal_notice(7)), idle);
             assert_eq!(probe.rows.lock().unwrap().len(), usize::from(idle));
             assert_eq!(budget.spent().spawns == 0, idle);
+        }
+    }
+
+    /// The same for a sub-agent whose only open tool writes files; one that only reads runs.
+    #[test]
+    fn an_idle_file_writing_child_is_proposed_even_when_writes_need_no_approval() {
+        for (tool, proposed) in [
+            ("write_file", true),
+            ("edit_file", true),
+            ("read_file", false),
+        ] {
+            let f = Fixture::new("write-proposal", &writes("ran"));
+            let (mut ctx, budget, _) = budgeted(&f, with_spawns(1));
+            let probe = proposal_probe(&mut ctx, true);
+            Arc::get_mut(&mut ctx).unwrap().ceiling = fixture_ceiling(&f.dir, |c| {
+                c.tools = [tool.to_string()].into();
+                c.approval_tools = BTreeSet::new();
+            });
+            let out = ctx.dispatch("p", &write_call(false));
+            assert_eq!(
+                out.as_ref().is_ok_and(|o| *o == proposal_notice(7)),
+                proposed,
+                "{tool}: {out:?}"
+            );
+            assert_eq!(probe.rows.lock().unwrap().len(), usize::from(proposed));
+            assert_eq!(budget.spent().spawns == 0, proposed, "{tool}");
         }
     }
 
