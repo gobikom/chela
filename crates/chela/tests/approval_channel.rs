@@ -411,7 +411,7 @@ fn approval_chat_refuses_external_workers() {
 #[test]
 fn signed_file_commands_are_advertised_and_reply_once() {
     use serde_json::json;
-    let names = ["changes", "undo", "redo"];
+    let names = ["changes", "diff", "undo", "redo"];
     let frames: Vec<_> = names
         .iter()
         .map(|name| {
@@ -440,9 +440,14 @@ fn signed_file_commands_are_advertised_and_reply_once() {
                 .iter()
                 .filter(|e| e["type"] == "turn_files" && e["action"] == name)
                 .collect();
-            assert_eq!(audit.len(), 1, "{events:#?}");
-            assert_eq!(audit[0]["turn"], 42);
-            assert_eq!(audit[0]["files"], json!([]));
+            if name == "diff" {
+                assert!(audit.is_empty(), "{events:#?}");
+                assert_eq!(replies[0]["code"], "refused");
+            } else {
+                assert_eq!(audit.len(), 1, "{events:#?}");
+                assert_eq!(audit[0]["turn"], 42);
+                assert_eq!(audit[0]["files"], json!([]));
+            }
         }
     }
     assert!(!events.iter().any(|e| e["type"] == "turn_start"));
