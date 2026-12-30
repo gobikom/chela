@@ -3838,6 +3838,18 @@ impl TurnObserver for StreamObserver {
             trigger: trigger.to_string(),
         });
     }
+    fn on_agent_phase_change(
+        &mut self,
+        phase: &str,
+        step: Option<u32>,
+        total: Option<u32>,
+        label: Option<&str>,
+    ) {
+        self.on_phase_change(None, phase, step, total, label);
+        if let Some(step) = step {
+            self.emitter.plan_phase_step(step);
+        }
+    }
     fn on_phase_change(
         &mut self,
         from: Option<&str>,
@@ -4058,6 +4070,16 @@ impl TurnObserver for CompositeObserver {
     fn on_compact_notice(&mut self, code: &str, reason: Option<&str>, trigger: &str) {
         self.a.on_compact_notice(code, reason, trigger);
         call_b_safe!(self, on_compact_notice, code, reason, trigger);
+    }
+    fn on_agent_phase_change(
+        &mut self,
+        phase: &str,
+        step: Option<u32>,
+        total: Option<u32>,
+        label: Option<&str>,
+    ) {
+        self.a.on_agent_phase_change(phase, step, total, label);
+        call_b_safe!(self, on_agent_phase_change, phase, step, total, label);
     }
     fn on_phase_change(
         &mut self,
@@ -17013,6 +17035,23 @@ mod tests {
             tool_status: Default::default(),
         };
         (observer, recorder)
+    }
+
+    #[test]
+    fn live_agent_phase_stamps_the_next_call_with_the_new_plan_step() {
+        use chela_kernel::TurnObserver;
+        use chela_transport::plan_snapshot::StepStatus;
+        let (mut stream, recorder) = redacting_stream_observer(&[], None);
+        stream.on_turn_start(1);
+        stream.emitter.plan_snapshot(vec![
+            ("first".into(), StepStatus::InProgress),
+            ("second".into(), StepStatus::Pending),
+        ]);
+        stream.on_agent_phase_change("executing", Some(2), Some(2), None);
+        stream.on_tool_call("call", "bash", "{}");
+        let events: Vec<_> = recorder.events().collect();
+        let call = events.iter().find(|e| e["type"] == "tool_call").unwrap();
+        assert_eq!(call["step_id"], "s2");
     }
 
     #[test]

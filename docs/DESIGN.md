@@ -1142,10 +1142,17 @@ resume(session_id) -> session                           # reattach from SQLite s
     do not send text previews. In stream-json (interactive and `-p`, excluding sub-agents),
     they send an authoritative `message` for text collected up to each tool intent; trailing
     text still arrives at turn end. Intents themselves are not announced. Actual bridge
-    dispatches emit `tool_call` before policy, with an opaque chela id, the internal tool name,
-    and the original input. `tool_result` uses the same id. A denial emits `policy_block`
-    before its error result; a terminal denial ends the turn without a tool result. Already
-    emitted messages and tool events are not replayed or retracted if an attempt fails.
+    dispatches emit `tool_call` before policy, with an opaque chela id, the internal tool name
+    (or `unknown_tool` if unresolved), and the original input after wire redaction.
+    `report_phase` intents advance the displayed plan before later dispatches; task-state
+    bookkeeping still happens during outcome replay. `tool_result` uses the same id and typed
+    display status as the executor. The renderer is shared with the direct path, but the separate
+    bridge executor uses its default result budget, not the direct executor's context-adjusted
+    budget. A denial emits `policy_block` before its error result; a terminal denial ends the turn
+    without a tool result. Emitted messages and tool events are not replayed or retracted;
+    `turn_retry` marks a fallback retry after live output, without undoing dispatched tools.
+    Known limit: the CLI sends tool intent before dispatch. If a subprocess instead dispatches
+    without a preceding intent, buffered text can appear after the call and result.
     Text output, compaction and sub-agent runs keep the previous replay behavior.
     **live command output** (chela#386, opt-in `--include-tool-progress`, with `--interactive`;
     the model's direct-path `bash` tool only): `tool_progress {id, chunk}` carries the last 3 complete lines

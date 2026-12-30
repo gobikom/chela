@@ -1,7 +1,8 @@
-# Agent live tools: stream-json delivery at the existing bridge and observer boundaries.
-# Production LOC deltas from scripts/loc-count.py, excluding tests.
+# Agent live tools (chela#745): bridge dispatch, display, phase and retry events.
+# Production deltas against 878c9910, measured with scripts/loc-count.py (tests excluded).
 [budgets]
-chela = 8
-chela-kernel = 92
-chela-providers = 59
-chela-tools = 11
+chela = 30
+chela-kernel = 154
+chela-providers = 83
+chela-tools = 34
+chela-transport = 20

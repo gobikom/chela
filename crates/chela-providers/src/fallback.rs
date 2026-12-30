@@ -57,9 +57,8 @@ impl LiveSink for Tracking<'_> {
         self.inner.agent_live()
     }
     fn agent_event(&mut self, event: AgentLiveEvent<'_>) {
-        if !matches!(&event, AgentLiveEvent::TextBoundary { text, .. } if text.is_empty()) {
-            *self.handed_out = true;
-        }
+        // Even a silent intent leaves replay marks for this attempt only.
+        *self.handed_out = true;
         self.inner.agent_event(event);
     }
     fn delta(&mut self, text: &str) {
@@ -838,9 +837,13 @@ impl FallbackApiClient {
             }};
         }
         macro_rules! retract_live {
-            () => {
+            ($attempt:expr, $max:expr, $reason:expr, $wait:expr) => {
                 if live_handed_out {
-                    sink.discard();
+                    if spent + $wait <= budget {
+                        sink.discard_retry($attempt, $max, $reason, $wait.as_secs_f64());
+                    } else {
+                        sink.discard();
+                    }
                     live_handed_out = false;
                 }
             };
@@ -953,9 +956,15 @@ impl FallbackApiClient {
                     .is_auth_token_expired()
                     .then(|| client.credential_fingerprint())
                     .flatten();
-                retract_live!();
+                let wait = Duration::from_secs(secs);
+                retract_live!(
+                    auth_retry as u32,
+                    self.auth_backoff_secs.len() as u32,
+                    error.kind(),
+                    wait
+                );
                 client.rollback_failed_turn();
-                wait_within_budget!(Duration::from_secs(secs), &error);
+                wait_within_budget!(wait, &error);
                 let reload_started = self.clock.now();
                 let reloaded = client.reload_credentials();
                 spent += self.clock.now().saturating_duration_since(reload_started);
@@ -1015,7 +1024,12 @@ impl FallbackApiClient {
                         "backoff",
                     ),
                 };
-                retract_live!();
+                retract_live!(
+                    rate_limit_retries,
+                    self.rate_limit_max_retries,
+                    error.kind(),
+                    wait
+                );
                 client.rollback_failed_turn();
                 if spent + wait <= budget {
                     push_note(
@@ -1043,12 +1057,15 @@ impl FallbackApiClient {
             {
                 return Err(error);
             }
-            retract_live!();
-            client.rollback_failed_turn();
-            wait_within_budget!(
-                Duration::from_millis(BASE_BACKOFF_MILLIS * (1 << (attempt - 1))),
-                &error
+            let wait = Duration::from_millis(BASE_BACKOFF_MILLIS * (1 << (attempt - 1)));
+            retract_live!(
+                attempt as u32,
+                (self.max_attempts - 1) as u32,
+                error.kind(),
+                wait
             );
+            client.rollback_failed_turn();
+            wait_within_budget!(wait, &error);
         }
     }
 

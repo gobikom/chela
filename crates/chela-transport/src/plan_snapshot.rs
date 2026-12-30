@@ -172,6 +172,27 @@ impl StreamEmitter {
         self.plan_commit(&mut state, steps, truncated);
     }
 
+    /// Advance the displayed plan for a live agent phase intent, ahead of task-state replay.
+    pub fn plan_phase_step(&self, step: u32) {
+        let mut state = self.plan_state();
+        let Some(latest) = state.latest.as_ref() else {
+            return;
+        };
+        if state.closed || latest.task != state.task {
+            return;
+        }
+        let mut steps = latest.steps.clone();
+        let truncated = latest.truncated;
+        for (index, item) in steps.iter_mut().enumerate() {
+            item.status = match (index as u32 + 1).cmp(&step) {
+                std::cmp::Ordering::Less => StepStatus::Done,
+                std::cmp::Ordering::Equal => StepStatus::InProgress,
+                std::cmp::Ordering::Greater => StepStatus::Pending,
+            };
+        }
+        self.plan_commit(&mut state, steps, truncated);
+    }
+
     /// Record `steps` as the latest snapshot and emit it with the next revision, unless it
     /// equals the latest one (same steps, flag and task).
     fn plan_commit(&self, state: &mut PlanState, mut steps: Vec<PlanStepWire>, truncated: bool) {

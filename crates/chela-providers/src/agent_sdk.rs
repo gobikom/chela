@@ -1561,7 +1561,7 @@ impl AgentSession {
                     let result = if sink.agent_live() {
                         // Unique across processes: a continued session must not reuse an id.
                         let id = crate::openai::unique_id("agent-call");
-                        let result =
+                        let (result, display) =
                             bridge.call_tool_live(tool_name, &arguments, &id, &mut |name| {
                                 sink.agent_event(AgentLiveEvent::ToolCall {
                                     id: &id,
@@ -1573,6 +1573,7 @@ impl AgentSession {
                             position: events.len(),
                             id: &id,
                             result: &result,
+                            display: display.as_ref(),
                         });
                         result
                     } else {
@@ -2163,6 +2164,8 @@ impl AgentSession {
                                         sink.agent_event(AgentLiveEvent::TextBoundary {
                                             position: events.len(),
                                             text: &text,
+                                            name,
+                                            input: &input,
                                         });
                                         text_start = events.len() + 1;
                                     }
