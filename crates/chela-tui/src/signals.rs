@@ -25,8 +25,68 @@ mod unix {
         SIGNAL.store(signal, SeqCst); // an atomic store is all a handler may do here
     }
 
+    #[cfg(test)]
+    #[test]
+    fn daily_terminal_input_distinguishes_hangup_from_retry() {
+        use std::io::ErrorKind::*;
+        for kind in [UnexpectedEof, BrokenPipe, NotConnected] {
+            assert_eq!(input_hangup(&kind.into()), Some(libc::SIGHUP));
+        }
+        for errno in [libc::EIO, libc::ENXIO, libc::ENOTTY] {
+            assert_eq!(
+                input_hangup(&std::io::Error::from_raw_os_error(errno)),
+                Some(libc::SIGHUP)
+            );
+        }
+        for kind in [Interrupted, WouldBlock] {
+            assert_eq!(input_hangup(&kind.into()), None);
+        }
+    }
+
+    fn input_hangup(error: &std::io::Error) -> Option<i32> {
+        use std::io::ErrorKind::*;
+        (matches!(error.kind(), UnexpectedEof | BrokenPipe | NotConnected)
+            || matches!(
+                error.raw_os_error(),
+                Some(libc::EIO | libc::ENOTTY | libc::ENXIO | libc::EBADF)
+            ))
+        .then_some(libc::SIGHUP)
+    }
+
+    pub fn terminal_error(error: &std::io::Error) {
+        if let Some(signal) = input_hangup(error) {
+            let _ = SIGNAL.compare_exchange(0, signal, SeqCst, SeqCst);
+        }
+    }
+
+    // Crossterm can retry a dead tty inside poll/read without returning to the UI.
+    pub fn check_terminal(had_controlling_tty: bool) {
+        let fd = libc::STDIN_FILENO;
+        // macOS reports a hang-up only to a poll that asks for input, and answers POLLNVAL for a
+        // /dev/tty that works.
+        let mut input = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one initialized pollfd; neither call consumes input.
+        let result = unsafe { libc::poll(&mut input, 1, 0) };
+        if result < 0 {
+            terminal_error(&std::io::Error::last_os_error());
+        } else if input.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+            terminal_error(&std::io::ErrorKind::UnexpectedEof.into());
+        } else if had_controlling_tty && unsafe { libc::tcgetpgrp(fd) } < 0 {
+            terminal_error(&std::io::Error::last_os_error());
+        }
+    }
+
+    pub fn has_controlling_tty() -> bool {
+        // SAFETY: tcgetpgrp only queries this descriptor.
+        unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) >= 0 }
+    }
+
     /// Catches TERM and HUP; one that was ignored at start (`nohup`) stays ignored.
-    pub fn install() {
+    pub fn install(had_controlling_tty: bool) {
         for signal in [libc::SIGTERM, libc::SIGHUP] {
             // SAFETY: zeroed is a valid `sigaction`; `keep` is async-signal-safe.
             unsafe {
@@ -43,7 +103,7 @@ mod unix {
                 libc::sigaction(signal, &new, std::ptr::null_mut());
             }
         }
-        let _ = std::thread::Builder::new().spawn(watch);
+        let _ = std::thread::Builder::new().spawn(move || watch(had_controlling_tty));
     }
 
     pub fn pending() -> Option<i32> {
@@ -101,8 +161,9 @@ mod unix {
         }
     }
 
-    fn watch() {
+    fn watch(had_controlling_tty: bool) {
         let signal = loop {
+            check_terminal(had_controlling_tty);
             match pending() {
                 Some(signal) => break signal,
                 None => std::thread::sleep(TICK),
@@ -160,7 +221,12 @@ mod unix {
 /// Off unix there is no TERM or HUP to catch.
 #[cfg(not(unix))]
 mod other {
-    pub fn install() {}
+    pub fn install(_: bool) {}
+    pub fn has_controlling_tty() -> bool {
+        false
+    }
+    pub fn check_terminal(_: bool) {}
+    pub fn terminal_error(_: &std::io::Error) {}
     pub fn pending() -> Option<i32> {
         None
     }
