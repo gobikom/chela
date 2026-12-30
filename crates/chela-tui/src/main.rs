@@ -763,12 +763,12 @@ fn approval_sandbox_supported(bin: &str, timeout: Duration) -> bool {
 
 fn refusal_reason(reason: &str) -> bool {
     reason.starts_with("--approval-channel refused:")
-        || reason.starts_with("--proactive needs plain --interactive")
-        || reason.starts_with("--proactive cannot use")
         || matches!(
             reason,
             "unrecognised argument: --approval-channel"
                 | "unrecognised argument: --approval-commands"
+                // An older chela: wakes only in its plain chat.
+                | "--proactive needs plain --interactive in this version"
         )
 }
 
@@ -829,6 +829,8 @@ fn approval_start(mode: &Mode, answers: Option<bool>) -> Option<bool> {
             matches!(
                 flag,
                 "--proactive-max-wall"
+                    | "--input-format"
+                    | "--approval-channel"
                     | "--approval-parent-tools"
                     | "--orchestrate"
                     | "--supervise"
@@ -13279,6 +13281,56 @@ mod wire_tests {
         assert!(!app.live.busy, "{rows}");
     }
 
+    /// #609: only the line taken last can still be refused: one that ran before it is
+    /// neither kept nor listed.
+    #[test]
+    fn a_line_that_ran_is_not_listed_after_the_next_one_was_taken() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        for (n, line) in [(1, "/skills"), (2, "/skills"), (3, "work")] {
+            type_line(&mut app, line, &mut out);
+            feed(&mut app, received(n, 1));
+            feed(
+                &mut app,
+                taken(n, if n == 3 { "turn" } else { "command" }, 0),
+            );
+        }
+        feed(&mut app, rejected("t1", "not_delivered"));
+        assert!(!text(&app).contains("not run"), "{}", text(&app));
+        assert!(app.live.busy);
+        feed(&mut app, rejected("t3", "not_delivered"));
+        assert!(text(&app).contains("not run (not_delivered): work"));
+        assert!(!app.live.busy);
+    }
+
+    /// #609: a steer that became a prompt and was then refused leaves nothing busy.
+    #[test]
+    fn a_refused_leftover_steer_clears_busy() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+        type_line(&mut app, "/steer left over", &mut out);
+        feed(
+            &mut app,
+            json!({"type": "input_received", "input_seq": 1, "disposition": "steer", "waiting": 0}),
+        );
+        feed(
+            &mut app,
+            json!({"type": "turn_end", "stop_reason": "done", "cost_usd": 0.0}),
+        );
+        feed(
+            &mut app,
+            json!({"type": "input_taken", "input_seq": 1, "source": "steer", "kind": "turn",
+                "waiting": 0}),
+        );
+        assert!(app.live.busy);
+        feed(&mut app, rejected("t1", "not_delivered"));
+        assert!(!app.live.busy);
+        assert_eq!(text(&app).matches("not run (not_delivered)").count(), 1);
+    }
+
     /// #609: an approval card in a wake turn works as in any turn.
     #[test]
     fn approval_card_in_a_wake_turn_works_like_any_other() {
@@ -14633,23 +14685,21 @@ exit 2
 
     #[test]
     fn proactive_channel_refusals_restart_but_unrelated_refusals_do_not() {
-        for reason in [
-            "--proactive needs plain --interactive in this version",
-            "--proactive needs plain --interactive or a standalone one-shot run",
-            "--proactive cannot use --session-dir, --detach or --attach",
-        ] {
-            assert!(refusal_reason(reason), "{reason}");
-            let event = json!({"type": "error", "code": "usage", "fatal": true, "message": reason});
-            assert_eq!(
-                approval_refusal(&event.to_string()).as_deref(),
-                Some(reason)
-            );
-            assert!(startup_refusal_line(&[], &event.to_string()));
-            let end = r#"{"type":"turn_end","stop_reason":"error"}"#;
-            assert!(startup_refusal_line(&[event.to_string()], end));
-        }
+        let reason = "--proactive needs plain --interactive in this version";
+        assert!(refusal_reason(reason), "{reason}");
+        let event = json!({"type": "error", "code": "usage", "fatal": true, "message": reason});
+        assert_eq!(
+            approval_refusal(&event.to_string()).as_deref(),
+            Some(reason)
+        );
+        assert!(startup_refusal_line(&[], &event.to_string()));
+        let end = r#"{"type":"turn_end","stop_reason":"error"}"#;
+        assert!(startup_refusal_line(&[event.to_string()], end));
         for reason in [
             "--model requires a value",
+            "--proactive needs plain --interactive or an interactive --approval-channel session",
+            "--proactive needs plain --interactive or a standalone one-shot run",
+            "--proactive cannot use --session-dir, --detach or --attach",
             "--proactive-max-wakes requires a value",
             "--unattended needs --proactive",
             "--proactive-max-wall needs a proactive one-shot run",
@@ -14682,8 +14732,8 @@ exit 2
             (&["--proactive-max-wakes=5"][..], default),
             (&["--proactive-raise-limits"][..], default),
             (&["--run-budget", "10"][..], default),
-            (&["--input-format", "stream-json"][..], default),
-            (&["--approval-channel"][..], default),
+            (&["--input-format", "stream-json"][..], None),
+            (&["--approval-channel"][..], None),
             (&["--proactive-max-wall", "5m"][..], None),
             (&["--approval-parent-tools", "bash"][..], None),
             (&["--approval-parent-tools=bash"][..], None),
