@@ -3,9 +3,10 @@
 # unless it is agent mail. Reply dedup is seeded from the full await_reply envelope in the
 # forms the pane can paste. The rule decides whether a turn runs, so it cannot move to an MCP
 # server. Production LOC from scripts/loc-count.py on main 545f4102 plus this change:
-# chela-kernel 23472 to 23509 (+5 this round to remove only the last failed-send match),
+# chela-kernel 23472 to 23507 (+35; exact failed-send cleanup saves 2 production LOC,
+# 23594 to 23592 on merged HEAD e35068b4),
 # chela-tools 28633 to 28641 (+1 to reset await_reply provenance), chela 32252 to 32257.
 [budgets]
-chela-kernel = 37
+chela-kernel = 35
 chela-tools = 8
 chela = 5

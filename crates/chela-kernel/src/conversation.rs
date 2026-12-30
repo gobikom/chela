@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::{Display, Formatter};
 use std::hash::{Hash, Hasher};
 use std::io::Write;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chela_context::compaction::before_truncation_notice;
@@ -3502,7 +3503,7 @@ pub struct ConversationRuntime<C, T> {
     retry_backoff_base_secs: f64,
     /// chela#517 A3: time-windowed seen-set for user-input content hashes.
     /// Bounded ring (100) — see `INPUT_DEDUP_WINDOW_SECS` for the window.
-    seen_user_inputs: std::collections::VecDeque<(u64, std::time::Instant)>,
+    seen_user_inputs: std::collections::VecDeque<(u64, Arc<Instant>)>,
     pending_retry: Option<(Option<TaskState>, bool)>,
     pending_framed_send: bool,
     /// chela#651 P1d-2: notes taken this turn; notes a failed attempt took (taken again).
@@ -6963,10 +6964,10 @@ where
             hash_input_body(&pane),
             hash_input_body(pane.trim_end()),
         ];
-        let now = std::time::Instant::now();
+        let now = Arc::new(Instant::now());
         for (i, seed) in seeds.into_iter().enumerate() {
             if !seeds[..i].contains(&seed) {
-                self.seen_user_inputs.push_back((seed, now));
+                self.seen_user_inputs.push_back((seed, Arc::clone(&now)));
                 if self.seen_user_inputs.len() > INPUT_DEDUP_MAX_ENTRIES {
                     self.seen_user_inputs.pop_front();
                 }
@@ -6998,10 +6999,10 @@ where
             &self.turn_attachment_block,
             self.turn_skill.as_deref(),
         );
-        let now = std::time::Instant::now();
+        let now = Arc::new(Instant::now());
         if dedup {
             while let Some((_, at)) = self.seen_user_inputs.front() {
-                if now.duration_since(*at).as_secs() >= INPUT_DEDUP_WINDOW_SECS {
+                if now.duration_since(**at).as_secs() >= INPUT_DEDUP_WINDOW_SECS {
                     self.seen_user_inputs.pop_front();
                 } else {
                     break;
@@ -7032,20 +7033,18 @@ where
             }
         }
         if dedup {
-            self.seen_user_inputs.push_back((input_hash, now));
+            self.seen_user_inputs
+                .push_back((input_hash, Arc::clone(&now)));
             if self.seen_user_inputs.len() > INPUT_DEDUP_MAX_ENTRIES {
                 self.seen_user_inputs.pop_front();
             }
         }
         let forget_input = |this: &mut Self| {
             let seen = &mut this.seen_user_inputs;
-            if framed_send {
-                // An earlier matching send can have succeeded; only remove the last match.
-                if let Some(index) = seen.iter().rposition(|(h, _)| *h == input_hash) {
-                    seen.remove(index);
-                }
-            } else {
-                seen.retain(|(h, _)| *h != input_hash);
+            // Equal clock readings can belong to different entries.
+            // Match the allocation, not the timestamp value.
+            if let Some(index) = seen.iter().position(|(_, at)| Arc::ptr_eq(at, &now)) {
+                seen.remove(index);
             }
         };
         // chela#560 (AC2): everything pushed from here on — turn-start
@@ -7502,7 +7501,7 @@ where
     #[cfg(test)]
     fn age_input_dedup_for_test(&mut self, target: std::time::Instant) {
         for (_, at) in self.seen_user_inputs.iter_mut() {
-            *at = target;
+            *Arc::make_mut(at) = target;
         }
     }
 
@@ -10304,6 +10303,50 @@ mod tests {
             token.reset();
             assert_eq!(runtime.run_turn(text).unwrap().ended, next);
         }
+    }
+
+    #[test]
+    fn failed_sends_keep_the_same_body_await_reply_seed() {
+        struct ReplyThenFail(BatchThenText);
+        impl ApiClient for ReplyThenFail {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                if self.0.calls == 0 {
+                    self.0.stream(request)
+                } else {
+                    Err(RuntimeError::new("failed after await_reply"))
+                }
+            }
+        }
+
+        let body = "continue";
+        let reply = "[Reply from agent] continue ";
+        let rings = [false, true].map(|framed| {
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                ReplyThenFail(BatchThenText {
+                    batch: vec!["await_reply"],
+                    calls: 0,
+                }),
+                StaticToolExecutor::new().register("await_reply", move |_| {
+                    Ok(serde_json::json!({ "content": reply }).to_string())
+                }),
+                PermissionPolicy::allow_all(),
+                vec![],
+            );
+            if framed {
+                runtime.set_framed_prompt(body);
+            }
+            let error = runtime.run_turn(body).unwrap_err();
+            assert!(error.to_string().contains("failed after await_reply"));
+            runtime
+                .seen_user_inputs
+                .iter()
+                .map(|(hash, _)| *hash)
+                .collect::<Vec<_>>()
+        });
+        // The untrimmed seed precedes the matching trimmed seed, not the send.
+        let seeds = vec![super::hash_input_body(reply), super::hash_input_body(body)];
+        assert_eq!(rings, [seeds.clone(), seeds], "unframed, then framed");
     }
 
     #[test]
