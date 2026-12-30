@@ -1,4 +1,4 @@
 # Refs chela#715: handle lost terminals, fix draft navigation, and clear stale session UI state.
-# Production LOC from scripts/loc-count.py: chela-tui 8940 to 9070 (including 16 for late events after process_end).
+# Production LOC from scripts/loc-count.py: chela-tui 8941 to 9071 (including 16 for late events after process_end).
 [budgets]
 chela-tui = 130
