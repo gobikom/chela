@@ -132,6 +132,72 @@ async fn a_claude_without_setting_sources_fails_and_is_not_retried() {
     assert_eq!(runs, "run\n", "claude was started again without the flag");
 }
 
+/// chela#747: like the real CLI, this `claude` sends the stream events, and with them the
+/// final output count, only when it is asked to. The text still arrives once.
+#[tokio::test]
+async fn a_long_answer_is_counted_with_its_final_usage() {
+    use chela_kernel::AssistantEvent;
+    let _guard = CLAUDE_BIN_LOCK.lock().await;
+    let dir = std::env::temp_dir().join(format!("chela-747-usage-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("tmp dir");
+    let fake = dir.join("claude");
+    exec_support::write_executable(
+        &fake,
+        r##"#!/bin/bash
+partial=
+for a in "$@"; do [[ $a == --include-partial-messages ]] && partial=1; done
+event() { [[ -z $partial ]] || printf '{"type":"stream_event","event":%s}\n' "$1"; }
+IFS= read -r init
+echo '{"type":"control_response","success":true}'
+IFS= read -r user
+message='{"id":"m1","model":"claude-sonnet-5","content":[CONTENT],"usage":{"input_tokens":2,"cache_read_input_tokens":90,"output_tokens":4}}'
+event '{"type":"message_start","message":'"${message/CONTENT/}"'}'
+event '{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"A long answer"}}'
+echo '{"type":"assistant","message":'"${message/CONTENT/{\"type\":\"text\",\"text\":\"A long answer\"\}}"'}'
+event '{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":487}}'
+event '{"type":"message_stop"}'
+echo '{"type":"result","session_id":"s","subtype":"success","usage":{"input_tokens":2,"cache_read_input_tokens":90,"output_tokens":487}}'
+read -r rest
+"##,
+    );
+    unsafe { std::env::set_var("CLAUDE_BIN", &fake) };
+    let spawned =
+        chela_providers::agent_sdk::AgentSession::spawn("agent/claude-sonnet-5", None, &[]).await;
+    unsafe { std::env::remove_var("CLAUDE_BIN") };
+    let request = chela_kernel::ApiRequest {
+        system_prompt: vec![],
+        task_state: None,
+        ledger_block: None,
+        turn_skill: None,
+        messages: vec![chela_context::ConversationMessage::user_text("hi")],
+    };
+    let events = spawned
+        .expect("spawn")
+        .send_turn(&request, &mut NoTools, None)
+        .await
+        .expect("turn")
+        .events;
+    let _ = std::fs::remove_dir_all(&dir);
+    let texts: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            AssistantEvent::TextDelta(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, ["A long answer"]);
+    let calls: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            AssistantEvent::SubprocessCall { usage, .. } => Some(usage.expect("usage")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls.len(), 1, "{events:?}");
+    assert_eq!(calls[0].output_tokens, 487);
+    assert_eq!(calls[0].cache_read_input_tokens, 90);
+}
+
 // chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
 #[allow(dead_code)]
 mod exec_support {

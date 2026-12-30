@@ -1311,6 +1311,9 @@ impl AgentSession {
             .arg("--input-format")
             .arg("stream-json")
             .arg("--verbose")
+            // chela#747: an `assistant` frame holds only the start's output count. The final
+            // one comes in the `message_delta` stream event, sent only when asked for.
+            .arg("--include-partial-messages")
             .arg("--safe-mode")
             .args(USER_SETTINGS_ONLY)
             .arg("--permission-mode")
