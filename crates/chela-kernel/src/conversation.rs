@@ -8206,10 +8206,12 @@ where
                         && self.tool_executor.background_outstanding()
                         && !self.interrupt_ends_turn(false)
                     {
-                        // A result that is already there still goes to the model.
+                        // At the end of the input this waits once: a result that is there,
+                        // or that an agent is just handing over, still goes to the model.
                         let ending = self.input_ending.as_ref().is_some_and(|ending| ending());
-                        let wait = Duration::from_millis(if ending { 0 } else { 100 });
-                        ready = self.tool_executor.wait_background(wait);
+                        ready = self
+                            .tool_executor
+                            .wait_background(Duration::from_millis(100));
                         if ending {
                             break;
                         }
