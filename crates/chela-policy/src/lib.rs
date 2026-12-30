@@ -2393,7 +2393,11 @@ impl PolicyEngine for PolicyChain {
 ///
 /// Not modeled: variables, substitutions that yield relevant words, backticks,
 /// command substitutions inside double quotes, scripts read from a file or stdin
-/// (including here-documents and pipes), aliases, and options not in `plain_words`.
+/// (including here-documents and pipes), `$'...'` and `env -S` strings, a redirect
+/// between a shell and its command string, aliases, and options not in `plain_words`.
+///
+/// Here-document prose, and `echo` or `grep` words that spell out a nested shell command
+/// outside quotes, can be refused; that is accepted.
 ///
 /// Text-level command scanning is a best-effort guardrail, not a security
 /// boundary. For stronger enforcement, use git server-side hooks or branch
@@ -4492,15 +4496,16 @@ fn nested_git_reading(
             if each(&words) || each(&plain_words(&words)) {
                 return true;
             }
-            // Once a shell or eval takes the argv tail, its arguments are not launchers
-            // in this command. Read only the command strings selected from those arguments.
+            // A word that only names a shell (`SHELL=/bin/sh`, a file) can stand before the
+            // real one, so the search goes on unless the whole tail was read.
             for (i, word) in argv.iter().enumerate() {
                 let args = &argv[i + 1..];
                 if shell_word(&word.text) {
-                    return match shell_args(&word.text, args).payload {
-                        Payload::Word(at) => at.is_some_and(|at| read(&args[at].text)),
-                        Payload::From(at) => args[at..].iter().any(|arg| read(&arg.text)),
-                    };
+                    match shell_args(&word.text, args).payload {
+                        Payload::Word(Some(at)) if read(&args[at].text) => return true,
+                        Payload::Word(_) => {}
+                        Payload::From(at) => return args[at..].iter().any(|arg| read(&arg.text)),
+                    }
                 }
                 if word.text == "eval" {
                     let text = args.iter().map(|arg| arg.text.as_str()).collect::<Vec<_>>();
@@ -10095,6 +10100,9 @@ mod tests {
                 "sh -c 'git push -d origin main'",
                 "'git' pu\"sh\" origin 'main'",
                 "'/usr/bin/git' -C 'work tree' push origin 'main'",
+                "env SHELL=/bin/bash sh -c 'git push origin main'",
+                "SHELL=/bin/ksh bash -c 'git push origin main'",
+                "flock /tmp/locks/bash sh -c 'git push origin main'",
             ],
         );
     }
