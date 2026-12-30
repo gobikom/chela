@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::{Display, Formatter};
 use std::hash::{Hash, Hasher};
 use std::io::Write;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chela_context::compaction::before_truncation_notice;
@@ -1102,6 +1103,11 @@ pub trait ToolExecutor {
         None
     }
 
+    /// Full await_reply envelope when the model's copy was truncated (drained once).
+    fn take_await_reply_source(&mut self) -> Option<String> {
+        None
+    }
+
     /// chela#10: the images of the call `execute`/`execute_call` just ran (drained once).
     /// Only an MCP tool returns any; they never reach the observer, only the session.
     fn take_images(&mut self) -> Vec<chela_context::session::ToolImage> {
@@ -1676,21 +1682,20 @@ const REPEAT_OUTPUT_ESCALATE_AT: usize = 3;
 /// chela#517 A3: content hash of a user input for dedup. Strips a leading
 /// `[Ping from ...]` / `[Reply from ...]` prefix FIRST — the same body
 /// delivered under two different routing prefixes is still the same body —
-/// then hashes the first 200 chars with FNV-1a (no external crate).
+/// then hashes every byte of the body with FNV-1a (no external crate).
 fn hash_input_body(input: &str) -> u64 {
     let body = strip_routing_prefix(input);
-    let head: String = body.chars().take(200).collect();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in head.as_bytes() {
+    for byte in body.as_bytes() {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
 }
 
-/// chela#75: the dedup key of a prompt with an attachment block. The prompt keeps
-/// its 200-char key; the block adds an FNV-1a digest of ALL its bytes, so the same
-/// long prompt with a different or new attachment is not a duplicate. An empty
+/// chela#75: the dedup key of a prompt with an attachment block. Both the
+/// prompt body and the block contribute all their bytes, so the same prompt
+/// with a different or new attachment is not a duplicate. An empty
 /// block leaves the key exactly as without attachments. chela#530: the turn's skill, when
 /// there is one, is part of the key too: the same input under another skill (or with
 /// none) is a different request.
@@ -1704,11 +1709,14 @@ fn hash_input_with_attachments(input: &str, block: &str, skill: Option<&str>) ->
             hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
         }
     };
-    mix(block.as_bytes());
-    // chela#530: the skill is part of the key, behind a tag so a skill whose text equals an
-    // attachment block still hashes differently.
+    if !block.is_empty() {
+        mix(b"\x00attachment\x00");
+        mix(block.as_bytes());
+    }
+    // chela#530: the skill is part of the key, behind its own tag.
     if let Some(skill) = skill {
-        mix(&[b"\x00skill\x00".as_slice(), skill.as_bytes()].concat());
+        mix(b"\x00skill\x00");
+        mix(skill.as_bytes());
     }
     hash
 }
@@ -3495,8 +3503,9 @@ pub struct ConversationRuntime<C, T> {
     retry_backoff_base_secs: f64,
     /// chela#517 A3: time-windowed seen-set for user-input content hashes.
     /// Bounded ring (100) — see `INPUT_DEDUP_WINDOW_SECS` for the window.
-    seen_user_inputs: std::collections::VecDeque<(u64, std::time::Instant)>,
+    seen_user_inputs: std::collections::VecDeque<(u64, Arc<Instant>)>,
     pending_retry: Option<(Option<TaskState>, bool)>,
+    pending_framed_send: bool,
     /// chela#651 P1d-2: notes taken this turn; notes a failed attempt took (taken again).
     plan_notes_taken: Vec<crate::approval::PlanNote>,
     plan_notes_held: Vec<crate::approval::PlanNote>,
@@ -3759,6 +3768,7 @@ where
             retry_backoff_base_secs: 2.0,
             seen_user_inputs: std::collections::VecDeque::new(),
             pending_retry: None,
+            pending_framed_send: false,
             plan_notes_taken: Vec::new(),
             plan_notes_held: Vec::new(),
             recent_assistant_prefixes: std::collections::VecDeque::new(),
@@ -6921,7 +6931,16 @@ where
         self.pending_attachment_block = block;
     }
 
+    /// Mark the next turn as an intentional, ID-checked host send unless its original
+    /// text is routed agent mail. Check before any skill or shared shell framing is added.
+    pub fn set_framed_prompt(&mut self, text: &str) {
+        let text = text.trim_start();
+        self.pending_framed_send =
+            !text.starts_with("[Ping from ") && !text.starts_with("[Reply from ");
+    }
+
     pub fn run_turn(&mut self, user_input: impl Into<String>) -> Result<TurnSummary, RuntimeError> {
+        let framed_send = std::mem::take(&mut self.pending_framed_send);
         let retry = self.pending_retry.take();
         // Taken first: a refused or skipped turn must not leave it for the next one.
         self.turn_attachment_block = std::mem::take(&mut self.pending_attachment_block);
@@ -6929,7 +6948,7 @@ where
         self.mail.turn_start();
         // chela#43 P6-c: one ledger probe per user turn; compaction refreshes it mid-turn.
         self.refresh_ledger_block();
-        let ended = self.run_turn_retrying(user_input.into(), retry);
+        let ended = self.run_turn_retrying(user_input.into(), retry, framed_send);
         // The block is for this turn's requests only, whatever the ending.
         self.turn_attachment_slot = None;
         self.turn_attachment_block.clear();
@@ -6937,10 +6956,30 @@ where
         ended
     }
 
+    fn seed_reply_dedup(&mut self, body: &str) {
+        let pane = crate::one_line(body);
+        let seeds = [
+            hash_input_body(body),
+            hash_input_body(body.trim_end()),
+            hash_input_body(&pane),
+            hash_input_body(pane.trim_end()),
+        ];
+        let now = Arc::new(Instant::now());
+        for (i, seed) in seeds.into_iter().enumerate() {
+            if !seeds[..i].contains(&seed) {
+                self.seen_user_inputs.push_back((seed, Arc::clone(&now)));
+                if self.seen_user_inputs.len() > INPUT_DEDUP_MAX_ENTRIES {
+                    self.seen_user_inputs.pop_front();
+                }
+            }
+        }
+    }
+
     fn run_turn_retrying(
         &mut self,
         user_input: String,
         retry: Option<(Option<TaskState>, bool)>,
+        framed_send: bool,
     ) -> Result<TurnSummary, RuntimeError> {
         self.refuse_turn_if_goal_unloaded()?;
         let input_str = user_input;
@@ -6960,16 +6999,16 @@ where
             &self.turn_attachment_block,
             self.turn_skill.as_deref(),
         );
-        let now = std::time::Instant::now();
+        let now = Arc::new(Instant::now());
         if dedup {
             while let Some((_, at)) = self.seen_user_inputs.front() {
-                if now.duration_since(*at).as_secs() >= INPUT_DEDUP_WINDOW_SECS {
+                if now.duration_since(**at).as_secs() >= INPUT_DEDUP_WINDOW_SECS {
                     self.seen_user_inputs.pop_front();
                 } else {
                     break;
                 }
             }
-            if self.seen_user_inputs.iter().any(|(h, _)| *h == input_hash) {
+            if !framed_send && self.seen_user_inputs.iter().any(|(h, _)| *h == input_hash) {
                 let _ = writeln!(
                     std::io::stderr(),
                     "[chela] duplicate message skipped (content match within {}m)",
@@ -6994,11 +7033,20 @@ where
             }
         }
         if dedup {
-            self.seen_user_inputs.push_back((input_hash, now));
+            self.seen_user_inputs
+                .push_back((input_hash, Arc::clone(&now)));
             if self.seen_user_inputs.len() > INPUT_DEDUP_MAX_ENTRIES {
                 self.seen_user_inputs.pop_front();
             }
         }
+        let forget_input = |this: &mut Self| {
+            let seen = &mut this.seen_user_inputs;
+            // Equal clock readings can belong to different entries.
+            // Match the allocation, not the timestamp value.
+            if let Some(index) = seen.iter().position(|(_, at)| Arc::ptr_eq(at, &now)) {
+                seen.remove(index);
+            }
+        };
         // chela#560 (AC2): everything pushed from here on — turn-start
         // recall, retry hints, phase-transition recall — is turn-scoped.
         // Truncating back to this length at cleanup removes ALL of them
@@ -7052,7 +7100,7 @@ where
                     // one below, never delivered the input's effect — evict its
                     // hash so the user's re-send runs instead of DuplicateSkipped.
                     if summary.ended == TurnEnd::Interrupted {
-                        self.seen_user_inputs.retain(|(h, _)| *h != input_hash);
+                        forget_input(self);
                     }
                     self.perform_learn(&summary);
                     return Ok(summary);
@@ -7091,7 +7139,7 @@ where
                         // chela#517 A3 review M1: evict this input's hash —
                         // a FAILED turn never delivered the input's effect, so
                         // a re-send must process, not DuplicateSkipped.
-                        self.seen_user_inputs.retain(|(h, _)| *h != input_hash);
+                        forget_input(self);
 
                         let give_up_reason = if !retryable {
                             "non-retryable"
@@ -7153,7 +7201,7 @@ where
                                 self.keep_plan_notes();
                                 cleanup_prompts(self, turn_base_len);
                                 self.persist_session();
-                                self.seen_user_inputs.retain(|(h, _)| *h != input_hash);
+                                forget_input(self);
                                 return Err(error);
                             }
                         };
@@ -7178,7 +7226,7 @@ where
                         if self.interrupt_ends_turn(false) {
                             self.keep_plan_notes();
                             cleanup_prompts(self, turn_base_len);
-                            self.seen_user_inputs.retain(|(h, _)| *h != input_hash);
+                            forget_input(self);
                             let _ = writeln!(
                                 std::io::stderr(),
                                 "[chela] turn interrupted during overflow compaction; the {} error is dropped",
@@ -7453,7 +7501,7 @@ where
     #[cfg(test)]
     fn age_input_dedup_for_test(&mut self, target: std::time::Instant) {
         for (_, at) in self.seen_user_inputs.iter_mut() {
-            *at = target;
+            *Arc::make_mut(at) = target;
         }
     }
 
@@ -8389,33 +8437,24 @@ where
                 {
                     self.mark_callback_ac_passed();
                 }
-                // chela#517 A1+A3: a successful await_reply returns the reply
-                // body — the SAME body the ping-reply skill also pastes into
-                // this pane as the next user turn. Seed the dedup seen-set
-                // with its hash so that replay is skipped instead of
-                // processed as a second instruction. Hash the CONTENT field
-                // (the tool envelope wraps it in JSON): the pasted turn is
-                // the bare prefixed body, and hash_input_body strips the
-                // `[Reply from ...]` prefix on both sides, so the two hashes
-                // meet at the body.
+                // Seed from the full envelope, not the model's budgeted copy. The file
+                // keeps the original reply, while ping_reply's pane paste is flattened
+                // by one_line and the plain REPL trims the ends.
                 if tool_name_for_annotation == "await_reply" && !result_is_error(&result_message) {
                     if let Some(ContentBlock::ToolResult { output, .. }) =
                         result_message.blocks.first()
                     {
-                        let body = serde_json::from_str::<serde_json::Value>(output)
+                        let source = self.tool_executor.take_await_reply_source();
+                        let reply = serde_json::from_str::<serde_json::Value>(
+                            source.as_deref().unwrap_or(output),
+                        );
+                        if let Some(body) = reply
+                            .as_ref()
                             .ok()
-                            .and_then(|v| {
-                                v.get("content")
-                                    .and_then(|c| c.as_str())
-                                    .map(str::to_string)
-                            });
-                        if let Some(body) = body {
-                            let seed = hash_input_body(&body);
-                            let now = std::time::Instant::now();
-                            self.seen_user_inputs.push_back((seed, now));
-                            if self.seen_user_inputs.len() > INPUT_DEDUP_MAX_ENTRIES {
-                                self.seen_user_inputs.pop_front();
-                            }
+                            .and_then(|reply| reply.get("content"))
+                            .and_then(serde_json::Value::as_str)
+                        {
+                            self.seed_reply_dedup(body);
                         }
                     }
                 }
@@ -10204,6 +10243,164 @@ mod tests {
         // A DIFFERENT body processes normally.
         let fourth = runtime.run_turn("new instruction").expect("turn ok");
         assert_ne!(fourth.ended, TurnEnd::DuplicateSkipped);
+    }
+
+    #[test]
+    fn long_input_dedup_checks_the_tail() {
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            SimpleApi,
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec![],
+        );
+        let head = "é".repeat(200);
+        let first = format!("{head} alpha");
+        let second = format!("{head} beta");
+        for input in [&first, &second] {
+            assert_eq!(
+                runtime.run_turn(input.as_str()).unwrap().ended,
+                TurnEnd::AssistantStopped
+            );
+        }
+        assert_eq!(
+            runtime.run_turn(second).unwrap().ended,
+            TurnEnd::DuplicateSkipped
+        );
+    }
+
+    #[test]
+    fn framed_sends_run_and_record_the_body_without_leaking_the_exemption() {
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            SimpleApi,
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec![],
+        );
+        for _ in 0..2 {
+            runtime.set_framed_prompt("continue");
+            assert_eq!(
+                runtime.run_turn("continue").unwrap().ended,
+                TurnEnd::AssistantStopped
+            );
+        }
+        assert_eq!(
+            runtime.run_turn("continue").unwrap().ended,
+            TurnEnd::DuplicateSkipped
+        );
+
+        let token = crate::interrupt::CancellationToken::new();
+        runtime.with_interrupt_token(token.clone());
+        // An interrupted send is forgotten; an earlier successful one is not.
+        for (text, next) in [
+            ("continue", TurnEnd::DuplicateSkipped),
+            ("only interrupted", TurnEnd::AssistantStopped),
+        ] {
+            token.cancel();
+            runtime.set_framed_prompt(text);
+            assert_eq!(runtime.run_turn(text).unwrap().ended, TurnEnd::Interrupted);
+            token.reset();
+            assert_eq!(runtime.run_turn(text).unwrap().ended, next);
+        }
+    }
+
+    #[test]
+    fn failed_sends_keep_the_same_body_await_reply_seed() {
+        struct ReplyThenFail(BatchThenText);
+        impl ApiClient for ReplyThenFail {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                if self.0.calls == 0 {
+                    self.0.stream(request)
+                } else {
+                    Err(RuntimeError::new("failed after await_reply"))
+                }
+            }
+        }
+
+        let body = "continue";
+        let reply = "[Reply from agent] continue ";
+        let rings = [false, true].map(|framed| {
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                ReplyThenFail(BatchThenText {
+                    batch: vec!["await_reply"],
+                    calls: 0,
+                }),
+                StaticToolExecutor::new().register("await_reply", move |_| {
+                    Ok(serde_json::json!({ "content": reply }).to_string())
+                }),
+                PermissionPolicy::allow_all(),
+                vec![],
+            );
+            if framed {
+                runtime.set_framed_prompt(body);
+            }
+            let error = runtime.run_turn(body).unwrap_err();
+            assert!(error.to_string().contains("failed after await_reply"));
+            runtime
+                .seen_user_inputs
+                .iter()
+                .map(|(hash, _)| *hash)
+                .collect::<Vec<_>>()
+        });
+        // The untrimmed seed precedes the matching trimmed seed, not the send.
+        let seeds = vec![super::hash_input_body(reply), super::hash_input_body(body)];
+        assert_eq!(rings, [seeds.clone(), seeds], "unframed, then framed");
+    }
+
+    #[test]
+    fn long_reply_seed_matches_the_full_and_pane_forms() {
+        struct TruncatedReply(Option<String>);
+        impl SkillPreparer for TruncatedReply {
+            fn prepare_skill(&self, _: &str) -> Result<SkillExecution, ToolError> {
+                unreachable!("no skill in this test")
+            }
+        }
+        impl ToolExecutor for TruncatedReply {
+            fn execute(&mut self, _: &str, _: &str) -> Result<String, ToolError> {
+                Ok("{\"content\": [chela: tool output truncated]".to_string())
+            }
+
+            fn take_await_reply_source(&mut self) -> Option<String> {
+                self.0.take()
+            }
+        }
+
+        let head = "x".repeat(250);
+        let reply = format!("[Reply from agent] {head}\nfirst  ");
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            BatchThenText {
+                batch: vec!["await_reply"],
+                calls: 0,
+            },
+            TruncatedReply(Some(serde_json::json!({ "content": &reply }).to_string())),
+            PermissionPolicy::allow_all(),
+            vec![],
+        );
+        assert_eq!(
+            runtime.run_turn("wait").unwrap().ended,
+            TurnEnd::AssistantStopped
+        );
+        for input in [
+            reply.as_str(),
+            reply.trim_end(),
+            &format!("[Reply from other] {head} first  "),
+            &format!("[Reply from other] {head} first"),
+        ] {
+            assert_eq!(
+                runtime.run_turn(input).unwrap().ended,
+                TurnEnd::DuplicateSkipped
+            );
+        }
+        assert_eq!(
+            runtime
+                .run_turn(format!("[Reply from other] {head} second"))
+                .unwrap()
+                .ended,
+            TurnEnd::AssistantStopped
+        );
     }
 
     #[test]

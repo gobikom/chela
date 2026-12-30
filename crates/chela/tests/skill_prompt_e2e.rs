@@ -486,9 +486,10 @@ fn a_refused_prompt_emits_no_task_start() {
 #[test]
 fn a_duplicate_prompt_emits_no_task_start() {
     let mut session = Session::start("task-start-dup", &[]);
-    session.send(json!({"type": "prompt", "id": "p1", "text": "same"}));
+    let text = "[Reply from agent] same";
+    session.send(json!({"type": "prompt", "id": "p1", "text": text}));
     session.wait_for("turn_end", |e| e["type"] == "turn_end");
-    session.send(json!({"type": "prompt", "id": "p2", "text": "same"}));
+    session.send(json!({"type": "prompt", "id": "p2", "text": text}));
     session.wait_for("duplicate turn_end", |e| {
         e["type"] == "turn_end" && e["stop_reason"] == "duplicate_skipped"
     });
