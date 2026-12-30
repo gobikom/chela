@@ -975,6 +975,52 @@ fn framed_reports_budget_closed_after_wake_turn() {
     chat.finish();
 }
 
+#[test]
+fn both_chat_loops_replay_workspace_files_and_notify_the_model() {
+    for kind in BOTH {
+        let sandbox = Sandbox::new();
+        let mock = Mock::start(|_, n| {
+            if n == 0 {
+                Reply::tool(
+                    "write_file",
+                    &json!({"path":"some file", "content":"original turn bytes"}),
+                )
+            } else {
+                Reply::text("ok")
+            }
+        });
+        let mut chat = Chat::start(kind, &sandbox, &mock, &["--policy", "allow-all"]);
+        chat.say("create a file");
+        chat.wait_turns(1);
+        let path = sandbox.path("ws/some file");
+        assert_eq!(std::fs::read(&path).unwrap(), b"original turn bytes");
+        send_command(&mut chat, kind, "changes", "");
+        chat.wait_evidence(Evidence::Reply("changes", "some file"));
+        send_command(&mut chat, kind, "undo", r#"1 "some file""#);
+        chat.wait_evidence(Evidence::Reply("undo", "undone"));
+        assert!(!path.exists());
+        send_command(&mut chat, kind, "redo", r#"1 "some file""#);
+        chat.wait_evidence(Evidence::Reply("redo", "redone"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"original turn bytes");
+        let audit: Vec<_> = chat
+            .events()
+            .into_iter()
+            .filter(|e| e["type"] == "turn_files")
+            .collect();
+        assert_eq!(audit.len(), 2);
+        for (e, action, result) in [(&audit[0], "undo", "undone"), (&audit[1], "redo", "redone")] {
+            assert_eq!(e["turn"], 1);
+            assert_eq!(e["action"], action);
+            assert_eq!(e["files"], json!([{"path": "some file", "result": result}]));
+        }
+        chat.say("what changed?");
+        chat.wait_turns(2);
+        chat.wait_evidence(Evidence::Request("undid 1 file(s) from turn 1"));
+        chat.wait_evidence(Evidence::Request("redid 1 file(s) from turn 1"));
+        chat.finish();
+    }
+}
+
 fn send_command(chat: &mut Chat<'_>, kind: Loop, name: &str, args: &str) {
     match kind {
         Loop::Plain => chat.say(&format!("/{name} {args}")),

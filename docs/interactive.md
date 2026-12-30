@@ -35,6 +35,21 @@ is refused, nothing runs, and that proposal is used up.
 
 ## Commands
 
+`/changes` lists the files written by each turn, newest first. `/undo [N] [path ...]`
+undoes those changes; `/redo [N] [path ...]` reapplies them. Omit `N` to select the
+newest turn with changes to undo or redo, and omit paths to select the whole turn.
+Use double quotes for a path with spaces, for example `/undo 4 "notes for review.md"`.
+These commands run between turns. Files that no longer match the recorded state are
+left alone, and one conflict does not stop the other files. Undo a later turn's change
+to the same file first. Undo does not remove the directories created by a write.
+
+Only `write_file` and `edit_file` in the work folder are recorded, not shell or monitor
+commands, MCP tools, subprocess agents, outside trusted paths, or network effects.
+Files over 8 MiB are not undoable, and older snapshots are dropped to keep file contents
+within 64 MiB. Nothing is saved across restarts. Do not edit the same files concurrently
+with undo or redo: the filesystem does not provide an atomic compare-and-write or
+compare-and-delete.
+
 `/compact [instructions]` (chela#844) summarises the conversation on demand. It runs
 between turns — a line typed mid-turn is queued until the turn ends — and it ignores the
 auto-compaction estimate, so it fires even when the automatic path would decline the

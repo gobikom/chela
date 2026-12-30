@@ -44,10 +44,16 @@ about how commands are treated:
   expiry date of an override file entry (`CHELA_POLICY_OVERRIDE` has no expiry). With `confinement_active:
   true` commands are confined regardless; with `policy: allow-all` there is no rule to lift.
 - `commands` (chela#609): the slash commands this session takes as signed `command` frames
-  (`status`, `bg`, `skills`, `model`, `tasks`, `orchestrate`, `goal`, `compact`, `retry`).
+  (`status`, `bg`, `skills`, `model`, `tasks`, `orchestrate`, `goal`, `compact`, `retry`,
+  `changes`, `undo`, `redo`).
   Proactive approval sessions also list `proactive`, and unattended ones list `proposals`.
   A frame for either command when its flag is off gets `command_reply` with code
   `unavailable`. `commands` is left out without `--approval-channel`.
+
+An `/undo` or `/redo` emits one `turn_files` event with `turn` (the selected turn number,
+or `null` if none could be selected), `action` (`undo` or `redo`), and `files` (a list of
+`{path, result}` objects). It never includes file contents. Framed file commands also send
+one `command_reply`. `/changes` only replies; it does not emit a `turn_files` event.
 
 A wake turn uses the normal turn events and adds `wake_source` to `task_start`.
 It emits no `input_taken`. A STOP switch reports `killed_by_switch`, a held goal

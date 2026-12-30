@@ -407,6 +407,47 @@ fn approval_chat_refuses_external_workers() {
     assert_eq!(reply["lines"], serde_json::json!(["[orchestrate] an external worker cannot be confined; run chela orchestrate from a shell"]));
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn signed_file_commands_are_advertised_and_reply_once() {
+    use serde_json::json;
+    let names = ["changes", "undo", "redo"];
+    let frames: Vec<_> = names
+        .iter()
+        .map(|name| {
+            json!({
+                "type": "command", "id": name, "name": name,
+                "args": if *name == "changes" { "" } else { "42 \"some file\"" },
+            })
+        })
+        .collect();
+    let events = channel_chat(Some("1"), false, false, false, &[], &frames);
+    let commands = events[0]["commands"].as_array().unwrap();
+    for name in names {
+        assert!(commands.contains(&json!(name)), "{commands:?}");
+        let replies: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "command_reply" && e["command"] == name)
+            .collect();
+        assert_eq!(replies.len(), 1, "{events:#?}");
+        if name == "changes" {
+            assert!(replies[0]["lines"]
+                .to_string()
+                .contains("No recorded file changes"));
+        } else {
+            assert!(replies[0]["lines"].to_string().contains("Unknown turn 42"));
+            let audit: Vec<_> = events
+                .iter()
+                .filter(|e| e["type"] == "turn_files" && e["action"] == name)
+                .collect();
+            assert_eq!(audit.len(), 1, "{events:#?}");
+            assert_eq!(audit[0]["turn"], 42);
+            assert_eq!(audit[0]["files"], json!([]));
+        }
+    }
+    assert!(!events.iter().any(|e| e["type"] == "turn_start"));
+}
+
 /// Start a framed session, wait for `process_start`, and return the owner uid of
 /// the kernel's `/proc/<pid>/environ` while it is running, plus our own uid.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only Linux-gated tests use it (chela#1008)

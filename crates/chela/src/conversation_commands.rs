@@ -6,6 +6,144 @@ use chela_kernel::{AcStatus, ApiClient, ConversationRuntime, RuntimeError, Skill
 use chela_kernel::{TaskOutcome, TaskState, ToolExecutor, TurnEnd, TurnSummary};
 use chela_transport::ExitCode;
 
+pub(crate) fn is_file_command(name: &str) -> bool {
+    matches!(name, "changes" | "undo" | "redo")
+}
+
+pub(crate) fn file_command_line(line: &str) -> Option<(&str, &str)> {
+    let line = line.strip_prefix('/')?;
+    let (name, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    (is_file_command(name) && chela_transport::session_spool::reader::one_typed_line(line))
+        .then_some((name, args.trim()))
+}
+
+fn replay_args(args: &str) -> Result<(Option<u32>, Vec<String>), &'static str> {
+    if !chela_transport::session_spool::reader::command_args_ok(args) {
+        return Err("Expected one line of file arguments");
+    }
+    let mut tokens = Vec::new();
+    let mut word = String::new();
+    let mut quoted = false;
+    let mut had_quotes = false;
+    for ch in args.chars().chain(std::iter::once(' ')) {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                had_quotes = true;
+            }
+            ch if ch.is_whitespace() && !quoted => {
+                if had_quotes || !word.is_empty() {
+                    tokens.push((std::mem::take(&mut word), had_quotes));
+                    had_quotes = false;
+                }
+            }
+            ch => word.push(ch),
+        }
+    }
+    if quoted {
+        return Err("Unclosed double quote in file arguments");
+    }
+    let mut tokens = tokens.into_iter().peekable();
+    let number = match tokens.peek() {
+        Some((s, false)) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => Some(
+            tokens
+                .next()
+                .unwrap()
+                .0
+                .parse()
+                .map_err(|_| "Turn number is out of range")?,
+        ),
+        _ => None,
+    };
+    Ok((number, tokens.map(|(path, _)| path).collect()))
+}
+
+pub(crate) fn run_file_command<C: ApiClient, T: ToolExecutor + SkillPreparer>(
+    name: &str,
+    args: &str,
+    runtime: &mut ConversationRuntime<C, T>,
+    ledger: &mut chela_kernel::UserShellLedger,
+    redactor: &chela_context::redactor::SecretRedactor,
+    emitter: &chela_transport::StreamEmitter,
+    reply_json: bool,
+) {
+    use chela_transport::{Event, TurnFileResult};
+    let sink = reply_json.then_some(emitter);
+    let reply = |code, text: &str| {
+        crate::orchestrate_repl::say_coded(redactor, sink, name, Some(code), text)
+    };
+    if name == "changes" {
+        if args.is_empty() {
+            reply("ok", &chela_tools::turn_files::changes());
+        } else {
+            reply("refused", "Usage: /changes");
+        }
+        return;
+    }
+    let redo = name == "redo";
+    let parsed = replay_args(args);
+    let mut turn = parsed.as_ref().ok().and_then(|(n, _)| *n);
+    let mut files = Vec::new();
+    let (code, text) = match parsed
+        .map_err(str::to_string)
+        .and_then(|(n, paths)| chela_tools::turn_files::replay(redo, n, &paths))
+    {
+        Ok(report) => {
+            turn = Some(report.turn);
+            let applied = report
+                .files
+                .iter()
+                .filter(|(_, result)| matches!(result.as_str(), "undone" | "redone"))
+                .count();
+            if applied != 0 {
+                runtime.mark_reads_stale();
+                ledger.file_replay(report.turn, redo, applied);
+            }
+            let mut text = format!("Turn {}", report.turn);
+            for (path, result) in report.files {
+                use std::fmt::Write as _;
+                let _ = write!(text, "\n  {path:?}: {result}");
+                files.push(TurnFileResult {
+                    path: redactor.one_line_safe(&path),
+                    result,
+                });
+            }
+            (
+                if applied == files.len() {
+                    "ok"
+                } else if applied == 0 {
+                    "refused"
+                } else {
+                    "partial"
+                },
+                text,
+            )
+        }
+        Err(error) => ("refused", error),
+    };
+    emitter.emit_lossy(&Event::TurnFiles {
+        turn,
+        action: name.to_string(),
+        files,
+    });
+    reply(code, &text);
+}
+
+#[cfg(test)]
+#[test]
+fn file_command_arguments_preserve_quoted_paths() {
+    let (name, args) = file_command_line(r#"/undo 3 "some file" src/main.rs"#).unwrap();
+    assert_eq!(name, "undo");
+    assert_eq!(
+        replay_args(args).unwrap(),
+        (Some(3), vec!["some file".into(), "src/main.rs".into()])
+    );
+    assert_eq!(replay_args(r#""42""#).unwrap(), (None, vec!["42".into()]));
+    assert!(replay_args("3 \"not closed").is_err());
+    assert!(file_command_line("/undoing").is_none());
+    assert!(file_command_line("/undo\u{2028}3").is_none());
+}
+
 type Payload = serde_json::Map<String, serde_json::Value>;
 
 /// chela#555: the task `/retry` resumes, of the tasks that ended: the LAST retryable one WITH

@@ -1365,6 +1365,16 @@ fn run_framed_loop(
                                 Some((code, text)) => reply(code, &text),
                                 None => reply("unavailable", "/proactive needs --proactive"),
                             }
+                        } else if crate::conversation_commands::is_file_command(name) {
+                            crate::conversation_commands::run_file_command(
+                                name,
+                                args,
+                                runtime,
+                                &mut ledger,
+                                &bundle.secret_redactor,
+                                &emitter,
+                                true,
+                            );
                         } else if name == "goal" {
                             let arg = Some(args).filter(|a| !a.is_empty());
                             let text =
@@ -1564,6 +1574,7 @@ fn run_framed_loop(
                     Some(skill_context) => runtime.run_turn_with_skill(&input, &skill_context),
                     None => runtime.run_turn(input),
                 };
+                chela_tools::turn_files::end_turn();
                 close_turn(&emitter, &demux, &*sink, &token, &result);
                 ack_skipped_steer(&*sink, &frame, &result);
                 last_work = Instant::now();
@@ -1604,7 +1615,7 @@ fn run_framed_loop(
                 }
                 if let Some(result) = run_wake_turn(
                     runtime,
-                    text,
+                    ledger.file_replay_notes(&text),
                     event,
                     &bundle.start_cwd,
                     &*sink,
@@ -2049,6 +2060,7 @@ fn run_wake_turn<
     demux.open_steering();
     // Wake text is model input only: no command dispatch and no retry bookkeeping.
     let result = runtime.run_turn(text);
+    chela_tools::turn_files::end_turn();
     close_turn(emitter, demux, sink, token, &result);
     goal.finish(runtime, cwd, emitter, &result);
     Some(result)
