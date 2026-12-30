@@ -77,7 +77,9 @@ they typed, can appear. Example (shortened):
 {"type":"process_start","model":"claude-sonnet-5","provider":"anthropic","interactive":true,"skill_count":1,"skills":[{"name":"recap","source":"project_commands","description":"Summarise the session"}],"mcp_server_count":0,"agents":[{"name":"Explore","description":"Search agent, intended read-only","source":"built-in"}],"policy":"headless","confinement_active":true}
 ```
 
-Whole-text withholding is off when `CHELA_SUBAGENT` is set. Otherwise, if ordinary redaction
+Ordinary redaction also searches for credentials split by invisible characters or terminal
+sequences within each piece of text. Whole-text withholding is off when `CHELA_SUBAGENT` is
+set. Otherwise, if ordinary redaction
 may still show a registered value or vendor-prefix token split by hidden characters, it can
 replace the final `message.text`, `tool_result.output`, or the paired error text with
 `[REDACTED:unaligned]` (chela#601). The text error line keeps its `✗ [<code>] ` prefix and

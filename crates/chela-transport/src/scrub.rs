@@ -4,7 +4,7 @@
 //! dependency, so the stderr writers in `chela-providers` and `chela-tools` share the exact
 //! patterns the display path uses.
 //!
-//! Every match is found on the ORIGINAL text, overlapping spans are merged, and each merged
+//! Matches are mapped to the original text, overlapping spans are merged, and each merged
 //! span is replaced once. A caller's known-value spans join the same merge, so a short known
 //! value inside a token can no longer hide the rest of that token from the pattern pass.
 
@@ -18,6 +18,8 @@ thread_local! {
     static MAIN_FLOOR: std::cell::RefCell<Option<(Vec<Span>, Vec<Span>)>> =
         const { std::cell::RefCell::new(None) };
     static EXTRAS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    #[cfg(test)]
+    static HIDDEN_SPLITS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     static WITHHOLDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The last staged New passes with the PR 567 producers, each keyed by the spans the same
     /// pass gave without them (what the sink got, and hands [`spans_by_alignment`]).
@@ -2571,7 +2573,9 @@ fn replace_mapped(text: &str, mut spans: Vec<Span>) -> (String, MarkerMap) {
 /// headers, private keys, URL userinfo, JWTs) with `[REDACTED:<shape>]`.
 #[must_use]
 pub fn pattern_scrub(text: &str) -> String {
-    replace_spans(text, pattern_spans(text))
+    let mut spans = pattern_spans(text);
+    spans.extend(hidden_split_spans(text, pattern_spans));
+    replace_spans(text, spans)
 }
 
 /// chela#404: one credential shape of the model-path subset. This table is the single source
@@ -2807,8 +2811,15 @@ pub fn credential_scrub_carry(text: &str, state: &mut PemCarry) -> String {
             Some(m) => text = &text[m.end()..],
         }
     }
-    let (spans, next) = credential_spans_open(text, false);
+    let (mut spans, next) = credential_spans_open(text, false);
     *state = next;
+    spans.extend(hidden_split_spans(text, |view| {
+        let (spans, folded) = credential_spans_open(view, false);
+        if folded == PemCarry::Inside {
+            *state = folded;
+        }
+        spans
+    }));
     if spans.is_empty() {
         text.to_string()
     } else {
@@ -3372,7 +3383,7 @@ pub fn mask_verbatim(text: &str, mut values: Vec<(&str, &str)>) -> Option<String
 }
 
 /// [`spans_by_alignment`] of one span set.
-fn place_by_alignment(original: &str, out: &str, extra: Vec<Span>) -> Vec<Span> {
+pub fn place_by_alignment(original: &str, out: &str, extra: Vec<Span>) -> Vec<Span> {
     if extra.iter().any(|s| s.range.end > original.len()) {
         return vec![Span {
             range: 0..out.len(),
@@ -3675,7 +3686,11 @@ fn scrub_line(text: &str) -> String {
         // and (the line keeps ZWNJ/ZWJ: scripts, emoji) the credentials read on the text without
         // its joiners. Each is placed on its own: alignment reads the ends of the spans it
         // places, so one set never moves where another lands.
-        for extra in [block_extra_spans(text), joiner_split_spans(text)] {
+        for extra in [
+            block_extra_spans(text),
+            joiner_split_spans(text),
+            hidden_split_spans(text, pattern_spans),
+        ] {
             spans.extend(place_by_alignment(text, &floor, extra));
         }
         return replace_spans(&floor, spans);
@@ -3743,9 +3758,159 @@ fn joiner_split_spans(text: &str) -> Vec<Span> {
         .collect()
 }
 
-/// Terminal sequences and invisible forms, including raw C1 controls, terminal tails without
-/// ESC, and HTML entities. A string body stops at the next opener to keep the scan linear.
-const HIDDEN: &str = r"\x1b(?i:[\]PX^_])[^\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c})|(?i:\\+(?:u001b|x1b|033|e)[\]PX^_])[^\\\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c}|(?i:\\+(?:u0007|x07|007|a|(?:u001b|x1b|033|e)\\+)))|(?:\x1b|(?i:\\+(?:u001b|x1b|033|e)))(?:\[[0-?]*[ -/]*[@-~]|[ -/]*[0-~])|\x{9b}[0-?]*[ -/]*[@-~]|[\x{90}\x{98}\x{9d}-\x{9f}][^\x07\x1b\x{90}\x{98}\x{9c}-\x{9f}]*(?:\x07|\x1b\\|\x{9c})|\[(?:[0-9;?]+[A-Za-z]|[mK])|(?i:\\+(?:u00|x)(?:0[0-8bcef]|1[0-9a-f]|7f|ad)|\\+u(?:00[89][0-9a-f]|200[b-f]|202[013-5789a-f]|206[0-9a-f]|03[0-6][0-9a-f]|180[b-f]|115f|1160|3164|ffa0|fe0[0-9a-f]|feff)|&(?:zwn?j|shy);|\\+(?-i:[abfv])|\\+(?:(?-i:r)|x0d|u000d)(?:\\+(?:n|x0a|u000a))?)";
+/// Terminal forms shared with whole-text withholding. String bodies stop at another opener.
+macro_rules! terminal_forms {
+    ($tail:literal, $csi:literal, $strings:literal, $body:literal, $end:literal) => {
+        concat!(
+            r"(?P<terminal>\x1b(?i:[\]PX^_])[^\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c}",
+            $tail,
+            r")|(?i:\\+(?:u001b|x1b|033|e)[\]PX^_])[^\\\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c}|(?i:\\+(?:u0007|x07|007|a|(?:u001b|x1b|033|e)\\+))",
+            $tail,
+            r")|(?:\x1b|(?i:\\+(?:u001b|x1b|033|e)))(?:\[[0-?]*[ -/]*(?:[@-~]",
+            $tail,
+            r")|[ -/]*(?:[0-~]",
+            $tail,
+            r"))|(?:\x{9b}", $csi, r")[0-?]*[ -/]*(?:[@-~]",
+            $tail,
+            r")|(?:[\x{90}\x{98}\x{9d}-\x{9f}]", $strings, r")[^\x07\x1b\x{90}\x{98}\x{9c}-\x{9f}", $body, r"]*(?:\x07|\x1b\\|\x{9c}",
+            $end,
+            $tail,
+            r"))"
+        )
+    };
+}
+
+const HIDDEN: &str = concat!(
+    terminal_forms!("", "", "", "", ""),
+    r"|\[(?:[0-9;?]+[A-Za-z]|[mK])|(?i:\\+(?:u00|x)(?:0[0-8bcef]|1[0-9a-f]|7f|ad)|\\+u(?:00[89][0-9a-f]|200[b-f]|202[013-5789a-f]|206[0-9a-f]|03[0-6][0-9a-f]|180[b-f]|115f|1160|3164|ffa0|fe0[0-9a-f]|feff)|&(?:zwn?j|shy);|\\+(?-i:[abfv])|\\+(?:(?-i:r)|x0d|u000d)(?:\\+(?:n|x0a|u000a))?)"
+);
+
+// Interpret JSON Unicode escapes with the same predicate as literal characters.
+const DISPLAY_HIDDEN: &str = concat!(
+    terminal_forms!(
+        r"|\z",
+        r"|(?i:\\+u009b)",
+        r"|(?i:\\+u00(?:90|98|9[d-f]))",
+        r"\\",
+        r"|(?i:\\+u00(?:07|9c))"
+    ),
+    r"|(?P<escaped>(?i:\\+u[d][89ab][0-9a-f]{2}\\+u[d][c-f][0-9a-f]{2}|\\+u[0-9a-f]{4}))"
+);
+
+/// Read hidden splits without changing the text the original rules see.
+#[must_use]
+pub fn hidden_split_spans(text: &str, mut find: impl FnMut(&str) -> Vec<Span>) -> Vec<Span> {
+    #[cfg(test)]
+    if !HIDDEN_SPLITS.get() {
+        return Vec::new();
+    }
+    if !extras() || current_only().is_some() || !text.contains(|c| c == '\\' || display_hidden(c)) {
+        return Vec::new();
+    }
+    static FORMS: OnceLock<Regex> = OnceLock::new();
+    let forms = FORMS.get_or_init(|| Regex::new(DISPLAY_HIDDEN).expect("hidden forms compile"));
+    let mut joined = (String::new(), Vec::new());
+    let mut spaced = (String::new(), Vec::new());
+    let mut from = 0;
+    let mut terminal = false;
+    let mut after_sequence = vec![false; text.len() + 1];
+    let mut sequence_before = false;
+    let mut keep = |part: Range<usize>, boundary: Option<Range<usize>>| {
+        for (i, c) in text[part.clone()].char_indices() {
+            let i = part.start + i;
+            if !display_hidden(c) {
+                after_sequence[i] = std::mem::take(&mut sequence_before);
+                for (view, at) in [&mut joined, &mut spaced] {
+                    view.push(c);
+                    at.extend((i..i + c.len_utf8()).map(|i| (i, i + 1)));
+                }
+            }
+        }
+        if let Some(r) = boundary {
+            terminal = true;
+            sequence_before = true;
+            spaced.0.push(' ');
+            spaced.1.push((r.start, r.end));
+        }
+    };
+    for caps in forms.captures_iter(text) {
+        let m = caps.get(0).expect("whole match");
+        let sequence = caps.name("terminal").is_some();
+        if sequence || escaped_hidden(m.as_str()) {
+            keep(from..m.start(), sequence.then(|| m.range()));
+            from = m.end();
+        }
+    }
+    keep(from..text.len(), None);
+    if joined.0.len() == text.len() {
+        return Vec::new();
+    }
+    let found = find(&joined.0);
+    let mut cuts = vec![joined.0.len(); joined.0.len() + 1];
+    if found.iter().any(|s| !s.known)
+        && joined
+            .1
+            .windows(2)
+            .any(|w| w[0].1 < w[1].0 && !after_sequence[w[1].0])
+    {
+        // A shape already complete before an invisible gap keeps its old end.
+        let mut ends = vec![false; text.len() + 1];
+        for s in find(text).into_iter().filter(|s| !s.known) {
+            ends[s.range.end] = true;
+        }
+        for i in (1..joined.1.len()).rev() {
+            let end = joined.1[i - 1].1;
+            cuts[i] = if end < joined.1[i].0 && !after_sequence[joined.1[i].0] && ends[end] {
+                i
+            } else {
+                cuts[i + 1]
+            };
+        }
+    }
+    let mut spans: Vec<_> = found
+        .into_iter()
+        .filter(|s| !s.range.is_empty())
+        .map(|s| {
+            let end = if s.known {
+                s.range.end
+            } else {
+                s.range.end.min(cuts[s.range.start + 1])
+            };
+            Span {
+                range: joined.1[s.range.start].0..joined.1[end - 1].1,
+                ..s
+            }
+        })
+        .collect();
+    if terminal {
+        spans.extend(
+            find(&spaced.0)
+                .into_iter()
+                .filter(|s| !s.range.is_empty())
+                .map(|s| Span {
+                    range: spaced.1[s.range.start].0..spaced.1[s.range.end - 1].1,
+                    ..s
+                }),
+        );
+    }
+    spans
+}
+
+fn escaped_hidden(form: &str) -> bool {
+    let units = form.split('\\').filter_map(|unit| {
+        unit.get(1..)
+            .and_then(|hex| u16::from_str_radix(hex, 16).ok())
+    });
+    char::decode_utf16(units)
+        .next()
+        .and_then(Result::ok)
+        .is_some_and(display_hidden)
+}
+
+fn display_hidden(c: char) -> bool {
+    // Keep real line and word breaks. ESC and C1 are handled as sequences when present.
+    (!c.is_control() || matches!(c, '\x1b' | '\u{80}'..='\u{9f}')) && whole_text_hidden(c)
+}
 
 /// Display patterns with a vendor opener; JWTs and generic credential shapes stay out.
 const VENDOR: [usize; 11] = [0, 1, 2, 3, 4, GLUED_SK, 6, AWS_KEY_ID, 13, 14, NEW_SHAPES];
@@ -4496,14 +4661,215 @@ mod tests {
         }
     }
 
-    /// B11 r2 T7 (B4, B5): a colour sequence between halves is not re-joined, and benign
-    /// text (Thai, emoji, ZWJ/ZWNJ) is unchanged.
     #[test]
-    fn scrub_one_line_keeps_colour_split_and_benign_text() {
+    fn ordinary_scrubs_mask_hidden_splits() {
+        let body = "J".repeat(36);
+        for (split, hidden) in [
+            (9, "\u{200b}"),
+            (9, "\u{2060}"),
+            (9, "\u{ad}"),
+            (9, "\u{feff}"),
+            (9, "\u{34f}"),
+            (9, "\u{fe0f}"),
+            (9, "\u{180e}"),
+            (9, r"\u200b"),
+            (9, r"\u2060"),
+            (9, r"\u00ad"),
+            (9, r"\uFEFF"),
+            (9, r"\u034f"),
+            (9, r"\uFE0F"),
+            (9, r"\u180e"),
+            (9, "\x1b[31m"),
+            (9, "\x1b]0;title\x07"),
+            (9, "\x1bPdata\x1b\\"),
+            (9, "\x1b(B"),
+            (9, "\u{9b}31m"),
+            (9, "\u{9d}title\u{9c}"),
+            (9, r"\u001b[31m"),
+            (9, r"\u009b31m"),
+        ] {
+            let input = format!(
+                "before ghp_{}{hidden}{} after",
+                &body[..split],
+                &body[split..]
+            );
+            for scrub in [pattern_scrub, scrub_one_line] {
+                assert_eq!(
+                    scrub(&input),
+                    "before [REDACTED:github-token] after",
+                    "{hidden:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_splits_preserve_terminal_boundaries_and_tails() {
+        let value = "Qz8".repeat(12);
+        let text = format!("prefix\x1b]title\x07pay\u{2060}load token={value}");
+        assert!(!pattern_scrub(&text).contains(&value));
+        let text = format!("prefix\x1b]title\x07to\u{2060}ken={value}");
+        assert_eq!(
+            pattern_scrub(&text),
+            "prefix\x1b]title\x07to\u{2060}ken=[REDACTED:auth]"
+        );
+        let mut state = PemCarry::Clear;
+        let head = "-----BE\u{2060}GIN PRIVATE KEY-----\n";
+        assert!(credential_scrub_carry(head, &mut state).contains("[REDACTED:private-key]"));
+        assert!(credential_scrub_carry("synthetic body\n", &mut state).is_empty());
+        for tail in [
+            "\x1b[123",
+            "\x1b]unfinished title",
+            "\u{9d}unfinished title",
+        ] {
+            let text = format!("before gh\u{200b}p_{value}{tail}");
+            assert!(!pattern_scrub(&text).contains(&value));
+        }
+    }
+
+    #[test]
+    fn hidden_splits_scan_in_linear_time() {
+        use std::time::Instant;
+        for unit in ["c\u{2060}", "c\x1b[31m", "c\\u001b]title", "c\x1b]title"] {
+            let time = |n| {
+                let text = unit.repeat(n);
+                let start = Instant::now();
+                assert_eq!(pattern_scrub(&text), text);
+                start.elapsed()
+            };
+            assert!(scales_linearly(time, 8_192, 32_768, 10).is_ok(), "{unit:?}");
+        }
+    }
+
+    fn without_hidden_splits<T>(f: impl FnOnce() -> T) -> T {
+        HIDDEN_SPLITS.set(false);
+        let out = f();
+        HIDDEN_SPLITS.set(true);
+        out
+    }
+
+    fn hidden_split_comparison(per_seed: usize) {
+        fn covered(text: &str, spans: Vec<Span>) -> Vec<bool> {
+            let mut bytes = vec![false; text.len()];
+            for span in spans {
+                bytes[span.range].fill(true);
+            }
+            bytes
+        }
+        for mut seed in [1_u64, 7, 41, 601, 2026, 99_991] {
+            for i in 0..per_seed {
+                let (mut text, mut secrets) = p40_doc(&mut seed);
+                let body = format!("J{:016X}K{:016X}QZ", seed, seed.rotate_left(31));
+                let token = format!("ghp_{body}");
+                let cut = (seed as usize) % (token.len() + 1);
+                let sep = [
+                    "",
+                    "\u{200d}",
+                    "\u{ad}",
+                    r"\u2060",
+                    "\x1b[31m",
+                    "\u{9d}title\u{9c}",
+                ][i % 6];
+                text.push_str(&format!(" {}{sep}{} end", &token[..cut], &token[cut..]));
+                secrets.push(body);
+                let old = pattern_spans(&text);
+                let mut new = old.clone();
+                new.extend(hidden_split_spans(&text, pattern_spans));
+                assert!(covered(&text, new)
+                    .into_iter()
+                    .zip(covered(&text, old))
+                    .all(|(new, old)| new || !old));
+                for sink in [pattern_scrub, scrub_one_line, |t: &str| {
+                    credential_scrub_carry(t, &mut PemCarry::Clear)
+                }] {
+                    let old = without_hidden_splits(|| sink(&text));
+                    let new = sink(&text);
+                    assert!(
+                        p40_leaks(&new, &old, &secrets).is_empty(),
+                        "{text:?}\n{old:?}\n{new:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_splits_only_add_masks() {
+        hidden_split_comparison(60);
+    }
+
+    #[test]
+    #[ignore = "extended seeded comparison"]
+    fn hidden_splits_only_add_masks_extended() {
+        hidden_split_comparison(10_000);
+    }
+
+    #[test]
+    fn hidden_splits_keep_ordinary_text() {
+        for text in [
+            "ภาษาไทย 👩\u{200d}💻 ☀\u{fe0f} a\u{200c}b",
+            "עברית\u{200f} and العربية",
+            "soft\u{ad}hyphen",
+            "\x1b[32mINFO\x1b[0m compiled",
+            "+ a\u{2060}b\n- old",
+            "/tmp/chela/work\\users\\docs",
+            "a3f4dfcc141b2f357ec1527443404b0d13db8384",
+        ] {
+            assert_eq!(pattern_scrub(text), text);
+            assert_eq!(
+                scrub_one_line(text),
+                without_hidden_splits(|| scrub_one_line(text))
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "repository documentation corpus"]
+    fn hidden_splits_keep_decorated_docs() {
+        let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
+        let mut paths: Vec<_> = std::fs::read_dir(docs)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().and_then(|s| s.to_str()) == Some("md"))
+            .collect();
+        paths.sort_unstable();
+        for mut seed in [601_u64, 2060] {
+            for path in &paths {
+                let input = std::fs::read_to_string(path).unwrap();
+                for line in input.lines() {
+                    if pattern_scrub(line) != line {
+                        continue;
+                    }
+                    let mut decorated = String::new();
+                    for c in line.chars() {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        if seed % 17 == 0 {
+                            decorated.push_str(
+                                ["\u{200b}", "\u{ad}", "\u{2060}", "\x1b[32m", "\x1b[0m"]
+                                    [(seed / 17 % 5) as usize],
+                            );
+                        }
+                        decorated.push(c);
+                    }
+                    assert!(
+                        pattern_scrub(&decorated)
+                            == without_hidden_splits(|| pattern_scrub(&decorated)),
+                        "new mask in a decorated docs line"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Colour inside a credential is masked; benign scripts and emoji stay unchanged.
+    #[test]
+    fn scrub_one_line_masks_colour_split_and_keeps_benign_text() {
         let half = "J".repeat(18);
         assert_eq!(
             scrub_one_line(&format!("ghp_{half}\u{1b}[31m{half}")),
-            format!("ghp_{half}[31m{half}")
+            "[REDACTED:github-token]"
         );
         let benign = "ไทย 👨\u{200D}💻 a\u{200C}b — ok";
         assert_eq!(scrub_one_line(benign), benign);
