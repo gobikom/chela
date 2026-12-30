@@ -7013,10 +7013,15 @@ where
             }
         }
         let forget_input = |this: &mut Self| {
-            // An intentional send can repeat a successful earlier turn. Remove only
-            // this send's record on failure, not the earlier successful one.
-            this.seen_user_inputs
-                .retain(|(h, at)| *h != input_hash || (framed_send && *at != now));
+            let seen = &mut this.seen_user_inputs;
+            if framed_send {
+                // An earlier matching send can have succeeded; only remove the last match.
+                if let Some(index) = seen.iter().rposition(|(h, _)| *h == input_hash) {
+                    seen.remove(index);
+                }
+            } else {
+                seen.retain(|(h, _)| *h != input_hash);
+            }
         };
         // chela#560 (AC2): everything pushed from here on — turn-start
         // recall, retry hints, phase-transition recall — is turn-scoped.

@@ -2919,6 +2919,7 @@ impl ToolExecutor for ChelaToolExecutor {
         input: &str,
     ) -> Result<String, ToolError> {
         self.last_display = None;
+        self.await_reply_source = None;
         if tool_name == msg_send::MSG_SEND_TOOL {
             return self.send_mail(Some(call_id), input);
         }

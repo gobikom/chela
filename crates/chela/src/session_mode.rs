@@ -1560,9 +1560,9 @@ fn run_framed_loop(
                 if retry {
                     runtime.retry_with(retry_state, true);
                 }
-                // The reader already fenced the ID. Use the wire type: queued steers
-                // and /retry may have been converted to Prompt for dispatch.
-                if !terminal_chat && !retry && field("type") == "prompt" && frame.id().is_some() {
+                // The reader fenced the ID. A resend keeps the original wire type and text;
+                // a generated goal retry has no wire type, and a queued steer is still "steer".
+                if !terminal_chat && field("type") == "prompt" && frame.id().is_some() {
                     runtime.set_framed_prompt(field("text"));
                 }
                 let result = match skill {

@@ -1994,6 +1994,33 @@ fn a_retry_sends_a_prompt_without_a_task_again() {
     chat.finish();
 }
 
+#[test]
+fn a_retry_resends_a_failed_prompt_that_matches_an_earlier_success() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, n| match n {
+        1 => Reply::out_of_credits(),
+        _ => Reply::text("ok"),
+    });
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+    chat.say("continue");
+    chat.wait_turns(1);
+    chat.say("continue");
+    chat.wait_turns(2);
+    chat.frame(command_frame("retry", ""));
+    chat.wait_turns(3);
+    let ends: Vec<_> = chat
+        .events()
+        .into_iter()
+        .filter(|e| e["type"] == "turn_end")
+        .map(|e| e["stop_reason"].clone())
+        .collect();
+    assert_eq!(ends, ["assistant_stopped", "error", "assistant_stopped"]);
+    let bodies = mock.bodies();
+    assert_eq!(bodies.len(), 3);
+    assert!(last_prompt(&bodies[2]).contains("continue"));
+    chat.finish();
+}
+
 /// A retried turn asks before a command and stops at an interrupt, as a prompt does. A resumed
 /// session remembers no failure, as in the plain chat.
 #[test]
