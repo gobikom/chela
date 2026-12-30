@@ -977,7 +977,8 @@ fn run(mode: Mode, answers: Option<bool>, grouped: bool) -> std::io::Result<()> 
     let (tx, mut rx) = mpsc::channel();
     let bin = plain::chela_bin();
     let work = work_reads(&mode, &bin, std::env::var_os("PATH"));
-    signals::install(); // before there is a child to leave behind
+    let had_controlling_tty = signals::has_controlling_tty();
+    signals::install(had_controlling_tty); // before there is a child to leave behind
     let first = setup(&mode, approval_start(&mode, answers), wire::Wire::open);
     let mut child = first.spawn(&bin, tx)?;
     let mut terminal = ratatui::init_with_options(TerminalOptions {
@@ -1001,7 +1002,10 @@ fn run(mode: Mode, answers: Option<bool>, grouped: bool) -> std::io::Result<()> 
         (&mode, &bin),
         &mut child,
         &mut rx,
-        |app, rx, stdin| event_loop(&mut terminal, app, rx, stdin),
+        |app, rx, stdin| {
+            event_loop(&mut terminal, app, rx, stdin, had_controlling_tty)
+                .inspect_err(signals::terminal_error)
+        },
     );
     if result.is_err() {
         // After an error there is no last frame, on purpose: the loop may have failed on the
@@ -1154,9 +1158,15 @@ fn event_loop(
     app: &mut App,
     rx: &Receiver<Msg>,
     mut stdin: Option<&mut ChildStdin>,
+    had_controlling_tty: bool,
 ) -> std::io::Result<()> {
     let mut last_tick = Instant::now();
     while !app.quit {
+        signals::check_terminal(had_controlling_tty);
+        if signals::pending().is_some() {
+            quit(app);
+            break;
+        }
         let width = terminal.size()?.width;
         app.width = width;
         drain(app, rx, width, Some(500));
@@ -1175,16 +1185,44 @@ fn event_loop(
         }
         terminal.draw(|f| draw(f, app))?;
         after_frame(terminal, app)?;
-        let ready = event::poll(Duration::from_millis(15));
+        let ready = event_input(event::poll(Duration::from_millis(15)));
         if signals::pending().is_some() {
-            quit(app); // #619: TERM or HUP leaves as a quit does; the signal cut `ready` short
-        } else if ready? {
-            let more = || event::poll(MORE_WAIT).unwrap_or(true);
-            let out = stdin.as_deref_mut().map(|w| w as &mut dyn Write);
-            on_event(event::read()?, app, more, out)?;
+            quit(app);
+        } else if ready?.unwrap_or(false) {
+            let key = event_input(event::read())?;
+            if let Some(key) = key.filter(|_| signals::pending().is_none()) {
+                let more = || {
+                    let ready = event_input(event::poll(MORE_WAIT));
+                    signals::pending().is_some() || ready.ok().flatten().unwrap_or(true)
+                };
+                let out = stdin.as_deref_mut().map(|w| w as &mut dyn Write);
+                on_event(key, app, more, out)?;
+            }
         }
     }
     finish(terminal, app, rx)
+}
+
+fn event_input<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => {
+            signals::terminal_error(&e);
+            if signals::pending().is_some() {
+                Ok(None)
+            } else {
+                Err(e)
+            }
+        }
+    }
 }
 
 /// One event of the terminal. Over a card, and for enter in an edit, `more` says whether input
@@ -1384,6 +1422,17 @@ fn on_closed(app: &mut App, why: String) {
     app.flush_tools();
     app.live.busy = false;
     app.live.stop_tools();
+    if let Some(card) = app.live.pending_approval.take() {
+        app.card_shown = None;
+        if card.editing {
+            app.input
+                .set(card.saved_draft.as_deref().unwrap_or_default());
+            app.paste_unconfirmed = false;
+        }
+        app.pending.push(events::closing_row(
+            "approval request was not answered: chela exited".into(),
+        ));
+    }
     app.live.agents.clear(); // no helper outlives chela
     app.live.agent_runs.retain(|run| !run.running);
     let rows = app.queue.closed("chela exited", true);
@@ -1408,6 +1457,7 @@ fn on_closed(app: &mut App, why: String) {
 fn on_line(app: &mut App, line: &str, width: u16) {
     let started = app.live.started;
     let lines = events::apply(line, &mut app.live, width);
+    let active = !app.live.process_ended();
     app.pending.extend(lines);
     if !started && app.live.started {
         on_start(app);
@@ -1419,7 +1469,7 @@ fn on_line(app: &mut App, line: &str, width: u16) {
                 queue::InputFact::Rejected { seq, .. } if app.queue.taken_turn(*seq)
             );
             let (rows, starts_turn) = app.queue.apply_frame(fact);
-            if starts_turn {
+            if active && starts_turn {
                 app.live.input_turn_taken();
             }
             if failed_turn {
@@ -1427,14 +1477,14 @@ fn on_line(app: &mut App, line: &str, width: u16) {
             }
             app.push_rows(rows);
         } else {
-            if matches!(&fact, queue::InputFact::Taken { kind, .. } if kind == "turn") {
+            if active && matches!(&fact, queue::InputFact::Taken { kind, .. } if kind == "turn") {
                 app.live.busy = true;
             }
             let rows = app.queue.apply(fact);
             app.push_rows(rows);
         }
     }
-    if app.wire.is_some() && app.live.input_events && !app.closed {
+    if active && app.wire.is_some() && app.live.input_events && !app.closed {
         app.live.settle();
         app.live.busy |= app.queue.frames_busy();
     }
@@ -1474,7 +1524,7 @@ fn on_start(app: &mut App) {
 /// texts stay listed as early lines until chela starts).
 fn settle_legacy(app: &mut App) {
     let n = app.queue.forget_sent();
-    if n > 0 && app.wire.is_none() {
+    if n > 0 && app.wire.is_none() && !app.live.process_ended() {
         app.live.busy = true; // chela#471: a framed line set it when sent, and `/stop` does not
     }
     let rows = app.deferred.drain(..).map(|(_, row)| row).collect();
@@ -2152,7 +2202,9 @@ fn send_line(app: &mut App, stdin: Option<&mut dyn Write>, line: &str) -> bool {
 
 fn send_input(app: &mut App, stdin: Option<&mut dyn Write>, line: &str, typed: bool) -> bool {
     let why = match stdin {
-        Some(_) if app.closed => "chela is not running; prompt not sent".to_string(),
+        Some(_) if app.closed || app.live.process_ended() => {
+            "chela is not running; prompt not sent".to_string()
+        }
         // `chela --interactive` reads ONE prompt per line: newlines are flattened.
         // Multi-line prompts need the framed input of `--answer-approvals`.
         // #1076 M2: one buffer, newline included, so a failed write never leaves a
@@ -2336,7 +2388,14 @@ fn submit_framed(app: &mut App, stdin: Option<&mut dyn Write>, text: String) {
     if send_input(app, stdin, &text, true) {
         app.history.record(text);
     } else {
-        let name = text.trim().strip_prefix('/');
+        let name = text
+            .trim()
+            .strip_prefix('/')
+            .filter(|rest| !rest.contains('\n'));
+        let name = name.map(|rest| {
+            rest.split_once(char::is_whitespace)
+                .map_or(rest, |(name, _)| name)
+        });
         let later = |name| !app.live.started && wire::may_come(name);
         let has = |name| later(name) || wire::offered(name, &app.live.commands);
         if !app.closed && name.is_none_or(has) {
@@ -13568,6 +13627,111 @@ mod wire_tests {
     }
 
     #[test]
+    fn daily_unavailable_proactive_commands_leave_an_empty_box() {
+        let (mut app, mut out) = wired();
+        for line in [
+            "/proactive",
+            " /proactive resume ",
+            "/proposals",
+            "/proposals list",
+        ] {
+            type_line(&mut app, line, &mut out);
+            assert!(app.input.is_empty(), "{line}");
+        }
+        assert!(frames(&out).is_empty());
+        assert!(text(&app).contains("needs a chat started with --proactive"));
+        type_line(&mut app, "hello", &mut out);
+        assert_eq!(frames(&out)[0].1["text"], "hello");
+    }
+
+    #[test]
+    fn daily_process_end_alone_clears_busy() {
+        for framed in [false, true] {
+            let (mut app, mut out) = wired();
+            if framed {
+                queue_start(&mut app);
+                type_line(&mut app, "queued", &mut out);
+            } else {
+                app.wire = None;
+            }
+            feed(&mut app, json!({"type": "turn_start"}));
+            assert!(app.live.busy);
+            feed(&mut app, json!({"type": "process_end"}));
+            assert!(!app.live.busy, "framed: {framed}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daily_process_end_stays_idle_with_queued_work() {
+        let (mut app, mut out) = wired();
+        queue_start(&mut app);
+        type_line(&mut app, "queued", &mut out);
+        assert!(app.queue.frames_busy());
+        assert!(app.live.busy);
+
+        feed(&mut app, json!({"type": "process_end"}));
+        assert!(!app.live.busy);
+        feed(
+            &mut app,
+            json!({"type": "command_reply", "command": "status", "lines": ["late"]}),
+        );
+        assert!(text(&app).contains("late"));
+        assert!(app.queue.frames_busy());
+        assert!(!app.live.busy, "queued work must not revive an ended child");
+        assert!(app.live.process_ended());
+        let sent = out.len();
+        type_line(&mut app, "draft after end", &mut out);
+        assert_eq!(out.len(), sent);
+        assert!(!app.live.busy);
+
+        unwire(&mut app, &Mode::Live(vec![]), "test restart");
+        assert!(!app.live.process_ended());
+        feed(&mut app, json!({"type": "process_start"}));
+        feed(&mut app, json!({"type": "turn_start"}));
+        assert!(app.live.busy, "the replacement child can work");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daily_late_input_receipts_do_not_restart_work() {
+        for framed in [false, true] {
+            let (mut app, mut out) = wired();
+            queue_start(&mut app);
+            if !framed {
+                app.wire = None;
+            }
+            type_line(&mut app, "queued", &mut out);
+            feed(&mut app, received(1, 1));
+            feed(&mut app, json!({"type": "process_end"}));
+            feed(&mut app, taken(1, "turn", 0));
+            assert!(!app.live.busy, "framed: {framed}");
+            assert!(text(&app).contains("queued"), "the receipt still counts");
+        }
+    }
+
+    #[test]
+    fn daily_child_exit_closes_an_unanswered_approval() {
+        let _g = events::display_test_lock();
+        for editing in [false, true] {
+            let (mut app, mut out) = asked();
+            app.input.set("my draft");
+            if editing {
+                key(&mut app, KeyCode::Char('e'), KeyModifiers::NONE, &mut out);
+                assert!(app.live.pending_approval.as_ref().unwrap().editing);
+                app.input.insert(" extra");
+            }
+            let (tx, rx) = mpsc::channel();
+            tx.send(Msg::Closed("child gone".into())).unwrap();
+            drain(&mut app, &rx, 80, Some(500));
+            assert!(app.live.pending_approval.is_none());
+            assert_eq!(app.input.text(), "my draft");
+            assert!(text(&app).contains("request was not answered"));
+            assert!(frames(&out).is_empty());
+        }
+    }
+
+    #[test]
     fn a_refused_command_does_not_stay_in_the_box() {
         let _g = events::display_test_lock();
         let (mut app, mut out) = wired();
@@ -14146,10 +14310,9 @@ mod wire_tests {
         assert!(!title.contains("cannot answer"), "{title}");
         let keys = approval_card_tests::row_containing(&mut app, 100, "y allow");
         assert!(keys.contains("n/d deny") && !keys.contains("esc"), "{keys}");
-        // chela is gone: nothing waits any more, so the card can be put away.
+        // Once chela is gone, the card closes without another key.
         on_closed(&mut app, "gone".into());
-        press(&mut app, 'n', &mut out);
-        assert!(text(&app).contains("bash deny — not sent: chela is not running"));
+        assert!(text(&app).contains("approval request was not answered"));
         assert!(app.live.pending_approval.is_none() && frames(&out).is_empty());
     }
 
@@ -15417,7 +15580,7 @@ mod wire_tests {
     }
 
     #[test]
-    fn first_start_keeps_a_sent_prompt_but_restart_resets_busy_and_the_open_turn() {
+    fn first_start_keeps_a_sent_prompt_but_a_second_start_resets_busy_and_the_open_turn() {
         for took_leftovers in [false, true] {
             let (mut app, mut out) = starting();
             type_line(&mut app, "early prompt", &mut out);
@@ -15434,9 +15597,8 @@ mod wire_tests {
             } else {
                 feed(&mut app, steer_prompt(2));
             }
-            feed(&mut app, json!({"type": "process_end"}));
             feed(&mut app, json!({"type": "process_start"}));
-            assert!(!app.live.busy, "the new child has no work yet");
+            assert!(!app.live.busy, "no work after the second start");
             feed(&mut app, rejected("t1", "queue_full"));
             assert!(!app.live.busy, "settling finds no old open turn or steer");
             type_line(&mut app, "/steer new work", &mut out);
