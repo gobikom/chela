@@ -28,10 +28,13 @@ use `/proactive resume` to release it. If a STOP file is present at startup, wak
 never armed in that session, even after `/proactive resume`.
 
 For framed input, this works only over stdin with `--approval-channel`, not with
-`--session-dir`, `--detach` or `--attach`. With `--unattended`, calls that need approval
+`--session-dir`, `--detach` or `--attach`. `chela-tui` keeps answering approvals on by
+default for `--proactive` and the interactive proactive flags beside it; only
+`--no-answer-approvals` turns it off. With `--unattended`, calls that need approval
 are saved as proposals while you are idle. Use `/proposals` to list them and
 `/proposals approve <id>` to run one you have reviewed. While a hard STOP is in force an approval
-is refused, nothing runs, and that proposal is used up.
+is refused, nothing runs, and that proposal is used up. This holds in both the plain and the
+framed chat.
 
 ## Commands
 

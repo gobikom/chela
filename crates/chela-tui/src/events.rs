@@ -125,6 +125,12 @@ impl Live {
         (self.busy, self.input_turn) = (true, true);
     }
 
+    /// A taken turn was refused after all: it starts nothing.
+    pub fn input_turn_failed(&mut self) {
+        self.input_turn = false;
+        self.settle();
+    }
+
     /// chela#871: the session's running cost — `n/a` while no turn could be priced, and
     /// `+ n/a` once a turn's spend is missing from it.
     pub fn session_cost(&self) -> String {
@@ -940,6 +946,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
                     crate::slash::COMMANDS
                         .iter()
                         .any(|(known, _)| known == name)
+                        || crate::slash::may_announce(name)
                 })
                 .map(String::from)
                 .collect();
@@ -1019,10 +1026,11 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             live.task_tools = 0;
             live.last_stop_reason.clear();
             live.plan_row.clear();
-            // #609: a turn nobody typed says what started it.
+            // #609: a turn nobody typed says what started it, and is busy from here.
             match short(&v, "wake_source") {
                 by if by.is_empty() => vec![],
                 by => {
+                    (live.busy, live.turn_open) = (true, true);
                     let by = by.replace('_', " ").replace('+', " + ");
                     notice(glyph("◇", "*"), Color::Cyan, "started by a wake", by)
                 }
