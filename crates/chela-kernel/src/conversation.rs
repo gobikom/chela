@@ -127,13 +127,40 @@ pub struct StreamOutcome {
     pub provider_finished: bool,
 }
 
-/// chela#1192 K1: where one `stream_live` call's live text goes. Scoped to the call: a retry
-/// loop calls [`Self::discard`] before it re-streams an attempt that handed text out, so the
-/// consumer retracts that preview. `stream()` uses [`NoLiveSink`], so it cannot affect a sink.
+/// Subprocess display events; only replayable events carry a position in the outcome.
+pub enum AgentLiveEvent<'a> {
+    /// A tool intent ends a text chunk but is not itself a dispatch announcement.
+    TextBoundary { position: usize, text: &'a str },
+    ToolCall {
+        id: &'a str,
+        name: &'a str,
+        input: &'a str,
+    },
+    /// `position` is the policy block's outcome index if a denial is replayable.
+    /// Tool results themselves are live-only; they aren't model or session content.
+    ToolFinished {
+        position: usize,
+        id: &'a str,
+        result: &'a BridgeCallResult,
+        display: Option<&'a chela_context::ToolDisplay>,
+    },
+}
+
+/// chela#1192 K1: where one `stream_live` call's live output goes. Scoped to the call:
+/// retry loops call [`Self::discard`] before re-streaming to retract text previews and
+/// reset replay marks. `stream()` uses [`NoLiveSink`].
 pub trait LiveSink {
+    fn agent_live(&self) -> bool {
+        false
+    }
+    fn agent_event(&mut self, _event: AgentLiveEvent<'_>) {}
     /// A raw assistant text delta of the current attempt.
     fn delta(&mut self, text: &str);
-    /// The current attempt, which already handed out text, is abandoned and will be re-streamed.
+    /// Abandon output before a retry whose backoff and retry budget are known.
+    fn discard_retry(&mut self, _attempt: u32, _max: u32, _reason: &str, _backoff_secs: f64) {
+        self.discard();
+    }
+    /// Abandon the current attempt and discard its replay marks and any preview.
     fn discard(&mut self);
     /// One text block ended (a tool call follows); the next delta starts a new block.
     fn boundary(&mut self) {}
@@ -150,10 +177,57 @@ impl LiveSink for NoLiveSink {
     fn discard(&mut self) {}
 }
 
-/// Routes a live call into the turn observer; the flag says whether any text was shown.
-struct ObserverSink<'a>(&'a mut dyn TurnObserver, bool);
+/// Routes a live call into the turn observer. The two flags track preview text and
+/// authoritative agent output separately: only the former suppresses the image retry.
+struct ObserverSink<'a>(&'a mut dyn TurnObserver, bool, &'a mut HashSet<usize>, bool);
 
 impl LiveSink for ObserverSink<'_> {
+    fn agent_live(&self) -> bool {
+        self.0.agent_live()
+    }
+    fn agent_event(&mut self, event: AgentLiveEvent<'_>) {
+        match event {
+            AgentLiveEvent::TextBoundary { position, text } => {
+                self.2.insert(position);
+                if !text.is_empty() {
+                    self.3 = true;
+                    self.0.on_assistant_text(text);
+                }
+            }
+            AgentLiveEvent::ToolCall { id, name, input } => {
+                self.3 = true;
+                self.0.on_tool_call(id, name, input);
+            }
+            AgentLiveEvent::ToolFinished {
+                position,
+                id,
+                result,
+                display,
+            } => {
+                if let Some(display) = display {
+                    self.0.on_tool_display(id, display);
+                }
+                let (output, is_error) = match result {
+                    BridgeCallResult::Ok(output) => (output, false),
+                    BridgeCallResult::ToolError(output) => (output, true),
+                    BridgeCallResult::PolicyDenied { policy_id, reason } => {
+                        self.2.insert(position);
+                        self.0.on_policy_block(policy_id, reason);
+                        (reason, true)
+                    }
+                    BridgeCallResult::PolicyDeniedTerminal { policy_id, reason } => {
+                        self.0.on_policy_block(policy_id, reason);
+                        return;
+                    }
+                };
+                // This executor does not share the direct path's occupancy-adjusted budget.
+                // Apply the same ingest scrub as ConversationMessage::tool_result
+                // before the observer applies its normal wire redaction.
+                let output = chela_transport::scrub::credential_scrub(output);
+                self.0.on_tool_result(id, &output, is_error);
+            }
+        }
+    }
     fn delta(&mut self, text: &str) {
         self.1 = true;
         self.0.on_text_delta(text);
@@ -162,7 +236,16 @@ impl LiveSink for ObserverSink<'_> {
         self.0.on_provider_warning(message);
     }
     fn discard(&mut self) {
+        self.2.clear();
+        self.3 = false;
         self.0.on_text_discard();
+    }
+    fn discard_retry(&mut self, attempt: u32, max: u32, reason: &str, backoff_secs: f64) {
+        let agent_output = self.3;
+        self.discard();
+        if agent_output {
+            self.0.on_turn_retry(attempt, max, reason, backoff_secs);
+        }
     }
     fn boundary(&mut self) {
         self.0.on_text_block_end();
@@ -2142,7 +2225,7 @@ impl RuntimeError {
     /// to compact and retry once instead of failing the task.
     #[must_use]
     pub fn is_context_overflow(&self) -> bool {
-        if self.is_credits_exhausted() {
+        if self.policy_id().is_some() || self.is_credits_exhausted() {
             return false;
         }
         let lower = self.message.to_lowercase();
@@ -2822,7 +2905,7 @@ pub const DONE_TOOL: &str = "done";
 /// chela#675: the tool_result text for a tool_use the interrupt answered
 /// without running it — both the between-tools skip and the execute_tracked
 /// race refusal (one wording, so a reader cannot think they differ).
-const INTERRUPT_NOT_STARTED: &str = "interrupted before this tool ran";
+pub const INTERRUPT_NOT_STARTED: &str = "interrupted before this tool ran";
 const CREDIT_STOP_NOT_STARTED: &str = "not started: a provider credit stop ended the turn";
 
 /// Whether a [`DONE_TOOL`] call claims the task SUCCEEDED, given the `success` field that
@@ -3152,6 +3235,10 @@ impl Default for AutoSkillTrigger {
 ///
 /// All methods default to no-ops so an existing caller is unaffected by additions.
 pub trait TurnObserver {
+    /// Opt into authoritative live events from the agent/ subprocess bridge.
+    fn agent_live(&self) -> bool {
+        false
+    }
     fn on_turn_start(&mut self, _turn: u32) {}
     fn on_assistant_text(&mut self, _text: &str) {}
     /// chela#1192 K1: a raw assistant text delta, live from the provider stream, before the
@@ -7336,6 +7423,7 @@ where
         request: ApiRequest,
         model: &str,
         iterations: usize,
+        announced: &mut HashSet<usize>,
     ) -> Result<StreamOutcome, RuntimeError> {
         let has_images = request.messages.iter().any(|message| {
             let mut blocks = message.blocks.iter();
@@ -7345,9 +7433,9 @@ where
         let iteration = u32::try_from(iterations).ok();
         // chela#1192 K1: `observer` and `api_client` are disjoint fields, so the live sink
         // borrows only the observer while the client streams.
-        let mut sink = ObserverSink(&mut *self.observer, false);
+        let mut sink = ObserverSink(&mut *self.observer, false, announced, false);
         let streamed = self.api_client.stream_live(request, &mut sink);
-        let shown = sink.1;
+        let (shown, agent_output) = (sink.1, sink.3);
         self.observer.on_text_stream_end(streamed.is_ok());
         self.report_failed_calls(iteration, false);
         let (Err(error), Some(mut retry)) = (&streamed, spare) else {
@@ -7355,8 +7443,9 @@ where
         };
         let refusal = error.to_string();
         if shown
+            || error.policy_id().is_some()
             || !is_image_refusal(&refusal)
-            || self.interrupt_ends_turn(error.policy_id().is_some())
+            || self.interrupt_ends_turn(false)
         {
             return streamed;
         }
@@ -7368,9 +7457,14 @@ where
             left_out.push(image_key(model, image));
             true
         });
-        let retried = self
-            .api_client
-            .stream_live(retry, &mut ObserverSink(&mut *self.observer, false));
+        announced.clear();
+        if agent_output {
+            self.observer.on_turn_retry(1, 1, error.kind(), 0.0);
+        }
+        let retried = self.api_client.stream_live(
+            retry,
+            &mut ObserverSink(&mut *self.observer, false, announced, false),
+        );
         self.observer.on_text_stream_end(retried.is_ok());
         self.report_failed_calls(iteration, false);
         if retried.is_ok() {
@@ -7791,7 +7885,9 @@ where
             if let Some(stop) = self.tool_executor.take_credit_stop() {
                 return Err(stop);
             }
-            let streamed = self.stream_retrying_refused_images(request, &model, iterations);
+            let mut announced = HashSet::new();
+            let streamed =
+                self.stream_retrying_refused_images(request, &model, iterations, &mut announced);
             let outcome = match streamed {
                 Ok(outcome) => outcome,
                 // chela#651 P1a-int: an interrupt drops the in-flight provider
@@ -7857,20 +7953,25 @@ where
                 let mut calls = Vec::new();
                 let mut bridge_tools: Vec<String> = Vec::new();
 
-                for event in &outcome.events {
+                for (position, event) in outcome.events.iter().enumerate() {
                     match event {
                         AssistantEvent::TextDelta(delta) => {
                             text_buf.push_str(delta);
                             full_text.push_str(delta);
                         }
                         AssistantEvent::SubprocessToolCall { name, input } => {
+                            let shown = announced.contains(&position);
                             if !text_buf.is_empty() {
-                                self.observer.on_assistant_text(&text_buf);
+                                if !shown {
+                                    self.observer.on_assistant_text(&text_buf);
+                                }
                                 // chela#517 A2: mid-stream flush — count it.
                                 self.check_repeated_output(&text_buf);
                                 text_buf.clear();
                             }
-                            self.observer.on_tool_call("subprocess", name, input);
+                            if !shown {
+                                self.observer.on_tool_call("subprocess", name, input);
+                            }
                             // chela#336: emit PhaseChange AFTER on_tool_call,
                             // matching the direct-API path's event ordering.
                             // In bridge mode, tool names arrive MCP-prefixed
@@ -7887,7 +7988,9 @@ where
                             }
                         }
                         AssistantEvent::SubprocessPolicyBlock { policy_id, reason } => {
-                            self.observer.on_policy_block(policy_id, reason);
+                            if !announced.contains(&position) {
+                                self.observer.on_policy_block(policy_id, reason);
+                            }
                         }
                         AssistantEvent::Usage(u) => usage = Some(*u),
                         AssistantEvent::CostTail(u) => cost_tail = Some(*u),
@@ -7957,7 +8060,7 @@ where
                 break;
             }
 
-            // Direct API path (unchanged)
+            // An agent/ text-only outcome has no intent boundary to suppress here.
             // chela#869 R3 (codex AC3): a response that arrived but cannot be used (an empty
             // body, dropped frames, no stop) was still a sent, answered request: it counts as
             // a call, with the usage it reported or as usage-missing, before the error returns.
@@ -8869,6 +8972,21 @@ pub enum BridgeCallResult {
 pub trait BridgeToolHandler {
     fn list_tools(&self) -> Vec<BridgeTool>;
     fn call_tool(&mut self, name: &str, input: &str) -> BridgeCallResult;
+
+    /// Announce the executor name before policy or execution. The id is chela's,
+    /// not the subprocess's JSON-RPC id or tool intent id.
+    fn call_tool_live(
+        &mut self,
+        name: &str,
+        input: &str,
+        _id: &str,
+        announce: &mut dyn FnMut(&str),
+    ) -> (BridgeCallResult, Option<chela_context::ToolDisplay>) {
+        let tools = self.list_tools();
+        let resolved = tools.iter().find(|tool| tool.bridge_name == name);
+        announce(resolved.map_or("unknown_tool", |tool| tool.internal_name.as_str()));
+        (self.call_tool(name, input), None)
+    }
 }
 
 /// chela#347 Tier 2 (AC4): after this many turns with no task_state, tool
@@ -18342,6 +18460,66 @@ mod tests {
             ("unusable-answer", true, agent_calls_spend()),
         ];
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn agent_live_policy_denials_and_discard() {
+        use super::{AgentLiveEvent, BridgeCallResult, LiveSink, ObserverSink};
+
+        #[derive(Default)]
+        struct Trace(Vec<String>);
+        impl TurnObserver for Trace {
+            fn on_policy_block(&mut self, id: &str, _: &str) {
+                self.0.push(id.into());
+            }
+            fn on_tool_result(&mut self, id: &str, output: &str, is_error: bool) {
+                self.0.push(format!("{id}:{output}:{is_error}"));
+            }
+        }
+        let mut trace = Trace::default();
+        let mut marks = std::collections::HashSet::new();
+        let mut sink = ObserverSink(&mut trace, false, &mut marks, false);
+        let output = BridgeCallResult::Ok(format!(
+            "before\n-----BEGIN {kind}-----\nfixture\n-----END {kind}-----\nafter",
+            kind = "PRIVATE KEY",
+        ));
+        sink.agent_event(AgentLiveEvent::ToolFinished {
+            position: 0,
+            id: "scrub",
+            result: &output,
+            display: None,
+        });
+        sink.agent_event(AgentLiveEvent::ToolFinished {
+            position: 1,
+            id: "call-a",
+            display: None,
+            result: &BridgeCallResult::PolicyDenied {
+                policy_id: "plain".into(),
+                reason: "denied".into(),
+            },
+        });
+        assert!(sink.2.contains(&1));
+        sink.discard();
+        assert!(sink.2.is_empty());
+        sink.agent_event(AgentLiveEvent::ToolFinished {
+            position: 1,
+            id: "call-b",
+            display: None,
+            result: &BridgeCallResult::PolicyDeniedTerminal {
+                policy_id: "terminal".into(),
+                reason: "denied".into(),
+            },
+        });
+        assert!(marks.is_empty());
+        assert_eq!(
+            trace.0[0],
+            "scrub:before\n[REDACTED:private-key]\nafter:false"
+        );
+        assert_eq!(trace.0[1..], ["plain", "call-a:denied:true", "terminal"]);
+        assert!(
+            !RuntimeError::policy_blocked("terminal", "context_length_exceeded")
+                .is_context_overflow()
+        );
     }
 
     #[test]
@@ -27968,6 +28146,28 @@ mod image_refusal_tests {
         ShowsTextAndTakesItBack,
         Interrupts,
         StopsForCredit,
+        AgentTool(bool),
+    }
+
+    struct AgentDisplay {
+        calls: Rc<Cell<u32>>,
+        retries: Rc<Cell<u32>>,
+        replayed: Rc<Cell<bool>>,
+    }
+    impl TurnObserver for AgentDisplay {
+        fn agent_live(&self) -> bool {
+            true
+        }
+        fn on_turn_retry(&mut self, attempt: u32, max: u32, reason: &str, backoff: f64) {
+            assert_eq!(self.calls.get(), 1, "retry must precede the second call");
+            assert_eq!((attempt, max, reason, backoff), (1, 1, "provider", 0.0));
+            self.retries.set(self.retries.get() + 1);
+        }
+        fn on_tool_call(&mut self, id: &str, _: &str, _: &str) {
+            if id == "subprocess" {
+                self.replayed.set(true);
+            }
+        }
     }
 
     /// Refuses the first call; `also` happens during it.
@@ -27984,11 +28184,48 @@ mod image_refusal_tests {
 
         fn stream_live(
             &mut self,
-            _: ApiRequest,
+            request: ApiRequest,
             sink: &mut dyn LiveSink,
         ) -> Result<StreamOutcome, RuntimeError> {
             self.calls.set(self.calls.get() + 1);
+            if let Also::AgentTool(output) = self.also {
+                assert!(sink.agent_live());
+                assert_eq!(
+                    request.messages.iter().any(|m| m
+                        .blocks
+                        .iter()
+                        .any(|block| { matches!(block, ContentBlock::Image(_)) })),
+                    self.calls.get() == 1,
+                );
+                // A silent intent leaves a replay mark but does not publish output.
+                if self.calls.get() == 1 {
+                    sink.agent_event(AgentLiveEvent::TextBoundary {
+                        position: 0,
+                        text: "",
+                    });
+                    if output {
+                        sink.agent_event(AgentLiveEvent::ToolCall {
+                            id: "first",
+                            name: "bash",
+                            input: "{}",
+                        });
+                    }
+                }
+            }
             if self.calls.get() > 1 {
+                if matches!(self.also, Also::AgentTool(_)) {
+                    return Ok(StreamOutcome {
+                        events: vec![
+                            AssistantEvent::SubprocessToolCall {
+                                name: "bash".into(),
+                                input: "{}".into(),
+                            },
+                            AssistantEvent::TextDelta("ok".into()),
+                            AssistantEvent::MessageStop,
+                        ],
+                        provider_finished: true,
+                    });
+                }
                 return Ok(StreamOutcome {
                     events: vec![
                         AssistantEvent::TextDelta("ok".into()),
@@ -28003,9 +28240,9 @@ mod image_refusal_tests {
                     sink.discard();
                 }
                 Also::Interrupts => self.token.cancel(),
-                Also::Nothing | Also::StopsForCredit => {}
+                Also::Nothing | Also::StopsForCredit | Also::AgentTool(_) => {}
             }
-            Err(RuntimeError::new(REFUSAL))
+            Err(RuntimeError::of_known_kind(REFUSAL, "provider"))
         }
     }
 
@@ -28059,7 +28296,20 @@ mod image_refusal_tests {
             vec!["test".to_string()],
         );
         runtime.with_interrupt_token(token);
+        let replayed = Rc::new(Cell::new(false));
+        let retries = Rc::new(Cell::new(0));
+        if matches!(also, Also::AgentTool(_)) {
+            runtime = runtime.with_observer(Box::new(AgentDisplay {
+                calls: Rc::clone(&calls),
+                retries: Rc::clone(&retries),
+                replayed: Rc::clone(&replayed),
+            }));
+        }
         let ended = runtime.run_turn("go");
+        if let Also::AgentTool(output) = also {
+            assert_eq!(retries.get(), u32::from(output));
+            assert!(replayed.get(), "a stale mark hid the retry's tool intent");
+        }
         (ended, calls.get())
     }
 
@@ -28067,6 +28317,17 @@ mod image_refusal_tests {
     fn a_refusal_is_retried_once() {
         let (ended, calls) = turn(Also::Nothing);
         assert!(ended.is_ok() && calls == 2, "{ended:?} {calls}");
+    }
+
+    #[test]
+    fn image_retry_is_announced_once_only_after_agent_output_and_clears_replay_marks() {
+        for output in [false, true] {
+            let (ended, calls) = turn(Also::AgentTool(output));
+            assert!(
+                ended.is_ok() && calls == 2,
+                "output={output}: {ended:?} {calls}"
+            );
+        }
     }
 
     #[test]
