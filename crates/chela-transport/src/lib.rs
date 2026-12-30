@@ -1591,7 +1591,7 @@ impl StreamEmitter {
     /// with stdout) but its errors are swallowed to stderr rather than returned — see
     /// [`Self::with_log_file`].
     pub fn emit(&self, event: &Event) -> io::Result<()> {
-        self.emit_inner(event, false)
+        self.emit_inner(event, false, None)
     }
 
     /// Deliver an admission decision to every configured event sink.
@@ -1599,10 +1599,22 @@ impl StreamEmitter {
     /// # Errors
     /// A failed write or flush (including a tripped log breaker), or a held or sealed stream.
     pub fn emit_required(&self, event: &Event) -> io::Result<()> {
-        self.emit_inner(event, true)
+        self.emit_inner(event, true, None)
     }
 
-    fn emit_inner(&self, event: &Event, required: bool) -> io::Result<()> {
+    /// Best-effort progress for a tap that may have closed while its worker waited.
+    /// The check is under the writer lock, not under the tap's bounded drop wait.
+    pub fn emit_open_progress(&self, event: &Event, closed: &AtomicBool) {
+        debug_assert!(matches!(event, Event::ToolProgress { .. }));
+        self.account_lossy(self.emit_inner(event, false, Some(closed)));
+    }
+
+    fn emit_inner(
+        &self,
+        event: &Event,
+        required: bool,
+        closed: Option<&AtomicBool>,
+    ) -> io::Result<()> {
         // chela#1295: first, so the strict branch, the fatal cause and the hold queue all
         // see the scrubbed event.
         let safe = wire_safe(event);
@@ -1619,6 +1631,9 @@ impl StreamEmitter {
         };
         if let Some(recorder) = recorder {
             let mut inner = self.lock_strict_inner(Some(recorder.as_ref()));
+            if closed.is_some_and(|closed| closed.load(Ordering::Acquire)) {
+                return Ok(());
+            }
             return (|| {
                 let line = self
                     .encode(&mut inner, event)
@@ -1649,6 +1664,9 @@ impl StreamEmitter {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if closed.is_some_and(|closed| closed.load(Ordering::Acquire) || inner.held.is_some()) {
+            return Ok(());
+        }
         // Fail-closed latch: after the first spool write error NOTHING more is
         // written — no later turn_end or input_ack, even if the disk recovers.
         if self.spool_failed.load(Ordering::SeqCst) {
@@ -1678,6 +1696,11 @@ impl StreamEmitter {
             if result.is_ok() {
                 result = written;
             }
+        }
+        // Progress comes from a worker nobody joins: latch its failure before another thread
+        // can write the end of the turn and then ask `delivery_failed`.
+        if closed.is_some() && matches!(&result, Err(e) if e.kind() != io::ErrorKind::BrokenPipe) {
+            self.delivery_failed.store(true, Ordering::Relaxed);
         }
         result
     }
@@ -1838,8 +1861,12 @@ impl StreamEmitter {
     /// stream did not reach the consumer, and the caller must not report success. Check
     /// [`Self::delivery_failed`] before returning a success code.
     pub fn emit_lossy(&self, event: &Event) {
+        self.account_lossy(self.emit(event));
+    }
+
+    fn account_lossy(&self, delivered: io::Result<()>) {
         let strict = self.lock_strict().recorder.is_some();
-        match self.emit(event) {
+        match delivered {
             Err(_) if strict => {}
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
@@ -2218,6 +2245,58 @@ mod tests {
     impl FailureRecorder for FailureSpy {
         fn record(&self, failure: DeliveryFailure) {
             self.0.lock().unwrap().push(failure);
+        }
+    }
+
+    #[test]
+    fn progress_rechecks_closure_under_the_writer_lock() {
+        use std::sync::atomic::Ordering;
+
+        // Progress is not queued behind a hold either: by the flush its call may have ended.
+        let out = Recorder::default();
+        let emitter = StreamEmitter::new(Box::new(out.clone()), "test");
+        emitter.hold_until_process_start();
+        let event = Event::ToolProgress {
+            id: "call".into(),
+            chunk: "visible".into(),
+        };
+        emitter.emit_open_progress(&event, &AtomicBool::new(false));
+        assert_eq!(
+            emitter.inner.lock().unwrap().held.as_ref().map(Vec::len),
+            Some(0)
+        );
+
+        for strict in [false, true] {
+            let out = Recorder::default();
+            let mut emitter = StreamEmitter::new(Box::new(out.clone()), "test");
+            if strict {
+                emitter = emitter
+                    .with_strict_delivery(Arc::new(FailureSpy::default()))
+                    .unwrap();
+            }
+            let event = Event::ToolProgress {
+                id: "call".into(),
+                chunk: "visible".into(),
+            };
+            let closed = AtomicBool::new(false);
+            emitter.emit_open_progress(&event, &closed);
+            std::thread::scope(|scope| {
+                let writer = emitter.inner.lock().unwrap();
+                let (ready, waiting) = std::sync::mpsc::channel();
+                let (emitter, event, closed) = (&emitter, &event, &closed);
+                scope.spawn(move || {
+                    assert!(!closed.load(Ordering::Acquire));
+                    ready.send(()).unwrap();
+                    emitter.emit_open_progress(event, closed);
+                });
+                waiting.recv().unwrap();
+                // Nothing reports "blocked on the lock", so give the worker time to get there.
+                // Too short a wait can only make this test weaker, never fail it.
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                closed.store(true, Ordering::Release);
+                drop(writer);
+            });
+            assert_eq!(out.text().lines().count(), 1);
         }
     }
 
@@ -3289,6 +3368,27 @@ mod tests {
             emitter.delivery_failed(),
             "an ENOSPC write must be recorded as a delivery failure"
         );
+
+        // Lossy progress keeps the same accounting.
+        let emitter = StreamEmitter::new(Box::new(FullSink), "test-agent");
+        let progress = Event::ToolProgress {
+            id: "call".into(),
+            chunk: "visible".into(),
+        };
+        emitter.emit_open_progress(&progress, &AtomicBool::new(true));
+        assert!(!emitter.delivery_failed(), "a closed call writes nothing");
+        emitter.emit_open_progress(&progress, &AtomicBool::new(false));
+        assert!(emitter.delivery_failed());
+
+        // Recorded by the write itself, under the writer lock, not only by the accounting
+        // after it: another thread may end the session in between.
+        let emitter = StreamEmitter::new(Box::new(FullSink), "test-agent");
+        let open = AtomicBool::new(false);
+        assert!(emitter.emit_inner(&progress, false, Some(&open)).is_err());
+        assert!(emitter.delivery_failed());
+        let emitter = StreamEmitter::new(Box::new(BrokenSink), "test-agent");
+        assert!(emitter.emit_inner(&progress, false, Some(&open)).is_err());
+        assert!(!emitter.delivery_failed(), "the client stopped reading");
     }
 
     #[test]

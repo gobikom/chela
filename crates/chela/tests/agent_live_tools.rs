@@ -27,7 +27,7 @@ IFS= read -r -t 45 release <> gate
 printf '%s\n' '{"type":"result","session_id":"live","subtype":"success","usage":{"input_tokens":3,"output_tokens":2}}'
 "##;
 
-fn chela(root: &std::path::Path, fake: &std::path::Path) -> Command {
+fn chela_cmd(root: &std::path::Path, fake: &std::path::Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
     cmd.env_clear()
         .env("HOME", root)
@@ -38,17 +38,16 @@ fn chela(root: &std::path::Path, fake: &std::path::Path) -> Command {
         .env("CHELA_MODEL", "agent/claude-sonnet-5-5")
         .env("ANTHROPIC_API_KEY", "sk-ant-mock")
         .current_dir(root)
-        .args([
-            "-p",
-            "QA",
-            "--output-format",
-            "stream-json",
-            "--policy",
-            "allow-all",
-        ])
+        .args(["--output-format", "stream-json", "--policy", "allow-all"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .kill_on_drop(true);
+    cmd
+}
+
+fn chela(root: &std::path::Path, fake: &std::path::Path) -> Command {
+    let mut cmd = chela_cmd(root, fake);
+    cmd.args(["-p", "QA"]);
     cmd
 }
 
@@ -167,6 +166,11 @@ case $(<scenario) in
             printf '%s\n' '{"type":"error","error":{"message":"status: 429 too many requests"}}'
             exit
         fi ;;
+    progress)
+        call bash '{"command":"bash ticker","timeout":20000}' false
+        # On SIGINT the SDK must cancel the turn; don't race it with a final reply.
+        if [[ -e interrupt ]]; then IFS= read -r -t 45 unused; fi
+        intent '[{"type":"text","text":"checked"}]' ;;
     child)
         intent '[{"type":"text","text":"child"},{"type":"tool_use","name":"mcp__chela__bash","input":{}}]'
         call bash '{"command":"printf LIVE_OK"}' false ;;
@@ -316,6 +320,157 @@ async fn reviewed_agent_wire_cases() {
             _ => unreachable!(),
         }
     }
+}
+
+#[tokio::test]
+async fn live_agent_bash_progress_is_opt_in_and_scoped_to_the_call() {
+    use tokio::io::AsyncWriteExt;
+
+    for (flag, interrupt, secrets_load) in [
+        (true, false, true),
+        (true, true, true),
+        (false, false, true),
+        (true, false, false),
+    ] {
+        // Without its secret list chela cannot mask the output, so it sends none early.
+        let enabled = flag && secrets_load;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let fake = dir.join("claude");
+        exec_support::write_executable(&fake, CASES);
+        std::fs::write(dir.join("scenario"), "progress").unwrap();
+        if interrupt {
+            std::fs::write(dir.join("interrupt"), "").unwrap();
+        }
+        let secrets = dir.join("session.env");
+        std::fs::write(&secrets, format!("BUILD_SENTINEL={SECRET}\n")).unwrap();
+        std::fs::create_dir_all(dir.join("config/chela")).unwrap();
+        std::fs::write(
+            dir.join("config/chela/secrets.json"),
+            if secrets_load {
+                serde_json::json!({"sources": [{"path": secrets}]}).to_string()
+            } else {
+                "{".to_string()
+            },
+        )
+        .unwrap();
+        // Output must span multiple tap snapshots. With the flag off there is no event to
+        // release the command, so let it run for three ticks instead.
+        let ticks = if enabled { 15 } else { 3 };
+        std::fs::write(
+            dir.join("ticker"),
+            format!(
+                "for ((i=0; i<{ticks}; i++)); do\n\
+                 printf 'PROGRESS %s\\n' '{SECRET}'\n\
+                 [[ -e release ]] && exit 0\n\
+                 sleep 1.2\n\
+                 done\n"
+            ),
+        )
+        .unwrap();
+        let mut cmd = chela_cmd(dir, &fake);
+        cmd.arg("--interactive").stdin(Stdio::piped());
+        if flag {
+            cmd.arg("--include-tool-progress");
+        }
+        let mut child = cmd.spawn().unwrap();
+        let mut stdin = child.stdin.take();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let (mut call, mut progress, mut result, mut end) = (None, false, false, false);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            stdin.as_mut().unwrap().write_all(b"QA\n").await.unwrap();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                assert!(!secrets_load || !line.contains(SECRET));
+                let event: Value = serde_json::from_str(&line).unwrap();
+                match event["type"].as_str().unwrap() {
+                    "tool_call" => {
+                        assert!(call.is_none() && !end);
+                        assert_eq!(event["name"], "bash");
+                        assert!(event["id"].as_str().unwrap().starts_with("agent-call"));
+                        call = Some(event["id"].clone());
+                    }
+                    "tool_progress" => {
+                        assert!(enabled && !result && !end, "{event}");
+                        assert_eq!(Some(&event["id"]), call.as_ref());
+                        let chunk = event["chunk"].as_str().unwrap();
+                        assert!(
+                            chunk.contains("PROGRESS [REDACTED:BUILD_SENTINEL]"),
+                            "{chunk}"
+                        );
+                        if !progress {
+                            if interrupt {
+                                let pid = i32::try_from(child.id().unwrap()).unwrap();
+                                assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+                            } else {
+                                std::fs::write(dir.join("release"), "").unwrap();
+                            }
+                            progress = true;
+                        }
+                    }
+                    "tool_result" => {
+                        assert!(!result && !end);
+                        assert_eq!(Some(&event["id"]), call.as_ref());
+                        assert_eq!(event["is_error"], false);
+                        // A stopped command still reports what it wrote and that it was stopped.
+                        let stopped = event["output"].as_str().unwrap().contains("Interrupted by");
+                        assert_eq!(stopped, interrupt, "{event}");
+                        assert_eq!(progress, enabled);
+                        result = true;
+                    }
+                    "turn_end" => {
+                        assert!(!end);
+                        assert_eq!(event["stop_reason"] == "interrupted", interrupt);
+                        assert!(result);
+                        assert_eq!(progress, enabled);
+                        end = true;
+                        drop(stdin.take());
+                    }
+                    _ => {}
+                }
+            }
+            assert!(end && child.wait().await.unwrap().success());
+        })
+        .await
+        .unwrap_or_else(|_| panic!("progress={enabled}, interrupt={interrupt} did not finish"));
+    }
+}
+
+#[tokio::test]
+async fn text_output_logs_no_progress_without_its_call() {
+    use tokio::io::AsyncWriteExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let fake = dir.join("claude");
+    exec_support::write_executable(&fake, CASES);
+    std::fs::write(dir.join("scenario"), "progress").unwrap();
+    std::fs::write(
+        dir.join("ticker"),
+        "for i in 1 2 3; do echo TICK; sleep 1.2; done\n",
+    )
+    .unwrap();
+    let mut child = chela_cmd(dir, &fake)
+        .env("CHELA_EVENT_LOG", "1")
+        .args(["--output-format", "text", "--interactive"])
+        .arg("--include-tool-progress")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Dropping stdin after the prompt ends the session once the turn is done.
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"QA\n").await.unwrap();
+    drop(stdin);
+    let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+        .await
+        .expect("the text session did not finish")
+        .unwrap();
+    assert!(output.status.success());
+    let logs: String = std::fs::read_dir(dir.join("chela-home/logs"))
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap_or_default())
+        .collect();
+    assert!(logs.contains("\"turn_end\""), "{logs}");
+    assert!(!logs.contains("\"tool_progress\""), "{logs}");
 }
 
 #[allow(dead_code)]

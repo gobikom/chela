@@ -1779,8 +1779,9 @@ async fn execute_bash_async(
     })
 }
 
-/// chela#386: the ordinary `tool_result` document for these two streams so far. Progress
-/// keeps ordinary redaction even when the final result is withheld. `None` if the document
+/// chela#386: the ordinary `tool_result` document for these two streams so far, through every
+/// mask that result passes in the same order: the call's, the ingest scrub, the wire display
+/// and the final write. All of them run before a chunk is cut from it. Progress keeps ordinary redaction even when the final result is withheld. `None` if the document
 /// cannot be built.
 pub(crate) fn progress_document(
     redactor: &Option<SecretRedactor>,
@@ -1809,7 +1810,15 @@ pub(crate) fn progress_document(
     };
     let rendered =
         chela_context::render_tool_output_with_limit(&output, chela_context::NO_TRUNCATION).ok()?;
-    Some(wire.redact_for_display_json(&rendered.text))
+    // The executor's second exact-value pass, over the rendered JSON spelling. Before the
+    // ingest scrub: a shape mask there can cut a known value this pass still sees whole.
+    let text = match redactor {
+        Some(r) if !r.is_empty() => r.redact(&rendered.text),
+        _ => rendered.text,
+    };
+    let text = chela_transport::scrub::credential_scrub(&text);
+    let text = chela_transport::scrub::whole_text(|| wire.redact_for_display_json(&text));
+    Some(chela_transport::scrub::final_mask(&text).into_owned())
 }
 
 /// Apply secret redaction to stdout/stderr when a redactor is present.
