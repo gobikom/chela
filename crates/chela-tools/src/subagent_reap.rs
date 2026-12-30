@@ -1229,15 +1229,18 @@ pub(crate) mod tests {
         drop(group);
     }
 
-    /// R7: a group with no owner (bash, monitor, MCP) keeps the raw group signal.
+    /// R7: a group with no owner (bash, monitor, MCP) uses the shared group signal.
     #[test]
-    fn r7_unowned_groups_unchanged() {
+    fn r7_unowned_groups_use_the_shared_signal() {
         let mut child = leader("sleep 30");
         let pid = child.id();
         let group = TrackedGroup::new(pid).expect("register");
         let pgid = pid as i32;
         assert!(kill_group_for_tests(pgid).is_empty());
-        assert_eq!(recorded_signals_for_tests(pgid), vec![libc::SIGKILL]);
+        assert_eq!(
+            recorded_signals_for_tests(pgid),
+            [libc::SIGSTOP, libc::SIGKILL]
+        );
         let status = child.wait().expect("wait");
         assert!(!status.success());
         drop(group);

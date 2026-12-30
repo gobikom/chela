@@ -266,7 +266,7 @@ async fn exit_sweep_between_spawn_and_registration_reaches_the_group() {
     }
     assert_eq!(
         at_exit,
-        [libc::SIGKILL],
+        [libc::SIGSTOP, libc::SIGKILL],
         "registration must kill the group before the sweep returns: {pid}: {at_exit:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);

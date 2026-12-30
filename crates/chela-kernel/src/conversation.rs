@@ -2247,10 +2247,8 @@ struct VerifyCommandResult {
 /// spawned with `process_group(0)`, so pgid == leader pid).
 #[cfg(unix)]
 fn signal_group(pgid: i32, sig: libc::c_int) {
-    // SAFETY: kill(2) on a group this process created; ESRCH means it is gone.
-    unsafe {
-        libc::kill(-pgid, sig);
-    }
+    // Shared group stop (chela#711): SIGTERM freezes the group before it.
+    let _ = chela_policy::process_registry::signal_group(pgid, sig);
 }
 
 /// chela#675 review: whether the group still exists (kill(2) with signal 0).

@@ -625,19 +625,132 @@ pub mod process_registry {
         live().groups.iter().any(|(group, _)| *group == pgid)
     }
 
-    /// `kill(-pgid, signal)`; false when it was not delivered (errno says why).
-    #[cfg(unix)]
-    pub fn signal(pgid: i32, signal: libc::c_int) -> bool {
-        if pgid <= 1 {
-            return false;
-        }
+    /// Test-support: record one group signal, in order.
+    fn record_signal(pgid: i32, signal: libc::c_int) {
         #[cfg(any(test, feature = "test-support"))]
         SIGNALS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((pgid, signal));
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = (pgid, signal);
+    }
+
+    /// `kill(-pgid, sig)` with the errno returned; never `kill(0)` or `kill(-1)`.
+    #[cfg(unix)]
+    fn signal_raw(pgid: i32, sig: libc::c_int) -> Result<(), i32> {
+        if pgid <= 1 {
+            return Err(libc::EINVAL);
+        }
         // SAFETY: kill(2) on a group this process created; ESRCH means it is gone.
-        unsafe { libc::kill(-pgid, signal) == 0 }
+        if unsafe { libc::kill(-pgid, sig) } == 0 {
+            Ok(())
+        } else {
+            Err(last_errno())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_errno(errno: i32) {
+        // SAFETY: libc's errno pointer is valid for this thread.
+        unsafe {
+            *libc::__errno_location() = errno;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_errno(errno: i32) {
+        // SAFETY: libc's errno pointer is valid for this thread.
+        unsafe {
+            *libc::__error() = errno;
+        }
+    }
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    fn set_errno(_errno: i32) {}
+
+    /// How long to poll for the group to stop before SIGTERM or SIGKILL.
+    const STOP_WAIT: Duration = Duration::from_millis(50);
+
+    /// Freeze before terminating so the shell cannot run ahead when its child dies.
+    /// SIGTERM needs SIGCONT to run a pending trap; SIGKILL kills stopped members directly.
+    #[cfg(unix)]
+    fn stop_then_signal(pgid: i32, sig: libc::c_int) -> Result<(), i32> {
+        use crate::group_liveness::leader_is_exiting;
+
+        // An exiting leader can orphan a stopped group and cause a SIGHUP. Avoid that
+        // on SIGTERM so its traps can run, but still freeze SIGKILL's surviving members.
+        let term = sig == libc::SIGTERM;
+        let mut frozen = false;
+        if !term || !leader_is_exiting(pgid) {
+            match signal_raw(pgid, libc::SIGSTOP) {
+                Ok(()) => {
+                    frozen = true;
+                    wait_for_stop(pgid, term);
+                }
+                Err(libc::ESRCH) if term => return Err(libc::ESRCH),
+                Err(_) => {} // Nothing was frozen; return the termination signal's result.
+            }
+        }
+        record_signal(pgid, sig);
+        let result = signal_raw(pgid, sig);
+        if frozen && (term || result.is_err()) {
+            record_signal(pgid, libc::SIGCONT);
+            let _ = signal_raw(pgid, libc::SIGCONT);
+        }
+        result
+    }
+
+    #[cfg(unix)]
+    fn wait_for_stop(pgid: i32, term: bool) {
+        record_signal(pgid, libc::SIGSTOP);
+        let deadline = Instant::now() + STOP_WAIT;
+        loop {
+            if term && crate::group_liveness::leader_is_exiting(pgid) {
+                break;
+            }
+            let stopped = crate::group_liveness::all_members_stopped(pgid);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if stopped == Some(true) || remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1).min(remaining));
+            // The member list cannot be read here: that short sleep is the whole wait.
+            if stopped.is_none() || Instant::now() >= deadline {
+                break;
+            }
+            // A child forked before its parent stopped has no pending SIGSTOP: freeze it too.
+            let _ = signal_raw(pgid, libc::SIGSTOP);
+        }
+    }
+
+    #[cfg(unix)]
+    fn signal_result(pgid: i32, sig: libc::c_int) -> Result<(), i32> {
+        if pgid <= 1 {
+            return Err(libc::EINVAL);
+        }
+        if matches!(sig, libc::SIGTERM | libc::SIGKILL) {
+            return stop_then_signal(pgid, sig);
+        }
+        record_signal(pgid, sig);
+        signal_raw(pgid, sig)
+    }
+
+    /// `kill(-pgid, signal)`; false when it was not delivered (errno says why).
+    ///
+    /// SIGTERM and SIGKILL normally freeze the whole group first (chela#711).
+    #[cfg(unix)]
+    pub fn signal(pgid: i32, signal: libc::c_int) -> bool {
+        if pgid <= 1 {
+            return false;
+        }
+        match signal_result(pgid, signal) {
+            Ok(()) => true,
+            Err(errno) => {
+                set_errno(errno);
+                false
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -650,12 +763,10 @@ pub mod process_registry {
     /// The errno of an undelivered signal.
     #[cfg(unix)]
     pub fn signal_group(pgid: i32, sig: libc::c_int) -> Result<(), i32> {
-        if signal(pgid, sig) {
-            return Ok(());
-        }
-        match last_errno() {
-            libc::EPERM if group_state(pgid) == GroupState::Gone => Err(libc::ESRCH),
-            errno => Err(errno),
+        match signal_result(pgid, sig) {
+            Ok(()) => Ok(()),
+            Err(libc::EPERM) if group_state(pgid) == GroupState::Gone => Err(libc::ESRCH),
+            Err(errno) => Err(errno),
         }
     }
 
@@ -791,6 +902,8 @@ pub mod process_registry {
         clock: &mut dyn FnMut() -> Instant,
         pause: &mut dyn FnMut(),
     ) -> Sweep {
+        // The freeze before each SIGTERM counts towards the grace.
+        let deadline = clock() + grace;
         let mut sweep = Sweep::default();
         let mut live = Vec::new();
         for &pgid in pgids {
@@ -814,7 +927,6 @@ pub mod process_registry {
                 }
             }
         }
-        let deadline = clock() + grace;
         loop {
             live.retain(|pgid| !gone(*pgid));
             if live.is_empty() || clock() >= deadline {
@@ -1032,6 +1144,214 @@ pub mod process_registry {
                 std::thread::sleep(Duration::from_millis(10));
             }
             true
+        }
+
+        /// chela#711: SIGTERM freezes the whole group, sends the signal, then resumes it.
+        #[test]
+        fn signal_term_freezes_terms_and_resumes_the_group() {
+            use std::os::unix::process::CommandExt as _;
+            let _serial = serial();
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .expect("spawn");
+            let pgid = child.id() as i32;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !signal(pgid, 0) {
+                assert!(Instant::now() < deadline, "the child never started");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(signal(pgid, libc::SIGTERM));
+            assert_eq!(
+                recorded_signals_for_tests(pgid),
+                [libc::SIGSTOP, libc::SIGTERM, libc::SIGCONT]
+            );
+            let status = child.wait().expect("reap");
+            assert!(!status.success());
+        }
+
+        #[test]
+        fn signal_kill_freezes_without_resuming_the_group() {
+            use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let pgid = child.id() as i32;
+            let result = signal_result(pgid, libc::SIGKILL);
+            if result.is_err() {
+                let _ = child.kill();
+            }
+            assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+            assert_eq!(result, Ok(()));
+            assert_eq!(
+                recorded_signals_for_tests(pgid),
+                [libc::SIGSTOP, libc::SIGKILL]
+            );
+        }
+
+        fn group_has_no_live_members_within(pgid: i32, deadline: Instant) -> bool {
+            loop {
+                if group_state(pgid) == GroupState::Gone {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        #[test]
+        fn signal_kill_never_starts_the_next_shell_statement() {
+            use std::os::unix::process::CommandExt as _;
+
+            /// Kills the round's group and removes its files, also when the round fails.
+            struct Round(std::process::Child, [std::path::PathBuf; 2]);
+            impl Drop for Round {
+                fn drop(&mut self) {
+                    if let Ok(None) = self.0.try_wait() {
+                        let _ = signal_raw(self.0.id() as i32, libc::SIGKILL);
+                        let _ = self.0.wait();
+                    }
+                    for path in &self.1 {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+            }
+
+            const ROUNDS: usize = if cfg!(target_os = "macos") { 160 } else { 40 };
+            let deadline = Instant::now() + Duration::from_secs(180);
+            let mut advanced = 0;
+            for round in 0..ROUNDS {
+                let ready = ready_path();
+                let next = ready.with_extension("next");
+                let child = std::process::Command::new("/bin/bash")
+                    .args(["-c", r#"touch "$1"; sleep 300; touch "$2""#, "bash"])
+                    .arg(&ready)
+                    .arg(&next)
+                    .process_group(0)
+                    .spawn()
+                    .unwrap();
+                let pgid = child.id() as i32;
+                let mut guard = Round(child, [ready.clone(), next.clone()]);
+                while !ready.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let started = ready.exists();
+                // Give bash time to start and wait for sleep after touch returns.
+                std::thread::sleep(Duration::from_millis(10));
+                let result = signal_result(pgid, libc::SIGKILL);
+                let reap_deadline = deadline.min(Instant::now() + Duration::from_secs(1));
+                let reaped = loop {
+                    if guard.0.try_wait().unwrap().is_some() {
+                        break true;
+                    }
+                    if Instant::now() >= reap_deadline {
+                        break false;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                let gone =
+                    group_has_no_live_members_within(pgid, Instant::now() + Duration::from_secs(1));
+                advanced += usize::from(next.exists());
+                assert!(
+                    started && reaped && gone && Instant::now() < deadline,
+                    "round {round}: started={started}, reaped={reaped}, gone={gone}"
+                );
+                assert_eq!(result, Ok(()));
+            }
+            assert_eq!(advanced, 0, "NEXT ran in {advanced}/{ROUNDS} rounds");
+        }
+
+        #[test]
+        fn signal_kill_freezes_and_kills_children_of_a_zombie_leader() {
+            let ready = ready_path();
+            let (mut child, _) = spawn_ready(r#"sleep 30 & echo $! > "$READY"; exit 0"#, &ready);
+            let pgid = child.id() as i32;
+            wait_zombie(pgid);
+            let before = group_state(pgid);
+            let result = signal_result(pgid, libc::SIGKILL);
+            if result.is_err() {
+                let _ = signal_raw(pgid, libc::SIGKILL);
+            }
+            assert!(child.wait().unwrap().success());
+            let _ = std::fs::remove_file(ready);
+            assert_eq!(before, GroupState::Live);
+            assert_eq!(result, Ok(()));
+            assert!(group_has_no_live_members_within(
+                pgid,
+                Instant::now() + Duration::from_secs(2),
+            ));
+            assert_eq!(
+                recorded_signals_for_tests(pgid),
+                [libc::SIGSTOP, libc::SIGKILL]
+            );
+        }
+
+        #[test]
+        fn signal_term_after_leader_eof_runs_descendant_trap() {
+            use std::io::Read as _;
+            use std::os::unix::process::CommandExt as _;
+            use std::process::{Command, Stdio};
+
+            const ROUNDS: usize = 20;
+            let mut missed = Vec::new();
+            for round in 0..ROUNDS {
+                let marker = std::env::temp_dir()
+                    .join(format!("chela-711-term-{}-{round}", std::process::id()));
+                let _ = std::fs::remove_file(&marker);
+                let mut leader = Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(
+                        r#"
+sh -c 'trap "echo cleaned > \"$1\"; exit 0" TERM
+       echo ready > "$1"
+       while :; do sleep 0.05; done' sh "$1" </dev/null >/dev/null 2>&1 &
+i=0
+while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
+[ -s "$1" ]
+"#,
+                    )
+                    .arg("sh")
+                    .arg(&marker)
+                    .stdout(Stdio::piped())
+                    .process_group(0)
+                    .spawn()
+                    .unwrap();
+                let pgid = leader.id() as i32;
+                let eof = leader.stdout.take().unwrap().read(&mut [0]);
+                let term = signal_group(pgid, libc::SIGTERM);
+                let deadline = Instant::now() + Duration::from_secs(1);
+                let marker_value = loop {
+                    let value = std::fs::read_to_string(&marker).unwrap_or_default();
+                    if value == "cleaned\n" || Instant::now() >= deadline {
+                        break value;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                let _ = signal_raw(pgid, libc::SIGKILL);
+                let status = leader.wait().unwrap();
+                let _ = std::fs::remove_file(&marker);
+                assert_eq!(eof.unwrap(), 0);
+                if term.is_err() || marker_value != "cleaned\n" {
+                    missed.push((
+                        round,
+                        term,
+                        status,
+                        marker_value,
+                        recorded_signals_for_tests(pgid),
+                    ));
+                }
+            }
+            assert!(
+                missed.is_empty(),
+                "{}/{ROUNDS} rounds missed TERM: {missed:?}",
+                missed.len()
+            );
         }
 
         /// chela#1062: only a SIGKILL that failed for a reason other than "gone" is reported.
@@ -1742,7 +2062,7 @@ pub mod process_registry {
                     }
                 }
             })));
-            let failures = terminate_group_for_tests(pgid, Duration::from_millis(60));
+            let failures = terminate_group_for_tests(pgid, Duration::from_millis(500));
             set_seam_for_tests(None);
             let reaped = already_reaped(pgid);
             let _ = child.wait();

@@ -1443,8 +1443,8 @@ impl Drop for McpClient {
     /// chela#1156 (Q5): SIGTERM the server's whole group, wait up to [`DROP_GRACE`], then
     /// SIGKILL what is left, so a TERM-ignoring grandchild does not outlive the client. The
     /// group unregisters when `io` drops, so the exit sweep cannot do this later. Blocks the
-    /// calling thread (it may be a runtime worker) up to 2 s while any group member
-    /// survives SIGTERM.
+    /// calling thread (it may be a runtime worker) for the 2 s grace while any member
+    /// survives SIGTERM, plus up to 50 ms of stop polling before SIGKILL.
     fn drop(&mut self) {
         #[cfg(unix)]
         {

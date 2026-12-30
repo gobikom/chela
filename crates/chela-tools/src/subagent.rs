@@ -6726,7 +6726,10 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
         );
         assert!(matches!(outcome, Wait::Exited(status) if status.code() == Some(7)));
         assert_eq!(*observed.lock().unwrap(), Some(GroupState::Gone));
-        assert_eq!(recorded_signals_for_tests(pgid), [libc::SIGKILL]);
+        assert_eq!(
+            recorded_signals_for_tests(pgid),
+            [libc::SIGSTOP, libc::SIGKILL]
+        );
     }
 
     /// A panic after reaping must not signal a group whose number can be reused.

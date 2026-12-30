@@ -1,0 +1,8 @@
+# Refs chela#711: freeze groups before SIGTERM and SIGKILL so a shell cannot start
+# the next step when its child dies. Resume after SIGTERM or a failed SIGKILL.
+# Skip freezing an exiting leader only for SIGTERM, to avoid an orphaned-group SIGHUP.
+# Production LOC from scripts/loc-count.py: chela-policy 13503 to 13689.
+# chela-tools: 28699 production LOC, one above its 28698 cap.
+[budgets]
+chela-tools = 1
+chela-policy = 186
