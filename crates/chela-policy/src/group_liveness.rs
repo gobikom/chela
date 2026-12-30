@@ -182,7 +182,6 @@ fn members_in_state(_pgid: i32, _check: MemberCheck) -> Option<bool> {
 /// unparsable `stat`, a scan past [`PROC_SCAN_MAX_ENTRIES`]) or shows no member.
 #[cfg(any(target_os = "linux", target_os = "android", test))]
 fn proc_members_in_state(root: &std::path::Path, pgid: i32, check: MemberCheck) -> Option<bool> {
-    use std::io::Read as _;
     let mut shown = false;
     for (seen, entry) in std::fs::read_dir(root).ok()?.enumerate() {
         if seen >= PROC_SCAN_MAX_ENTRIES {
@@ -198,8 +197,7 @@ fn proc_members_in_state(root: &std::path::Path, pgid: i32, check: MemberCheck) 
         }
         let dir = entry.path();
         let mut buf = [0u8; PROC_STAT_MAX_BYTES];
-        let read = std::fs::File::open(dir.join("stat")).and_then(|mut file| file.read(&mut buf));
-        let read = match read {
+        let read = match read_stat(&dir, &mut buf) {
             Ok(read) => read,
             // The process exited between the listing and the read.
             Err(e)
@@ -228,9 +226,62 @@ fn proc_members_in_state(root: &std::path::Path, pgid: i32, check: MemberCheck) 
     shown.then_some(true)
 }
 
+/// Whether the leader is in exit(), but has not yet become a zombie.
+#[cfg(target_os = "linux")]
+pub(crate) fn leader_is_exiting(pgid: i32) -> bool {
+    proc_leader_is_exiting(std::path::Path::new("/proc"), pgid)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn leader_is_exiting(pgid: i32) -> bool {
+    // Defined in the macOS SDK's sys/proc_info.h.
+    const PROC_FLAG_INEXIT: u32 = 4;
+    // SAFETY: a plain C struct; all-zero is a valid value.
+    let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as libc::c_int;
+    // SAFETY: `info` is `size` bytes long.
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pgid,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            0,
+            std::ptr::addr_of_mut!(info).cast(),
+            size,
+        )
+    };
+    got == size
+        && info.pbsi_pgid == pgid as u32
+        && info.pbsi_status != libc::SZOMB
+        && info.pbsi_flags & PROC_FLAG_INEXIT != 0
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn leader_is_exiting(_pgid: i32) -> bool {
+    false
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn proc_leader_is_exiting(root: &std::path::Path, pgid: i32) -> bool {
+    const PF_EXITING: u32 = 0x4;
+    let mut buf = [0; PROC_STAT_MAX_BYTES];
+    let Ok(read) = read_stat(&root.join(pgid.to_string()), &mut buf) else {
+        return false;
+    };
+    stat_fields(&buf[..read]).is_some_and(|(state, group, mut fields)| {
+        // After pgrp: session, tty_nr, tpgid, flags (field 9).
+        group == pgid
+            && !matches!(state, b'Z' | b'X' | b'x')
+            && fields
+                .nth(3)
+                .and_then(|flags| flags.parse::<u32>().ok())
+                .is_some_and(|flags| flags & PF_EXITING != 0)
+    })
+}
+
 #[cfg(any(target_os = "linux", target_os = "android", test))]
-fn proc_members_all_exited(root: &std::path::Path, pgid: i32) -> Option<bool> {
-    proc_members_in_state(root, pgid, MemberCheck::Exited)
+fn read_stat(dir: &std::path::Path, buf: &mut [u8]) -> io::Result<usize> {
+    use std::io::Read as _;
+    std::fs::File::open(dir.join("stat"))?.read(buf)
 }
 
 /// Whether `dir/task` lists one thread at most (read at most two entries).
@@ -241,10 +292,16 @@ fn single_task(dir: &std::path::Path) -> Option<bool> {
     Some(tasks.next().is_none())
 }
 
-/// `(state, pgrp)` from a `/proc/<pid>/stat` prefix: `pid (comm) state ppid pgrp ...`. The
-/// comm may hold spaces and `)`, so the fields start after the LAST `)`.
+/// `(state, pgrp)` from a `/proc/<pid>/stat` prefix: `pid (comm) state ppid pgrp ...`.
 #[cfg(any(target_os = "linux", target_os = "android", test))]
 fn parse_stat(stat: &[u8]) -> Option<(u8, i32)> {
+    let (state, pgrp, _) = stat_fields(stat)?;
+    Some((state, pgrp))
+}
+
+/// The comm may hold spaces and `)`, so the fields start after the LAST `)`.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn stat_fields(stat: &[u8]) -> Option<(u8, i32, std::str::SplitAsciiWhitespace<'_>)> {
     let close = stat.iter().rposition(|&b| b == b')')?;
     let rest = std::str::from_utf8(&stat[close + 1..]).ok()?;
     let mut fields = rest.split_ascii_whitespace();
@@ -253,7 +310,7 @@ fn parse_stat(stat: &[u8]) -> Option<(u8, i32)> {
     };
     let _ppid = fields.next()?;
     let pgrp = fields.next()?.parse::<i32>().ok()?;
-    Some((*state, pgrp))
+    Some((*state, pgrp, fields))
 }
 
 #[cfg(test)]
@@ -278,6 +335,25 @@ mod tests {
         for t in 0..tasks {
             std::fs::create_dir_all(dir.join("task").join((pid + t).to_string())).unwrap();
         }
+    }
+
+    fn proc_members_all_exited(root: &Path, pgid: i32) -> Option<bool> {
+        proc_members_in_state(root, pgid, MemberCheck::Exited)
+    }
+
+    #[test]
+    fn proc_leader_exit_requires_the_flag_and_a_live_leader() {
+        let root = fake_proc("leader-exit");
+        add(&root, 100, "100 (a b) c)) R 1 100 99 0 -1 4194308", 1);
+        add(&root, 101, "101 (sh) Z 1 101 99 0 -1 4", 1);
+        add(&root, 102, "102 (sh) S 1 102 99 0 4 4194304", 1);
+        add(&root, 103, "103 (sh) R 1 100 99 0 -1 4", 1);
+        std::fs::create_dir_all(root.join("104/stat")).unwrap();
+        assert!(proc_leader_is_exiting(&root, 100));
+        for pgid in 101..=105 {
+            assert!(!proc_leader_is_exiting(&root, pgid), "{pgid}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

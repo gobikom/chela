@@ -678,9 +678,17 @@ pub mod process_registry {
     /// SIGSTOP the group, SIGTERM it, then SIGCONT it (chela#711). Freezing first keeps a
     /// non-interactive shell from starting the next statement before it handles SIGTERM;
     /// while stopped, SIGTERM stays pending and is delivered on SIGCONT before any user
-    /// code runs, so a TERM trap still runs. Returns SIGTERM's result.
+    /// code runs, so a TERM trap still runs. An exiting leader can orphan the stopped group
+    /// and cause the kernel to send SIGHUP, so skip the freeze if the leader is exiting.
+    /// A leader can still start exiting between the check and SIGSTOP. Returns SIGTERM's result.
     #[cfg(unix)]
     fn stop_then_term(pgid: i32) -> Result<(), i32> {
+        use crate::group_liveness::leader_is_exiting;
+
+        if leader_is_exiting(pgid) {
+            record_signal(pgid, libc::SIGTERM);
+            return signal_raw(pgid, libc::SIGTERM);
+        }
         let stopped = signal_raw(pgid, libc::SIGSTOP);
         if stopped.is_err() {
             // kill(2) failed for the whole group, so nothing was frozen: no SIGCONT.
@@ -693,6 +701,9 @@ pub mod process_registry {
         record_signal(pgid, libc::SIGSTOP);
         let deadline = Instant::now() + STOP_WAIT;
         loop {
+            if leader_is_exiting(pgid) {
+                break;
+            }
             let stopped = crate::group_liveness::all_members_stopped(pgid);
             if stopped == Some(true) || Instant::now() >= deadline {
                 break;
@@ -729,7 +740,7 @@ pub mod process_registry {
 
     /// `kill(-pgid, signal)`; false when it was not delivered (errno says why).
     ///
-    /// SIGTERM freezes and resumes the whole group around the signal (chela#711).
+    /// SIGTERM normally freezes and resumes the whole group around the signal (chela#711).
     #[cfg(unix)]
     pub fn signal(pgid: i32, signal: libc::c_int) -> bool {
         if pgid <= 1 {
@@ -1160,6 +1171,68 @@ pub mod process_registry {
             );
             let status = child.wait().expect("reap");
             assert!(!status.success());
+        }
+
+        #[test]
+        fn signal_term_after_leader_eof_runs_descendant_trap() {
+            use std::io::Read as _;
+            use std::os::unix::process::CommandExt as _;
+            use std::process::{Command, Stdio};
+
+            const ROUNDS: usize = 20;
+            let mut missed = Vec::new();
+            for round in 0..ROUNDS {
+                let marker = std::env::temp_dir()
+                    .join(format!("chela-711-term-{}-{round}", std::process::id()));
+                let _ = std::fs::remove_file(&marker);
+                let mut leader = Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(
+                        r#"
+sh -c 'trap "echo cleaned > \"$1\"; exit 0" TERM
+       echo ready > "$1"
+       while :; do sleep 0.05; done' sh "$1" </dev/null >/dev/null 2>&1 &
+i=0
+while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
+[ -s "$1" ]
+"#,
+                    )
+                    .arg("sh")
+                    .arg(&marker)
+                    .stdout(Stdio::piped())
+                    .process_group(0)
+                    .spawn()
+                    .unwrap();
+                let pgid = leader.id() as i32;
+                let eof = leader.stdout.take().unwrap().read(&mut [0]);
+                let term = signal_group(pgid, libc::SIGTERM);
+                let deadline = Instant::now() + Duration::from_secs(1);
+                let marker_value = loop {
+                    let value = std::fs::read_to_string(&marker).unwrap_or_default();
+                    if value == "cleaned\n" || Instant::now() >= deadline {
+                        break value;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                let _ = signal_raw(pgid, libc::SIGKILL);
+                let status = leader.wait().unwrap();
+                let _ = std::fs::remove_file(&marker);
+                assert_eq!(eof.unwrap(), 0);
+                if term.is_err() || marker_value != "cleaned\n" {
+                    missed.push((
+                        round,
+                        term,
+                        status,
+                        marker_value,
+                        recorded_signals_for_tests(pgid),
+                    ));
+                }
+            }
+            assert!(
+                missed.is_empty(),
+                "{}/{ROUNDS} rounds missed TERM: {missed:?}",
+                missed.len()
+            );
         }
 
         /// chela#1062: only a SIGKILL that failed for a reason other than "gone" is reported.

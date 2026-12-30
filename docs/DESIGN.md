@@ -471,8 +471,12 @@ input, startup, the turn and finalization. Cooperative exit records `process_end
 If the process is still blocked 35 seconds after the deadline, it exits 9 with
 only a best-effort stderr diagnostic. Uninterruptible kernel waits are outside
 this bound. Before that exit, every tracked child process group (stdio MCP
-servers, bash and agent trees) is frozen with SIGSTOP, sent SIGTERM and resumed with SIGCONT
-(so no later shell step starts before the signal, while a TERM trap still runs), then gets
+servers, bash and agent trees) is normally frozen with SIGSTOP, sent SIGTERM and resumed with
+SIGCONT (so no later shell step starts before the signal, while a TERM trap still runs).
+On Linux and macOS, if the leader is already exiting but not yet a zombie, chela skips the
+freeze to avoid a kernel SIGHUP when the stopped group becomes orphaned. If chela sees the
+leader exiting during the stop wait, it sends SIGTERM and resumes the group without waiting
+further. The leader can still start exiting between the check and SIGSTOP. The group then gets
 SIGKILL after up to 2 seconds (chela#1156), so the exit can land up to about 2 seconds after
 the 35-second mark. Only tracked groups are swept: a child that left its group (`setsid`) or a
 `kill -9` of chela itself is not covered; one that lands inside a freeze (at most about 50 ms)
