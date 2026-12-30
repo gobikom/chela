@@ -64,6 +64,7 @@ impl Tui {
         let dir = std::env::temp_dir().join(format!("chela-tui-sig-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("work")).unwrap();
+        std::fs::create_dir(dir.join("user-home")).unwrap();
         let fake = dir.join("chela");
         let at = dir.display();
         std::fs::write(dir.join("batch.sh"), BATCH).unwrap();
@@ -93,7 +94,7 @@ impl Tui {
             .current_dir(dir.join("work"))
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &dir)
+            .env("HOME", dir.join("user-home"))
             .env("CHELA_HOME", dir.join("home"))
             .env("CHELA_BIN", &fake)
             .env("TERM", "xterm-256color")

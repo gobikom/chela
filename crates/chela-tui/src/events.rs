@@ -114,7 +114,7 @@ impl Live {
     }
 
     pub fn process_ended(&self) -> bool {
-        self.last_kind == "process_end"
+        self.ended
     }
 
     /// Busy goes back to what chela still does.
@@ -293,6 +293,7 @@ pub struct Live {
     /// The event `type` of the previous line, used only to link a `policy_block`
     /// that immediately follows a `session_note` in the same turn (AC-649-N).
     last_kind: String,
+    ended: bool,
     pub pending_approval: Option<PendingApproval>,
     /// chela#471: the answered card and the id of its frame, until chela acknowledges it.
     pub answered: Option<(String, PendingApproval)>,
@@ -942,6 +943,15 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
     };
     let v = plan_request(v);
     let kind = str_of(&v, "type");
+    // Still read late replies and receipts, but don't start new work for this child.
+    if live.ended
+        && matches!(
+            kind.as_str(),
+            "process_start" | "turn_start" | "task_start" | "approval_request"
+        )
+    {
+        return Vec::new();
+    }
     if matches!(kind.as_str(), "tool_call" | "tool_result") || !live.tool_group.is_open() {
         return render_event(v, kind, live, width);
     }
@@ -1406,7 +1416,7 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
             let Some((_, id, _)) = live.steers.iter().find(|(n, ..)| *n == seq) else {
                 return vec![];
             };
-            if !live.input_events {
+            if !live.input_events && !live.ended {
                 if kind == "input_received" && !live.promoted_steers.contains(id) {
                     live.promoted_steers.push_back(id.clone());
                 }
@@ -1844,6 +1854,7 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
             )]]
         }
         "process_end" => {
+            live.ended = true;
             close_marks_partial(live, &v, "total_cost_usd", live.process_counted);
             (live.task_counted, live.process_counted) = ((0.0, 0), (0.0, 0));
             live.exit_code = v["exit_code"].as_i64();
@@ -2047,10 +2058,10 @@ fn plan_request(v: Value) -> Value {
 }
 
 /// chela#471: chela did not take the answer. Its card comes back to be answered again, unless
-/// the request is closed (`unknown_request`) or another one is on screen.
+/// the request or process is closed, or another card is on screen.
 fn answer_refused(live: &mut Live, card: PendingApproval, reason: &str) -> Logical {
     let tool = crate::thai_words::field_display(&card.tool);
-    let what = if reason == "unknown_request" {
+    let what = if live.ended || reason == "unknown_request" {
         "that request is closed".to_string()
     } else if live.pending_approval.is_some() {
         format!("{reason}; another request is on screen")
@@ -2130,6 +2141,30 @@ mod tests {
             assert_eq!(asked(&live), left, "{said}");
             line(r#"{"type":"process_end","exit_code":0}"#, &mut live);
             assert_eq!(asked(&live), 0, "{said}");
+        }
+    }
+
+    #[test]
+    fn late_events_cannot_open_work_or_approval() {
+        for event in [
+            r#"{"type":"turn_start"}"#,
+            r#"{"type":"task_start","wake_source":"timer"}"#,
+            r#"{"type":"input_received","input_seq":1,"disposition":"steer_as_prompt","waiting":1}"#,
+            r#"{"type":"approval_request","id":"late"}"#,
+            r#"{"type":"plan_proposed","plan_id":"late","steps":[{"id":"a","title":"do it"}]}"#,
+            r#"{"type":"input_ack","input_id":"t2","status":"rejected","reason":"not_delivered"}"#,
+        ] {
+            let mut live = Live::default();
+            live.steers
+                .push_back((1, "t1".into(), "queued steer".into()));
+            line(r#"{"type":"approval_request","id":"answered"}"#, &mut live);
+            live.answered = Some(("t2".into(), live.pending_approval.take().unwrap()));
+            line(r#"{"type":"process_end"}"#, &mut live);
+            line(r#"{"type":"process_start"}"#, &mut live);
+            line(event, &mut live);
+            assert!(!live.busy && !live.turn_open, "{event}");
+            assert!(live.pending_approval.is_none(), "{event}");
+            assert!(live.process_ended(), "{event}");
         }
     }
 

@@ -1457,6 +1457,7 @@ fn on_closed(app: &mut App, why: String) {
 fn on_line(app: &mut App, line: &str, width: u16) {
     let started = app.live.started;
     let lines = events::apply(line, &mut app.live, width);
+    let active = !app.live.process_ended();
     app.pending.extend(lines);
     if !started && app.live.started {
         on_start(app);
@@ -1468,7 +1469,7 @@ fn on_line(app: &mut App, line: &str, width: u16) {
                 queue::InputFact::Rejected { seq, .. } if app.queue.taken_turn(*seq)
             );
             let (rows, starts_turn) = app.queue.apply_frame(fact);
-            if starts_turn {
+            if active && starts_turn {
                 app.live.input_turn_taken();
             }
             if failed_turn {
@@ -1476,14 +1477,14 @@ fn on_line(app: &mut App, line: &str, width: u16) {
             }
             app.push_rows(rows);
         } else {
-            if matches!(&fact, queue::InputFact::Taken { kind, .. } if kind == "turn") {
+            if active && matches!(&fact, queue::InputFact::Taken { kind, .. } if kind == "turn") {
                 app.live.busy = true;
             }
             let rows = app.queue.apply(fact);
             app.push_rows(rows);
         }
     }
-    if app.wire.is_some() && app.live.input_events && !app.closed && !app.live.process_ended() {
+    if active && app.wire.is_some() && app.live.input_events && !app.closed {
         app.live.settle();
         app.live.busy |= app.queue.frames_busy();
     }
@@ -1523,7 +1524,7 @@ fn on_start(app: &mut App) {
 /// texts stay listed as early lines until chela starts).
 fn settle_legacy(app: &mut App) {
     let n = app.queue.forget_sent();
-    if n > 0 && app.wire.is_none() {
+    if n > 0 && app.wire.is_none() && !app.live.process_ended() {
         app.live.busy = true; // chela#471: a framed line set it when sent, and `/stop` does not
     }
     let rows = app.deferred.drain(..).map(|(_, row)| row).collect();
@@ -2201,7 +2202,9 @@ fn send_line(app: &mut App, stdin: Option<&mut dyn Write>, line: &str) -> bool {
 
 fn send_input(app: &mut App, stdin: Option<&mut dyn Write>, line: &str, typed: bool) -> bool {
     let why = match stdin {
-        Some(_) if app.closed => "chela is not running; prompt not sent".to_string(),
+        Some(_) if app.closed || app.live.process_ended() => {
+            "chela is not running; prompt not sent".to_string()
+        }
         // `chela --interactive` reads ONE prompt per line: newlines are flattened.
         // Multi-line prompts need the framed input of `--answer-approvals`.
         // #1076 M2: one buffer, newline included, so a failed write never leaves a
@@ -13658,6 +13661,55 @@ mod wire_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn daily_process_end_stays_idle_with_queued_work() {
+        let (mut app, mut out) = wired();
+        queue_start(&mut app);
+        type_line(&mut app, "queued", &mut out);
+        assert!(app.queue.frames_busy());
+        assert!(app.live.busy);
+
+        feed(&mut app, json!({"type": "process_end"}));
+        assert!(!app.live.busy);
+        feed(
+            &mut app,
+            json!({"type": "command_reply", "command": "status", "lines": ["late"]}),
+        );
+        assert!(text(&app).contains("late"));
+        assert!(app.queue.frames_busy());
+        assert!(!app.live.busy, "queued work must not revive an ended child");
+        assert!(app.live.process_ended());
+        let sent = out.len();
+        type_line(&mut app, "draft after end", &mut out);
+        assert_eq!(out.len(), sent);
+        assert!(!app.live.busy);
+
+        unwire(&mut app, &Mode::Live(vec![]), "test restart");
+        assert!(!app.live.process_ended());
+        feed(&mut app, json!({"type": "process_start"}));
+        feed(&mut app, json!({"type": "turn_start"}));
+        assert!(app.live.busy, "the replacement child can work");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daily_late_input_receipts_do_not_restart_work() {
+        for framed in [false, true] {
+            let (mut app, mut out) = wired();
+            queue_start(&mut app);
+            if !framed {
+                app.wire = None;
+            }
+            type_line(&mut app, "queued", &mut out);
+            feed(&mut app, received(1, 1));
+            feed(&mut app, json!({"type": "process_end"}));
+            feed(&mut app, taken(1, "turn", 0));
+            assert!(!app.live.busy, "framed: {framed}");
+            assert!(text(&app).contains("queued"), "the receipt still counts");
+        }
+    }
+
     #[test]
     fn daily_child_exit_closes_an_unanswered_approval() {
         let _g = events::display_test_lock();
@@ -15528,7 +15580,7 @@ mod wire_tests {
     }
 
     #[test]
-    fn first_start_keeps_a_sent_prompt_but_restart_resets_busy_and_the_open_turn() {
+    fn first_start_keeps_a_sent_prompt_but_a_second_start_resets_busy_and_the_open_turn() {
         for took_leftovers in [false, true] {
             let (mut app, mut out) = starting();
             type_line(&mut app, "early prompt", &mut out);
@@ -15545,9 +15597,8 @@ mod wire_tests {
             } else {
                 feed(&mut app, steer_prompt(2));
             }
-            feed(&mut app, json!({"type": "process_end"}));
             feed(&mut app, json!({"type": "process_start"}));
-            assert!(!app.live.busy, "the new child has no work yet");
+            assert!(!app.live.busy, "no work after the second start");
             feed(&mut app, rejected("t1", "queue_full"));
             assert!(!app.live.busy, "settling finds no old open turn or steer");
             type_line(&mut app, "/steer new work", &mut out);
