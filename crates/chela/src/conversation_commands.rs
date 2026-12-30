@@ -101,8 +101,8 @@ pub(crate) fn run_file_command<C: ApiClient, T: ToolExecutor + SkillPreparer>(
             }
             let mut text = format!("Turn {}", report.turn);
             for (path, result) in report.files {
-                use std::fmt::Write as _;
-                let _ = write!(text, "\n  {path:?}: {result}");
+                let label = chela_tools::turn_files::quote_path(&path);
+                text += &format!("\n  {label}: {result}");
                 files.push(TurnFileResult {
                     path: redactor.one_line_safe(&path),
                     result,

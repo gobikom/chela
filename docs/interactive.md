@@ -42,9 +42,11 @@ Use double quotes for a path with spaces, for example `/undo 4 "notes for review
 These commands run between turns. Files that no longer match the recorded state are
 left alone, and one conflict does not stop the other files. Undo a later turn's change
 to the same file first. Undo does not remove the directories created by a write.
+A failed turn shares its number with the next prompt, and `/changes` lists both under that number.
 
 Only `write_file` and `edit_file` in the work folder are recorded, not shell or monitor
-commands, MCP tools, subprocess agents, outside trusted paths, or network effects.
+commands, MCP tools, outside trusted paths, or network effects. Files written by agents
+(the `agent` tool) are not covered.
 Files over 8 MiB are not undoable, and older snapshots are dropped to keep file contents
 within 64 MiB. Nothing is saved across restarts. Do not edit the same files concurrently
 with undo or redo: the filesystem does not provide an atomic compare-and-write or

@@ -14,7 +14,7 @@ use crate::file_ops::ConfinementContext;
 
 const FILE_LIMIT: usize = 8 * 1024 * 1024;
 const TOTAL_LIMIT: usize = 64 * 1024 * 1024;
-const COVERAGE: &str = "Only write_file and edit_file in the work folder are covered. Commands (bash, monitors, MCP), subprocess agents, trusted paths outside it, oversized files, and network effects are not covered. History is not saved on resume.";
+const COVERAGE: &str = "Only write_file and edit_file in the work folder are covered. Files written by agents (the agent tool) are not covered. Commands (bash, monitors, MCP), trusted paths outside the work folder, oversized files, and network effects are not covered. History is not saved on resume.";
 
 static SESSION: OnceLock<Session> = OnceLock::new();
 
@@ -75,6 +75,7 @@ struct Turn {
 
 struct Change {
     created: bool,
+    after: Option<Stamp>,
     snapshot: Option<Snapshot>,
     unavailable: &'static str,
     undone: bool,
@@ -83,7 +84,6 @@ struct Change {
 #[derive(Clone)]
 struct Snapshot {
     before: Option<Arc<Image>>,
-    after: Stamp,
     redo: Option<Arc<Image>>,
 }
 
@@ -272,18 +272,29 @@ impl PathLock<'_> {
             return write(file).1;
         };
         let active = history.active;
-        let existing = active.and_then(|n| history.turns.get(&n));
-        let capture =
-            active.is_some() && !existing.is_some_and(|t| t.evicted || t.files.contains_key(path));
+        let turn = active.and_then(|n| history.turns.get(&n));
+        let evicted = turn.is_some_and(|t| t.evicted);
+        let existing = turn
+            .and_then(|t| t.files.get(path))
+            .map(|c| (c.undone, c.after.clone()));
         drop(history);
 
         let created = original.is_none();
+        let too_large = original.is_some_and(|b| b.len() > FILE_LIMIT);
         let old_mode = active
             .and_then(|_| file.metadata().ok())
             .filter(std::fs::Metadata::is_file)
             .map(|m| mode(&m));
+        let found = original
+            .filter(|_| !too_large)
+            .zip(old_mode)
+            .map(|(bytes, mode)| Stamp::new(bytes, mode));
+        // Only consecutive native writes share a baseline. An unknown state is not a match.
+        let continuous = existing
+            .as_ref()
+            .is_some_and(|(undone, after)| !undone && found.is_some() && found == *after);
         let before = match (original, old_mode) {
-            (Some(bytes), Some(mode)) if capture && bytes.len() <= FILE_LIMIT => Some(Image {
+            (Some(bytes), Some(mode)) if !continuous && !evicted && !too_large => Some(Image {
                 bytes: bytes.into(),
                 mode,
             }),
@@ -312,21 +323,20 @@ impl PathLock<'_> {
                 Err(_) => (None, "could not record file"),
             }
         };
-        let same = original.zip(after.as_ref()).is_some_and(|(old, stamp)| {
-            old.len() == stamp.len && old_mode.is_some_and(|m| Stamp::new(old, m) == *stamp)
-        });
+        let same = found.is_some() && found == after;
         if let Ok(mut history) = session.history.lock() {
             if result.is_ok() {
                 history.reread.remove(path);
             }
             history.end_redo(path);
-            if let Some(number) = active.filter(|_| !same) {
+            if let Some(number) = active.filter(|_| !same || (!continuous && existing.is_some())) {
                 history.store(
                     number,
                     path,
+                    continuous,
                     created,
                     before,
-                    original.is_some_and(|b| b.len() > FILE_LIMIT),
+                    too_large,
                     after,
                     unavailable,
                 );
@@ -354,6 +364,7 @@ impl History {
         &mut self,
         number: u32,
         path: &Path,
+        continuous: bool,
         created: bool,
         before: Option<Image>,
         too_large: bool,
@@ -361,41 +372,41 @@ impl History {
         unavailable: &'static str,
     ) {
         let turn = self.turns.entry(number).or_default();
-        let change = turn.files.entry(path.to_path_buf()).or_insert_with(|| {
+        if continuous {
+            let change = turn.files.get_mut(path).unwrap();
+            if after.is_none() && change.snapshot.is_some() {
+                self.held -= change.release(unavailable);
+            }
+            change.after = after;
+        } else {
+            if let Some(mut old) = turn.files.remove(path) {
+                self.held -= old.release(unavailable);
+            }
             let snapshot = if !turn.evicted && (created || before.is_some()) && after.is_some() {
-                if let Some(image) = &before {
-                    self.held += image.bytes.len();
-                }
-                Some(before)
+                self.held += before.as_ref().map_or(0, |image| image.bytes.len());
+                Some(Snapshot {
+                    before: before.map(Arc::new),
+                    redo: None,
+                })
             } else {
                 None
             };
-            Change {
-                created,
-                snapshot: snapshot.map(|before| Snapshot {
-                    before: before.map(Arc::new),
-                    after: after.as_ref().unwrap().clone(),
-                    redo: None,
-                }),
-                unavailable: if turn.evicted {
-                    "no longer undoable (memory limit)"
-                } else if too_large {
-                    "too large to undo"
-                } else {
-                    unavailable
+            turn.files.insert(
+                path.to_path_buf(),
+                Change {
+                    created,
+                    after,
+                    snapshot,
+                    unavailable: if turn.evicted {
+                        "no longer undoable (memory limit)"
+                    } else if too_large {
+                        "too large to undo"
+                    } else {
+                        unavailable
+                    },
+                    undone: false,
                 },
-                undone: false,
-            }
-        });
-        if let Some(stamp) = after {
-            if let Some(snapshot) = &mut change.snapshot {
-                snapshot.after = stamp;
-            }
-        } else if change.snapshot.is_some() {
-            self.held -= change.release(unavailable);
-        }
-        if unavailable == "too large to undo" && !turn.evicted {
-            change.unavailable = unavailable;
+            );
         }
         self.trim(TOTAL_LIMIT, None);
     }
@@ -405,6 +416,24 @@ impl History {
 pub struct Replay {
     pub turn: u32,
     pub files: Vec<(String, String)>,
+}
+
+/// Quote a path for a terminal reply without escaping printable Unicode.
+pub fn quote_path(path: &str) -> String {
+    let mut quoted = String::with_capacity(path.len() + 2);
+    quoted.push('"');
+    for ch in path.chars() {
+        match ch {
+            '"' | '\\' => {
+                quoted.push('\\');
+                quoted.push(ch);
+            }
+            ch if ch.is_control() => quoted.extend(ch.escape_debug()),
+            _ => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 pub fn changes() -> String {
@@ -418,7 +447,8 @@ pub fn changes() -> String {
             };
             lines.push(format!("Turn {n}{suffix}"));
             for (path, change) in &turn.files {
-                lines.push(format!("  {:?}: {}", path, change.status()));
+                let path = quote_path(&path.to_string_lossy());
+                lines.push(format!("  {path}: {}", change.status()));
             }
         }
     }
@@ -458,9 +488,9 @@ impl Session {
         for path in paths {
             let result = match history.snapshot(number, &path, redo) {
                 Err(reason) => reason,
-                Ok(mut snapshot) => {
+                Ok((mut snapshot, after)) => {
                     drop(history);
-                    let applied = apply(&self.ctx, &path, &mut snapshot, redo);
+                    let applied = apply(&self.ctx, &path, &mut snapshot, &after, redo);
                     history = self
                         .history
                         .lock()
@@ -533,7 +563,10 @@ impl History {
             for path in paths {
                 let key = Path::new(path);
                 let Some((known, _)) = turn.files.get_key_value(key) else {
-                    return Err(format!("Unknown path {path:?} in turn {number}"));
+                    return Err(format!(
+                        "Unknown path {} in turn {number}",
+                        quote_path(path)
+                    ));
                 };
                 if !selected.contains(known) {
                     selected.push(known.clone());
@@ -544,7 +577,7 @@ impl History {
         Ok((number, paths))
     }
 
-    fn snapshot(&self, number: u32, path: &Path, redo: bool) -> Result<Snapshot, String> {
+    fn snapshot(&self, number: u32, path: &Path, redo: bool) -> Result<(Snapshot, Stamp), String> {
         let change = &self.turns[&number].files[path];
         let snapshot = change
             .snapshot
@@ -569,7 +602,7 @@ impl History {
             };
             return Err(format!("conflict: changed again in turn {n}{advice}"));
         }
-        Ok(snapshot.clone())
+        Ok((snapshot.clone(), change.after.clone().unwrap()))
     }
 }
 
@@ -577,15 +610,12 @@ fn apply(
     ctx: &ConfinementContext,
     path: &Path,
     snapshot: &mut Snapshot,
+    after: &Stamp,
     redo: bool,
 ) -> Result<usize, &'static str> {
     let before = snapshot.before.as_deref();
     let expected = if redo { before.map(Image::stamp) } else { None };
-    let expected = if redo {
-        expected.as_ref()
-    } else {
-        Some(&snapshot.after)
-    };
+    let expected = if redo { expected.as_ref() } else { Some(after) };
     let replacement = if redo {
         snapshot.redo.as_deref()
     } else {
@@ -742,6 +772,7 @@ mod tests {
                 turn,
                 Path::new(name),
                 false,
+                false,
                 Some(Image {
                     bytes: Box::from(*b"bb"),
                     mode,
@@ -780,6 +811,84 @@ mod tests {
         });
         assert!(matches!(result, Err("path was replaced or is linked")));
         assert_eq!(crate::user_read_gate::written(&path), Some(written));
+    }
+
+    #[test]
+    fn quotes_paths_without_escaping_thai_marks() {
+        assert_eq!(quote_path("บันทึก\"\\\n\u{1b}"), r#""บันทึก\"\\\n\u{1b}""#);
+    }
+
+    fn interrupted_writes(ctx: &ConfinementContext) {
+        let path = |name| ctx.root.join(name);
+        let write = |name, content| write_file_with_ctx(name, content, ctx).unwrap();
+        let replay_path = |redo, turn, name: &str| {
+            replay(redo, Some(turn), &[name.into()])
+                .unwrap()
+                .files
+                .remove(0)
+                .1
+        };
+        let held = || SESSION.get().unwrap().history.lock().unwrap().held;
+
+        for name in ["retry", "same-turn", "deleted", "undone", "oversized"] {
+            fs::write(path(name), "A").unwrap();
+        }
+        let initial = held();
+        start_turn(1);
+        write("retry", "B");
+        end_turn();
+        fs::write(path("retry"), "human C").unwrap();
+        start_turn(1);
+        write("retry", "D");
+        end_turn();
+        assert_eq!(held(), initial + b"human C".len());
+        assert_eq!(replay_path(false, 1, "retry"), "undone");
+        assert_eq!(fs::read(path("retry")).unwrap(), b"human C");
+        assert_eq!(replay_path(true, 1, "retry"), "redone");
+        assert_eq!(fs::read(path("retry")).unwrap(), b"D");
+
+        let initial = held();
+        start_turn(1);
+        write("same-turn", "B");
+        let old_mode = mode(&fs::metadata(path("same-turn")).unwrap());
+        let other_mode = old_mode ^ 0o100;
+        fs::set_permissions(path("same-turn"), fs::Permissions::from_mode(other_mode)).unwrap();
+        write("same-turn", "D");
+        write("deleted", "B");
+        fs::remove_file(path("deleted")).unwrap();
+        write("deleted", "D");
+        write("oversized", "B");
+        File::options()
+            .write(true)
+            .open(path("oversized"))
+            .unwrap()
+            .set_len(FILE_LIMIT as u64 + 1)
+            .unwrap();
+        write("oversized", "D");
+        write("undone", "first attempt");
+        end_turn();
+        assert_eq!(held(), initial + 2);
+        assert_eq!(replay_path(false, 1, "same-turn"), "undone");
+        assert_eq!(fs::read(path("same-turn")).unwrap(), b"B");
+        assert_eq!(mode(&fs::metadata(path("same-turn")).unwrap()), other_mode);
+        assert_eq!(replay_path(false, 1, "deleted"), "undone");
+        assert!(!path("deleted").exists());
+        assert_eq!(replay_path(true, 1, "deleted"), "redone");
+        assert_eq!(fs::read(path("deleted")).unwrap(), b"D");
+        assert_eq!(
+            replay_path(false, 1, "oversized"),
+            "not covered: too large to undo"
+        );
+        assert_eq!(fs::read(path("oversized")).unwrap(), b"D");
+
+        assert_eq!(replay_path(false, 1, "undone"), "undone");
+        let before_redo = held();
+        start_turn(1);
+        write("undone", "second attempt");
+        end_turn();
+        assert_eq!(held(), before_redo - b"first attempt".len());
+        assert_eq!(replay_path(false, 1, "undone"), "undone");
+        assert_eq!(fs::read(path("undone")).unwrap(), b"A");
     }
 
     #[test]
@@ -877,6 +986,7 @@ mod tests {
         // Keep the later scenarios on the same input as before.
         write("editable", "four");
 
+        interrupted_writes(&ctx);
         start_turn(3);
         for name in ["a", "b", "c", "gone", "link"] {
             write(name, "native");
