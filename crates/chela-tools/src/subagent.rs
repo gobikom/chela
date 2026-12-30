@@ -2430,6 +2430,24 @@ impl SubagentContext {
                 .as_ref()
                 .and_then(|event| event.as_ref().ok())
                 .and_then(|(reason, _)| *reason);
+            let stderr_tail = tail_of(&stderr_path);
+            let fatal_text = events
+                .as_ref()
+                .and_then(|event| event.as_ref().ok())
+                .and_then(|(_, message)| message.as_deref());
+            let refusal = hooks_refusal(&stderr_tail, fatal_text).filter(|_| exited);
+            if let Some((reason, message)) = refusal {
+                finish("error");
+                return ran_out(
+                    Err(ToolError::new(message.to_string())),
+                    WorkerStatus::Error,
+                    reason.to_owned(),
+                    exit_code,
+                    message.to_string(),
+                    None,
+                    false,
+                );
+            }
             if let Some(stop) = child_exit_stop(result_reason, events.as_ref(), exited) {
                 finish("error");
                 let reason = stop.to_string();
@@ -2498,7 +2516,7 @@ impl SubagentContext {
                     .filter(|s| !s.trim().is_empty())
                     .or_else(|| fatal.clone().ok().flatten())
                     .unwrap_or_default();
-                let diagnostic = exit_detail(&tail_of(&stderr_path), fatal);
+                let diagnostic = exit_detail(&stderr_tail, fatal);
                 let typed_reason = result_reason
                     .filter(|r| !r.is_empty())
                     .map(str::to_owned)
@@ -3271,6 +3289,23 @@ fn read_cut_line(path: &Path, len: u64, window: &[u8]) -> std::io::Result<(Vec<u
     }
     line.extend_from_slice(window);
     Ok((line, complete || pos == 0))
+}
+
+/// chela#712: a child's hooks refusal reaches the model in its plain words, not repeated
+/// inside the stderr/fatal diagnostic. Returns `(exit_reason, message)`.
+fn hooks_refusal(tail: &str, fatal: Option<&str>) -> Option<(&'static str, &'static str)> {
+    use chela_kernel::capability::{HOOKS_CHANGED, HOOKS_FINGERPRINT_MISSING, HOOKS_UNSUPPORTED};
+    let fatal = fatal.unwrap_or("");
+    let said = |needle: &str| tail.contains(needle) || fatal.contains(needle);
+    if said(HOOKS_CHANGED) {
+        Some(("hooks_changed", HOOKS_CHANGED))
+    } else if said(HOOKS_FINGERPRINT_MISSING) {
+        Some(("hooks_fingerprint_missing", HOOKS_FINGERPRINT_MISSING))
+    } else if said("unrecognised argument: --hooks-fingerprint") {
+        Some(("hooks_unsupported", HOOKS_UNSUPPORTED))
+    } else {
+        None
+    }
 }
 
 /// Detail after a non-zero child exit. `Ok(Some)` keeps today's wording; `Err` is
@@ -5768,6 +5803,28 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
         );
         assert_eq!(exit_detail("", Ok(Some("msg".to_string()))), "msg");
         assert_eq!(exit_detail("tail", Ok(None)), "tail");
+    }
+
+    #[test]
+    fn t712_hooks_refusal_returns_the_plain_message() {
+        use chela_kernel::capability::{
+            HOOKS_CHANGED, HOOKS_FINGERPRINT_MISSING, HOOKS_UNSUPPORTED,
+        };
+        assert_eq!(
+            hooks_refusal("", Some(HOOKS_CHANGED)),
+            Some(("hooks_changed", HOOKS_CHANGED))
+        );
+        assert_eq!(
+            hooks_refusal("", Some(HOOKS_FINGERPRINT_MISSING)),
+            Some(("hooks_fingerprint_missing", HOOKS_FINGERPRINT_MISSING))
+        );
+        assert_eq!(
+            hooks_refusal("unrecognised argument: --hooks-fingerprint", None),
+            Some(("hooks_unsupported", HOOKS_UNSUPPORTED))
+        );
+        assert_eq!(hooks_refusal("some other failure", None), None);
+        // Naming the flag is not a refusal.
+        assert_eq!(hooks_refusal("see --hooks-fingerprint", None), None);
     }
 
     /// A fake child that writes its events log the way the real one does: from the

@@ -1048,9 +1048,12 @@ resume(session_id) -> session                           # reattach from SQLite s
     and chela's own active default `workspace-write` sandbox, the set instead respects the
     tiers and `--profile` for command tools. The child can then run allowed commands without
     asking. It cannot spawn further children, and git-safety, the credential-command rule and
-    the parent's sandbox hold in it. Hooks hold only while `config.json` is unchanged: a child
-    reads them when it starts, and the session keeps those it started with, so a hook removed
-    during the session does not bind a later child (`--sandbox workspace-write` keeps commands
+    the parent's sandbox hold in it. Hooks hold in a sub-agent only when they match the
+    session that started it: the session passes a fingerprint of its hooks (sha256 of the
+    canonical `hooks` value, key order ignored, no hooks equal to an empty section), and a
+    sub-agent whose own hooks differ refuses to start before any model call or tool. A hook
+    added, removed or edited in `config.json` during the session therefore refuses later
+    sub-agents; restart chela to use the new hooks (`--sandbox workspace-write` keeps commands
     from writing chela's config, as long as chela's home is outside the workspace and
     `--allow-tmux` is not used).
     The default tier only adds an Ask: when credentials are on disk and no

@@ -3,7 +3,12 @@
 Configure hooks in the `hooks` object of the chela config. `PreToolUse` and
 `PostToolUse` take a `tool` name (or `*`), optional `match` regex, a `command`
 array, optional `timeout_secs` (default 5, bounded to 30) and optional
-`fail_mode` (`closed` or `open`). Tool hooks receive `CHELA_TOOL` and
+`fail_mode` (`closed` or `open`). A sub-agent must have the same hooks as the
+session that started it: the session passes a fingerprint of its canonical
+`hooks` value, and a sub-agent whose `config.json` hooks differ (added, removed
+or edited during the session) refuses to start before any model call or tool;
+restart chela to use the new hooks. A plain `chela -p` run has no such
+fingerprint. Tool hooks receive `CHELA_TOOL` and
 `CHELA_EVENT`; `PreToolUse` receives the tool input on stdin and can deny on
 nonzero exit, while `PostToolUse` receives `{input, output, is_error}` and is
 advisory. No hook (tool or compaction) inherits provider API keys: the shared
