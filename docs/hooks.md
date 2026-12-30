@@ -22,8 +22,14 @@ process that left the group. If the hook exits on its own, chela keeps its exit
 code and the output it has read, waits up to 100 ms more for output, and leaves
 any background child alone. Chela's exit sweep stops running hook groups; a
 hook requested after the sweep starts still runs with its own time limit, but
-is not part of that sweep. The first Ctrl-C in the plain chat is passed on to a running
-hook. A hook runs in its own process group, so it cannot read answers from the terminal
+is not part of that sweep. Plain chat Ctrl-C, a framed interrupt, and the first
+terminal signal in a framed session send SIGINT to a running hook. On a plain
+chat's forced exit, the sweep can send SIGTERM instead. If the hook is still
+running after a 100 ms grace, chela starts the same group kill as on timeout.
+If the hook exits sooner, chela still drains output for up to 100 ms
+and kills any children left in the group. An interrupted PreToolUse hook cannot
+approve the tool, even if it exits zero or is configured to fail open. A hook runs
+in its own process group, so it cannot read answers from the terminal
 (`/dev/tty`): it would stop there until its time limit.
 
 `PreCompact` hooks use `matcher: "manual" | "auto"` instead of `tool`/`match`;

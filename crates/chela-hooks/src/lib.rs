@@ -780,6 +780,9 @@ use unix_hook::run_hook_child;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix_hook {
     use super::*;
+    use std::time::Instant;
+
+    const INTERRUPT_GRACE: Duration = Duration::from_millis(100);
 
     /// A sweep can retain this owner after unregistration. The owner marks itself
     /// finished before reaping so a stale snapshot cannot signal a reused ID.
@@ -792,6 +795,7 @@ mod unix_hook {
     struct HookGroupState {
         finished: bool,
         swept: bool,
+        interrupt_deadline: Option<Instant>,
     }
 
     impl HookGroup {
@@ -807,6 +811,9 @@ mod unix_hook {
                 return Err(libc::ESRCH);
             }
             state.swept = true;
+            if sig == libc::SIGTERM && state.interrupt_deadline.is_none() {
+                state.interrupt_deadline = Some(Instant::now() + INTERRUPT_GRACE);
+            }
             chela_policy::process_registry::signal_group_with_budget(self.pgid, sig, budget)
         }
     }
@@ -828,7 +835,9 @@ mod unix_hook {
         }
 
         fn interrupt_hook(&self) {
-            if !self.state().finished {
+            let mut state = self.state();
+            if !state.finished && state.interrupt_deadline.is_none() {
+                state.interrupt_deadline = Some(Instant::now() + INTERRUPT_GRACE);
                 chela_policy::process_registry::signal(self.pgid, libc::SIGINT);
             }
         }
@@ -868,7 +877,6 @@ mod unix_hook {
         };
         use std::os::unix::process::CommandExt;
         use std::sync::Arc;
-        use std::time::Instant;
 
         const TICK: Duration = Duration::from_millis(10);
         const DRAIN: Duration = Duration::from_millis(100);
@@ -917,7 +925,16 @@ mod unix_hook {
                     stdin = None;
                     until = Instant::now() + DRAIN;
                 }
-                if Instant::now() >= until {
+                let now = Instant::now();
+                if !exited
+                    && owner
+                        .state()
+                        .interrupt_deadline
+                        .is_some_and(|end| now >= end)
+                {
+                    return Err("hook interrupted".into());
+                }
+                if now >= until {
                     return if exited {
                         Ok(())
                     } else {
@@ -950,8 +967,8 @@ mod unix_hook {
         // Kill before closing pipes so SIGPIPE cannot let the leader exit first.
         // A sweep snapshot sees `finished` under this lock even after the reap.
         let mut state = owner.state();
-        let swept = state.swept;
-        if done.is_err() || swept {
+        let refused = state.swept || state.interrupt_deadline.is_some();
+        if done.is_err() || refused {
             let _ = signal_group(owner.pgid, libc::SIGKILL);
             let _ = child.kill();
         }
@@ -968,7 +985,7 @@ mod unix_hook {
             }
         } else {
             let status = child.wait().map_err(|e| format!("wait failed: {e}"))?;
-            if !swept {
+            if !refused {
                 return Ok(HookRun {
                     code: status.code().unwrap_or(1),
                     stdout: String::from_utf8_lossy(&out).into_owned(),
@@ -976,7 +993,7 @@ mod unix_hook {
                 });
             }
         }
-        if swept {
+        if refused {
             // An exit trap can return zero; that is not approval, even in fail-open mode.
             Ok(HookRun {
                 code: 1,
