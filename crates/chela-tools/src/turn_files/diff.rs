@@ -313,12 +313,20 @@ fn edits(a: &Lines<'_>, b: &Lines<'_>) -> Vec<Edit> {
     edits
 }
 
+const SOME_MASKED: &str = ", some lines changed only in masked values";
+
 fn append_masked_note(
     header: &mut String,
     (a, b): (&Lines<'_>, &Lines<'_>),
     (old, new): (&str, &str),
     edits: &[Edit],
 ) {
+    let shifted = edits.iter().any(|e| e.old.len() != e.new.len());
+    let displayed = || {
+        [a.text, b.text]
+            .into_iter()
+            .flat_map(|s| s.split_inclusive('\n'))
+    };
     let breaks = |s: &str| s.bytes().filter(|&c| c == b'\n').count();
     let aligned = |raw, shown: &Lines<'_>| {
         breaks(raw)
@@ -326,7 +334,8 @@ fn append_masked_note(
     };
     // When a mask consumes a line break, only compare a matched head or tail if
     // the rest of each image is byte-identical to its display and has no masks.
-    // A difference in that matched region proves a hidden change, not a count.
+    // With a shift, a differing block only proves a change if it isolates one
+    // displayed row and that row occurs once per image. Never count raw lines here.
     if !aligned(old, a) || !aligned(new, b) {
         fn differs(a: Option<&str>, b: Option<&str>) -> bool {
             a.zip(b).is_some_and(|(a, b)| a != b)
@@ -341,28 +350,62 @@ fn append_masked_note(
             raw.strip_prefix(rest)
                 .filter(|_| !rest.contains("[REDACTED:"))
         }
+        let certain = |rows: Range<usize>| {
+            !shifted
+                || rows.len() == 1
+                    && displayed()
+                        .filter(|&line| line == a.at(rows.start))
+                        .take(3)
+                        .count()
+                        == 2
+        };
         if edits.first().is_some_and(|e| {
-            e.old.start != 0 && differs(head(old, a, e.old.start), head(new, b, e.new.start))
+            e.old.start != 0
+                && differs(head(old, a, e.old.start), head(new, b, e.new.start))
+                && certain(0..e.old.start)
         }) || edits.last().is_some_and(|e| {
-            e.old.end < a.len() && differs(tail(old, a, e.old.end), tail(new, b, e.new.end))
+            e.old.end < a.len()
+                && differs(tail(old, a, e.old.end), tail(new, b, e.new.end))
+                && certain(e.old.end..a.len())
         }) {
-            header.push_str(", some lines changed only in masked values");
+            header.push_str(SOME_MASKED);
         }
         return;
     }
     let (mut old_lines, mut new_lines) = (old.split_inclusive('\n'), new.split_inclusive('\n'));
     let (mut x, mut count) = (0, 0);
+    // A shifted match is only certain if its display is unique in both images.
+    // Track only rows from differing pairs, never the whole display.
+    let mut candidates = HashMap::new();
     for (i, j, next_x, next_y) in edits
         .iter()
         .map(|e| (e.old.start, e.new.start, e.old.end, e.new.end))
         .chain(std::iter::once((a.len(), b.len(), a.len(), b.len())))
     {
-        count += (x..i)
-            .filter(|_| old_lines.next() != new_lines.next())
-            .count();
+        for row in (x..i).filter(|_| old_lines.next() != new_lines.next()) {
+            count += 1;
+            if shifted {
+                candidates.entry(a.at(row)).or_insert(0u8);
+            }
+        }
         old_lines.by_ref().take(next_x - i).for_each(drop);
         new_lines.by_ref().take(next_y - j).for_each(drop);
         x = next_x;
+    }
+    if !candidates.is_empty() {
+        // Every candidate was matched, so a total of two means once in each image.
+        for line in displayed() {
+            if let Some(n) = candidates.get_mut(line) {
+                *n = (*n + 1).min(3);
+            }
+        }
+        let certain = candidates.values().filter(|&&n| n == 2).count();
+        if certain != count {
+            if certain != 0 {
+                header.push_str(SOME_MASKED);
+            }
+            return;
+        }
     }
     match count {
         0 => (),
@@ -826,6 +869,200 @@ mod tests {
         let old = format!("{a}\nbefore\n");
         let new = format!("{a}\nafter\n");
         assert!(f.diff(Some(&old), &new).contains("edited +1 -1\n"));
+    }
+
+    #[test]
+    fn shifted_duplicate_masks_do_not_count_a_false_pair_on_delete() {
+        let f = MaskedFixture::new();
+        let old = format!(
+            "top\nmask={}\nmask={}\nbottom\n",
+            MaskedFixture::OLD,
+            MaskedFixture::NEW
+        );
+        let new = format!("top\nmask={}\nbottom\n", MaskedFixture::NEW);
+        assert!(f.diff(Some(&old), &new).contains("edited +0 -1\n"));
+    }
+
+    #[test]
+    fn shifted_duplicate_masks_do_not_count_a_false_pair_on_insert() {
+        let f = MaskedFixture::new();
+        let old = format!("top\nmask={}\nbottom\n", MaskedFixture::NEW);
+        let new = format!(
+            "top\nmask={}\nmask={}\nbottom\n",
+            MaskedFixture::OLD,
+            MaskedFixture::NEW
+        );
+        assert!(f.diff(Some(&old), &new).contains("edited +1 -0\n"));
+    }
+
+    #[test]
+    fn a_shift_with_both_certain_and_uncertain_pairs_gets_no_number() {
+        let f = MaskedFixture::new();
+        let (a, b) = (MaskedFixture::OLD, MaskedFixture::NEW);
+        let old = format!("top\nmask={a}\nmask={b}\nbottom\nunique={a}\n");
+        let new = format!("top\nmask={b}\nbottom\nunique={b}\n");
+        assert!(f
+            .diff(Some(&old), &new)
+            .contains("edited +0 -1, some lines changed only in masked values\n"));
+    }
+
+    #[test]
+    fn duplicate_masks_without_a_shift_count_exactly() {
+        let f = MaskedFixture::new();
+        let (a, b) = (MaskedFixture::OLD, MaskedFixture::NEW);
+        let old = format!("mask={a}\nbefore\nmask={b}\n");
+        let new = format!("mask={b}\nafter\nmask={a}\n");
+        assert!(f
+            .diff(Some(&old), &new)
+            .contains("edited +1 -1, 2 more lines changed only in masked values\n"));
+        // An equal total can still have a shift: these two extra edits are separate.
+        let old = format!("drop\ntop\nmask={a}\nbefore\nmask={b}\nbottom\n");
+        let new = format!("top\nmask={b}\nafter\nmask={a}\nbottom\ninsert\n");
+        assert!(f.diff(Some(&old), &new).contains("edited +2 -2\n"));
+    }
+
+    #[test]
+    fn a_shift_in_a_multiline_diff_does_not_prove_a_change_in_reordered_duplicates() {
+        let f = MaskedFixture::new();
+        let (a, b) = ("synthetic\nfixture", "synthetic\r\nfixture");
+        let old = format!("before\nmask={a}\nmask={b}\n");
+        let new = format!("after\nextra\nmask={b}\nmask={a}\n");
+        assert!(f.diff(Some(&old), &new).contains("edited +2 -1\n"));
+
+        let new = format!("after\nextra\nmask={b}\nmask={a}\n");
+        let old = format!("before\nmask={b}\nmask={b}\n");
+        // Two duplicate mask rows still cannot prove which original this edit retained.
+        assert!(f.diff(Some(&old), &new).contains("edited +2 -1\n"));
+
+        let old = format!("before\nmask={a}\n");
+        let new = format!("after\nextra\nmask={b}\n");
+        assert!(f
+            .diff(Some(&old), &new)
+            .contains("edited +2 -1, some lines changed only in masked values\n"));
+    }
+
+    #[test]
+    fn seeded_repeated_masks_agree_with_an_oracle_from_the_rendered_patch() {
+        let f = MaskedFixture::new();
+        let mut seed = 0x740d1ffu32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) as usize
+        };
+        let (a, b) = (MaskedFixture::OLD, MaskedFixture::NEW);
+        let mut outcomes = [0; 3];
+        for trial in 0..512 {
+            let rows = |values: &[usize]| {
+                values
+                    .iter()
+                    .map(|&v| ["mask", "mask", "unique", "unique", "plain", "other"][v])
+                    .collect::<Vec<_>>()
+            };
+            let raw = |values: &[usize]| {
+                values
+                    .iter()
+                    .map(|&v| match v {
+                        0 => format!("mask={a}\n"),
+                        1 => format!("mask={b}\n"),
+                        2 => format!("unique={a}\n"),
+                        3 => format!("unique={b}\n"),
+                        4 => "plain\n".into(),
+                        _ => "other\n".into(),
+                    })
+                    .collect::<String>()
+            };
+            let old = [vec![0, 1], (0..next() % 13).map(|_| next() % 6).collect()].concat();
+            let mut new = old.clone();
+            for v in &mut new {
+                if *v < 4 && next() % 2 == 0 {
+                    *v ^= 1;
+                }
+            }
+            // Force a visible edit, sometimes with a shift, while keeping repeats in both images.
+            let pos = 2 + next() % (new.len() - 1);
+            new.splice(pos..pos, [5]);
+            if trial % 3 == 0 {
+                new.pop();
+                new.insert(0, 4);
+            } else if trial % 3 == 1 {
+                new.remove(pos);
+                new.insert(pos, 4);
+            }
+            let old = [old, vec![4]].concat();
+            let new = [new, vec![5]].concat();
+            let text = f.diff(Some(&raw(&old)), &raw(&new));
+            let mut pairs = Vec::new();
+            let (mut i, mut j) = (0, 0);
+            let advance = |i: &mut usize, j: &mut usize, end, pairs: &mut Vec<_>| {
+                while *i < end {
+                    pairs.push((*i, *j));
+                    *i += 1;
+                    *j += 1;
+                }
+            };
+            for line in text.lines().skip(2) {
+                if let Some(hunk) = line.strip_prefix("@@ -") {
+                    let (before, after) = hunk.split_once(" +").unwrap();
+                    let start = |side: &str| {
+                        let (row, size) = side.split_once(',').unwrap();
+                        row.parse::<usize>().unwrap()
+                            - usize::from(!size.starts_with("0 ") && size != "0")
+                    };
+                    advance(&mut i, &mut j, start(before), &mut pairs);
+                    assert_eq!(j, start(after));
+                } else if line.starts_with('+') {
+                    j += 1;
+                } else if line.starts_with('-') {
+                    i += 1;
+                } else if line.starts_with(' ') {
+                    let end = i + 1;
+                    advance(&mut i, &mut j, end, &mut pairs);
+                }
+            }
+            advance(&mut i, &mut j, old.len(), &mut pairs);
+            assert_eq!((i, j), (old.len(), new.len()));
+            let shifted = old.len() != new.len() || pairs.iter().any(|&(i, j)| i != j);
+            let (old_display, new_display) = (rows(&old), rows(&new));
+            let mut certain = 0usize;
+            let mut uncertain = 0usize;
+            for (i, j) in pairs {
+                let row = old_display[i];
+                assert_eq!(row, new_display[j]);
+                if old[i] != new[j] {
+                    let once = |rows: &[&str]| rows.iter().filter(|&&r| r == row).count() == 1;
+                    if !shifted || once(&old_display) && once(&new_display) {
+                        certain += 1;
+                    } else {
+                        uncertain += 1;
+                    }
+                }
+            }
+            let expected = match (certain, uncertain) {
+                (0, _) => {
+                    outcomes[0] += 1;
+                    String::new()
+                }
+                (_, 1..) => {
+                    outcomes[1] += 1;
+                    "some lines changed only in masked values".into()
+                }
+                (1, 0) => {
+                    outcomes[2] += 1;
+                    MASKED_NOTE[2..].into()
+                }
+                (n, 0) => {
+                    outcomes[2] += 1;
+                    format!("{n} more lines changed only in masked values")
+                }
+            };
+            let header = text.lines().nth(1).unwrap();
+            assert_eq!(
+                header.split_once(", ").map_or("", |(_, note)| note),
+                expected,
+                "trial {trial}: {old:?} -> {new:?}\n{text}"
+            );
+        }
+        assert!(outcomes.into_iter().all(|count| count > 0), "{outcomes:?}");
     }
 
     #[test]

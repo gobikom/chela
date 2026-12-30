@@ -1,6 +1,6 @@
 # Refs #740: /diff compares original text only for redacted matches, without new line tables.
 # The display redactor guards against line breaks introduced by labels: chela-context 14664 -> 14668.
-# Header notes preserve both reply space and the redacted header: chela-tools 29998 -> 30087.
+# With shifted edits, check uniqueness only for differing masked rows: chela-tools 29998 -> 30129.
 [budgets]
 chela-context = 4
-chela-tools = 89
+chela-tools = 131
