@@ -105,6 +105,8 @@ running; monitor descriptions go through the monitor's secret redactor.
 At the end of a tool batch, auto-compaction triggers above 80% of the window, counting the
 provider's last measured occupancy plus estimated growth from the new assistant message and
 tool results. Growth in text is scaled by the task's token-density ratio; image growth is not.
+If only the prediction triggers compaction and even the shortest text cuts would leave the
+session over target, chela keeps the text whole and sends the next request anyway.
 Compaction sizes the summary with a local `chars/4` estimate, which under-reads dense
 content: source code, JSON and non-Latin text. Since chela#844 W3-1, chela keeps a
 per-task ratio: the provider's token count for a request divided by the local
