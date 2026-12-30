@@ -4432,7 +4432,7 @@ fn either_reading(command: &str, whole: fn(&[&str]) -> bool, each: fn(&[&str]) -
                 each(&words) || each(&plain_words(&words))
             })
         })
-        || nested_git_reading(command, whole, each, 8)
+        || nested_git_reading(command, whole, each, 8, &mut HashSet::new())
 }
 
 fn git_unquote(word: &str) -> AgentWord {
@@ -4474,14 +4474,16 @@ fn nested_git_reading(
     whole: fn(&[&str]) -> bool,
     each: fn(&[&str]) -> bool,
     depth: usize,
+    seen: &mut HashSet<(usize, String)>,
 ) -> bool {
     if depth == 0 {
         return whole(&command.split_whitespace().collect::<Vec<_>>());
     }
-    // Both separator modes can find the same payload. Scan it just once at this depth.
-    let mut seen = HashSet::new();
+    // Both separator modes can find the same payload. `seen` is shared by all levels, so
+    // each text is read once per depth and the work does not double at every level.
     let mut read = |text: &str| {
-        seen.insert(text.to_owned()) && nested_git_reading(text, whole, each, depth - 1)
+        seen.insert((depth, text.to_owned()))
+            && nested_git_reading(text, whole, each, depth - 1, seen)
     };
     [false, true].into_iter().any(|opaque| {
         separated_words(command, true, opaque).iter().any(|raw| {
@@ -4497,11 +4499,15 @@ fn nested_git_reading(
                 return true;
             }
             // A word that only names a shell (`SHELL=/bin/sh`, a file) can stand before the
-            // real one, so the search goes on unless the whole tail was read.
-            for (i, word) in argv.iter().enumerate() {
-                let args = &argv[i + 1..];
+            // real one, so the search goes on after its options unless the whole tail was read.
+            let mut next = 0;
+            while let Some(word) = argv.get(next) {
+                next += 1;
+                let args = &argv[next..];
                 if shell_word(&word.text) {
-                    match shell_args(&word.text, args).payload {
+                    let found = shell_args(&word.text, args);
+                    next += found.walked;
+                    match found.payload {
                         Payload::Word(Some(at)) if read(&args[at].text) => return true,
                         Payload::Word(_) => {}
                         Payload::From(at) => return args[at..].iter().any(|arg| read(&arg.text)),
@@ -10197,6 +10203,30 @@ mod tests {
             &[&nest("git push origin main".into(), 8)],
         );
         assert_git_rows(None, &[&nest("'git' push origin main".into(), 8)]);
+
+        // A substitution beside each string makes the two separator modes differ.
+        let mut split = "echo ok".to_string();
+        for _ in 0..8 {
+            split = format!(
+                r#"sh -c "{}"$(x)y"#,
+                split.replace('\\', "\\\\").replace('"', "\\\"")
+            );
+        }
+        let mut seen = std::collections::HashSet::new();
+        assert!(!super::nested_git_reading(
+            &split,
+            |_| false,
+            |_| false,
+            8,
+            &mut seen
+        ));
+        assert!(seen.len() <= 64, "{} texts read", seen.len());
+
+        // Option arguments that name a shell do not each start a scan of the rest.
+        let long = format!("{}x y", "bash -o ".repeat(16_000));
+        let start = std::time::Instant::now();
+        assert_git_rows(None, &[&long]);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

@@ -1,3 +1,3 @@
-# chela#645, crates/chela-policy GitSafetyPolicy: the push and merge rules also read a command string handed to a nested shell, with quotes removed and a bounded depth. It is a gate in the policy chain and cannot move to an MCP server. Measured with scripts/loc-gate.sh on 90faf928 plus this change: chela-policy 13433 to 13497.
+# chela#645, crates/chela-policy GitSafetyPolicy: the push and merge rules also read a command string handed to a nested shell, with quotes removed and a bounded depth. It is a gate in the policy chain and cannot move to an MCP server. Measured with scripts/loc-gate.sh on 90faf928 plus this change: chela-policy 13433 to 13503.
 [budgets]
-chela-policy = 64
+chela-policy = 70
