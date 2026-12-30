@@ -1,0 +1,4 @@
+# Refs chela#727: wrap and scroll the draft in the inline viewport. This is local screen layout and cannot move to an MCP server.
+# Production LOC from scripts/loc-count.py: chela-tui 8140 to 8201.
+[budgets]
+chela-tui = 61
