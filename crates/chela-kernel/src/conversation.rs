@@ -8708,8 +8708,11 @@ where
             // The next request includes the assistant and every result in this batch.
             // Check their estimated growth against the last measured request before sending.
             if self.should_compact_by_budget() {
+                // Only a measured trigger may end the turn. After a predicted one the
+                // request is still sent: it may fit the window.
+                let measured = self.usage_tracker.should_compact();
                 let summary = self.compact_now(&CompactTrigger::Auto)?;
-                if summary.stop {
+                if summary.stop && measured {
                     exhausted_ending = true;
                     break;
                 }
@@ -13780,6 +13783,41 @@ mod tests {
         assert_eq!(*declines.borrow(), 1);
         assert_eq!(summary.ended, TurnEnd::AssistantStopped);
         assert_eq!(summary.iterations, 2);
+    }
+
+    #[test]
+    fn p116_a_prediction_over_the_target_does_not_end_the_turn() {
+        // The large new block is a tool input, which cannot be cut. The next request is
+        // over the 60% target and the 80% trigger, but it fits the window.
+        struct LargeInputApi(WindowCheckingApi);
+        impl ApiClient for LargeInputApi {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                let mut outcome = self.0.stream(request)?;
+                for event in &mut outcome.events {
+                    if let AssistantEvent::ToolUse { input, .. } = event {
+                        *input = format!(r#"{{"text":"{}"}}"#, "x".repeat(110_000));
+                    }
+                }
+                Ok(outcome)
+            }
+        }
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            LargeInputApi(WindowCheckingApi {
+                window: 40_000,
+                ratio: 1.0,
+                calls: 0,
+                refused: 0,
+            }),
+            StaticToolExecutor::new().register("noop", |_| Ok("ok".into())),
+            PermissionPolicy::allow_all(),
+            vec![],
+        )
+        .with_context_window(40_000);
+        let summary = runtime.run_turn("p".repeat(24_000)).unwrap();
+        assert_eq!(summary.ended, TurnEnd::AssistantStopped);
+        assert_eq!(runtime.api_client.0.calls, 2);
+        assert_eq!(runtime.api_client.0.refused, 0);
     }
 
     // chela#844 W3-1 — calibration at the runtime-loop level (B1, B5, B6, B7, B9).
