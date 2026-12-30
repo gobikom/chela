@@ -1177,9 +1177,13 @@ fn hard_stop_refuses_every_approval(kind: Loop) {
     std::fs::remove_file(&stop).unwrap();
     assert!(!approve(&mut chat, 2), "{}", chat.report());
     if kind == Loop::Framed {
-        let codes = codes(&chat, "proposals");
-        let refused = codes.iter().filter(|c| *c == "refused").count();
-        assert_eq!(refused, 3, "{}", chat.report());
+        // The row is stored before its answer is written.
+        let refused = |c: &Chat<'_>| {
+            let codes = codes(c, "proposals");
+            codes.iter().filter(|c| *c == "refused").count()
+        };
+        chat.wait("the third refusal", |c| refused(c) >= 3);
+        assert_eq!(refused(&chat), 3, "{}", chat.report());
     }
     let stored: i64 = db
         .query_row(
