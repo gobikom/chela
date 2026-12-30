@@ -559,6 +559,14 @@ impl Background {
         state.ready()
     }
 
+    /// Wait for workers to publish their terminal events after the exit sweep.
+    pub fn wait_for_exit_reports(&self, timeout: Duration) {
+        drop(
+            self.changed
+                .wait_timeout_while(self.lock(), timeout, |state| state.running != 0),
+        );
+    }
+
     /// chela#1011 UX4: the running background agents, oldest first.
     #[must_use]
     pub fn snapshot(&self) -> Vec<BgEntry> {

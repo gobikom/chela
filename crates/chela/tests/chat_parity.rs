@@ -2624,6 +2624,147 @@ fn framed_terminal_chat_sigterm_keeps_exit_zero_after_provider_auth() {
     chat.assert_exit(0, Some("signal"));
 }
 
+#[test]
+fn closed_stderr_does_not_panic_before_a_one_shot_prompt() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, _| Reply::text("one-shot completed"));
+    let (read, write) = UnixStream::pair().expect("stderr socket");
+    drop(read);
+    let out = Command::new(env!("CARGO_BIN_EXE_chela"))
+        .args(["-p", "hello", "--policy", "allow-all"])
+        .current_dir(sandbox.path("ws"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", sandbox.path("home"))
+        .env("CHELA_HOME", sandbox.path("chela-home"))
+        .env("CHELA_MODEL", "claude-opus-5")
+        .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+        .env("ANTHROPIC_BASE_URL", &mock.url)
+        .stdin(Stdio::null())
+        .stderr(Stdio::from(OwnedFd::from(write)))
+        .output()
+        .expect("spawn chela");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("one-shot completed"));
+}
+
+#[test]
+fn framed_eof_drains_queued_prompts_before_reader_dead() {
+    let sandbox = Sandbox::new();
+    let reply = Gate::default();
+    let gate = reply.clone();
+    let mock = Mock::start(move |_, n| {
+        if n == 0 {
+            gate.wait();
+        }
+        Reply::text("finished")
+    });
+    let mut chat = Chat::start_as(Loop::Framed, &sandbox, &mock, &[]);
+    chat.say("first prompt");
+    chat.wait("first model request", |_| mock.bodies().len() == 1);
+    chat.say("second prompt");
+    chat.stdin.take();
+    reply.open();
+    chat.assert_exit(10, Some("reader_dead"));
+    assert_eq!(mock.bodies().len(), 2);
+    assert_eq!(
+        chat.events()
+            .iter()
+            .filter(|e| e["type"] == "turn_end")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn framed_eof_sweeps_background_agents() {
+    check_background_shutdown(Loop::Framed, false, 4);
+}
+
+#[test]
+fn plain_eof_sweeps_a_background_agent() {
+    check_background_shutdown(Loop::Plain, false, 1);
+}
+
+#[test]
+fn plain_exit_sweeps_a_background_agent() {
+    check_background_shutdown(Loop::Plain, true, 1);
+}
+
+fn check_background_shutdown(kind: Loop, quit: bool, count: usize) {
+    let sandbox = Sandbox::new();
+    write_agent(&sandbox);
+    let main_reply = Gate::default();
+    let child_reply = Gate::default();
+    let (main, child) = (main_reply.clone(), child_reply.clone());
+    let mock = Mock::start(move |body, n| {
+        if n == 0 {
+            return Reply::background_agents(count);
+        }
+        if is_parent(body) {
+            main.wait();
+            Reply::text("parent finished")
+        } else {
+            child.wait();
+            Reply::text("child finished")
+        }
+    });
+    let mut chat = Chat::start_as(kind, &sandbox, &mock, &["--policy", "allow-all"]);
+    chat.say("start agents");
+    chat.wait("all child requests and the parent's final request", |_| {
+        let bodies = mock.bodies();
+        bodies.iter().filter(|body| is_parent(body)).count() == 2
+            && bodies.iter().filter(|body| !is_parent(body)).count() == count
+    });
+    if quit {
+        chat.say("/exit");
+    } else {
+        chat.stdin.take();
+    }
+    main_reply.open();
+    // The children never get a reply before the parent exits.
+    chat.poll(Duration::from_secs(30), |_| false);
+    let exit_code = chat.exit_code();
+    let drained = chat.readers.iter().all(|r| r.is_finished());
+    child_reply.open();
+    assert!(
+        drained && exit_code.is_some(),
+        "did not exit with the child replies held; {}",
+        chat.report()
+    );
+    let (code, reason) = if kind == Loop::Framed {
+        (10, Some("reader_dead"))
+    } else {
+        (0, None)
+    };
+    assert_eq!(chat.exit_code(), Some(code), "{}", chat.report());
+    chat.assert_exit(code, reason);
+    let events = chat.events();
+    let of_type = |kind| events.iter().filter(move |event| event["type"] == kind);
+    assert_eq!(of_type("process_start").count(), 1);
+    assert_eq!(of_type("turn_end").count(), 1);
+    assert_eq!(of_type("process_end").count(), 1);
+    assert_eq!(events.last().unwrap()["type"], "process_end");
+    assert_eq!(of_type("subagent_start").count(), count);
+    assert_eq!(of_type("subagent_end").count(), count);
+    for start in of_type("subagent_start") {
+        assert_eq!(
+            of_type("subagent_end")
+                .filter(|e| e["call_id"] == start["call_id"])
+                .count(),
+            1
+        );
+    }
+}
+
 // ---- harness ----
 
 /// A backstop for an expected event, not a pacing (see `EVENT_WAIT` in approval_e2e.rs).
@@ -3063,6 +3204,22 @@ impl Reply {
             &json!({"type": "input_json_delta", "partial_json": input.to_string()}),
             "tool_use",
         )
+    }
+
+    fn background_agents(count: usize) -> Self {
+        let mut reply = Self::tool("agent", &json!({}));
+        let block_start = reply.body.find("event: content_block_start").unwrap();
+        let block_end = reply.body.find("event: message_delta").unwrap();
+        let blocks = (0..count).map(|index| {
+            let input = json!({"subagent_type": "rev", "prompt": format!("review {index}"), "description": "review", "run_in_background": true});
+            let id = format!("agent_{index}");
+            let mut block = Self::tool("agent", &input).body;
+            block.truncate(block.find("event: message_delta").unwrap());
+            block.drain(..block.find("event: content_block_start").unwrap());
+            block.replace("\"index\":0", &format!("\"index\":{index}")).replace("toolu_agent", &id)
+        }).collect::<String>();
+        reply.body.replace_range(block_start..block_end, &blocks);
+        reply
     }
 
     /// The task of the tests: a goal with one open criterion.

@@ -18,12 +18,13 @@ pub mod plan_snapshot;
 mod scale_budget;
 pub mod scrub;
 
-/// chela#512: `eprintln!` with [`scrub::final_mask`] at the write (a process's final output).
+/// Best-effort stderr diagnostics, with the final secret mask applied at the write.
 #[macro_export]
 macro_rules! feprintln {
-    ($($arg:tt)*) => {
-        ::std::eprintln!("{}", $crate::scrub::final_mask(&::std::format!($($arg)*)))
-    };
+    ($($arg:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr(), "{}", $crate::scrub::final_mask(&::std::format!($($arg)*)));
+    }};
 }
 
 /// chela#512: `println!` with [`scrub::final_mask`] at the write.
@@ -37,9 +38,10 @@ macro_rules! fprintln {
 /// chela#512: `eprint!` with [`scrub::final_mask`] at the write.
 #[macro_export]
 macro_rules! feprint {
-    ($($arg:tt)*) => {
-        ::std::eprint!("{}", $crate::scrub::final_mask(&::std::format!($($arg)*)))
-    };
+    ($($arg:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::write!(::std::io::stderr(), "{}", $crate::scrub::final_mask(&::std::format!($($arg)*)));
+    }};
 }
 
 /// chela#512: `print!` with [`scrub::final_mask`] at the write.

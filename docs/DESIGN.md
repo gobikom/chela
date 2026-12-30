@@ -1416,9 +1416,11 @@ resume(session_id) -> session                           # reattach from SQLite s
     was emitted); `process_end.reason` (only when not a user `end`) is one of
     `input_spool_overflow`, `idle_timeout`, `signal`, `reader_dead`, `signal_thread_dead`,
     `startup_failed`, `delivery_failed`. Only `--session-dir` sessions end after 24 h
-    without work (`idle_timeout`). Stdin sessions have no idle limit; closing stdin still
-    ends the session (`reader_dead`). The `--session-dir` spool (`<dir>/events.ndjson`)
-    is then the authoritative sink and stdout is unused. **Interrupt** (P1a + P1a-int) ends
+    without work (`idle_timeout`). Stdin sessions have no idle limit. At stdin EOF, the
+    active turn and queued frames finish without waiting for background replies; the normal
+    exit sweep stops remaining background agents, then the session ends (`reader_dead`).
+    The `--session-dir` spool (`<dir>/events.ndjson`) is the authoritative sink for
+    directory sessions, and stdout is unused. **Interrupt** (P1a + P1a-int) ends
     the turn `interrupted` and the session stays alive. See §7 for which operations it stops.
     A second terminal signal stops waiting for the turn and exits with `128 + signal` after
     the bounded group sweep. Tier 3 (chela-tui) remains an add-on client per §5, on P1b–P1d plumbing.

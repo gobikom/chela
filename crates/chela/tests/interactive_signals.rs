@@ -272,13 +272,13 @@ impl PlainSession {
     /// exec, mimicking a parent (e.g. agent-runner) that launched chela that
     /// way (AC-A5 / test A4).
     fn start(tag: &str, url: &str, ignore_terminal_signals: bool) -> Self {
-        Self::launch(tag, url, ignore_terminal_signals, None, false)
+        Self::launch(tag, url, ignore_terminal_signals, None, false, false)
     }
 
     /// chela#843: stderr on a PTY, so chela's tty-only acks (`steering: …`,
     /// `no turn running; …`) are emitted — they name which branch ran.
     fn start_stderr_tty(tag: &str, url: &str) -> Self {
-        Self::launch(tag, url, false, None, true)
+        Self::launch(tag, url, false, None, true, false)
     }
 
     fn launch(
@@ -287,8 +287,8 @@ impl PlainSession {
         ignore_terminal_signals: bool,
         slave: Option<std::os::fd::OwnedFd>,
         stderr_tty: bool,
+        controlling_tty: bool,
     ) -> Self {
-        let tty = slave.is_some();
         let (stderr_source, stderr_master) = if stderr_tty {
             let (master, slave) = open_pty();
             (Stdio::from(slave), Some(master))
@@ -321,7 +321,7 @@ impl PlainSession {
         .stdin(slave.map_or_else(Stdio::piped, Stdio::from))
         .stdout(Stdio::piped())
         .stderr(stderr_source);
-        if tty {
+        if controlling_tty {
             // chela#963: `reader_parked` counts the stdin thread's read bytes, so
             // that thread must read nothing but stdin. Without a fixed arena cap
             // glibc reads /sys/devices/system/cpu/online ("0-7\n", 4 bytes) from
@@ -2507,12 +2507,11 @@ fn s16_eof_runs_lines_queued_before_it_and_reports_nothing_not_run() {
 // chela#950: Escape in the plain tty interface. These tests give chela a real
 // PTY as stdin (`start_tty`) and type bytes at it, as a terminal would.
 
-fn termios_of(master: &std::fs::File) -> libc::termios {
-    use std::os::fd::AsRawFd as _;
-    // SAFETY: tcgetattr on a live pty master reads the slave's termios.
+fn termios_of(tty: &impl AsRawFd) -> libc::termios {
+    // SAFETY: tcgetattr reads the live terminal's settings.
     unsafe {
         let mut t: libc::termios = std::mem::zeroed();
-        assert_eq!(libc::tcgetattr(master.as_raw_fd(), &mut t), 0, "tcgetattr");
+        assert_eq!(libc::tcgetattr(tty.as_raw_fd(), &mut t), 0, "tcgetattr");
         t
     }
 }
@@ -2571,7 +2570,7 @@ impl PlainSession {
         } else {
             slave
         };
-        let mut session = Self::launch(tag, url, false, Some(slave), false);
+        let mut session = Self::launch(tag, url, false, Some(slave), false, true);
         if drain {
             // Drain the tty echo so the master never back-pressures the child.
             let mut drain = master.try_clone().expect("clone master");
@@ -3181,7 +3180,25 @@ fn e19_overlong_input_is_discarded_and_the_next_prompt_is_intact() {
 fn r1_termios_is_restored_after_eof_and_after_forced_exit() {
     for (tag, forced) in [("r1a", false), ("r1b", true)] {
         let (url, _received) = mock(vec![(Duration::ZERO, text_sse("done"))]);
-        let mut session = PlainSession::start_tty(tag, &url);
+        let (mut session, slave) = if forced {
+            let (master, slave) = open_pty();
+            let initial = termios_of(&slave);
+            // macOS revokes controlling-terminal slave fds when the session
+            // leader exits. Keep this PTY non-controlling to inspect its slave.
+            let mut session = PlainSession::launch(
+                tag,
+                &url,
+                false,
+                Some(slave.try_clone().unwrap()),
+                false,
+                false,
+            );
+            session.tty = Some((master, initial));
+            (session, Some(slave))
+        } else {
+            (PlainSession::start_tty(tag, &url), None)
+        };
+        let initial = session.initial_termios();
         session.wait_ready(); // also proves chela changed the tty: not vacuous
         if forced {
             session.type_bytes(&[0x03]);
@@ -3192,8 +3209,17 @@ fn r1_termios_is_restored_after_eof_and_after_forced_exit() {
         }
         let status = session.wait_exit(Duration::from_secs(10));
         assert!(status.is_some(), "{tag}: chela did not exit");
+        if forced {
+            assert_eq!(status.and_then(|s| s.code()), Some(130));
+            assert!(
+                session.stderr_contains("chela: second SIGINT; exiting", Duration::from_secs(5))
+            );
+        }
+        let restored = slave
+            .as_ref()
+            .map_or_else(|| termios_of(session.master()), termios_of);
         assert!(
-            same_termios(&termios_of(session.master()), &session.initial_termios()),
+            same_termios(&restored, &initial),
             "{tag}: the tty settings were not restored"
         );
     }

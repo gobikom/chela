@@ -284,6 +284,7 @@ pub(crate) struct InputQueue {
     /// chela#1349: an `/exit` or `/quit` typed while a turn ran — the REPL stops
     /// dispatching queued lines when the turn ends and reports each as not run.
     exit_requested: AtomicBool,
+    stdin_closed: AtomicBool,
 }
 
 impl InputQueue {
@@ -332,6 +333,10 @@ impl InputQueue {
     /// chela#1349: whether the reader saw `/exit` during the turn.
     pub(crate) fn exit_requested(&self) -> bool {
         self.exit_requested.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn input_ending(&self) -> bool {
+        self.exit_requested() || self.stdin_closed.load(Ordering::SeqCst)
     }
 
     /// A newline was echoed at the idle prompt, so the cursor left the prompt row
@@ -820,7 +825,7 @@ pub(crate) fn restore_tty_best_effort() {
 /// most 600 ms in all with a stalled stderr (lock 100 + escape 200 + lock 100 + one report
 /// line 200). chela#80 item 7: it reports a restore that ran without the lock.
 pub(crate) fn restore_tty_forced() {
-    restore_tty_with(&tty_set, true);
+    restore_tty_with(&restore_tty_settings, true);
 }
 
 /// [`restore_tty_best_effort`] with the termios apply injectable. Every stderr write is
@@ -881,6 +886,21 @@ pub(crate) fn restore_tty_with(apply: &dyn Fn(&libc::termios) -> bool, forced: b
         chela_policy::bounded_stderr::bounded_stderr_line(&report.join("\n"), RESTORE_WRITE_WAIT);
     }
 }
+
+/// On macOS, returning to canonical mode marks pending input for retyping.
+#[cfg(target_os = "macos")]
+fn restore_tty_settings(t: &libc::termios) -> bool {
+    // Discard unread keystrokes without waiting for terminal output.
+    #[cfg(test)]
+    if FAKE_TTY.with(|f| f.get().is_some()) {
+        return tty_set(t);
+    }
+    // SAFETY: fd 0 is the session tty.
+    tty_set(t) && unsafe { libc::tcflush(0, libc::TCIFLUSH) == 0 }
+}
+
+#[cfg(not(target_os = "macos"))]
+use tty_set as restore_tty_settings;
 
 /// Test support: serialises tests that touch the process-wide tty state, and a writer that
 /// stalls like a wedged terminal.
@@ -1628,6 +1648,7 @@ pub(crate) fn spawn_plain_input_thread(
                                 }
                             }
                         }
+                        queue.stdin_closed.store(true, Ordering::SeqCst);
                         let _ = sender.send(PlainInput::Eof);
                         return;
                     }

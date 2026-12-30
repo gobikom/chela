@@ -1069,6 +1069,10 @@ fn run_framed_loop(
     let steering = Arc::new(SteeringInbox::default());
     runtime.with_steering_inbox(steering.clone());
     let demux = Arc::new(Demux::with_steering(Arc::new(KernelInbox(steering))));
+    runtime.set_input_ending({
+        let demux = Arc::clone(&demux);
+        move || demux.stdin_closed()
+    });
     let approvals = Arc::new(Approvals::default());
     let plans = Arc::new(Plans::new(emitter.plan_event_sink(Box::new(|line| {
         let _ = writeln!(
@@ -1596,6 +1600,9 @@ fn run_framed_loop(
                     break 'session end;
                 }
             }
+            if demux.stdin_closed() {
+                continue;
+            }
             let Some(p) = &proactive else { continue };
             if let proactive::Wake::Turn { text, source } = next_framed_wake(
                 p,
@@ -1659,6 +1666,9 @@ fn run_framed_loop(
     }
     not_delivered(&*sink, &undelivered);
     show_batches(orchestrate_runs.exit_notice());
+    if demux.stdin_closed() && reason == Some(EndReason::ReaderDead) {
+        _exit_guard.finish(bundle.background.as_deref());
+    }
     let code = end_session(
         &emitter,
         &session_dir,
