@@ -66,6 +66,8 @@ env:
 keys:
   enter                send (while chela works, the line waits in the queue strip)
   shift/alt+enter, ctrl+j  newline (alt+enter steers a one-line draft while chela works)
+  home/end             ends of the shown row; delete removes the next character cluster
+  up/down              move by shown rows, then recall session history at the edges
   esc                  cancel the running turn (sends STOP; the queue is kept)
   ctrl+c               cancel while chela works; again within 2 s, or when idle, quit
   ctrl+o               open the last tool group, output or collapsed diff
@@ -79,6 +81,8 @@ const HELP_ROWS: &[&str] = &[
     "keys:",
     "  enter                send (while chela works, the line waits in the queue strip)",
     "  shift/alt+enter, ctrl+j  newline (alt+enter steers a one-line draft while chela works)",
+    "  home/end             ends of the shown row; delete removes the next character cluster",
+    "  up/down              move by shown rows, then recall session history at the edges",
     "  esc                  cancel the running turn (sends STOP; the queue is kept)",
     "  ctrl+c               cancel while chela works; again within 2 s, or when idle, quit",
     "  ctrl+o               open the last tool group, output or collapsed diff",
@@ -550,6 +554,7 @@ impl Drop for TermGuard {
 struct App {
     live: events::Live,
     input: input::Input,
+    history: input::History,
     live_mode: bool,
     closed: bool,
     pending: Vec<events::Logical>,
@@ -714,6 +719,7 @@ fn start_app(mode: &Mode, work: ledger::Reads) -> App {
     let mut app = App {
         live: events::Live::default(),
         input: input::Input::default(),
+        history: input::History::default(),
         live_mode: matches!(mode, Mode::Live(_)),
         closed: false,
         pending: Vec::new(),
@@ -837,6 +843,7 @@ fn unwire(app: &mut App, mode: &Mode, why: &str) {
     app.live.last_collapsed_diff = old.live.last_collapsed_diff;
     (app.pending, app.input, app.width, app.startup_lines) =
         (old.pending, old.input, old.width, old.startup_lines);
+    app.history = old.history;
     app.pending.push(unwired_row(why));
 }
 
@@ -1611,6 +1618,9 @@ fn opened_bar(width: u16) -> Option<Span<'static>> {
 }
 
 fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
+    if !matches!(k.code, KeyCode::Up | KeyCode::Down) {
+        app.input.forget_column();
+    }
     let last = app.last_key.replace(Instant::now());
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
     if ctrl || app.live.pending_approval.is_some() {
@@ -1672,15 +1682,29 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io:
             app.input.insert("\n")
         }
         KeyCode::Enter => submit(app, stdin)?,
-        KeyCode::Char(_) => key_text(&k).iter().for_each(|c| app.input.insert(c)),
-        KeyCode::Backspace => app.input.backspace(),
-        KeyCode::Left => app.input.left(),
-        KeyCode::Right => app.input.right(),
-        KeyCode::Home => app.input.home(),
-        KeyCode::End => app.input.end(),
-        _ => {}
+        _ => on_edit_key(k, app, false),
     }
     Ok(())
+}
+
+fn on_edit_key(k: KeyEvent, app: &mut App, card: bool) {
+    let width = draft_width(app.width);
+    let plain = k.modifiers.is_empty();
+    match k.code {
+        KeyCode::Char(_) => key_text(&k).iter().for_each(|c| app.input.insert(c)),
+        KeyCode::Backspace => app.input.backspace(),
+        KeyCode::Delete if plain => app.input.delete(),
+        KeyCode::Left => app.input.left(),
+        KeyCode::Right => app.input.right(),
+        KeyCode::Home if card => app.input.home(),
+        KeyCode::End if card => app.input.end(),
+        KeyCode::Home | KeyCode::End => app.input.row_edge(width, k.code == KeyCode::End),
+        KeyCode::Up | KeyCode::Down if plain && !card => {
+            app.input
+                .vertical(width, k.code == KeyCode::Up, &app.history);
+        }
+        _ => {}
+    }
 }
 
 /// The text a character key types: none for a ctrl or alt chord (ctrl+u, ctrl+d on a draft,
@@ -1698,15 +1722,24 @@ fn key_text(k: &KeyEvent) -> Option<String> {
     (!chord).then(|| c.to_string())
 }
 
+fn slash_items(app: &mut App) -> Vec<slash::Item> {
+    // A recalled slash command is a whole history entry, not a completion prefix.
+    if app.input.is_recalled() {
+        app.slash.wanted = false;
+        return Vec::new();
+    }
+    app.slash.open(
+        app.input.text(),
+        &app.live.skills,
+        taken(&app.wire, &app.live),
+    )
+}
+
 /// #467: the keys the open slash list takes (`true`: it took this one). Tab completes the
 /// selected row; a plain Enter does only after Up or Down chose one, else it sends the
 /// draft as typed. Nothing is written to chela here.
 fn on_slash_key(k: KeyEvent, app: &mut App) -> bool {
-    let found = app.slash.open(
-        app.input.text(),
-        &app.live.skills,
-        taken(&app.wire, &app.live),
-    );
+    let found = slash_items(app);
     let at = app.slash.selected;
     let Some(item) = found.get(at) else {
         return false;
@@ -1714,6 +1747,8 @@ fn on_slash_key(k: KeyEvent, app: &mut App) -> bool {
     match k.code {
         KeyCode::Up => app.slash.step(at.saturating_sub(1)),
         KeyCode::Down => app.slash.step((at + 1).min(found.len() - 1)),
+        KeyCode::Home => app.slash.step(0),
+        KeyCode::End => app.slash.step(found.len() - 1),
         KeyCode::Esc => app.slash.close(),
         KeyCode::Enter if !k.modifiers.is_empty() || !app.slash.moved => return false,
         KeyCode::Tab | KeyCode::Enter => app.input.set(&format!("/{} ", item.name)),
@@ -1847,7 +1882,9 @@ fn on_card_key(
         }
     }
     if editing {
-        if matches!(k.code, KeyCode::Esc | KeyCode::Char(_) | KeyCode::Backspace) {
+        if matches!(k.code, KeyCode::Esc | KeyCode::Char(_) | KeyCode::Backspace)
+            || k.code == KeyCode::Delete && k.modifiers.is_empty()
+        {
             // A changed edit, or leaving it, is a new act: its refusal shows again.
             app.last_notice = None;
         }
@@ -1887,13 +1924,7 @@ fn on_card_key(
                     app.input.insert(&draft);
                 }
             }
-            KeyCode::Char(_) => key_text(&k).iter().for_each(|c| app.input.insert(c)),
-            KeyCode::Backspace => app.input.backspace(),
-            KeyCode::Left => app.input.left(),
-            KeyCode::Right => app.input.right(),
-            KeyCode::Home => app.input.home(),
-            KeyCode::End => app.input.end(),
-            _ => {}
+            _ => on_edit_key(k, app, true),
         }
         return Ok(());
     }
@@ -2220,10 +2251,11 @@ fn close_startup_lines(app: &mut App, reason: &str) {
 fn send_startup_lines(app: &mut App, mut stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
     if !app.closed && (app.live.started || app.wire.is_none()) {
         if let Some(lines) = app.startup_lines.take() {
-            let draft = std::mem::take(&mut app.input);
+            let mut draft = std::mem::take(&mut app.input);
             for line in lines {
                 app.input.insert(&line);
                 submit(app, stdin.as_mut().map(|w| &mut **w as &mut dyn Write))?;
+                draft.restart_recall(&app.history);
                 let unsent = app.input.take();
                 if !unsent.is_empty() {
                     let unsent = queue::shown(&unsent);
@@ -2257,6 +2289,7 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
             let more = "  chela is still starting; it may take more commands once it has started";
             app.pending.push(vec![Span::styled(more, events::dim())]);
         }
+        app.history.record(text);
         return Ok(());
     }
     if let Some(lines) = app.startup_lines.as_mut().filter(|_| !app.closed) {
@@ -2264,7 +2297,7 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
         return Ok(());
     }
     if app.wire.is_some() {
-        submit_framed(app, stdin, &text);
+        submit_framed(app, stdin, text);
         return Ok(());
     }
     // BUX-2 r1: before `process_start` nothing is echoed yet; an older chela's echo waits.
@@ -2289,20 +2322,25 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
         app.deferred
             .extend([(false, queue::echo_row(&text)), (false, vec![])]);
     }
+    if sent {
+        app.history.record(text);
+    }
     Ok(())
 }
 
 /// An unwritten line goes back to the box, unless the child does not offer its command.
-fn submit_framed(app: &mut App, stdin: Option<&mut dyn Write>, text: &str) {
+fn submit_framed(app: &mut App, stdin: Option<&mut dyn Write>, text: String) {
     if text.trim().is_empty() {
         return; // chela refuses an empty prompt
     }
-    if !send_input(app, stdin, text, true) {
+    if send_input(app, stdin, &text, true) {
+        app.history.record(text);
+    } else {
         let name = text.trim().strip_prefix('/');
         let later = |name| !app.live.started && wire::may_come(name);
         let has = |name| later(name) || wire::offered(name, &app.live.commands);
         if !app.closed && name.is_none_or(has) {
-            app.input.insert(text);
+            app.input.insert(&text);
         }
     }
 }
@@ -2346,7 +2384,10 @@ fn steer(app: &mut App, stdin: Option<&mut dyn Write>) {
     let sent = send_line(app, stdin, &format!("/steer {text}"));
     if !sent {
         app.input.insert(&text);
-    } else if !app.live.input_events || app.wire.is_some() {
+        return;
+    }
+    app.history.record(text.clone());
+    if !app.live.input_events || app.wire.is_some() {
         legacy_row(
             app,
             queue::note(format!(
@@ -2356,6 +2397,10 @@ fn steer(app: &mut App, stdin: Option<&mut dyn Write>) {
             app.wire.is_some(),
         );
     }
+}
+
+fn draft_width(width: u16) -> usize {
+    usize::from(width.saturating_sub(2))
 }
 
 fn draw(f: &mut Frame, app: &mut App) {
@@ -2372,15 +2417,11 @@ fn draw(f: &mut Frame, app: &mut App) {
     app.short_told &= short;
     let work = app.panel.is_some();
     app.slash.hidden = card || short || work;
-    let found = app.slash.open(
-        app.input.text(),
-        &app.live.skills,
-        taken(&app.wire, &app.live),
-    );
+    let found = slash_items(app);
     app.slash.shown = !found.is_empty();
     let area = f.area();
-    let draft =
-        (!card && !work).then(|| app.input.wrapped(usize::from(area.width.saturating_sub(2))));
+    app.width = area.width;
+    let draft = (!card && !work).then(|| app.input.wrapped(draft_width(area.width)));
     let [strip, list_area, input_area, status] = if let Some((rows, ..)) = &draft {
         let (list, cap) = if app.slash.shown {
             (slash::HEIGHT, 1)
@@ -3272,6 +3313,221 @@ mod input_box_tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
 
+    fn key(app: &mut App, code: KeyCode, out: Option<&mut dyn Write>) {
+        on_key(KeyEvent::from(code), app, out).unwrap();
+    }
+
+    #[test]
+    fn delete_removes_the_same_clusters_as_right() {
+        let mut app = queue_tests::new_app(true);
+        for width in [6, 80] {
+            app.width = width;
+            for cluster in ["a", "น้ำ", "界", "👩🏽‍💻", "\n"] {
+                app.input.set(&format!("{cluster}z"));
+                app.input.left();
+                key(&mut app, KeyCode::Left, None);
+                key(&mut app, KeyCode::Delete, None);
+                assert_eq!(app.input.text(), "z", "{cluster:?}, width {width}");
+                key(&mut app, KeyCode::Right, None);
+                key(&mut app, KeyCode::Delete, None);
+                assert_eq!(app.input.text(), "z");
+            }
+        }
+    }
+
+    #[test]
+    fn row_keys_keep_the_display_column_until_another_key() {
+        for width in [6, 80] {
+            let mut app = queue_tests::new_app(true);
+            app.width = width;
+            app.input.set("aน้ำ界\n短\naน้ำ");
+            key(&mut app, KeyCode::Up, None);
+            assert_eq!(app.input.view().2, 2);
+            key(&mut app, KeyCode::Up, None);
+            if width == 6 {
+                assert_eq!(app.input.wrapped(4).1, 1);
+                key(&mut app, KeyCode::Up, None);
+            }
+            assert_eq!(app.input.view().2, 3);
+            key(&mut app, KeyCode::Down, None);
+            if width == 6 {
+                key(&mut app, KeyCode::Down, None);
+            }
+            key(&mut app, KeyCode::Null, None);
+            key(&mut app, KeyCode::Down, None);
+            assert_eq!(app.input.view().2, 1, "do not split น้ำ at column 2");
+        }
+    }
+
+    #[test]
+    fn home_and_end_use_the_row_drawn_at_the_current_width() {
+        let mut app = queue_tests::new_app(true);
+        app.input.set("aน้ำ界bc\nlast");
+        app.input.home();
+        app.input.left();
+        app.input.left();
+        for (width, home) in [(6, 3), (80, 0)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, VIEWPORT_ROWS)).unwrap();
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            key(&mut app, KeyCode::Home, None);
+            assert_eq!(app.input.view().2, home);
+            key(&mut app, KeyCode::End, None);
+            assert_eq!(app.input.view().2, 7);
+        }
+        app.width = 6;
+        app.input.home();
+        key(&mut app, KeyCode::End, None);
+        assert_eq!(app.input.view().2, 3);
+        assert_eq!(app.input.wrapped(4).1, 0, "stay on the first shown row");
+    }
+
+    #[test]
+    fn history_restores_the_draft_and_skips_refused_and_duplicate_lines() {
+        let mut app = queue_tests::new_app(true);
+        let mut out = Vec::new();
+        for line in ["aน้ำ界", "/status", "!pwd", "!pwd"] {
+            app.input.set(line);
+            key(&mut app, KeyCode::Enter, Some(&mut out));
+        }
+        app.input.set("refused");
+        key(&mut app, KeyCode::Enter, None);
+        assert_eq!(app.input.text(), "refused");
+        app.input.set("aน้ำ\n界 draft");
+        key(&mut app, KeyCode::Up, None);
+        assert_eq!(app.input.text(), "aน้ำ\n界 draft");
+        for expected in ["!pwd", "/status", "aน้ำ界", "aน้ำ界"] {
+            key(&mut app, KeyCode::Up, None);
+            assert_eq!(app.input.text(), expected);
+        }
+        for expected in ["/status", "!pwd", "aน้ำ\n界 draft"] {
+            key(&mut app, KeyCode::Down, None);
+            assert_eq!(app.input.text(), expected);
+        }
+        assert_eq!(app.input.view().1, 0);
+    }
+
+    #[test]
+    fn multiline_recall_walks_rows_and_editing_detaches_it() {
+        for width in [6, 80] {
+            let mut app = queue_tests::new_app(true);
+            app.width = width;
+            let mut out = Vec::new();
+            for text in ["go", "aน้ำ\n界"] {
+                app.input.set(text);
+                key(&mut app, KeyCode::Enter, Some(&mut out));
+            }
+            app.input.set("draft");
+            app.input.home();
+            key(&mut app, KeyCode::Up, None);
+            assert_eq!(app.input.view().1, 1, "recall starts at the end");
+            key(&mut app, KeyCode::Up, None);
+            assert_eq!(app.input.text(), "aน้ำ\n界");
+            assert_eq!(app.input.view().1, 0);
+            key(&mut app, KeyCode::Up, None);
+            assert_eq!(app.input.text(), "go");
+            key(&mut app, KeyCode::Char('!'), None);
+            key(&mut app, KeyCode::Down, None);
+            assert_eq!(app.input.text(), "go!");
+            for expected in ["aน้ำ\n界", "aน้ำ\n界", "go"] {
+                key(&mut app, KeyCode::Up, None);
+                assert_eq!(app.input.text(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn overlays_take_navigation_and_approval_edits_stay_out_of_history() {
+        let mut app = queue_tests::new_app(true);
+        app.width = 6;
+        app.input.set("old");
+        key(&mut app, KeyCode::Enter, Some(&mut Vec::new()));
+        app.input.set("/stat");
+        let before = app.input.view();
+        let cursor = (before.1, before.2);
+        for code in [KeyCode::Up, KeyCode::Down, KeyCode::Home, KeyCode::End] {
+            key(&mut app, code, None);
+            assert_eq!(app.input.text(), "/stat");
+            let (_, row, col) = app.input.view();
+            assert_eq!((row, col), cursor);
+        }
+        app.panel = Some(panel::Panel::default());
+        app.input.set("aน้ำ界");
+        for code in [KeyCode::Up, KeyCode::Down, KeyCode::Home, KeyCode::End] {
+            key(&mut app, code, None);
+            assert_eq!(app.input.text(), "aน้ำ界");
+            assert_eq!(app.input.view().2, 5);
+        }
+        app.panel = None;
+        app.live.pending_approval = approval_card_tests::app_with_pending("ls")
+            .live
+            .pending_approval;
+        app.live.pending_approval.as_mut().unwrap().editing = true;
+        app.card_fits = true;
+        app.input.set("น้ำ界");
+        key(&mut app, KeyCode::Up, None);
+        assert_eq!(app.input.view().2, 4);
+        key(&mut app, KeyCode::Home, None);
+        app.last_notice = Some("refused".into());
+        let held = KeyEvent::new(KeyCode::Delete, KeyModifiers::SHIFT);
+        on_key(held, &mut app, None).unwrap();
+        assert!(app.last_notice.is_some(), "nothing was edited");
+        key(&mut app, KeyCode::Delete, None);
+        assert_eq!(app.input.text(), "界");
+        assert!(app.last_notice.is_none(), "a changed edit is a new act");
+        key(&mut app, KeyCode::End, None);
+        assert_eq!(app.input.view().2, 2);
+        key(&mut app, KeyCode::Enter, Some(&mut Vec::new()));
+        app.live.pending_approval = None;
+        key(&mut app, KeyCode::Up, None);
+        assert_eq!(app.input.text(), "old");
+    }
+
+    #[test]
+    fn up_down_and_delete_with_a_modifier_do_nothing() {
+        let mut app = queue_tests::new_app(true);
+        app.input.set("old");
+        key(&mut app, KeyCode::Enter, Some(&mut Vec::new()));
+        app.input.set("ab");
+        app.input.left();
+        for code in [KeyCode::Up, KeyCode::Down, KeyCode::Delete] {
+            for held in [
+                KeyModifiers::SHIFT,
+                KeyModifiers::ALT,
+                KeyModifiers::CONTROL,
+            ] {
+                on_key(KeyEvent::new(code, held), &mut app, None).unwrap();
+                assert_eq!((app.input.text(), app.input.view().2), ("ab", 1));
+            }
+        }
+        key(&mut app, KeyCode::Up, None);
+        assert_eq!(app.input.text(), "old");
+    }
+
+    #[test]
+    fn startup_lines_sent_under_a_recalled_line_keep_the_draft() {
+        let mut app = queue_tests::new_app(true);
+        app.history.record("first".into());
+        app.input.set("draft");
+        key(&mut app, KeyCode::Up, None);
+        assert_eq!(app.input.text(), "first");
+        app.startup_lines = Some((0..101).map(|n| format!("l{n}")).collect());
+        send_startup_lines(&mut app, Some(&mut Vec::new())).unwrap();
+        assert_eq!(app.input.text(), "first");
+        key(&mut app, KeyCode::Down, None);
+        assert_eq!(app.input.text(), "draft");
+        key(&mut app, KeyCode::Up, None);
+        assert_eq!(app.input.text(), "l100");
+    }
+
+    #[test]
+    fn arrow_escape_in_a_paste_is_text_not_history_navigation() {
+        let mut app = queue_tests::new_app(true);
+        app.input.set("old");
+        key(&mut app, KeyCode::Enter, Some(&mut Vec::new()));
+        on_paste(&mut app, "aน้ำ界\x1b[A");
+        assert_eq!(app.input.text(), "aน้ำ界\x1b[A");
+    }
+
     #[test]
     fn draft_height_tracks_displays_up_to_six_rows() {
         let _g = events::display_test_lock();
@@ -3394,6 +3650,7 @@ mod approval_card_tests {
         App {
             live: events::Live::test_with_pending(appr),
             input: input::Input::default(),
+            history: input::History::default(),
             live_mode: true,
             closed: false,
             pending: Vec::new(),
@@ -8410,8 +8667,12 @@ mod slash_tests {
             w.is_empty(),
             "the first esc closes the list, it does not cancel"
         );
-        key(&mut app, KeyCode::Up, &mut w);
+        // Tab still does not complete a closed list. Up now belongs to history.
         key(&mut app, KeyCode::Tab, &mut w);
+        assert_eq!(app.input.text(), "/st");
+        key(&mut app, KeyCode::Up, &mut w);
+        assert_eq!(app.input.text(), "/he");
+        key(&mut app, KeyCode::Down, &mut w);
         assert_eq!(app.input.text(), "/st");
         key(&mut app, KeyCode::Esc, &mut w);
         assert_eq!(
@@ -13261,6 +13522,24 @@ mod wire_tests {
         );
         app.pending.clear();
         (app, out)
+    }
+
+    #[test]
+    fn framed_input_history_records_sent_lines_but_not_a_local_refusal() {
+        let (mut app, mut out) = wired();
+        for line in ["aน้ำ界", "/model opus", "!pwd"] {
+            type_line(&mut app, line, &mut out);
+        }
+        let sent = out.len();
+        let refused = "/steer bad\x1bline";
+        app.input.set(refused);
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE, &mut out);
+        assert_eq!(out.len(), sent);
+        assert_eq!(app.input.text(), refused);
+        for expected in ["!pwd", "/model opus", "aน้ำ界"] {
+            key(&mut app, KeyCode::Up, KeyModifiers::NONE, &mut out);
+            assert_eq!(app.input.text(), expected);
+        }
     }
 
     /// The same, with a turn that waits for the answer to `ls` (request `req1`).

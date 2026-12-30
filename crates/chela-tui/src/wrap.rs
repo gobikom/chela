@@ -12,40 +12,30 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::thai_words;
 
-/// Wrap an editable draft at whole clusters, keeping the cursor in display cells.
-pub fn input_rows(text: &str, cursor: usize, width: usize) -> (Vec<&str>, usize, usize) {
+use std::ops::Range;
+
+/// Byte ranges for the draft's rows. The cursor-only row is added by the editor.
+pub fn input_rows(text: &str, width: usize) -> Vec<Range<usize>> {
     let width = width.max(1);
     let mut rows = Vec::new();
     let (mut start, mut at, mut used) = (0, 0, 0);
-    let (mut row, mut col) = (0, 0);
     for unit in thai_words::units(text) {
-        let newline = unit.ends_with('\n');
-        let w = if newline { 0 } else { crate::cells(unit) };
-        if used > 0 && (used + w > width || (used == width && at == cursor)) {
-            rows.push(&text[start..at]);
-            (start, used) = (at, 0);
-        }
-        if (at..at + unit.len()).contains(&cursor) {
-            // The editor may stop inside an already decomposed sara am.
-            (row, col) = (rows.len(), used + crate::cells(&text[at..cursor]));
-        }
-        if newline {
-            rows.push(&text[start..at]);
+        if unit.ends_with('\n') {
+            rows.push(start..at);
             (start, used) = (at + unit.len(), 0);
         } else {
+            let w = crate::cells(unit);
+            // A tab or CR (width 0) after a full row starts the next one, as the cursor before it does.
+            if used > 0 && (used + w > width || w == 0 && used == width) {
+                rows.push(start..at);
+                (start, used) = (at, 0);
+            }
             used += w.min(width);
         }
         at += unit.len();
     }
-    rows.push(&text[start..]);
-    if cursor == at {
-        if used == width {
-            rows.push("");
-            used = 0;
-        }
-        (row, col) = (rows.len() - 1, used);
-    }
-    (rows, row, col)
+    rows.push(start..at);
+    rows
 }
 
 /// Split one logical line (spans, may contain '\n') into rows no wider than `width`.
@@ -141,6 +131,11 @@ fn flush_chunk(row: &mut Vec<Span<'static>>, chunk: &mut String, like: &Span<'st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_rows_at_width_0_are_one_cell_wide() {
+        assert_eq!(input_rows("ab", 0), [0..1, 1..2]);
+    }
     use unicode_width::UnicodeWidthStr;
 
     fn text(rows: &[Line<'static>]) -> Vec<String> {
