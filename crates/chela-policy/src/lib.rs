@@ -692,15 +692,24 @@ pub mod process_registry {
         }
         record_signal(pgid, libc::SIGSTOP);
         let deadline = Instant::now() + STOP_WAIT;
-        while crate::group_liveness::all_members_stopped(pgid) == Some(false)
-            && Instant::now() < deadline
-        {
-            std::thread::yield_now();
+        loop {
+            let stopped = crate::group_liveness::all_members_stopped(pgid);
+            if stopped == Some(true) || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            // The member list cannot be read here: that short sleep is the whole wait.
+            if stopped.is_none() {
+                break;
+            }
+            // A child forked before its parent stopped has no pending SIGSTOP: freeze it too.
+            let _ = signal_raw(pgid, libc::SIGSTOP);
         }
         record_signal(pgid, libc::SIGTERM);
         let result = signal_raw(pgid, libc::SIGTERM);
         // Always thaw, even if SIGTERM failed: a stopped group whose sender dies stays
-        // stopped. No fallible step may sit between SIGSTOP and SIGCONT.
+        // stopped. No fallible step may sit between SIGSTOP and SIGCONT. A SIGKILL of chela
+        // itself in between leaves the group stopped (docs/DESIGN.md).
         record_signal(pgid, libc::SIGCONT);
         let _ = signal_raw(pgid, libc::SIGCONT);
         result
@@ -884,6 +893,8 @@ pub mod process_registry {
         clock: &mut dyn FnMut() -> Instant,
         pause: &mut dyn FnMut(),
     ) -> Sweep {
+        // The freeze before each SIGTERM counts towards the grace.
+        let deadline = clock() + grace;
         let mut sweep = Sweep::default();
         let mut live = Vec::new();
         for &pgid in pgids {
@@ -907,7 +918,6 @@ pub mod process_registry {
                 }
             }
         }
-        let deadline = clock() + grace;
         loop {
             live.retain(|pgid| !gone(*pgid));
             if live.is_empty() || clock() >= deadline {

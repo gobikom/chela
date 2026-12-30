@@ -357,6 +357,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The real member list: a group counts as stopped only once SIGSTOP has reached it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_real_group_is_seen_stopped_and_running() {
+        use std::os::unix::process::CommandExt as _;
+        let mut child = std::process::Command::new("sleep")
+            .arg("1000")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = child.id() as i32;
+        let before = all_members_stopped(pgid);
+        // SAFETY: the group is this test's own child, not reaped yet.
+        unsafe { libc::kill(-pgid, libc::SIGSTOP) };
+        let stopped = (0..500).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            all_members_stopped(pgid) == Some(true)
+        });
+        // SAFETY: as above.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        child.wait().unwrap();
+        assert_eq!((before, stopped), (Some(false), true));
+    }
+
     /// An unparsable entry makes the list unknown. Every other member is a zombie, so the
     /// answer does not depend on the order `read_dir` yields them.
     #[test]

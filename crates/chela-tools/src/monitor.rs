@@ -1105,7 +1105,8 @@ impl MonitorSupervisor {
         // SIGTERM now; the inline grace path below handles grace + SIGKILL + drain.
         kill_group(handle.pgid, SIGTERM);
         // (Registry lock still held ONLY for the tombstone-race re-insert below;
-        // every wait happens after `drop(inner)` in the success path.)
+        // every longer wait happens after `drop(inner)` in the success path. SIGTERM itself
+        // may take up to 50 ms, for a member that cannot stop at once.)
         let child = handle.child.take();
         let stdout = handle.stdout.take();
         let stderr = handle.stderr.take();
@@ -1673,7 +1674,8 @@ fn reaper_loop(shared: Arc<SupervisorShared>, grace: Duration) {
                 .map(|(id, _)| id.clone())
                 .collect()
         };
-        // SIGTERM all expired groups under lock (signal only, no wait).
+        // SIGTERM all expired groups under lock (no wait for them to end; each signal may take
+        // up to 50 ms, for a member that cannot stop at once).
         {
             let inner = shared.inner.lock().unwrap_or_else(poisoned);
             for id in &expired {
@@ -2467,10 +2469,22 @@ mod tests_lifecycle {
                     let mut sup = MonitorSupervisor::new();
                     for k in (worker..RUNS).step_by(WORKERS) {
                         let marker = dir.join(format!("next-{k}"));
-                        let command = format!("sleep 1000; touch '{}'", marker.display());
+                        let ready = dir.join(format!("ready-{k}"));
+                        let command = format!(
+                            "touch '{}'; sleep 1000; touch '{}'",
+                            ready.display(),
+                            marker.display()
+                        );
                         let id = sup.start(&start_input(&command, 60), None).expect("start");
-                        // Let the shell reach its first step before the teardown.
-                        std::thread::sleep(Duration::from_millis(80));
+                        // Let the shell reach its long step before the teardown.
+                        for _ in 0..1500 {
+                            if ready.exists() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        assert!(ready.exists(), "the shell did not start");
+                        std::thread::sleep(Duration::from_millis(20));
                         let _ = sup.stop(&id).expect("stop");
                         if marker.exists() {
                             hits.fetch_add(1, Ordering::SeqCst);
@@ -2490,14 +2504,22 @@ mod tests_lifecycle {
         let dir = tempfile::tempdir().expect("tempdir");
         let cleaned = dir.path().join("cleaned");
         let next = dir.path().join("next");
+        let ready = dir.path().join("ready");
         let command = format!(
-            "trap \"touch '{}'; exit\" TERM; sleep 1000; touch '{}'",
+            "trap \"touch '{}'; exit\" TERM; touch '{}'; sleep 1000; touch '{}'",
             cleaned.display(),
+            ready.display(),
             next.display()
         );
         let mut sup = MonitorSupervisor::new();
         let id = sup.start(&start_input(&command, 60), None).expect("start");
-        std::thread::sleep(Duration::from_millis(80));
+        for _ in 0..1500 {
+            if ready.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ready.exists(), "the shell did not set its trap");
         let _ = sup.stop(&id).expect("stop");
         assert!(cleaned.exists(), "the TERM trap did not run");
         assert!(!next.exists(), "the step after the trapped sleep ran");

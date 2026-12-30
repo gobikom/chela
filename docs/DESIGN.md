@@ -475,7 +475,8 @@ servers, bash and agent trees) is frozen with SIGSTOP, sent SIGTERM and resumed 
 (so no later shell step starts before the signal, while a TERM trap still runs), then gets
 SIGKILL after up to 2 seconds (chela#1156), so the exit can land up to about 2 seconds after
 the 35-second mark. Only tracked groups are swept: a child that left its group (`setsid`) or a
-`kill -9` of chela itself is not covered. A dropped stdio MCP client does the
+`kill -9` of chela itself is not covered; one that lands inside a freeze (at most about 50 ms)
+leaves that group stopped until someone resumes or kills it. A dropped stdio MCP client does the
 same TERM then KILL to its server's group, blocking the dropping thread up to
 2 seconds while a member survives SIGTERM.
 Once armed, the one-shot body, including building its output emitter, runs inside
