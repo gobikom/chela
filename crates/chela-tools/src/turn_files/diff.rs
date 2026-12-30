@@ -97,7 +97,7 @@ impl Reply {
         let b = redactor.redact_for_display_json(new_text);
         if a == b {
             self.header(&format!(
-                "{header} +0 -0{mode}, changed only in masked text"
+                "{header} +0 -0{mode}, changed only in masked values"
             ));
             return;
         }
@@ -115,10 +115,15 @@ impl Reply {
         let _ = write!(header, " +{added} -{removed}{mode}");
         let show = self.header(&header);
         if show && before.is_some() && !redactor.has_multiline_labels() {
-            header.clear();
-            append_masked_note(&mut header, (&a, &b), (old_text, new_text), &edits);
-            if !header.is_empty() {
-                self.masked_notes.push((self.text.len() - 1, header));
+            let mut note = String::new();
+            append_masked_note(&mut note, (&a, &b), (old_text, new_text), &edits);
+            if !note.is_empty() {
+                // The command display redacts each whole line with one_line_safe.
+                let expected = format!("{}{note}", redactor.one_line_safe(&header));
+                header.push_str(&note);
+                if redactor.one_line_safe(&header) == expected {
+                    self.masked_notes.push((self.text.len() - 1, note));
+                }
             }
         }
         let mut left = if show {
@@ -341,7 +346,7 @@ fn append_masked_note(
         }) || edits.last().is_some_and(|e| {
             e.old.end < a.len() && differs(tail(old, a, e.old.end), tail(new, b, e.new.end))
         }) {
-            header.push_str(", some lines changed only in masked text");
+            header.push_str(", some lines changed only in masked values");
         }
         return;
     }
@@ -361,9 +366,9 @@ fn append_masked_note(
     }
     match count {
         0 => (),
-        1 => header.push_str(", 1 more line changed only in masked text"),
+        1 => header.push_str(", 1 more line changed only in masked values"),
         _ => {
-            let _ = write!(header, ", {count} more lines changed only in masked text");
+            let _ = write!(header, ", {count} more lines changed only in masked values");
         }
     }
 }
@@ -558,7 +563,7 @@ mod tests {
         let a = key("fixture-body-a");
         let b = key("fixture-body-b");
         let masked = show(Some(a.as_bytes()), b.as_bytes(), 0o644, &r);
-        assert!(masked.contains("changed only in masked text") && !masked.contains("@@"));
+        assert!(masked.contains("changed only in masked values") && !masked.contains("@@"));
         let created = show(None, a.as_bytes(), 0o644, &r);
         assert!(created.contains("[REDACTED:private-key]") && !created.contains("fixture-body-a"));
     }
@@ -586,7 +591,7 @@ mod tests {
         }
     }
 
-    const MASKED_NOTE: &str = ", 1 more line changed only in masked text";
+    const MASKED_NOTE: &str = ", 1 more line changed only in masked values";
     const FILE_HEADER: &str = "  \"file\": edited +1 -1\n";
     const FILE_HUNK: &str = "@@ -1,2 +1,2 @@\n [REDACTED:TEST]\n-before\n+after\n";
     const LATER_HEADER: &str =
@@ -607,6 +612,60 @@ mod tests {
                 image(new.as_bytes(), 0o644),
             )),
             &f.0,
+        );
+    }
+
+    fn check_masked_note_collision(label: &str, value: &str) {
+        let f = MaskedFixture(SecretRedactor::new(&HashMap::from([
+            ("TEST".into(), MaskedFixture::OLD.into()),
+            (label.into(), value.into()),
+        ])));
+        let displayed_header = |hidden_change| {
+            let mut reply = Reply::new(1);
+            masked_edit(&mut reply, "\"file\"", hidden_change, &f);
+            let (_, text) = reply.finish();
+            f.0.one_line_safe(text.lines().nth(1).unwrap())
+        };
+        let bare = displayed_header(false);
+        assert_eq!(bare, FILE_HEADER.trim_end());
+        assert_eq!(displayed_header(true), bare);
+    }
+
+    #[test]
+    fn masked_note_does_not_mask_both_counts() {
+        check_masked_note_collision("AUX", "edited +1 -1, 1 more line");
+    }
+
+    #[test]
+    fn masked_note_does_not_mask_removed_count() {
+        check_masked_note_collision("COLLISION", "-1, 1 more line");
+    }
+
+    #[test]
+    fn masked_only_header_keeps_main_file_selection_at_cap() {
+        let f = MaskedFixture::new();
+        let mut reply = Reply::new(1);
+        let pad = format!("{}\n", "ก".repeat(500)).repeat(348)
+            + &format!("{}{}\n", "ก".repeat(292), "x".repeat(20));
+        reply.file("\"pad\"", Ok((None, image(pad.as_bytes(), 0o644))), &f.0);
+        reply.file(
+            "\"file\"",
+            Ok((
+                Some(Arc::new(image(b"syntheticfixture\n", 0o644))),
+                image(b"synthetic\tfixture\n", 0o644),
+            )),
+            &f.0,
+        );
+        reply.file("\"z\"", Ok((None, image(b"", 0o644))), &f.0);
+        let (code, text) = reply.finish();
+        assert_eq!(code, "partial");
+        let headers: Vec<_> = text
+            .lines()
+            .filter(|line| line.starts_with("  \""))
+            .collect();
+        assert_eq!(
+            headers,
+            ["  \"pad\": created +349 -0", "  \"z\": created +0 -0"]
         );
     }
 
@@ -715,13 +774,13 @@ mod tests {
                 new_value,
                 old_value,
                 old_value,
-                "1 more line changed only in masked text",
+                "1 more line changed only in masked values",
             ),
             (
                 old_value,
                 new_value,
                 new_value,
-                "2 more lines changed only in masked text",
+                "2 more lines changed only in masked values",
             ),
         ] {
             let new = file(first, middle, last, "after");
@@ -740,7 +799,7 @@ mod tests {
             MaskedFixture::NEW
         );
         let text = f.diff(Some(&old), &new);
-        assert!(text.contains("edited +4 -2, 1 more line changed only in masked text\n"));
+        assert!(text.contains("edited +4 -2, 1 more line changed only in masked values\n"));
         assert!(text.contains(" [REDACTED:TEST]\\r\n"));
         assert!(!text.contains("+[REDACTED:") && !text.contains("-[REDACTED:"));
     }
@@ -762,7 +821,7 @@ mod tests {
             let old = format!("before\n{a}\n");
             let new = format!("after\n{b}\n");
             let text = f.diff(Some(&old), &new);
-            assert!(text.contains("edited +1 -1, some lines changed only in masked text\n"));
+            assert!(text.contains("edited +1 -1, some lines changed only in masked values\n"));
         }
         let old = format!("{a}\nbefore\n");
         let new = format!("{a}\nafter\n");
@@ -782,7 +841,7 @@ mod tests {
             Some(&file("before", MaskedFixture::OLD)),
             &file("after", MaskedFixture::NEW),
         );
-        assert!(text.contains("edited +2199 -2199, 3 more lines changed only in masked text\n"));
+        assert!(text.contains("edited +2199 -2199, 3 more lines changed only in masked values\n"));
         assert!(text.contains("4002 diff lines not shown"));
     }
 
