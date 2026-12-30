@@ -12,13 +12,13 @@
 
 Working on the first line.
 
+
+
+
+
+
 ⠋ working   ⧗ queued (2): second   turn 1 · $0.00 · events 7
 ┌ ❯ ───────────────────────────────────────────────────────────────────────────┐
 │                                                                              │
-│                                                                              │
-│                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
 chela-tui · enter queue · esc cancel · alt+enter steer · /help · ctrl+c×2 quit
-
-
-

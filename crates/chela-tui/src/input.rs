@@ -65,7 +65,12 @@ impl Input {
         std::mem::take(&mut self.text)
     }
 
-    /// Lines to draw, plus the cursor as (row, display column).
+    /// Soft-wrapped display rows and cursor, without changing the draft.
+    pub fn wrapped(&self, width: usize) -> (Vec<&str>, usize, usize) {
+        crate::wrap::input_rows(&self.text, self.cursor, width)
+    }
+
+    /// Lines to draw on the approval card, plus the cursor as (row, display column).
     pub fn view(&self) -> (Vec<&str>, usize, usize) {
         let before = &self.text[..self.cursor];
         let row = before.matches('\n').count();
@@ -112,6 +117,47 @@ mod tests {
         assert_eq!(i.view().2, 4);
         i.left();
         assert_eq!(i.view().2, 3);
+    }
+
+    #[test]
+    fn display_wrap_tracks_every_cluster_edge() {
+        let mut i = Input::default();
+        for thai in ["น้ำ", "น้ํา"] {
+            let text = format!("a{thai}👩🏽‍💻界xyz\n");
+            i.set(&text);
+            i.left();
+            i.home();
+            for (row, col) in [(0, 0), (0, 1)] {
+                assert_eq!(
+                    i.wrapped(4),
+                    (vec![&text[..1 + thai.len()], "👩🏽‍💻界", "xyz", ""], row, col)
+                );
+                i.right();
+            }
+            if thai == "น้ํา" {
+                assert_eq!((i.wrapped(4).1, i.wrapped(4).2), (0, 2));
+                i.right();
+            }
+            for (row, col) in [(1, 0), (1, 2), (2, 0), (2, 1), (2, 2), (2, 3), (3, 0)] {
+                let (_, y, x) = i.wrapped(4);
+                assert_eq!((y, x), (row, col));
+                i.right();
+            }
+            assert_eq!(i.take(), text);
+        }
+    }
+
+    #[test]
+    fn full_row_wraps_cursor_before_end_or_newline() {
+        let mut i = Input::default();
+        i.set("ab界");
+        assert_eq!(i.wrapped(4), (vec!["ab界", ""], 1, 0));
+        i.insert("\n");
+        assert_eq!(i.wrapped(4), (vec!["ab界", ""], 1, 0));
+        i.left();
+        assert_eq!(i.wrapped(4), (vec!["ab界", "", ""], 1, 0));
+        i.left();
+        assert_eq!(i.wrapped(4), (vec!["ab界", ""], 0, 2));
     }
 
     #[test]
