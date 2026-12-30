@@ -2,4 +2,4 @@
 # count wins, and a call that only started is no answer.
 # Production delta against dcb8eb2d, measured with scripts/loc-count.py (tests excluded).
 [budgets]
-chela-providers = 7
+chela-providers = 12
