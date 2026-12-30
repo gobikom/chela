@@ -546,8 +546,17 @@ impl InputQueue {
 
     /// E2 chela exit, E3 quit, E8 TUI error: `not run (<reason>)` rows (count-only: if asked).
     pub fn closed(&mut self, reason: &str, count_only: bool) -> Vec<Logical> {
-        // Inbox steers may already have run; only an ack can say they did not.
-        self.frames.retain(|_, line| {
+        // Receipt by the inbox is not proof the model read it.
+        let steer_row = |text| closing_row(format!("steer not confirmed sent (quit): {text}"));
+        let mut steers = Vec::new();
+        if reason == "quit" {
+            steers.extend(self.steers.drain(..).map(|(_, text, _)| steer_row(text)));
+        }
+        self.frames.retain(|seq, line| {
+            if reason == "quit" && line.state == FrameState::Steering {
+                steers.push(steer_row(steer_text(&line.text)));
+                self.listed.insert(*seq, line.text.clone());
+            }
             matches!(
                 line.state,
                 FrameState::Sent | FrameState::Model | FrameState::Queued
@@ -576,6 +585,7 @@ impl InputQueue {
                 let tail = t.map(|t| format!(": {t}")).unwrap_or_default();
                 closing_row(format!("not run ({reason}){tail}"))
             })
+            .chain(steers)
             .collect()
     }
 
@@ -597,6 +607,38 @@ impl InputQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_715_framed_quit_reports_only_the_unconfirmed_inbox_steer() {
+        let mut queue = InputQueue::default();
+        for (seq, text) in [(1, "/steer taken"), (2, "/steer waiting")] {
+            queue.sent_frame(seq, text, true, false, true, false);
+            queue.apply_frame(InputFact::Received {
+                seq,
+                disposition: "steer".into(),
+                waiting: 0,
+            });
+        }
+        queue.apply_frame(InputFact::Taken {
+            seq: 1,
+            source: "steer".into(),
+            kind: "turn".into(),
+            waiting: 0,
+        });
+        assert!(queue.closed("quit", false).is_empty());
+        queue.sent_frame(3, "/steer waiting", true, false, true, false);
+        queue.apply_frame(InputFact::Received {
+            seq: 3,
+            disposition: "steer".into(),
+            waiting: 0,
+        });
+        assert_eq!(
+            queue.closed("quit", false),
+            [closing_row(
+                "steer not confirmed sent (quit): waiting".into()
+            )]
+        );
+    }
 
     #[test]
     fn plain_queue_still_pairs_by_write_order_and_echoes_on_take() {

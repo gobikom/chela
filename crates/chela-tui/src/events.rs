@@ -535,10 +535,15 @@ fn short(v: &Value, key: &str) -> String {
     row
 }
 
+/// Tags a notice for word wrapping without adding a visible modifier.
+pub fn notice_style(style: Style) -> Style {
+    style.remove_modifier(Modifier::UNDERLINED)
+}
+
 /// #609: one notice row. Only chela-tui's own words (`label`) get the colour and the own tag;
 /// what the wire said (`rest`) is dim.
 fn notice(mark: &str, color: Color, label: &str, rest: String) -> Vec<Logical> {
-    let style = own(fg(color).add_modifier(Modifier::BOLD));
+    let style = notice_style(own(fg(color).add_modifier(Modifier::BOLD)));
     vec![vec![s(format!("{mark} {label} "), style), s(rest, dim())]]
 }
 
@@ -1367,7 +1372,7 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
                 str_of(&v, "path"),
                 str_of(&v, "errno"),
             ),
-            dim(),
+            notice_style(dim()),
         )]],
         // chela#281 PR-281b: a REPL command's reply (the plain REPL prints it to stderr, which
         // this client never shows); the child redacts each line, and this consumer scrubs again.
@@ -1631,7 +1636,7 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
                 format!("{base} — {reason}")
             };
             vec![vec![
-                s(format!("──── {} ", glyph("⟲", "~")), own(fg(Color::Cyan))),
+                s(format!("──── {} ", glyph("⟲", "~")), notice_style(own(fg(Color::Cyan)))),
                 s(format!("/compact: {label} ────"), fg(Color::Cyan)),
             ]]
         }

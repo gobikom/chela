@@ -272,7 +272,8 @@ pub fn frame_for(text: &str, skills: &[Listed], commands: Option<&[String]>) -> 
     if skills.iter().any(|(skill, ..)| skill == name) {
         return Ok(json!({"type": "prompt", "skill": name, "text": rest}));
     }
-    Ok(json!({"type": "prompt", "text": line}))
+    let prompt = text.trim_matches(|c: char| c.is_whitespace() && c != '\t');
+    Ok(json!({"type": "prompt", "text": prompt}))
 }
 
 /// Let chela choose the sandbox. An explicit command setting takes precedence.
@@ -308,6 +309,7 @@ mod tests {
     fn each_line_becomes_its_frame_or_is_refused() {
         for (line, want) in [
             ("hi", json!({"type": "prompt", "text": "hi"})),
+            (" \ta\tb\t ", json!({"type": "prompt", "text": "\ta\tb\t"})),
             (" a\n b ", json!({"type": "prompt", "text": "a\n b"})),
             ("/model opus", json!({"type": "set_model", "model": "opus"})),
             ("STOP", json!({"type": "interrupt"})),

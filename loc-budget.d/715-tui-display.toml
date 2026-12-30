@@ -1,0 +1,4 @@
+# Refs chela#715: fix draft display and cursor placement, clear the old viewport before resize, wrap notices, and report waiting steers on quit.
+# Production LOC from scripts/loc-count.py: chela-tui 9071 to 9222.
+[budgets]
+chela-tui = 151
