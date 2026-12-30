@@ -1962,7 +1962,9 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
             }
         }
 
-        struct StalledSweep(SweepChild);
+        struct StalledSweep {
+            _child: SweepChild,
+        }
 
         impl SweepTarget for StalledSweep {
             fn sweep_term(&self, _: &Cell<Duration>) -> Result<(), i32> {
@@ -2128,7 +2130,7 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
                 let registered = SweepChild::sleeping(false);
                 let pid = registered.0.id();
                 let owner: Arc<dyn SweepTarget> = if mode == "stalled" {
-                    Arc::new(StalledSweep(registered))
+                    Arc::new(StalledSweep { _child: registered })
                 } else {
                     Arc::new(Ordinary(registered))
                 };
