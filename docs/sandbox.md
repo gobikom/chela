@@ -197,9 +197,14 @@ have run). With no preset (or `--sandbox
 danger-full-access`) a call runs unconfined: stderr warns as above (`chela: WARNING tool
 call running WITHOUT filesystem confinement: filesystem confinement not requested for this
 call`), and `CHELA_REQUIRE_CONFINEMENT` set to a refusing value such as `1` refuses it
-instead (parsed as above). A subagent watches its
-parent (kqueue `NOTE_EXIT`) and exits with its process groups when the parent dies by any
-means, as `PR_SET_PDEATHSIG` does on Linux. `chela --interactive --approval-channel` is
+instead (parsed as above). On macOS a subagent watches its parent (kqueue `NOTE_EXIT`)
+and attempts a bounded sweep of its tracked groups when the parent dies. It reports
+sweep failures if the watchdog has not already ended the process. It can miss
+an in-flight spawn that does not register in time, an unfinished sweep, or a command
+that has left its tracked group. Linux uses `PR_SET_PDEATHSIG` with
+SIGKILL instead: an abrupt parent death can kill the subagent before it cleans up its
+separate command groups. On either OS, SIGKILL sent directly to a subagent can leave
+those groups running. `chela --interactive --approval-channel` is
 offered only to a chela signed with hardened runtime, see [The approval channel on
 macOS](approvals.md#the-approval-channel-on-macos).
 

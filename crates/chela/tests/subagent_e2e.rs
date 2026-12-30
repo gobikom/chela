@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use chela_transport::session_spool::input::{parse_auth_init_line, sign_frame};
 use serde_json::{json, Value};
 
 const LIMIT: Duration = Duration::from_secs(120);
@@ -621,6 +622,376 @@ fn unknown_subagent_type_is_a_tool_error_and_starts_no_child() {
         "no child may have started"
     );
     cleanup(&run.root);
+}
+
+#[test]
+fn fast_exit_does_not_publish_a_staged_result() {
+    check_staged_fast_exit(false);
+}
+
+#[test]
+fn fast_exit_does_not_publish_a_batch_result() {
+    check_staged_fast_exit(true);
+}
+
+fn check_staged_fast_exit(batch: bool) {
+    use chela_kernel::capability::{Capabilities, Ceiling, PolicyLevel, Request};
+    use chela_kernel::worker::{Collected, DispatchId, Job, Worker};
+    use chela_policy::process_registry::FAST_EXIT_SIGNAL;
+    use chela_tools::agent_defs::AgentRegistry;
+    use chela_tools::exec_kind::ChelaPrint;
+    use chela_tools::subagent::{SubagentContext, SubagentNote};
+    use chela_tools::worker_exec::ExecWorker;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join("home");
+    std::fs::create_dir(&home).unwrap();
+    let state = root.join(".task-state");
+    std::fs::create_dir(&state).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let bin = root.join("staged-chela");
+    std::fs::write(&bin, format!(r#"#!/bin/sh
+export HOME='{home}' CHELA_HOME='{home}' ANTHROPIC_API_KEY=sk-ant-mock ANTHROPIC_BASE_URL=http://{addr}
+printf '%s\n' "$$" > '{root}/pid'
+previous=''
+for arg; do
+    if [ "$previous" = --result ]; then printf '%s\n' "$arg" > '{root}/result-path'; fi
+    previous="$arg"
+done
+cd '{root}' || exit 1
+exec '{chela}' "$@" >'{root}/stdout' 2>'{root}/stderr'
+"#, home=home.display(), root=root.display(), addr=listener.local_addr().unwrap(), chela=env!("CARGO_BIN_EXE_chela"))).unwrap();
+    std::fs::set_permissions(&bin, PermissionsExt::from_mode(0o700)).unwrap();
+    std::fs::write(
+        root.join("staged.json"),
+        json!({
+            "schema": 1, "task_id": "staged", "status": "completed",
+            "exit_reason": "done", "exit_code": 0, "summary": "incomplete fixture result",
+            "artifacts": [], "decisions": [], "pending": [], "chain_depth": 0,
+            "context_pct_at_exit": 0, "cost": {"input_tokens": 1, "output_tokens": 1, "usd": 0.5},
+            "duration_secs": 0.0, "truncated": false, "persisted": false,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let ceiling = Ceiling::new(
+        Capabilities {
+            tools: Default::default(),
+            policy: PolicyLevel::AllowAll,
+            policy_explicit: true,
+            profile: None,
+            trusted_paths: vec![root.clone()],
+            task_state_root: (!batch).then_some(state),
+            ping_reply_root: None,
+            sandbox: None,
+            gh_flags: vec![],
+            tmux_flags: vec![],
+            approval_tools: Default::default(),
+            attended: false,
+            subscription_auth: false,
+            session_id: None,
+        },
+        str::to_owned,
+    )
+    .with_hooks_fingerprint(chela_kernel::config::hooks_fingerprint(&Value::Null))
+    .with_programs(std::slice::from_ref(&bin))
+    .unwrap();
+    let pid_file = root.join("pid");
+    let fixture = root.clone();
+    let send_signal = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!(
+                    "child did not reach its first request: {e}; {}",
+                    std::fs::read_to_string(fixture.join("stdout")).unwrap_or_default()
+                ),
+            }
+        };
+        // The request proves the signal waiter is armed and startup has cleared any stale result.
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert!(read_request(&mut stream).is_some());
+        let path = std::fs::read_to_string(fixture.join("result-path")).unwrap();
+        std::fs::copy(fixture.join("staged.json"), path.trim_end()).unwrap();
+        let pid: i32 = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(pid > 1);
+        // SAFETY: this fixture wrote its own PID before exec and is waiting for this reply.
+        assert_eq!(unsafe { libc::kill(pid, FAST_EXIT_SIGNAL) }, 0);
+        // Keep the connection open until the child exits, so it cannot retry.
+        let _ = stream.read(&mut [0]);
+    });
+    if batch {
+        let mut worker = ExecWorker::new(ChelaPrint::new(bin)).with_stall(Duration::from_secs(15));
+        let job = Job {
+            task_id: 1,
+            attempt: 1,
+            dispatch_id: DispatchId::mint(),
+            spec_json: json!({"prompt": "go", "model": "claude-opus-5"}).to_string(),
+            irreversible_grant: None,
+        };
+        let handle = worker
+            .dispatch(&job, ceiling.admit(&Request::default()).unwrap())
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let result = loop {
+            match worker.collect(&handle) {
+                Collected::Result(result) => break result,
+                Collected::NotReady if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                other => panic!("worker did not finish: {other:?}"),
+            }
+        };
+        send_signal.join().unwrap();
+        assert_eq!(result.exit_reason, "signal", "{result:?}");
+        assert_eq!(result.cost.usd, None, "{result:?}");
+        assert!(!result.summary.contains("incomplete fixture result"));
+    } else {
+        let cost = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&cost);
+        let ctx = SubagentContext {
+            chela_bin: bin,
+            parent_model: "claude-opus-5".into(),
+            parent_agent_id: "parent".into(),
+            ceiling,
+            registry: AgentRegistry::discover(&root, None),
+            stall: Duration::from_secs(15),
+            caller_timeout_floor: Duration::ZERO,
+            logs_dir: Some(root.join("logs")),
+            cancel: None,
+            on_note: Some(Arc::new(move |note| {
+                if let SubagentNote::End { cost_usd, .. } = note {
+                    *seen.lock().unwrap() = Some(cost_usd);
+                }
+                Ok(())
+            })),
+            background: Arc::default(),
+            budget: None,
+            attendance: None,
+        };
+        let error = ctx
+            .run_blocking(
+                "staged",
+                r#"{"subagent_type":"fork","description":"d","prompt":"go"}"#,
+            )
+            .unwrap_err()
+            .to_string();
+        send_signal.join().unwrap();
+        assert!(error.contains("killed by signal"), "{error}");
+        assert!(!error.contains("incomplete fixture result"), "{error}");
+        assert_eq!(*cost.lock().unwrap(), Some(None));
+    }
+}
+
+struct ForcedSession {
+    child: std::process::Child,
+    root: tempfile::TempDir,
+}
+
+impl ForcedSession {
+    fn ready_commands(&self) -> Vec<u32> {
+        std::fs::read_dir(self.root.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                name.to_str()?.strip_prefix("ready-")?.parse().ok()
+            })
+            .collect()
+    }
+}
+
+impl Drop for ForcedSession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for pid in self.ready_commands() {
+            if self
+                .root
+                .path()
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|marker| command_running(pid, marker))
+            {
+                // SAFETY: this PID belongs to our fixture's uniquely marked command, which
+                // leads its own group.
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                    libc::kill(pid as i32, libc::SIGKILL);
+                }
+            }
+        }
+    }
+}
+
+fn command_running(pid: u32, marker: &str) -> bool {
+    let Ok(output) = Command::new("/bin/ps")
+        .args(["-ww", "-o", "stat=", "-o", "args=", "-p", &pid.to_string()])
+        .output()
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    !text.trim_start().starts_with('Z') && text.contains(marker)
+}
+
+#[test]
+fn second_term_sweeps_five_subagents_already_cleaning_up() {
+    let root = tempfile::Builder::new()
+        .prefix("chela-705-")
+        .tempdir()
+        .unwrap();
+    for dir in ["home", "chela-home", "tmp", ".claude/agents"] {
+        std::fs::create_dir_all(root.path().join(dir)).unwrap();
+    }
+    std::fs::write(
+        root.path().join(".claude/agents/rev.md"),
+        "---\nname: rev\ndescription: d\ntools: Bash\n---\nRun the command.",
+    )
+    .unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let agent = json!({"subagent_type": "rev", "description": "d", "prompt": "p"});
+    let calls = ["toolu_1", "toolu_2", "toolu_3", "toolu_4", "toolu_5"]
+        .map(|id| (id, "agent", agent.clone()));
+    let parent_reply = tool_calls_sse(&calls);
+    let marker = root
+        .path()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let child_reply = tool_call_sse(
+        "bash",
+        &json!({"command": format!(r#"/bin/sh -c 'kill -USR2 $$; exit 0'; test "$?" -eq {} || exit 1; exec /bin/bash -c 'trap "touch term-$$" TERM; touch ready-$$; until [ "$SECONDS" -ge 20 ]; do sleep 0.02; done' {marker}"#, 128 + libc::SIGUSR2), "timeout": 30000}),
+    );
+    listener.set_nonblocking(true).unwrap();
+    let provider = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        for i in 0..6 {
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("fixture provider did not get request {i}: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            if read_request(&mut stream).is_some() {
+                let reply = if i == 0 { &parent_reply } else { &child_reply };
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{reply}");
+            }
+        }
+    });
+    let child = Command::new(env!("CARGO_BIN_EXE_chela"))
+        .args([
+            "--interactive",
+            "--input-format",
+            "stream-json",
+            "--policy",
+            "allow-all",
+        ])
+        .current_dir(root.path())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", root.path().join("home"))
+        .env("CHELA_HOME", root.path().join("chela-home"))
+        .env("TMPDIR", root.path().join("tmp"))
+        .env("CHELA_MODEL", "claude-opus-5")
+        .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+        .env("ANTHROPIC_BASE_URL", url)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(root.path().join("stderr")).unwrap())
+        .spawn()
+        .unwrap();
+    let mut session = ForcedSession { child, root };
+    let mut stdin = session.child.stdin.take().unwrap();
+    let init = r#"{"type":"auth_init","key":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="}"#;
+    writeln!(stdin, "{init}").unwrap();
+    let key = parse_auth_init_line(init).unwrap();
+    let frame = json!({"type": "prompt", "id": "p1", "text": "go", "epoch": 0, "n": 1});
+    writeln!(stdin, "{}", sign_frame(&key, &frame)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let commands = loop {
+        let commands = session.ready_commands();
+        if commands.len() == 5 {
+            break commands;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "only {commands:?} started: {}",
+            std::fs::read_to_string(session.root.path().join("stderr")).unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    provider.join().unwrap();
+    assert!(commands.iter().all(|&pid| command_running(pid, &marker)));
+    let signal_session = |pid| {
+        // SAFETY: our session child is still unreaped.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    };
+    let pid = session.child.id() as i32;
+    signal_session(pid);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !commands
+        .iter()
+        .all(|pid| session.root.path().join(format!("term-{pid}")).exists())
+    {
+        assert!(
+            Instant::now() < deadline,
+            "not all sub-agents began their TERM sweeps"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    signal_session(pid);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = session.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the second TERM did not end the session"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(status.code(), Some(128 + libc::SIGTERM));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while commands.iter().any(|&pid| command_running(pid, &marker)) {
+        assert!(
+            Instant::now() < deadline,
+            "commands survived the forced exit: {commands:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// B12: when the parent dies without a session token (plain one-shot, no handler runs),

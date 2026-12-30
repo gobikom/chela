@@ -73,6 +73,20 @@ fn one_shot_grace(subagent: bool) -> Duration {
 
 pub(crate) fn watch_one_shot(subagent: bool) -> Result<(), String> {
     let set = one_shot_sigset()?;
+    let mut mask = set;
+    if subagent {
+        // SAFETY: the mask is initialized and the signal is valid.
+        unsafe { libc::sigaddset(&mut mask, chela_policy::process_registry::FAST_EXIT_SIGNAL) };
+    }
+    let mut old = std::mem::MaybeUninit::uninit();
+    // SAFETY: mask operations touch only the calling thread and local sets.
+    let rc = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &mask, old.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(std::io::Error::from_raw_os_error(rc).to_string());
+    }
+    if subagent {
+        watch_fast_exit(fast_exit_sigset())?;
+    }
     // SAFETY: set was initialized above. Do not start a waiter for an empty set.
     if ![libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT]
         .into_iter()
@@ -80,22 +94,12 @@ pub(crate) fn watch_one_shot(subagent: bool) -> Result<(), String> {
     {
         return Ok(());
     }
-    let mut old = std::mem::MaybeUninit::uninit();
-    // SAFETY: mask operations touch only the calling thread and local sets.
-    let rc = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, old.as_mut_ptr()) };
-    if rc != 0 {
-        return Err(std::io::Error::from_raw_os_error(rc).to_string());
-    }
     std::thread::Builder::new()
         .name("chela-one-shot-signals".into())
         .spawn(move || {
-            let mut sig = 0;
-            // SAFETY: sigwait reads the blocked set and writes one signal number.
-            while match unsafe { libc::sigwait(&set, &mut sig) } {
-                0 => false,
-                libc::EINTR => true,
-                _ => return,
-            } {}
+            let Some(sig) = wait_one_shot_signal(&set) else {
+                return;
+            };
             let _exit = one_shot_exit();
             let (failures, _spawn_gate) = chela_rpc::sweep_for_exit(one_shot_grace(subagent));
             chela_policy::process_registry::report_sweep_failures(&failures);
@@ -116,6 +120,60 @@ pub(crate) fn watch_one_shot(subagent: bool) -> Result<(), String> {
             unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, old.as_ptr(), std::ptr::null_mut()) };
             format!("cannot start the signal thread: {error}")
         })
+}
+
+fn wait_one_shot_signal(set: &libc::sigset_t) -> Option<libc::c_int> {
+    let mut sig = 0;
+    loop {
+        // SAFETY: sigwait reads the blocked set and writes the received signal.
+        match unsafe { libc::sigwait(set, &mut sig) } {
+            0 => return Some(sig),
+            libc::EINTR => continue,
+            _ => return None,
+        }
+    }
+}
+
+fn fast_exit_sigset() -> libc::sigset_t {
+    let sig = chela_policy::process_registry::FAST_EXIT_SIGNAL;
+    // SAFETY: initialize the set and use a valid signal number.
+    unsafe {
+        let mut set = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, sig);
+        set
+    }
+}
+
+// A regular sweep can finish first; the fast sweep must not queue on the exit lock.
+fn watch_fast_exit(set: libc::sigset_t) -> Result<(), String> {
+    // SAFETY: the signal is already blocked. Do not inherit an ignored disposition.
+    unsafe {
+        libc::signal(
+            chela_policy::process_registry::FAST_EXIT_SIGNAL,
+            libc::SIG_DFL,
+        )
+    };
+    std::thread::Builder::new()
+        .name("chela-fast-exit".into())
+        .spawn(move || {
+            if wait_one_shot_signal(&set).is_some() {
+                chela_policy::process_registry::fast_sweep_for_exit(exit_by_fast_signal);
+            }
+        })
+        .map(drop)
+        .map_err(|error| format!("cannot start the fast exit thread: {error}"))
+}
+
+fn exit_by_fast_signal() -> ! {
+    let sig = chela_policy::process_registry::FAST_EXIT_SIGNAL;
+    // SAFETY: restore the default and deliver to this thread, not another waiter.
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &fast_exit_sigset(), std::ptr::null_mut());
+        libc::raise(sig);
+        libc::_exit(128 + sig);
+    }
 }
 
 /// Process setup, run in `main`'s thread before any other thread exists:
@@ -549,8 +607,8 @@ fn session_exit_steps() -> [SessionExitStep; 2] {
 /// enables paste mode, so the restore is a no-op there (state NOT_OWNED); the order is for
 /// robustness should a session path ever claim the tty. The restore is bounded (TTY_LOCK
 /// waits of 100 ms and bounded writes) and lock-safe: a held lock is reported, never waited
-/// on. chela#651 P1a-int: no bash or agent tree outlives a forced exit (they run in their
-/// own process groups), so the sweep still runs on every forced exit.
+/// on. The sweep kills command groups without a TERM grace and gives Chela sub-agents a
+/// short window to kill their own groups before escalating to SIGKILL.
 fn session_force_exit_sequence() {
     for step in session_exit_steps() {
         match step {
@@ -615,7 +673,8 @@ fn plain_force_exit_sequence() {
 /// stalled writer or a busy renderer; chela#80 item 11), the restore 600 ms (TTY_LOCK wait
 /// 100 + escape write 200 + TTY_LOCK wait 100 + ONE report line 200, which carries both
 /// the lock-less and the failed-apply report) and the sweep report 200 ms: 1.4 s in all,
-/// plus up to 2.3 s for the sweep (TERM grace and the wait after SIGKILL). The forced
+/// plus up to 2.85 s in sweep windows (2 s TERM, 250 ms fast exit, and two 300 ms
+/// polls for refused and killed groups), excluding scheduling and in-flight probes. The forced
 /// `tcsetattr` runs under TTY_LOCK without a timeout: it never blocks (TCSANOW), an
 /// assumption inherited from chela#78.
 fn plain_force_exit_sequence_with(sweep: &dyn Fn() -> Vec<String>, restore: &dyn Fn()) {

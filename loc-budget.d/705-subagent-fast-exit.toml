@@ -1,0 +1,7 @@
+# Refs chela#705: let Chela children sweep their command groups before forced SIGKILL.
+# Production LOC versus effective caps: chela 32514 to 32569, chela-policy 13743 to 13959,
+# chela-tools 29998 to 30079. This code must run inside the exiting process.
+[budgets]
+chela = 55
+chela-policy = 216
+chela-tools = 81

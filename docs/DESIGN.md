@@ -469,7 +469,8 @@ A proactive one-shot requires `--proactive-max-wall <duration>` and accepts
 `-p -` for stdin. STOP exits 8; max-wall exits 9. The deadline covers prompt
 input, startup, the turn and finalization. Cooperative exit records `process_end`.
 If the process is still blocked 35 seconds after the deadline, the watchdog
-starts the exit sweep, then exits 9 with only a best-effort stderr diagnostic.
+takes the exit lock, tries for up to 100 ms to write a stderr diagnostic, runs the
+exit sweep, then exits 9, or with the outcome that was already decided (8 for STOP).
 Before SIGTERM or SIGKILL, chela normally freezes each tracked process group
 (stdio MCP servers, bash and agent trees) with SIGSTOP so a shell cannot start
 its next statement when its child dies. SIGTERM is followed by SIGCONT so TERM
@@ -488,10 +489,13 @@ spent outside a freeze wait, including grace and sweep liveness polls, does not
 count against the budget. Once the budget is used, chela still sends SIGSTOP and
 the terminating signal without waiting for the group to stop.
 If chela cannot inspect the member list, it waits only one short poll interval.
-The 2 s sweep grace still includes the SIGTERM pass. The refused-group and
-post-kill polling windows can each take up to 300 ms. A liveness check already
-in progress can finish after its polling window. The 35-second mark starts the
-sweep, not the final exit.
+The 2 s sweep grace includes the SIGTERM pass. The shared 250 ms fast-exit window
+starts before the first request to a surviving Chela sub-agent. The sweep kills
+ordinary groups before retrying busy sub-agents, without holding the registry lock
+while it polls. The refused-group and post-kill polls can each take up to
+300 ms. These are sweep windows (up to 2.85 s), not a bound on total time to exit:
+spawn registration, scheduling, in-flight probes and exit reporting can add time.
+The 35-second mark lets the watchdog act; it is not the time of the sweep or the exit.
 Only tracked groups are swept: children that leave their group (`setsid`) are
 not covered. `kill -9` of chela itself during a freeze can leave the group
 stopped until someone resumes or kills it. A dropped stdio MCP client uses the
@@ -1422,8 +1426,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     ends the session (`reader_dead`). The `--session-dir` spool (`<dir>/events.ndjson`)
     is then the authoritative sink and stdout is unused. **Interrupt** (P1a + P1a-int) ends
     the turn `interrupted` and the session stays alive. See §7 for which operations it stops.
-    A second terminal signal exits the process at once with `128 + signal`. Tier 3 (chela-tui) remains
-    an add-on client per §5, on P1b–P1d plumbing.
+    A second terminal signal stops waiting for the turn and exits with `128 + signal` after
+    the bounded group sweep. Tier 3 (chela-tui) remains an add-on client per §5, on P1b–P1d plumbing.
     On Linux and macOS the terminal UI can answer approvals by default when supported.
     `--answer-approvals` also asks before commands that would otherwise run without asking;
     `--no-answer-approvals` turns off answering here. With approvals enabled, it writes the framed input
@@ -1523,10 +1527,12 @@ resume(session_id) -> session                           # reattach from SQLite s
     `turn_end.stop_reason` and `turn_end.context_exhausted` — and neither is visible to a
     caller that only reads the exit code.
 - **Cancel/interrupt:** `interrupt` drops the in-flight direct API request on the next token
-  check (about 100 ms) and tears down `agent/` provider and bash groups with TERM, then KILL
-  after up to 5 s. It also stops sub-agents that observe the turn token, including background
-  sub-agents that see it before the next turn resets it. A stopped sub-agent sweeps its groups,
-  including monitors. Other tools finish before `turn_end {stop_reason: interrupted}`;
+  check (about 100 ms) and tears down `agent/` provider and bash groups with TERM, then KILL.
+  A surviving Chela child gets up to 250 ms to sweep its groups after the up-to-5 s TERM
+  grace, before KILL and reap; waiting for a busy child's lock counts against that time. The token also stops sub-agents that observe it, including
+  background sub-agents that see it before the next turn resets it. A stopped sub-agent
+  sweeps its groups, including monitors, if it can still run and finishes in that time; a
+  command that is only starting can be missed. Other tools finish before `turn_end {stop_reason: interrupted}`;
   `interrupt_pending {tool}` reports the wait (MCP has a request timeout; a blocked syscall
   has no bound). `await_reply` checks the token on each ~100 ms poll instead.
 - **One-shot signals:** TERM, INT, HUP and QUIT sweep tracked groups before exiting by the signal.
@@ -1534,7 +1540,15 @@ resume(session_id) -> session                           # reattach from SQLite s
   A nested `chela -p` started by a command gets the same signal grace as the outer one-shot,
   so a TERM-ignoring command inside it can outlive both.
   In a one-shot run the `claude` CLI has no controlling terminal (`/dev/tty` does not open).
-- **Forced framed exit:** A second TERM still kills tracked groups immediately.
+- **Forced framed exit:** A second TERM kills tracked command groups without a TERM grace.
+  Chela sub-agents share up to 250 ms from the start of the request pass to kill their own
+  tracked groups. Busy sub-agents are retried after ordinary groups are killed. At the
+  deadline the parent sends SIGKILL to any sub-agent groups that remain. One whose
+  owner is busy gets it as soon as the owner is free, without holding up the others. This
+  is a sweep window, not the total time to exit.
+  The TUI still sends SIGKILL to the session 500 ms after its second TERM if the session is
+  still running. A sub-agent that cannot run its cleanup can still leave separate command
+  groups behind.
 - **Approval/policy events:** `approval_request` surfaces 3-tier classification
   (auto_allow / require_approval / forbidden) to the caller; pool can auto-answer per
   agent config or escalate to นุด.

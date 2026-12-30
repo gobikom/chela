@@ -28,7 +28,7 @@ use chela_policy::process_registry::inspect_group;
 use chela_policy::process_registry::SweepTarget;
 #[cfg(unix)]
 use chela_policy::process_registry::{
-    group_state, seam, signal, signal_group, signal_group_with_budget, GroupState,
+    group_state, seam, signal, signal_group, signal_group_with_budget, FastExitRequest, GroupState,
 };
 
 #[cfg(unix)]
@@ -100,6 +100,8 @@ pub(crate) struct ReapOwner {
     pid: u32,
     #[cfg_attr(not(unix), allow(dead_code))]
     pgid: i32,
+    #[cfg(unix)]
+    fast_exit: bool,
     /// chela#307: the leader's pidfd, opened while the leader is unreaped (its pid is pinned),
     /// so "reaped elsewhere" never mistakes a reused pid for it. `None` before Linux 5.3.
     #[cfg(target_os = "linux")]
@@ -308,12 +310,20 @@ fn reaped_elsewhere_note(swept: &orphans::Swept) -> String {
 }
 
 impl ReapOwner {
+    #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn new(child: impl Into<Held>) -> Arc<Self> {
+        Self::with_fast_exit(child, false)
+    }
+
+    pub(crate) fn with_fast_exit(child: impl Into<Held>, _fast_exit: bool) -> Arc<Self> {
         let mut child = child.into();
         let pid = child.child().id();
         Arc::new(Self {
             pid,
             pgid: pid as i32,
+            #[cfg(unix)]
+            fast_exit: _fast_exit,
             #[cfg(target_os = "linux")]
             pidfd: orphans::linux::pidfd_open(pid as i32).ok(),
             #[cfg(target_os = "linux")]
@@ -356,8 +366,22 @@ impl ReapOwner {
     /// hands the guard out only while the leader is unreaped. `Err` carries the note for a
     /// leader that is gone: `None` when we reaped it, the reaped-elsewhere note otherwise.
     fn live(&self) -> Result<MutexGuard<'_, Inner>, Gone> {
+        self.check_live(self.lock())
+    }
+
+    #[cfg(unix)]
+    fn try_live(&self) -> Result<Option<MutexGuard<'_, Inner>>, Gone> {
+        let inner = match self.inner.try_lock() {
+            Ok(inner) => inner,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+        };
+        self.check_live(inner).map(Some)
+    }
+
+    fn check_live<'a>(&self, inner: MutexGuard<'a, Inner>) -> Result<MutexGuard<'a, Inner>, Gone> {
         #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut inner = self.lock();
+        let mut inner = inner;
         #[cfg(unix)]
         if inner.state == LeaderState::Live && matches!(self.peek_leader(), Peek::Gone) {
             inner.state = LeaderState::ReapedElsewhere;
@@ -502,9 +526,19 @@ impl ReapOwner {
     /// Sends `sig` while the leader still pins the group; ESRCH if already reaped.
     #[cfg(unix)]
     fn signal_live(&self, sig: libc::c_int, stop_budget: &Cell<Duration>) -> Result<(), i32> {
-        let Ok(mut inner) = self.live() else {
+        let Ok(inner) = self.live() else {
             return Err(libc::ESRCH);
         };
+        self.signal_pinned(inner, sig, stop_budget)
+    }
+
+    #[cfg(unix)]
+    fn signal_pinned(
+        &self,
+        mut inner: MutexGuard<'_, Inner>,
+        sig: libc::c_int,
+        stop_budget: &Cell<Duration>,
+    ) -> Result<(), i32> {
         signal_group_with_budget(self.pgid, sig, stop_budget).inspect_err(|&errno| {
             if errno == libc::ESRCH {
                 let _ = inner.reap_step();
@@ -512,10 +546,32 @@ impl ReapOwner {
         })
     }
 
-    /// SIGTERM the group, [`TERM_GRACE`] for the leader to exit, then SIGKILL the group if it
-    /// is still alive, then a bounded reap. The note names a kill error or a leader still
-    /// running. A leader reaped elsewhere (ECHILD) gets no signal at all, since its pgid may
-    /// be reused, so descendants it left behind can survive (chela#296).
+    #[cfg(unix)]
+    fn allow_fast_exit(&self) {
+        let deadline = Instant::now() + chela_policy::process_registry::FAST_EXIT_GRACE;
+        let mut told = false;
+        while Instant::now() < deadline {
+            if !told {
+                match self.request_fast_exit() {
+                    FastExitRequest::NotEligible => break,
+                    FastExitRequest::Busy => {}
+                    FastExitRequest::Told => told = true,
+                }
+            } else {
+                match self.try_live() {
+                    Err(_) => break,
+                    Ok(Some(_inner)) if !matches!(self.peek_leader(), Peek::Running) => break,
+                    Ok(_) => {}
+                }
+            }
+            std::thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+        }
+    }
+
+    /// SIGTERM the group, wait up to [`TERM_GRACE`] for the leader to exit, then give a
+    /// running Chela leader a short chance to clean up before SIGKILL and a bounded reap.
+    /// A leader reaped elsewhere (ECHILD) gets no signal, since its pgid may be reused;
+    /// descendants it left behind can survive (chela#296).
     ///
     /// The leader is reaped LAST, after the group SIGKILL: a zombie leader pins the pgid, so
     /// that kill can never reach a reused group, and no signal follows the reap.
@@ -560,6 +616,7 @@ impl ReapOwner {
         if let Some(hook) = BEFORE_POST_LOOP.with(|h| h.borrow_mut().take()) {
             hook(); // no lock held
         }
+        self.allow_fast_exit();
         match self.live() {
             Err(Gone::Elsewhere) => return self.gone_note(Gone::Elsewhere),
             Err(Gone::Ours) => {}
@@ -595,6 +652,7 @@ impl ReapOwner {
     /// owner lock is released.
     #[cfg(unix)]
     fn panic_cleanup(&self) {
+        self.allow_fast_exit();
         let logged = match self.live() {
             Err(_) => return,
             Ok(_inner) => (!signal(self.pgid, libc::SIGKILL))
@@ -631,6 +689,26 @@ fn log_bounded(line: &str) {
 }
 
 impl SweepTarget for ReapOwner {
+    #[cfg(unix)]
+    fn request_fast_exit(&self) -> FastExitRequest {
+        if !self.fast_exit {
+            return FastExitRequest::NotEligible;
+        }
+        let _inner = match self.try_live() {
+            Ok(Some(inner)) => inner,
+            Ok(None) => return FastExitRequest::Busy,
+            Err(_) => return FastExitRequest::NotEligible,
+        };
+        if !matches!(self.peek_leader(), Peek::Running) {
+            return FastExitRequest::NotEligible;
+        }
+        // SAFETY: the owner still pins this PID. Only the Chela leader needs the signal.
+        if unsafe { libc::kill(self.pgid, chela_policy::process_registry::FAST_EXIT_SIGNAL) } == 0 {
+            FastExitRequest::Told
+        } else {
+            FastExitRequest::NotEligible
+        }
+    }
     fn sweep_term(&self, _stop_budget: &Cell<Duration>) -> Result<(), i32> {
         #[cfg(unix)]
         {
@@ -653,6 +731,15 @@ impl SweepTarget for ReapOwner {
         }
     }
 
+    #[cfg(unix)]
+    fn try_sweep_kill(&self, stop_budget: &Cell<Duration>) -> Option<Result<(), i32>> {
+        match self.try_live() {
+            Ok(Some(inner)) => Some(self.signal_pinned(inner, libc::SIGKILL, stop_budget)),
+            Ok(None) => None,
+            Err(_) => Some(Err(libc::ESRCH)),
+        }
+    }
+
     /// Whether the sweep is finished with this group. It never reaps a leader that left
     /// members behind: a leader that has exited but is still unreaped (a zombie pins the
     /// pgid) gets the group SIGKILL first. Reap only after the group is gone. A leader
@@ -660,8 +747,10 @@ impl SweepTarget for ReapOwner {
     fn sweep_gone(&self, _stop_budget: &Cell<Duration>) -> bool {
         #[cfg(unix)]
         let status = {
-            let Ok(mut inner) = self.live() else {
-                return true;
+            let mut inner = match self.try_live() {
+                Ok(Some(inner)) => inner,
+                Ok(None) => return false,
+                Err(_) => return true,
             };
             if !matches!(self.peek_leader(), Peek::Exited) {
                 return false;
@@ -979,6 +1068,58 @@ pub(crate) mod tests {
         assert_eq!(kills, 1, "the group is killed exactly once");
         assert!(matches!(owner.state(), LeaderState::Reaped(_)));
         drop(group);
+    }
+
+    #[test]
+    fn fast_exit_request_does_not_wait_for_owner_lock() {
+        let owner = ReapOwner::with_fast_exit(leader("exec sleep 30"), true);
+        let _guard = ReapGuard::new(&owner);
+        let (send, recv) = mpsc::channel();
+        let reply = std::thread::scope(|scope| {
+            let _held = owner.lock();
+            let owner = &owner;
+            scope.spawn(move || {
+                let request = owner.request_fast_exit();
+                let gone = owner.sweep_gone(&Cell::new(Duration::ZERO));
+                let killed = owner.try_sweep_kill(&Cell::new(Duration::ZERO));
+                send.send((request, gone, killed)).unwrap();
+            });
+            recv.recv_timeout(Duration::from_secs(5))
+        });
+        let killed = owner.try_sweep_kill(&Cell::new(Duration::ZERO));
+        let sent = recorded_signals_for_tests(owner.pid() as i32);
+        owner.panic_cleanup();
+        assert_eq!(
+            reply.expect("blocked on the owner lock"),
+            (FastExitRequest::Busy, false, None)
+        );
+        assert_eq!(killed, Some(Ok(())));
+        assert_eq!(sent.last(), Some(&libc::SIGKILL), "{sent:?}");
+    }
+
+    #[test]
+    fn live_chela_leader_gets_fast_exit_on_terminate_and_panic() {
+        for cleanup in [ReapOwner::terminate, |owner: &ReapOwner| {
+            owner.panic_cleanup();
+            None
+        }] {
+            let dir = temp_dir();
+            let script = format!(
+                "trap '' TERM; trap 'exit 42' USR2; {}",
+                ready_script(
+                    dir.path(),
+                    "i=0; while [ \"$i\" -lt 400 ]; do sleep 0.05; i=$((i + 1)); done"
+                )
+            );
+            let owner = ReapOwner::with_fast_exit(leader(&script), true);
+            let _guard = ReapGuard::new(&owner);
+            wait_for(&dir.path().join("ready"));
+            assert_eq!(cleanup(&owner), None);
+            let LeaderState::Reaped(status) = owner.state() else {
+                panic!("leader not reaped");
+            };
+            assert_eq!(status.code(), Some(42));
+        }
     }
 
     /// R4: a panic after the leader was reaped signals nothing.
