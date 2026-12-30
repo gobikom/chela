@@ -259,7 +259,17 @@ pub mod process_registry {
         fn sweep_kill(&self, stop_budget: &Cell<Duration>) -> Result<(), i32>;
         /// Whether the group is gone; reap the leader only when no member lives.
         fn sweep_gone(&self, stop_budget: &Cell<Duration>) -> bool;
+        /// Ask a Chela child to sweep its own groups now. Returns true if sent.
+        #[cfg(unix)]
+        fn request_fast_exit(&self) -> bool {
+            false
+        }
     }
+
+    #[cfg(unix)]
+    pub const FAST_EXIT_SIGNAL: libc::c_int = libc::SIGUSR2;
+    #[cfg(unix)]
+    pub const FAST_EXIT_GRACE: Duration = Duration::from_millis(250);
 
     /// A tracked group and, for a subagent, the owner every sweep must go through.
     type Entry = (i32, Option<Weak<dyn SweepTarget>>);
@@ -859,10 +869,9 @@ pub mod process_registry {
         registry.jobs.len() != before
     }
 
-    /// SIGKILL every live tracked group — the last act before the process exits, so no
-    /// tree outlives it. Marks the shutdown in the same critical section: every later
-    /// registration is refused (chela#1010). Failures are written after the registry lock
-    /// is released, and a failed write never panics.
+    /// Kill tracked groups before exiting. Chela children get one short chance to sweep
+    /// their own groups first. Mark shutdown before signalling so later registrations
+    /// are refused (chela#1010). Report failures after releasing the registry lock.
     pub fn kill_all() {
         report_sweep_failures(&kill_all_failures());
     }
@@ -901,12 +910,64 @@ pub mod process_registry {
         {
             registry.sweep_pending = false;
             failures.extend(registry.refused.drain(..).filter_map(Result::err));
+            let deadline = Instant::now() + FAST_EXIT_GRACE;
             let stop_budget = &Cell::new(SWEEP_STOP_WAIT);
+            let mut pending = Vec::new();
             for entry in &registry.groups {
-                failures.extend(kill_entry(entry, stop_budget));
+                let owner = entry.1.as_ref().and_then(Weak::upgrade);
+                if !queue_fast_exit(entry.0, owner.as_ref(), &mut pending) {
+                    failures.extend(kill_entry(entry, stop_budget));
+                }
             }
+            drop(registry);
+            finish_fast_exits(pending, deadline, stop_budget, &mut failures);
         }
         failures
+    }
+
+    #[cfg(unix)]
+    fn queue_fast_exit(
+        pgid: i32,
+        owner: Option<&Arc<dyn SweepTarget>>,
+        pending: &mut Vec<(i32, Arc<dyn SweepTarget>)>,
+    ) -> bool {
+        if let Some(owner) = owner.filter(|owner| owner.request_fast_exit()) {
+            pending.push((pgid, Arc::clone(owner)));
+            return true;
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    fn finish_fast_exits(
+        mut pending: Vec<(i32, Arc<dyn SweepTarget>)>,
+        deadline: Instant,
+        stop_budget: &Cell<Duration>,
+        failures: &mut Vec<String>,
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        while !pending.is_empty() && Instant::now() < deadline {
+            let no_wait = &Cell::new(Duration::ZERO);
+            pending.retain(|(_, owner)| !owner.sweep_gone(no_wait));
+            if !pending.is_empty() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(remaining.min(Duration::from_millis(5)));
+            }
+        }
+        // The grace includes any freeze wait. Still send SIGKILL at the deadline.
+        stop_budget.set(
+            stop_budget
+                .get()
+                .min(deadline.saturating_duration_since(Instant::now())),
+        );
+        for (pgid, owner) in pending {
+            if let Err(errno) = owner.sweep_kill(stop_budget) {
+                failures
+                    .extend(kill_failure(false, errno).map(|why| format!("group {pgid}: {why}")));
+            }
+        }
     }
 
     /// SIGKILL of one tracked group. An owned group goes through its owner, which never
@@ -1013,8 +1074,9 @@ pub mod process_registry {
     }
 
     /// The forced-exit sweep (chela#1156): marks the shutdown (later registrations are
-    /// refused, as with [`kill_all`]), then SIGTERM → wait up to `grace` → SIGKILL every
-    /// tracked group. Never holds the registry lock across the wait. Off unix: [`kill_all`].
+    /// refused, as with [`kill_all`]), sends SIGTERM, then gives surviving Chela children
+    /// a short fast-exit window before SIGKILL. The TERM wait is up to `grace`.
+    /// Never holds the registry lock across the wait. Off unix: [`kill_all`].
     /// Call only as the last act before exit: it reaps exited group leaders. Returns the
     /// failures and prints nothing: at a forced exit stderr may be closed or full, so the
     /// caller decides how to report them without blocking or panicking.
@@ -1093,23 +1155,36 @@ pub mod process_registry {
             }
         }
         wait_for_groups(&mut pending, |pgid| group_state(pgid) == GroupState::Gone);
+        let (mut fast_exits, mut deadline) = (Vec::new(), None);
         let mut sweep = term_then_kill(
             &pgids,
             grace,
-            &mut |pgid, sig| match owner_of(pgid) {
-                Some(owner) if sig == libc::SIGTERM => owner.sweep_term(stop_budget),
-                Some(owner) => owner.sweep_kill(stop_budget),
-                // ESRCH ends the sweep of this group without a `gone` poll.
-                None => signal_group_with_budget(pgid, sig, stop_budget).inspect_err(|errno| {
-                    if *errno == libc::ESRCH {
-                        reap_leader_nohang(pgid);
+            &mut |pgid, sig| {
+                let owner = owner_of(pgid);
+                if sig == libc::SIGKILL {
+                    deadline.get_or_insert_with(|| Instant::now() + FAST_EXIT_GRACE);
+                    if queue_fast_exit(pgid, owner, &mut fast_exits) {
+                        return Ok(()); // Also check this group in the post-kill poll.
                     }
-                }),
+                }
+                match owner {
+                    Some(owner) if sig == libc::SIGTERM => owner.sweep_term(stop_budget),
+                    Some(owner) => owner.sweep_kill(stop_budget),
+                    // ESRCH ends the sweep of this group without a `gone` poll.
+                    None => signal_group_with_budget(pgid, sig, stop_budget).inspect_err(|errno| {
+                        if *errno == libc::ESRCH {
+                            reap_leader_nohang(pgid);
+                        }
+                    }),
+                }
             },
             &mut gone,
             &mut Instant::now,
             &mut || std::thread::sleep(Duration::from_millis(20)),
         );
+        if let Some(deadline) = deadline {
+            finish_fast_exits(fast_exits, deadline, stop_budget, &mut failures);
+        }
         wait_for_groups(&mut sweep.killed, gone);
         failures.extend(sweep.failures);
         failures
@@ -1619,6 +1694,134 @@ while [ ! -s "$1" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i + 1)); done
                 ]
             );
             assert_eq!(sweep.killed, vec![10]);
+        }
+
+        struct SweepChild(std::process::Child);
+
+        impl SweepChild {
+            fn sleeping(block_fast_exit: bool) -> Self {
+                use std::os::unix::process::CommandExt as _;
+                let mut cmd = std::process::Command::new("/bin/sleep");
+                cmd.arg("30").process_group(0);
+                if block_fast_exit {
+                    // SAFETY: the pre-exec hook only adjusts the new child's mask.
+                    unsafe {
+                        cmd.pre_exec(|| {
+                            let mut set = std::mem::zeroed();
+                            libc::sigemptyset(&mut set);
+                            libc::sigaddset(&mut set, FAST_EXIT_SIGNAL);
+                            if libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0 {
+                                return Err(io::Error::last_os_error());
+                            }
+                            Ok(())
+                        });
+                    }
+                }
+                Self(cmd.spawn().unwrap())
+            }
+        }
+
+        impl Drop for SweepChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        struct Unresponsive(Mutex<SweepChild>);
+
+        impl SweepTarget for Unresponsive {
+            fn request_fast_exit(&self) -> bool {
+                let child = self.0.lock().unwrap();
+                // SAFETY: the test owns the unreaped, stopped child.
+                unsafe { libc::kill(child.0.id() as i32, FAST_EXIT_SIGNAL) == 0 }
+            }
+
+            fn sweep_term(&self, _: &Cell<Duration>) -> Result<(), i32> {
+                Ok(())
+            }
+
+            fn sweep_kill(&self, budget: &Cell<Duration>) -> Result<(), i32> {
+                let child = self.0.lock().unwrap();
+                signal_group_with_budget(child.0.id() as i32, libc::SIGKILL, budget)
+            }
+
+            fn sweep_gone(&self, _: &Cell<Duration>) -> bool {
+                assert!(
+                    LIVE.try_lock()
+                        .expect("registry must be unlocked while waiting")
+                        .shutting_down
+                );
+                false
+            }
+        }
+
+        #[test]
+        fn graceful_sweep_requests_fast_exit_before_killing_a_survivor() {
+            use std::os::unix::process::ExitStatusExt as _;
+            let _serial = serial();
+            let _reset = ShutdownReset;
+            let child = SweepChild::sleeping(false);
+            let pid = child.0.id();
+            let owner = Arc::new(Unresponsive(Mutex::new(child)));
+            let target: Arc<dyn SweepTarget> = owner.clone();
+            let _group = TrackedGroup::with_owner(pid, Arc::downgrade(&target)).unwrap();
+            assert!(terminate_all(Duration::ZERO).is_empty());
+            assert_eq!(
+                owner.0.lock().unwrap().0.wait().unwrap().signal(),
+                Some(FAST_EXIT_SIGNAL)
+            );
+        }
+
+        #[test]
+        fn hard_sweep_uses_one_deadline_for_unresponsive_children() {
+            use std::os::unix::process::ExitStatusExt as _;
+            let _serial = serial();
+            let _reset = ShutdownReset;
+            let children: Vec<_> = (0..3)
+                .map(|_| {
+                    let child = SweepChild::sleeping(true);
+                    let pid = child.0.id();
+                    assert!(signal(pid as i32, libc::SIGSTOP));
+                    let mut status = 0;
+                    // SAFETY: wait only for our own child to stop, without reaping it.
+                    assert_eq!(
+                        unsafe { libc::waitpid(pid as i32, &mut status, libc::WUNTRACED) },
+                        pid as i32
+                    );
+                    assert!(libc::WIFSTOPPED(status));
+                    let owner = Arc::new(Unresponsive(Mutex::new(child)));
+                    let target: Arc<dyn SweepTarget> = owner.clone();
+                    let group = TrackedGroup::with_owner(pid, Arc::downgrade(&target)).unwrap();
+                    (group, owner)
+                })
+                .collect();
+            let start = Instant::now();
+            assert!(kill_all_failures().is_empty());
+            let elapsed = start.elapsed();
+            assert!(
+                (FAST_EXIT_GRACE..Duration::from_millis(700)).contains(&elapsed),
+                "{elapsed:?}"
+            );
+            for (_, owner) in children {
+                assert_eq!(
+                    owner.0.lock().unwrap().0.wait().unwrap().signal(),
+                    Some(libc::SIGKILL)
+                );
+            }
+        }
+
+        #[test]
+        fn hard_sweep_of_a_plain_group_does_not_wait_for_an_agent() {
+            use std::os::unix::process::ExitStatusExt as _;
+            let _serial = serial();
+            let _reset = ShutdownReset;
+            let mut child = SweepChild::sleeping(false);
+            let _group = TrackedGroup::new(child.0.id()).unwrap();
+            let start = Instant::now();
+            assert!(kill_all_failures().is_empty());
+            assert!(start.elapsed() < FAST_EXIT_GRACE, "{:?}", start.elapsed());
+            assert_eq!(child.0.wait().unwrap().signal(), Some(libc::SIGKILL));
         }
 
         /// A fresh ready-file path under the temp dir (no file yet).

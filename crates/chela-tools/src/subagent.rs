@@ -2191,7 +2191,7 @@ impl SubagentContext {
         };
         let pid = child.id();
         // chela#59: from the spawn on, ONE owner signals and reaps the leader.
-        let owner = ReapOwner::new(child);
+        let owner = ReapOwner::with_fast_exit(child, true);
         // chela#1440: from the spawn on, a panic in this frame must not orphan the child.
         let mut panic_guard = ReapGuard::new(&owner);
         chela_policy::process_registry::seam("subagent-spawned");

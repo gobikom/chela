@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use chela_transport::session_spool::input::{parse_auth_init_line, sign_frame};
 use serde_json::{json, Value};
 
 const LIMIT: Duration = Duration::from_secs(120);
@@ -621,6 +622,179 @@ fn unknown_subagent_type_is_a_tool_error_and_starts_no_child() {
         "no child may have started"
     );
     cleanup(&run.root);
+}
+
+struct ForcedSession {
+    child: std::process::Child,
+    root: tempfile::TempDir,
+}
+
+impl ForcedSession {
+    fn ready_commands(&self) -> Vec<u32> {
+        std::fs::read_dir(self.root.path())
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                name.to_str()?.strip_prefix("ready-")?.parse().ok()
+            })
+            .collect()
+    }
+}
+
+impl Drop for ForcedSession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for pid in self.ready_commands() {
+            if self
+                .root
+                .path()
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|marker| command_running(pid, marker))
+            {
+                // SAFETY: this PID belongs to our fixture's uniquely marked command.
+                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            }
+        }
+    }
+}
+
+fn command_running(pid: u32, marker: &str) -> bool {
+    let output = Command::new("/bin/ps")
+        .args(["-ww", "-o", "stat=", "-o", "args=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    !text.trim_start().starts_with('Z') && text.contains(marker)
+}
+
+#[test]
+fn second_term_sweeps_five_subagents_already_cleaning_up() {
+    let root = tempfile::Builder::new()
+        .prefix("chela-705-")
+        .tempdir()
+        .unwrap();
+    for dir in ["home", "chela-home", "tmp", ".claude/agents"] {
+        std::fs::create_dir_all(root.path().join(dir)).unwrap();
+    }
+    std::fs::write(
+        root.path().join(".claude/agents/rev.md"),
+        "---\nname: rev\ndescription: d\ntools: Bash\n---\nRun the command.",
+    )
+    .unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let agent = json!({"subagent_type": "rev", "description": "d", "prompt": "p"});
+    let calls = ["toolu_1", "toolu_2", "toolu_3", "toolu_4", "toolu_5"]
+        .map(|id| (id, "agent", agent.clone()));
+    let parent_reply = tool_calls_sse(&calls);
+    let marker = root
+        .path()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let child_reply = tool_call_sse(
+        "bash",
+        &json!({"command": format!(r#"/bin/sh -c 'kill -USR2 $$; exit 0'; test "$?" -eq {} || exit 1; exec /bin/bash -c 'trap "touch term-$$" TERM; touch ready-$$; until [ "$SECONDS" -ge 30 ]; do :; done' {marker}"#, 128 + libc::SIGUSR2), "timeout": 10000}),
+    );
+    let provider = std::thread::spawn(move || {
+        for (i, stream) in listener.incoming().take(6).enumerate() {
+            let mut stream = stream.unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            if read_request(&mut stream).is_some() {
+                let reply = if i == 0 { &parent_reply } else { &child_reply };
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{reply}");
+            }
+        }
+    });
+    let child = Command::new(env!("CARGO_BIN_EXE_chela"))
+        .args([
+            "--interactive",
+            "--input-format",
+            "stream-json",
+            "--policy",
+            "allow-all",
+        ])
+        .current_dir(root.path())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", root.path().join("home"))
+        .env("CHELA_HOME", root.path().join("chela-home"))
+        .env("TMPDIR", root.path().join("tmp"))
+        .env("CHELA_MODEL", "claude-opus-5")
+        .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+        .env("ANTHROPIC_BASE_URL", url)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(root.path().join("stderr")).unwrap())
+        .spawn()
+        .unwrap();
+    let mut session = ForcedSession { child, root };
+    let mut stdin = session.child.stdin.take().unwrap();
+    let init = r#"{"type":"auth_init","key":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="}"#;
+    writeln!(stdin, "{init}").unwrap();
+    let key = parse_auth_init_line(init).unwrap();
+    let frame = json!({"type": "prompt", "id": "p1", "text": "go", "epoch": 0, "n": 1});
+    writeln!(stdin, "{}", sign_frame(&key, &frame)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let commands = loop {
+        let commands = session.ready_commands();
+        if commands.len() == 5 {
+            break commands;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "only {commands:?} started: {}",
+            std::fs::read_to_string(session.root.path().join("stderr")).unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    provider.join().unwrap();
+    assert!(commands.iter().all(|&pid| command_running(pid, &marker)));
+    let signal_session = |pid| {
+        // SAFETY: our session child is still unreaped.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    };
+    let pid = session.child.id() as i32;
+    signal_session(pid);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !commands
+        .iter()
+        .any(|pid| session.root.path().join(format!("term-{pid}")).exists())
+    {
+        assert!(
+            Instant::now() < deadline,
+            "no sub-agent began its TERM sweep"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    signal_session(pid);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = session.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the second TERM did not end the session"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(status.code(), Some(128 + libc::SIGTERM));
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while commands.iter().any(|&pid| command_running(pid, &marker)) {
+        assert!(
+            Instant::now() < deadline,
+            "commands survived the forced exit: {commands:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// B12: when the parent dies without a session token (plain one-shot, no handler runs),

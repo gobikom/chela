@@ -488,10 +488,11 @@ spent outside a freeze wait, including grace and sweep liveness polls, does not
 count against the budget. Once the budget is used, chela still sends SIGSTOP and
 the terminating signal without waiting for the group to stop.
 If chela cannot inspect the member list, it waits only one short poll interval.
-The 2 s sweep grace still includes the SIGTERM pass. The refused-group and
-post-kill polling windows can each take up to 300 ms. A liveness check already
-in progress can finish after its polling window. The 35-second mark starts the
-sweep, not the final exit.
+The 2 s sweep grace includes the SIGTERM pass. Before SIGKILL, surviving Chela
+sub-agents share up to 250 ms to sweep their own groups. The refused-group and
+post-kill polling windows can each take up to 300 ms, for up to 2.85 s of sweep
+windows in all. Scheduling and in-flight probes can extend those windows. The
+35-second mark starts the sweep, not the final exit.
 Only tracked groups are swept: children that leave their group (`setsid`) are
 not covered. `kill -9` of chela itself during a freeze can leave the group
 stopped until someone resumes or kills it. A dropped stdio MCP client uses the
@@ -1387,8 +1388,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     ends the session (`reader_dead`). The `--session-dir` spool (`<dir>/events.ndjson`)
     is then the authoritative sink and stdout is unused. **Interrupt** (P1a + P1a-int) ends
     the turn `interrupted` and the session stays alive. See §7 for which operations it stops.
-    A second terminal signal exits the process at once with `128 + signal`. Tier 3 (chela-tui) remains
-    an add-on client per §5, on P1b–P1d plumbing.
+    A second terminal signal stops waiting for the turn and exits with `128 + signal` after
+    the bounded group sweep. Tier 3 (chela-tui) remains an add-on client per §5, on P1b–P1d plumbing.
     On Linux and macOS the terminal UI can answer approvals by default when supported.
     `--answer-approvals` also asks before commands that would otherwise run without asking;
     `--no-answer-approvals` turns off answering here. With approvals enabled, it writes the framed input
@@ -1499,7 +1500,11 @@ resume(session_id) -> session                           # reattach from SQLite s
   A nested `chela -p` started by a command gets the same signal grace as the outer one-shot,
   so a TERM-ignoring command inside it can outlive both.
   In a one-shot run the `claude` CLI has no controlling terminal (`/dev/tty` does not open).
-- **Forced framed exit:** A second TERM still kills tracked groups immediately.
+- **Forced framed exit:** A second TERM kills tracked command groups without a TERM grace.
+  Chela sub-agents get up to 250 ms together to kill their own tracked groups before the
+  parent sends SIGKILL to any that remain. The TUI still sends SIGKILL to the session
+  500 ms after its second TERM if the session is still running. A sub-agent that cannot
+  run its cleanup can still leave separate command groups behind.
 - **Approval/policy events:** `approval_request` surfaces 3-tier classification
   (auto_allow / require_approval / forbidden) to the caller; pool can auto-answer per
   agent config or escalate to นุด.
