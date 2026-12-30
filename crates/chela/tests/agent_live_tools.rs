@@ -153,7 +153,8 @@ case $(<scenario) in
         call report_phase '{"phase":"executing","step":2,"total":2}' false
         call bash '{"command":"printf LIVE_OK"}' false ;;
     alias)
-        call mcp__chela__bash '{"command":"printf MUST_NOT_RUN"}' true ;;
+        call mcp__chela__bash '{"command":"printf MUST_NOT_RUN"}' true
+        intent '[{"type":"text","text":"checked"}]' ;;
     status)
         call bash '{"command":"exit 7"}' false
         [[ "$reply" == *'exit_code:7'* ]]
@@ -257,7 +258,7 @@ async fn reviewed_agent_wire_cases() {
             .collect();
         let types: Vec<_> = wire.iter().map(|e| e["type"].as_str().unwrap()).collect();
         let expected: &[&str] = match case {
-            "secret" | "status" => &["tool_call", "tool_result", "message"],
+            "secret" | "alias" | "status" => &["tool_call", "tool_result", "message"],
             "deny" => &["tool_call", "policy_block", "tool_result"],
             "phase" => &[
                 "tool_call",
@@ -267,7 +268,6 @@ async fn reviewed_agent_wire_cases() {
                 "phase_change",
                 "phase_change",
             ],
-            "alias" => &["tool_call", "tool_result"],
             "retry" => &[
                 "message",
                 "tool_call",
