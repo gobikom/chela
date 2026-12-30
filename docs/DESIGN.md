@@ -1418,8 +1418,9 @@ resume(session_id) -> session                           # reattach from SQLite s
     `startup_failed`, `delivery_failed`. Only `--session-dir` sessions end after 24 h
     without work (`idle_timeout`). Stdin sessions have no idle limit. At stdin EOF, the
     active turn and queued frames finish. When the model stops, background results that are
-    ready are still delivered, but the turn does not wait for agents that still run. The
-    normal exit sweep stops those, then the session ends (`reader_dead`).
+    ready then, or within 100 ms, are still delivered; the turn does not wait longer for
+    agents that still run. The normal exit sweep stops those, then the session ends
+    (`reader_dead`).
     The `--session-dir` spool (`<dir>/events.ndjson`) is the authoritative sink for
     directory sessions, and stdout is unused. **Interrupt** (P1a + P1a-int) ends
     the turn `interrupted` and the session stays alive. See §7 for which operations it stops.
