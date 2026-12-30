@@ -481,16 +481,17 @@ SIGKILL still freezes surviving members even if the leader is exiting or gone:
 SIGHUP does not change the intent to kill the whole group. SIGKILL needs no
 SIGCONT on success; on failure chela tries SIGCONT if SIGSTOP succeeded.
 
-Each freeze polls for at most 50 ms per group, not counting scheduling and
-process inspection overhead. If chela cannot inspect the member list, it waits
-only one short poll interval. This is best effort: a group not confirmed stopped
-by then still gets the terminating signal. The 2 s sweep grace includes the
-SIGTERM pass and its freeze time; that serial pass can itself take longer than
-the grace. After it, allow up to another 50 ms per surviving group for the
-serial SIGKILL pass, plus up to 300 ms each for the refused-group and post-kill
-polling windows. A subagent that has exited but left live members can also get
-SIGKILL during a liveness check; a check already in progress can finish after
-its polling window. The 35-second mark starts the sweep, not the final exit.
+Each freeze polls for up to 50 ms per group; scheduling or an in-flight probe
+can run past that limit. A sweep shares a 200 ms budget for freeze waits across
+all groups and signal passes, including SIGKILL during liveness checks. Time
+spent outside a freeze wait, including grace and sweep liveness polls, does not
+count against the budget. Once the budget is used, chela still sends SIGSTOP and
+the terminating signal without waiting for the group to stop.
+If chela cannot inspect the member list, it waits only one short poll interval.
+The 2 s sweep grace still includes the SIGTERM pass. The refused-group and
+post-kill polling windows can each take up to 300 ms. A liveness check already
+in progress can finish after its polling window. The 35-second mark starts the
+sweep, not the final exit.
 Only tracked groups are swept: children that leave their group (`setsid`) are
 not covered. `kill -9` of chela itself during a freeze can leave the group
 stopped until someone resumes or kills it. A dropped stdio MCP client uses the
