@@ -16,6 +16,7 @@ use std::ops::Range;
 
 /// Byte ranges for the draft's rows. The cursor-only row is added by the editor.
 pub fn input_rows(text: &str, width: usize) -> Vec<Range<usize>> {
+    let width = width.max(1);
     let mut rows = Vec::new();
     let (mut start, mut at, mut used) = (0, 0, 0);
     for unit in thai_words::units(text) {

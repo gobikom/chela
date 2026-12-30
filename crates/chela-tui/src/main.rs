@@ -1687,16 +1687,17 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io:
 
 fn on_edit_key(k: KeyEvent, app: &mut App, card: bool) {
     let width = draft_width(app.width);
+    let plain = k.modifiers.is_empty();
     match k.code {
         KeyCode::Char(_) => key_text(&k).iter().for_each(|c| app.input.insert(c)),
         KeyCode::Backspace => app.input.backspace(),
-        KeyCode::Delete => app.input.delete(),
+        KeyCode::Delete if plain => app.input.delete(),
         KeyCode::Left => app.input.left(),
         KeyCode::Right => app.input.right(),
         KeyCode::Home if card => app.input.home(),
         KeyCode::End if card => app.input.end(),
         KeyCode::Home | KeyCode::End => app.input.row_edge(width, k.code == KeyCode::End),
-        KeyCode::Up | KeyCode::Down if !card => {
+        KeyCode::Up | KeyCode::Down if plain && !card => {
             app.input
                 .vertical(width, k.code == KeyCode::Up, &app.history);
         }
@@ -1879,7 +1880,10 @@ fn on_card_key(
         }
     }
     if editing {
-        if matches!(k.code, KeyCode::Esc | KeyCode::Char(_) | KeyCode::Backspace) {
+        if matches!(
+            k.code,
+            KeyCode::Esc | KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
+        ) {
             // A changed edit, or leaving it, is a new act: its refusal shows again.
             app.last_notice = None;
         }
@@ -2246,10 +2250,11 @@ fn close_startup_lines(app: &mut App, reason: &str) {
 fn send_startup_lines(app: &mut App, mut stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
     if !app.closed && (app.live.started || app.wire.is_none()) {
         if let Some(lines) = app.startup_lines.take() {
-            let draft = std::mem::take(&mut app.input);
+            let mut draft = std::mem::take(&mut app.input);
             for line in lines {
                 app.input.insert(&line);
                 submit(app, stdin.as_mut().map(|w| &mut **w as &mut dyn Write))?;
+                draft.restart_recall(&app.history);
                 let unsent = app.input.take();
                 if !unsent.is_empty() {
                     let unsent = queue::shown(&unsent);
@@ -3461,14 +3466,53 @@ mod input_box_tests {
         key(&mut app, KeyCode::Up, None);
         assert_eq!(app.input.view().2, 4);
         key(&mut app, KeyCode::Home, None);
+        app.last_notice = Some("refused".into());
         key(&mut app, KeyCode::Delete, None);
         assert_eq!(app.input.text(), "界");
+        assert!(app.last_notice.is_none(), "a changed edit is a new act");
         key(&mut app, KeyCode::End, None);
         assert_eq!(app.input.view().2, 2);
         key(&mut app, KeyCode::Enter, Some(&mut Vec::new()));
         app.live.pending_approval = None;
         key(&mut app, KeyCode::Up, None);
         assert_eq!(app.input.text(), "old");
+    }
+
+    #[test]
+    fn up_down_and_delete_with_a_modifier_do_nothing() {
+        let mut app = queue_tests::new_app(true);
+        app.input.set("old");
+        key(&mut app, KeyCode::Enter, Some(&mut Vec::new()));
+        app.input.set("ab");
+        app.input.left();
+        for code in [KeyCode::Up, KeyCode::Down, KeyCode::Delete] {
+            for held in [
+                KeyModifiers::SHIFT,
+                KeyModifiers::ALT,
+                KeyModifiers::CONTROL,
+            ] {
+                on_key(KeyEvent::new(code, held), &mut app, None).unwrap();
+                assert_eq!((app.input.text(), app.input.view().2), ("ab", 1));
+            }
+        }
+        key(&mut app, KeyCode::Up, None);
+        assert_eq!(app.input.text(), "old");
+    }
+
+    #[test]
+    fn startup_lines_sent_under_a_recalled_line_keep_the_draft() {
+        let mut app = queue_tests::new_app(true);
+        app.history.record("first".into());
+        app.input.set("draft");
+        key(&mut app, KeyCode::Up, None);
+        assert_eq!(app.input.text(), "first");
+        app.startup_lines = Some((0..101).map(|n| format!("l{n}")).collect());
+        send_startup_lines(&mut app, Some(&mut Vec::new())).unwrap();
+        assert_eq!(app.input.text(), "first");
+        key(&mut app, KeyCode::Down, None);
+        assert_eq!(app.input.text(), "draft");
+        key(&mut app, KeyCode::Up, None);
+        assert_eq!(app.input.text(), "l100");
     }
 
     #[test]

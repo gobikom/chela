@@ -8,7 +8,7 @@ The draft box starts at one text row and grows to six, with fewer rows on short 
 
 Left and Right move by one character cluster; Backspace and Delete remove one before or after the cursor. Home and End go to the ends of the row as shown. Up and Down move through wrapped rows and typed newlines, keeping your starting column until you press another key.
 
-Up at the first row recalls older entries. Down at the last row recalls newer entries and brings back your draft after the newest one. Editing a recalled entry makes it your draft, in place of the one you had before. History includes sent prompts and commands, is kept only in memory for this session, and holds up to 100 entries or 1 MiB. Approval edits are not saved in history. Open menus and panels take their own navigation keys.
+Up at the first row recalls older entries. Down at the last row recalls newer entries and brings back your draft after the newest one. Editing a recalled entry makes it your draft, in place of the one you had before. History includes sent prompts and commands, is kept only in memory for this session, and holds up to 100 entries or 1 MiB. A single entry over 1 MiB is not kept. Approval edits are not saved in history. Open menus and panels take their own navigation keys.
 
 ## Tool rows
 
