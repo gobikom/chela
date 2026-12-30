@@ -93,6 +93,45 @@ fn removed_added_and_edited_hooks_refuse_before_any_provider_call() {
 }
 
 #[test]
+fn hooks_changed_to_invalid_config_refuse_before_validation() {
+    let root = tempfile::tempdir().unwrap();
+    let config = json!({"hooks": {"PreToolUse": "not a list"}});
+    let fp = hooks(&Value::Null);
+    let result = root.path().join("result.json");
+    let args = [
+        "-p",
+        "hi",
+        "--output-format",
+        "text",
+        "--result",
+        result.to_str().unwrap(),
+    ];
+    let out = run(root.path(), &config, &args, &[]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(10), "{err}");
+    assert!(err.contains("invalid hooks config:"), "{err}");
+    assert!(result.is_file());
+
+    let mut child_args = args.to_vec();
+    child_args.extend(["--tools", "", "--hooks-fingerprint", &fp]);
+    let out = run(
+        root.path(),
+        &config,
+        &child_args,
+        &[("CHELA_SUBAGENT", "1")],
+    );
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(10), "{err}");
+    assert!(
+        err.lines()
+            .any(|line| line
+                == format!("❌ startup failed (exit code 10): [config] {HOOKS_CHANGED}")),
+        "{err}"
+    );
+    assert!(!result.exists(), "a hooks refusal must not write a result");
+}
+
+#[test]
 fn unchanged_hooks_key_order_and_empty_section_pass_the_check() {
     let root = tempfile::tempdir().unwrap();
     let config = json!({
@@ -152,15 +191,26 @@ fn plain_user_run_ignores_the_fingerprint_while_an_old_parent_is_refused() {
     assert_eq!(out.status.code(), Some(3), "stderr:\n{err}");
     assert!(!err.contains("hooks"), "stderr:\n{err}");
     // A rendered sub-agent (marker and --tools) without the new flag refuses clearly.
+    let result = root.path().join("result.json");
     let out = run(
         root.path(),
         &config,
-        &["-p", "hi", "--output-format", "text", "--tools", ""],
+        &[
+            "-p",
+            "hi",
+            "--output-format",
+            "text",
+            "--tools",
+            "",
+            "--result",
+            result.to_str().unwrap(),
+        ],
         &[("CHELA_SUBAGENT", "1")],
     );
     let err = stderr(&out);
     assert_eq!(out.status.code(), Some(10), "stderr:\n{err}");
     assert!(err.contains(HOOKS_FINGERPRINT_MISSING), "stderr:\n{err}");
+    assert!(!result.exists(), "a hooks refusal must not write a result");
 }
 
 #[test]

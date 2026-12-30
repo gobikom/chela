@@ -7055,6 +7055,14 @@ fn build_runtime_with_emitter(
         );
     }
 
+    let subagent_launch = std::env::var_os(chela_kernel::capability::SUBAGENT_ENV).is_some()
+        && options.tools.is_some();
+    let hooks_fingerprint = check_hooks_fingerprint(
+        options.hooks_fingerprint.as_deref(),
+        config.hooks(),
+        subagent_launch,
+    )
+    .map_err(|message| fail(&emitter, ExitCode::Internal, "config", message))?;
     let hooks_section: HooksSection = if config.hooks().is_null() {
         HooksSection::default()
     } else {
@@ -7099,14 +7107,6 @@ fn build_runtime_with_emitter(
             &format!("invalid PostCompact hooks: {error}"),
         )
     })?;
-    let subagent_launch = std::env::var_os(chela_kernel::capability::SUBAGENT_ENV).is_some()
-        && options.tools.is_some();
-    let hooks_fingerprint = check_hooks_fingerprint(
-        options.hooks_fingerprint.as_deref(),
-        config.hooks(),
-        subagent_launch,
-    )
-    .map_err(|message| fail(&emitter, ExitCode::Internal, "config", message))?;
     let hook_engine = HookEngine::new(hooks_section);
     let policy_engine: Box<dyn PolicyEngine> = if hook_engine.has_hooks() {
         Box::new(HookPolicyEngine::new(policy_engine, hook_engine.clone()))
@@ -9120,8 +9120,18 @@ fn run_one_shot_with_lifetime(
             // failed result write below cannot skip it.
             let code = chela_transport::startup_failed(code, output_format == OutputFormat::Text);
             if let Some(ref rp) = validated_result_path {
+                use chela_kernel::capability::{HOOKS_CHANGED, HOOKS_FINGERPRINT_MISSING};
                 let summary =
                     chela_transport::last_fatal_error().unwrap_or_else(|| "startup stopped".into());
+                // The parent recognizes a hooks refusal only without a result file.
+                if code == ExitCode::Internal
+                    && matches!(
+                        summary.strip_prefix("[config] "),
+                        Some(HOOKS_CHANGED | HOOKS_FINGERPRINT_MISSING)
+                    )
+                {
+                    return code;
+                }
                 let zero = chela_context::worker_result::CostSummary::ZERO;
                 let start = process_start_for_result;
                 if let Some(c) = error_result(

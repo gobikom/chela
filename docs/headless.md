@@ -3,7 +3,8 @@
 ## Worker result (`--result`)
 
 When given `--result <path>`, a one-shot run writes a `WorkerResult` JSON file
-(schema 1) atomically at exit — on success, error, and startup-failure paths, and when
+(schema 1) atomically at exit — on success, error, and startup-failure paths (except
+hooks fingerprint refusals, which exit 10 without a result), and when
 `--continue <id> --result` refuses to continue (`exit_reason` is the stream `error` code:
 `session-select-failed`, `head-check-failed` or `goal-load-failed`).
 A parent process reads `$?` first, then the file:

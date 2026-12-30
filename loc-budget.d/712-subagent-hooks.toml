@@ -1,9 +1,9 @@
-# Refs chela#712 (a sub-agent refuses to start when its hooks differ from those of its session):
-# the fingerprint of the hooks, its hidden flag, the check before the first model call and the plain
-# refusal text. It gates what a sub-agent may do, so it cannot move to an MCP server.
-# Measured with scripts/loc-gate.sh on main 90faf928 plus this change: chela-kernel 23420 to 23482,
-# chela-tools 28622 to 28654, chela 32252 to 32302, total 152140 to 152284.
+# Refs chela#712: pass a hooks fingerprint to sub-agents and refuse mismatched hooks before
+# validation. Recognize startup refusals without masking credit stops or later failures.
+# This gates what a sub-agent may do, so it cannot move to an MCP server.
+# Production LOC (scripts/loc-count.py), cap before #712 to measured count: chela-kernel
+# 23420 to 23482, chela-tools 28622 to 28685, chela 32252 to 32312. Total cap 152140 to 152325.
 [budgets]
 chela-kernel = 62
-chela-tools = 32
-chela = 50
+chela-tools = 63
+chela = 60

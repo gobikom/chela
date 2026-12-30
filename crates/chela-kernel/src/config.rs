@@ -2341,25 +2341,25 @@ fn non_empty_env(key: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-/// chela#712: canonical JSON for the `hooks` section: object keys sorted at every depth, and
-/// no hooks (`null`) equals an empty object. Only these bytes are hashed.
-fn canonical_hooks(value: &Value) -> Value {
+/// chela#712: sort object keys at every depth, ignoring empty lists of hook kinds.
+fn canonical_hooks(value: &Value, top_level: bool) -> Value {
     match value {
         Value::Object(map) => {
             let mut keys: Vec<&String> = map.keys().collect();
             keys.sort();
             let mut out = serde_json::Map::new();
             for key in keys {
-                let value = canonical_hooks(&map[key]);
-                // An empty hook list runs nothing, like an absent hook kind.
-                if matches!(&value, Value::Array(items) if items.is_empty()) {
+                let value = &map[key];
+                if top_level && matches!(value, Value::Array(items) if items.is_empty()) {
                     continue;
                 }
-                out.insert(key.clone(), value);
+                out.insert(key.clone(), canonical_hooks(value, false));
             }
             Value::Object(out)
         }
-        Value::Array(items) => Value::Array(items.iter().map(canonical_hooks).collect()),
+        Value::Array(items) => {
+            Value::Array(items.iter().map(|v| canonical_hooks(v, false)).collect())
+        }
         other => other.clone(),
     }
 }
@@ -2371,7 +2371,7 @@ pub fn hooks_fingerprint(hooks: &Value) -> String {
     use sha2::{Digest, Sha256};
     let empty = Value::Object(serde_json::Map::new());
     let value = if hooks.is_null() { &empty } else { hooks };
-    let canonical = canonical_hooks(value);
+    let canonical = canonical_hooks(value, true);
     let bytes = serde_json::to_vec(&canonical).expect("a JSON value serializes");
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -5383,6 +5383,18 @@ mod tests {
             let err = config.apply_env().expect_err("must reject invalid bool");
             assert!(err.to_string().contains("refusing to guess"));
         });
+    }
+
+    #[test]
+    fn hooks_fingerprint_keeps_nested_empty_arrays() {
+        use super::hooks_fingerprint;
+        use serde_json::json;
+
+        let absent = json!({"PreToolUse": [{"tool": "bash"}]});
+        let empty = json!({"PreToolUse": [{"tool": "bash", "command": []}]});
+        let reordered = json!({"PostToolUse": [], "PreToolUse": [{"command": [], "tool": "bash"}]});
+        assert_ne!(hooks_fingerprint(&absent), hooks_fingerprint(&empty));
+        assert_eq!(hooks_fingerprint(&empty), hooks_fingerprint(&reordered));
     }
 
     #[test]
