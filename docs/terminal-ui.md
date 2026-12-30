@@ -6,9 +6,9 @@ The draft box starts at one text row and grows to six, with fewer rows on short 
 
 ## Tool rows
 
-Successful file reads, searches and file listings, and clean shell commands share one dim summary row. The summary appears before the next transcript entry or when the turn ends. Failed and unfinished calls keep their own rows. The status strip shows the newest running tool and, when there is room, its command or path.
+Successful file reads, searches, file listings and shell commands can share one dim summary row. Failed, unfinished or truncated calls keep their own rows, as do shell diffs and sandbox overrides. The shell summary counts commands that wrote to stderr. A successful command that otherwise qualifies is grouped whatever it does, including writing files; `--tool-rows all` shows each one. The summary appears before the next transcript entry, when the turn ends, or after 256 finished calls. The status strip shows the newest running tool and, when there is room, its command or path.
 
-Press `ctrl+o` to open the most recent group, expandable tool output, or collapsed diff. For a group, it names every call in order, shares the remaining space among their outputs, and reports omitted rows at each call. Use `chela-tui --tool-rows all` to show each call and result separately; `--tool-rows grouped` is the default. Put this option before chela's options. It does not change `--plain` output.
+Press `ctrl+o` to open the most recent group, expandable tool output, or collapsed diff. For a group, it names every call in order, shares the remaining space among their outputs, and reports omitted rows at each call. A group keeps at most 1 MiB of output for expansion; after that it keeps only call rows and line counts. `--tool-rows grouped` is the default. Put this option before chela's options. It does not change `--plain` output.
 
 ## Work panel
 

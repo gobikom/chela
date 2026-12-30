@@ -2476,7 +2476,7 @@ fn draw(f: &mut Frame, app: &mut App) {
         let used: usize = strip_line.iter().map(|span| cells(&span.content)).sum();
         let room = usize::from(strip.width).saturating_sub(used + 3);
         let spare = usize::from(strip.width).saturating_sub(priority_width + 3);
-        let short = take_graphemes(&summary, room.max(spare.min(12)));
+        let short = take_strip_summary(&summary, room.max(spare.min(12)));
         if !short.is_empty() {
             strip_line.insert(3, Span::styled(format!(" · {short}"), dim));
         }
@@ -2721,6 +2721,18 @@ fn footer_hints(mut hints: Vec<(&str, u8)>, budget: usize) -> String {
 /// row look shorter than it is (#968 R2, security).
 fn cells(s: &str) -> usize {
     thai_words::width(s)
+}
+
+fn take_strip_summary(s: &str, mut budget: usize) -> &str {
+    let mut end = 0;
+    for unit in thai_words::units(s) {
+        let Some(left) = budget.checked_sub(cells(unit)) else {
+            break;
+        };
+        budget = left;
+        end += unit.len();
+    }
+    &s[..end]
 }
 
 /// The longest prefix of `s` within `budget` cells, cut between graphemes. An
@@ -5415,7 +5427,7 @@ mod queue_tests {
             "read_files",
             serde_json::json!({"files":[{"path":"a"},{"path":"b"}]}),
         );
-        assert_eq!(app.live.tool_summary, "a");
+        assert_eq!(app.live.tool_summary, "a (+1 more)");
         tool_output(
             &mut app,
             "r",
@@ -5694,6 +5706,137 @@ mod queue_tests {
             &serde_json::json!({"stdout":stdout}).to_string(),
             false,
         );
+    }
+
+    #[test]
+    fn quiet_tool_rows_keep_sandbox_overrides_visible() {
+        use serde_json::json;
+        for override_in_input in [true, false] {
+            let mut app = grouped_app();
+            tool_call(
+                &mut app,
+                "s",
+                "bash",
+                json!({"command":"pwd", "dangerouslyDisableSandbox":override_in_input}),
+            );
+            let output = json!({"stdout":"here", "dangerouslyDisableSandbox":!override_in_input});
+            tool_output(&mut app, "s", &output.to_string(), false);
+            let rows = pending_text(&app);
+            assert_eq!(
+                rows.len(),
+                2,
+                "override_in_input={override_in_input}: {rows:?}"
+            );
+            assert!(rows[0].contains("bash pwd") && rows[1].contains("here"));
+        }
+    }
+
+    #[test]
+    fn quiet_tool_rows_count_stderr_writers() {
+        let mut app = grouped_app();
+        quiet_bash(&mut app, "echo A", "A");
+        tool_call(&mut app, "s", "bash", serde_json::json!({"command":"warn"}));
+        tool_output(&mut app, "s", r#"{"stdout":"","stderr":"warning"}"#, false);
+        quiet_bash(&mut app, "echo B", "B");
+        assert!(app.pending.is_empty());
+        on_line(&mut app, r#"{"type":"message","text":"Done"}"#, 80);
+        assert_eq!(
+            pending_text(&app)[0],
+            "Ran 3 shell commands (1 wrote to stderr)"
+        );
+        assert!(open_output(&mut app)
+            .iter()
+            .any(|row| row.contains("stderr: warning")));
+    }
+
+    #[test]
+    fn quiet_tool_rows_keep_stderr_diffs_visible() {
+        let mut app = grouped_app();
+        tool_call(&mut app, "s", "bash", serde_json::json!({"command":"diff"}));
+        tool_output(
+            &mut app,
+            "s",
+            r#"{"stdout":"","stderr":"-old\n+new"}"#,
+            false,
+        );
+        let rows = pending_text(&app);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[1].contains("stderr: -old"));
+    }
+
+    #[test]
+    fn quiet_tool_rows_close_at_256_finished_calls() {
+        let mut app = grouped_app();
+        for _ in 0..255 {
+            quiet_read(&mut app);
+        }
+        assert!(app.pending.is_empty());
+        quiet_read(&mut app);
+        assert_eq!(pending_text(&app), ["Read 256 files"]);
+        quiet_read(&mut app);
+        on_line(&mut app, r#"{"type":"message","text":"Done"}"#, 80);
+        assert_eq!(
+            pending_text(&app),
+            ["Read 256 files", "Read 1 file", "Done", ""]
+        );
+    }
+
+    #[test]
+    fn quiet_tool_rows_bound_the_command_rows() {
+        let mut app = grouped_app();
+        quiet_bash(
+            &mut app,
+            &format!("echo {} tail", "x".repeat(1024)),
+            "output",
+        );
+        let rows = open_output(&mut app);
+        assert!(rows[1].contains("bash echo ") && rows[1].ends_with('…'));
+        assert!(rows[1].len() > 1000 && rows[1].len() < 1100);
+    }
+
+    #[test]
+    fn quiet_tool_rows_keep_literal_tokens_on_the_strip() {
+        let _g = events::display_test_lock();
+        for (ascii, marker) in [(false, "⟨abcdefghijk⟩"), (true, "<U+abcdefghijk>")] {
+            events::set_ascii(ascii);
+            let mut app = grouped_app();
+            tool_call(
+                &mut app,
+                "s",
+                "bash",
+                serde_json::json!({"command":format!("echo {marker} && pwd")}),
+            );
+            let row = approval_card_tests::row_containing(&mut app, 40, "bash");
+            events::set_ascii(false);
+            assert!(
+                row.contains(&format!("echo {}a", if ascii { "<U+" } else { "⟨" })),
+                "{row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quiet_tool_rows_name_the_first_batched_file() {
+        let mut app = grouped_app();
+        let token = format!("ghp_{}", "x".repeat(36));
+        tool_call(
+            &mut app,
+            "r",
+            "read_files",
+            serde_json::json!({"files":[{"path":format!("first-{token}\nhidden")},{"path":"second"},{"path":"third"}]}),
+        );
+        tool_output(
+            &mut app,
+            "r",
+            r#"{"results":[{"content":"a"},{"content":"b"},{"content":"c"}]}"#,
+            false,
+        );
+        let rows = open_output(&mut app);
+        assert!(
+            rows[1].contains("read_files first-[REDACTED:") && rows[1].ends_with(" (+2 more)"),
+            "{rows:?}"
+        );
+        assert!(!rows[1].contains(&token) && !rows[1].contains("hidden"));
     }
 
     #[test]

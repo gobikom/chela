@@ -497,8 +497,12 @@ fn start_list(v: &Value, key: &str) -> Vec<Listed> {
 }
 
 /// One line of output as kept: a line of any length never makes a row of any length.
-fn bound(line: &str) -> String {
-    let Some((at, next)) = line.char_indices().nth(ROW_CHARS) else {
+pub(crate) fn bound(line: &str) -> String {
+    bound_to(line, ROW_CHARS)
+}
+
+fn bound_to(line: &str, max: usize) -> String {
+    let Some((at, next)) = line.char_indices().nth(max) else {
         return line.to_string();
     };
     // Include the next character so a cluster that crosses the cut is visible.
@@ -512,11 +516,6 @@ fn bound(line: &str) -> String {
         .last()
         .unwrap_or(0);
     format!("{}…", &line[..end])
-}
-fn bound_to(line: &str, max: usize) -> String {
-    let mut chars = line.chars();
-    let head: String = chars.by_ref().take(max).collect();
-    format!("{head}{}", if chars.next().is_some() { "…" } else { "" })
 }
 
 /// #609: a field inside a notice: its first line with text, at most 200 characters, and `…`
@@ -734,10 +733,19 @@ fn json_doc(field: Option<&Value>) -> Value {
 
 /// One-line summary of the input of the tool `name` (chela sends it as a JSON *string*,
 /// spike F7).
-fn tool_summary(name: &str, input: Option<&Value>) -> String {
-    let parsed = json_doc(input);
+fn tool_summary(name: &str, parsed: &Value) -> String {
+    if let Some(files) = parsed["files"]
+        .as_array()
+        .filter(|files| name == "read_files" && !files.is_empty())
+    {
+        let mut path = bound_to(&row_of(&files[0], "path"), 170);
+        if files.len() > 1 {
+            path.push_str(&format!(" (+{} more)", files.len() - 1));
+        }
+        return path;
+    }
     // #454: a skill call is named by its skill, a sub-agent call by its type and task.
-    let one = |key: &str| parsed[key].is_string().then(|| row_of(&parsed, key));
+    let one = |key: &str| parsed[key].is_string().then(|| row_of(parsed, key));
     if let Some(skill) = one("skill").filter(|_| name == "skill") {
         return skill;
     }
@@ -1144,12 +1152,9 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
             if live.tool_names.len() >= TOOL_NAMES {
                 live.tool_names.remove(0);
             }
-            let summary = tool_summary(&name, v.get("input"));
-            live.tool_summary = if v["name"] == "read_files" {
-                bound_to(&row_of(&json_doc(v.get("input"))["files"][0], "path"), 200)
-            } else {
-                bound_to(&summary, 200)
-            };
+            let input = json_doc(v.get("input"));
+            let summary = tool_summary(&name, &input);
+            live.tool_summary = bound_to(&summary, 200);
             live.tool_names.push((
                 id.clone(),
                 name.clone(),
@@ -1157,12 +1162,14 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
                 live.tool_summary.clone(),
             ));
             live.called_skill = (name == "skill").then(|| summary.clone());
+            let group = live.grouped_tools
+                && !(name == "bash" && input["dangerouslyDisableSandbox"] == true);
             let row = vec![
                 s(format!("{} ", glyph("●", "*")), own(fg(Color::Green))),
-                s(name.clone(), bold()),
+                s(name, bold()),
                 s(format!(" {summary}"), dim()),
             ];
-            let own = if live.grouped_tools {
+            let own = if group {
                 live.tool_group
                     .call(id, v["name"].as_str().unwrap_or_default(), row)
             } else {
@@ -1195,9 +1202,16 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
             let tool = tool.as_str();
             let doc = json_doc(v.get("output"));
             let out = str_of(&v, "output");
-            let diff = !(tool == "bash" && doc["stdout"].is_string()) && looks_like_diff(&out);
+            let bash = tool == "bash" && doc["stdout"].is_string();
+            let stderr = if bash {
+                str_of(&doc, "stderr")
+            } else {
+                String::new()
+            };
+            let diff = !bash && looks_like_diff(&out);
             let quiet = if live.tool_group.has_call(&id) {
-                let bash_diff = tool == "bash" && looks_like_diff(&str_of(&doc, "stdout"));
+                let bash_diff =
+                    bash && (looks_like_diff(&str_of(&doc, "stdout")) || looks_like_diff(&stderr));
                 crate::tool_rows::quiet_count(tool, &v, &doc, diff || bash_diff)
             } else {
                 None
@@ -1231,13 +1245,15 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
             // `bash` answers with a JSON envelope: the command's own text is what is shown,
             // stdout and then stderr, through `str_of` like every other output. It never
             // takes the diff route: its rows stay indented kept output.
-            let envelope = (tool == "bash" && doc["stdout"].is_string()).then(|| {
-                let part = |key: &str| {
-                    let text = Some(str_of(&doc, key)).filter(|t| !t.trim().is_empty());
-                    let text = text.unwrap_or_default();
-                    text.lines().map(bound).collect::<Vec<_>>()
+            let envelope = bash.then(|| {
+                let part = |text: &str| {
+                    if text.trim().is_empty() {
+                        Vec::new()
+                    } else {
+                        text.lines().map(bound).collect()
+                    }
                 };
-                let (mut rows, mut err) = (part("stdout"), part("stderr"));
+                let (mut rows, mut err) = (part(&str_of(&doc, "stdout")), part(&stderr));
                 // The stderr rows always say so: after a `stderr:` row, or in the first row
                 // when stdout printed nothing.
                 let tail = err.len() + usize::from(!rows.is_empty() && !err.is_empty());
@@ -1284,7 +1300,12 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
                             .map(|line| vec![s(format!("    {line}"), style)])
                             .collect()
                     };
-                    live.tool_group.complete(&id, n, output, lines.len().max(1));
+                    if live
+                        .tool_group
+                        .complete(&id, n, output, lines.len().max(1), tail > 0)
+                    {
+                        before.extend(live.flush_tools());
+                    }
                 } else {
                     let first = lines.first().cloned().unwrap_or_default();
                     let more = keep_output(live, &lines, tail, style);
@@ -2036,6 +2057,12 @@ fn answer_refused(live: &mut Live, card: PendingApproval, reason: &str) -> Logic
 mod tests {
     use super::*;
 
+    #[test]
+    fn bound_to_keeps_thai_clusters_whole() {
+        let text = format!("{}น้ำnext", "x".repeat(198));
+        assert_eq!(bound_to(&text, 200), format!("{}…", "x".repeat(198)));
+    }
+
     fn line(json: &str, live: &mut Live) -> Vec<Logical> {
         apply(json, live, 200)
     }
@@ -2214,13 +2241,13 @@ mod tests {
     fn tool_summary_counts_the_lines_it_does_not_show() {
         let _guard = display_test_lock();
         let one = serde_json::json!({"command": "ls"});
-        assert_eq!(tool_summary("bash", Some(&one)), "ls");
+        assert_eq!(tool_summary("bash", &one), "ls");
         let three = serde_json::json!({"command": "ls\nrm -rf ~\r\necho"});
-        assert_eq!(tool_summary("bash", Some(&three)), "ls … +2 more lines");
+        assert_eq!(tool_summary("bash", &three), "ls … +2 more lines");
         let two = serde_json::json!({"command": "ls\nrm -rf ~"});
-        assert_eq!(tool_summary("bash", Some(&two)), "ls … +1 more line");
+        assert_eq!(tool_summary("bash", &two), "ls … +1 more line");
         let trailing = serde_json::json!({"command": "ls\n"});
-        assert_eq!(tool_summary("bash", Some(&trailing)), "ls");
+        assert_eq!(tool_summary("bash", &trailing), "ls");
     }
 
     /// #981, #984, chela#471: the pending action is the raw wire action (what y/a approve). An

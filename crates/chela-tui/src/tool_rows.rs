@@ -7,6 +7,8 @@ use serde_json::Value;
 const MAX_ROWS: usize = 200;
 const MAX_BYTES: usize = 64 * 1024;
 const NOTICE_BYTES: usize = 48;
+const GROUP_BYTES: usize = 1024 * 1024;
+const GROUP_CALLS: usize = 256;
 
 fn row_bytes(row: &Logical) -> usize {
     row.iter().map(|span| span.content.len()).sum()
@@ -49,8 +51,9 @@ fn kind(name: &str) -> Option<Kind> {
 }
 
 pub fn quiet_count(name: &str, result: &Value, doc: &Value, diff: bool) -> Option<usize> {
-    if result["is_error"] == true
+    if result["is_error"].as_bool() != Some(false)
         || result["output"].is_null()
+        || doc["truncated"] == true
         || (!result["status"].is_null() && result["status"]["code"] != "ok")
         || diff
     {
@@ -61,14 +64,21 @@ pub fn quiet_count(name: &str, result: &Value, doc: &Value, diff: bool) -> Optio
             if !doc["stdout"].is_string()
                 || !doc["returnCodeInterpretation"].is_null()
                 || doc["interrupted"] == true
+                || doc["outputTruncated"] == true
+                || doc["dangerouslyDisableSandbox"] == true
                 || !doc["backgroundTaskId"].is_null() =>
         {
             None
         }
         "read_files" => {
             let files = doc["results"].as_array()?;
-            (!files.is_empty() && files.iter().all(|file| file["content"].is_string()))
-                .then_some(files.len())
+            (!files.is_empty()
+                && files.iter().all(|file| {
+                    file["content"].is_string()
+                        && file["truncated"] != true
+                        && file["error"].is_null()
+                }))
+            .then_some(files.len())
         }
         _ => kind(name).map(|_| 1),
     }
@@ -84,6 +94,7 @@ struct Call {
 struct Run {
     counts: Vec<(Kind, usize)>,
     calls: Vec<Call>,
+    stderr: usize,
 }
 
 impl Run {
@@ -100,6 +111,7 @@ impl Run {
             self.count(kind, n);
         }
         self.calls.extend(other.calls);
+        self.stderr += other.stderr;
     }
 
     fn print(self, rows: &mut Vec<Logical>, last_output: &mut Option<Vec<Logical>>) {
@@ -112,7 +124,11 @@ impl Run {
                     Kind::Search => ("searched", "time"),
                     Kind::Shell => ("ran", "shell command"),
                 };
-                format!("{verb} {n} {noun}{}", if *n == 1 { "" } else { "s" })
+                let mut part = format!("{verb} {n} {noun}{}", if *n == 1 { "" } else { "s" });
+                if *kind == Kind::Shell && self.stderr > 0 {
+                    part.push_str(&format!(" ({} wrote to stderr)", self.stderr));
+                }
+                part
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -165,6 +181,77 @@ impl Run {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn incomplete_results_are_not_quiet() {
+        for (name, doc) in [
+            ("bash", json!({"stdout":"partial","outputTruncated":true})),
+            (
+                "read_files",
+                json!({"results":[{"content":"ok"},{"content":"partial","truncated":true}]}),
+            ),
+            (
+                "read_files",
+                json!({"results":[{"content":"ok"},{"content":"partial","error":"unreadable"}]}),
+            ),
+            ("glob_search", json!({"filenames":["a"],"truncated":true})),
+        ] {
+            assert_eq!(
+                quiet_count(name, &json!({"is_error":false,"output":doc}), &doc, false),
+                None,
+                "{name}: {doc}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_explicit_success_is_quiet() {
+        for result in [
+            json!({"output":"text"}),
+            json!({"output":"text","is_error":"false"}),
+            json!({"output":"text","is_error":null}),
+        ] {
+            assert_eq!(
+                quiet_count("read_file", &result, &Value::Null, false),
+                None,
+                "{result}"
+            );
+        }
+    }
+
+    #[test]
+    fn group_stops_retaining_output_at_one_mib() {
+        let mut group = Group::default();
+        for _ in 0..16 {
+            group.call("s".into(), "bash", vec![Span::raw("command")]);
+            group.complete(
+                "s",
+                1,
+                vec![vec![Span::raw("x".repeat(4096))]; 16],
+                16,
+                false,
+            );
+        }
+        group.call("s".into(), "bash", vec![Span::raw("later")]);
+        group.complete("s", 1, vec![vec![Span::raw("small")]; 2], 2, false);
+        let [Entry::Done(run)] = group.entries.as_slice() else {
+            panic!("expected one run")
+        };
+        assert_eq!(run.calls[15].output.len(), 16);
+        assert_eq!(run.calls[16].total, 2);
+        assert!(run.calls[16].output.is_empty());
+        let mut expanded = None;
+        group.flush(&mut expanded, &mut None);
+        let rows = expanded.unwrap();
+        assert_eq!(rows[rows.len() - 2][0].content, "later");
+        assert_eq!(rows[rows.len() - 1][0].content, "    2 more rows not shown");
+    }
+}
+
 enum Entry {
     Open {
         id: String,
@@ -175,15 +262,19 @@ enum Entry {
 }
 
 #[derive(Default)]
-pub struct Group(Vec<Entry>);
+pub struct Group {
+    entries: Vec<Entry>,
+    output_bytes: usize,
+    finished: usize,
+}
 
 impl Group {
     pub fn is_open(&self) -> bool {
-        !self.0.is_empty()
+        !self.entries.is_empty()
     }
 
     fn position(&self, id: &str) -> Option<usize> {
-        self.0
+        self.entries
             .iter()
             .position(|entry| matches!(entry, Entry::Open { id: open, .. } if open == id))
     }
@@ -192,34 +283,62 @@ impl Group {
         self.position(id).is_some()
     }
 
-    pub fn call(&mut self, id: String, name: &str, row: Logical) -> Option<Logical> {
+    pub fn call(&mut self, id: String, name: &str, mut row: Logical) -> Option<Logical> {
         if let Some(kind) = kind(name).filter(|_| !id.is_empty()) {
-            self.0.push(Entry::Open { id, kind, row });
+            for span in &mut row {
+                span.content = events::bound(&span.content).into();
+            }
+            self.entries.push(Entry::Open { id, kind, row });
             None
         } else {
             Some(row)
         }
     }
 
-    pub fn complete(&mut self, id: &str, n: usize, output: Vec<Logical>, total: usize) {
+    pub fn complete(
+        &mut self,
+        id: &str,
+        n: usize,
+        mut output: Vec<Logical>,
+        total: usize,
+        stderr: bool,
+    ) -> bool {
+        let mut keep = 0;
+        for row in &output {
+            let bytes = self.output_bytes + row_bytes(row);
+            if bytes > GROUP_BYTES {
+                self.output_bytes = GROUP_BYTES;
+                break;
+            }
+            self.output_bytes = bytes;
+            keep += 1;
+        }
+        output.truncate(keep);
+        output.shrink_to_fit();
+        self.finished += 1;
         let at = self.position(id).expect("held call");
-        let Entry::Open { kind, row, .. } = self.0.remove(at) else {
+        let Entry::Open { kind, row, .. } = self.entries.remove(at) else {
             unreachable!()
         };
         let mut run = Run::default();
         run.count(kind, n);
+        run.stderr = usize::from(stderr);
         run.calls.push(Call { row, output, total });
         // Keep call order even when results arrive in another order. Fold adjacent
         // runs so only an unfinished call can split the summary.
-        if matches!(self.0.get(at), Some(Entry::Done(_))) {
-            if let Entry::Done(next) = self.0.remove(at) {
+        if matches!(self.entries.get(at), Some(Entry::Done(_))) {
+            if let Entry::Done(next) = self.entries.remove(at) {
                 run.append(next);
             }
         }
-        match at.checked_sub(1).and_then(|prev| self.0.get_mut(prev)) {
+        match at
+            .checked_sub(1)
+            .and_then(|prev| self.entries.get_mut(prev))
+        {
             Some(Entry::Done(prev)) => prev.append(run),
-            _ => self.0.insert(at, Entry::Done(run)),
+            _ => self.entries.insert(at, Entry::Done(run)),
         }
+        self.finished == GROUP_CALLS
     }
 
     pub fn flush(
@@ -228,7 +347,9 @@ impl Group {
         diff: &mut Option<Vec<Logical>>,
     ) -> Vec<Logical> {
         let mut rows = Vec::new();
-        for entry in self.0.drain(..) {
+        self.output_bytes = 0;
+        self.finished = 0;
+        for entry in self.entries.drain(..) {
             match entry {
                 Entry::Open { row, .. } => rows.push(row),
                 Entry::Done(run) => {
