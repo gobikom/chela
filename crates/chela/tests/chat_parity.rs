@@ -1729,7 +1729,7 @@ fn retry_after(kind: Loop, steps: &str) -> String {
             (_, "detached", _) => drop(chat.frame(json!({
                 "type": "prompt", "text": "x", "attachments": ["none.md"]
             }))),
-            (_, "repeats", _) => chat.say("prompt 0"),
+            (_, "repeats", _) => chat.say("[Reply from agent] prompt 0"),
             (_, "unrelated", _) => chat.say("unrelated work"),
             _ => chat.say(&format!("prompt {n}")),
         }
@@ -2171,11 +2171,13 @@ fn a_steer_the_turn_did_not_use_is_the_next_prompt() {
 
 #[test]
 fn framed_leftovers_run_or_are_reported_per_id() {
+    // Typed text runs every time it is sent; only repeated agent mail is skipped (chela#735).
     for duplicate in [false, true] {
         let sandbox = Sandbox::new();
         let (mock, gate) = held_mock(usize::from(duplicate), |_| Reply::text("ok"));
         let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
-        let merged = "/exit\n\nthen right";
+        let first = ["/exit", "[Reply from agent] /exit"][usize::from(duplicate)];
+        let merged = &format!("{first}\n\nthen right");
         if duplicate {
             chat.say(merged);
             chat.wait_turns(1);
@@ -2184,7 +2186,7 @@ fn framed_leftovers_run_or_are_reported_per_id() {
         chat.wait("the held request", |c| {
             c.mock.bodies().len() == 1 + usize::from(duplicate)
         });
-        let ids = ["/exit", "then right"].map(|text| chat.steer_ack(text));
+        let ids = [first, "then right"].map(|text| chat.steer_ack(text));
         gate.open();
         chat.wait_turns(2 + usize::from(duplicate));
         chat.say(merged);
@@ -2201,9 +2203,10 @@ fn framed_leftovers_run_or_are_reported_per_id() {
         chat.finish();
         let events = events.lock().expect("events");
         let end = events.iter().find(|e| e["type"] == "process_end").unwrap();
-        assert_eq!(end["tasks_completed"], 2, "duplicate seed: {duplicate}");
+        let ran = if duplicate { 2 } else { 3 };
+        assert_eq!(end["tasks_completed"], ran, "duplicate seed: {duplicate}");
         let bodies = mock.bodies();
-        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies.len(), ran);
         assert!(last_prompt(&bodies[usize::from(!duplicate)]).contains("/exit\\n\\nthen right"));
     }
 }

@@ -1073,11 +1073,16 @@ resume(session_id) -> session                           # reattach from SQLite s
     says instead that commands can run unconfined, but other rules can still refuse a call, such
     as calls that need approval, calls made while the session is unattended, and calls after the
     expiry date of an override file entry. Other layers (tiers, hooks, profiles) can still
-    refuse `bash` without it; no decision or exit code changes. A prompt re-sent
-    inside the 300 s dedup window makes no provider call: its `input_ack` (accepted) is
-    followed directly by `turn_end {stop_reason: "duplicate_skipped"}`, with no `turn_start`
-    and no `message`; a wake turn is not user input and is never dedup-skipped (two separate
-    events can render the same wake text); `policy_evaluated {tool_name, verdict, policy_id, reason?, input_summary?}` is emitted for every tool-call policy outcome (allows and denials);
+    refuse `bash` without it; no decision or exit code changes. Body dedup uses the whole
+    text after any routing prefix, within a 300 s window. A body replay in framed input
+    (for example, pasted `[Ping from …]` or `[Reply from …]` mail) makes no provider call:
+    its accepted `input_ack` is followed directly by `turn_end {stop_reason: "duplicate_skipped"}`,
+    with no `turn_start` or `message`. A host's non-mail `prompt` with a fresh frame ID runs
+    even if its body matches; its body is still recorded to catch later pasted replays.
+    Reused frame IDs are rejected by the reader while remembered, and replayed frame counters
+    are rejected independently. TUI pane input keeps body dedup. A wake turn is not user input
+    and is never dedup-skipped (two separate events can render the same wake text);
+    `policy_evaluated {tool_name, verdict, policy_id, reason?, input_summary?}` is emitted for every tool-call policy outcome (allows and denials);
     **kernel notes** (chela#1192 K4): the advisory notes the kernel adds to a tool result for the
     model (several turns without a task goal; an edit without a plan) are not part of
     `tool_result.output`. Each is emitted once as `error {code: "goal_nudge" |

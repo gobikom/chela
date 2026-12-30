@@ -2677,17 +2677,40 @@ fn bash_denial_names_the_remedy_of_its_sessions_notice() {
     assert!(reason.contains(confined), "{reason}");
 }
 
-/// K2 (B16): a prompt re-sent inside the dedup window makes no provider call and is
+#[test]
+fn fresh_prompt_ids_run_the_same_text_but_a_reused_id_is_rejected() {
+    let mut session = Session::start_full("freshprompt", |_| text_sse(), false, &[], &[], "{}");
+    for id in ["p1", "p2"] {
+        session.send(json!({"type": "prompt", "id": id, "text": "continue"}));
+        let end = session.wait_for("turn_end", |e| e["type"] == "turn_end");
+        assert_eq!(end["stop_reason"], "assistant_stopped");
+    }
+    session.send(json!({"type": "prompt", "id": "p2", "text": "continue"}));
+    let ack = session.wait_for("duplicate ID rejection", |e| {
+        e["type"] == "input_ack" && e["input_id"] == "p2" && e["status"] == "rejected"
+    });
+    assert_eq!(ack["reason"], "duplicate");
+    // The host sends mail with a fresh ID too, but this body was already recorded.
+    session.send(json!({"type": "prompt", "id": "p3", "text": "[Reply from agent] continue"}));
+    let end = session.wait_for("mail replay turn_end", |e| e["type"] == "turn_end");
+    assert_eq!(end["stop_reason"], "duplicate_skipped");
+    let calls = session.bodies.lock().expect("bodies").len();
+    let (_, _, root) = session.finish();
+    assert_eq!(calls, 2);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// K2 (B16): a routed prompt re-sent inside the dedup window makes no provider call and is
 /// answered on the wire with `input_ack` (accepted) → `turn_end{duplicate_skipped}`,
 /// with no `turn_start` and no message in between. Pinned because UI clients key on
 /// it: the spike's apparent silence was a client waiting for a `turn_start`.
 #[test]
 fn a_resent_prompt_ends_with_turn_end_duplicate_skipped_and_no_provider_call() {
     let mut session = Session::start_full("k2dup", |_| text_sse(), false, &[], &[], "{}");
-    session.send(json!({"type": "prompt", "id": "p1", "text": "hello"}));
+    session.send(json!({"type": "prompt", "id": "p1", "text": "[Reply from agent] hello"}));
     session.wait_for("first turn_end", |e| e["type"] == "turn_end");
     let after_first = session.seen.len();
-    session.send(json!({"type": "prompt", "id": "p2", "text": "hello"}));
+    session.send(json!({"type": "prompt", "id": "p2", "text": "[Reply from agent] hello"}));
     session.wait_for("second turn_end", |e| {
         e["type"] == "turn_end" && e["stop_reason"] == "duplicate_skipped"
     });

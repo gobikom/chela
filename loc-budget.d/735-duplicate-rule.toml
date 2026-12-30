@@ -1,0 +1,9 @@
+# Refs chela#735 (a sent message is not a replay): the duplicate key covers the whole body, a
+# host prompt with its own frame id always runs, and the reply seed is taken from the full
+# await_reply envelope in the forms the pane can paste. The rule decides whether a turn runs, so
+# it cannot move to an MCP server. Production LOC from scripts/loc-count.py on main 545f4102 plus
+# this change: chela-kernel 23472 to 23504, chela-tools 28633 to 28640, chela 32252 to 32257.
+[budgets]
+chela-kernel = 32
+chela-tools = 7
+chela = 5

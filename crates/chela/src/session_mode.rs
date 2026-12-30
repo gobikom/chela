@@ -1560,6 +1560,11 @@ fn run_framed_loop(
                 if retry {
                     runtime.retry_with(retry_state, true);
                 }
+                // The reader already fenced the ID. Use the wire type: queued steers
+                // and /retry may have been converted to Prompt for dispatch.
+                if !terminal_chat && !retry && field("type") == "prompt" && frame.id().is_some() {
+                    runtime.set_framed_prompt(field("text"));
+                }
                 let result = match skill {
                     Some(skill_context) => runtime.run_turn_with_skill(&input, &skill_context),
                     None => runtime.run_turn(input),

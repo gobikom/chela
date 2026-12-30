@@ -2138,6 +2138,7 @@ pub struct ChelaToolExecutor {
     /// chela#1142: the display of the call `execute` just ran, built from its complete
     /// pre-budget output; reset at every call, drained by `take_display`.
     last_display: Option<chela_context::ToolDisplay>,
+    await_reply_source: Option<String>,
     /// chela#10: the images of the MCP call `execute` just ran; drained by `take_images`.
     last_images: Vec<chela_context::session::ToolImage>,
     /// chela#43 P2-c2b: a subagent child's route to its parent; `None` leaves `msg_send`
@@ -2986,6 +2987,10 @@ impl ToolExecutor for ChelaToolExecutor {
         self.last_display.take()
     }
 
+    fn take_await_reply_source(&mut self) -> Option<String> {
+        self.await_reply_source.take()
+    }
+
     fn take_images(&mut self) -> Vec<chela_context::session::ToolImage> {
         std::mem::take(&mut self.last_images)
     }
@@ -3020,6 +3025,7 @@ impl ToolExecutor for ChelaToolExecutor {
     fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError> {
         // chela#1142: a stub, an error or a skill never inherits an earlier call's display.
         self.last_display = None;
+        self.await_reply_source = None;
         self.last_images.clear();
         if let Some(allowed) = &self.allowed_tools {
             if !allowed.contains(tool_name) {
@@ -3198,9 +3204,11 @@ impl ToolExecutor for ChelaToolExecutor {
             // confinement holds, never from HOME. None: refused, naming the cause (A1, M6).
             let mailbox_root =
                 mailbox_for("await_reply", self.confinement.as_ref()).map_err(ToolError::new)?;
-            return await_reply::run_await_reply(&input_value, max_chars, Some(&mailbox_root))
-                .map(|rendered| rendered.text)
-                .map_err(ToolError::new);
+            let rendered =
+                await_reply::run_await_reply(&input_value, max_chars, Some(&mailbox_root))
+                    .map_err(ToolError::new)?;
+            self.await_reply_source = rendered.source;
+            return Ok(rendered.text);
         }
 
         if tool_name == "agent_send" || tool_name == "agent_list" || tool_name == "agent_status" {
