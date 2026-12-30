@@ -943,11 +943,12 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
     };
     let v = plan_request(v);
     let kind = str_of(&v, "type");
-    // Still read late replies and receipts, but don't start new work for this child.
+    // Still read late replies and receipts, but don't start new work for this child. A child
+    // starts once, so a second start is the next recording in a replayed file.
     if live.ended
         && matches!(
             kind.as_str(),
-            "process_start" | "turn_start" | "task_start" | "approval_request"
+            "turn_start" | "task_start" | "approval_request"
         )
     {
         return Vec::new();
@@ -1001,6 +1002,7 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
     }
     match kind.as_str() {
         "process_start" => {
+            live.ended = false;
             live.model = row_of(&v, "model");
             live.agents.clear();
             live.stop_tools();
@@ -2160,12 +2162,29 @@ mod tests {
             line(r#"{"type":"approval_request","id":"answered"}"#, &mut live);
             live.answered = Some(("t2".into(), live.pending_approval.take().unwrap()));
             line(r#"{"type":"process_end"}"#, &mut live);
-            line(r#"{"type":"process_start"}"#, &mut live);
             line(event, &mut live);
             assert!(!live.busy && !live.turn_open, "{event}");
             assert!(live.pending_approval.is_none(), "{event}");
             assert!(live.process_ended(), "{event}");
         }
+    }
+
+    /// A replayed file can hold two recordings: the second one shows its own model and turn.
+    #[test]
+    fn a_second_recording_starts_after_the_first_one_ended() {
+        let mut live = Live::default();
+        for event in [
+            r#"{"type":"process_start","model":"first"}"#,
+            r#"{"type":"turn_start"}"#,
+            r#"{"type":"process_end"}"#,
+        ] {
+            line(event, &mut live);
+        }
+        assert!(live.process_ended() && !live.busy);
+        let rows = line(r#"{"type":"process_start","model":"second"}"#, &mut live);
+        assert!(plain(&rows).contains("second"), "{}", plain(&rows));
+        line(r#"{"type":"turn_start"}"#, &mut live);
+        assert!(!live.process_ended() && live.busy && live.turn_open);
     }
 
     #[test]
