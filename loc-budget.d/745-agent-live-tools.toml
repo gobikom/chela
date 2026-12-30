@@ -2,7 +2,7 @@
 # Production deltas against 878c9910, measured with scripts/loc-count.py (tests excluded).
 [budgets]
 chela = 30
-chela-kernel = 154
-chela-providers = 83
-chela-tools = 34
+chela-kernel = 158
+chela-providers = 75
+chela-tools = 37
 chela-transport = 20
