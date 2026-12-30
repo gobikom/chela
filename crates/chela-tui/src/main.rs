@@ -2452,6 +2452,7 @@ fn draw(f: &mut Frame, app: &mut App) {
             Style::new().fg(Color::Yellow),
         ));
     }
+    let priority_width: usize = strip_line.iter().map(|span| cells(&span.content)).sum();
     strip_line.push(Span::styled(
         format!(
             "   turn {} · {} · events {}",
@@ -2467,13 +2468,15 @@ fn draw(f: &mut Frame, app: &mut App) {
         let last = format!("   {} {text}", events::glyph("⎿", "L"));
         strip_line.push(Span::styled(last, dim));
     }
-    // Leave policy, queue and progress where they were; use only spare space for the summary.
+    // Keep policy and queue whole. On narrow screens, give the command a few
+    // cells even if that cuts the figures or progress at the end.
     if app.live.tool.is_some() && !app.live.tool_summary.is_empty() {
         let summary = thai_words::paint_safe(&app.live.tool_summary);
         let summary = thai::display(&summary);
         let used: usize = strip_line.iter().map(|span| cells(&span.content)).sum();
         let room = usize::from(strip.width).saturating_sub(used + 3);
-        let short = take_graphemes(&summary, room);
+        let spare = usize::from(strip.width).saturating_sub(priority_width + 3);
+        let short = take_graphemes(&summary, room.max(spare.min(12)));
         if !short.is_empty() {
             strip_line.insert(3, Span::styled(format!(" · {short}"), dim));
         }
@@ -5486,6 +5489,28 @@ mod queue_tests {
     }
 
     #[test]
+    fn failed_call_ends_a_parallel_tool_group() {
+        let _g = events::display_test_lock();
+        let mut app = grouped_app();
+        for (id, command) in [("a", "echo A"), ("b", "false"), ("c", "echo C")] {
+            tool_call(&mut app, id, "bash", serde_json::json!({"command":command}));
+        }
+        tool_output(&mut app, "a", r#"{"stdout":"A"}"#, false);
+        tool_output(&mut app, "b", "failed", true);
+        tool_output(&mut app, "c", r#"{"stdout":"C"}"#, false);
+        assert_eq!(
+            pending_text(&app),
+            [
+                "Ran 1 shell command",
+                "● bash false",
+                "● bash echo C",
+                "  ⎿  failed",
+                "  ⎿  C"
+            ]
+        );
+    }
+
+    #[test]
     fn quiet_tool_rows_keep_unknown_mcp_blocked_and_edit_rows() {
         let _g = events::display_test_lock();
         for name in [
@@ -5661,23 +5686,147 @@ mod queue_tests {
         }
     }
 
+    fn quiet_bash(app: &mut App, command: &str, stdout: &str) {
+        tool_call(app, "s", "bash", serde_json::json!({"command":command}));
+        tool_output(
+            app,
+            "s",
+            &serde_json::json!({"stdout":stdout}).to_string(),
+            false,
+        );
+    }
+
+    #[test]
+    fn quiet_tool_rows_name_calls_after_seq_250() {
+        let _g = events::display_test_lock();
+        let mut app = grouped_app();
+        let seq = (1..=250).map(|n| format!("{n}\n")).collect::<String>();
+        quiet_bash(&mut app, "seq 1 250", &seq);
+        quiet_bash(&mut app, "echo A", "A\n");
+        quiet_bash(&mut app, "echo B", "B\n");
+        on_line(&mut app, r#"{"type":"turn_end","stop_reason":"done"}"#, 80);
+        assert_eq!(pending_text(&app)[0], "Ran 3 shell commands");
+        let rows = open_output(&mut app);
+        assert!(rows.len() <= 200);
+        assert_eq!(rows[..2], ["● bash seq 1 250", "    1"]);
+        assert!(rows.ends_with(&[
+            "● bash echo A".into(),
+            "    A".into(),
+            "● bash echo B".into(),
+            "    B".into()
+        ]));
+        assert_eq!(
+            rows[rows.len() - 5],
+            format!("    {} more rows not shown", 250 - (rows.len() - 6))
+        );
+        assert!(open_output(&mut app).is_empty());
+    }
+
+    #[test]
+    fn quiet_tool_rows_share_output_between_long_calls() {
+        let _g = events::display_test_lock();
+        let mut app = grouped_app();
+        for (command, line) in [("first", "a\n"), ("second", "b\n"), ("third", "c\n")] {
+            quiet_bash(&mut app, command, &line.repeat(250));
+        }
+        on_line(&mut app, r#"{"type":"message","text":"Done"}"#, 80);
+        let rows = open_output(&mut app);
+        assert!((190..=200).contains(&rows.len()));
+        let calls: Vec<_> = rows
+            .split_inclusive(|row| row.ends_with("more rows not shown"))
+            .collect();
+        assert_eq!(calls.len(), 3);
+        for (call, (command, line)) in
+            calls
+                .into_iter()
+                .zip([("first", "a"), ("second", "b"), ("third", "c")])
+        {
+            assert_eq!(call[0], format!("● bash {command}"));
+            let kept = call.len() - 2;
+            assert!((63..=65).contains(&kept));
+            assert!(call[1..=kept].iter().all(|row| row.trim() == line));
+            assert_eq!(
+                call[kept + 1],
+                format!("    {} more rows not shown", 250 - kept)
+            );
+        }
+    }
+
+    #[test]
+    fn quiet_tool_rows_name_every_call_above_the_row_limit() {
+        let _g = events::display_test_lock();
+        let mut app = grouped_app();
+        for i in 0..205 {
+            quiet_bash(&mut app, &format!("echo {i}"), &i.to_string());
+        }
+        on_line(&mut app, r#"{"type":"message","text":"Done"}"#, 80);
+        assert_eq!(pending_text(&app)[0], "Ran 205 shell commands");
+        let rows = open_output(&mut app);
+        assert_eq!(rows.len(), 205);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row, &format!("● bash echo {i}    1 more rows not shown"));
+        }
+    }
+
+    #[test]
+    fn quiet_tool_rows_show_command_at_40_and_45_columns() {
+        let _g = events::display_test_lock();
+        let mut app = grouped_app();
+        let command = format!("echo {}", "น้ำ".repeat(50));
+        tool_call(
+            &mut app,
+            "s",
+            "bash",
+            serde_json::json!({"command":command}),
+        );
+        for width in [40, 45] {
+            let row = approval_card_tests::row_containing(&mut app, width, "bash");
+            assert!(row.contains(" · echo "), "{width}: {row:?}");
+            let shown = row
+                .split_once(" · echo ")
+                .unwrap()
+                .1
+                .split_whitespace()
+                .next()
+                .unwrap_or_default();
+            assert!(
+                !shown.is_empty() && shown.replace("น้ํา", "").is_empty(),
+                "{width}: {row:?}"
+            );
+        }
+    }
+
     #[test]
     fn quiet_tool_rows_expansion_has_row_and_byte_bounds_and_yields_to_later_diff() {
-        for body in ["x\n".to_string(), format!("{}\n", "あ".repeat(1000))] {
+        let _g = events::display_test_lock();
+        for (body, expected) in [
+            ("x".to_string(), "x".to_string()),
+            ("น้ำ".repeat(334), format!("{}…", "น้ำ".repeat(333))),
+        ] {
             let mut app = grouped_app();
+            let output = format!("{body}\n").repeat(9);
             for _ in 0..40 {
                 tool_call(&mut app, "r", "read_file", serde_json::json!({"path":"a"}));
-                tool_output(&mut app, "r", &body.repeat(9), false);
+                tool_output(&mut app, "r", &output, false);
             }
             on_line(&mut app, r#"{"type":"message","text":"Done"}"#, 80);
             assert_eq!(pending_text(&app)[0], "Read 40 files");
             let rows = open_output(&mut app);
             assert!((2..=200).contains(&rows.len()));
             assert!(rows.iter().map(String::len).sum::<usize>() <= 64 * 1024);
-            assert_eq!(
-                rows.last().unwrap(),
-                &format!("    {} more rows not shown", 400 - rows.len() + 1)
-            );
+            let calls: Vec<_> = rows.split(|row| row == "● read_file a").skip(1).collect();
+            assert_eq!(calls.len(), 40);
+            let mut shown = 0;
+            for call in calls {
+                let (notice, kept) = call.split_last().unwrap();
+                assert_eq!(
+                    notice,
+                    &format!("    {} more rows not shown", 9 - kept.len())
+                );
+                assert!(kept.iter().all(|row| row.trim_start() == expected));
+                shown += kept.len();
+            }
+            assert!(shown > 0);
             assert!(open_output(&mut app).is_empty());
             quiet_read(&mut app);
             tool_call(&mut app, "e", "edit_file", serde_json::json!({"path":"a"}));

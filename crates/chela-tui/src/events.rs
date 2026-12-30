@@ -498,7 +498,20 @@ fn start_list(v: &Value, key: &str) -> Vec<Listed> {
 
 /// One line of output as kept: a line of any length never makes a row of any length.
 fn bound(line: &str) -> String {
-    bound_to(line, ROW_CHARS)
+    let Some((at, next)) = line.char_indices().nth(ROW_CHARS) else {
+        return line.to_string();
+    };
+    // Include the next character so a cluster that crosses the cut is visible.
+    let end = crate::thai_words::units(&line[..at + next.len_utf8()])
+        .into_iter()
+        .scan(0, |end, unit| {
+            *end += unit.len();
+            Some(*end)
+        })
+        .take_while(|end| *end <= at)
+        .last()
+        .unwrap_or(0);
+    format!("{}…", &line[..end])
 }
 fn bound_to(line: &str, max: usize) -> String {
     let mut chars = line.chars();
@@ -1265,9 +1278,13 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
                     let output = if lines.is_empty() {
                         vec![vec![s("    (no output)", style)]]
                     } else {
-                        kept_rows(&lines, tail, style)
+                        lines
+                            .iter()
+                            .take(OUTPUT_ROWS)
+                            .map(|line| vec![s(format!("    {line}"), style)])
+                            .collect()
                     };
-                    live.tool_group.complete(&id, n, output);
+                    live.tool_group.complete(&id, n, output, lines.len().max(1));
                 } else {
                     let first = lines.first().cloned().unwrap_or_default();
                     let more = keep_output(live, &lines, tail, style);

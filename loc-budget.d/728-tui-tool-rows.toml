@@ -1,4 +1,4 @@
-# Refs chela#728: hold quiet tool rows until the transcript boundary, show running tools in the strip, and keep bounded group output for ctrl+o. This is local transcript state and cannot move to an MCP server.
-# Production LOC from scripts/loc-count.py: chela-tui cap 8212, measured 8556.
+# Refs chela#728: group quiet tool rows, name every call on ctrl+o, share bounded output, and show running commands on narrow strips. This is local transcript state and cannot move to an MCP server.
+# Production LOC from scripts/loc-count.py: chela-tui 8212 to 8621 (8556 before this follow-up).
 [budgets]
-chela-tui = 344
+chela-tui = 409
