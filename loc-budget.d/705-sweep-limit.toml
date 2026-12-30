@@ -1,6 +1,6 @@
 # Refs chela#705: share one freeze-wait budget across raw and owned process groups.
-# Production LOC from scripts/loc-count.py: chela-policy 13689 to 13742.
+# Production LOC from scripts/loc-count.py: chela-policy 13689 to 13743.
 # chela-tools: 29490 production LOC against its 29487 cap.
 [budgets]
-chela-policy = 53
+chela-policy = 54
 chela-tools = 3
