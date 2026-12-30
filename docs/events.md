@@ -77,9 +77,17 @@ they typed, can appear. Example (shortened):
 {"type":"process_start","model":"claude-sonnet-5","provider":"anthropic","interactive":true,"skill_count":1,"skills":[{"name":"recap","source":"project_commands","description":"Summarise the session"}],"mcp_server_count":0,"agents":[{"name":"Explore","description":"Search agent, intended read-only","source":"built-in"}],"policy":"headless","confinement_active":true}
 ```
 
-Ordinary redaction also searches for credentials split by invisible characters or terminal
-sequences within each piece of text. Whole-text withholding is off when `CHELA_SUBAGENT` is
-set. Otherwise, if ordinary redaction
+Ordinary redaction also looks for registered values and vendor-prefix tokens across hidden
+characters within each piece of text. It reads invisible Unicode format characters, other
+zero-width characters (such as some combining marks), Hangul fillers, raw ESC and C1 controls,
+and JSON Unicode escapes for those characters. It also reads ESC and C1 terminal sequences,
+including unfinished tails, with ESC written literally or as `\u001b`, `\x1b`, `\033` or `\e`,
+and C1 introducers written literally or as JSON Unicode escapes. This pass keeps real breaks
+and does not read other C0 controls, bare bracket tails, HTML entities, or other escaped
+controls; the separate whole-text check covers more forms. A word glued to a vendor token
+across a colour sequence can be masked with the token.
+
+Whole-text withholding is off when `CHELA_SUBAGENT` is set. Otherwise, if ordinary redaction
 may still show a registered value or vendor-prefix token split by hidden characters, it can
 replace the final `message.text`, `tool_result.output`, or the paired error text with
 `[REDACTED:unaligned]` (chela#601). The text error line keeps its `✗ [<code>] ` prefix and

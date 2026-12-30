@@ -2574,7 +2574,7 @@ fn replace_mapped(text: &str, mut spans: Vec<Span>) -> (String, MarkerMap) {
 #[must_use]
 pub fn pattern_scrub(text: &str) -> String {
     let mut spans = pattern_spans(text);
-    spans.extend(hidden_split_spans(text, pattern_spans));
+    spans.extend(hidden_split_spans(text, |_| Vec::new()));
     replace_spans(text, spans)
 }
 
@@ -2813,13 +2813,7 @@ pub fn credential_scrub_carry(text: &str, state: &mut PemCarry) -> String {
     }
     let (mut spans, next) = credential_spans_open(text, false);
     *state = next;
-    spans.extend(hidden_split_spans(text, |view| {
-        let (spans, folded) = credential_spans_open(view, false);
-        if folded == PemCarry::Inside {
-            *state = folded;
-        }
-        spans
-    }));
+    spans.extend(hidden_split_spans(text, |_| Vec::new()));
     if spans.is_empty() {
         text.to_string()
     } else {
@@ -3656,6 +3650,10 @@ pub fn scrub_one_line(text: &str) -> String {
 
 /// [`scrub_one_line`] before [`withhold_split`].
 fn scrub_line(text: &str) -> String {
+    scrub_line_once(text, true)
+}
+
+fn scrub_line_once(text: &str, finish: bool) -> String {
     // Inside an `only_rules(Only::Main, ..)` scope this is main's sink alone: the legacy
     // reference every sink is held to.
     if current_only() == Some(Only::Main) {
@@ -3686,14 +3684,24 @@ fn scrub_line(text: &str) -> String {
         // and (the line keeps ZWNJ/ZWJ: scripts, emoji) the credentials read on the text without
         // its joiners. Each is placed on its own: alignment reads the ends of the spans it
         // places, so one set never moves where another lands.
-        for extra in [
-            block_extra_spans(text),
-            joiner_split_spans(text),
-            hidden_split_spans(text, pattern_spans),
-        ] {
+        for extra in [block_extra_spans(text), joiner_split_spans(text)] {
             spans.extend(place_by_alignment(text, &floor, extra));
         }
-        return replace_spans(&floor, spans);
+        let hidden = hidden_split_spans(text, |_| Vec::new());
+        let added = !hidden.is_empty();
+        spans.extend(place_by_alignment(text, &floor, hidden));
+        let mut out = replace_spans(&floor, spans);
+        // Only a new split mask can require another pass over the finished line.
+        if finish && added {
+            for _ in 0..8 {
+                let next = scrub_line_once(&out, false);
+                if next == out {
+                    break;
+                }
+                out = next;
+            }
+        }
+        return out;
     }
     // Main's whole pipeline runs first on the original text, as on main, and tracks where each
     // byte of its output came from. The new rules then find their spans on the same original
@@ -3797,9 +3805,9 @@ const DISPLAY_HIDDEN: &str = concat!(
     r"|(?P<escaped>(?i:\\+u[d][89ab][0-9a-f]{2}\\+u[d][c-f][0-9a-f]{2}|\\+u[0-9a-f]{4}))"
 );
 
-/// Read hidden splits without changing the text the original rules see.
+/// Read only registered values and vendor tokens across hidden gaps.
 #[must_use]
-pub fn hidden_split_spans(text: &str, mut find: impl FnMut(&str) -> Vec<Span>) -> Vec<Span> {
+pub fn hidden_split_spans(text: &str, known: impl FnOnce(&str) -> Vec<Span>) -> Vec<Span> {
     #[cfg(test)]
     if !HIDDEN_SPLITS.get() {
         return Vec::new();
@@ -3809,91 +3817,78 @@ pub fn hidden_split_spans(text: &str, mut find: impl FnMut(&str) -> Vec<Span>) -
     }
     static FORMS: OnceLock<Regex> = OnceLock::new();
     let forms = FORMS.get_or_init(|| Regex::new(DISPLAY_HIDDEN).expect("hidden forms compile"));
-    let mut joined = (String::new(), Vec::new());
-    let mut spaced = (String::new(), Vec::new());
+    let (mut view, mut at, mut sequence_ends) = (String::new(), Vec::new(), Vec::new());
     let mut from = 0;
-    let mut terminal = false;
-    let mut after_sequence = vec![false; text.len() + 1];
-    let mut sequence_before = false;
-    let mut keep = |part: Range<usize>, boundary: Option<Range<usize>>| {
+    let mut keep = |part: Range<usize>| {
         for (i, c) in text[part.clone()].char_indices() {
             let i = part.start + i;
             if !display_hidden(c) {
-                after_sequence[i] = std::mem::take(&mut sequence_before);
-                for (view, at) in [&mut joined, &mut spaced] {
-                    view.push(c);
-                    at.extend((i..i + c.len_utf8()).map(|i| (i, i + 1)));
-                }
+                view.push(c);
+                at.extend(i..i + c.len_utf8());
             }
-        }
-        if let Some(r) = boundary {
-            terminal = true;
-            sequence_before = true;
-            spaced.0.push(' ');
-            spaced.1.push((r.start, r.end));
         }
     };
     for caps in forms.captures_iter(text) {
         let m = caps.get(0).expect("whole match");
         let sequence = caps.name("terminal").is_some();
         if sequence || escaped_hidden(m.as_str()) {
-            keep(from..m.start(), sequence.then(|| m.range()));
+            keep(from..m.start());
+            if sequence {
+                sequence_ends.push(m.end());
+            }
             from = m.end();
         }
     }
-    keep(from..text.len(), None);
-    if joined.0.len() == text.len() {
+    keep(from..text.len());
+    if view.len() == text.len() {
         return Vec::new();
     }
-    let found = find(&joined.0);
-    let mut cuts = vec![joined.0.len(); joined.0.len() + 1];
-    if found.iter().any(|s| !s.known)
-        && joined
-            .1
-            .windows(2)
-            .any(|w| w[0].1 < w[1].0 && !after_sequence[w[1].0])
-    {
-        // A shape already complete before an invisible gap keeps its old end.
-        let mut ends = vec![false; text.len() + 1];
-        for s in find(text).into_iter().filter(|s| !s.known) {
-            ends[s.range.end] = true;
+    let mut found = known(&view);
+    let mut old = None;
+    for (i, mut range) in vendor_matches(&view) {
+        // A complete token ends at an invisible gap, but not at a colour change.
+        if at[range.end - 1] - at[range.start] < range.len() {
+            continue;
         }
-        for i in (1..joined.1.len()).rev() {
-            let end = joined.1[i - 1].1;
-            cuts[i] = if end < joined.1[i].0 && !after_sequence[joined.1[i].0] && ends[end] {
-                i
-            } else {
-                cuts[i + 1]
-            };
-        }
-    }
-    let mut spans: Vec<_> = found
-        .into_iter()
-        .filter(|s| !s.range.is_empty())
-        .map(|s| {
-            let end = if s.known {
-                s.range.end
-            } else {
-                s.range.end.min(cuts[s.range.start + 1])
-            };
-            Span {
-                range: joined.1[s.range.start].0..joined.1[end - 1].1,
-                ..s
+        let old = old.get_or_insert_with(|| {
+            let mut old: Vec<_> = vendor_matches(text)
+                .map(|(i, r)| ((patterns()[i].1, r.start), r.end))
+                .collect();
+            old.sort_unstable();
+            old
+        });
+        let label = patterns()[i].1;
+        let key = (label, at[range.start]);
+        let j = old.partition_point(|&(k, _)| k <= key);
+        if j > 0 && old[j - 1].0 == key {
+            let end = old[j - 1].1;
+            let cut = at.partition_point(|&a| a < end);
+            if cut < range.end
+                && at[cut - 1] + 1 == end
+                && end < at[cut]
+                && sequence_ends
+                    .get(sequence_ends.partition_point(|&e| e <= end))
+                    .is_none_or(|&e| e > at[cut])
+            {
+                range.end = cut;
             }
-        })
-        .collect();
-    if terminal {
-        spans.extend(
-            find(&spaced.0)
-                .into_iter()
-                .filter(|s| !s.range.is_empty())
-                .map(|s| Span {
-                    range: spaced.1[s.range.start].0..spaced.1[s.range.end - 1].1,
-                    ..s
-                }),
-        );
+        }
+        found.push(Span {
+            range,
+            label: label.to_string(),
+            known: false,
+        });
     }
-    spans
+    found.retain_mut(|s| {
+        if s.range.is_empty() {
+            return false;
+        }
+        let range = at[s.range.start]..at[s.range.end - 1] + 1;
+        let crosses_gap = range.len() > s.range.len();
+        s.range = range;
+        crosses_gap
+    });
+    found
 }
 
 fn escaped_hidden(form: &str) -> bool {
@@ -3915,7 +3910,7 @@ fn display_hidden(c: char) -> bool {
 /// Display patterns with a vendor opener; JWTs and generic credential shapes stay out.
 const VENDOR: [usize; 11] = [0, 1, 2, 3, 4, GLUED_SK, 6, AWS_KEY_ID, 13, 14, NEW_SHAPES];
 
-fn vendor_runs(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+fn vendor_matches(text: &str) -> impl Iterator<Item = (usize, Range<usize>)> + '_ {
     VENDOR.into_iter().flat_map(move |i| {
         patterns()[i].0.find_iter(text).filter_map(move |m| {
             let token = m.as_str();
@@ -3932,7 +3927,7 @@ fn vendor_runs(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
             ((i != GLUED_SK || glued_sk_is_key(text, &m))
                 && (i != AWS_KEY_ID || token.len() == 20)
                 && !is_placeholder(token, opener))
-            .then(|| m.range())
+            .then(|| (i, m.range()))
         })
     })
 }
@@ -4076,7 +4071,7 @@ fn split_shows(
             && bare(&text[s.range.clone()], Some(hidden)).0.len() < s.range.len()
     });
     for (view, at) in views {
-        values.extend(vendor_runs(view).filter_map(|r| {
+        values.extend(vendor_matches(view).filter_map(|(_, r)| {
             let range = at[r.start]..at[r.end - 1] + 1;
             (range.len() > r.len()).then_some(Span {
                 range,
@@ -4704,19 +4699,83 @@ mod tests {
     }
 
     #[test]
+    fn hidden_splits_keep_old_generic_output_and_carry() {
+        for gap in ["\u{2060}", "\u{ad}", r"\u2060", "\x1b[32m"] {
+            for text in [
+                format!("pass{gap}word=disabled"),
+                format!("struct Settings {{ api_{gap}token: Option<String> }}"),
+                format!("Autho{gap}rization: Example diagnostic trailing"),
+                format!("Bea{gap}rer Qz8ExampleDiagnostic trailing"),
+                format!("https://user:pa{gap}ss@example.invalid"),
+                format!("-----BE{gap}GIN PRIVATE KEY-----\nexample header, not a key"),
+                format!("eyJabcd{gap}efgh.eyJabcdefgh.signature"),
+            ] {
+                assert_old_scrubs(&text);
+            }
+            for open_gap in ["", gap] {
+                let open = format!("-----BE{open_gap}GIN PRIVATE KEY-----\n");
+                let close = format!("-----E{gap}ND PRIVATE KEY-----\n");
+                let mut old = PemCarry::Clear;
+                let mut new = PemCarry::Clear;
+                for text in [
+                    open.as_str(),
+                    "illustrated body\n",
+                    &close,
+                    "status ready\n",
+                ] {
+                    assert_eq!(
+                        credential_scrub_carry(text, &mut new),
+                        without_hidden_splits(|| credential_scrub_carry(text, &mut old)),
+                        "{open:?} {text:?}"
+                    );
+                    assert_eq!(new, old, "{open:?} {text:?}");
+                }
+            }
+        }
+    }
+
+    fn assert_old_scrubs(text: &str) {
+        for scrub in [pattern_scrub, scrub_one_line, |t: &str| {
+            credential_scrub_carry(t, &mut PemCarry::Clear)
+        }] {
+            assert_eq!(
+                scrub(text),
+                without_hidden_splits(|| scrub(text)),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
     fn hidden_splits_preserve_terminal_boundaries_and_tails() {
         let value = "Qz8".repeat(12);
         let text = format!("prefix\x1b]title\x07pay\u{2060}load token={value}");
         assert!(!pattern_scrub(&text).contains(&value));
         let text = format!("prefix\x1b]title\x07to\u{2060}ken={value}");
+        assert_old_scrubs(&text);
+        for gap in ["\u{2060}", "\x1b[0m", r"\u001b[0m"] {
+            let intact = format!("before ghp_{value} and after");
+            let split = format!("before ghp_{}{gap}{} and after", &value[..6], &value[6..]);
+            for scrub in [pattern_scrub, scrub_one_line, |t: &str| {
+                credential_scrub_carry(t, &mut PemCarry::Clear)
+            }] {
+                assert_eq!(scrub(&split), without_hidden_splits(|| scrub(&intact)));
+            }
+        }
+        for gap in ["\x1b[0m", "\u{2060}", r"\u001b[0m"] {
+            for tail in [" after", "!after", "", ".after"] {
+                for prefix in ["ghp_", "sk-"] {
+                    assert_old_scrubs(&format!("before {prefix}{value}{gap}{tail}"));
+                }
+            }
+        }
+        for prefix in ["ghp_", "sk-"] {
+            assert_old_scrubs(&format!("{prefix}{value}\u{85}X"));
+        }
         assert_eq!(
-            pattern_scrub(&text),
-            "prefix\x1b]title\x07to\u{2060}ken=[REDACTED:auth]"
+            pattern_scrub(&format!("before ghp_{value}\x1b[0mafter")),
+            "before [REDACTED:github-token]"
         );
-        let mut state = PemCarry::Clear;
-        let head = "-----BE\u{2060}GIN PRIVATE KEY-----\n";
-        assert!(credential_scrub_carry(head, &mut state).contains("[REDACTED:private-key]"));
-        assert!(credential_scrub_carry("synthetic body\n", &mut state).is_empty());
         for tail in [
             "\x1b[123",
             "\x1b]unfinished title",
@@ -4748,14 +4807,45 @@ mod tests {
         out
     }
 
-    fn hidden_split_comparison(per_seed: usize) {
-        fn covered(text: &str, spans: Vec<Span>) -> Vec<bool> {
-            let mut bytes = vec![false; text.len()];
-            for span in spans {
-                bytes[span.range].fill(true);
+    #[test]
+    fn hidden_splits_one_line_is_a_fixed_point() {
+        let body = "Qz8".repeat(12);
+        for opener in ["ghp_", "sk-proj-"] {
+            for cut in 1..body.len() {
+                for gap in [
+                    "\u{2060}",
+                    "\u{ad}",
+                    r"\u2060",
+                    "\x1b[32m",
+                    "\x1b]title\x07",
+                ] {
+                    for (before, after) in [
+                        ("before ", " trailing"),
+                        ("Authorization: Bearer ", " trailing"),
+                        ("Authorization: Example ", " trailing"),
+                        ("x-api-key: ", " trailing"),
+                        ("token=", " trailing"),
+                        ("password=\"", "\" trailing"),
+                        ("password: ", " trailing"),
+                    ] {
+                        let input = format!(
+                            "{before}{opener}{}{gap}{}{after}",
+                            &body[..cut],
+                            &body[cut..]
+                        );
+                        let once = scrub_one_line(&input);
+                        let old = without_hidden_splits(|| scrub_one_line(&input));
+                        // Unchanged inputs keep even the old pipeline's existing exceptions.
+                        if once != old || without_hidden_splits(|| scrub_one_line(&old)) == old {
+                            assert_eq!(scrub_one_line(&once), once, "{input:?}");
+                        }
+                    }
+                }
             }
-            bytes
         }
+    }
+
+    fn hidden_split_comparison(per_seed: usize) {
         for mut seed in [1_u64, 7, 41, 601, 2026, 99_991] {
             for i in 0..per_seed {
                 let (mut text, mut secrets) = p40_doc(&mut seed);
@@ -4772,13 +4862,6 @@ mod tests {
                 ][i % 6];
                 text.push_str(&format!(" {}{sep}{} end", &token[..cut], &token[cut..]));
                 secrets.push(body);
-                let old = pattern_spans(&text);
-                let mut new = old.clone();
-                new.extend(hidden_split_spans(&text, pattern_spans));
-                assert!(covered(&text, new)
-                    .into_iter()
-                    .zip(covered(&text, old))
-                    .all(|(new, old)| new || !old));
                 for sink in [pattern_scrub, scrub_one_line, |t: &str| {
                     credential_scrub_carry(t, &mut PemCarry::Clear)
                 }] {
@@ -4837,7 +4920,7 @@ mod tests {
             for path in &paths {
                 let input = std::fs::read_to_string(path).unwrap();
                 for line in input.lines() {
-                    if pattern_scrub(line) != line {
+                    if without_hidden_splits(|| pattern_scrub(line)) != line {
                         continue;
                     }
                     let mut decorated = String::new();
@@ -4853,11 +4936,7 @@ mod tests {
                         }
                         decorated.push(c);
                     }
-                    assert!(
-                        pattern_scrub(&decorated)
-                            == without_hidden_splits(|| pattern_scrub(&decorated)),
-                        "new mask in a decorated docs line"
-                    );
+                    assert_old_scrubs(&decorated);
                 }
             }
         }
