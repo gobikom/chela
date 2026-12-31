@@ -33,6 +33,11 @@ struct Tui {
 
 impl Tui {
     fn spawn(tag: &str, args: &[&str]) -> Self {
+        let program = env!("CARGO_BIN_EXE_chela-tui");
+        Self::spawn_program(tag, program, args)
+    }
+
+    fn spawn_program(tag: &str, program: &str, args: &[&str]) -> Self {
         let dir = std::env::temp_dir().join(format!("chela-tui-is-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for sub in ["work", "home", "tmp"] {
@@ -47,7 +52,7 @@ impl Tui {
         exec_support::write_executable(&fake, script);
         let (master, slave) = pty();
         let child = {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela-tui"));
+            let mut cmd = Command::new(program);
             cmd.args(args)
                 .current_dir(dir.join("work"))
                 .env_clear()
@@ -296,7 +301,15 @@ fn tstp_restores_the_terminal_really_stops_and_cont_resumes_and_redraws() {
 /// A CONT right behind the TSTP ends the stop, also when the stop has not happened yet.
 #[test]
 fn a_cont_right_after_tstp_leaves_the_program_running() {
-    let tui = Tui::spawn("cont", &["--no-answer-approvals"]);
+    cont_after_tstp(&Tui::spawn("cont", &["--no-answer-approvals"]));
+    // A parent that ignores CONT: the kernel still resumes the program with it.
+    let start = "trap '' CONT; exec \"$0\" --no-answer-approvals";
+    let program = env!("CARGO_BIN_EXE_chela-tui");
+    let args = ["-c", start, program];
+    cont_after_tstp(&Tui::spawn_program("cont-ign", "/bin/sh", &args));
+}
+
+fn cont_after_tstp(tui: &Tui) {
     until("the first frame", || tui.wrote("ctrl+c quit"));
     let (session, pid) = (tui.pid("pid"), tui.child.id() as i32);
     for _ in 0..5 {
@@ -311,6 +324,64 @@ fn a_cont_right_after_tstp_leaves_the_program_running() {
     }
     tui.send(b"hello\r");
     until("the line sent", || tui.lines() == "hello\n");
+}
+
+/// A shell's job: its pid and the pid of the session it started.
+fn job_in_a_shell(tag: &str) -> (Tui, i32, i32) {
+    let shell = Tui::spawn_program(tag, "/bin/bash", &["--norc", "--noprofile", "-i"]);
+    let program = env!("CARGO_BIN_EXE_chela-tui");
+    let start = format!("'{program}' --no-answer-approvals\r");
+    shell.send(start.as_bytes());
+    until("the first frame", || shell.wrote("ctrl+c quit"));
+    let session = shell.pid("pid");
+    let out = Command::new("/bin/ps")
+        .args(["-o", "ppid=", "-p", &session.to_string()])
+        .output()
+        .unwrap();
+    let pid = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+    // SAFETY: the job of our own shell.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTSTP) }, 0);
+    until("the job stopped", || state(pid).starts_with('T'));
+    until("the shell reports it", || shell.wrote("Stopped"));
+    (shell, pid, session)
+}
+
+/// `bg` leaves the job stopped, because it needs the terminal, and `fg` brings it back.
+#[test]
+fn a_job_sent_to_the_background_stops_again_and_fg_resumes_it() {
+    let (shell, pid, session) = job_in_a_shell("bg");
+    shell.send(b"bg\r");
+    until("the shell continued it", || shell.wrote("&"));
+    std::thread::sleep(Duration::from_millis(300));
+    until("the job stopped again", || state(pid).starts_with('T'));
+    shell.send(b"echo $((40+2))x\r");
+    until("the shell works", || shell.wrote("42x"));
+    let seen = shell.written().len();
+    shell.send(b"fg\r");
+    until("the box redrawn", || {
+        shell.written()[seen..].contains("enter send")
+    });
+    until("the session continued", || !state(session).starts_with('T'));
+    shell.send(b"hello\r");
+    until("the line sent after fg", || shell.lines() == "hello\n");
+}
+
+/// A TERM or HUP sent to a stopped job ends it and its session on the CONT.
+#[test]
+fn a_stopped_job_ends_by_a_signal_once_it_is_continued() {
+    for (tag, signal) in [("term", libc::SIGTERM), ("hup", libc::SIGHUP)] {
+        let (shell, pid, session) = job_in_a_shell(tag);
+        // SAFETY: the job of our own shell.
+        unsafe {
+            assert_eq!(libc::kill(pid, signal), 0);
+            assert_eq!(libc::kill(pid, libc::SIGCONT), 0);
+        }
+        let gone = |pid| state(pid).is_empty() || state(pid).starts_with('Z');
+        until("the job ended", || gone(pid));
+        until("the session ended", || gone(session));
+        shell.send(b"echo $((40+2))x\r");
+        until("the shell works", || shell.wrote("42x"));
+    }
 }
 
 /// The shared fake-script writer (one source file, see `test-support/`).

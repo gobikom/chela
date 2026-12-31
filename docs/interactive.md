@@ -47,7 +47,8 @@ This holds in both plain and framed chat.
 
 A prompt with the same text as one from the last five minutes is not sent. Plain chat and
 the terminal UI say so: change the text to send it again. One that failed at the provider does
-not count. Skipped agent mail adds no such row in the terminal UI.
+not count. Skipped agent mail adds no such row in the terminal UI, except in a replay and with
+a chela that reports no input events: there nothing tells whose text it was.
 
 `/retry` can resend the newest typed prompt if it failed at the provider (including
 sign-in and credit errors) and had no task of its own. A prompt that was too large is

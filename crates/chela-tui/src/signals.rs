@@ -101,7 +101,8 @@ mod unix {
         unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) >= 0 }
     }
 
-    /// Catches TERM, HUP, TSTP and CONT; one ignored at start (`nohup`) stays ignored.
+    /// Catches TERM, HUP, TSTP and CONT; one ignored at start (`nohup`) stays ignored, but not
+    /// CONT: it resumes the process even then, so `stop_self` must see it.
     pub fn install(had_controlling_tty: bool) {
         for (signal, handler) in [
             (libc::SIGTERM, keep as extern "C" fn(libc::c_int)),
@@ -113,7 +114,7 @@ mod unix {
             unsafe {
                 let mut old: libc::sigaction = std::mem::zeroed();
                 if libc::sigaction(signal, std::ptr::null(), &mut old) != 0
-                    || old.sa_sigaction == libc::SIG_IGN
+                    || old.sa_sigaction == libc::SIG_IGN && signal != libc::SIGCONT
                 {
                     continue;
                 }
@@ -133,11 +134,28 @@ mod unix {
     }
 
     /// Really stop, unless a CONT came already: SIGSTOP cannot be ignored in an orphaned
-    /// process group.
+    /// process group. While another job has the terminal (`bg`) this one stops again, as a
+    /// terminal call would make it.
     pub fn stop_self() {
-        if !CONTINUED.load(SeqCst) {
-            // SAFETY: stop our own process.
-            unsafe { libc::raise(libc::SIGSTOP) };
+        loop {
+            if !CONTINUED.swap(false, SeqCst) {
+                // SAFETY: stop our own process.
+                unsafe { libc::raise(libc::SIGSTOP) };
+                std::thread::sleep(TICK); // a TERM sent meanwhile arrives with the CONT
+            }
+            // SAFETY: both only ask for a process group.
+            let (front, own) = unsafe { (libc::tcgetpgrp(libc::STDIN_FILENO), libc::getpgrp()) };
+            if front <= 0 || front == own {
+                return;
+            }
+            if pending().is_some() {
+                // The way out must not stop on a terminal call.
+                for signal in [libc::SIGTTOU, libc::SIGTTIN] {
+                    // SAFETY: a plain call.
+                    unsafe { libc::signal(signal, libc::SIG_IGN) };
+                }
+                return;
+            }
         }
     }
 

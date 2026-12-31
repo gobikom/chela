@@ -1483,6 +1483,9 @@ fn suspend(terminal: &mut DefaultTerminal, app: &mut App, kbd: bool) -> std::io:
     signals::stop_children();
     signals::stop_self();
     signals::continue_children();
+    if signals::pending().is_some() {
+        return Ok(()); // it ends now, with the terminal as the shell has it
+    }
     terminal::enable_raw_mode()?;
     {
         let mut out = std::io::stdout();
@@ -1942,7 +1945,7 @@ fn on_closed(app: &mut App, why: String) {
 
 /// Whether a line is routed agent mail, which a duplicate never announces on screen.
 fn routed_mail(text: &str) -> bool {
-    let text = text.trim_start();
+    let text = text.strip_prefix("/steer ").unwrap_or(text).trim_start();
     (text.starts_with("[Ping from ") || text.starts_with("[Reply from ")) && text.contains(']')
 }
 
@@ -16615,6 +16618,16 @@ mod wire_tests {
             assert!(text(&app).contains(notice), "{replay}: {}", text(&app));
         }
         assert!(routed_mail(" [Ping from a] x") && !routed_mail("[Ping from a x"));
+        assert!(routed_mail("/steer [Reply from a] x") && !routed_mail("/steer x"));
+        // A command taken before the mail is not the skipped prompt.
+        let (mut app, mut out) = wired();
+        queue_start(&mut app);
+        type_line(&mut app, "/status", &mut out);
+        feed(&mut app, taken(1, "command", 0));
+        assert!(app.queue.taken_text().is_none());
+        app.pending.clear();
+        feed(&mut app, duplicate.clone());
+        assert!(!text(&app).contains(notice), "{}", text(&app));
         // Routed mail typed or pasted here is agent mail too.
         let (mut app, mut out) = wired();
         queue_start(&mut app);

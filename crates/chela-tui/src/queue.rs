@@ -208,9 +208,10 @@ impl InputQueue {
         matches!(self.taken, Some((n, _, true)) if n == seq)
     }
 
-    /// The text of the line chela took last, before its turn boundary.
+    /// The text of the line chela took last as a new turn, before its turn boundary.
     pub fn taken_text(&self) -> Option<&str> {
-        self.taken.as_ref().map(|(_, text, _)| text.as_str())
+        let taken = self.taken.as_ref().filter(|(.., turn)| *turn);
+        taken.map(|(_, text, _)| text.as_str())
     }
 
     pub fn frames_busy(&self) -> bool {

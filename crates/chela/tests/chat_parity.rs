@@ -5171,7 +5171,9 @@ fn a_repeated_prompt_says_that_it_was_not_sent() {
     chat.say("same words");
     chat.wait_turns(1);
     chat.say("same words");
-    chat.wait("the notice", |c| said(c, "prompt not sent: the same text"));
+    // The terminal UI's `DUPLICATE_NOTICE` says the same.
+    let notice = "prompt not sent: the same text was sent in the last 5 minutes; change it to send it again\n";
+    chat.wait("the notice", |c| said(c, notice));
     assert!(!said(&chat, "duplicate message skipped"));
     chat.say("[Reply from agent] same words");
     chat.wait("the mail notice", |c| said(c, "duplicate message skipped"));
