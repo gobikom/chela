@@ -329,7 +329,7 @@ pub struct Live {
     pub batches: Vec<String>,
     /// A diff `tool_result` collapsed below 100 cols (AC-649-J): the full styled
     /// lines, ready to append via ctrl+o. Inline-viewport rows are write-once —
-    /// `insert_before` cannot edit an already-flushed row — so "expand" means
+    /// Already-flushed rows cannot be edited, so "expand" means
     /// appending the full diff as new rows, not replacing the collapsed one.
     pub last_collapsed_diff: Option<Vec<Logical>>,
     /// The last quiet group or multi-line output, scrubbed and capped for ctrl+o.

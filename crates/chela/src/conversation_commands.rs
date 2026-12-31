@@ -390,7 +390,7 @@ pub(crate) fn nothing_to_retry(wake: bool, context_overflow: bool) -> &'static s
     if wake {
         "The last failed turn was a wake, which cannot be retried."
     } else if context_overflow {
-        "The failed prompt was too large to resend unchanged. Start a new session or switch to a larger-context model."
+        "The failed prompt was too large to resend unchanged. Shorten it, run `/compact`, or switch to a larger-context model with `/model <name>`, then send it again."
     } else {
         "no retryable failed task found — nothing to retry"
     }

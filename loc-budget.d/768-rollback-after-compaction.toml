@@ -1,0 +1,4 @@
+# Refs #768: roll a failed turn back by message id after an in-turn compaction.
+# Production LOC: chela-kernel 23947 to 23984.
+[budgets]
+chela-kernel = 37

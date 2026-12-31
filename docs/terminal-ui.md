@@ -6,6 +6,8 @@ The draft box starts at one text row and grows to six, with fewer rows on short 
 
 ## Keys in the input box
 
+The transcript is written above the live viewport. After a size change, if the kept transcript (up to 500 saved rows) has at least as many rows as the screen, every visible row belongs to the TUI: it clears the visible screen and writes the tail again with the box at the bottom, without asking the terminal for the cursor. Otherwise, when shell text may still be on screen, it redraws the box in place when no smaller size was sampled, no row is unconfirmed, and the cursor is in the column it was left in. In every other case it clears from the cursor row down (or nothing if the cursor may be elsewhere or the terminal does not answer), scrolls the rows above that point into the scrollback, and writes the kept transcript again from the top with the box behind it. Old pieces of the box can so end up in the scrollback, but those of this run do not stay visible. Scrollback is never erased, so it can still contain copies of rows after a resize. If the TUI cannot write pending transcript rows before quitting, it prints them to stderr. Quitting with an unsent draft leaves it on screen when the terminal can still be drawn to.
+
 Left and Right move by one character cluster; Backspace and Delete remove one before or after the cursor. Home and End go to the ends of the row as shown. On a full row followed by a wrap or a typed newline, End stops before the last cluster because there is no cell after it. At the end of a full draft, End puts the cursor on a new display row without inserting a newline. Up and Down move through wrapped rows and typed newlines, keeping your starting column until you press another key or recall a history entry.
 
 Up at the first row recalls older entries. Down at the last row recalls newer entries and brings back your draft after the newest one. Editing a recalled entry makes it your draft, in place of the one you had before. History includes sent prompts and commands, is kept only in memory for this session, and holds up to 100 entries or 1 MiB. A single entry over 1 MiB is not kept. Approval edits are not saved in history. Open menus and panels take their own navigation keys.
@@ -51,7 +53,7 @@ The panel then shows the whole command (`run chela mcp enable docs --json?`), an
 - a read that no longer lists the row, or lists it changed in any column as shown (for a task also in its whole reason, which names the request it waits on, though the row shows only its first 64 characters)
 - 30 seconds since the action key was pressed
 
-In a terminal too narrow to show the whole command, or the whole footer sentence that says where it runs (under 59 columns), the panel says so and `y` runs nothing. The 30 seconds go on meanwhile. A terminal made wide enough within them shows the command again, with `y` counting from 300 ms after that.
+A size change sampled before the key is handled disarms the question, even if the key has already been read. If the terminal is too narrow to show the whole command or the footer sentence that says where it runs (under 59 columns), the panel says so and `y` runs nothing. The 30 seconds go on meanwhile. Once the whole question is drawn again, `y` counts after 300 ms.
 
 ### Approving a task
 

@@ -41,6 +41,7 @@ struct Tui {
     /// Everything chela-tui wrote, and when it last did.
     seen: Arc<Mutex<(Vec<u8>, Instant)>>,
     stop: Arc<AtomicBool>,
+    resize_on_query: Arc<Mutex<Option<(u16, PathBuf)>>>,
     reader: Option<JoinHandle<()>>,
 }
 
@@ -91,6 +92,7 @@ impl Tui {
                  ulimit -Hc > '{at}'/$role.core\n\
                  echo $$ > '{at}'/$role.new\nmv '{at}'/$role.new '{at}'/$role.pid\n\
                  [ \"$2\" = list ] && [ -e '{at}'/tasks ] && exec cat '{at}'/tasks\n\
+                 case \"$*\" in *resize-rows*) while [ ! -e ../row ]; do sleep 0.02; done; cat ../row;; esac\n\
                  case \"$*\" in *batch-*) . ../batch.sh;; esac\n\
                  case \"$*\" in *polite) while read -r _; do :; done; sleep 0.1; echo > '{at}'/freed; exit 0;; esac\n\
                  case \"$*\" in *stubborn) while :; do sleep 0.05; done;; esac\n\
@@ -131,7 +133,9 @@ impl Tui {
         let seen = Arc::new(Mutex::new((Vec::new(), Instant::now())));
         let stop = Arc::new(AtomicBool::new(false));
         let (fd, into, stopped) = (master.as_raw_fd(), seen.clone(), stop.clone());
-        let reader = std::thread::spawn(move || answer(fd, &into, &stopped));
+        let resize_on_query = Arc::new(Mutex::new(None));
+        let resize = resize_on_query.clone();
+        let reader = std::thread::spawn(move || answer(fd, &into, &stopped, &resize));
         let tui = Tui {
             child,
             dir,
@@ -139,6 +143,7 @@ impl Tui {
             slave,
             seen,
             stop,
+            resize_on_query,
             reader: Some(reader),
         };
         until("the first frame", || tui.wrote("ctrl+c"));
@@ -208,7 +213,10 @@ impl Tui {
         self.stop.store(false, Ordering::Relaxed);
         let fd = self.master.as_ref().unwrap().as_raw_fd();
         let (into, stop) = (self.seen.clone(), self.stop.clone());
-        self.reader = Some(std::thread::spawn(move || answer(fd, &into, &stop)));
+        let resize = self.resize_on_query.clone();
+        self.reader = Some(std::thread::spawn(move || {
+            answer(fd, &into, &stop, &resize)
+        }));
     }
 
     fn takes_output(&self) -> bool {
@@ -311,7 +319,12 @@ fn pty() -> (OwnedFd, OwnedFd) {
 }
 
 /// Reads what chela-tui writes and answers what it asks of a terminal.
-fn answer(fd: i32, seen: &Mutex<(Vec<u8>, Instant)>, stop: &AtomicBool) {
+fn answer(
+    fd: i32,
+    seen: &Mutex<(Vec<u8>, Instant)>,
+    stop: &AtomicBool,
+    resize: &Mutex<Option<(u16, PathBuf)>>,
+) {
     // SAFETY: the fd stays open until this thread was joined; `ManuallyDrop` leaves it open.
     let mut pty = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
     let mut buf = [0u8; 4096];
@@ -339,6 +352,13 @@ fn answer(fd: i32, seen: &Mutex<(Vec<u8>, Instant)>, stop: &AtomicBool) {
         let text = String::from_utf8_lossy(&tail).into_owned();
         for (ask, reply) in [("\x1b[6n", "\x1b[1;1R"), ("\x1b[c", "\x1b[?1u\x1b[?1;2c")] {
             for _ in text.matches(ask) {
+                if let Some((cols, row)) = (ask == "\x1b[6n")
+                    .then(|| resize.lock().unwrap().take())
+                    .flatten()
+                {
+                    resize_pty(fd, cols, 30);
+                    std::fs::rename(row.join("next-row"), row.join("row")).unwrap();
+                }
                 let _ = pty.write_all(reply.as_bytes());
             }
         }
@@ -356,6 +376,84 @@ fn assert_gone(pids: &[i32]) {
         }
         assert!(!alive(pid), "chela {pid} was left running");
     }
+}
+
+fn resize_pty(fd: i32, cols: u16, rows: u16) {
+    let size = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: the ioctl reads the supplied size and resizes only this test's pty.
+    assert_eq!(unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &size) }, 0);
+}
+
+#[test]
+fn resize_delivers_a_waiting_row_after_the_burst() {
+    let mut tui = Tui::start_with("resize-rows", false, &["--model", "resize-rows-polite"]);
+    let row = r#"{"type":"command_reply","command":"tasks","lines":["resize transcript row"]}"#;
+    std::fs::write(tui.dir.join("next-row"), format!("{row}\n")).unwrap();
+    let before = tui.seen.lock().unwrap().0.len();
+    *tui.resize_on_query.lock().unwrap() = Some((79, tui.dir.clone()));
+    let queries = || {
+        let seen = tui.seen.lock().unwrap();
+        String::from_utf8_lossy(&seen.0[before..])
+            .matches("\x1b[6n")
+            .count()
+    };
+    // A resize that meets the start-up rows half written leaves the cursor unknown, so it sends
+    // no query: the next one does.
+    let (mut width, mut last) = (80, Instant::now());
+    resize_pty(tui.slave.as_raw_fd(), width, 30);
+    until("the first cursor query", || {
+        if queries() == 0 && last.elapsed() >= Duration::from_secs(1) {
+            (width, last) = (161 - width, Instant::now());
+            resize_pty(tui.slave.as_raw_fd(), width, 30);
+        }
+        queries() > 0
+    });
+    until("both cursor queries", || queries() >= 2);
+    until("the transcript row", || tui.wrote("resize transcript row"));
+    tui.send(b"\x03");
+    let status = tui.exit();
+    let seen = tui.seen.lock().unwrap();
+    let tail = seen.0.len().saturating_sub(1024);
+    assert!(
+        status.success(),
+        "{status}: {:?}",
+        String::from_utf8_lossy(&seen.0[tail..])
+    );
+}
+
+#[test]
+fn narrowing_with_a_draft_does_not_clear_the_screen() {
+    let mut tui = Tui::start_with("resize", false, &["polite"]);
+    tui.send(b"\x1b[200~resize-draft\x1b[201~");
+    until("the draft", || tui.wrote("resize-draft"));
+    let before = tui.seen.lock().unwrap().0.len();
+    let size = libc::winsize {
+        ws_row: 30,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: the ioctl reads the supplied size and resizes only this test's pty.
+    assert_eq!(
+        unsafe { libc::ioctl(tui.slave.as_raw_fd(), libc::TIOCSWINSZ, &size) },
+        0
+    );
+    until("resize query and draft redraw", || {
+        let seen = tui.seen.lock().unwrap();
+        let output = String::from_utf8_lossy(&seen.0[before..]);
+        output.contains("\x1b[6n") && output.contains("resize-draft")
+    });
+    tui.send(b"\x03");
+    assert!(tui.exit().success());
+    let seen = tui.seen.lock().unwrap();
+    let output = String::from_utf8_lossy(&seen.0[before..]);
+    assert_eq!(output.matches("\x1b[6n").count(), 1);
+    assert!(!output.contains("\x1b[2J"), "resize cleared the transcript");
 }
 
 #[test]
