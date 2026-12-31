@@ -10433,10 +10433,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     let mut pending_prompt: Option<String> = None;
     // chela#1013: the `input_seq` of the first steer in `pending_prompt`.
     let mut pending_seq: u64 = 0;
-    let mut retry_prompt: Option<String> = None;
+    let mut retry_prompt = conversation_commands::PromptRetry::<String>::default();
     let mut resolved_retry = 0;
     let mut last_failure_was_wake = false;
-    let mut context_overflow = false;
     let mut final_code = ExitCode::Clean;
     // chela#827 PR-A review (round 3): structured counterpart to the
     // eprintln below, so a stream-json consumer can tell a dead signal
@@ -10709,8 +10708,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 }
                 break;
             }
-            LineAction::Retry if retry_prompt.is_some() => {
-                retry_prompt.take().expect("checked above")
+            LineAction::Retry if retry_prompt.resend.is_some() => {
+                retry_prompt.resend.clone().expect("checked above")
             }
             LineAction::Retry => {
                 // chela#489: /retry — re-inject last failed task.
@@ -10733,13 +10732,13 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         // event and keep an stderr fallback for both modes.
                         let message = conversation_commands::nothing_to_retry(
                             last_failure_was_wake,
-                            context_overflow,
+                            retry_prompt.context_overflow,
                         );
                         emitter.emit_lossy(&retry_failed(message));
                         if let Some(ref renderer) = text_renderer {
                             lock_renderer(renderer).render_error(
                                 "retry",
-                                if last_failure_was_wake || context_overflow {
+                                if last_failure_was_wake || retry_prompt.context_overflow {
                                     message
                                 } else {
                                     "No retryable failed task found. Nothing to retry."
@@ -10947,9 +10946,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // interleaved with the turn's output.
         // A new typed turn supersedes the last failed prompt.
         let wake = wake_source.is_some();
-        if !wake {
-            retry_prompt = None;
-            context_overflow = false;
+        if !wake && !retry {
+            retry_prompt = Default::default();
         }
         let busy_echo = plain_input::BusyEcho::begin();
         // chela#836: known race, shared with Ctrl-C and deliberately not
@@ -11029,6 +11027,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                                 } else {
                                     None
                                 };
+                                if retry {
+                                    runtime.retry_with(retry_state.clone(), false);
+                                }
                                 runtime.run_turn_with_skill(
                                     file_notes.prompt_with_shared(&user_msg),
                                     &skill_context,
@@ -11211,6 +11212,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             &outcome,
             &runtime,
         );
+        if !wake {
+            retry_prompt.record(&outcome, &runtime, || prompt);
+        }
         if conversation_commands::retry_goal_succeeded(
             retry_state.as_ref().map(|state| state.goal.as_str()),
             &outcome,
@@ -11312,12 +11316,6 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             }
             Err(error) => {
                 let (code, error_code) = exit_outcome_for_turn_error(&error);
-                if !wake {
-                    context_overflow = conversation_commands::retry_needs_smaller_context(&error);
-                    if conversation_commands::resend_failed_prompt(&error, &runtime) {
-                        retry_prompt = Some(prompt);
-                    }
-                }
                 // chela#378: a TRANSIENT error is not a task boundary. The
                 // wire failed mid-turn; run_turn already rolled its partial
                 // messages back, and the conversation — turns 1..N-1 — is
@@ -12983,7 +12981,9 @@ fn interactive_error_advice(code: ExitCode, error: &chela_kernel::RuntimeError) 
             "{error} — your conversation is preserved; re-send, or `/model <name>` to switch \
              models, then `/retry`"
         ),
-        _ if error.is_credits_exhausted() => error.to_string(),
+        _ if error.is_rate_limit_retries_exhausted() || error.is_credits_exhausted() => {
+            error.to_string()
+        }
         _ => format!("{error} — your conversation is preserved; re-send your message to retry"),
     }
 }

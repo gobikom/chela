@@ -1,8 +1,10 @@
-# Refs chela#715: /retry after a provider error; keep a goal a failed bridge request accepted.
-# Production LOC from scripts/loc-count.py against origin/main: chela 32721 to 32780,
-# chela-kernel 23813 to 23827, chela-tools 30276 to 30281, chela-providers 13731 to 13737.
+# Refs chela#715: retry only the newest failed provider prompt; keep accepted bridge goals.
+# Production LOC from scripts/loc-count.py against origin/main: chela 32721 to 32797,
+# chela-kernel 23813 to 23819, chela-tools 30276 to 30281, chela-providers 13731 to 13740.
+# chela-context 14701 to 14706 exposes its terminal escape stripper for provider errors.
 [budgets]
-chela = 59
-chela-kernel = 14
+chela = 76
+chela-kernel = 6
 chela-tools = 5
-chela-providers = 6
+chela-providers = 9
+chela-context = 5

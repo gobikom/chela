@@ -1474,7 +1474,9 @@ fn run_framed_loop(
                         },
                     };
                     if let Some((code, message)) = refusal {
-                        last_failed.refused |= !retry;
+                        if !retry {
+                            last_failed.refuse_prompt();
+                        }
                         demux.set_turn_running(false);
                         emitter.emit_lossy(&Event::Error {
                             code: code.to_string(),
@@ -1522,7 +1524,9 @@ fn run_framed_loop(
                             runtime.set_attachment_block(block.text);
                         }
                         Err(refusal) => {
-                            last_failed.refused |= !retry;
+                            if !retry {
+                                last_failed.refuse_prompt();
+                            }
                             demux.set_turn_running(false);
                             emitter.emit_lossy(&Event::Error {
                                 code: "attachment_refused".to_string(),

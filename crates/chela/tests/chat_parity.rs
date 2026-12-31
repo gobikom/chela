@@ -1909,9 +1909,9 @@ const RETRIES: &[(&str, &str)] = &[
     ("A fails, - unpaid", "again"),
     ("A finishes, - unpaid", "again"),
     ("- unpaid, - fails", "again"),
-    // A newer provider failure replaces the saved prompt. A framed duplicate does not.
+    // A newer accepted prompt replaces the saved prompt, even when it is skipped.
     ("- unpaid, - pauses", "again"),
-    ("- talks, - unpaid, - repeats", "nothing|again"),
+    ("- talks, - unpaid, - repeats", "nothing"),
     ("A fails, - unread", "A|refused"),
     ("A fails, - detached", "A|refused"),
     // The plain chat ends an open goal at a skill it cannot read.
@@ -2358,6 +2358,135 @@ fn provider_failures_without_a_goal_can_be_retried() {
             );
             chat.finish();
         }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn newest_oversized_prompt_discards_an_older_resend() {
+    for kind in BOTH.into_iter().rev() {
+        for older in [Reply::error("bad request"), Reply::out_of_credits()] {
+            let sandbox = Sandbox::new();
+            std::fs::write(
+                sandbox.path("chela-home/config.json"),
+                r#"{"max_retries":0}"#,
+            )
+            .unwrap();
+            let mock = Mock::start(move |body, _| {
+                if last_prompt(body).contains("second") {
+                    Reply::failed("500 Internal Server Error", "context_length_exceeded")
+                } else {
+                    Reply {
+                        status: older.status,
+                        body: older.body.clone(),
+                    }
+                }
+            });
+            let mut chat = Chat::start(kind, &sandbox, &mock, &[]);
+            chat.say("first");
+            chat.wait_turns(1);
+            chat.say("second");
+            chat.wait_turns(2);
+            let sent = mock.bodies().len();
+            send_command(&mut chat, kind, "retry", "");
+            chat.wait("retry outcome", |c| {
+                c.has(Evidence::Event("error", "retry_failed")) || c.parent_requests() > sent
+            });
+            assert_eq!(mock.bodies().len(), sent, "{kind:?}: {}", chat.report());
+            chat.wait_event("error", "too large to resend unchanged");
+            chat.finish();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn retry_after_auth_preserves_the_prompt_and_exit_status() {
+    for (kind, terminal, channel) in [
+        (Loop::Plain, None, &[][..]),
+        (Loop::Framed, Some("1"), &["--approval-channel"][..]),
+        (Loop::Framed, None, &["--approval-channel"][..]),
+    ] {
+        for status in ["401 Unauthorized", "402 Payment Required"] {
+            for (repaired, new_error) in [(true, false), (false, false), (false, true)] {
+                if new_error && status.starts_with("402") {
+                    continue;
+                }
+                let sandbox = Sandbox::new();
+                let retrying = Arc::new(AtomicBool::new(false));
+                let provider_retrying = retrying.clone();
+                let mock = Mock::start(move |_, _| {
+                    if provider_retrying.load(Ordering::SeqCst) && repaired {
+                        Reply::text("recovered")
+                    } else if provider_retrying.load(Ordering::SeqCst) && new_error {
+                        Reply::error("retry failed without an auth error")
+                    } else {
+                        let detail = if status.starts_with("402") {
+                            "Your credit balance is too low to access the Anthropic API."
+                        } else {
+                            "mock provider failure"
+                        };
+                        Reply::failed(status, detail)
+                    }
+                });
+                let mut chat = Chat::start_with_env(kind, &sandbox, &mock, channel, None, terminal);
+                chat.say("keep this prompt");
+                chat.wait_turns(1);
+                let sent = mock.bodies().len();
+                retrying.store(true, Ordering::SeqCst);
+                send_command(&mut chat, kind, "retry", "");
+                chat.wait("retry outcome", |c| {
+                    c.has(Evidence::Event("error", "retry_failed")) || c.parent_requests() > sent
+                });
+                let bodies = mock.bodies();
+                assert!(bodies.len() > sent, "{kind:?} {status}: {}", chat.report());
+                chat.wait_turns(2);
+                assert_eq!(last_prompt(&bodies[sent]), last_prompt(&bodies[0]));
+                let unresolved = !repaired
+                    && status.starts_with("401")
+                    && (kind == Loop::Plain || terminal.is_some());
+                chat.finish_with_code(if unresolved { 3 } else { 0 });
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rate_limit_message_strips_escapes_and_fits_both_chat_loops() {
+    for kind in BOTH {
+        let sandbox = Sandbox::new();
+        std::fs::write(
+            sandbox.path("chela-home/config.json"),
+            r#"{"rate_limit_max_retries":0}"#,
+        )
+        .unwrap();
+        let mock = Mock::start(|_, _| {
+            let detail = format!(
+                "\x1b[77mretry later\x1b]0;hidden title\x07\u{9b}78m\u{9d}0;hidden C1 title\u{9c}\nmore {}sk-ant-mock {}",
+                "x".repeat(164),
+                "y".repeat(300)
+            );
+            Reply::failed("429 Too Many Requests", &detail)
+        });
+        let mut chat = Chat::start(kind, &sandbox, &mock, &[]);
+        chat.say("rate limited");
+        chat.wait_event("error", "retry later");
+        let event = chat
+            .events()
+            .into_iter()
+            .find(|e| e["type"] == "error" && e.to_string().contains("retry later"))
+            .unwrap();
+        let message = event["message"].as_str().unwrap();
+        for unwanted in ["77m", "78m", "hidden", "sk-ant", "\\n", "\\u001b"] {
+            assert!(!message.contains(unwanted), "{kind:?}: {message:?}");
+        }
+        assert!(
+            !message.chars().any(char::is_control),
+            "{kind:?}: {message:?}"
+        );
+        assert!(message.chars().count() <= 300, "{kind:?}: {message:?}");
+        chat.finish();
     }
 }
 

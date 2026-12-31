@@ -1303,7 +1303,9 @@ resume(session_id) -> session                           # reattach from SQLite s
     Otherwise a task ends where the plain REPL ends it and the same rule picks
     the task to resume, but this loop never archives one: the session keeps the state, marked as
     ended, and the model still sees it. Both loops can resend a typed prompt that failed at the
-    provider without a retryable task of its own. The resend bypasses body deduplication; framed
+    provider without a retryable task of its own, including after authentication and credit
+    errors. Each accepted typed prompt replaces or clears the previous prompt's resend target,
+    even if skipped as a duplicate. The resend bypasses body deduplication; framed
     chat keeps the original skill and attachments and checks them again. An oversized prompt
     is not resent unchanged. A wake-created task is not a retry target, but framed chat can
     still include its state when sending or resending a typed prompt. Plain chat archives that

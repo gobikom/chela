@@ -2076,16 +2076,8 @@ impl RuntimeError {
 
     /// The rate-limit retry budget ran out on the same model. This is not transient.
     #[must_use]
-    pub fn rate_limit_retries_exhausted(
-        provider: &str,
-        model: &str,
-        attempts: u32,
-        detail: &str,
-    ) -> Self {
-        Self::of_known_kind(
-            format!("rate-limit retries exhausted after {attempts} attempt(s) on {provider}/{model}: {detail}"),
-            "rate_limit_retries_exhausted",
-        )
+    pub fn rate_limit_retries_exhausted(message: impl Into<String>) -> Self {
+        Self::of_known_kind(message, "rate_limit_retries_exhausted")
     }
 
     /// agent-devops#1476 F3: one provider call spent its wait budget (backoff and
@@ -24072,10 +24064,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 fail_on: 2,
                 call: 0,
                 error: RuntimeError::rate_limit_retries_exhausted(
-                    "z.ai",
-                    "glm-5.3",
-                    7,
-                    "429: context_length_exceeded",
+                    "rate-limit retries exhausted after 7 attempts: 429: context_length_exceeded",
                 ),
                 seen_message_counts: seen,
                 rollbacks: rollbacks.clone(),

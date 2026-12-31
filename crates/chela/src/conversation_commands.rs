@@ -240,11 +240,9 @@ pub(crate) fn error_task_outcome(error: &RuntimeError) -> TaskOutcome {
 #[derive(Default)]
 pub(crate) struct Retry {
     failed: Option<(TaskOutcome, TaskState)>,
-    /// A failed prompt without its own task: keep the original wire type, skill and attachments.
-    resend: Option<Payload>,
-    context_overflow: bool,
+    prompt: PromptRetry<Payload>,
     /// The last prompt was refused for its skill or an attachment, and never ran.
-    pub(crate) refused: bool,
+    refused: bool,
     last_failure_was_wake: bool,
 }
 
@@ -274,8 +272,13 @@ impl Retry {
         retried_goal: Option<&str>,
     ) {
         let wake = payload.is_none();
-        if !wake {
+        if let Some(payload) = payload {
             self.refused = false;
+            self.prompt.record(result, runtime, || {
+                let mut prompt = payload.clone();
+                prompt.remove("steer_ids");
+                prompt
+            });
         }
         if matches!(result, Ok(s) if s.ended == TurnEnd::DuplicateSkipped) {
             return;
@@ -286,22 +289,8 @@ impl Retry {
             Err(error) => Some(error_task_outcome(error)),
             Ok(summary) => ended_task_outcome(summary.ended, runtime),
         };
-        if !wake && !matches!(result, Err(error) if error.is_transient()) {
-            self.resend = None;
-        }
-        if !wake {
-            self.context_overflow =
-                matches!(result, Err(error) if retry_needs_smaller_context(error));
-        }
         if retry_goal_succeeded(retried_goal, result, runtime) {
             self.failed = None;
-        }
-        if let (Some(payload), Err(error)) = (payload, result) {
-            if resend_failed_prompt(error, runtime) {
-                let mut prompt = payload.clone();
-                prompt.remove("steer_ids");
-                self.resend = Some(prompt);
-            }
         }
         let Some(outcome) = outcome else { return };
         // Wakes leave the framed task lifecycle alone unless they end a retryable typed task.
@@ -315,18 +304,22 @@ impl Retry {
         self.failed = last_retryable(ended.into_iter()).or(self.failed.take());
     }
 
+    pub(crate) fn refuse_prompt(&mut self) {
+        self.prompt = PromptRetry::default();
+        self.refused = true;
+    }
+
     /// The payload of the prompt to run, and the task state to restore for it.
     pub(crate) fn prompt(&self) -> Result<(Payload, Option<TaskState>), &'static str> {
         if self.refused {
             return Err("the last prompt was refused before it ran — nothing to retry");
         }
-        if let Some(payload) = &self.resend {
+        if let Some(payload) = &self.prompt.resend {
             return Ok((payload.clone(), None));
         }
-        let (outcome, state) = self
-            .failed
-            .clone()
-            .ok_or_else(|| nothing_to_retry(self.last_failure_was_wake, self.context_overflow))?;
+        let (outcome, state) = self.failed.clone().ok_or_else(|| {
+            nothing_to_retry(self.last_failure_was_wake, self.prompt.context_overflow)
+        })?;
         let text = resume_prompt(outcome, &state).into();
         Ok((
             Payload::from_iter([("text".to_string(), text)]),
@@ -335,13 +328,36 @@ impl Retry {
     }
 }
 
-pub(crate) fn resend_failed_prompt<C: ApiClient, T: ToolExecutor + SkillPreparer>(
+/// Resend state for the latest typed prompt, separate from saved task goals.
+#[derive(Default)]
+pub(crate) struct PromptRetry<P> {
+    pub(crate) resend: Option<P>,
+    pub(crate) context_overflow: bool,
+}
+
+impl<P> PromptRetry<P> {
+    pub(crate) fn record<C: ApiClient, T: ToolExecutor + SkillPreparer>(
+        &mut self,
+        result: &Result<TurnSummary, RuntimeError>,
+        runtime: &ConversationRuntime<C, T>,
+        prompt: impl FnOnce() -> P,
+    ) {
+        self.context_overflow = matches!(result, Err(error) if retry_needs_smaller_context(error));
+        self.resend = match result {
+            Err(error) if resend_failed_prompt(error, runtime) => Some(prompt()),
+            _ => None,
+        };
+    }
+}
+
+fn resend_failed_prompt<C: ApiClient, T: ToolExecutor + SkillPreparer>(
     error: &RuntimeError,
     runtime: &ConversationRuntime<C, T>,
 ) -> bool {
     (runtime.task_created_by_wake() || runtime.task_state().is_none_or(|state| state.ended))
         && !retry_needs_smaller_context(error)
-        && (error.is_transient()
+        && (error.is_auth_failure()
+            || error.is_transient()
             || error.is_rate_limited()
             || error.is_provider_budget_exhausted()
             || matches!(
@@ -363,7 +379,7 @@ pub(crate) fn retry_goal_succeeded<C: ApiClient, T: ToolExecutor + SkillPreparer
         && goal.is_some_and(|goal| runtime.task_state().is_some_and(|state| state.goal == goal))
 }
 
-pub(crate) fn retry_needs_smaller_context(error: &RuntimeError) -> bool {
+fn retry_needs_smaller_context(error: &RuntimeError) -> bool {
     error.is_context_overflow() || error.is_context_exhausted_after_compaction()
 }
 
@@ -571,8 +587,10 @@ mod tests {
             );
             let mut retry = Retry {
                 failed: Some((TaskOutcome::Failed, TaskState::new("previous"))),
-                resend: Some(Payload::new()),
-                context_overflow: false,
+                prompt: PromptRetry {
+                    resend: Some(Payload::new()),
+                    context_overflow: false,
+                },
                 refused: true,
                 last_failure_was_wake: false,
             };
@@ -611,12 +629,13 @@ mod tests {
             retry.turn_ended(Some(&Payload::new()), &skipped, &mut runtime, None);
             assert!(!retry.refused);
             assert!(!runtime.task_state().unwrap().ended);
-            assert!(retry.resend.is_some());
+            assert!(retry.prompt.resend.is_none());
             assert_eq!(retry.failed.take().unwrap().1.goal, "previous");
 
             runtime.end_task();
             let mut payload = serde_json::from_value(serde_json::json!({
-                "text": "again", "steer_ids": ["a", "b"]
+                "text": "again", "skill": "tidy", "attachments": ["notes.md"],
+                "steer_ids": ["a", "b"]
             }))
             .unwrap();
             retry.turn_ended(
