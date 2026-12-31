@@ -16786,19 +16786,21 @@ mod wire_tests {
             assert!(!text(&app).contains(notice), "{}", text(&app));
         }
         // A late failure of the command before it does not clear a prompt.
-        let (mut app, mut out) = wired();
-        queue_start(&mut app);
-        type_line(&mut app, "hello", &mut out);
-        feed(&mut app, taken(1, "turn", 0));
-        feed(
-            &mut app,
-            json!({"type": "error", "code": "retry_failed", "fatal": false,
+        for prompt in ["hello", "/retrying please"] {
+            let (mut app, mut out) = wired();
+            queue_start(&mut app);
+            type_line(&mut app, prompt, &mut out);
+            feed(&mut app, taken(1, "turn", 0));
+            feed(
+                &mut app,
+                json!({"type": "error", "code": "retry_failed", "fatal": false,
                 "message": "nothing to retry"}),
-        );
-        assert_eq!(app.queue.taken_text(), Some("hello"));
-        app.pending.clear();
-        feed(&mut app, duplicate);
-        assert!(text(&app).contains(notice), "{}", text(&app));
+            );
+            assert_eq!(app.queue.taken_text(), Some(prompt));
+            app.pending.clear();
+            feed(&mut app, duplicate.clone());
+            assert!(text(&app).contains(notice), "{}", text(&app));
+        }
     }
 
     /// #609: a wake turn is busy from task_start to turn_end, Esc interrupts it, alt+enter

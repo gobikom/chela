@@ -339,7 +339,7 @@ impl InputQueue {
     /// `command` opened no turn. A prompt taken after it stays.
     fn no_turn(&mut self, command: &str) {
         self.taken
-            .take_if(|(_, text, _)| text.trim_start().starts_with(command));
+            .take_if(|(_, text, _)| text.split_whitespace().next() == Some(command));
     }
 
     /// A frame left without a take, so no `waiting` came with it.
