@@ -265,14 +265,11 @@ impl Inbound {
         }
     }
 
-    /// A rollback truncated this turn's messages: their entries go (the retry pulls the rows
-    /// again) and each is charged once. Older entries are never charged here (B39).
-    pub(crate) fn rollback(
-        &mut self,
-        messages: &[ConversationMessage],
-        mut store: Option<&mut SessionStore>,
-    ) {
-        let present = |e: &MailEntry| messages.iter().any(|m| m.id == e.message_id);
+    /// A rollback kept these message ids: entries whose message is gone go (the retry pulls
+    /// the rows again) and each gone entry of this turn is charged once. Older entries are
+    /// never charged here (B39).
+    pub(crate) fn rollback(&mut self, kept_ids: &[u64], mut store: Option<&mut SessionStore>) {
+        let present = |e: &MailEntry| kept_ids.contains(&e.message_id);
         let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unacked)
             .into_iter()
             .partition(present);
@@ -389,6 +386,8 @@ mod tests {
     enum Step {
         Tool,
         Big,
+        /// A tool call reporting 85% context use: compacts in-turn, below the retry budget.
+        Hot,
         Text,
         Fail(bool),
         Overflow,
@@ -411,11 +410,15 @@ mod tests {
                 f();
                 step = self.0.borrow_mut().pop_front();
             }
-            let big = matches!(step, Some(Step::Big));
+            let input_tokens = match step {
+                Some(Step::Big) => 900,
+                Some(Step::Hot) => 850,
+                _ => 0,
+            };
             let event = match step {
                 _ if summary && self.1 => return Err(RuntimeError::new("summariser down")),
                 _ if summary => AssistantEvent::TextDelta("they did some work".into()),
-                Some(Step::Tool | Step::Big) => {
+                Some(Step::Tool | Step::Big | Step::Hot) => {
                     let (id, name, input) = ("t".into(), "noop".into(), "{}".into());
                     AssistantEvent::ToolUse { id, name, input }
                 }
@@ -424,7 +427,6 @@ mod tests {
                 Some(Step::Overflow) => return Err(RuntimeError::new("context_length_exceeded")),
                 _ => AssistantEvent::TextDelta("ok".into()),
             };
-            let input_tokens = 900 * u32::from(big);
             let usage = AssistantEvent::Usage(TokenUsage {
                 input_tokens,
                 ..TokenUsage::default()
@@ -781,6 +783,45 @@ mod tests {
         assert_eq!((h.shown(m), h.carrying(m).len()), (1, 1));
         h.delivered(m);
         assert_eq!(h.row(m).attempts, 1);
+    }
+
+    /// Refs #768: after an in-turn compaction, the entry injected during the failed
+    /// attempt is charged once, and an older entry whose message survives is not charged.
+    #[test]
+    fn in_turn_compaction_rollback_charges_only_the_failed_attempt_mail() {
+        for retry in [false, true] {
+            let mut h = h_with(vec![], false);
+            h.rt.compaction_config.preserve_recent_messages = 7;
+            for i in 0..6 {
+                let text = ConversationMessage::user_text(format!("old {i} {}", "o".repeat(400)));
+                h.rt.session.push(text);
+            }
+            h.sql(FAIL_SAVES);
+            let old = h.put("old message");
+            h.turn(vec![Step::Text]).unwrap();
+            assert_eq!(h.row(old).attempts, 0, "older mail injected unacked");
+
+            let new = h.put("new message");
+            let steps = if retry {
+                vec![Step::Hot, Step::Fail(true), Step::Text]
+            } else {
+                vec![Step::Hot, Step::Fail(false)]
+            };
+            let result = h.turn(steps);
+            assert_eq!(result.is_ok(), retry, "retry={retry}: {result:?}");
+            let old_row = h.row(old);
+            let new_row = h.row(new);
+            assert_eq!(
+                (old_row.state, old_row.attempts),
+                (MailState::Pending, 0),
+                "retry={retry}: older mail whose message survives must not be charged"
+            );
+            assert_eq!(
+                (new_row.state, new_row.attempts),
+                (MailState::Pending, 1),
+                "retry={retry}: failed attempt mail charged once"
+            );
+        }
     }
 
     /// B10 + B35: a turn that fails for good acks nothing; the row is eligible again after
