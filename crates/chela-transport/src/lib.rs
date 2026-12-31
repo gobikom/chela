@@ -532,7 +532,7 @@ pub enum Event {
     GoalState {
         input_id: String,
         state: GoalStateKind,
-        /// The whole goal with secrets masked, only when `state` is `set`.
+        /// The whole goal made safe to show (secrets masked), only when `state` is `set`.
         #[serde(skip_serializing_if = "Option::is_none")]
         text: Option<String>,
         /// Whether the session store was read and holds this goal, only when `state` is `set`.
