@@ -525,26 +525,38 @@ fn start_list(v: &Value, key: &str) -> Vec<Listed> {
     named.collect()
 }
 
-/// One line of output as kept: a line of any length never makes a row of any length.
+/// One line of output as kept: a line of any length never makes a row of any length, and
+/// a cut line says how many characters were left out.
 pub(crate) fn bound(line: &str) -> String {
-    bound_to(line, ROW_CHARS)
+    let Some(end) = cut_end(line, ROW_CHARS) else {
+        return line.to_string();
+    };
+    let hidden = line[end..].chars().count();
+    format!("{}… {hidden} more characters not shown", &line[..end])
+}
+
+/// The byte end of the prefix of `line` kept by a cut to `max` characters, on a cluster
+/// boundary (so a cluster that crosses the cut is not split).
+fn cut_end(line: &str, max: usize) -> Option<usize> {
+    let (at, next) = line.char_indices().nth(max)?;
+    Some(
+        crate::thai_words::units(&line[..at + next.len_utf8()])
+            .into_iter()
+            .scan(0, |end, unit| {
+                *end += unit.len();
+                Some(*end)
+            })
+            .take_while(|end| *end <= at)
+            .last()
+            .unwrap_or(0),
+    )
 }
 
 fn bound_to(line: &str, max: usize) -> String {
-    let Some((at, next)) = line.char_indices().nth(max) else {
-        return line.to_string();
-    };
-    // Include the next character so a cluster that crosses the cut is visible.
-    let end = crate::thai_words::units(&line[..at + next.len_utf8()])
-        .into_iter()
-        .scan(0, |end, unit| {
-            *end += unit.len();
-            Some(*end)
-        })
-        .take_while(|end| *end <= at)
-        .last()
-        .unwrap_or(0);
-    format!("{}…", &line[..end])
+    match cut_end(line, max) {
+        Some(end) => format!("{}…", &line[..end]),
+        None => line.to_string(),
+    }
 }
 
 /// #609: a field inside a notice: its first line with text, at most 200 characters, and `…`
@@ -1367,16 +1379,27 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
                     dim(),
                 )]);
             } else {
-                let (lines, tail, code) = envelope
-                    .unwrap_or_else(|| (out.lines().map(bound).collect(), 0, String::new()));
+                // A failed call's text wraps by word; command output keeps its wrapping.
+                let (lines, tail, code, shown_style) = match envelope {
+                    Some((lines, tail, code)) => (lines, tail, code, style),
+                    None => {
+                        let text_style = if is_error { notice_style(style) } else { style };
+                        (
+                            out.lines().map(bound).collect(),
+                            0,
+                            String::new(),
+                            text_style,
+                        )
+                    }
+                };
                 if let Some(n) = quiet {
                     let output = if lines.is_empty() {
-                        vec![vec![s("    (no output)", style)]]
+                        vec![vec![s("    (no output)", shown_style)]]
                     } else {
                         lines
                             .iter()
                             .take(OUTPUT_ROWS)
-                            .map(|line| vec![s(format!("    {line}"), style)])
+                            .map(|line| vec![s(format!("    {line}"), shown_style)])
                             .collect()
                     };
                     if live
@@ -1387,10 +1410,10 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
                     }
                 } else {
                     let first = lines.first().cloned().unwrap_or_default();
-                    let more = keep_output(live, &lines, tail, style);
+                    let more = keep_output(live, &lines, tail, shown_style);
                     before.push(vec![s(
                         format!("  {}  {first}{more}{code}", glyph("⎿", "L")),
-                        style,
+                        shown_style,
                     )]);
                 }
             }
@@ -1442,6 +1465,8 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
                 if live.proposals.pop_front().is_some_and(|(_, runs)| runs) {
                     live.input_turn = false;
                     live.settle();
+                    // It is over: a prompt skipped later is not this command.
+                    live.input_facts.push(InputFact::NoTurn("/proposals"));
                 }
             }
             let lines = v["lines"].as_array().into_iter().flatten();
@@ -1927,6 +1952,9 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
             {
                 live.input_turn = false;
                 live.settle(); // that prompt starts no turn
+            }
+            if code == "retry_failed" {
+                live.input_facts.push(InputFact::NoTurn("/retry"));
             }
             // A sandbox that started can still turn bash off if files are not protected.
             live.sandbox_off &= code != "sandbox_confinement_downgraded";
@@ -4932,7 +4960,11 @@ mod tests {
         let kept = plain(&live.last_output.take().expect("kept"));
         assert!(row.chars().count() < 1200, "{}", row.chars().count());
         assert!(row.ends_with(&format!(" · {}", "y".repeat(64))));
-        assert_eq!(kept.chars().count(), 2 * (4 + ROW_CHARS + 1));
+        let sign = "… 4000 more characters not shown";
+        assert_eq!(
+            kept.chars().count(),
+            2 * (4 + ROW_CHARS + sign.chars().count())
+        );
     }
 
     /// T7: a `model_switch` that names no model has no dangling arrow.

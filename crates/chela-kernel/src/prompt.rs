@@ -35,8 +35,9 @@ impl From<std::io::Error> for PromptBuildError {
 }
 
 pub const SYSTEM_PROMPT_DYNAMIC_BOUNDARY: &str = "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__";
-const MAX_INSTRUCTION_FILE_CHARS: usize = 4_000;
-const MAX_TOTAL_INSTRUCTION_CHARS: usize = 12_000;
+// These fit the largest agent file seen (58,146 chars, 2026-12-31) plus the global files.
+const MAX_INSTRUCTION_FILE_CHARS: usize = 64_000;
+const MAX_TOTAL_INSTRUCTION_CHARS: usize = 80_000;
 
 /// Built-in prompt section defaults, embedded at compile time (chela#577).
 /// Editable/measurable markdown instead of inline Rust strings; each file is
@@ -605,10 +606,30 @@ pub fn prepend_bullets(items: Vec<String>) -> Vec<String> {
     items.into_iter().map(|item| format!(" - {item}")).collect()
 }
 
-/// Returns true when the content exceeds `MAX_INSTRUCTION_FILE_CHARS`,
-/// meaning it will be silently truncated in the system prompt.
-fn is_oversized_instruction(content: &str) -> bool {
-    content.chars().count() > MAX_INSTRUCTION_FILE_CHARS
+/// Warning when a file is cut or dropped by the per-file or total instruction budget.
+fn instruction_cut_warning(file: &ContextFile, remaining: usize) -> Option<String> {
+    let count = file.content.trim().chars().count();
+    let limit = MAX_INSTRUCTION_FILE_CHARS.min(remaining);
+    if count <= limit {
+        return None;
+    }
+    if remaining >= MAX_INSTRUCTION_FILE_CHARS {
+        return Some(oversized_warning(
+            &file.path,
+            count,
+            MAX_INSTRUCTION_FILE_CHARS,
+        ));
+    }
+    let shown = crate::config::shown_config_path(&file.path);
+    Some(if remaining == 0 {
+        format!(
+            "[prompt] WARNING: {shown} is {count} chars — the file is left out completely because the instruction files together exceed {MAX_TOTAL_INSTRUCTION_CHARS} chars. Consider trimming this file."
+        )
+    } else {
+        format!(
+            "[prompt] WARNING: {shown} is {count} chars — only the first {remaining} will be included because the instruction files together exceed {MAX_TOTAL_INSTRUCTION_CHARS} chars. Consider trimming this file."
+        )
+    })
 }
 
 type Found = std::io::Result<(
@@ -750,9 +771,9 @@ fn read_regular_instruction(path: &Path) -> std::io::Result<Option<String>> {
 }
 
 /// chela#307: the oversized-instruction line names the file under `$CHELA_HOME` / `$HOME`.
-fn oversized_warning(path: &Path, chars: usize) -> String {
+fn oversized_warning(path: &Path, chars: usize, limit: usize) -> String {
     format!(
-        "[prompt] WARNING: {} is {chars} chars — only the first {MAX_INSTRUCTION_FILE_CHARS} will be included. Consider trimming this file.",
+        "[prompt] WARNING: {} is {chars} chars — only the first {limit} will be included. Consider trimming this file.",
         crate::config::shown_config_path(path),
     )
 }
@@ -764,15 +785,7 @@ fn read_context_file(path: PathBuf, regular_only: bool) -> std::io::Result<Optio
         fs::read_to_string(&path).map(Some)
     };
     match content {
-        Ok(Some(content)) if !content.trim().is_empty() => {
-            if is_oversized_instruction(&content) {
-                chela_transport::feprintln!(
-                    "{}",
-                    oversized_warning(&path, content.chars().count())
-                );
-            }
-            Ok(Some(ContextFile { path, content }))
-        }
+        Ok(Some(content)) if !content.trim().is_empty() => Ok(Some(ContextFile { path, content })),
         Ok(_) => Ok(None),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -860,15 +873,22 @@ fn render_project_context(project_context: &ProjectContext) -> String {
 }
 
 fn render_instruction_files(files: &[ContextFile]) -> String {
+    render_instruction_files_with(files, &mut |line| chela_transport::feprintln!("{line}"))
+}
+
+/// [`render_instruction_files`] with instruction-budget warnings sent to `emit`.
+fn render_instruction_files_with(files: &[ContextFile], emit: &mut dyn FnMut(String)) -> String {
     let mut sections = vec!["# Claude instructions".to_string()];
     let mut remaining_chars = MAX_TOTAL_INSTRUCTION_CHARS;
+    let mut omitted = false;
     for file in files {
-        let Some(body) = take_instruction_body(file, &mut remaining_chars) else {
+        if let Some(body) = take_instruction_body(file, &mut remaining_chars, emit) {
+            sections.push(format!("## {}", describe_instruction_file(file, files)));
+            sections.push(body);
+        } else if !omitted {
             sections.push(INSTRUCTION_BUDGET_OMISSION.to_string());
-            break;
-        };
-        sections.push(format!("## {}", describe_instruction_file(file, files)));
-        sections.push(body);
+            omitted = true;
+        }
     }
     sections.join("\n\n")
 }
@@ -901,7 +921,9 @@ fn render_layered_instructions(
                 continue;
             }
             kept[index] = true;
-            if let Some(body) = take_instruction_body(file, &mut remaining) {
+            if let Some(body) = take_instruction_body(file, &mut remaining, &mut |line| {
+                chela_transport::feprintln!("{line}")
+            }) {
                 layer.loaded = true;
                 layer.file_count += 1;
                 bodies[index] = Some(body);
@@ -934,7 +956,14 @@ fn render_layered_instructions(
 const INSTRUCTION_BUDGET_OMISSION: &str =
     "_Additional instruction content omitted after reaching the prompt budget._";
 
-fn take_instruction_body(file: &ContextFile, remaining: &mut usize) -> Option<String> {
+fn take_instruction_body(
+    file: &ContextFile,
+    remaining: &mut usize,
+    emit: &mut dyn FnMut(String),
+) -> Option<String> {
+    if let Some(warning) = instruction_cut_warning(file, *remaining) {
+        emit(warning);
+    }
     if *remaining == 0 {
         return None;
     }
@@ -1450,7 +1479,7 @@ mod tests {
 
     #[test]
     fn instruction_budget_preserves_folder_text_and_counts_only_contributors() {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in("/tmp").unwrap();
         let cwd = root.path().join("project");
         let claude = root.path().join("claude");
         let codex = root.path().join("codex");
@@ -1463,11 +1492,18 @@ mod tests {
             (codex.join("AGENTS.md"), "b"),
             (chela.join("instructions.md"), "c"),
         ] {
-            fs::write(path, ch.repeat(4500)).unwrap();
+            fs::write(
+                path,
+                ch.repeat(super::MAX_TOTAL_INSTRUCTION_CHARS / 3 + 500),
+            )
+            .unwrap();
         }
         fs::write(
             cwd.join("AGENTS.md"),
-            format!("folder-canary{}", "d".repeat(4500)),
+            format!(
+                "folder-canary{}",
+                "d".repeat(super::MAX_TOTAL_INSTRUCTION_CHARS / 3 + 500)
+            ),
         )
         .unwrap();
         let (_, layers, rendered) = super::discover_instruction_files(
@@ -1489,6 +1525,46 @@ mod tests {
             assert_eq!(layer.file_count, usize::from(rendered.contains(text)));
             assert_eq!(layer.loaded, rendered.contains(text));
         }
+    }
+
+    #[test]
+    fn largest_real_instruction_files_render_whole() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let cwd = root.path().join("project");
+        let claude = root.path().join("claude");
+        let codex = root.path().join("codex");
+        let chela = root.path().join("chela");
+        for dir in [&cwd, &claude, &codex, &chela] {
+            fs::create_dir(dir).unwrap();
+        }
+        // The sizes are literals on purpose: lowering a constant below them fails this test.
+        fs::write(
+            claude.join("CLAUDE.md"),
+            format!("{}global-marker", "g".repeat(4_557 - "global-marker".len())),
+        )
+        .unwrap();
+        fs::write(
+            cwd.join("AGENTS.md"),
+            format!(
+                "{}folder-marker",
+                "f".repeat(58_146 - "folder-marker".len())
+            ),
+        )
+        .unwrap();
+        let (_, _, rendered) = super::discover_instruction_files(
+            &cwd,
+            InstructionScope::Full,
+            crate::config::InstructionsConfig::default(),
+            Some(claude),
+            Some(codex),
+            Some(&chela),
+        )
+        .unwrap();
+        let rendered = rendered.unwrap();
+        assert!(rendered.contains("global-marker"));
+        assert!(rendered.contains("folder-marker"));
+        assert!(!rendered.contains("[truncated]"));
+        assert!(!rendered.contains(super::INSTRUCTION_BUDGET_OMISSION));
     }
 
     #[test]
@@ -1599,9 +1675,10 @@ mod tests {
 
     #[test]
     fn truncates_large_instruction_content_for_rendering() {
-        let rendered = render_instruction_content(&"x".repeat(4500));
+        let rendered =
+            render_instruction_content(&"x".repeat(super::MAX_INSTRUCTION_FILE_CHARS + 500));
         assert!(rendered.contains("[truncated]"));
-        assert!(rendered.len() < 4_100);
+        assert!(rendered.len() < super::MAX_INSTRUCTION_FILE_CHARS + 100);
     }
 
     #[test]
@@ -2428,7 +2505,7 @@ mod tests {
         let prev_chela = std::env::var_os(crate::config::CHELA_HOME_ENV);
         std::env::set_var("HOME", &home);
         std::env::remove_var(crate::config::CHELA_HOME_ENV);
-        let line = super::oversized_warning(&file, 99_999);
+        let line = super::oversized_warning(&file, 99_999, super::MAX_INSTRUCTION_FILE_CHARS);
         match prev {
             Some(v) => std::env::set_var("HOME", v),
             None => std::env::remove_var("HOME"),
@@ -2499,9 +2576,114 @@ mod tests {
     }
 
     #[test]
-    fn is_oversized_instruction_threshold() {
-        assert!(!super::is_oversized_instruction(&"x".repeat(3_999)));
-        assert!(!super::is_oversized_instruction(&"x".repeat(4_000)));
-        assert!(super::is_oversized_instruction(&"x".repeat(4_001)));
+    fn instruction_cut_warning_covers_both_limits() {
+        let _guard = env_lock();
+        let limit = super::MAX_INSTRUCTION_FILE_CHARS;
+        let file = |content: String| ContextFile {
+            path: PathBuf::from("/tmp/project/CLAUDE.md"),
+            content,
+        };
+        assert_eq!(
+            super::instruction_cut_warning(&file("x".repeat(limit)), limit),
+            None
+        );
+        let over = super::instruction_cut_warning(&file("x".repeat(limit + 1)), limit).unwrap();
+        assert!(over.contains("CLAUDE.md") && !over.contains("/tmp/project"));
+        assert!(over.contains(&format!("only the first {limit} will be included")));
+        assert!(over.contains("Consider trimming this file."));
+        assert!(!over.contains("together exceed"));
+        assert_eq!(
+            super::instruction_cut_warning(&file(format!("{}\n\n", "x".repeat(limit))), limit),
+            None
+        );
+        let smaller = super::instruction_cut_warning(&file("x".repeat(limit)), 100).unwrap();
+        assert!(smaller.contains(&format!(
+            "only the first 100 will be included because the instruction files together exceed {} chars",
+            super::MAX_TOTAL_INSTRUCTION_CHARS
+        )));
+        let dropped = super::instruction_cut_warning(&file("x".repeat(10)), 0).unwrap();
+        assert!(dropped.contains(&format!(
+            "the file is left out completely because the instruction files together exceed {} chars",
+            super::MAX_TOTAL_INSTRUCTION_CHARS
+        )));
+        assert!(!dropped.contains("first 0"));
+        assert_eq!(
+            super::instruction_cut_warning(&file("é".repeat(limit)), limit),
+            None
+        );
+    }
+
+    #[test]
+    fn render_instruction_files_reports_every_cut_or_dropped_file() {
+        let _guard = env_lock();
+        let dir = temp_dir();
+        let per_file_cut = super::MAX_INSTRUCTION_FILE_CHARS + 100;
+        let first_body_chars =
+            super::MAX_INSTRUCTION_FILE_CHARS + "\n\n[truncated]".chars().count();
+        let remaining_after_first = super::MAX_TOTAL_INSTRUCTION_CHARS - first_body_chars;
+        let files = vec![
+            ContextFile {
+                path: dir.join("first.md"),
+                content: "a".repeat(per_file_cut),
+            },
+            ContextFile {
+                path: dir.join("second.md"),
+                content: "b".repeat(super::MAX_TOTAL_INSTRUCTION_CHARS),
+            },
+            ContextFile {
+                path: dir.join("third.md"),
+                content: "c".repeat(10),
+            },
+            ContextFile {
+                path: dir.join("fourth.md"),
+                content: "d".repeat(10),
+            },
+        ];
+        let mut warnings = Vec::new();
+        let rendered =
+            super::render_instruction_files_with(&files, &mut |warning| warnings.push(warning));
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        for warning in &warnings {
+            assert!(warning.starts_with("[prompt] WARNING: "), "{warning:?}");
+        }
+        assert!(
+            warnings[0].contains(&format!(
+                "is {per_file_cut} chars — only the first {} will be included. Consider trimming this file.",
+                super::MAX_INSTRUCTION_FILE_CHARS
+            )),
+            "{:?}",
+            warnings[0]
+        );
+        assert!(
+            !warnings[0].contains("together exceed"),
+            "{:?}",
+            warnings[0]
+        );
+        assert!(
+            warnings[1].contains(&format!(
+                "only the first {remaining_after_first} will be included because the instruction files together exceed {} chars",
+                super::MAX_TOTAL_INSTRUCTION_CHARS
+            )),
+            "{:?}",
+            warnings[1]
+        );
+        for dropped in &warnings[2..] {
+            assert!(
+                dropped.contains(&format!(
+                    "is 10 chars — the file is left out completely because the instruction files together exceed {} chars",
+                    super::MAX_TOTAL_INSTRUCTION_CHARS
+                )),
+                "{dropped:?}"
+            );
+            assert!(!dropped.contains("first "), "{dropped:?}");
+        }
+        assert!(warnings[2].contains("third.md"), "{:?}", warnings[2]);
+        assert!(warnings[3].contains("fourth.md"), "{:?}", warnings[3]);
+        assert_eq!(
+            rendered.matches(super::INSTRUCTION_BUDGET_OMISSION).count(),
+            1
+        );
+        assert!(rendered.contains("first.md") && rendered.contains("second.md"));
+        assert!(!rendered.contains("third.md") && !rendered.contains("fourth.md"));
     }
 }
