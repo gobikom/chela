@@ -1313,13 +1313,15 @@ resume(session_id) -> session                           # reattach from SQLite s
     (the plain REPL resets it at task end). A skipped duplicate leaves task state and budget alone.
     Otherwise a task ends where the plain REPL ends it and the same rule picks
     the task to resume, but this loop never archives one: the session keeps the state, marked as
-    ended, and the model still sees it. Three things differ from the plain REPL. A prompt that
-    billing refused without a retryable task of its own is sent again whole, also after a skipped
-    duplicate or, with `max_retries` 0, a transient error. The resend keeps the original prompt's
-    body dedup rule, including the exemption for non-mail host prompts. A wake-created task is
-    not a retry target, but framed chat can still include its task state with the typed prompt
-    and its billing resend. Plain chat archives that state when the typed turn fails.
-    A prompt refused for its skill or an attachment blocks `/retry` until another prompt runs
+    ended, and the model still sees it. Both loops can resend a typed prompt that failed at the
+    provider without a retryable task of its own, including after authentication and credit
+    errors. Each accepted typed prompt replaces or clears the previous prompt's resend target,
+    even if skipped as a duplicate. The resend bypasses body deduplication; framed
+    chat keeps the original skill and attachments and checks them again. An oversized prompt
+    is not resent unchanged. A wake-created task is not a retry target, but framed chat can
+    still include its state when sending or resending a typed prompt. Plain chat archives that
+    state when the typed turn fails, except on a transient error with `max_retries` set to 0.
+    In framed chat, a prompt refused for its skill or an attachment blocks `/retry` until another prompt runs
     or is skipped as a duplicate. A skill that cannot be read leaves an open goal open. With
     nothing to retry the answer is the
     `error` event `retry_failed` alone.

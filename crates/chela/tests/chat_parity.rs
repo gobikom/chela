@@ -1982,7 +1982,7 @@ const RETRIES: &[(&str, &str)] = &[
     ("A talks", "nothing"),
     // A goal that failed is resumed whatever ordinary prompts came after it.
     ("A fails, - talks", "A"),
-    ("A fails, - talks, - fails", "A"),
+    ("A fails, - talks, - fails", "again"),
     ("A fails, B finishes", "A"),
     // A finished goal is not resumed, and an open one is.
     ("A finishes, - stops", "nothing"),
@@ -2011,18 +2011,18 @@ const RETRIES: &[(&str, &str)] = &[
     ("- unpaid", "again"),
     ("A fails, - unpaid", "again"),
     ("A finishes, - unpaid", "again"),
-    ("- unpaid, - fails", "nothing"),
-    // The framed loop keeps it where no other turn ran, and says that a prompt was refused.
-    ("- unpaid, - pauses", "nothing|again"),
-    ("- talks, - unpaid, - repeats", "nothing|again"),
+    ("- unpaid, - fails", "again"),
+    // A newer accepted prompt replaces the saved prompt, even when it is skipped.
+    ("- unpaid, - pauses", "again"),
+    ("- talks, - unpaid, - repeats", "nothing"),
     ("A fails, - unread", "A|refused"),
     ("A fails, - detached", "A|refused"),
     // The plain chat ends an open goal at a skill it cannot read.
     ("A talks, - unread, - talks", "A|nothing"),
-    ("A fails, - unread, - pauses", "A"),
+    ("A fails, - unread, - pauses", "again"),
     ("- talks, A fails, - unread, - repeats", "A"),
-    ("A fails, - finishes, - compacts, - fails", "A"),
-    ("A finishes, - talks, - compacts, - fails", "nothing"),
+    ("A fails, - finishes, - compacts, - fails", "again"),
+    ("A finishes, - talks, - compacts, - fails", "again"),
 ];
 
 #[test]
@@ -2175,9 +2175,11 @@ fn retry_after(kind: Loop, steps: &str) -> String {
             goal[..1].to_string()
         }
         None => {
-            let unpaid = steps.iter().position(|step| step.ends_with(" unpaid"));
-            let unpaid = unpaid.map(|n| text.contains(&format!("prompt {n}")));
-            assert_eq!(unpaid, Some(true), "{text}");
+            let resent = steps.iter().enumerate().rev().any(|(n, step)| {
+                matches!(*step, "- unpaid" | "- fails" | "- pauses")
+                    && text.contains(&format!("prompt {n}"))
+            });
+            assert!(resent, "{text}");
             "again".to_string()
         }
     }
@@ -2286,8 +2288,7 @@ fn only_a_retry_that_runs_resets_the_task_budget() {
     }
 }
 
-/// A continued session is rebuilt from its messages: a goal from before is not there to retry,
-/// also when a prompt fails after it.
+/// A continued session does not retry an old goal instead of the newly failed prompt.
 #[test]
 fn a_continued_session_has_no_earlier_goal_to_retry() {
     for kind in [Loop::Plain, Loop::Framed] {
@@ -2308,8 +2309,14 @@ fn a_continued_session_has_no_earlier_goal_to_retry() {
             Loop::Plain => chat.say("/retry"),
             Loop::Framed => drop(chat.frame(command_frame("retry", ""))),
         }
-        chat.wait_event("error", "no retryable failed task found");
-        assert_eq!(mock.bodies().len(), 3, "{}", chat.report());
+        chat.wait_turns(2);
+        let bodies = mock.bodies();
+        assert_eq!(bodies.len(), 4, "{}", chat.report());
+        let prompt = last_prompt(&bodies[3]);
+        assert!(
+            prompt.contains("go on") && !prompt.contains("[RETRY]"),
+            "{prompt}"
+        );
         chat.finish();
     }
 }
@@ -2384,6 +2391,228 @@ fn a_retry_sends_a_prompt_without_a_task_again() {
     chat.frame(command_frame("retry", ""));
     chat.wait_event("error", "no retryable failed task found");
     chat.finish();
+}
+
+#[test]
+fn provider_failures_without_a_goal_can_be_retried() {
+    for kind in BOTH {
+        for status in [
+            "400 Bad Request",
+            "429 Too Many Requests",
+            "500 Internal Server Error",
+            "529 Overloaded",
+            "200 OK",
+        ] {
+            let sandbox = Sandbox::new();
+            std::fs::write(
+                sandbox.path("chela-home/config.json"),
+                r#"{"max_retries":0,"rate_limit_max_retries":0}"#,
+            )
+            .unwrap();
+            let failed = Arc::new(AtomicBool::new(false));
+            let fail = failed.clone();
+            let mock = Mock::start(move |_, _| {
+                if !fail.load(Ordering::SeqCst) {
+                    Reply::text("ok")
+                } else if status == "200 OK" {
+                    Reply { status, body: "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"broken stream\"}}\n\n".to_string() }
+                } else {
+                    Reply::failed(status, "mock provider failure")
+                }
+            });
+            let mut chat = Chat::start(kind, &sandbox, &mock, &[]);
+            chat.say("continue");
+            chat.wait_turns(1);
+            failed.store(true, Ordering::SeqCst);
+            // Mail dedups in both loops. The failed input must be new, but the older
+            // successful input can still have the same body in framed chat.
+            let prompt = if kind == Loop::Plain {
+                "try this"
+            } else {
+                "continue"
+            };
+            chat.say(prompt);
+            chat.wait_turns(2);
+            assert!(
+                chat.has(Evidence::Event("turn_end", "\"stop_reason\":\"error\"")),
+                "{}",
+                chat.report()
+            );
+            let sent = mock.bodies().len();
+            failed.store(false, Ordering::SeqCst);
+            send_command(&mut chat, kind, "retry", "");
+            chat.wait("the retry outcome", |c| {
+                c.has(Evidence::Event("error", "retry_failed"))
+                    || c.events()
+                        .iter()
+                        .filter(|e| e["type"] == "turn_end")
+                        .count()
+                        >= 3
+            });
+            let bodies = mock.bodies();
+            assert_eq!(
+                bodies.len(),
+                sent + 1,
+                "{kind:?} {status}: {}",
+                chat.report()
+            );
+            assert!(
+                last_prompt(&bodies[sent]).contains(prompt),
+                "{kind:?} {status}"
+            );
+            chat.finish();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn newest_oversized_prompt_discards_an_older_resend() {
+    for kind in BOTH.into_iter().rev() {
+        for older in [Reply::error("bad request"), Reply::out_of_credits()] {
+            let sandbox = Sandbox::new();
+            std::fs::write(
+                sandbox.path("chela-home/config.json"),
+                r#"{"max_retries":0}"#,
+            )
+            .unwrap();
+            let mock = Mock::start(move |body, _| {
+                if last_prompt(body).contains("second") {
+                    Reply::failed("500 Internal Server Error", "context_length_exceeded")
+                } else {
+                    Reply {
+                        status: older.status,
+                        body: older.body.clone(),
+                    }
+                }
+            });
+            let mut chat = Chat::start(kind, &sandbox, &mock, &[]);
+            chat.say("first");
+            chat.wait_turns(1);
+            chat.say("second");
+            chat.wait_turns(2);
+            let sent = mock.bodies().len();
+            send_command(&mut chat, kind, "retry", "");
+            chat.wait("retry outcome", |c| {
+                c.has(Evidence::Event("error", "retry_failed")) || c.parent_requests() > sent
+            });
+            assert_eq!(mock.bodies().len(), sent, "{kind:?}: {}", chat.report());
+            chat.wait_event("error", "too large to resend unchanged");
+            chat.finish();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn retry_after_auth_preserves_the_prompt_and_exit_status() {
+    for (kind, terminal, channel) in [
+        (Loop::Plain, None, &[][..]),
+        (Loop::Framed, Some("1"), &["--approval-channel"][..]),
+        (Loop::Framed, None, &["--approval-channel"][..]),
+    ] {
+        for status in ["401 Unauthorized", "402 Payment Required"] {
+            for (repaired, new_error) in [(true, false), (false, false), (false, true)] {
+                if new_error && status.starts_with("402") {
+                    continue;
+                }
+                let sandbox = Sandbox::new();
+                let retrying = Arc::new(AtomicBool::new(false));
+                let provider_retrying = retrying.clone();
+                let mock = Mock::start(move |_, _| {
+                    if provider_retrying.load(Ordering::SeqCst) && repaired {
+                        Reply::text("recovered")
+                    } else if provider_retrying.load(Ordering::SeqCst) && new_error {
+                        Reply::error("retry failed without an auth error")
+                    } else {
+                        let detail = if status.starts_with("402") {
+                            "Your credit balance is too low to access the Anthropic API."
+                        } else {
+                            "mock provider failure"
+                        };
+                        Reply::failed(status, detail)
+                    }
+                });
+                let mut chat = Chat::start_with_env(kind, &sandbox, &mock, channel, None, terminal);
+                chat.say("keep this prompt");
+                chat.wait_turns(1);
+                let sent = mock.bodies().len();
+                retrying.store(true, Ordering::SeqCst);
+                send_command(&mut chat, kind, "retry", "");
+                chat.wait("retry outcome", |c| {
+                    c.has(Evidence::Event("error", "retry_failed")) || c.parent_requests() > sent
+                });
+                let bodies = mock.bodies();
+                assert!(bodies.len() > sent, "{kind:?} {status}: {}", chat.report());
+                chat.wait_turns(2);
+                assert_eq!(last_prompt(&bodies[sent]), last_prompt(&bodies[0]));
+                let unresolved = !repaired
+                    && status.starts_with("401")
+                    && (kind == Loop::Plain || terminal.is_some());
+                chat.finish_with_code(if unresolved { 3 } else { 0 });
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rate_limit_message_strips_escapes_and_fits_both_chat_loops() {
+    for kind in BOTH {
+        let sandbox = Sandbox::new();
+        std::fs::write(
+            sandbox.path("chela-home/config.json"),
+            r#"{"rate_limit_max_retries":0}"#,
+        )
+        .unwrap();
+        let mock = Mock::start(|_, _| {
+            let detail = format!(
+                "\x1b[77mretry later\x1b]0;hidden title\x07\u{9b}78m\u{9d}0;hidden C1 title\u{9c}\nmore {}sk-ant-mock {}",
+                "x".repeat(164),
+                "y".repeat(300)
+            );
+            Reply::failed("429 Too Many Requests", &detail)
+        });
+        let mut chat = Chat::start(kind, &sandbox, &mock, &[]);
+        chat.say("rate limited");
+        chat.wait_event("error", "retry later");
+        let event = chat
+            .events()
+            .into_iter()
+            .find(|e| e["type"] == "error" && e.to_string().contains("retry later"))
+            .unwrap();
+        let message = event["message"].as_str().unwrap();
+        for unwanted in ["77m", "78m", "hidden", "sk-ant", "\\n", "\\u001b"] {
+            assert!(!message.contains(unwanted), "{kind:?}: {message:?}");
+        }
+        assert!(
+            !message.chars().any(char::is_control),
+            "{kind:?}: {message:?}"
+        );
+        assert!(message.chars().count() <= 300, "{kind:?}: {message:?}");
+        chat.finish();
+    }
+}
+
+#[test]
+fn oversized_prompts_are_not_retried_unchanged() {
+    for kind in BOTH {
+        let sandbox = Sandbox::new();
+        std::fs::write(
+            sandbox.path("chela-home/config.json"),
+            r#"{"max_retries":0}"#,
+        )
+        .unwrap();
+        let mock = Mock::start(|_, _| Reply::error("context_length_exceeded"));
+        let mut chat = Chat::start(kind, &sandbox, &mock, &[]);
+        chat.say("too much context");
+        chat.wait_turns(1);
+        let sent = mock.bodies().len();
+        send_command(&mut chat, kind, "retry", "");
+        chat.wait_event("error", "too large to resend unchanged");
+        assert_eq!(mock.bodies().len(), sent, "{kind:?}");
+        chat.finish();
+    }
 }
 
 #[test]
@@ -2767,6 +2996,99 @@ fn a_failed_retry_can_be_run_again_but_its_command_id_cannot() {
 }
 
 #[test]
+fn a_successful_retry_that_sets_the_same_goal_is_not_sent_twice() {
+    for kind in BOTH {
+        let sandbox = Sandbox::new();
+        let mock = Mock::start(|_, n| match n {
+            0 | 2 => Reply::goal(),
+            1 => Reply::error("first run failed"),
+            _ => Reply::text("ok"),
+        });
+        let mut chat = Chat::start(kind, &sandbox, &mock, &[]);
+        chat.say("start the task");
+        chat.wait_turns(1);
+        send_command(&mut chat, kind, "retry", "");
+        chat.wait_turns(2);
+        send_command(&mut chat, kind, "retry", "");
+        chat.say("a different prompt");
+        chat.wait_turns(3);
+        let refused = chat.has(Evidence::Event("error", "nothing to retry"));
+        chat.finish();
+        assert!(refused, "{kind:?}: /retry was not refused");
+        assert_eq!(mock.bodies().len(), 5, "{kind:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_bridge_request_can_retry_the_goal_it_accepted() {
+    for kind in BOTH {
+        let sandbox = Sandbox::new();
+        let fake = sandbox.path("tmp/claude");
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::write(&fake, r#"#!/bin/sh
+IFS= read -r init || exit 1
+printf '%s\n' '{"type":"control_response","success":true}'
+while IFS= read -r input; do
+    case "$input" in
+        *"[RETRY] Resume previous task"*)
+            printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"resumed the bridge goal"}]}}' '{"type":"result"}'
+            ;;
+        *)
+            printf '%s\n' '{"type":"control_request","request_id":"goal","request":{"subtype":"mcp_message","message":{"id":1,"method":"tools/call","params":{"name":"set_task_goal","arguments":{"goal":"bridge goal","acceptance_criteria":[{"id":"ac1","description":"pending"}]}}}}}'
+            IFS= read -r result || exit 2
+            case "$result" in *'"isError":false'*) ;; *) exit 3 ;; esac
+            printf '%s\n' '{"type":"result","is_error":true,"result":"bridge provider failed"}'
+            ;;
+    esac
+done
+"#).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mock = Mock::start(|_, _| Reply::error("unexpected direct request"));
+        let mut chat = Chat::start(
+            kind,
+            &sandbox,
+            &mock,
+            &["--model", "agent/claude-opus-5", "--policy", "allow-all"],
+        );
+        for (i, prompt) in ["new goal", "new run of the same goal"]
+            .into_iter()
+            .enumerate()
+        {
+            chat.say(prompt);
+            chat.wait_turns(i * 2 + 1);
+            assert!(
+                chat.has(Evidence::Event("error", "bridge provider failed")),
+                "{}",
+                chat.report()
+            );
+            send_command(&mut chat, kind, "retry", "");
+            chat.wait("the retry outcome", |c| {
+                c.has(Evidence::Event("error", "retry_failed"))
+                    || c.events()
+                        .iter()
+                        .filter(|e| e["type"] == "turn_end")
+                        .count()
+                        >= i * 2 + 2
+            });
+            assert_eq!(
+                chat.events()
+                    .iter()
+                    .filter(|e| e["type"] == "message"
+                        && e.to_string().contains("resumed the bridge goal"))
+                    .count(),
+                i + 1,
+                "{}",
+                chat.report()
+            );
+        }
+        assert!(mock.bodies().is_empty());
+        chat.finish();
+    }
+}
+
+#[test]
 fn two_idle_steers_with_the_same_text_both_run() {
     let sandbox = Sandbox::new();
     let mock = Mock::start(|_, _| Reply::text("ok"));
@@ -3071,6 +3393,59 @@ fn framed_eof_drains_queued_prompts_before_reader_dead() {
 
 #[cfg(unix)]
 #[test]
+fn child_rate_limit_retains_a_safe_provider_message() {
+    for kind in BOTH {
+        let sandbox = Sandbox::new();
+        write_agent(&sandbox);
+        std::fs::write(
+            sandbox.path("chela-home/config.json"),
+            r#"{"max_retries":0,"rate_limit_max_retries":0}"#,
+        )
+        .unwrap();
+        let mock = Mock::start(|body, n| {
+            if n == 0 {
+                Reply::tool(
+                    "agent",
+                    &json!({"subagent_type":"rev", "prompt":"review", "description":"review"}),
+                )
+            } else if is_parent(body) {
+                Reply::text("parent finished")
+            } else {
+                Reply::failed(
+                    "429 Too Many Requests",
+                    &format!(
+                        "slow down\x07 ghp_123456789012345678901234567890123456 {} tail-marker",
+                        "x".repeat(500)
+                    ),
+                )
+            }
+        });
+        let mut chat = Chat::start(kind, &sandbox, &mock, &["--policy", "allow-all"]);
+        chat.say("start an agent");
+        chat.wait_event("subagent_end", "");
+        let end = chat
+            .events()
+            .into_iter()
+            .find(|e| e["type"] == "subagent_end")
+            .unwrap();
+        assert_eq!(end["status"], "error");
+        let reason = end["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("retries exhausted") && reason.contains("slow down"),
+            "{reason}"
+        );
+        assert!(
+            !reason.contains("ghp_123456789012345678901234567890123456")
+                && !reason.contains("tail-marker"),
+            "{reason}"
+        );
+        assert!(!reason.chars().any(char::is_control), "{reason:?}");
+        chat.finish();
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn child_failure_reason_uses_the_provider_error() {
     check_child_failure_reason(false);
 }
@@ -3361,6 +3736,7 @@ impl<'a> Chat<'a> {
             .env("CHELA_HOME", sandbox.path("chela-home"))
             .env("CLAUDE_CONFIG_HOME", sandbox.path("no-claude-store"))
             .env("TMPDIR", sandbox.path("tmp"))
+            .env("CLAUDE_BIN", sandbox.path("tmp/claude"))
             .env("CHELA_MODEL", "claude-opus-5")
             .env("CHELA_AUTH_BACKOFF_SECS", "0")
             .env("ANTHROPIC_API_KEY", "sk-ant-mock")

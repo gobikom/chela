@@ -13848,6 +13848,34 @@ mod wire_tests {
     }
 
     #[test]
+    fn typed_file_name_is_prompt_text_and_retry_is_a_command() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = wired();
+        feed(
+            &mut app,
+            json!({"type": "process_start", "commands": ["retry"]}),
+        );
+        type_line(&mut app, "read @notes.md", &mut out);
+        feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+        feed(
+            &mut app,
+            json!({"type": "error", "code": "provider_auth", "message": "sign in"}),
+        );
+        feed(
+            &mut app,
+            json!({"type": "turn_end", "stop_reason": "error"}),
+        );
+        type_line(&mut app, "/retry", &mut out);
+        let sent = frames(&out);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].0, FrameKind::Prompt);
+        assert_eq!(sent[0].1["text"], "read @notes.md");
+        assert!(sent[0].1.get("attachments").is_none());
+        assert_eq!(sent[1].0, FrameKind::Command);
+        assert_eq!(sent[1].1["name"], "retry");
+    }
+
+    #[test]
     fn framed_input_history_records_sent_lines_but_not_a_local_refusal() {
         let (mut app, mut out) = wired();
         for line in ["aน้ำ界", "/model opus", "!pwd"] {

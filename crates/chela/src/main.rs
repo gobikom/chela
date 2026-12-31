@@ -10454,7 +10454,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     let mut pending_prompt: Option<String> = None;
     // chela#1013: the `input_seq` of the first steer in `pending_prompt`.
     let mut pending_seq: u64 = 0;
-    let mut credits_retry_prompt: Option<String> = None;
+    let mut retry_prompt = conversation_commands::PromptRetry::<String>::default();
+    let mut resolved_retry = 0;
     let mut last_failure_was_wake = false;
     let mut final_code = ExitCode::Clean;
     // chela#827 PR-A review (round 3): structured counterpart to the
@@ -10713,6 +10714,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             let sink = reply_json.then_some(&emitter);
             orchestrate_repl::say(&secret_redactor, sink, "orchestrate", &notice);
         }
+        let retry = matches!(action, LineAction::Retry);
         let mut retry_state = None;
         let prompt = match action {
             LineAction::Skip => continue,
@@ -10727,8 +10729,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 }
                 break;
             }
-            LineAction::Retry if credits_retry_prompt.is_some() => {
-                credits_retry_prompt.take().expect("checked above")
+            LineAction::Retry if retry_prompt.resend.is_some() => {
+                retry_prompt.resend.clone().expect("checked above")
             }
             LineAction::Retry => {
                 // chela#489: /retry — re-inject last failed task.
@@ -10737,7 +10739,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 // archive with task_state None (set_task_goal never ran) and
                 // .last() found only the husk, blocking the recovery flow.
                 // Clone needed data up front to avoid borrow conflict.
-                match select_retry_task(runtime.completed_tasks()) {
+                let completed = runtime.completed_tasks();
+                match select_retry_task(completed.get(resolved_retry..).unwrap_or(completed)) {
                     Some((outcome, state)) => {
                         let prompt = conversation_commands::resume_prompt(outcome, &state);
                         retry_state = Some(state);
@@ -10748,13 +10751,15 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         // silent no-ops in stream-json mode, exactly where the
                         // auth-failure `/model` + `/retry` hint sends drivers. Emit the
                         // event and keep an stderr fallback for both modes.
-                        let message =
-                            conversation_commands::nothing_to_retry(last_failure_was_wake);
+                        let message = conversation_commands::nothing_to_retry(
+                            last_failure_was_wake,
+                            retry_prompt.context_overflow,
+                        );
                         emitter.emit_lossy(&retry_failed(message));
                         if let Some(ref renderer) = text_renderer {
                             lock_renderer(renderer).render_error(
                                 "retry",
-                                if last_failure_was_wake {
+                                if last_failure_was_wake || retry_prompt.context_overflow {
                                     message
                                 } else {
                                     "No retryable failed task found. Nothing to retry."
@@ -10960,10 +10965,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // chela#876 PR-A: no kernel echo while the turn runs — typed or
         // pasted lines surface as `chela: queued` acks instead of raw bytes
         // interleaved with the turn's output.
-        // A new turn supersedes the last billing-blocked prompt.
+        // A new typed turn supersedes the last failed prompt.
         let wake = wake_source.is_some();
-        if !wake {
-            credits_retry_prompt = None;
+        if !wake && !retry {
+            retry_prompt = Default::default();
         }
         let busy_echo = plain_input::BusyEcho::begin();
         // chela#836: known race, shared with Ctrl-C and deliberately not
@@ -11044,6 +11049,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                                     None
                                 };
                                 runtime.set_original_input(trimmed);
+                                if retry {
+                                    runtime.retry_with(retry_state.clone(), false);
+                                }
                                 runtime.run_turn_with_skill(
                                     file_notes.prompt_with_shared(&user_msg),
                                     &skill_context,
@@ -11172,8 +11180,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     } else {
                         None
                     };
-                    if let Some(state) = retry_state {
-                        runtime.retry_with(Some(state), false);
+                    if retry {
+                        runtime.retry_with(retry_state.clone(), false);
                     }
                     runtime.set_original_input(&prompt);
                     runtime.run_turn(file_notes.prompt_with_shared(&prompt))
@@ -11228,6 +11236,16 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             &outcome,
             &runtime,
         );
+        if !wake {
+            retry_prompt.record(&outcome, &runtime, || prompt);
+        }
+        if conversation_commands::retry_goal_succeeded(
+            retry_state.as_ref().map(|state| state.goal.as_str()),
+            &outcome,
+            &runtime,
+        ) {
+            resolved_retry = runtime.completed_tasks().len();
+        }
         match outcome {
             Ok(summary) => {
                 auth_unresolved = false;
@@ -11440,13 +11458,6 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         break;
                     }
                     continue;
-                }
-                if !wake
-                    && error.is_credits_exhausted()
-                    && (runtime.task_state().is_none() || runtime.task_created_by_wake())
-                {
-                    // The typed prompt has no retryable task state of its own.
-                    credits_retry_prompt = Some(prompt);
                 }
                 let error_message = interactive_error_advice(code, &error);
                 // The task ended — with an error. Its billed responses still count:
@@ -12994,7 +13005,9 @@ fn interactive_error_advice(code: ExitCode, error: &chela_kernel::RuntimeError) 
             "{error} — your conversation is preserved; re-send, or `/model <name>` to switch \
              models, then `/retry`"
         ),
-        _ if error.is_credits_exhausted() => error.to_string(),
+        _ if error.is_rate_limit_retries_exhausted() || error.is_credits_exhausted() => {
+            error.to_string()
+        }
         _ => format!("{error} — your conversation is preserved; re-send your message to retry"),
     }
 }
