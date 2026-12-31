@@ -273,7 +273,8 @@ pub fn fence_row(
 /// How long with no event but `heartbeat` before AC-649-M's stuck card shows.
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(600);
 /// The row for a prompt skipped as a repeat (same words as plain chat's stderr notice).
-pub const DUPLICATE_NOTICE: &str = "prompt not sent: the same text was sent in the last 5 minutes; change it, or use /retry if that one failed";
+pub const DUPLICATE_NOTICE: &str =
+    "prompt not sent: the same text was sent in the last 5 minutes; change it to send it again";
 
 #[derive(Default)]
 pub struct Live {
@@ -2174,7 +2175,6 @@ mod tests {
         assert_eq!(text, format!("  ↳ {}", DUPLICATE_NOTICE));
         assert!(text.contains("same text was sent in the last 5 minutes"));
         assert!(text.contains("change it"));
-        assert!(text.contains("/retry"));
         // Tagged as a notice so the transcript wraps it by word.
         assert!(out[0][0].style.sub_modifier.contains(Modifier::UNDERLINED));
         live.skip_duplicate_notice = true;

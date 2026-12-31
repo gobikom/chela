@@ -7235,7 +7235,7 @@ where
                     .any(|(h, _, _)| *h == input_hash)
             {
                 let notice = if strip_routing_prefix(input).len() == input.len() {
-                    "prompt not sent: the same text was sent in the last 5 minutes; change it, or use /retry if that one failed"
+                    "prompt not sent: the same text was sent in the last 5 minutes; change it to send it again"
                 } else {
                     "duplicate message skipped (content match within 5m)"
                 };

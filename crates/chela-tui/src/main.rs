@@ -814,7 +814,8 @@ fn approval_sandbox_supported(bin: &str, timeout: Duration) -> bool {
             }
         }
     };
-    // Doctor exits 1 when sign-in is missing, even when its JSON is valid.
+    drop(counted); // reaped: a signal must not reach a later process with its number
+                   // Doctor exits 1 when sign-in is missing, even when its JSON is valid.
     matches!(status, Some(0 | 1))
         && rx
             .recv_timeout(end.saturating_duration_since(Instant::now()))
@@ -1942,7 +1943,7 @@ fn on_closed(app: &mut App, why: String) {
 /// Whether a line is routed agent mail, which a duplicate never announces on screen.
 fn routed_mail(text: &str) -> bool {
     let text = text.trim_start();
-    text.starts_with("[Ping from ") || text.starts_with("[Reply from ")
+    (text.starts_with("[Ping from ") || text.starts_with("[Reply from ")) && text.contains(']')
 }
 
 /// One stream-json line from chela: transcript rows, then the input queue facts it
@@ -1952,12 +1953,12 @@ fn on_line(app: &mut App, line: &str, width: u16) {
     let duplicate = serde_json::from_str::<serde_json::Value>(line)
         .is_ok_and(|v| v["type"] == "turn_end" && v["stop_reason"] == "duplicate_skipped");
     if duplicate {
-        // Agent mail skipped as a repeat is not a prompt this screen sent.
-        let local = app
-            .queue
-            .taken_text()
-            .is_some_and(|text| !routed_mail(text));
-        app.live.skip_duplicate_notice = !local;
+        // Agent mail skipped as a repeat is not a prompt this screen sent. A replay and a chela
+        // without input events cannot tell, so they show the row.
+        app.live.skip_duplicate_notice = match app.queue.taken_text() {
+            Some(text) => routed_mail(text),
+            None => app.live_mode && app.live.input_events,
+        };
     }
     let lines = events::apply(line, &mut app.live, width);
     app.live.skip_duplicate_notice = false;
@@ -16599,6 +16600,21 @@ mod wire_tests {
         feed(&mut app, taken(2, "turn", 0));
         feed(&mut app, duplicate.clone());
         assert!(!text(&app).contains(notice), "{}", text(&app));
+        // No input events, or a replay: nothing tells whose it was, so it shows.
+        for replay in [false, true] {
+            let (mut app, mut out) = wired();
+            if replay {
+                queue_start(&mut app);
+                app.live_mode = false;
+            } else {
+                feed(&mut app, json!({"type": "process_start"}));
+                type_line(&mut app, "hello", &mut out);
+            }
+            app.pending.clear();
+            feed(&mut app, duplicate.clone());
+            assert!(text(&app).contains(notice), "{replay}: {}", text(&app));
+        }
+        assert!(routed_mail(" [Ping from a] x") && !routed_mail("[Ping from a x"));
         // Routed mail typed or pasted here is agent mail too.
         let (mut app, mut out) = wired();
         queue_start(&mut app);

@@ -293,6 +293,26 @@ fn tstp_restores_the_terminal_really_stops_and_cont_resumes_and_redraws() {
     tui.stop_reading();
 }
 
+/// A CONT right behind the TSTP ends the stop, also when the stop has not happened yet.
+#[test]
+fn a_cont_right_after_tstp_leaves_the_program_running() {
+    let tui = Tui::spawn("cont", &["--no-answer-approvals"]);
+    until("the first frame", || tui.wrote("ctrl+c quit"));
+    let (session, pid) = (tui.pid("pid"), tui.child.id() as i32);
+    for _ in 0..5 {
+        // SAFETY: our own child.
+        unsafe {
+            assert_eq!(libc::kill(pid, libc::SIGTSTP), 0);
+            assert_eq!(libc::kill(pid, libc::SIGCONT), 0);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!state(pid).starts_with('T'), "{}", state(pid));
+        assert!(!state(session).starts_with('T'), "{}", state(session));
+    }
+    tui.send(b"hello\r");
+    until("the line sent", || tui.lines() == "hello\n");
+}
+
 /// The shared fake-script writer (one source file, see `test-support/`).
 #[allow(dead_code)]
 mod exec_support {

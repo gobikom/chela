@@ -18,6 +18,8 @@ mod unix {
 
     static SIGNAL: AtomicI32 = AtomicI32::new(0);
     static SUSPEND: AtomicBool = AtomicBool::new(false);
+    /// A CONT that came after the last TSTP, perhaps before the stop it is meant to end.
+    static CONTINUED: AtomicBool = AtomicBool::new(false);
     /// Direct children other than the session, for suspend/continue.
     static CHILD_PIDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
     /// The session's child until one side claims it to kill and reap it: its pid, then 0.
@@ -30,7 +32,13 @@ mod unix {
     }
 
     extern "C" fn keep_suspend(_: libc::c_int) {
+        CONTINUED.store(false, SeqCst);
         SUSPEND.store(true, SeqCst);
+    }
+
+    extern "C" fn keep_continue(_: libc::c_int) {
+        SUSPEND.store(false, SeqCst);
+        CONTINUED.store(true, SeqCst);
     }
 
     #[cfg(test)]
@@ -93,12 +101,13 @@ mod unix {
         unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) >= 0 }
     }
 
-    /// Catches TERM, HUP and TSTP; one ignored at start (`nohup`) stays ignored.
+    /// Catches TERM, HUP, TSTP and CONT; one ignored at start (`nohup`) stays ignored.
     pub fn install(had_controlling_tty: bool) {
         for (signal, handler) in [
             (libc::SIGTERM, keep as extern "C" fn(libc::c_int)),
             (libc::SIGHUP, keep),
             (libc::SIGTSTP, keep_suspend),
+            (libc::SIGCONT, keep_continue),
         ] {
             // SAFETY: zeroed is a valid `sigaction`; the handlers are async-signal-safe.
             unsafe {
@@ -123,10 +132,13 @@ mod unix {
         SUSPEND.swap(false, SeqCst)
     }
 
-    /// Really stop: SIGSTOP cannot be ignored in an orphaned process group.
+    /// Really stop, unless a CONT came already: SIGSTOP cannot be ignored in an orphaned
+    /// process group.
     pub fn stop_self() {
-        // SAFETY: stop our own process.
-        unsafe { libc::raise(libc::SIGSTOP) };
+        if !CONTINUED.load(SeqCst) {
+            // SAFETY: stop our own process.
+            unsafe { libc::raise(libc::SIGSTOP) };
+        }
     }
 
     fn signal_children(signal: i32) {
