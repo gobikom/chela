@@ -1341,14 +1341,17 @@ fn resize_area<B: Backend>(
 ) -> Result<Rect, B::Error> {
     let old_area = terminal.get_frame().area();
     let top = cursor.map_or(size.height, |cursor| {
-        resized_top(
+        // The first frame does not go onto a row that the shell has not finished: a terminal
+        // that wrapped that text would later join it with the frame.
+        let unfinished = old_area.is_empty() && cursor.x != 0;
+        let top = resized_top(
             cursor,
             app.frame_cursor,
             app.frame_prefix.as_deref(),
             size,
             old_area,
-        )
-        .min(size.height)
+        );
+        (top + u16::from(unfinished)).min(size.height)
     });
     let height = size.height.min(VIEWPORT_ROWS);
     let scroll = top.saturating_sub(size.height - height);
@@ -10933,9 +10936,31 @@ mod panel_tests {
             resize_terminal(&mut terminal, &mut app, false).unwrap();
             repaint(&mut terminal, &mut app).unwrap();
             let rows = screen_of(&terminal);
-            let boxes = rows.iter().filter(|row| row.contains("kept draft"));
-            assert_eq!(boxes.count(), 1, "{rows:#?}");
+            for part in ["kept draft", "┌"] {
+                let boxes = rows.iter().filter(|row| row.contains(part));
+                assert_eq!(boxes.count(), 1, "{part} {rows:#?}");
+            }
             assert!(rows[5].starts_with("shell text"), "{rows:#?}");
+        }
+    }
+
+    #[test]
+    fn resize_first_frame_starts_below_unfinished_shell_text() {
+        let _g = events::display_test_lock();
+        for (row, shell_row) in [(6, 6), (29, 19)] {
+            let mut app = app_with(START);
+            app.pending.clear();
+            let mut screen = Probe::new(40, 30, row);
+            screen.grid[usize::from(row)][0] = "shell text".into();
+            screen.at.0 = 10;
+            let viewport = Viewport::Fixed(Rect::ZERO);
+            let mut terminal =
+                Terminal::with_options(screen, TerminalOptions { viewport }).unwrap();
+            resize_terminal(&mut terminal, &mut app, true).unwrap();
+            repaint(&mut terminal, &mut app).unwrap();
+            let rows = screen_of(&terminal);
+            assert!(rows[shell_row].starts_with("shell text"), "{rows:#?}");
+            assert_eq!(terminal.get_frame().area().y, shell_row as u16 + 1);
         }
     }
 
