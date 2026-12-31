@@ -248,6 +248,9 @@ pub struct StartFacts {
     /// chela#609: the names a signed `command` frame may carry. Empty where none is accepted.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<&'static str>,
+    /// Whether the framed session accepts signed `steer` frames. Omitted when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub steer: bool,
 }
 
 /// An instruction layer's load summary, without file paths or contents.
@@ -5188,6 +5191,7 @@ mod subagent_event_tests {
             "bash_override",
             "bash",
             "commands",
+            "steer",
             "facts",
         ] {
             assert!(before.get(key).is_none(), "{key} in {before}");
@@ -5220,6 +5224,7 @@ mod subagent_event_tests {
             bash_override: true,
             bash: Some("unconfined"),
             commands: vec!["status", "bg"],
+            steer: true,
         };
         let after = json_of(&start);
         assert_eq!(
@@ -5238,6 +5243,7 @@ mod subagent_event_tests {
         assert_eq!(after["bash_override"], true);
         assert_eq!(after["bash"], "unconfined");
         assert_eq!(after["commands"], serde_json::json!(["status", "bg"]));
+        assert_eq!(after["steer"], true);
         // chela#465: the preset bash runs under, and whether chela chose it for a chat.
         assert_eq!(after["sandbox"], "workspace-write");
         assert_eq!(after["sandbox_default"], true);

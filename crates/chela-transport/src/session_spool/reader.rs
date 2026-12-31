@@ -284,15 +284,16 @@ pub struct ReaderContext {
     pub interrupt: Arc<dyn InterruptSink>,
     pub demux: Arc<Demux>,
     /// chela#651 P1b: the session started with `--approval-channel`. Without it,
-    /// frames that carry the user's authority are refused `no_human_channel`.
+    /// human-authority frames are refused `no_human_channel` unless explicitly opted in.
     pub human_channel: bool,
     /// Called on verified human input, before it is queued or an answer is delivered.
     pub on_human_input: Option<Box<dyn Fn() + Send>>,
     /// Report ordinary work receipts, in addition to the always-on steer receipts.
     pub input_events: bool,
-    /// The session started with `--allow-set-model`: `set_model`, and no other
-    /// frame, is accepted without the human channel.
+    /// The session started with `--allow-set-model`: accepts `set_model` without the channel.
     pub allow_set_model: bool,
+    /// `--allow-chat-commands`: allow steer and a limited set of commands without the channel.
+    pub allow_chat_commands: bool,
     /// chela#651 P1b: pending approval requests that `approval_answer` frames
     /// are routed to (only reachable with the human channel).
     pub approvals: Arc<super::approvals::Approvals>,
@@ -539,9 +540,7 @@ impl Reader {
                 let _ = self.sender.send(ReaderMessage::End);
                 return false;
             }
-            // chela#651 P1b: frames that carry the user's authority need the
-            // human channel; checked before the phase, so a session without it
-            // never accepts one, whatever this build routes.
+            // Check permission before shape and phase, including for the chat opt-in.
             FrameKind::ApprovalAnswer
             | FrameKind::UserShell
             | FrameKind::ReadFile
@@ -550,7 +549,15 @@ impl Reader {
             | FrameKind::PlanDecision
             | FrameKind::Command
             | FrameKind::Steer
-                if !self.context.human_channel =>
+                if !human_frame_permitted(
+                    context.human_channel,
+                    context.allow_chat_commands,
+                    frame.kind,
+                    frame
+                        .payload
+                        .get("name")
+                        .and_then(serde_json::Value::as_str),
+                ) =>
             {
                 ack(AckStatus::Rejected, Some(RejectReason::NoHumanChannel));
             }
@@ -691,6 +698,29 @@ impl Reader {
 /// Kept in one function so the rule can be changed without touching the routing.
 fn set_model_permitted(human_channel: bool, allow_set_model: bool) -> bool {
     human_channel || allow_set_model
+}
+
+/// chela#761: the channel-less command allowlist, also sent in `process_start.commands`.
+pub const CHAT_COMMAND_NAMES: [&str; 2] = ["compact", "goal"];
+
+/// Whether a human-channel frame is permitted, independently of its shape or phase.
+/// The chat opt-in still needs a valid frame MAC, but does not harden the process.
+#[must_use]
+pub fn human_frame_permitted(
+    human_channel: bool,
+    allow_chat_commands: bool,
+    kind: FrameKind,
+    command: Option<&str>,
+) -> bool {
+    human_channel
+        || allow_chat_commands
+            && match kind {
+                FrameKind::Steer => true,
+                FrameKind::Command => {
+                    command.is_some_and(|name| CHAT_COMMAND_NAMES.contains(&name))
+                }
+                _ => false,
+            }
 }
 
 /// chela#51: a `set_model` name is 1 to 128 bytes, has no control character
@@ -938,6 +968,7 @@ mod tests {
                 on_human_input: None,
                 input_events: false,
                 allow_set_model: false,
+                allow_chat_commands: false,
                 approvals: Arc::new(super::super::approvals::Approvals::default()),
                 plans: Arc::new(super::super::plans::Plans::new(
                     super::super::plans::PlanSink::new(
@@ -1621,6 +1652,90 @@ mod tests {
         signed(serde_json::json!(
             {"type": "command", "id": id, "epoch": 0, "n": n, "name": name, "args": args}
         ))
+    }
+
+    #[test]
+    fn allow_chat_commands_opens_only_the_named_commands_and_steer() {
+        use serde_json::json;
+        use RejectReason::{Malformed, NoHumanChannel, NotPermitted};
+
+        for (chat, model) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut f = fixture_with(false);
+            f.reader.context.allow_chat_commands = chat;
+            f.reader.context.allow_set_model = model;
+            let mut n = 0;
+            let mut check = |mut frame: serde_json::Value, reason: Option<RejectReason>| {
+                n += 1;
+                let id = format!("f{n}");
+                frame["id"] = json!(id);
+                frame["epoch"] = json!(0);
+                frame["n"] = json!(n);
+                assert!(f.reader.handle(signed(frame)));
+                let status = if reason.is_some() {
+                    AckStatus::Rejected
+                } else {
+                    AckStatus::Accepted
+                };
+                assert_eq!(acks(&f).last(), Some(&(id, status, reason)));
+            };
+            for name in COMMAND_NAMES
+                .into_iter()
+                .chain(["COMPACT", "goal ", "unknown"])
+            {
+                check(
+                    json!({"type": "command", "name": name, "args": ""}),
+                    (!(chat && matches!(name, "compact" | "goal"))).then_some(NoHumanChannel),
+                );
+            }
+            for frame in [
+                json!({"type": "command", "args": ""}),
+                json!({"type": "command", "name": 1, "args": ""}),
+                json!({"type": "prompt", "text": "hi", "attachments": ["a"]}),
+            ] {
+                check(frame, Some(NoHumanChannel));
+            }
+            for kind in [
+                "approval_answer",
+                "user_shell",
+                "read_file",
+                "share",
+                "external_edit",
+                "plan_decision",
+            ] {
+                check(json!({"type": kind}), Some(NoHumanChannel));
+            }
+            check(
+                json!({"type": "command", "name": "compact", "args": 1}),
+                Some(if chat { Malformed } else { NoHumanChannel }),
+            );
+            check(
+                json!({"type": "steer", "text": "hi", "attachments": []}),
+                Some(if chat { Malformed } else { NoHumanChannel }),
+            );
+            check(
+                json!({"type": "steer", "text": "hi"}),
+                (!chat).then_some(NoHumanChannel),
+            );
+            check(
+                json!({"type": "set_model", "model": "claude-sonnet-5"}),
+                (!model).then_some(NotPermitted),
+            );
+
+            let queued: Vec<_> = f
+                .demux
+                .close_and_drain()
+                .iter()
+                .map(|frame| frame.kind)
+                .collect();
+            let mut expected = Vec::new();
+            if chat {
+                expected.extend([FrameKind::Command, FrameKind::Command, FrameKind::Prompt]);
+            }
+            if model {
+                expected.push(FrameKind::SetModel);
+            }
+            assert_eq!(queued, expected);
+        }
     }
 
     /// chela#609: while a turn runs a `command` is acked at once and only queued, in arrival

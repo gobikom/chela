@@ -729,7 +729,9 @@ resume(session_id) -> session                           # reattach from SQLite s
     `off` for a failed preset or a policy refusal, and otherwise reports OS confinement;
     a hook, a tier or an approval prompt can still
     refuse or ask. `commands` (chela#609, omitted when empty) lists the names a `command` frame
-    may carry in this session; only a framed session with `--approval-channel` sends it.
+    may carry in this session. Without the channel, `--allow-chat-commands` lists only
+    `compact` and `goal`. `steer: true` is present when the framed session accepts signed
+    steers (with `--approval-channel` or `--allow-chat-commands`), and omitted otherwise.
     `bash_override: true` (omitted when false) says a policy override, the
     committed file or `CHELA_POLICY_OVERRIDE`, names the rule that turns commands off when
     credentials are available and no sandbox is active (without credentials there is no such
@@ -1032,8 +1034,10 @@ resume(session_id) -> session                           # reattach from SQLite s
     frame, with `reason` one of `malformed`, `replay`, `duplicate`, `stale_attach`,
     `queue_full`, `not_delivered`, `no_turn_running`, `unsupported_in_this_phase`,
     `no_human_channel` (P1b: `user_shell`, `plan_decision` and `approval_answer`, and with P1c
-    `read_file`, `share` and `external_edit`, `command` and `steer` (chela#609), carry the user's authority and are refused unless the kernel started with `--approval-channel`,
-    which requires framed input and a protected kernel process, or refuses to start: on Linux it
+    `read_file`, `share` and `external_edit`, `command` and `steer` (chela#609), carry the user's
+    authority and are refused without `--approval-channel`, except for the limited
+    `--allow-chat-commands` opt-in below. The approval channel requires framed input and a
+    protected kernel process, or refuses to start: on Linux it
     makes the kernel non-dumpable and needs `kernel.yama.ptrace_scope` ≥ 1; on macOS (chela#609)
     the running chela must be signed with hardened runtime and no entitlements, with a valid,
     never-debugged signature (`csops` on itself, before any thread, child or key) on a machine
@@ -1263,12 +1267,15 @@ resume(session_id) -> session                           # reattach from SQLite s
     naming each path edited since the last one. The result is `read_file_result {id, path, content,
     size}` or `{id, path, refused: <rule>}` with the reason on `policy_block`;
     **model switch** (chela#51, `--approval-channel` or `--allow-set-model` only, refused `not_permitted` otherwise): `set_model {model}` is a work frame, acked at once and run at the next turn boundary in arrival order with prompts, so a prompt sent before it runs on the old model and one sent after it on the new one; send `interrupt` first to switch now. `model` is 1 to 128 bytes, no control character, not starting with `-` (else `malformed`); a registry alias resolves as `/model` resolves it. The history is kept, and an `agent/` or `chela/` model not already in the chain is not built at runtime. Exactly one `model_switch_result {id, code, ...}` answers each accepted frame; on a success the audit `model_switch {from, to}` event comes just before it. `code` is `switched` (with `from`, `to`, `provider`, `provider_changed`, `in_chain`, `auth`: `ok|expired|unknown`; `in_chain: false` means the name was accepted as given and its spelling and sign-in are verified on the first turn, whose failure is that turn's normal error and is not undone), `already_active` (`from == to`), `invalid_model`, `restart_required`, `sign_in_required` (a stored login is expired, checked before any build) or `build_failed`. A failure changes nothing, carries the target's `provider` label and no model name or free text (detail goes to stderr, redacted). Only an explicit frame switches the model. A client of an older chela gets the frame refused `malformed`, so gate on that ack.
-    **typed command** (chela#609, `--approval-channel` only, refused `no_human_channel` otherwise,
-    with `--allow-set-model` too): `command {name, args}` is a work frame, acked at once and run
-    between turns in arrival order with prompts, as the plain REPL runs a typed line. `name` is
-    one of `process_start.commands` (`status`, `bg`, `skills`, `model`, `tasks`, `orchestrate`,
-    `goal`, `compact`, `retry`, plus `proactive` with `--proactive` and `proposals` with
-    `--unattended`) and `args` a string of at most 4096 bytes in one line (no line
+    **typed command** (chela#609): `command {name, args}` is a work frame, acked at once and run
+    between turns in arrival order with prompts. Without `--approval-channel`, only the exact
+    names `compact` and `goal` are admitted, and only with `--allow-chat-commands`. All other
+    names (including a missing or non-string name) are refused `no_human_channel` before
+    shape checks. `--allow-set-model` does not admit commands. With the channel, `name` is
+    normally one of `process_start.commands` (`status`, `bg`, `skills`, `model`, `tasks`,
+    `orchestrate`, `goal`, `compact`, `retry`, `changes`, `diff`, `undo`, `redo`, plus `proactive`
+    with `--proactive` and `proposals` with `--unattended`). For any admitted frame, `args` is
+    a string of at most 4096 bytes in one line (no line
     break and no control character but a tab); for `model` it is empty or `--list` (a name goes through `set_model`), for `retry` empty. Unknown names or invalid
     `args` are `malformed`. A framed `proactive` or `proposals` command without its flag gets
     `command_reply` with code `unavailable`; other extra keys are ignored. Both loops call the same functions, so the refusals are the same
@@ -1324,7 +1331,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     Dropped queued work gets `input_ack` with `not_delivered`, not an `input_taken`.
     Without either opt-in, ordinary work has no queue receipts and
     `process_start.input_events` is absent. The environment flag is not passed to children.
-    **steer** (chela#609, `--approval-channel` only, refused `no_human_channel` otherwise):
+    **steer** (chela#609, `--approval-channel` or `--allow-chat-commands`, refused
+    `no_human_channel` otherwise): `process_start.steer: true` advertises support.
     The reader decides and acks under the same lock that ends the turn. A running turn reads the
     text at its next step; otherwise (idle, `compact`, or past 64 steers in one turn) it is queued
     as a prompt, or refused `queue_full` if the work queue is full. An accepted steer always
@@ -1341,7 +1349,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     `skill`, `attachments`, or `steer_ids` key are `malformed`. A steer never answers an approval
     or runs as a slash command.
     **`--allow-set-model`** (framed interactive input only, else a usage error): accepts
-    `set_model` without the approval channel, and no other frame that needs the channel. It
+    `set_model` without the approval channel and only adds permission for that frame. It
     changes no policy, sandbox or approval tier and is not passed to sub-agents. The frame MAC
     is then the only check. The key is held by the client that sent `auth_init` and by the
     kernel's memory, and unlike `--approval-channel` the flag does not harden the kernel or
@@ -1357,6 +1365,14 @@ resume(session_id) -> session                           # reattach from SQLite s
     new key for every session: with a reused key, another session's signed `set_model` can be
     replayed. `chela doctor --json` reports `allow_set_model`; a chela without that key refuses
     the flag as an unknown argument.
+    **`--allow-chat-commands`** (chela#761, framed interactive input only): without the approval
+    channel, admits signed `steer` and the `compact` and `goal` commands, and nothing else.
+    The client can already send a signed `prompt`; these frames do not grant new tool, file,
+    or approval authority. The process is not hardened, so the frame MAC is the only
+    authenticity check. Use a fresh key per session. The flag does not enable attachments,
+    proactive mode, or ordinary input receipts, does not change policy or sandbox, and is not
+    passed to sub-agents. It is independent of `--allow-set-model` and adds nothing with the
+    channel. `chela doctor --json` reports support as `allow_chat_commands`.
     **prompt skill** (chela#65 item 6, no channel needed): `prompt {text, skill?}`, where `skill` is a name from `process_start.skills[].name` (`[a-z0-9][a-z0-9:_-]{0,63}`; any other shape or a non-string is acked `rejected`/`malformed`) and `text` is then the skill's `$ARGUMENTS` and may be empty or absent. Without `skill` the frame is unchanged and `text` must be non-blank. The ack is `accepted`; at the turn boundary the name is looked up in the filesystem skills (the same set as the REPL `/name`; built-in skills are not resolved). A known skill emits `skill_loaded {name}` (the validated name only, never the skill text), then runs the turn with the skill as system context for that turn alone (the next prompt has none). An unknown name gives one non-fatal `error {code: unknown_skill}` and an unreadable file `error {code: skill_unreadable}`; both run no turn, emit no `skill_loaded` or `turn_start`, and the next prompt works. The skill body appears in no event;
     **prompt attachments** (chela#1330, `--approval-channel` only, as `read_file`: a prompt that carries an `attachments` member of any shape is acked `rejected`/`no_human_channel` without the channel, and a prompt without the member is unchanged): `prompt {text, attachments?}`, where
     `attachments` is 1 to 10 distinct non-blank strings of at most 4096 bytes without NUL, each a

@@ -1710,6 +1710,7 @@ mod doctor {
         assert_eq!(report["ready"], false, "{report}");
         assert!(report["version"].is_string(), "{report}");
         assert_eq!(report["allow_set_model"], cfg!(unix), "{report}");
+        assert_eq!(report["allow_chat_commands"], cfg!(unix), "{report}");
         assert_eq!(report["orchestrate_no_commands"], true, "{report}");
         assert_eq!(report["orchestrate_sandbox"], true, "{report}");
         assert_eq!(report["approval_chat_default_sandbox"], true, "{report}");

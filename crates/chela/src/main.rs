@@ -249,6 +249,10 @@ OPTIONS:
                           servers, unconfined commands, not --sandbox ones) can forge a
                           switch, which changes spend and can send the conversation to
                           another provider. Use a new key for every session.
+        --allow-chat-commands  With --interactive --input-format stream-json: accept
+                          signed steer and the compact and goal command frames
+                          without --approval-channel. Does not harden chela or
+                          change permissions for other frames or tools.
         --proactive           Let timers and background work wake an interactive chat with a goal.
                           Framed input needs --approval-channel; session dirs, detach and attach
                           are not supported. Use /proactive to check or change wake settings.
@@ -1132,6 +1136,8 @@ struct CommonOptions {
     approval_channel: bool,
     /// `--allow-set-model`: accept signed `set_model` frames without the channel.
     allow_set_model: bool,
+    /// `--allow-chat-commands`: accept signed steer, compact and goal without the channel.
+    allow_chat_commands: bool,
     /// chela#609: `--approval-commands auto` — no default `require_approval` for command tools.
     approval_commands_auto: bool,
     /// chela#1011 UX5b: append the intent-line nudge to the system prompt. Set only for
@@ -1522,6 +1528,7 @@ impl Cli {
         let mut detach = false;
         let mut approval_channel = false;
         let mut allow_set_model = false;
+        let mut allow_chat_commands = false;
         let mut approval_commands = None;
         let mut approval_parent_tools: Option<std::collections::BTreeSet<String>> = None;
         let mut hooks_fingerprint: Option<String> = None;
@@ -1808,6 +1815,10 @@ impl Cli {
                     approval_channel = true;
                     index += 1;
                 }
+                "--allow-chat-commands" => {
+                    allow_chat_commands = true;
+                    index += 1;
+                }
                 "--allow-set-model" => {
                     allow_set_model = true;
                     index += 1;
@@ -1933,6 +1944,12 @@ impl Cli {
         }
         if proactive && (session_dir.is_some() || detach || attach_dir.is_some()) {
             return Err("--proactive cannot use --session-dir, --detach or --attach".into());
+        }
+        // Check before the one-shot proactive early return can drop the flag.
+        if allow_chat_commands && !(interactive && input_format.is_some() && !sessions) {
+            return Err(
+                "--allow-chat-commands needs --interactive --input-format stream-json".into(),
+            );
         }
         let one_shot_proactive = proactive && !interactive;
         if wall.is_some() && !one_shot_proactive {
@@ -2425,6 +2442,7 @@ impl Cli {
                 detach,
                 approval_channel,
                 allow_set_model,
+                allow_chat_commands,
                 approval_commands_auto: approval_commands == Some(true),
                 approval_parent_tools: approval_parent_tools.clone(),
                 hooks_fingerprint: hooks_fingerprint.clone(),
@@ -3052,6 +3070,7 @@ fn run_doctor(json: bool) -> i32 {
             "ready": ready,
             "approval_channel": {"available": refused.is_none(), "reason": refused},
             "allow_set_model": cfg!(unix),
+            "allow_chat_commands": cfg!(unix),
             "orchestrate_no_commands": true,
             "orchestrate_sandbox": true,
             "approval_chat_default_sandbox": true,
@@ -7826,6 +7845,7 @@ fn build_runtime_with_emitter(
             }
         }),
         commands: Vec::new(),
+        steer: false,
     };
     // A duplicate can be present without contributing any text of its own.
     let instructions = if layers
@@ -9037,7 +9057,7 @@ fn instruction_scope(hermetic: bool, no_user: bool) -> chela_kernel::Instruction
 /// `chela -p` with no flags (no parsing, no registry lookup).
 #[rustfmt::skip] // one line: chela crate LOC budget
 fn supervisor_default_options() -> CommonOptions {
-    CommonOptions { model: None, model_registry_path: None, registry: None, cwd: None, policy: None, auth: None, output_format: OutputFormat::Text, verbose: false, trusted_paths: Vec::new(), sandbox_preset: None, sandbox_gh: SandboxGh::default(), sandbox_tmux: SandboxTmux::default(), fallback_models: Vec::new(), resume: false, continue_session: false, continue_id: None, sessions: false, persist: false, profile: None, mcp_allowlist: None, recall_server: None, tools: None, system_prompt_file: None, hermetic: None, no_user_instructions: false, input_format: None, session_dir: None, detach: false, approval_channel: false, allow_set_model: false, approval_commands_auto: false, intent_nudge: false, approval_parent_tools: None, hooks_fingerprint: None, proactive: false, proactive_limits: chela_tools::budget::Limits::default(), proactive_raise_limits: false, unattended_idle_min: None, include_partial_messages: false, include_tool_progress: false, sandbox_default: Default::default() }
+    CommonOptions { model: None, model_registry_path: None, registry: None, cwd: None, policy: None, auth: None, output_format: OutputFormat::Text, verbose: false, trusted_paths: Vec::new(), sandbox_preset: None, sandbox_gh: SandboxGh::default(), sandbox_tmux: SandboxTmux::default(), fallback_models: Vec::new(), resume: false, continue_session: false, continue_id: None, sessions: false, persist: false, profile: None, mcp_allowlist: None, recall_server: None, tools: None, system_prompt_file: None, hermetic: None, no_user_instructions: false, input_format: None, session_dir: None, detach: false, approval_channel: false, allow_set_model: false, allow_chat_commands: false, approval_commands_auto: false, intent_nudge: false, approval_parent_tools: None, hooks_fingerprint: None, proactive: false, proactive_limits: chela_tools::budget::Limits::default(), proactive_raise_limits: false, unattended_idle_min: None, include_partial_messages: false, include_tool_progress: false, sandbox_default: Default::default() }
 }
 
 /// chela#1202: the one-shot → common options conversion, its own function so a test can pin that
@@ -9079,6 +9099,7 @@ fn one_shot_common(
         detach: false,
         approval_channel: false,
         allow_set_model: false,
+        allow_chat_commands: false,
         approval_commands_auto: false,
         intent_nudge: false,
         approval_parent_tools: options.approval_parent_tools,
@@ -20102,6 +20123,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn allow_chat_commands_requires_framed_interactive_input() {
+        let flag = ["--allow-chat-commands"];
+        let framed = ["--interactive", "--input-format", "stream-json"];
+        for argv in [
+            &[][..],
+            &["--interactive"],
+            &["-p", "x"],
+            &["--attach", "/tmp/x"],
+            &["--input-format", "stream-json"],
+            &["--sessions", "--input-format", "stream-json"],
+            &["-p", "x", "--proactive", "--proactive-max-wall", "5m"],
+        ] {
+            let argv = [argv, &flag].concat();
+            assert!(
+                matches!(Cli::parse(&args(&argv)), Err(m) if m == "--allow-chat-commands needs --interactive --input-format stream-json"),
+                "{argv:?}"
+            );
+        }
+        for policy in ["allow-all", "headless"] {
+            for sandbox in ["read-only", "workspace-write", "danger-full-access"] {
+                for channel in [&[][..], &["--approval-channel"]] {
+                    let argv = [
+                        &framed[..],
+                        &flag,
+                        &["--policy", policy, "--sandbox", sandbox],
+                        &["--allow-set-model", "--continue", "abc"],
+                        channel,
+                    ]
+                    .concat();
+                    let Ok(Cli::Interactive(options)) = Cli::parse(&args(&argv)) else {
+                        panic!("framed session must parse: {argv:?}");
+                    };
+                    assert!(options.allow_chat_commands && options.allow_set_model);
+                    assert_eq!(options.approval_channel, !channel.is_empty());
+                    assert_eq!(options.continue_id.as_deref(), Some("abc"));
+                    assert!(!options.proactive);
+                }
+            }
+        }
+        for other in ["--proactive", "--orchestrate", "--supervise"] {
+            let argv = [&framed[..], &flag, &[other]].concat();
+            assert!(Cli::parse(&args(&argv)).is_err(), "{argv:?}");
+        }
+    }
+
     /// chela#609: `--approval-commands` means something only on a channel session, so
     /// every other mode refuses it instead of dropping it.
     #[test]
@@ -22714,6 +22781,7 @@ truncated-stream gap"
                 detach: false,
                 approval_channel: false,
                 allow_set_model: false,
+                allow_chat_commands: false,
                 approval_commands_auto: false,
                 intent_nudge: false,
                 approval_parent_tools: None,
@@ -22767,6 +22835,7 @@ truncated-stream gap"
                 detach: false,
                 approval_channel: false,
                 allow_set_model: false,
+                allow_chat_commands: false,
                 approval_commands_auto: false,
                 intent_nudge: false,
                 approval_parent_tools: None,
@@ -22833,6 +22902,7 @@ truncated-stream gap"
                 detach: false,
                 approval_channel: false,
                 allow_set_model: false,
+                allow_chat_commands: false,
                 approval_commands_auto: false,
                 intent_nudge: false,
                 approval_parent_tools: None,
@@ -25771,6 +25841,7 @@ truncated-stream gap"
                 detach: false,
                 approval_channel: false,
                 allow_set_model: false,
+                allow_chat_commands: false,
                 approval_commands_auto: false,
                 intent_nudge: false,
                 approval_parent_tools: None,
@@ -28844,6 +28915,10 @@ mod t1202_tests {
         assert!(common.no_user_instructions);
         assert_eq!(common.approval_parent_tools, Some(set(&["bash"])));
         assert!(!common.approval_channel, "a child is never itself attended");
+        assert!(
+            !common.allow_chat_commands,
+            "a child does not take chat frames"
+        );
     }
 
     #[test]

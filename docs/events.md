@@ -18,8 +18,8 @@ a failure to reach stdout is treated as a delivery failure.
 
 The first event of a run, `process_start`, describes the session: model, provider, version,
 the skills and agent definitions it found (`skills[].description`, and `agents: [{name,
-description, source}]` with `source` one of `project`, `user`, `built-in`), and three facts
-about how commands are treated:
+description, source}]` with `source` one of `project`, `user`, `built-in`), and facts
+about command tools and framed chat input:
 
 - `bash` (chela#510): `off`, `confined` or `unconfined`: whether commands (`bash`) can run in
   this session and whether they run confined, as the policy this run resolved decides it, so a
@@ -48,7 +48,10 @@ about how commands are treated:
   `changes`, `diff`, `undo`, `redo`).
   Proactive approval sessions also list `proactive`, and unattended ones list `proposals`.
   A frame for either command when its flag is off gets `command_reply` with code
-  `unavailable`. `commands` is left out without `--approval-channel`.
+  `unavailable`. With `--allow-chat-commands` and no `--approval-channel`, `commands` is
+  exactly `["compact", "goal"]`. Without either flag, it is left out.
+- `steer: true` (chela#761): the framed session accepts signed `steer` frames, with
+  `--approval-channel` or `--allow-chat-commands`. Otherwise it is left out.
 
 An `/undo` or `/redo` emits one `turn_files` event with `turn` (the selected turn number,
 or `null` if none could be selected), `action` (`undo` or `redo`), and `files` (a list of

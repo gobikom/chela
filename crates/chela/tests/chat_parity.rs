@@ -584,6 +584,7 @@ fn background(kind: Loop, after_turn: bool, proactive: bool) -> Seen {
 fn framed_proactive_commands_follow_the_start_flags() {
     for (flags, proactive, proposals) in [
         (&[][..], false, false),
+        (&["--allow-chat-commands"][..], false, false),
         (&["--proactive"][..], true, false),
         (&["--proactive", "--unattended"][..], true, true),
     ] {
@@ -600,11 +601,17 @@ fn framed_proactive_commands_follow_the_start_flags() {
         let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, flags);
         chat.wait_event("process_start", "");
         let start = chat.events().remove(0);
+        assert_eq!(start["steer"], true);
+        let commands: Vec<_> = chela_transport::session_spool::reader::COMMAND_NAMES
+            .into_iter()
+            .filter(|name| match *name {
+                "proactive" => proactive,
+                "proposals" => proposals,
+                _ => true,
+            })
+            .collect();
+        assert_eq!(start["commands"], json!(commands));
         for (name, enabled) in [("proactive", proactive), ("proposals", proposals)] {
-            assert_eq!(
-                start["commands"].as_array().unwrap().contains(&json!(name)),
-                enabled
-            );
             let id = chat.frame(command_frame(name, "status"));
             assert_eq!(chat.wait_ack(&id)["status"], "accepted");
             chat.wait_evidence(Evidence::Reply(
@@ -1518,6 +1525,7 @@ fn a_command_needs_the_human_channel() {
         let mut chat = Chat::start_as(Loop::Framed, &sandbox, &mock, args);
         chat.wait_event("process_start", "");
         assert!(!chat.has(Evidence::Event("process_start", "\"commands\"")));
+        assert!(!chat.has(Evidence::Event("process_start", "\"steer\"")));
         for name in chela_transport::session_spool::reader::COMMAND_NAMES {
             let id = chat.frame(command_frame(name, ""));
             assert_eq!(chat.wait_ack(&id)["reason"], "no_human_channel", "{name}");
@@ -1525,6 +1533,57 @@ fn a_command_needs_the_human_channel() {
         assert!(!chat.has(REPLY));
         chat.finish();
     }
+}
+
+/// Without the channel, the two chat commands retain their coded replies and no other
+/// command is advertised or admitted. The input-events marker still needs the channel.
+#[test]
+fn allow_chat_commands_advertises_and_runs_only_compact_and_goal() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, _| Reply::text("ok"));
+    let mut chat = Chat::start_with_env(
+        Loop::Framed,
+        &sandbox,
+        &mock,
+        &["--allow-chat-commands", "--policy", "allow-all"],
+        Some("1"),
+        None,
+    );
+    chat.wait_event("process_start", "");
+    let start = chat.events().remove(0);
+    assert_eq!(start["type"], "process_start");
+    assert_eq!(start["commands"], json!(["compact", "goal"]));
+    assert_eq!(start["steer"], true);
+    assert!(start.get("input_events").is_none(), "{start}");
+
+    let id = chat.frame(command_frame("compact", ""));
+    assert_eq!(chat.wait_ack(&id)["status"], "accepted");
+    chat.wait_evidence(Evidence::Reply("compact", "nothing to compact yet"));
+    assert_eq!(codes(&chat, "compact"), ["nothing_to_compact"]);
+    for (n, (args, line)) in [
+        ("ship the change", "goal set"),
+        ("", "goal: ship the change"),
+        ("clear", "goal cleared"),
+        ("", "goal: none set"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = chat.frame(command_frame("goal", args));
+        assert_eq!(chat.wait_ack(&id)["status"], "accepted");
+        chat.wait_evidence(Evidence::Reply("goal", line));
+        assert_eq!(codes(&chat, "goal"), vec!["ok"; n + 1]);
+    }
+    for name in ["status", "undo"] {
+        let id = chat.frame(command_frame(name, ""));
+        let ack = chat.wait_ack(&id);
+        assert_eq!(ack["status"], "rejected", "{ack}");
+        assert_eq!(ack["reason"], "no_human_channel", "{ack}");
+    }
+    assert!(mock.bodies().is_empty());
+    assert!(!chat.has(Evidence::Event("input_received", "")));
+    assert!(!chat.has(Evidence::Event("input_taken", "")));
+    chat.finish();
 }
 
 /// `/tasks` and `/orchestrate` stay off in a session with CLI restrictions and say so; a reply

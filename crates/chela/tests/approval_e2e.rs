@@ -3985,6 +3985,17 @@ fn allow_set_model_keeps_the_other_human_frames_refused_in_a_session_dir() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+// Opening the write end returns once the command has opened the read end.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wait_for_fifo_reader(hold: PathBuf) -> std::fs::File {
+    let (opened, running) = mpsc::channel();
+    std::thread::spawn(move || opened.send(std::fs::OpenOptions::new().write(true).open(hold)));
+    running
+        .recv_timeout(EVENT_WAIT)
+        .expect("the turn's command never ran")
+        .expect("open the FIFO")
+}
+
 /// Without the channel too, a `set_model` sent while a turn runs waits for that turn to
 /// end, and the prompt queued behind it runs on the new model. The turn is held by a
 /// command reading a FIFO: it runs until the test closes the write end.
@@ -4001,14 +4012,7 @@ fn allow_set_model_queued_during_a_running_turn_applies_between_turns() {
         &["--policy", "allow-all"],
     );
     session.send(json!({"type": "prompt", "id": "p1", "text": "run it"}));
-    // Opening the write end returns once the command has opened the read end.
-    let (opened, running) = mpsc::channel();
-    let hold = session.root.join("hold");
-    std::thread::spawn(move || opened.send(std::fs::OpenOptions::new().write(true).open(hold)));
-    let release = running
-        .recv_timeout(EVENT_WAIT)
-        .expect("the turn's command never ran")
-        .expect("open the FIFO");
+    let release = wait_for_fifo_reader(session.root.join("hold"));
     set_model(&mut session, "s1", "claude-sonnet-5");
     session.send(json!({"type": "prompt", "id": "p2", "text": "after the switch"}));
     assert_eq!(session.ack("s1")["status"], "accepted");
@@ -4039,7 +4043,18 @@ fn allow_set_model_queued_during_a_running_turn_applies_between_turns() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn allow_set_model_leaves_sub_agents_their_commands() {
-    let ws = ws_of("asm-sub");
+    assert_sub_agents_keep_commands("asm-sub", "--allow-set-model");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn allow_chat_commands_leaves_sub_agents_their_commands() {
+    assert_sub_agents_keep_commands("chat-sub", "--allow-chat-commands");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_sub_agents_keep_commands(tag: &str, flag: &str) {
+    let ws = ws_of(tag);
     let spawn = tool_call_sse(
         "agent",
         &json!({"subagent_type": "rev", "description": "run", "prompt": "run it"}),
@@ -4048,8 +4063,8 @@ fn allow_set_model_leaves_sub_agents_their_commands() {
         "\u{1f}{spawn}\u{1f}{}",
         bash_call_sse("echo ran >> ran.log")
     );
-    let mut session = allow_set_model_session(
-        "asm-sub",
+    let mut session = Session::start_full(
+        tag,
         move |root| {
             for base in [root.to_path_buf(), root.join("ws")] {
                 let agents = base.join(".claude/agents");
@@ -4062,7 +4077,10 @@ fn allow_set_model_leaves_sub_agents_their_commands() {
             }
             first.clone()
         },
-        &["--policy", "allow-all", "--cwd", &ws],
+        false,
+        &[],
+        &[flag, "--policy", "allow-all", "--cwd", &ws],
+        "{}",
     );
     session.send(json!({"type": "prompt", "id": "p1", "text": "delegate"}));
     session.wait_for("turn_end", |e| e["type"] == "turn_end");
@@ -4071,6 +4089,60 @@ fn allow_set_model_leaves_sub_agents_their_commands() {
         Path::new(&ws).join("ran.log").exists(),
         "the child did not run bash: {events:#?}"
     );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// ---- `--allow-chat-commands` without the approval channel --------------------------
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn allow_chat_commands_steers_during_a_tool_and_prompts_when_idle() {
+    let mut session = Session::start_full(
+        "chat-steer",
+        |root| {
+            let made = Command::new("mkfifo").arg(root.join("hold")).status();
+            assert!(made.expect("mkfifo").success());
+            bash_call_sse("cat hold")
+        },
+        false,
+        &[],
+        &["--allow-chat-commands", "--policy", "allow-all"],
+        "{}",
+    );
+    session.send(json!({"type": "prompt", "id": "p1", "text": "run the tool"}));
+    let release = wait_for_fifo_reader(session.root.join("hold"));
+    session.send(json!({"type": "steer", "id": "s1", "text": "go left instead"}));
+    assert_eq!(session.ack("s1")["status"], "accepted");
+    let receipt = session.wait_for("running steer receipt", |e| e["type"] == "input_received");
+    assert_eq!(receipt["disposition"], "steer");
+    drop(release);
+    session.wait_for("turn_end 1", |e| e["type"] == "turn_end");
+
+    session.send(json!({"type": "steer", "id": "s2", "text": "an idle prompt"}));
+    assert_eq!(session.ack("s2")["status"], "accepted");
+    let receipt = session.wait_for("idle steer receipt", |e| e["type"] == "input_received");
+    assert_eq!(receipt["disposition"], "steer_as_prompt");
+    session.wait_for("turn_end 2", |e| e["type"] == "turn_end");
+    {
+        let bodies = session.bodies.lock().expect("bodies");
+        assert_eq!(bodies.len(), 3, "{bodies:#?}");
+        assert!(
+            bodies[1].contains("[The user is steering this turn]\\ngo left instead"),
+            "{}",
+            bodies[1]
+        );
+        let request: Value = serde_json::from_str(&bodies[2]).expect("request");
+        let last = request["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert!(last.to_string().contains("an idle prompt"), "{last}");
+        assert!(
+            !last
+                .to_string()
+                .contains("[The user is steering this turn]"),
+            "{last}"
+        );
+    }
+    let (_, _, root) = session.finish();
     let _ = std::fs::remove_dir_all(root);
 }
 
