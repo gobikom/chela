@@ -1220,7 +1220,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     the result and the end of the turn as well as progress, so it must keep reading.
     For direct calls, clients should still ignore a late chunk for an id that already has
     a `tool_result`. When present, `tool_result` stays the authoritative output: registered
-    secret values are masked on the complete text before the long-result cut, the size is
+    secret values are masked, as they are and as JSON writes them (`\"`, `\\`, `\n`), on the complete
+    text before the long-result cut, the size is
     checked again after masking, and the cut never lands inside a `[REDACTED:…]` marker
     (text with no registered value and no such marker is byte-for-byte the old cut). That is the text the tool
     returned: `read_files` masks before its own 24,000-byte cap too, while the other

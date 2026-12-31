@@ -17745,6 +17745,41 @@ mod mask_before_cut_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A long value that shrinks to its marker lets more text in: a later value with
+    /// characters JSON escapes is masked there too, in one result and in a later file.
+    #[test]
+    fn a_value_json_escapes_is_masked_after_a_long_one_shrinks() {
+        let long = "K".repeat(20_000);
+        for value in [
+            "Qa7\"SyNtHeTiCbLuE",
+            "Qa7\nSyNtHeTiCbLuE",
+            "Qa7\\SyNtHeTiCbLuE",
+        ] {
+            let r = SecretRedactor::new(
+                &[("LONG".into(), long.clone()), ("ESC".into(), value.into())].into(),
+            );
+            let stdout = format!("{long}{value}{}", "z".repeat(100));
+            let text = serde_json::to_string_pretty(&json!({ "stdout": stdout })).expect("json");
+            for budget in [100, 230, 500, 4000] {
+                let out = redact_and_truncate(Some(&r), text.clone(), budget).text;
+                assert_eq!(windows("SyNtHeTiCbLuE", &out), 0, "budget {budget}: {out}");
+            }
+            let dir = std::env::temp_dir().join(format!("chela-601-esc-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("dir");
+            let (one, two) = (dir.join("one.txt"), dir.join("two.txt"));
+            std::fs::write(&one, format!("{}{long}", "a".repeat(10_000))).expect("write");
+            std::fs::write(&two, format!("before {value} after")).expect("write");
+            let ctx = ConfinementContext::with_trusted(vec![dir.clone()]).expect("ctx");
+            let input = json!({ "files": [{ "path": one }, { "path": two }] });
+            let input = serde_json::from_value(input).expect("input");
+            let out = read_files::run_read_files(input, &ctx, Some(&r), None).expect("read");
+            let out = redact_and_truncate(Some(&r), out, 60_000).text;
+            assert!(out.contains("before [REDACTED:ESC] after"), "{value:?}");
+            assert_eq!(windows("SyNtHeTiCbLuE", &out), 0, "{value:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// Seeded old-vs-new comparison over 20,000 texts: ordinary texts byte-identical,
     /// no secret window the old path masked becomes readable, no marker cut open.
     #[test]

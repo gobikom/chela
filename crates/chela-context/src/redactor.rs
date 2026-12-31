@@ -837,6 +837,13 @@ impl SecretRedactor {
             .filter(|(_, v)| !v.is_empty())
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        // chela#601: a tool result is JSON text, where such a value stands as JSON writes it.
+        let written = entries.iter().filter_map(|(k, v)| {
+            let json = serde_json::to_string(v).ok()?;
+            let inner = &json[1..json.len() - 1];
+            (inner != v).then(|| (k.clone(), inner.to_string()))
+        });
+        entries.extend(written.collect::<Vec<_>>());
         entries.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
         Self {
             entries: Arc::new(entries),
@@ -2146,6 +2153,28 @@ mod tests {
         serde_json::from_str::<serde_json::Value>(&s).expect("valid JSON after redaction");
     }
 
+    /// chela#601: a value with characters JSON escapes is masked in JSON text too, and the
+    /// text stays valid JSON; a value without them adds no second spelling.
+    #[test]
+    fn a_value_json_escapes_is_masked_in_json_text() {
+        for value in [
+            "qu\"ote-value",
+            "back\\slash-value",
+            "line\nbreak-value",
+            "ta\tb-\u{1}",
+        ] {
+            let r = SecretRedactor::new(&secrets(&[("V", value)]));
+            let text = serde_json::json!({"out": format!("pre {value} post")}).to_string();
+            assert_eq!(r.redact(&text), r#"{"out":"pre [REDACTED:V] post"}"#);
+            assert_eq!(
+                r.redact(&format!("pre {value} post")),
+                "pre [REDACTED:V] post"
+            );
+        }
+        let plain = SecretRedactor::new(&secrets(&[("V", "plain-value-\u{e01}")]));
+        assert_eq!(plain.entries.len(), 1);
+    }
+
     #[test]
     fn secret_containing_backslash_preserves_json() {
         let r = SecretRedactor::new(&secrets(&[("BS", "back\\slash")]));
@@ -3067,7 +3096,9 @@ mod tests {
             );
             assert!(out.starts_with(r#"{"stdout": "x "#), "{out}");
             assert!(out.ends_with(r#" y"}"#), "{out}");
-            assert_ne!(r.redact_for_display(raw), out, "fails on main: {raw}");
+            // The spelling JSON itself writes is known to every sink; the others only here.
+            let written = ["BUX_Q", "BUX_BS", "BUX_TAB", "BUX_NL"].contains(&name);
+            assert_eq!(r.redact_for_display(raw) == out, written, "{raw}");
         }
         for benign in [r"C:\new\path", r"tail \", r"\uD83D lone", r"\u12 short"] {
             assert_eq!(r.redact_for_display_json(benign), benign);
