@@ -856,7 +856,7 @@ fn unwire(app: &mut App, mode: &Mode, why: &str) {
         (old.pending, old.input, old.width, old.startup_lines);
     app.history = old.history;
     app.screen_size = old.screen_size;
-    (app.transcript, app.visible_transcript) = (old.transcript, old.visible_transcript);
+    app.transcript = old.transcript;
     app.frame_cursor = old.frame_cursor;
     app.frame_prefix = old.frame_prefix;
     app.pending.push(unwired_row(why));
@@ -1199,7 +1199,11 @@ fn resize_terminal<B: FreshBackend>(
         }
         let old = terminal.get_frame().area();
         let height = size.height.min(VIEWPORT_ROWS);
-        let top = size.height - height;
+        let mut top = size.height - height;
+        // Keep room below the frame on a width-only narrowing after height growth.
+        if size.height == app.screen_size.height && size.width < app.screen_size.width {
+            top = top.min(old.y);
+        }
         // Cached rows that have left the screen do not prove ownership.
         let mut keep = old.y.max(top);
         let covered = keep > 0 && app.visible_transcript >= usize::from(keep);
@@ -1218,8 +1222,7 @@ fn resize_terminal<B: FreshBackend>(
             let offset = app.transcript.len().saturating_sub(usize::from(keep));
             app.transcript
                 .range(offset..)
-                .flat_map(|row| wrap_painted(&row.spans, size.width))
-                .flat_map(|row| events::fence_row(row, size.width, wrap_painted))
+                .flat_map(|row| replay_row(row, size.width))
                 .collect()
         } else {
             Vec::new()
@@ -1233,7 +1236,20 @@ fn resize_terminal<B: FreshBackend>(
                 resize_area(terminal, app, size, cursor)?
             };
             relocate(terminal, area)?;
-            app.visible_transcript = if covered { usize::from(top) } else { 0 };
+            app.visible_transcript = if covered {
+                usize::from(top)
+            } else if size.width == app.screen_size.width
+                && size.height > app.screen_size.height
+                && area.y == old.y
+                && cursor.is_some_and(|cursor| {
+                    cursor == Position::new(app.frame_cursor.x, old.y + app.frame_cursor.y)
+                })
+            {
+                // Height grew below the frame; no transcript rows moved.
+                app.visible_transcript
+            } else {
+                0
+            };
             app.frame_prefix = None;
             app.frame_cursor = Position::ORIGIN;
             app.screen_size = size;
@@ -1270,6 +1286,21 @@ fn restore_transcript<B: Backend>(
         screen.append_lines(chunk.len() as u16)?;
     }
     write_rows(screen, 0, size.width, visible)
+}
+
+fn replay_row(row: &Line<'static>, width: u16) -> impl Iterator<Item = Line<'static>> {
+    let rows = wrap_painted(&row.spans, width);
+    let fenced = width == 2 && rows.first().is_some_and(lone_fence);
+    rows.into_iter().enumerate().flat_map(move |(index, row)| {
+        let rows = events::fence_row(row, width, wrap_painted);
+        // A two-cell mark can split off a fence that the cached row already had.
+        let repeat = fenced && index == 1 && rows.len() > 1 && lone_fence(&rows[0]);
+        rows.into_iter().skip(usize::from(repeat))
+    })
+}
+
+fn lone_fence(row: &Line<'_>) -> bool {
+    matches!(&row.spans[..], [span] if span.content == "\\")
 }
 
 fn wrap_painted(spans: &[Span<'static>], width: u16) -> Vec<Line<'static>> {
@@ -1450,16 +1481,19 @@ fn event_loop(
         if signals::pending().is_some() {
             quit(app);
         } else if ready?.unwrap_or(false) {
-            sample_resize(app, &mut resize_sample, terminal.size()?);
-            let key = event_input(event::read())?;
-            if let Some(key) = key.filter(|_| signals::pending().is_none()) {
-                let more = || {
-                    let ready = event_input(event::poll(MORE_WAIT));
-                    signals::pending().is_some() || ready.ok().flatten().unwrap_or(true)
-                };
-                let out = stdin.as_deref_mut().map(|w| w as &mut dyn Write);
-                on_event(key, app, more, out)?;
-            }
+            let more = || {
+                let ready = event_input(event::poll(MORE_WAIT));
+                signals::pending().is_some() || ready.ok().flatten().unwrap_or(true)
+            };
+            let out = stdin.as_deref_mut().map(|w| w as &mut dyn Write);
+            read_event(
+                terminal,
+                app,
+                &mut resize_sample,
+                |_| event::read(),
+                more,
+                out,
+            )?;
         }
     }
     if finish(terminal, app, rx, resize_sample.2)? {
@@ -1469,6 +1503,23 @@ fn event_loop(
     Err(std::io::Error::other(
         "terminal resized before transcript could be drawn",
     ))
+}
+
+fn read_event<B: Backend<Error = std::io::Error>>(
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+    resize_sample: &mut (Size, Instant, bool),
+    read: impl FnOnce(&mut Terminal<B>) -> std::io::Result<Event>,
+    more: impl FnOnce() -> bool,
+    out: Option<&mut dyn Write>,
+) -> std::io::Result<()> {
+    sample_resize(app, resize_sample, terminal.size()?);
+    let key = event_input(read(terminal))?;
+    if let Some(key) = key.filter(|_| signals::pending().is_none()) {
+        sample_resize(app, resize_sample, terminal.size()?);
+        on_event(key, app, more, out)?;
+    }
+    Ok(())
 }
 
 fn event_input<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
@@ -10619,6 +10670,82 @@ mod panel_tests {
     }
 
     #[test]
+    fn resize_replays_tails_after_height_only_growth() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        app.pending.clear();
+        let mut terminal = inline(Probe::new(24, VIEWPORT_ROWS + 4, 4));
+        app.screen_size = terminal.size().unwrap();
+        for index in 1..=4 {
+            app.push_row(vec![Span::raw(format!(
+                "transcript row {index} tail{index}"
+            ))]);
+        }
+        flush(&mut terminal, &mut app).unwrap();
+        repaint(&mut terminal, &mut app).unwrap();
+        terminal.backend_mut().grid.push(vec![" ".into(); 24]);
+        resize_terminal(&mut terminal, &mut app, true).unwrap();
+        repaint(&mut terminal, &mut app).unwrap();
+        for row in &mut terminal.backend_mut().grid {
+            row.truncate(12);
+        }
+        resize_terminal(&mut terminal, &mut app, true).unwrap();
+        let screen = terminal.backend();
+        let all = screen.off.join("\n") + "\n" + &screen.rows().join("\n");
+        for index in 1..=4 {
+            assert!(all.contains(&format!("tail{index}")), "{all:?}");
+        }
+    }
+
+    #[test]
+    fn resize_after_unwire_keeps_external_screen_text() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        app.pending = vec![vec![Span::raw("cached transcript")]; 4];
+        let mut terminal = inline(Probe::new(24, VIEWPORT_ROWS + 4, 4));
+        app.screen_size = terminal.size().unwrap();
+        flush(&mut terminal, &mut app).unwrap();
+        repaint(&mut terminal, &mut app).unwrap();
+        terminal.backend_mut().grid[0][0] = "external text".into();
+        unwire(&mut app, &Mode::Live(Vec::new()), "test refusal");
+        assert_eq!(app.transcript.len(), 4);
+        resize_terminal(&mut terminal, &mut app, true).unwrap();
+        assert!(terminal.backend().rows()[0].starts_with("external text"));
+    }
+
+    #[test]
+    fn resize_does_not_repeat_a_fence_before_a_two_cell_mark() {
+        let _g = events::display_test_lock();
+        for (ascii, mark) in [(true, '＾'), (false, '｜')] {
+            events::set_ascii(ascii);
+            let mut app = app_with(START);
+            app.pending = vec![vec![Span::raw(format!("{mark}Z"))]];
+            let mut terminal = inline(Probe::new(24, VIEWPORT_ROWS + 4, 4));
+            app.screen_size = terminal.size().unwrap();
+            for _ in 0..3 {
+                app.push_row(vec![Span::raw("ab")]);
+            }
+            flush(&mut terminal, &mut app).unwrap();
+            for row in &mut terminal.backend_mut().grid {
+                row.truncate(2);
+            }
+            resize_terminal(&mut terminal, &mut app, true).unwrap();
+            let screen = terminal.backend();
+            let rows: Vec<_> = screen.off.iter().cloned().chain(screen.rows()).collect();
+            events::set_ascii(false);
+            let text: Vec<_> = rows.iter().map(|row| row.trim_end()).collect();
+            assert_eq!(
+                text.iter().filter(|&&row| row == "\\").count(),
+                1,
+                "{rows:?}"
+            );
+            assert!(text
+                .windows(3)
+                .any(|rows| rows == ["\\", &mark.to_string(), "Z"]));
+        }
+    }
+
+    #[test]
     fn resize_shrink_then_grow_keeps_shell_text() {
         let _g = events::display_test_lock();
         let mut app = app_with(START);
@@ -10834,6 +10961,9 @@ mod panel_tests {
             row.truncate(40);
         }
         screen.width_after_query = Some(39);
+        // Check the retry before finish can call resize_terminal again.
+        assert_eq!(resize_terminal(&mut terminal, &mut app, false).unwrap(), 39);
+        assert_eq!(app.screen_size.width, 39);
         let (tx, rx) = mpsc::channel();
         tx.send(Msg::Note("last transcript row".into())).unwrap();
         finish(&mut terminal, &mut app, &rx, false).unwrap();
@@ -12854,9 +12984,58 @@ else echo "did $2 $3"; fi"#;
         key(&mut app, KeyCode::Char('d'), &mut Vec::new());
         drawn_for(&mut app, Some(1));
         assert_eq!(asked(&app), Some((1, "4", true)));
+        let mut terminal = inline(Probe::new(40, VIEWPORT_ROWS, 0));
         let mut sample = (Size::new(100, VIEWPORT_ROWS), Instant::now(), false);
-        sample_resize(&mut app, &mut sample, Size::new(40, VIEWPORT_ROWS));
-        key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+        read_event(
+            &mut terminal,
+            &mut app,
+            &mut sample,
+            |terminal| {
+                for row in &mut terminal.backend_mut().grid {
+                    row.resize(100, " ".into());
+                }
+                Ok(Event::Key(KeyEvent::new(
+                    KeyCode::Char('y'),
+                    KeyModifiers::NONE,
+                )))
+            },
+            || false,
+            None,
+        )
+        .unwrap();
+        settle(&mut app);
+        assert!(acts(&dir).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resize_during_event_read_blocks_task_denial() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        let dir = acting_chela("resize-during-read", &mut app);
+        on_tasks(&mut app);
+        key(&mut app, KeyCode::Char('d'), &mut Vec::new());
+        drawn_for(&mut app, Some(1));
+        assert_eq!(asked(&app), Some((1, "4", true)));
+        let mut terminal = inline(Probe::new(100, VIEWPORT_ROWS, 0));
+        let mut sample = (terminal.size().unwrap(), Instant::now(), false);
+        read_event(
+            &mut terminal,
+            &mut app,
+            &mut sample,
+            |terminal| {
+                for row in &mut terminal.backend_mut().grid {
+                    row.truncate(40);
+                }
+                Ok(Event::Key(KeyEvent::new(
+                    KeyCode::Char('y'),
+                    KeyModifiers::NONE,
+                )))
+            },
+            || false,
+            None,
+        )
+        .unwrap();
         settle(&mut app);
         assert!(acts(&dir).is_empty());
     }

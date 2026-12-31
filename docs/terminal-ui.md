@@ -6,7 +6,7 @@ The draft box starts at one text row and grows to six, with fewer rows on short 
 
 ## Keys in the input box
 
-The transcript is written above the live viewport. After a size change, if recent transcript rows cover the area above the live viewport, the TUI rebuilds the visible transcript from up to 500 saved rows and redraws the viewport. Otherwise it clears only the part of the old viewport it can locate without risking shell text or the transcript. Uncertain rows can remain on screen. Scrollback is never erased, so it can still contain copies after a resize. If the TUI cannot write pending transcript rows before quitting, it prints them to stderr. Quitting with an unsent draft leaves it on screen when the terminal can still be drawn to.
+The transcript is written above the live viewport. After a size change, if the TUI can still account for the rows above the live viewport, it rebuilds the visible transcript from up to 500 saved rows and redraws the viewport. Otherwise it clears only the part of the old viewport it can locate without risking shell text or the transcript. Uncertain rows can remain on screen. Scrollback is never erased, so it can still contain copies after a resize. If the TUI cannot write pending transcript rows before quitting, it prints them to stderr. Quitting with an unsent draft leaves it on screen when the terminal can still be drawn to.
 
 Left and Right move by one character cluster; Backspace and Delete remove one before or after the cursor. Home and End go to the ends of the row as shown. On a full row followed by a wrap or a typed newline, End stops before the last cluster because there is no cell after it. At the end of a full draft, End puts the cursor on a new display row without inserting a newline. Up and Down move through wrapped rows and typed newlines, keeping your starting column until you press another key or recall a history entry.
 
@@ -53,7 +53,7 @@ The panel then shows the whole command (`run chela mcp enable docs --json?`), an
 - a read that no longer lists the row, or lists it changed in any column as shown (for a task also in its whole reason, which names the request it waits on, though the row shows only its first 64 characters)
 - 30 seconds since the action key was pressed
 
-A size change disarms the question. If the terminal is too narrow to show the whole command or the footer sentence that says where it runs (under 59 columns), the panel says so and `y` runs nothing. The 30 seconds go on meanwhile. Once the whole question is drawn again, `y` counts after 300 ms.
+A size change sampled before the key is handled disarms the question, even if the key has already been read. If the terminal is too narrow to show the whole command or the footer sentence that says where it runs (under 59 columns), the panel says so and `y` runs nothing. The 30 seconds go on meanwhile. Once the whole question is drawn again, `y` counts after 300 ms.
 
 ### Approving a task
 
