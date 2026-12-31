@@ -20527,7 +20527,7 @@ mod tests {
             prod.matches("proactive::latched_line(*hard, path)").count(),
             1
         );
-        assert_eq!(wake.matches("p.stop_state()").count(), 1);
+        assert_eq!(wake.matches("p.halt.read()").count(), 1);
         assert_eq!(prod.matches("proactive::stop_state(").count(), 0);
         assert_eq!(prod.matches("proactive::start(").count(), 1);
         assert_eq!(wake.matches(".map(Setup::control)").count(), 1);

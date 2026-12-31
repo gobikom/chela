@@ -125,7 +125,7 @@ verdict แรกชนะ verdict ที่ขัดแย้งถูกปฏ
 
 `"ledger_watch": "off" | "on"` in `config.json`, or `CHELA_LEDGER_WATCH` (the env wins; an
 empty value in either place means unset). The default is `off`: no watch thread is spawned and
-the session is unchanged. In a `--proactive` session without a startup soft STOP,
+the session is unchanged. In a `--proactive` session with a session store and no startup soft STOP,
 `on` starts a `chela-ledger-watch` thread to keep the task ledger of the session's
 canonical working directory healthy without a model turn. The thread owns its own read-write connection
 and read-only probe, scans the ledger's read-only digest when its next check is due, and sweeps

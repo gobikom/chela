@@ -47,6 +47,7 @@ is recorded. Deleting or emptying the batch's lock records under `orchestrate-lo
 level. A cut final line is read as the strongest level it could have recorded; the batch
 still keeps all stricter levels from complete lines. A level kept in a legacy lock record is
 copied and synced to the current record before submission; the legacy record is not changed.
+On Unix, the lock directory and its parent are synced before submission too.
 A malformed or oversized record refuses the run and asks for a new `batch_id`; an I/O error
 names the operation that failed.
 A chela without this feature ignores the kept level.

@@ -902,9 +902,7 @@ impl LoopHooks for Observer {
                 before.is_some_and(|before| scope.rows(writer).is_ok_and(|after| before == after))
             }) {
                 if let Err(restore) = lock.restore_record(len) {
-                    e.push_str(&format!(
-                        "; could not restore the batch's sandbox record: {restore}"
-                    ));
+                    e.push_str(&format!("; {restore}"));
                 }
             }
             return Err(diagnostic(err, r, ExitCode::PolicyBlock, &e));

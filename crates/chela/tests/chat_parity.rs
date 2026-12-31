@@ -738,14 +738,17 @@ fn plain_unarmed_chat_reports_a_hard_stop_while_idle() {
     std::fs::remove_file(path).unwrap();
     chat.say("/proactive resume");
     chat.wait_evidence(Evidence::Stderr("hard STOP released"));
+    let events = chat.events.clone();
+    chat.finish();
     assert_eq!(
-        chat.events()
+        events
+            .lock()
+            .unwrap()
             .iter()
             .filter(|e| e["type"] == "killed_by_switch" && e["hard"] == true)
             .count(),
         1
     );
-    chat.finish();
 }
 
 #[cfg(unix)]
@@ -760,14 +763,82 @@ fn plain_armed_chat_reports_a_hard_stop_at_turn_end() {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, "hard").unwrap();
     chat.wait_event("turn_end", "interrupted");
-    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(&path).unwrap();
     gate.open();
     let events = chat.events();
-    let hard = events
-        .iter()
-        .position(|e| e["type"] == "killed_by_switch" && e["hard"] == true);
+    let hard = events.iter().position(|e| {
+        e["type"] == "killed_by_switch" && e["hard"] == true && e["path"] == path.to_str().unwrap()
+    });
     let ended = events.iter().position(|e| e["type"] == "turn_end").unwrap();
     assert!(hard.is_some_and(|i| i < ended), "{}", chat.report());
+    chat.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn hard_stop_interrupts_a_held_reply_with_a_full_stderr_pipe() {
+    use std::os::fd::AsRawFd;
+
+    let sandbox = Sandbox::new();
+    let (request, socket) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let mock = Mock::start_with_stream(move |_, _, stream| {
+        request.send(stream.try_clone().unwrap()).unwrap();
+        let _ = held.lock().unwrap().recv_timeout(WAIT * 2);
+        Reply::text("ok")
+    });
+    let (mut read, mut write) = std::io::pipe().unwrap();
+    let mut chat = Chat::start_with_stderr(
+        Loop::Framed,
+        &sandbox,
+        &mock,
+        &["--approval-channel", "--proactive"],
+        None,
+        None,
+        Some(write.try_clone().unwrap().into()),
+    );
+    chat.say("run it");
+    let mut socket = socket.recv_timeout(WAIT).expect("the held request");
+    let fd = write.as_raw_fd();
+    // SAFETY: fd is the live write end of our pipe.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert!(flags >= 0);
+    // SAFETY: only this test changes the flags and restores them before the STOP appears.
+    assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0
+    );
+    while write.write(&[b'x'; 4096]).is_ok() {}
+    let full = loop {
+        if let Err(e) = write.write(b"x") {
+            break e;
+        }
+    };
+    assert_eq!(full.kind(), std::io::ErrorKind::WouldBlock);
+    // SAFETY: same live descriptor.
+    assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) }, 0);
+
+    let next = sandbox.path("chela-home/next-stop");
+    std::fs::create_dir(&next).unwrap();
+    std::fs::write(next.join("STOP"), "hard").unwrap();
+    std::fs::create_dir(next.join("STOP-chela")).unwrap();
+    std::fs::rename(next, sandbox.path("chela-home/proactive")).unwrap();
+
+    // The kernel logs its own interruption before turn_end. Observe the dropped
+    // request first, while neither the reply nor stderr can make progress.
+    socket.set_read_timeout(Some(WAIT)).unwrap();
+    let closed = socket.read(&mut [0]);
+    assert!(
+        matches!(closed, Ok(0)),
+        "provider request stayed open: {closed:?}"
+    );
+    drop(release);
+    drop(write);
+    chat.readers.push(std::thread::spawn(move || {
+        std::io::copy(&mut read, &mut std::io::sink()).unwrap();
+    }));
+    chat.wait_event("turn_end", "interrupted");
     chat.finish();
 }
 
@@ -789,11 +860,8 @@ fn framed_hard_stop_reports_each_latch_after_a_soft_start() {
     chat.wait_evidence(Evidence::Reply("proactive", "not armed"));
     for (latch, replies) in [(1, 3), (2, 4)] {
         std::fs::write(&path, "hard").unwrap();
-        assert!(
-            chat.poll(WAIT, |c| hard_events(c) >= latch),
-            "no hard STOP event; {}",
-            chat.report()
-        );
+        // No input is sent and the file stays hard until the idle report arrives.
+        chat.wait("the idle hard STOP report", |c| hard_events(c) >= latch);
         std::fs::remove_file(&path).unwrap();
         if latch == 1 {
             chat.frame(command_frame("proactive", "status"));
@@ -1466,16 +1534,16 @@ fn failed_proposal_reports_why_and_is_used_up() {
             send_command(&mut chat, kind, "proposals", &format!("show {id}"));
             chat.wait_evidence(command_text(kind, "proposals", command));
             send_command(&mut chat, kind, "proposals", &format!("approve {id}"));
-            assert!(
-                chat.poll(WAIT, |c| match kind {
-                    Loop::Plain => c.stderr.lock().unwrap().contains(&format!("#{id} failed")),
-                    Loop::Framed => codes(c, "proposals")
-                        .last()
-                        .is_some_and(|code| code == "failed"),
-                }),
-                "{}",
-                chat.report()
-            );
+            if kind == Loop::Framed {
+                chat.wait("this proposal's failed reply", |c| {
+                    c.events().iter().any(|e| {
+                        e["type"] == "command_reply"
+                            && e["command"] == "proposals"
+                            && e["code"] == "failed"
+                            && e["lines"].to_string().contains(&format!("#{id} failed"))
+                    })
+                });
+            }
             wait_reply(&mut chat, &format!("#{id} failed"));
             wait_reply(&mut chat, &format!("command failed: {reason}"));
             send_command(&mut chat, kind, "proposals", &format!("approve {id}"));
@@ -3412,6 +3480,18 @@ impl<'a> Chat<'a> {
         input_events: Option<&str>,
         terminal_chat: Option<&str>,
     ) -> Self {
+        Self::start_with_stderr(kind, sandbox, mock, args, input_events, terminal_chat, None)
+    }
+
+    fn start_with_stderr(
+        kind: Loop,
+        sandbox: &Sandbox,
+        mock: &'a Mock,
+        args: &[&str],
+        input_events: Option<&str>,
+        terminal_chat: Option<&str>,
+        stderr: Option<Stdio>,
+    ) -> Self {
         let mut cmd = Command::new(common::chela_bin(kind == Loop::Framed));
         cmd.arg("--interactive");
         cmd.args(match kind {
@@ -3435,7 +3515,7 @@ impl<'a> Chat<'a> {
             .env("ANTHROPIC_BASE_URL", &mock.url)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(stderr.unwrap_or_else(Stdio::piped))
             .spawn()
             .expect("spawn chela");
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -3449,15 +3529,17 @@ impl<'a> Chat<'a> {
                 }
             }
         });
-        let mut pipe = child.stderr.take().expect("stderr");
-        let sink = stderr.clone();
-        let err_reader = std::thread::spawn(move || {
-            let mut chunk = [0u8; 4096];
-            while let Ok(n @ 1..) = pipe.read(&mut chunk) {
-                let text = String::from_utf8_lossy(&chunk[..n]);
-                sink.lock().expect("stderr").push_str(&text);
-            }
-        });
+        let mut readers = vec![out_reader];
+        if let Some(mut pipe) = child.stderr.take() {
+            let sink = stderr.clone();
+            readers.push(std::thread::spawn(move || {
+                let mut chunk = [0u8; 4096];
+                while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+                    let text = String::from_utf8_lossy(&chunk[..n]);
+                    sink.lock().expect("stderr").push_str(&text);
+                }
+            }));
+        }
         let auth = json!({"type": "auth_init", "key": KEY_B64}).to_string();
         let mut chat = Self {
             kind,
@@ -3465,7 +3547,7 @@ impl<'a> Chat<'a> {
             child,
             events,
             stderr,
-            readers: vec![out_reader, err_reader],
+            readers,
             mock,
             key: parse_auth_init_line(&auth).expect("key"),
             n: 0,
@@ -3826,6 +3908,12 @@ struct Mock {
 
 impl Mock {
     fn start(script: impl Fn(&str, usize) -> Reply + Send + Sync + 'static) -> Self {
+        Self::start_with_stream(move |body, n, _| script(body, n))
+    }
+
+    fn start_with_stream(
+        script: impl Fn(&str, usize, &TcpStream) -> Reply + Send + Sync + 'static,
+    ) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let url = format!("http://{}", listener.local_addr().expect("addr"));
         let bodies: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -3842,7 +3930,7 @@ impl Mock {
                         bodies.push(body.clone());
                         bodies.len() - 1
                     };
-                    let reply = script(&body, n);
+                    let reply = script(&body, n, &stream);
                     let _ = write!(
                         stream,
                         "HTTP/1.1 {}\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",

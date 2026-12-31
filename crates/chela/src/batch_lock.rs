@@ -214,8 +214,13 @@ impl BatchLock {
             .map_err(|e| format!("sync the batch's sandbox record: {e}"))
     }
 
-    pub(crate) fn restore_record(&self, len: u64) -> io::Result<()> {
-        (self.current.set_len(len)).and_then(|()| self.current.sync_all())
+    pub(crate) fn restore_record(&self, len: u64) -> Result<(), String> {
+        self.current
+            .set_len(len)
+            .map_err(|e| format!("could not restore the batch's sandbox record: {e}"))?;
+        self.current
+            .sync_all()
+            .map_err(|e| format!("could not sync the restored batch's sandbox record: {e}"))
     }
 }
 
@@ -260,6 +265,18 @@ pub(crate) fn acquire(
     };
     let current = open(&path, true).map_err(|e| io_err("open the lock file", &e))?;
     try_lock(&current, &path)?;
+    #[cfg(unix)]
+    {
+        // Sync even on reopen: an earlier driver may not have finished syncing a new entry.
+        for (parent, step) in [
+            (dir, "sync the lock directory"),
+            (home, "sync the lock directory's parent"),
+        ] {
+            File::open(parent)
+                .and_then(|file| file.sync_all())
+                .map_err(|e| io_err(step, &e))?;
+        }
+    }
     Ok((BatchLock { current, legacy }, path))
 }
 
@@ -301,6 +318,30 @@ mod tests {
         assert!(matches!(acquire(home.path(), "/w", "rel"), Err(LockError::Busy(p)) if p == path));
         drop(first);
         assert!(acquire(home.path(), "/w", "rel").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acquire_refuses_if_the_lock_file_parent_cannot_be_synced() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let path = lock_path(home.path(), "/w", "rel");
+        let dir = path.parent().unwrap();
+        std::fs::create_dir(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let result = acquire(home.path(), "/w", "rel");
+        let can_open = File::open(dir).is_ok();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if !can_open {
+            assert!(
+                matches!(result, Err(LockError::Io(e)) if e.contains("sync the lock directory"))
+            );
+            assert!(
+                path.is_file(),
+                "the lock was created before the sync failed"
+            );
+        }
     }
 
     #[test]
