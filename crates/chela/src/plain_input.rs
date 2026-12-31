@@ -3368,7 +3368,8 @@ mod tests {
         assert!(route("/steer", true, false, &kit));
         kit.steering.open();
         assert!(route("/steer one", true, false, &kit));
-        assert_eq!(kit.steering.take(), vec!["one".to_string()]);
+        assert_eq!(kit.steering.close(), vec!["one".to_string()]);
+        kit.steering.open();
         assert!(route("/steer two", true, false, &kit));
         let (leftover, first) = kit.events.close_inbox(&kit.steering);
         assert_eq!((leftover.len(), first), (1, 5));
