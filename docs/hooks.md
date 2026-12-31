@@ -22,7 +22,8 @@ process that left the group. If the hook exits on its own, chela keeps its exit
 code and the output it has read, waits up to 100 ms more for output, and leaves
 any background child alone. Chela's exit sweep stops running hook groups; a
 hook requested after the sweep starts still runs with its own time limit, but
-is not part of that sweep. Plain chat Ctrl-C, a framed interrupt, and the first
+is not part of that sweep. A plain chat's forced exit refuses to start new hooks, and a
+refused PreToolUse hook does not approve the tool. Plain chat Ctrl-C, a framed interrupt, and the first
 terminal signal in a framed session send SIGINT to a running hook. On a plain
 chat's forced exit, the sweep can send SIGTERM instead. If the hook is still
 running after a 100 ms grace, chela starts the same group kill as on timeout.
