@@ -41,7 +41,7 @@ struct Tui {
     /// Everything chela-tui wrote, and when it last did.
     seen: Arc<Mutex<(Vec<u8>, Instant)>>,
     stop: Arc<AtomicBool>,
-    resize_on_query: Arc<Mutex<Option<u16>>>,
+    resize_on_query: Arc<Mutex<Option<(u16, PathBuf)>>>,
     reader: Option<JoinHandle<()>>,
 }
 
@@ -310,7 +310,7 @@ fn answer(
     fd: i32,
     seen: &Mutex<(Vec<u8>, Instant)>,
     stop: &AtomicBool,
-    resize: &Mutex<Option<u16>>,
+    resize: &Mutex<Option<(u16, PathBuf)>>,
 ) {
     // SAFETY: the fd stays open until this thread was joined; `ManuallyDrop` leaves it open.
     let mut pty = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
@@ -339,11 +339,12 @@ fn answer(
         let text = String::from_utf8_lossy(&tail).into_owned();
         for (ask, reply) in [("\x1b[6n", "\x1b[1;1R"), ("\x1b[c", "\x1b[?1u\x1b[?1;2c")] {
             for _ in text.matches(ask) {
-                if let Some(cols) = (ask == "\x1b[6n")
+                if let Some((cols, row)) = (ask == "\x1b[6n")
                     .then(|| resize.lock().unwrap().take())
                     .flatten()
                 {
                     resize_pty(fd, cols, 30);
+                    std::fs::rename(row.join("next-row"), row.join("row")).unwrap();
                 }
                 let _ = pty.write_all(reply.as_bytes());
             }
@@ -378,12 +379,10 @@ fn resize_pty(fd: i32, cols: u16, rows: u16) {
 #[test]
 fn resize_delivers_a_waiting_row_after_the_cursor_reply() {
     let mut tui = Tui::start_with("resize-rows", false, &["--model", "resize-rows-polite"]);
-    resize_pty(tui.slave.as_raw_fd(), 100, 0);
     let row = r#"{"type":"command_reply","command":"tasks","lines":["resize transcript row"]}"#;
     std::fs::write(tui.dir.join("next-row"), format!("{row}\n")).unwrap();
-    std::fs::rename(tui.dir.join("next-row"), tui.dir.join("row")).unwrap();
     let before = tui.seen.lock().unwrap().0.len();
-    *tui.resize_on_query.lock().unwrap() = Some(79);
+    *tui.resize_on_query.lock().unwrap() = Some((79, tui.dir.clone()));
     resize_pty(tui.slave.as_raw_fd(), 80, 30);
     until("both cursor queries", || {
         let seen = tui.seen.lock().unwrap();
@@ -394,7 +393,14 @@ fn resize_delivers_a_waiting_row_after_the_cursor_reply() {
     });
     until("the transcript row", || tui.wrote("resize transcript row"));
     tui.send(b"\x03");
-    assert!(tui.exit().success());
+    let status = tui.exit();
+    let seen = tui.seen.lock().unwrap();
+    let tail = seen.0.len().saturating_sub(1024);
+    assert!(
+        status.success(),
+        "{status}: {:?}",
+        String::from_utf8_lossy(&seen.0[tail..])
+    );
 }
 
 #[test]

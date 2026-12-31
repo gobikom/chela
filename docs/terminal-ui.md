@@ -6,7 +6,7 @@ The draft box starts at one text row and grows to six, with fewer rows on short 
 
 ## Keys in the input box
 
-The transcript is written above the live viewport. On resize, the TUI clears only the part of the old viewport it can locate without risking the transcript. Uncertain rows can remain on screen, and copies already in scrollback cannot be removed without erasing scrollback. If the TUI cannot write pending transcript rows before quitting, it prints them to stderr. Quitting with an unsent draft leaves it on screen when the terminal can still be drawn to.
+The transcript is written above the live viewport. After a size change, if recent transcript rows cover the area above the live viewport, the TUI rebuilds the visible transcript from up to 500 saved rows and redraws the viewport. Otherwise it clears only the part of the old viewport it can locate without risking shell text or the transcript. Uncertain rows can remain on screen. Scrollback is never erased, so it can still contain copies after a resize. If the TUI cannot write pending transcript rows before quitting, it prints them to stderr. Quitting with an unsent draft leaves it on screen when the terminal can still be drawn to.
 
 Left and Right move by one character cluster; Backspace and Delete remove one before or after the cursor. Home and End go to the ends of the row as shown. On a full row followed by a wrap or a typed newline, End stops before the last cluster because there is no cell after it. At the end of a full draft, End puts the cursor on a new display row without inserting a newline. Up and Down move through wrapped rows and typed newlines, keeping your starting column until you press another key or recall a history entry.
 
