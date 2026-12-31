@@ -1,7 +1,7 @@
-//! #619: TERM and HUP. The handler only keeps the number. The event loop sees it and leaves the
-//! way a quit does, so the same code kills and reaps the children; `run` then ends the process by
-//! that signal. A watchdog does it for a main thread that cannot get there: one blocked in a write,
-//! or reading a terminal that hung up. No child gets a process group of its own.
+//! #619: TERM, HUP and INT. The handler only keeps the number. The event loop sees it and leaves
+//! the way a quit does, so the same code kills and reaps the children; `run` then ends the process
+//! by that signal. A watchdog does it for a main thread that cannot get there: one blocked in a
+//! write, or reading a terminal that hung up. No child gets a process group of its own.
 
 #[cfg(unix)]
 pub use unix::*;
@@ -17,6 +17,8 @@ mod unix {
     const TICK: Duration = Duration::from_millis(20);
 
     static SIGNAL: AtomicI32 = AtomicI32::new(0);
+    /// A signal ends it while the shell owns the terminal: draw nothing and leave its modes alone.
+    static BACKGROUND_END: AtomicBool = AtomicBool::new(false);
     static SUSPEND: AtomicBool = AtomicBool::new(false);
     /// A CONT that came after the last TSTP, perhaps before the stop it is meant to end.
     static CONTINUED: AtomicBool = AtomicBool::new(false);
@@ -101,12 +103,13 @@ mod unix {
         unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) >= 0 }
     }
 
-    /// Catches TERM, HUP, TSTP and CONT; one ignored at start (`nohup`) stays ignored, but not
-    /// CONT: it resumes the process even then, so `stop_self` must see it.
+    /// Catches TERM, HUP, INT, TSTP and CONT; one ignored at start (`nohup`) stays ignored, but
+    /// not CONT: it resumes the process even then, so `stop_self` must see it.
     pub fn install(had_controlling_tty: bool) {
         for (signal, handler) in [
             (libc::SIGTERM, keep as extern "C" fn(libc::c_int)),
             (libc::SIGHUP, keep),
+            (libc::SIGINT, keep),
             (libc::SIGTSTP, keep_suspend),
             (libc::SIGCONT, keep_continue),
         ] {
@@ -135,8 +138,8 @@ mod unix {
 
     /// Really stop, unless a CONT came already: SIGSTOP cannot be ignored in an orphaned
     /// process group. While another job has the terminal (`bg`) this one stops again, as a
-    /// terminal call would make it.
-    pub fn stop_self() {
+    /// terminal call would make it. Returns whether the terminal is ours again (`fg` or none).
+    pub fn stop_self() -> bool {
         loop {
             if !CONTINUED.swap(false, SeqCst) {
                 // SAFETY: stop our own process.
@@ -146,7 +149,7 @@ mod unix {
             // SAFETY: both only ask for a process group.
             let (front, own) = unsafe { (libc::tcgetpgrp(libc::STDIN_FILENO), libc::getpgrp()) };
             if front <= 0 || front == own {
-                return;
+                return true;
             }
             if pending().is_some() {
                 // The way out must not stop on a terminal call.
@@ -154,9 +157,18 @@ mod unix {
                     // SAFETY: a plain call.
                     unsafe { libc::signal(signal, libc::SIG_IGN) };
                 }
-                return;
+                return false;
             }
         }
+    }
+
+    /// A signal ended it in the background, where the terminal is the shell's.
+    pub fn background_end() {
+        BACKGROUND_END.store(true, SeqCst);
+    }
+
+    pub fn ended_in_background() -> bool {
+        BACKGROUND_END.load(SeqCst)
     }
 
     fn signal_children(signal: i32) {
@@ -283,6 +295,15 @@ mod unix {
     /// The terminal as it was found, without the lock of stdout (the main thread may hold it)
     /// and without waiting for a terminal that takes nothing.
     fn restore() {
+        if ended_in_background() {
+            return;
+        }
+        // Another job has the terminal (a stopped job's shell): leave its modes alone.
+        // SAFETY: both only ask for a process group.
+        let (front, own) = unsafe { (libc::tcgetpgrp(libc::STDIN_FILENO), libc::getpgrp()) };
+        if front > 0 && front != own {
+            return;
+        }
         let _ = ratatui::crossterm::terminal::disable_raw_mode();
         let off = b"\x1b[?2004l\x1b[<1u\x1b[?25h";
         let mut out = libc::pollfd {
@@ -313,10 +334,14 @@ mod unix {
     }
 }
 
-/// Off unix there is no TERM or HUP to catch.
+/// Off unix there is no TERM, HUP or INT to catch.
 #[cfg(not(unix))]
 mod other {
     pub fn install(_: bool) {}
+    pub fn background_end() {}
+    pub fn ended_in_background() -> bool {
+        false
+    }
     pub fn has_controlling_tty() -> bool {
         false
     }
@@ -333,7 +358,9 @@ mod other {
     pub fn take_suspend() -> bool {
         false
     }
-    pub fn stop_self() {}
+    pub fn stop_self() -> bool {
+        true
+    }
     pub fn stop_children() {}
     pub fn continue_children() {}
     pub struct PanelChild;
