@@ -893,12 +893,9 @@ impl LoopHooks for Observer {
             return Err(diagnostic(err, r, ExitCode::TaskFailed, msg));
         }
         // If we crash during submission, a resume must keep this level.
-        let appended = if recorded == sandbox {
-            None
-        } else {
-            (lock.record_level(sandbox))
-                .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?
-        };
+        let tighter = if recorded == sandbox { None } else { sandbox };
+        let appended = (lock.record_level(tighter))
+            .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
         let before = appended.and_then(|_| scope.rows(writer).ok());
         if let Err(mut e) = scope.submit(writer, &self.batch, label) {
             // Submit can refuse after commit. Keep the stricter level unless both reads agree.
@@ -2140,11 +2137,11 @@ mod tests {
     }
 
     #[test]
-    fn equal_sandbox_leaves_lock_record_unchanged_on_repeated_start() {
+    fn equal_sandbox_repairs_a_cut_record_and_leaves_it_unchanged_on_repeated_start() {
         let fx = Fixture::new();
         let (lock, path) = batch_lock::acquire(fx.dir.path(), &fx.cwd, "batch").unwrap();
         let recorded = b"workspace-write\nread-only\n";
-        std::fs::write(&path, recorded).unwrap();
+        std::fs::write(&path, b"workspace-write\nread-on").unwrap();
         let mut observer = fx.observer();
         observer.lock = Some(lock);
         let mut writer = fx.db();

@@ -1217,6 +1217,9 @@ fn run_framed_loop(
                     break (FAIL_CLOSED, Some(EndReason::ReaderDead));
                 }
             }
+            if let Some(halt) = halt_control.as_ref().filter(|_| proactive.is_none()) {
+                halt.report_unarmed_stop(&token, &emitter);
+            }
             // Leftover steers run first, then queued frames in arrival order.
             let mut handled_frame = false;
             loop {

@@ -4344,7 +4344,7 @@ where
         match result {
             Ok(output) => match display
                 .map(|display| display.status)
-                .filter(|status| status.failed())
+                .filter(|status| status.failed() || status.unknown())
                 .and_then(chela_context::ResultStatus::label)
             {
                 Some(reason) => ApprovedOutcome::Ran {
@@ -26883,6 +26883,57 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             );
             let ran = ran.borrow().clone();
             (outcome, ran)
+        }
+
+        #[test]
+        fn approved_command_requires_a_clean_status() {
+            use chela_context::{Preview, ResultStatus, ToolDisplay};
+
+            struct Displaying(ResultStatus);
+            impl ToolExecutor for Displaying {
+                fn execute(&mut self, _: &str, _: &str) -> Result<String, ToolError> {
+                    Ok("command output".into())
+                }
+                fn take_display(&mut self) -> Option<ToolDisplay> {
+                    Some(ToolDisplay {
+                        status: self.0,
+                        preview: Preview::Unavailable,
+                        milestone: None,
+                    })
+                }
+            }
+            impl SkillPreparer for Displaying {
+                fn prepare_skill(&self, _: &str) -> Result<SkillExecution, ToolError> {
+                    unreachable!("no skill call")
+                }
+            }
+
+            for (status, reason) in [
+                (ResultStatus::Clean, None),
+                (ResultStatus::Exit(0), None),
+                (ResultStatus::ReadError, Some("read error")),
+                (ResultStatus::ReapFailed, Some("reap failed")),
+                (ResultStatus::Unknown, Some("status unknown")),
+            ] {
+                let mut runtime = ConversationRuntime::new(
+                    Session::new(),
+                    SimpleApi,
+                    Displaying(status),
+                    engine(),
+                    vec![],
+                );
+                let crate::ApprovedOutcome::Ran { ok, output } =
+                    runtime.run_approved_tool("bash", r#"{"command":"true"}"#)
+                else {
+                    panic!("approval refused: {status:?}");
+                };
+                assert_eq!(ok, reason.is_none(), "{status:?}");
+                let expected = reason.map_or_else(
+                    || "command output".into(),
+                    |reason| format!("command failed: {reason}\ncommand output"),
+                );
+                assert_eq!(output, expected);
+            }
         }
 
         /// chela#1180: `run_approved_call` hands the exact id, tool and input to `execute_call`,

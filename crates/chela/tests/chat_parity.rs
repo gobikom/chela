@@ -723,6 +723,57 @@ fn framed_proactive_status_reports_the_effective_stop() {
 }
 
 #[test]
+fn framed_hard_stop_reports_each_latch_after_a_soft_start() {
+    let sandbox = Sandbox::new();
+    let path = sandbox.path("chela-home/proactive/STOP");
+    std::fs::create_dir(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "soft").unwrap();
+    let mock = Mock::start(|_, _| Reply::text("ok"));
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &["--proactive"]);
+    let hard_events = |c: &Chat<'_>| {
+        c.events()
+            .iter()
+            .filter(|e| e["type"] == "killed_by_switch" && e["hard"] == true)
+            .count()
+    };
+    chat.frame(command_frame("proactive", "status"));
+    chat.wait_evidence(Evidence::Reply("proactive", "not armed"));
+    for (latch, replies) in [(1, 3), (2, 4)] {
+        std::fs::write(&path, "hard").unwrap();
+        assert!(
+            chat.poll(Duration::from_secs(5), |c| hard_events(c) >= latch),
+            "no hard STOP event; {}",
+            chat.report()
+        );
+        std::fs::remove_file(&path).unwrap();
+        if latch == 1 {
+            chat.frame(command_frame("proactive", "status"));
+            chat.wait_evidence(Evidence::Reply("proactive", "hard STOP still in force"));
+        }
+        chat.frame(command_frame("proactive", "resume"));
+        chat.wait("resume reply", |c| codes(c, "proactive").len() == replies);
+        let reply = chat
+            .events()
+            .into_iter()
+            .rfind(|e| e["type"] == "command_reply")
+            .unwrap();
+        assert!(
+            reply["lines"].to_string().contains("hard STOP released"),
+            "{reply}"
+        );
+        assert_eq!(hard_events(&chat), latch);
+    }
+    chat.frame(command_frame("proactive", "status"));
+    chat.wait("final status", |c| codes(c, "proactive").len() == 5);
+    assert_eq!(
+        codes(&chat, "proactive"),
+        ["unavailable", "unavailable", "ok", "ok", "unavailable"]
+    );
+    assert_eq!(hard_events(&chat), 2);
+    chat.finish();
+}
+
+#[test]
 fn framed_exit_stops_a_wake_in_flight() {
     let sandbox = Sandbox::new();
     write_agent(&sandbox);
@@ -1116,7 +1167,7 @@ fn command_text(kind: Loop, name: &'static str, text: &'static str) -> Evidence 
 }
 
 #[test]
-fn failed_proposal_reports_exit_and_signal_and_is_used_up() {
+fn failed_proposal_reports_why_and_is_used_up() {
     for kind in BOTH {
         let sandbox = Sandbox::new();
         let mock = Mock {
@@ -1146,7 +1197,11 @@ fn failed_proposal_reports_exit_and_signal_and_is_used_up() {
                 }),
             });
         };
-        for (command, reason) in [("exit 7", "exit 7"), ("kill -TERM $$", "signal 15")] {
+        for (command, reason) in [
+            ("exit 7", "exit 7"),
+            ("kill -TERM $$", "signal 15"),
+            ("yes x | head -c 11534336", "output limit"),
+        ] {
             let input = json!({"command": command}).to_string();
             assert_eq!(db.execute(
                 "INSERT INTO proposals (session_id, tool, input, reason, risk, status, created_at)

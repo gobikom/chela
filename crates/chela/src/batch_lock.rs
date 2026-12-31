@@ -62,6 +62,7 @@ pub(crate) struct BatchLock {
 
 /// Most bytes a level record may hold: it only ever gets stricter, so three short lines.
 const RECORD_MAX: u64 = 256;
+const TOO_LONG: &str = "the batch's sandbox record is too long; use a new batch_id";
 
 /// chela#652: the stricter of two sandbox levels; `None` asks for nothing. The one place that
 /// orders the presets, for the flag, the batch's record and the config alike.
@@ -120,14 +121,14 @@ fn read_record(file: &mut File) -> Result<(Option<SandboxPreset>, Option<&'stati
     let read = file.take(RECORD_MAX + 1).read_to_end(&mut bytes);
     read.map_err(|e| format!("read the batch's sandbox record: {e}"))?;
     if bytes.len() as u64 > RECORD_MAX {
-        return Err("the batch's sandbox record is too long; use a new batch_id".into());
+        return Err(TOO_LONG.into());
     }
     let record = parse_record(&bytes)?;
     if record
         .1
         .is_some_and(|suffix| bytes.len() + suffix.len() + 1 > RECORD_MAX as usize)
     {
-        return Err("the batch's sandbox record is too long; use a new batch_id".into());
+        return Err(TOO_LONG.into());
     }
     Ok(record)
 }
@@ -175,24 +176,33 @@ impl BatchLock {
         ))
     }
 
-    /// Add a stricter level to the current record only. Return the old length if a line was
-    /// appended, so it can be removed without rewriting the older levels.
+    /// Repair and sync the current record, adding a stricter level if requested.
+    /// Return the offset of a new level, after any repair, so undo keeps the old line.
     pub(crate) fn record_level(
         &mut self,
         level: Option<SandboxPreset>,
     ) -> Result<Option<u64>, String> {
         let (recorded, suffix) = read_record(&mut self.current)?;
-        if let Some(suffix) = suffix {
-            self.append_level(suffix)?;
-        }
-        if strictest(recorded, level) == recorded {
-            return Ok(None);
-        }
-        let len = (self.current)
+        let new_level = level.filter(|_| strictest(recorded, level) != recorded);
+        let len = self
+            .current
             .stream_position()
             .map_err(|e| format!("locate the batch's sandbox record: {e}"))?;
-        self.append_level(level.map_or("", SandboxPreset::as_str))?;
-        Ok(Some(len))
+        let repaired = len + suffix.map_or(0, |s| s.len() as u64 + 1);
+        if repaired + new_level.map_or(0, |p| p.as_str().len() as u64 + 1) > RECORD_MAX {
+            return Err(TOO_LONG.into());
+        }
+        if let Some(suffix) = suffix {
+            self.append_level(suffix)?;
+        } else if recorded.is_some() && new_level.is_none() {
+            self.current
+                .sync_all()
+                .map_err(|e| format!("sync the batch's sandbox record: {e}"))?;
+        }
+        if let Some(level) = new_level {
+            self.append_level(level.as_str())?;
+        }
+        Ok(new_level.map(|_| repaired))
     }
 
     fn append_level(&mut self, text: &str) -> Result<(), String> {
@@ -423,6 +433,44 @@ mod tests {
                 lock.record_level(RO).unwrap();
                 assert_eq!(std::fs::read(&path).unwrap().last(), Some(&b'\n'));
                 assert_eq!(peek_level(home.path(), "/w", "rel"), Ok(RO));
+            }
+        }
+    }
+
+    #[test]
+    fn record_writes_fit_the_limit_or_leave_the_file_untouched() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut lock, path) = acquire(home.path(), "/w", "rel").unwrap();
+        let full = "danger-full-access\n";
+        let ww = "workspace-write\n";
+        let ro = "read-only\n";
+        for (prefix, tail, append) in [
+            (full.repeat(2) + &ww.repeat(13), "", ro),
+            (full.repeat(13), "", ro),
+            (ww.repeat(15), ww, ""),
+            (full.repeat(11) + &ww.repeat(2), ww, ""),
+            (full.repeat(2) + &ww.repeat(12), ww, ro),
+            (full.repeat(12), full, ro),
+        ] {
+            let original = format!("{prefix}{}", &tail[..tail.len().saturating_sub(4)]);
+            let complete = format!("{prefix}{tail}{append}");
+            std::fs::write(&path, &original).unwrap();
+            let level = if append.is_empty() { None } else { RO };
+            let result = lock.record_level(level);
+            if complete.len() == RECORD_MAX as usize {
+                assert_eq!(
+                    result.unwrap(),
+                    (!append.is_empty()).then_some((prefix.len() + tail.len()) as u64)
+                );
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), complete);
+                assert!(lock.read_level().unwrap().is_some());
+            } else {
+                assert_eq!(complete.len(), RECORD_MAX as usize + 1);
+                assert_eq!(
+                    result.unwrap_err(),
+                    "the batch's sandbox record is too long; use a new batch_id"
+                );
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
             }
         }
     }

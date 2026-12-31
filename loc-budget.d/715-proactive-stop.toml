@@ -1,6 +1,6 @@
 # Refs chela#715: recover cut batch records, resume startup hard STOP, report STOP and
 # proposal outcomes once, and discard stale retries. Measured with scripts/loc-count.py
-# against origin/main (25b89e67): chela 32621 to 32685; chela-kernel 23775 to 23787.
+# against origin/main (25b89e67): chela 32621 to 32741; chela-kernel 23775 to 23787.
 [budgets]
-chela = 64
+chela = 120
 chela-kernel = 12
