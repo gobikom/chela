@@ -1,4 +1,4 @@
 # Refs chela#601: mask split registered values in monitor output.
-# Production LOC from scripts/loc-count.py: chela-tools 30276 to 30284.
+# Production LOC from scripts/loc-count.py: chela-tools 30398 to 30406.
 [budgets]
 chela-tools = 8
