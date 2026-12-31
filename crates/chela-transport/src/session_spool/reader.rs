@@ -2059,6 +2059,13 @@ mod tests {
     }
 
     #[test]
+    fn a_scoped_steer_is_refused_once_the_session_is_closing() {
+        let (mut f, _) = steered();
+        f.demux.close_and_drain();
+        assert_scoped_steer_refused(&mut f, 1);
+    }
+
+    #[test]
     fn a_scoped_steer_is_refused_when_the_inbox_is_full() {
         let (mut f, inbox) = steered();
         let cap = WORK_QUEUE_CAPACITY as u64;
