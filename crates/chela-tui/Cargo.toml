@@ -11,9 +11,7 @@ name = "chela-tui"
 path = "src/main.rs"
 
 [dependencies]
-# `scrolling-regions` (spike F1, chela#649): the default insert_before path writes the
-# blank cell that follows every 2-column grapheme, shifting the rest of the row right
-# by one (Thai "น้ำ" in tmux 3.5a). The scrolling-regions path draws via diff_iter.
+# Scroll only the transcript region when the inline UI is at the bottom of the screen.
 ratatui = { version = "0.30", features = ["scrolling-regions"] }
 serde_json = { workspace = true }
 unicode-width = { workspace = true }

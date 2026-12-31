@@ -1311,7 +1311,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     `resume`), `failed` (an approved command failed, the goal could not be stored, or wrong usage),
     `unavailable` (the session was not started with the flag, or a startup STOP left proactive
     wakes unarmed), `nothing_to_compact`, `interrupted` or `blocked` (a PreCompact hook or an
-    unreadable goal). A turn counts as running while `compact`
+    unreadable goal). A `goal_state` event comes before each `goal` reply ([events.md](events.md)).
+    A turn counts as running while `compact`
     works, so an `interrupt` cancels it and leaves the history; one that comes later is refused
     `no_turn_running`. A billing error is the plain REPL's `credits_exhausted` `error` event, then
     the reply with `failed` and no lines; after another provider error the oldest messages are
@@ -1608,7 +1609,11 @@ resume(session_id) -> session                           # reattach from SQLite s
   current history, spend, and an interruption note, but not unfinished streamed text.
   Compaction can fold prompts and earlier work into a summary. If an interrupt stops a
   retry before it starts, the kernel saves the history from the attempt it was about to
-  retry. `--continue <id>` restores the last saved history and uses the next turn number.
+  retry. A failed attempt is rolled back by message id: the messages that existed before
+  the attempt and the ones a compaction added during it (its summary or fallback notice,
+  and a `PostCompact` note) stay; the attempt's own messages go and that compaction is not
+  undone or repeated. `--continue <id>` restores the last saved history and uses the next
+  turn number.
   Framed stdin EOF alone drains queued work.
 - **One-shot signals:** TERM, INT, HUP and QUIT sweep tracked groups before exiting by the signal.
   A process's own thread can still reap an unowned group leader while the sweep holds its group number.

@@ -3463,6 +3463,8 @@ type SteerAppliedSink = Box<dyn Fn(&[usize]) + Send + Sync>;
 
 pub struct ConversationRuntime<C, T> {
     session: Session,
+    /// Refs #768: ids a compaction added since the current turn snapshot was taken.
+    compaction_added: Vec<u64>,
     api_client: C,
     tool_executor: T,
     policy_engine: Box<dyn PolicyEngine>,
@@ -3742,19 +3744,26 @@ fn delegation_json(delegation: &DelegationInfo) -> String {
     .to_string()
 }
 
+/// Refs #768: a message survives a rollback when it existed before the attempt or a
+/// compaction added it during the attempt. Ids never come back into use.
+fn kept_by_rollback(first_id: u64, added: &[u64], id: u64) -> bool {
+    id < first_id || added.contains(&id)
+}
+
 /// chela#378: the pre-turn snapshot a transient-error rollback restores.
 ///
 /// `run_turn` dirties more than `session.messages` before the provider call
 /// can fail: the turn counter, the ping context, and (for a delegation input)
-/// `task_state`/`delegation_info` are all mutated up front. Truncating
-/// messages alone would leave an orphan armed delegation and a turn counter
+/// `task_state`/`delegation_info` are all mutated up front. Cutting messages
+/// alone would leave an orphan armed delegation and a turn counter
 /// that has counted a turn that no longer exists. Deliberately NOT
 /// snapshotted: the observer (append-only telemetry — a phantom turn-start
 /// event is harmless) and the usage tracker (the tokens were spent on the
 /// wire even though the response was corrupt; rolling them back would
 /// undercount and risk real context exhaustion later).
 struct TurnSnapshot {
-    message_count: usize,
+    /// The first id the attempt may allocate: ids below it existed before the attempt.
+    first_id: u64,
     turn_number: u32,
     current_ping: Option<PingContext>,
     task_state: Option<TaskState>,
@@ -3810,6 +3819,7 @@ where
         let turn_base_len = system_prompt.len();
         Self {
             session,
+            compaction_added: Vec::new(),
             api_client,
             tool_executor,
             policy_engine: policy_engine.into(),
@@ -3958,6 +3968,18 @@ where
     /// chela#888 P3a: the durable session goal, if one is set.
     pub fn goal(&self) -> Option<&str> {
         self.goal.as_deref()
+    }
+
+    /// chela#772: whether the session store holds the goal of this runtime. A store that is
+    /// missing or cannot be read answers `false`.
+    pub fn goal_saved(&self) -> bool {
+        let Some(goal) = self.goal.as_deref() else {
+            return false;
+        };
+        self.session_store
+            .as_ref()
+            .and_then(|store| store.load_goal().ok().flatten())
+            .is_some_and(|row| row.goal == goal)
     }
 
     /// chela#888 P3a: set the durable goal. Write-first: the store commits BEFORE memory
@@ -6900,7 +6922,16 @@ where
         if result.rewrote_session {
             self.last_request_estimate = None;
         }
+        let previous_ids: HashSet<u64> = self.session.messages.iter().map(|m| m.id).collect();
         self.session = result.compacted_session;
+        let added: Vec<u64> = self
+            .session
+            .messages
+            .iter()
+            .map(|m| m.id)
+            .filter(|id| !previous_ids.contains(id))
+            .collect();
+        self.compaction_added.extend(added);
         // Overflow may still restore the failed attempt. Settle mail only once the
         // surviving history is known, so a speculative cut cannot charge an attempt.
         if !defer_mail_audit {
@@ -6935,7 +6966,8 @@ where
                     trigger.label(),
                 );
                 let note = format!("[PostCompact hook output]\n{text}");
-                self.session.push(ConversationMessage::injected_text(note));
+                let id = self.session.push(ConversationMessage::injected_text(note));
+                self.compaction_added.push(id);
             }
         }
         // Belt-and-suspenders with `rebuild_session`'s explicit copy: this is
@@ -7317,8 +7349,9 @@ where
 
                     if !retryable || !within_budget || !budget_ok {
                         self.rollback_to_snapshot(&snapshot);
-                        self.mail
-                            .rollback(&self.session.messages, self.session_store.as_mut());
+                        let kept_ids: Vec<u64> =
+                            self.session.messages.iter().map(|m| m.id).collect();
+                        self.mail.rollback(&kept_ids, self.session_store.as_mut());
                         self.requeue_steers();
                         self.keep_plan_notes();
                         self.api_client.rollback_failed_turn();
@@ -7358,16 +7391,27 @@ where
                     // Preserve the whole attempt until we commit to retrying. A proactive
                     // compaction may have rewritten even the pre-turn part of this history.
                     let attempt = self.session.clone();
-                    let attempt_state = self.turn_snapshot();
+                    let attempt_state = self.position_snapshot();
                     let estimate = self.last_request_estimate;
                     let postponed_cut = self.postponed_text_cut;
                     self.rollback_to_snapshot(&snapshot);
                     self.api_client.rollback_failed_turn();
                     let overflow = error.is_context_overflow();
                     let settle_mail = |this: &mut Self, attempt: &Session| {
-                        let prefix = snapshot.message_count.min(attempt.messages.len());
-                        this.mail
-                            .rollback(&attempt.messages[..prefix], this.session_store.as_mut());
+                        // Compare with the messages of `attempt` that the rollback keeps —
+                        // the same rule as `rollback_to_snapshot`. On the overflow path a
+                        // second compaction has run, but it numbers from the preserved
+                        // `next_id`, so its ids are not in `attempt`: this is the rolled-back
+                        // list from before it.
+                        let kept: Vec<u64> = attempt
+                            .messages
+                            .iter()
+                            .filter(|m| {
+                                kept_by_rollback(snapshot.first_id, &this.compaction_added, m.id)
+                            })
+                            .map(|m| m.id)
+                            .collect();
+                        this.mail.rollback(&kept, this.session_store.as_mut());
                         if overflow {
                             this.mail
                                 .audit(&mut this.session, this.session_store.as_mut());
@@ -7396,13 +7440,14 @@ where
                             this.requeue_steers();
                             this.keep_plan_notes();
                             cleanup_prompts(this, turn_base_len);
+                            // The advice for each of these failures is to send the prompt again.
+                            forget_input(this);
                         };
                         let summary = match self.compact_with(&CompactTrigger::Auto, false, true) {
                             Ok(summary) => summary,
                             Err(error) => {
                                 abandon_retry(self);
                                 self.persist_session();
-                                forget_input(self);
                                 return Err(error);
                             }
                         };
@@ -7490,9 +7535,14 @@ where
             }
         };
         cleanup_prompts(self, turn_base_len);
-        if summary.ended == TurnEnd::Interrupted {
-            // An interrupted prompt can be sent again inside the dedup window.
+        if matches!(
+            summary.ended,
+            TurnEnd::Interrupted | TurnEnd::ContextExhausted
+        ) {
+            // The prompt can be sent again inside the dedup window.
             forget_input(self);
+        }
+        if summary.ended == TurnEnd::Interrupted {
             if self.turn_number != snapshot.turn_number {
                 self.session.push(ConversationMessage::injected_text(
                     "[chela: The preceding turn was interrupted before it finished.]",
@@ -7687,9 +7737,14 @@ where
         }
     }
 
-    fn turn_snapshot(&self) -> TurnSnapshot {
+    fn turn_snapshot(&mut self) -> TurnSnapshot {
+        self.compaction_added.clear();
+        self.position_snapshot()
+    }
+
+    fn position_snapshot(&self) -> TurnSnapshot {
         TurnSnapshot {
-            message_count: self.session.messages.len(),
+            first_id: self.session.next_id,
             turn_number: self.turn_number,
             current_ping: self.current_ping.clone(),
             task_state: self.task_state.clone(),
@@ -7722,7 +7777,10 @@ where
 
     fn rollback_to_snapshot(&mut self, snapshot: &TurnSnapshot) {
         self.postponed_text_cut = false;
-        self.session.messages.truncate(snapshot.message_count);
+        let added = &self.compaction_added;
+        self.session
+            .messages
+            .retain(|message| kept_by_rollback(snapshot.first_id, added, message.id));
         self.last_request_estimate = None;
         self.restore_turn_position(snapshot);
         // Preserve newly-armed task_state/delegation_info: if the snapshot
@@ -14832,6 +14890,7 @@ mod tests {
             m.plain_text().starts_with(&"p".repeat(1024))
                 && m.plain_text().contains("truncated by chela")
         }));
+        assert!(runtime.seen_user_inputs.is_empty(), "it can be sent again");
     }
 
     #[test]
@@ -15062,6 +15121,9 @@ mod tests {
             let text = m.plain_text();
             text.starts_with("old text ") && text.contains("truncated by chela")
         }));
+        // chela#715: the advice is to send the prompt again, so it is not a duplicate.
+        let resend = runtime.run_turn(&prompt);
+        assert!(!matches!(&resend, Ok(turn) if turn.ended == TurnEnd::DuplicateSkipped));
     }
 
     // chela#844 W3-1 — calibration at the runtime-loop level (B1, B5, B6, B7, B9).
@@ -15921,6 +15983,10 @@ mod tests {
             .run_turn("go")
             .expect_err("an unrecoverable overflow stays an error under an interrupt");
         assert!(error.is_context_exhausted_after_compaction(), "{error}");
+        assert!(
+            runtime.seen_user_inputs.is_empty(),
+            "a re-send must not be skipped as a duplicate"
+        );
     }
 
     /// Tool-error arm: a tool that fails while the interrupt lands is data, as
@@ -16792,6 +16858,10 @@ mod tests {
             .expect_err("a hook-blocked auto compaction must fail the turn");
 
         assert_eq!(error.kind(), "compaction_blocked_by_hook");
+        assert!(
+            runtime.seen_user_inputs.is_empty(),
+            "a re-send must not be skipped as a duplicate"
+        );
         assert!(error.to_string().contains("handoff stale"));
         assert!(
             !error.to_string().to_lowercase().contains("clear"),
@@ -29046,6 +29116,77 @@ mod subagent_batch_tests {
         );
     }
 
+    /// chela#715: a background result that arrives while the `done` response is in
+    /// flight is kept, and delivered with the next turn (plain or framed).
+    #[test]
+    fn background_result_waiting_at_done_reaches_the_next_turn() {
+        struct DoneThenQueue {
+            background: Arc<Mutex<Vec<String>>>,
+            requests: Arc<Mutex<Vec<ApiRequest>>>,
+            calls: usize,
+        }
+        impl ApiClient for DoneThenQueue {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    self.background
+                        .lock()
+                        .expect("lock")
+                        .push("Background agent a1 (rev) finished: ok\nreport".to_string());
+                    return Ok(finished(vec![
+                        AssistantEvent::ToolUse {
+                            id: "d1".to_string(),
+                            name: DONE_TOOL.to_string(),
+                            input: r#"{"summary":"finished"}"#.to_string(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ]));
+                }
+                self.requests.lock().expect("lock").push(request);
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("next".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+        for framed in [false, true] {
+            let executor = Batcher::default();
+            let background = Arc::clone(&executor.background);
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                DoneThenQueue {
+                    background,
+                    requests: Arc::clone(&requests),
+                    calls: 0,
+                },
+                executor,
+                Box::new(AllowAllPolicy) as Box<dyn PolicyEngine>,
+                vec!["system".to_string()],
+            );
+            let first = runtime.run_turn("go").expect("done turn");
+            assert_eq!(first.ended, TurnEnd::Done);
+            if framed {
+                runtime.set_framed_prompt("next");
+            }
+            runtime.run_turn("next").expect("next turn");
+            let requests = requests.lock().expect("lock");
+            let texts = request_user_texts(&requests[0]);
+            let prompt = texts
+                .iter()
+                .position(|text| text == "next")
+                .expect("next prompt");
+            let notice = texts
+                .iter()
+                .position(|text| text.contains("Background agent a1 (rev) finished: ok"))
+                .expect("background result");
+            assert!(
+                prompt < notice,
+                "framed={framed}: the result follows the next prompt: {texts:?}"
+            );
+        }
+    }
+
     /// chela#1378: the skill-prepare stderr line masks a registered secret value the
     /// model put in the skill name, and leaves an ordinary name verbatim.
     #[test]
@@ -29778,5 +29919,352 @@ mod image_refusal_tests {
         let (ended, calls) = turn(Also::StopsForCredit);
         assert_eq!(calls, 1);
         assert!(ended.unwrap_err().to_string().contains("out of credit"));
+    }
+}
+
+/// Refs #768: a rollback after an in-turn compaction keeps by message id, not by
+/// list length.
+#[cfg(test)]
+mod rollback_after_compaction_tests {
+    use super::{
+        ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, RuntimeError,
+        StaticToolExecutor, StreamOutcome, TurnEnd,
+    };
+    use crate::compact::CompactionConfig;
+    use crate::permissions::PermissionPolicy;
+    use chela_context::compaction::SUMMARY_PREFIX;
+    use chela_context::{ContentBlock, ConversationMessage, Session, TokenUsage};
+    use std::collections::BTreeMap;
+
+    const PROMPT: &str = "the failed prompt";
+
+    #[derive(Clone, Copy)]
+    enum Failure {
+        Fatal,
+        Transient,
+        Overflow,
+    }
+
+    struct TurnApi {
+        calls: usize,
+        failure: Failure,
+        requests: Vec<ApiRequest>,
+    }
+
+    impl ApiClient for TurnApi {
+        fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            if request.messages.first().is_some_and(|message| {
+                message
+                    .plain_text()
+                    .starts_with("Summarise this conversation:")
+            }) {
+                let transcript = request.messages[0].plain_text();
+                let text = if transcript.contains(PROMPT) {
+                    format!("earlier work covering {PROMPT}")
+                } else {
+                    "earlier work".to_string()
+                };
+                return Ok(finished(vec![
+                    AssistantEvent::TextDelta(text),
+                    AssistantEvent::Usage(TokenUsage {
+                        input_tokens: 5,
+                        output_tokens: 3,
+                        ..TokenUsage::default()
+                    }),
+                    AssistantEvent::MessageStop,
+                ]));
+            }
+            self.calls += 1;
+            let call = self.calls;
+            self.requests.push(request);
+            match call {
+                1 => Ok(finished(vec![
+                    AssistantEvent::ToolUse {
+                        id: "c1".to_string(),
+                        name: "noop".to_string(),
+                        input: "{}".to_string(),
+                    },
+                    AssistantEvent::ToolUse {
+                        id: "c2".to_string(),
+                        name: "noop".to_string(),
+                        input: "{}".to_string(),
+                    },
+                    AssistantEvent::Usage(TokenUsage {
+                        input_tokens: 850,
+                        ..TokenUsage::default()
+                    }),
+                    AssistantEvent::MessageStop,
+                ])),
+                2 => Err(match self.failure {
+                    Failure::Fatal => RuntimeError::new("fatal provider error"),
+                    Failure::Transient => RuntimeError::transient("network blip"),
+                    Failure::Overflow => {
+                        RuntimeError::new("413 Payload Too Large: context_length_exceeded")
+                    }
+                }),
+                _ => Ok(finished(vec![
+                    AssistantEvent::TextDelta("finished".to_string()),
+                    AssistantEvent::Usage(TokenUsage {
+                        input_tokens: 50,
+                        ..TokenUsage::default()
+                    }),
+                    AssistantEvent::MessageStop,
+                ])),
+            }
+        }
+    }
+
+    fn finished(events: Vec<AssistantEvent>) -> StreamOutcome {
+        StreamOutcome {
+            events,
+            provider_finished: true,
+        }
+    }
+
+    fn pre_attempt_session() -> Session {
+        let mut session = Session::new();
+        for i in 0..4 {
+            session.push(ConversationMessage::user_text(format!(
+                "old {i} {}",
+                "o".repeat(400)
+            )));
+        }
+        session.push(ConversationMessage::assistant(vec![
+            ContentBlock::ToolUse {
+                id: "old-call".to_string(),
+                name: "noop".to_string(),
+                input: "{}".to_string(),
+            },
+        ]));
+        session.push(ConversationMessage::tool_result(
+            "old-call",
+            "noop",
+            "old result",
+            false,
+        ));
+        for i in 4..6 {
+            session.push(ConversationMessage::user_text(format!(
+                "old {i} {}",
+                "o".repeat(400)
+            )));
+        }
+        session
+    }
+
+    fn runtime(failure: Failure, keep: usize) -> ConversationRuntime<TurnApi, StaticToolExecutor> {
+        ConversationRuntime::new(
+            pre_attempt_session(),
+            TurnApi {
+                calls: 0,
+                failure,
+                requests: Vec::new(),
+            },
+            StaticToolExecutor::new().register("noop", |_| Ok("ok".to_string())),
+            PermissionPolicy::allow_all(),
+            vec!["system".to_string()],
+        )
+        .with_context_window(1_000)
+        .with_compaction_config(CompactionConfig {
+            preserve_recent_messages: keep,
+            ..CompactionConfig::default()
+        })
+        .with_retry_backoff_base(0.0)
+    }
+
+    /// One tool call per result and one result per tool call.
+    fn assert_tool_pairs(messages: &[ConversationMessage]) {
+        let mut calls: BTreeMap<String, usize> = BTreeMap::new();
+        let mut results: BTreeMap<String, usize> = BTreeMap::new();
+        for block in messages.iter().flat_map(|message| &message.blocks) {
+            match block {
+                ContentBlock::ToolUse { id, .. } => *calls.entry(id.clone()).or_default() += 1,
+                ContentBlock::ToolResult { tool_use_id, .. } => {
+                    *results.entry(tool_use_id.clone()).or_default() += 1
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(calls, results, "unpaired tool calls/results: {messages:#?}");
+    }
+
+    fn has_tool_id(messages: &[ConversationMessage], wanted: &str) -> bool {
+        messages
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .any(|block| match block {
+                ContentBlock::ToolUse { id, .. } => id == wanted,
+                ContentBlock::ToolResult { tool_use_id, .. } => tool_use_id == wanted,
+                _ => false,
+            })
+    }
+
+    fn assert_fresh_ids(session: &Session) {
+        let mut ids: Vec<u64> = session.messages.iter().map(|m| m.id).collect();
+        ids.sort_unstable();
+        let before = ids.len();
+        ids.dedup();
+        assert_eq!(ids.len(), before, "duplicate message ids: {ids:?}");
+        let max = ids.last().copied().unwrap_or(0);
+        assert!(
+            session.next_id > max,
+            "next_id {} would reuse id {max}",
+            session.next_id
+        );
+    }
+
+    fn assert_summary_once(messages: &[ConversationMessage]) {
+        assert!(
+            messages[0].plain_text().starts_with(SUMMARY_PREFIX),
+            "{:?}",
+            messages[0].plain_text()
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m.plain_text().starts_with(SUMMARY_PREFIX))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn failed_turn_rolls_back_by_id_after_an_in_turn_compaction() {
+        let mut runtime = runtime(Failure::Fatal, 8);
+        assert!(!runtime.run_turn(PROMPT).unwrap_err().is_transient());
+        let messages = &runtime.session().messages;
+        assert_eq!(messages.len(), 5, "{messages:#?}");
+        assert_summary_once(messages);
+        assert_tool_pairs(messages);
+        assert!(has_tool_id(messages, "old-call"));
+        assert!(!has_tool_id(messages, "c1"));
+        assert!(!has_tool_id(messages, "c2"));
+        assert!(messages.iter().all(|m| m.plain_text() != PROMPT));
+        assert_fresh_ids(runtime.session());
+    }
+
+    #[test]
+    fn retried_turn_after_an_in_turn_compaction_starts_from_the_rolled_back_history() {
+        let mut runtime = runtime(Failure::Transient, 8);
+        let summary = runtime.run_turn(PROMPT).expect("retry succeeds");
+        assert_eq!(summary.ended, TurnEnd::AssistantStopped);
+        let requests = &runtime.api_client_ref().requests;
+        assert_eq!(requests.len(), 3, "{requests:#?}");
+        let retried = &requests[2].messages;
+        assert_tool_pairs(retried);
+        assert_summary_once(retried);
+        assert_eq!(
+            retried.iter().filter(|m| m.plain_text() == PROMPT).count(),
+            1
+        );
+        assert!(!has_tool_id(retried, "c1"));
+        assert!(!has_tool_id(retried, "c2"));
+
+        let messages = &runtime.session().messages;
+        assert_eq!(messages.len(), 7, "{messages:#?}");
+        assert_tool_pairs(messages);
+        assert_summary_once(messages);
+        assert_eq!(
+            messages.iter().filter(|m| m.plain_text() == PROMPT).count(),
+            1
+        );
+        assert!(!has_tool_id(messages, "c1"));
+        assert!(!has_tool_id(messages, "c2"));
+        let prompt_id = messages
+            .iter()
+            .find(|m| m.plain_text() == PROMPT)
+            .unwrap()
+            .id;
+        assert!(
+            prompt_id > messages[0].id,
+            "prompt id {prompt_id} is not after summary id {}",
+            messages[0].id
+        );
+        assert_fresh_ids(runtime.session());
+    }
+
+    #[test]
+    fn overflow_after_an_in_turn_compaction_rolls_back_by_id_and_retries() {
+        let mut runtime = runtime(Failure::Overflow, 8);
+        let summary = runtime.run_turn(PROMPT).expect("overflow retries");
+        assert_eq!(summary.ended, TurnEnd::AssistantStopped);
+        let requests = &runtime.api_client_ref().requests;
+        assert_eq!(requests.len(), 3, "{requests:#?}");
+        let retried = &requests[2].messages;
+        assert_tool_pairs(retried);
+        assert_summary_once(retried);
+        assert_eq!(
+            retried.iter().filter(|m| m.plain_text() == PROMPT).count(),
+            1
+        );
+        assert!(!has_tool_id(retried, "c1"));
+        assert!(!has_tool_id(retried, "c2"));
+
+        let messages = &runtime.session().messages;
+        assert_eq!(messages.len(), 7, "{messages:#?}");
+        assert_tool_pairs(messages);
+        assert_summary_once(messages);
+        assert_eq!(
+            messages.iter().filter(|m| m.plain_text() == PROMPT).count(),
+            1
+        );
+        assert!(!has_tool_id(messages, "c1"));
+        assert!(!has_tool_id(messages, "c2"));
+        let prompt_id = messages
+            .iter()
+            .find(|m| m.plain_text() == PROMPT)
+            .unwrap()
+            .id;
+        assert!(
+            prompt_id > messages[0].id,
+            "prompt id {prompt_id} is not after summary id {}",
+            messages[0].id
+        );
+        assert_fresh_ids(runtime.session());
+    }
+
+    #[test]
+    fn compaction_covering_the_attempt_prompt_still_rolls_the_attempt_back() {
+        let mut runtime = runtime(Failure::Fatal, 3);
+        assert!(!runtime.run_turn(PROMPT).unwrap_err().is_transient());
+        let messages = &runtime.session().messages;
+        assert_eq!(messages.len(), 1, "{messages:#?}");
+        assert_summary_once(messages);
+        assert!(
+            messages[0].plain_text().contains(PROMPT),
+            "fixture: the summary does not cover the attempt prompt: {:?}",
+            messages[0].plain_text()
+        );
+        assert_tool_pairs(messages);
+        assert!(!has_tool_id(messages, "c1"));
+        assert!(!has_tool_id(messages, "c2"));
+        assert!(messages.iter().all(|m| m.plain_text() != PROMPT));
+        assert_fresh_ids(runtime.session());
+    }
+
+    #[test]
+    fn post_compact_note_from_an_in_turn_compaction_survives_the_rollback_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PostCompact": [{"command": ["sh", "-c", "printf hook-note"]}]
+        }))
+        .unwrap();
+        let mut runtime = runtime(Failure::Fatal, 8)
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(dir.path());
+        assert!(!runtime.run_turn(PROMPT).unwrap_err().is_transient());
+        let messages = &runtime.session().messages;
+        assert_eq!(messages.len(), 6, "{messages:#?}");
+        assert_summary_once(messages);
+        let notes: Vec<_> = messages
+            .iter()
+            .filter(|m| m.plain_text().starts_with("[PostCompact hook output]"))
+            .collect();
+        assert_eq!(notes.len(), 1, "{messages:#?}");
+        assert!(notes[0].plain_text().contains("hook-note"));
+        assert_tool_pairs(messages);
+        assert!(!has_tool_id(messages, "c1"));
+        assert!(!has_tool_id(messages, "c2"));
+        assert!(messages.iter().all(|m| m.plain_text() != PROMPT));
+        assert_fresh_ids(runtime.session());
     }
 }

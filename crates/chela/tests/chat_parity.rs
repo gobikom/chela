@@ -2250,6 +2250,132 @@ fn a_goal_answer_is_redacted_and_the_goal_reaches_the_model() {
     chat.finish();
 }
 
+/// Waits for a framed goal command's `goal_state` and its reply, and asserts the state event
+/// came first.
+fn goal_state_before_reply(chat: &mut Chat, id: &str) -> Value {
+    let find = |c: &Chat| -> Option<(usize, usize, Value)> {
+        let events = c.events();
+        let ack = events
+            .iter()
+            .position(|e| e["type"] == "input_ack" && e["input_id"] == id)?;
+        let state = events
+            .iter()
+            .position(|e| e["type"] == "goal_state" && e["input_id"] == id)?;
+        let reply = events[ack + 1..]
+            .iter()
+            .position(|e| e["type"] == "command_reply" && e["command"] == "goal")?;
+        let reply = ack + 1 + reply;
+        Some((state, reply, events[state].clone()))
+    };
+    chat.wait("the goal_state and its reply", |c| find(c).is_some());
+    let (state, reply, event) = find(chat).expect("just seen");
+    let sent = chat
+        .events()
+        .iter()
+        .filter(|e| e["type"] == "goal_state" && e["input_id"] == id)
+        .count();
+    assert_eq!(sent, 1, "{}", chat.report());
+    assert!(
+        state < reply,
+        "goal_state must precede the reply: {}",
+        chat.report()
+    );
+    event
+}
+
+#[test]
+fn framed_goal_state_reports_set_show_refused_and_clear() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, _| Reply::text("ok"));
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+
+    let id = chat.frame(command_frame("goal", "ship it"));
+    let state = goal_state_before_reply(&mut chat, &id);
+    assert_eq!(state["input_id"], json!(id));
+    assert_eq!(state["state"], "set");
+    assert_eq!(state["text"], "ship it");
+    assert_eq!(state["saved"], true);
+
+    let id = chat.frame(command_frame("goal", ""));
+    let state = goal_state_before_reply(&mut chat, &id);
+    assert_eq!(state["input_id"], json!(id));
+    assert_eq!(state["state"], "set");
+    assert_eq!(state["text"], "ship it");
+    assert_eq!(state["saved"], true);
+
+    let id = chat.frame(command_frame("goal", &"x".repeat(2001)));
+    let state = goal_state_before_reply(&mut chat, &id);
+    assert_eq!(state["input_id"], json!(id));
+    assert_eq!(state["state"], "set");
+    assert_eq!(state["text"], "ship it");
+    assert_eq!(state["saved"], true);
+
+    let id = chat.frame(command_frame("goal", "clear"));
+    let state = goal_state_before_reply(&mut chat, &id);
+    assert_eq!(state["input_id"], json!(id));
+    assert_eq!(state["state"], "none");
+    assert!(state.get("text").is_none(), "{state}");
+    assert!(state.get("saved").is_none(), "{state}");
+    chat.finish();
+}
+
+#[test]
+fn framed_goal_state_text_is_redacted() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, _| Reply::text("ok"));
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+    let token = format!("ghp_{}", "abcdefghijklmnopqrstuvwxyz0123456789");
+    let id = chat.frame(command_frame("goal", &format!("ship it with {token}")));
+    let state = goal_state_before_reply(&mut chat, &id);
+    assert_eq!(state["input_id"], json!(id));
+    assert_eq!(state["state"], "set");
+    assert_eq!(state["text"], "ship it with [REDACTED:github-token]");
+    assert_eq!(state["saved"], true);
+    assert!(!chat.report().contains(&token), "{}", chat.report());
+    chat.finish();
+}
+
+#[test]
+fn framed_goal_state_reports_saved_false_without_a_store() {
+    let sandbox = Sandbox::new();
+    std::fs::create_dir_all(sandbox.path("chela-home/sessions.db")).unwrap();
+    let mock = Mock::start(|_, _| Reply::text("ok"));
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+    let id = chat.frame(command_frame("goal", "ship it"));
+    let state = goal_state_before_reply(&mut chat, &id);
+    assert_eq!(state["input_id"], json!(id));
+    assert_eq!(state["state"], "set");
+    assert_eq!(state["text"], "ship it");
+    assert_eq!(state["saved"], false);
+    chat.finish();
+}
+
+/// `saved` compares with the stored row, and a failed write still tells the goal that is in use.
+#[test]
+fn framed_goal_state_follows_the_store() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, _| Reply::text("ok"));
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+    let id = chat.frame(command_frame("goal", "ship it"));
+    assert_eq!(goal_state_before_reply(&mut chat, &id)["saved"], true);
+
+    let db = rusqlite::Connection::open(sandbox.path("chela-home/sessions.db")).unwrap();
+    assert_eq!(db.execute("UPDATE goals SET goal='other'", []).unwrap(), 1);
+    let id = chat.frame(command_frame("goal", ""));
+    let state = goal_state_before_reply(&mut chat, &id);
+    assert_eq!(state["text"], "ship it");
+    assert_eq!(state["saved"], false);
+
+    db.execute("DROP TABLE goals", []).unwrap();
+    let id = chat.frame(command_frame("goal", "a new goal"));
+    let state = goal_state_before_reply(&mut chat, &id);
+    assert_eq!(state["state"], "set");
+    assert_eq!(state["text"], "ship it");
+    assert_eq!(state["saved"], false);
+    assert_eq!(codes(&chat, "goal").last().unwrap(), "failed");
+    chat.finish();
+}
+
 /// An interrupt stops the summariser and leaves the history; one that comes after `/compact` is
 /// refused and does not touch the next prompt.
 #[test]
@@ -3864,6 +3990,163 @@ fn framed_terminal_chat_sigterm_keeps_exit_zero_after_provider_auth() {
 }
 
 #[test]
+fn unknown_slash_prompt_retries_like_an_ordinary_one() {
+    let mut shapes = Vec::new();
+    for prompt in ["/unknown do it", "do it"] {
+        let sandbox = Sandbox::new();
+        std::fs::write(
+            sandbox.path("chela-home/config.json"),
+            r#"{"max_retries":0,"rate_limit_max_retries":0}"#,
+        )
+        .unwrap();
+        let failed = Arc::new(AtomicBool::new(false));
+        let fail = failed.clone();
+        let mock = Mock::start(move |_, _| {
+            if fail.load(Ordering::SeqCst) {
+                Reply::text("recovered")
+            } else {
+                Reply::error("mock provider failure")
+            }
+        });
+        let mut chat = Chat::start(Loop::Plain, &sandbox, &mock, &[]);
+        chat.say(prompt);
+        chat.wait_turns(1);
+        failed.store(true, Ordering::SeqCst);
+        let sent = mock.bodies().len();
+        chat.say("/retry");
+        chat.wait("the retry outcome", |c| {
+            c.mock.bodies().len() > sent
+                || c.events()
+                    .iter()
+                    .any(|e| e["type"] == "error" && e["code"] == "retry_failed")
+        });
+        let bodies = mock.bodies();
+        assert_eq!(
+            bodies.len(),
+            sent + 1,
+            "{prompt:?}: the retry must be sent: {}",
+            chat.report()
+        );
+        assert!(
+            last_prompt(&bodies[sent]).contains(prompt),
+            "{prompt:?}: {}",
+            bodies[sent]
+        );
+        assert!(
+            !chat
+                .events()
+                .iter()
+                .any(|e| e["stop_reason"] == "duplicate_skipped"),
+            "{prompt:?}: {}",
+            chat.report()
+        );
+        assert!(
+            !chat
+                .stderr
+                .lock()
+                .unwrap()
+                .contains("duplicate message skipped"),
+            "{prompt:?}: {}",
+            chat.report()
+        );
+        let body: Value = serde_json::from_str(&bodies[sent]).unwrap();
+        let shape: Vec<(String, String)> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                let text = m["content"]
+                    .to_string()
+                    .replace(prompt, "<P>")
+                    .replace("/unknown do it", "<P>")
+                    .replace("do it", "<P>");
+                (m["role"].as_str().unwrap().to_string(), text)
+            })
+            .collect();
+        shapes.push(shape);
+        chat.finish();
+    }
+    assert_eq!(shapes[0], shapes[1], "the histories must match");
+}
+
+#[test]
+fn one_shot_warns_about_a_background_result_it_did_not_use() {
+    let sandbox = Sandbox::new();
+    write_agent(&sandbox);
+    let logs = sandbox.path("chela-home/logs");
+    let mock = Mock::start_with_stream(move |body, _, _| {
+        if !is_parent(body) {
+            return Reply::text("child report");
+        }
+        match body.matches(r#""type":"tool_result""#).count() {
+            0 => start_reviewer(),
+            _ => {
+                // Let the child finish and its completion notice reach the queue
+                // before the model ends the one-shot turn with `done`.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    let done = std::fs::read_dir(&logs)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .any(|entry| {
+                            entry
+                                .file_name()
+                                .to_string_lossy()
+                                .starts_with("events-parent-parent-")
+                                && std::fs::read_to_string(entry.path())
+                                    .is_ok_and(|text| text.contains("\"subagent_end\""))
+                        });
+                    if done {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                Reply::tool("done", &json!({"summary": "started it"}))
+            }
+        }
+    });
+    let out = Command::new(env!("CARGO_BIN_EXE_chela"))
+        .args([
+            "-p",
+            "go",
+            "--output-format",
+            "stream-json",
+            "--policy",
+            "allow-all",
+        ])
+        .current_dir(sandbox.path("ws"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", sandbox.path("home"))
+        .env("CHELA_HOME", sandbox.path("chela-home"))
+        .env("CLAUDE_CONFIG_HOME", sandbox.path("no-claude-store"))
+        .env("TMPDIR", sandbox.path("tmp"))
+        .env("CHELA_MODEL", "claude-opus-5")
+        .env("CHELA_EVENT_LOG", "1")
+        .env("CHELA_AGENT_ID", "parent")
+        .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+        .env("ANTHROPIC_BASE_URL", &mock.url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("spawn chela");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("background result was not used"),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
+#[test]
 fn closed_stderr_does_not_panic_before_a_one_shot_prompt() {
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
@@ -4831,4 +5114,53 @@ fn read_request(stream: &mut TcpStream) -> Option<String> {
     let mut body = vec![0; len];
     reader.read_exact(&mut body).ok()?;
     Some(String::from_utf8_lossy(&body).into_owned())
+}
+
+#[test]
+fn one_shot_warns_about_background_work_that_still_runs() {
+    let sandbox = Sandbox::new();
+    write_agent(&sandbox);
+    let (started, child_started) = std::sync::mpsc::channel();
+    let child_started = std::sync::Mutex::new(child_started);
+    let started = std::sync::Mutex::new(started);
+    let mock = Mock::start_with_stream(move |body, _, _| {
+        if !is_parent(body) {
+            let _ = started.lock().unwrap().send(());
+            std::thread::sleep(Duration::from_secs(60));
+            return Reply::text("child report");
+        }
+        match body.matches(r#""type":"tool_result""#).count() {
+            0 => start_reviewer(),
+            _ => {
+                let _ = child_started
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(20));
+                Reply::tool("done", &json!({"summary": "started it"}))
+            }
+        }
+    });
+    let out = Command::new(env!("CARGO_BIN_EXE_chela"))
+        .args(["-p", "go", "--output-format", "stream-json"])
+        .args(["--policy", "allow-all"])
+        .current_dir(sandbox.path("ws"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", sandbox.path("home"))
+        .env("CHELA_HOME", sandbox.path("chela-home"))
+        .env("CLAUDE_CONFIG_HOME", sandbox.path("no-claude-store"))
+        .env("TMPDIR", sandbox.path("tmp"))
+        .env("CHELA_MODEL", "claude-opus-5")
+        .env("CHELA_AGENT_ID", "parent")
+        .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+        .env("ANTHROPIC_BASE_URL", &mock.url)
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn chela");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("background work was still running"),
+        "{stderr}"
+    );
 }

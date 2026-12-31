@@ -329,7 +329,7 @@ pub struct Live {
     pub batches: Vec<String>,
     /// A diff `tool_result` collapsed below 100 cols (AC-649-J): the full styled
     /// lines, ready to append via ctrl+o. Inline-viewport rows are write-once —
-    /// `insert_before` cannot edit an already-flushed row — so "expand" means
+    /// Already-flushed rows cannot be edited, so "expand" means
     /// appending the full diff as new rows, not replacing the collapsed one.
     pub last_collapsed_diff: Option<Vec<Logical>>,
     /// The last quiet group or multi-line output, scrubbed and capped for ctrl+o.
@@ -1437,7 +1437,7 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
                 .map(|l| vec![s(crate::scrub::scrub(&sanitize(l.to_string())), dim())])
                 .collect()
         }
-        "steer_applied" => vec![],
+        "steer_applied" | "goal_state" => vec![],
         "input_received" | "input_taken" => {
             let fact = input.expect("input events were parsed above");
             if live.input_events && live.steers.is_empty() {
@@ -4428,8 +4428,9 @@ mod tests {
     /// until someone decides how it is shown.
     #[test]
     fn every_kernel_event_is_drawn_or_silent_by_choice() {
-        const SILENT: [&str; 17] = [
+        const SILENT: [&str; 18] = [
             "steer_applied",
+            "goal_state",
             // State only: the strip, the panel, the cost or the input queue shows it.
             "turn_start",
             "task_start",

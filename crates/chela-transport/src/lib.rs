@@ -123,6 +123,16 @@ pub enum InputKind {
     Quit,
 }
 
+/// chela#772: `goal_state.state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalStateKind {
+    /// A goal is set; `goal_state.text` and `goal_state.saved` are present.
+    Set,
+    /// No goal is set.
+    None,
+}
+
 /// chela#651 P1a / chela#827 PR-A: `process_end.reason` — why a session
 /// (framed, or plain `--interactive`) ended other than by a user `end`.
 /// Every non-clean cause exits 10 (fail-closed) except `idle_timeout` and
@@ -516,6 +526,18 @@ pub enum Event {
     /// or get `not_delivered` after rollback.
     SteerApplied {
         input_ids: Vec<String>,
+    },
+    /// chela#772: the state after a framed `/goal` command, before its `command_reply`.
+    /// `input_id` is the command frame's id, as in `steer_applied`.
+    GoalState {
+        input_id: String,
+        state: GoalStateKind,
+        /// The whole goal made safe to show (secrets masked), only when `state` is `set`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        /// Whether the session store was read and holds this goal, only when `state` is `set`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        saved: Option<bool>,
     },
     /// chela#651 P1b: a tool call needs the human's approval (`--approval-channel`
     /// only). Answer with an `approval_answer` frame echoing `id` as `request_id`
@@ -1097,6 +1119,7 @@ impl Event {
             Self::InputReceived { .. } => "input_received",
             Self::InputTaken { .. } => "input_taken",
             Self::SteerApplied { .. } => "steer_applied",
+            Self::GoalState { .. } => "goal_state",
             Self::InterruptPending { .. } => "interrupt_pending",
             Self::AttachChanged { .. } => "attach_changed",
             Self::InputRejected { .. } => "input_rejected",
@@ -5336,6 +5359,41 @@ mod subagent_event_tests {
             r#"{"type":"steer_applied","input_ids":["a","b"]}"#
         );
         assert_eq!(applied.type_name(), "steer_applied");
+    }
+
+    #[test]
+    fn goal_state_serializes_with_optional_fields_absent() {
+        let set = Event::GoalState {
+            input_id: "a".into(),
+            state: GoalStateKind::Set,
+            text: Some("ship it".into()),
+            saved: Some(true),
+        };
+        assert_eq!(
+            serde_json::to_string(&set).unwrap(),
+            r#"{"type":"goal_state","input_id":"a","state":"set","text":"ship it","saved":true}"#
+        );
+        assert_eq!(set.type_name(), "goal_state");
+        let unsaved = Event::GoalState {
+            input_id: "b".into(),
+            state: GoalStateKind::Set,
+            text: Some("ship it".into()),
+            saved: Some(false),
+        };
+        assert_eq!(
+            serde_json::to_string(&unsaved).unwrap(),
+            r#"{"type":"goal_state","input_id":"b","state":"set","text":"ship it","saved":false}"#
+        );
+        let none = Event::GoalState {
+            input_id: "c".into(),
+            state: GoalStateKind::None,
+            text: None,
+            saved: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&none).unwrap(),
+            r#"{"type":"goal_state","input_id":"c","state":"none"}"#
+        );
     }
 
     /// chela#1013 AC-A6: each input event serializes with its snake_case names and no
