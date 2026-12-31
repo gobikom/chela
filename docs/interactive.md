@@ -22,7 +22,10 @@ is still unresolved. If a signal ends the framed session, it keeps exit 0 and re
 
 With `--proactive`, background work, timers and mail can start a turn while the chat is
 idle and its goal is active. Your queued input goes first. A wake is a prompt, not a command,
-and `/retry` never retries it. Use `/proactive status`, `/proactive pause 5m` or
+and `/retry` never retries a task goal created by a wake in this session. A typed task
+can still be retried if it failed during a wake that continued it. If the last failure
+was a wake and there is nothing else to retry, `/retry` says the wake cannot be retried.
+Use `/proactive status`, `/proactive pause 5m` or
 `/proactive off` to control wakes. A hard STOP stays in force after the file is removed;
 use `/proactive resume` to release it. If a STOP file is present at startup, wakes are
 never armed in that session, even after `/proactive resume`.
@@ -37,6 +40,11 @@ is refused, nothing runs, and that proposal is used up. This holds in both the p
 framed chat.
 
 ## Commands
+
+`/retry` can resume a failed task even if an earlier run of the same task goal was already
+retried. In a framed chat, two separately sent idle steers with the same text each run as a
+prompt (agent mail still uses body deduplication). Delivering the same frame ID again does
+not run it again.
 
 `/changes` lists the files written by each turn, newest first. `/undo [N] [path ...]`
 undoes those changes; `/redo [N] [path ...]` reapplies them. Omit `N` to undo the
@@ -105,6 +113,8 @@ running; monitor descriptions go through the monitor's secret redactor.
 At the end of a tool batch, auto-compaction triggers above 80% of the window, counting the
 provider's last measured occupancy plus estimated growth from the new assistant message and
 tool results. Growth in text is scaled by the task's token-density ratio; image growth is not.
+If only the prediction triggers compaction and even the shortest text cuts would leave the
+session over target, chela keeps the text whole and sends the next request anyway.
 Compaction sizes the summary with a local `chars/4` estimate, which under-reads dense
 content: source code, JSON and non-Latin text. Since chela#844 W3-1, chela keeps a
 per-task ratio: the provider's token count for a request divided by the local

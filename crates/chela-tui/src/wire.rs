@@ -308,6 +308,7 @@ mod tests {
     fn each_line_becomes_its_frame_or_is_refused() {
         for (line, want) in [
             ("hi", json!({"type": "prompt", "text": "hi"})),
+            ("\t \na\tb\n \t", json!({"type": "prompt", "text": "a\tb"})),
             (" a\n b ", json!({"type": "prompt", "text": "a\n b"})),
             ("/model opus", json!({"type": "set_model", "model": "opus"})),
             ("STOP", json!({"type": "interrupt"})),

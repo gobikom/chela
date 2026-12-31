@@ -1,0 +1,4 @@
+# Refs chela#715: draft geometry, word-wrapped notices, and safe quit reports for waiting steers.
+# Production LOC from scripts/loc-count.py: chela-tui 9071 to 9269 (cap before this file: 9071).
+[budgets]
+chela-tui = 198

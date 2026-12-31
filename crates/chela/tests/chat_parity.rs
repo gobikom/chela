@@ -767,8 +767,173 @@ fn framed_exit_stops_a_wake_in_flight() {
 }
 
 #[test]
-fn framed_failed_wake_leaves_the_human_retry_target_alone() {
+fn provider_errors_on_wakes_match_typed_turns() {
+    for kind in [Loop::Plain, Loop::Framed] {
+        for status in ["400 Bad Request", "529 Overloaded"] {
+            failed_wake(kind, Some(status), true);
+        }
+    }
+}
+
+#[test]
+fn wake_failures_never_replace_a_typed_retry_target() {
+    for kind in [Loop::Plain, Loop::Framed] {
+        for human_failed in [false, true] {
+            failed_wake(kind, None, human_failed);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn wake_created_goals_are_not_retry_targets_in_plain_chat() {
+    wake_retry_origin(Loop::Plain);
+}
+
+#[cfg(unix)]
+#[test]
+fn wake_created_goals_are_not_retry_targets_in_framed_chat() {
+    wake_retry_origin(Loop::Framed);
+}
+
+fn wake_retry_origin(kind: Loop) {
+    for (typed_goal, wake_goal, wake_end, expected) in [
+        (
+            None,
+            Some("wake goal"),
+            "503 Service Unavailable",
+            "typed billing prompt",
+        ),
+        (
+            Some("typed goal"),
+            None,
+            "503 Service Unavailable",
+            "Goal: typed goal",
+        ),
+        (
+            Some("typed goal"),
+            None,
+            "400 Bad Request",
+            "Goal: typed goal",
+        ),
+        (
+            Some("typed goal"),
+            Some("typed goal"),
+            "success",
+            "typed billing prompt",
+        ),
+    ] {
+        let sandbox = Sandbox::new();
+        std::fs::write(
+            sandbox.path("chela-home/config.json"),
+            r#"{"max_retries":0}"#,
+        )
+        .unwrap();
+        let wake_start = 2 + usize::from(typed_goal.is_some());
+        let mock = Mock::start(move |body, n| {
+            let prompt = last_prompt(body);
+            if prompt.contains("typed billing prompt") {
+                return Reply::out_of_credits();
+            }
+            if prompt.contains("[RETRY]") {
+                return Reply::text("retry ran");
+            }
+            match n {
+                0 => Reply::tool("wake_after", &json!({"seconds": 10})),
+                1 if typed_goal.is_some() => {
+                    Reply::tool("set_task_goal", &json!({"goal": typed_goal}))
+                }
+                n if n < wake_start => Reply::text("ready"),
+                n if n == wake_start && wake_goal.is_some() => {
+                    Reply::tool("set_task_goal", &json!({"goal": wake_goal}))
+                }
+                _ if wake_end == "success" => Reply::text("wake done"),
+                _ => Reply::failed(wake_end, "wake failure"),
+            }
+        });
+        let mut chat = Chat::start(
+            kind,
+            &sandbox,
+            &mock,
+            &["--policy", "allow-all", "--proactive"],
+        );
+        send_command(&mut chat, kind, "goal", "ship it");
+        chat.wait_evidence(command_text(kind, "goal", "goal set"));
+        chat.say("set timer");
+        chat.wait_turns(2);
+        chat.wait_event("task_start", "timer");
+        if wake_end != "400 Bad Request" {
+            chat.say("typed billing prompt");
+            chat.wait_turns(3);
+        }
+        let requests = mock.bodies().len();
+        send_command(&mut chat, kind, "retry", "");
+        chat.wait("retry outcome", |c| {
+            c.mock.bodies().len() > requests
+                || c.events().iter().any(|e| e["code"] == "retry_failed")
+        });
+        let bodies = mock.bodies();
+        if typed_goal.is_none() && wake_goal == Some("wake goal") {
+            let typed = bodies[..requests]
+                .iter()
+                .find(|body| last_prompt(body).contains("typed billing prompt"))
+                .expect("first typed request");
+            let retry = bodies.get(requests).expect("retried typed request");
+            let wake_state = r"# Current Task State\nPhase: planning\nGoal: wake goal";
+            let first = last_prompt(typed);
+            let replay = last_prompt(retry);
+            assert!(
+                first.contains(wake_state),
+                "{kind:?}, first attempt: {first}"
+            );
+            assert_eq!(
+                replay.contains(wake_state),
+                kind == Loop::Framed,
+                "{replay}"
+            );
+        }
+        let replay = bodies.get(requests).map(|body| {
+            let body: Value = serde_json::from_str(body).unwrap();
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find_map(|m| {
+                    (m["role"] == "user")
+                        .then(|| m["content"][0]["text"].as_str())
+                        .flatten()
+                })
+                .unwrap_or_default()
+                .to_string()
+        });
+        assert!(
+            replay.as_ref().is_some_and(|text| text.contains(expected)),
+            "{kind:?}: expected {expected}, got {replay:?}"
+        );
+        chat.finish();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn done_failure_wake_explains_retry_in_plain_chat() {
+    failed_wake(Loop::Plain, Some("done_failure"), false);
+}
+
+#[cfg(unix)]
+#[test]
+fn done_failure_wake_explains_retry_in_framed_chat() {
+    failed_wake(Loop::Framed, Some("done_failure"), false);
+}
+
+fn failed_wake(kind: Loop, status: Option<&'static str>, human_failed: bool) {
     let sandbox = Sandbox::new();
+    std::fs::write(
+        sandbox.path("chela-home/config.json"),
+        r#"{"max_retries":0}"#,
+    )
+    .unwrap();
     write_agent(&sandbox);
     let child = Gate::default();
     let child_reply = child.clone();
@@ -778,7 +943,13 @@ fn framed_failed_wake_leaves_the_human_retry_target_alone() {
             return Reply::text("child report");
         }
         if is_wake(body) || last_prompt(body).contains("keep this prompt") {
-            Reply::out_of_credits()
+            match status {
+                Some("done_failure") => {
+                    Reply::tool("done", &json!({"summary":"wake failed", "success":false}))
+                }
+                Some(status) => Reply::failed(status, "mock provider failure"),
+                None => Reply::out_of_credits(),
+            }
         } else if body.contains(r#""type":"tool_result""#) {
             Reply::tool("done", &json!({"summary":"started"}))
         } else {
@@ -786,39 +957,73 @@ fn framed_failed_wake_leaves_the_human_retry_target_alone() {
         }
     });
     let mut chat = Chat::start(
-        Loop::Framed,
+        kind,
         &sandbox,
         &mock,
         &["--policy", "allow-all", "--proactive"],
     );
-    chat.frame(command_frame("goal", "ship it"));
-    chat.wait_evidence(Evidence::Reply("goal", "goal set"));
+    send_command(&mut chat, kind, "goal", "ship it");
+    chat.wait_evidence(command_text(kind, "goal", "goal set"));
     chat.say("start reviewer");
-    chat.wait_turns(1);
-    chat.say("keep this prompt");
-    chat.wait_turns(2);
+    let mut turns = 1;
+    chat.wait_turns(turns);
+    if human_failed {
+        chat.say("keep this prompt");
+        turns += 1;
+        chat.wait_turns(turns);
+    }
     child.open();
-    chat.wait_turns(3);
+    turns += 1;
+    chat.wait_turns(turns);
     chat.wait_event("task_start", "background_done");
-    let failed = chat
-        .events()
-        .iter()
-        .rev()
-        .find(|e| e["type"] == "turn_end")
-        .cloned();
+    let events = chat.events();
     assert_eq!(
-        failed.unwrap()["stop_reason"],
-        "error",
-        "the wake must fail"
+        events.iter().rfind(|e| e["type"] == "turn_end").unwrap()["stop_reason"],
+        if status == Some("done_failure") {
+            "done_failure"
+        } else {
+            "error"
+        }
     );
-    chat.frame(command_frame("retry", ""));
-    chat.wait_turns(4);
-    let bodies = mock.bodies();
-    let replay = last_prompt(bodies.last().unwrap());
-    assert!(
-        replay.contains("keep this prompt") && !replay.contains("[chela wake]"),
-        "{replay}"
-    );
+    if let Some(status) = status.filter(|s| *s != "done_failure") {
+        let errors: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "error" && e["kind"].is_string())
+            .collect();
+        assert_eq!(errors.len(), 2, "{kind:?} {status}: {events:?}");
+        assert_ne!(errors[0]["code"], "internal");
+        assert_eq!(errors[0]["code"], errors[1]["code"], "{kind:?} {status}");
+        assert_eq!(
+            errors[0]["message"], errors[1]["message"],
+            "{kind:?} {status}"
+        );
+    } else {
+        let requests = mock.bodies().len();
+        send_command(&mut chat, kind, "retry", "");
+        chat.wait("retry outcome", |c| {
+            c.mock.bodies().len() > requests
+                || c.events().iter().any(|e| e["code"] == "retry_failed")
+        });
+        if human_failed {
+            chat.wait_turns(turns + 1);
+            let replay = last_prompt(mock.bodies().last().unwrap());
+            assert!(
+                replay.contains("keep this prompt") && !replay.contains("[chela wake]"),
+                "{kind:?}: {replay}"
+            );
+        } else {
+            assert_eq!(mock.bodies().len(), requests, "{kind:?} replayed a wake");
+            let retry = chat
+                .events()
+                .into_iter()
+                .find(|e| e["code"] == "retry_failed")
+                .unwrap();
+            assert_eq!(
+                retry["message"], "The last failed turn was a wake, which cannot be retried.",
+                "{kind:?}"
+            );
+        }
+    }
     chat.finish();
 }
 
@@ -2403,6 +2608,39 @@ fn a_steer_without_a_turn_is_a_prompt() {
     }
 }
 
+#[test]
+fn a_second_failed_run_of_the_same_goal_can_be_retried() {
+    for kind in [Loop::Plain, Loop::Framed] {
+        assert_eq!(
+            retry_after(kind, "A fails, retry talks, A fails"),
+            "A",
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn two_idle_steers_with_the_same_text_both_run() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, _| Reply::text("ok"));
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+    for n in 1..=2 {
+        assert_eq!(chat.steer("do this"), "steer_as_prompt");
+        chat.wait_turns(n);
+    }
+    let replay = json!({"type":"steer", "id":"f2", "epoch":0, "n":3, "text":"do this"});
+    chat.write_line(&sign_frame(&chat.key, &replay).to_string())
+        .unwrap();
+    chat.wait("duplicate steer rejected", |c| {
+        c.events()
+            .iter()
+            .any(|e| e["input_id"] == "f2" && e["reason"] == "duplicate")
+    });
+    assert_eq!(mock.bodies().len(), 2);
+    assert!(chat.undelivered().is_empty());
+    chat.finish();
+}
+
 /// A steer never answers an approval: the request stays open, and the turn reads the steer after
 /// the user's own answer.
 #[test]
@@ -2622,6 +2860,253 @@ fn framed_terminal_chat_sigterm_keeps_exit_zero_after_provider_auth() {
     );
     // Leave stdin open so EOF cannot race the signal as the cause of shutdown.
     chat.assert_exit(0, Some("signal"));
+}
+
+#[test]
+fn closed_stderr_does_not_panic_before_a_one_shot_prompt() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, _| Reply::text("one-shot completed"));
+    let (read, write) = UnixStream::pair().expect("stderr socket");
+    drop(read);
+    let out = Command::new(env!("CARGO_BIN_EXE_chela"))
+        .args(["-p", "hello", "--policy", "allow-all"])
+        .current_dir(sandbox.path("ws"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", sandbox.path("home"))
+        .env("CHELA_HOME", sandbox.path("chela-home"))
+        .env("CHELA_MODEL", "claude-opus-5")
+        .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+        .env("ANTHROPIC_BASE_URL", &mock.url)
+        .stdin(Stdio::null())
+        .stderr(Stdio::from(OwnedFd::from(write)))
+        .output()
+        .expect("spawn chela");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("one-shot completed"));
+}
+
+#[test]
+fn framed_eof_drains_queued_prompts_before_reader_dead() {
+    let sandbox = Sandbox::new();
+    let reply = Gate::default();
+    let gate = reply.clone();
+    let mock = Mock::start(move |_, n| {
+        if n == 0 {
+            gate.wait();
+        }
+        Reply::text("finished")
+    });
+    let mut chat = Chat::start_as(Loop::Framed, &sandbox, &mock, &[]);
+    chat.say("first prompt");
+    chat.wait("first model request", |_| mock.bodies().len() == 1);
+    chat.say("second prompt");
+    chat.stdin.take();
+    reply.open();
+    chat.assert_exit(10, Some("reader_dead"));
+    assert_eq!(mock.bodies().len(), 2);
+    assert_eq!(
+        chat.events()
+            .iter()
+            .filter(|e| e["type"] == "turn_end")
+            .count(),
+        2
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn child_failure_reason_uses_the_provider_error() {
+    check_child_failure_reason(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn background_child_failure_reason_uses_the_provider_error() {
+    check_child_failure_reason(true);
+}
+
+#[cfg(unix)]
+fn check_child_failure_reason(background: bool) {
+    let sandbox = Sandbox::new();
+    write_agent(&sandbox);
+    let mock = Mock::start(move |body, n| {
+        if n == 0 {
+            Reply::tool(
+                "agent",
+                &json!({
+                    "subagent_type": "rev", "prompt": "review", "description": "review",
+                    "run_in_background": background,
+                }),
+            )
+        } else if is_parent(body) {
+            Reply::text("parent finished")
+        } else {
+            Reply::error("Loopback provider refused this child")
+        }
+    });
+    let mut chat = Chat::start_as(Loop::Framed, &sandbox, &mock, &["--policy", "allow-all"]);
+    chat.say("start an agent");
+    chat.wait("the failed agent's end", |chat| {
+        chat.events().iter().any(|e| e["type"] == "subagent_end")
+    });
+    let end = chat
+        .events()
+        .into_iter()
+        .find(|e| e["type"] == "subagent_end")
+        .unwrap();
+    assert_eq!(end["status"], "error", "{end}");
+    let reason = end["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("Loopback provider refused this child"),
+        "{reason}"
+    );
+    if !background {
+        chat.wait("the parent's tool error", |_| {
+            mock.bodies().iter().any(|body| {
+                is_parent(body)
+                    && body.contains("[prompt] system prompt:")
+                    && body.contains("Loopback provider refused this child")
+            })
+        });
+    }
+    chat.finish();
+}
+
+#[test]
+fn framed_eof_sweeps_background_agents() {
+    check_background_shutdown(Loop::Framed, false, 4);
+}
+
+#[test]
+fn plain_eof_sweeps_a_background_agent() {
+    check_background_shutdown(Loop::Plain, false, 1);
+}
+
+#[test]
+fn plain_exit_sweeps_a_background_agent() {
+    check_background_shutdown(Loop::Plain, true, 1);
+}
+
+#[test]
+fn plain_eof_still_delivers_a_finished_background_agent() {
+    check_finished_result_at_eof(Loop::Plain, 0, None);
+}
+
+#[test]
+fn framed_eof_still_delivers_a_finished_background_agent() {
+    check_finished_result_at_eof(Loop::Framed, 10, Some("reader_dead"));
+}
+
+/// The agent ends while the parent's reply is held; then stdin closes.
+fn check_finished_result_at_eof(kind: Loop, code: i32, reason: Option<&str>) {
+    let sandbox = Sandbox::new();
+    write_agent(&sandbox);
+    let main_reply = Gate::default();
+    let child_reply = Gate::default();
+    let (main, child) = (main_reply.clone(), child_reply.clone());
+    let mock = Mock::start(move |body, n| {
+        if n == 0 {
+            return Reply::background_agents(1);
+        }
+        if is_parent(body) {
+            main.wait();
+            Reply::text("parent finished")
+        } else {
+            child.wait();
+            Reply::text("child report")
+        }
+    });
+    let mut chat = Chat::start_as(kind, &sandbox, &mock, &["--policy", "allow-all"]);
+    chat.say("start an agent");
+    chat.wait("the parent's second request", |_| {
+        mock.bodies().iter().filter(|body| is_parent(body)).count() == 2
+    });
+    child_reply.open();
+    chat.wait("the agent's end", |chat| {
+        chat.events().iter().any(|e| e["type"] == "subagent_end")
+    });
+    chat.stdin.take();
+    main_reply.open();
+    chat.assert_exit(code, reason);
+    let bodies = mock.bodies();
+    let parent: Vec<_> = bodies.iter().filter(|body| is_parent(body)).collect();
+    assert_eq!(parent.len(), 3, "{}", chat.report());
+    assert!(parent[2].contains("child report"), "{}", parent[2]);
+}
+
+fn check_background_shutdown(kind: Loop, quit: bool, count: usize) {
+    let sandbox = Sandbox::new();
+    write_agent(&sandbox);
+    let main_reply = Gate::default();
+    let child_reply = Gate::default();
+    let (main, child) = (main_reply.clone(), child_reply.clone());
+    let mock = Mock::start(move |body, n| {
+        if n == 0 {
+            return Reply::background_agents(count);
+        }
+        if is_parent(body) {
+            main.wait();
+            Reply::text("parent finished")
+        } else {
+            child.wait();
+            Reply::text("child finished")
+        }
+    });
+    let mut chat = Chat::start_as(kind, &sandbox, &mock, &["--policy", "allow-all"]);
+    chat.say("start agents");
+    chat.wait("all child requests and the parent's final request", |_| {
+        let bodies = mock.bodies();
+        bodies.iter().filter(|body| is_parent(body)).count() == 2
+            && bodies.iter().filter(|body| !is_parent(body)).count() == count
+    });
+    if quit {
+        chat.say("/exit");
+    } else {
+        chat.stdin.take();
+    }
+    main_reply.open();
+    // The children never get a reply before the parent exits.
+    chat.poll(Duration::from_secs(30), |_| false);
+    let exit_code = chat.exit_code();
+    let drained = chat.readers.iter().all(|r| r.is_finished());
+    child_reply.open();
+    assert!(
+        drained && exit_code.is_some(),
+        "did not exit with the child replies held; {}",
+        chat.report()
+    );
+    let (code, reason) = if kind == Loop::Framed {
+        (10, Some("reader_dead"))
+    } else {
+        (0, None)
+    };
+    assert_eq!(chat.exit_code(), Some(code), "{}", chat.report());
+    chat.assert_exit(code, reason);
+    let events = chat.events();
+    let of_type = |kind| events.iter().filter(move |event| event["type"] == kind);
+    assert_eq!(of_type("process_start").count(), 1);
+    assert_eq!(of_type("turn_end").count(), 1);
+    assert_eq!(of_type("process_end").count(), 1);
+    assert_eq!(events.last().unwrap()["type"], "process_end");
+    assert_eq!(of_type("subagent_start").count(), count);
+    assert_eq!(of_type("subagent_end").count(), count);
+    for start in of_type("subagent_start") {
+        assert_eq!(
+            of_type("subagent_end")
+                .filter(|e| e["call_id"] == start["call_id"])
+                .count(),
+            1
+        );
+    }
 }
 
 // ---- harness ----
@@ -3063,6 +3548,22 @@ impl Reply {
             &json!({"type": "input_json_delta", "partial_json": input.to_string()}),
             "tool_use",
         )
+    }
+
+    fn background_agents(count: usize) -> Self {
+        let mut reply = Self::tool("agent", &json!({}));
+        let block_start = reply.body.find("event: content_block_start").unwrap();
+        let block_end = reply.body.find("event: message_delta").unwrap();
+        let blocks = (0..count).map(|index| {
+            let input = json!({"subagent_type": "rev", "prompt": format!("review {index}"), "description": "review", "run_in_background": true});
+            let id = format!("agent_{index}");
+            let mut block = Self::tool("agent", &input).body;
+            block.truncate(block.find("event: message_delta").unwrap());
+            block.drain(..block.find("event: content_block_start").unwrap());
+            block.replace("\"index\":0", &format!("\"index\":{index}")).replace("toolu_agent", &id)
+        }).collect::<String>();
+        reply.body.replace_range(block_start..block_end, &blocks);
+        reply
     }
 
     /// The task of the tests: a goal with one open criterion.

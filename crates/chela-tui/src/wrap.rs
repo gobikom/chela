@@ -14,6 +14,41 @@ use crate::thai_words;
 
 use std::ops::Range;
 
+/// Display cells for one draft cluster at this column.
+pub fn input_cells(unit: &str, col: usize, width: usize) -> usize {
+    if unit == "\t" {
+        (4 - col % 4).min(width)
+    } else {
+        crate::cells(unit)
+    }
+}
+
+pub fn input_columns(text: &str, width: usize) -> usize {
+    if !text.contains('\t') {
+        return crate::cells(text).min(width);
+    }
+    text.graphemes(true)
+        .fold(0, |col, g| (col + input_cells(g, col, width)).min(width))
+}
+
+pub fn expand_tabs(text: &str, width: usize) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\t') {
+        return text.into();
+    }
+    let mut expanded = String::new();
+    let mut col = 0;
+    for unit in text.graphemes(true) {
+        let n = input_cells(unit, col, width);
+        if unit == "\t" {
+            expanded.extend(std::iter::repeat_n(' ', n));
+        } else {
+            expanded.push_str(unit);
+        }
+        col += n;
+    }
+    expanded.into()
+}
+
 /// Byte ranges for the draft's rows. The cursor-only row is added by the editor.
 pub fn input_rows(text: &str, width: usize) -> Vec<Range<usize>> {
     let width = width.max(1);
@@ -24,13 +59,15 @@ pub fn input_rows(text: &str, width: usize) -> Vec<Range<usize>> {
             rows.push(start..at);
             (start, used) = (at + unit.len(), 0);
         } else {
-            let w = crate::cells(unit);
-            // A tab or CR (width 0) after a full row starts the next one, as the cursor before it does.
+            let w = input_cells(unit, used, width);
+            // Zero-width clusters after a full row start the next one too.
             if used > 0 && (used + w > width || w == 0 && used == width) {
                 rows.push(start..at);
-                (start, used) = (at, 0);
+                start = at;
+                used = input_cells(unit, 0, width).min(width);
+            } else {
+                used += w.min(width);
             }
-            used += w.min(width);
         }
         at += unit.len();
     }
@@ -43,13 +80,44 @@ pub fn input_rows(text: &str, width: usize) -> Vec<Range<usize>> {
 /// a row is never wider than a terminal of 2 or more columns. The old floor of 8 made
 /// rows wider than a narrower terminal, which clipped them with no sign (#978).
 pub fn wrap(spans: &[Span<'static>], width: u16) -> Vec<Line<'static>> {
+    wrap_spans(spans, width, false)
+}
+
+pub fn wrap_notice(spans: &[Span<'static>], width: u16) -> Vec<Line<'static>> {
+    wrap_spans(spans, width, true)
+}
+
+// A space with marks is still a separator, but the marks must travel with it.
+fn notice_words(text: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    let mut start = 0;
+    for (at, cluster) in text.grapheme_indices(true) {
+        if cluster.starts_with(' ') || cluster == "\n" {
+            words.extend((start < at).then(|| &text[start..at]));
+            words.push(cluster);
+            start = at + cluster.len();
+        }
+    }
+    words.extend((start < text.len()).then(|| &text[start..]));
+    words
+}
+
+fn wrap_spans(spans: &[Span<'static>], width: u16, words: bool) -> Vec<Line<'static>> {
     let width = width.max(2) as usize;
     let mut rows: Vec<Line<'static>> = Vec::new();
     let mut row: Vec<Span<'static>> = Vec::new();
     let mut used = 0usize;
     for span in spans {
         let mut chunk = String::new();
-        for word in thai_words::segment(&span.content) {
+        let units = if words {
+            notice_words(&span.content)
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        } else {
+            thai_words::segment(&span.content)
+        };
+        for word in units {
             if word == "\n" {
                 flush_chunk(&mut row, &mut chunk, span);
                 rows.push(Line::from(std::mem::take(&mut row)));
@@ -60,8 +128,8 @@ pub fn wrap(spans: &[Span<'static>], width: u16) -> Vec<Line<'static>> {
             if w > width {
                 // Wider than one whole line (a single very long word): hard-break by
                 // grapheme, the only case where word-atomicity cannot be honoured.
-                for g in word.graphemes(true) {
-                    let gw = thai_words::cell_width(g);
+                for g in thai_words::units(&word) {
+                    let gw = thai_words::width(g);
                     if used + gw > width && used > 0 {
                         flush_chunk(&mut row, &mut chunk, span);
                         rows.push(Line::from(std::mem::take(&mut row)));
@@ -120,6 +188,29 @@ pub fn wrap_words(text: &str, width: usize, hang: usize) -> Vec<String> {
     }
     rows.push(row);
     rows
+}
+
+/// The first row of progress text, without splitting a word that fits on its own.
+pub fn word_prefix(text: &str, width: usize) -> &str {
+    let (mut used, mut end) = (0, 0);
+    for word in notice_words(text) {
+        let next = used + crate::cells(word);
+        if next > width {
+            if end == 0 {
+                for unit in thai_words::units(word) {
+                    used += crate::cells(unit);
+                    if used > width {
+                        break;
+                    }
+                    end += unit.len();
+                }
+            }
+            return text[..end].trim_end_matches(' ');
+        }
+        used = next;
+        end += word.len();
+    }
+    text
 }
 
 fn flush_chunk(row: &mut Vec<Span<'static>>, chunk: &mut String, like: &Span<'static>) {

@@ -759,7 +759,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     `source: steer` and the `input_seq` of the first of them; steers applied mid-turn, or
     dropped because the turn was stopped, are never taken. `kind: command` can still start a
     task (`/retry`). A `--proactive` wake turn is not an input line: it emits no `input_taken`
-    and does not change `waiting`; it is identified by `task_start.wake_source`. Plain
+    and does not change `waiting`; it is identified by `task_start.wake_source`. Wakes never
+    replace a typed `/retry` target. Plain
     `--interactive` emits these events only with the flag and stream-json. With
     `--approval-channel` and `CHELA_INPUT_EVENTS=1`, framed sessions also advertise
     `process_start.input_events: true` and report queued work as described below.
@@ -1108,7 +1109,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     with no `turn_start` or `message`. A host's non-mail `prompt` with a fresh frame ID runs
     even if its body matches; its body is still recorded to catch later pasted replays.
     Reused frame IDs are rejected by the reader while remembered, and replayed frame counters
-    are rejected independently. TUI pane input keeps body dedup. A wake turn is not user input
+    are rejected independently. TUI pane input keeps body dedup for prompts, but a framed
+    idle steer with a fresh ID runs even if its non-mail body matches. A wake turn is not user input
     and is never dedup-skipped (two separate events can render the same wake text);
     `policy_evaluated {tool_name, verdict, policy_id, reason?, input_summary?}` is emitted for every tool-call policy outcome (allows and denials);
     **kernel notes** (chela#1192 K4): the advisory notes the kernel adds to a tool result for the
@@ -1172,14 +1174,16 @@ resume(session_id) -> session                           # reattach from SQLite s
     after the call and result. Text output, compaction and sub-agent runs do not opt into
     live agent tool events.
     **live command output** (chela#386, opt-in `--include-tool-progress`, with `--interactive`;
-    the model's direct-path `bash` tool only): `tool_progress {id, chunk}` carries the last 3 complete lines
-    (joined by `\n`) a running call wrote to stdout or stderr since its previous
-    `tool_progress`, at most 1024 bytes (cut on a char boundary after redaction), at most one
+    direct `bash` calls and live `agent/...` bridge `bash` calls only):
+    `tool_progress {id, chunk}` carries the last 3 of the non-blank complete lines
+    (joined by `\n`, new stdout lines before new stderr lines) that became safe to show since
+    the last look, at most 1024 bytes (cut on a char boundary after redaction), at most one
     event per call per second, lossy. `id` is the call's `tool_call` id. A partial trailing line
-    is never sent. Progress keeps ordinary redaction even when the final result is withheld.
+    is never sent. Output that the result would withhold as a whole is not shown as progress either.
     At each drain a worker builds the `bash` output document a clean exit would produce from
-    both streams so far, redacts it as the call and the wire do (the one serialisation, the
-    JSON display redaction), and takes the redacted `stdout` and `stderr` strings out of it,
+    both streams so far, masks it as the result is masked (the one serialisation, the
+    exact-value pass over it, the ingest credential scrub, the whole-text JSON display
+    redaction, the final wire mask), and takes the redacted `stdout` and `stderr` strings out of it,
     so a mask that reads the pretty-printed document (a quote or `key: |` block over several
     lines, a `-----BEGIN` marker with a zero-width char, a key block whose header is on the
     other stream) is applied to the chunk too. It sends only complete lines that sit behind
@@ -1198,9 +1202,13 @@ resume(session_id) -> session                           # reattach from SQLite s
     (it only copies at most 256 KiB, once a second, dropped when the worker is busy), and
     the sink runs there too (no pipe fds), so a slow consumer cannot delay the child. A
     delivery is made under a lock the call's end takes (it waits for one already running, at
-    most 250 ms), and a chunk still queued is dropped; a client must still ignore a
-    `tool_progress` for an id that already has a `tool_result`. `tool_result` stays the only
-    complete output and is unchanged by the flag; the command's timeout, output cap,
+    most 250 ms), and a chunk still queued is dropped. For a live agent bridge call the
+    writer also checks for closure under its event lock, so no chunk follows its result or
+    the end of its turn, even when a terminal denial leaves no result.
+    Every event shares one ordered writer: a client that stops reading its pipe holds back
+    the result and the end of the turn as well as progress, so it must keep reading.
+    For direct calls, clients should still ignore a late chunk for an id that already has
+    a `tool_result`. When present, `tool_result` stays the authoritative output (itself cut in the middle when long); the command's timeout, output cap,
     interrupt and process-group kill are the ones it has without the flag. Without the flag
     no sink exists and the wire is unchanged. `chela-tui` does not pass the flag itself (an older
     chela refuses it and would not start); given it (`chela-tui --include-tool-progress`), it
@@ -1271,8 +1279,11 @@ resume(session_id) -> session                           # reattach from SQLite s
     reader makes a frame, from a line of stdin, or of the input spool with `--session-dir`, whose
     MAC it verified: model text, tool output and wake text cannot run a command. In a
     proactive approval session over stdin, wake turns use the plain loop's wake gate after
-    queued frames have run. A wake opens normal steering but does not update `/retry` or
-    the human idle clock. A signed `proposals approve` runs with interrupts enabled.
+    queued frames have run. A wake opens normal steering but does not change the human idle
+    clock. A task state created by a wake is not a `/retry` target, but a wake can fail an
+    already-live typed task without changing its origin. If the last failure was a wake
+    and there is no retry target, `retry_failed` says the wake cannot be retried.
+    A signed `proposals approve` runs with interrupts enabled.
     While a hard STOP is in force, each approval is refused before its action starts.
     A `tasks` command holds the next turn for up to about 34 s, while the
     reader goes on. A client sends the frame only when `commands` lists the name.
@@ -1287,15 +1298,19 @@ resume(session_id) -> session                           # reattach from SQLite s
     dropped without a summary and the code is `ok`. `retry` becomes a prompt before any check of a
     prompt runs, so it skips none. A retry that runs restores any saved task state and, in the
     framed loop, resets the task budget (the plain REPL resets it at task end). A skipped
-    duplicate leaves the task state and budget alone in both loops.
+    duplicate leaves the task state and budget alone in both loops. Setting a task goal again
+    lets a new failed run be retried even when its generated retry prompt matches an earlier one.
     Otherwise a task ends where the plain REPL ends it and the same rule picks
     the task to resume, but this loop never archives one: the session keeps the state, marked as
     ended, and the model still sees it. Three things differ from the plain REPL. A prompt that
-    billing refused with no goal open is sent again whole, also after a skipped duplicate or, with
-    `max_retries` 0, a transient error. The resend keeps the original prompt's body dedup rule,
-    including the exemption for non-mail host prompts. A prompt refused for its skill or an
-    attachment blocks `/retry` until another prompt runs or is skipped as a duplicate. A skill
-    that cannot be read leaves an open goal open. With nothing to retry the answer is the
+    billing refused without a retryable task of its own is sent again whole, also after a skipped
+    duplicate or, with `max_retries` 0, a transient error. The resend keeps the original prompt's
+    body dedup rule, including the exemption for non-mail host prompts. A wake-created task is
+    not a retry target, but framed chat can still include its task state with the typed prompt
+    and its billing resend. Plain chat archives that state when the typed turn fails.
+    A prompt refused for its skill or an attachment blocks `/retry` until another prompt runs
+    or is skipped as a duplicate. A skill that cannot be read leaves an open goal open. With
+    nothing to retry the answer is the
     `error` event `retry_failed` alone.
     **Work queue receipts** (chela#609, `--approval-channel` and `CHELA_INPUT_EVENTS=1`):
     `process_start.input_events` is `true`. After its accepted `input_ack`, each ordinary
@@ -1416,9 +1431,13 @@ resume(session_id) -> session                           # reattach from SQLite s
     was emitted); `process_end.reason` (only when not a user `end`) is one of
     `input_spool_overflow`, `idle_timeout`, `signal`, `reader_dead`, `signal_thread_dead`,
     `startup_failed`, `delivery_failed`. Only `--session-dir` sessions end after 24 h
-    without work (`idle_timeout`). Stdin sessions have no idle limit; closing stdin still
-    ends the session (`reader_dead`). The `--session-dir` spool (`<dir>/events.ndjson`)
-    is then the authoritative sink and stdout is unused. **Interrupt** (P1a + P1a-int) ends
+    without work (`idle_timeout`). Stdin sessions have no idle limit. At stdin EOF, the
+    active turn and queued frames finish. When the model stops, background results that are
+    ready then, or within 100 ms, are still delivered; the turn does not wait longer for
+    agents that still run. The normal exit sweep stops those, then the session ends
+    (`reader_dead`).
+    The `--session-dir` spool (`<dir>/events.ndjson`) is the authoritative sink for
+    directory sessions, and stdout is unused. **Interrupt** (P1a + P1a-int) ends
     the turn `interrupted` and the session stays alive. See §7 for which operations it stops.
     A second terminal signal stops waiting for the turn and exits with `128 + signal` after
     the bounded group sweep. Tier 3 (chela-tui) remains an add-on client per §5, on P1b–P1d plumbing.

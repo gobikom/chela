@@ -26,7 +26,7 @@ use chela_policy::{
 };
 
 use crate::approval::{ApprovalChannel, ApprovalGate, ApprovalRequest};
-use crate::compact::{compact_session, CompactTrigger, CompactionConfig, CompactionOutcome};
+use crate::compact::{compact_session_with, CompactTrigger, CompactionConfig, CompactionOutcome};
 use crate::prompt::{
     cap_digest, render_goal, render_ledger_block, render_task_state, LEDGER_DIGEST_FRAMING,
 };
@@ -421,6 +421,11 @@ pub trait ApiClient {
         None
     }
 
+    /// Whether the bridge successfully set a new task goal in this request.
+    fn bridge_replaced_task(&self) -> bool {
+        false
+    }
+
     /// Drop any server-side conversation state (subprocess session, response ID, etc.)
     /// so the next `stream()` starts a fresh conversation.
     ///
@@ -624,6 +629,10 @@ impl ApiClient for Box<dyn ApiClient> {
 
     fn take_task_state_update(&mut self) -> Option<TaskState> {
         (**self).take_task_state_update()
+    }
+
+    fn bridge_replaced_task(&self) -> bool {
+        (**self).bridge_replaced_task()
     }
 
     fn set_ping_context(&mut self, ping: PingContext) {
@@ -3422,6 +3431,7 @@ pub struct CompletedTask {
     pub spend: Spend,
     pub outcome: TaskOutcome,
     pub task_state: Option<TaskState>,
+    pub task_created_by_wake: bool,
     pub delegation_info: Option<DelegationInfo>,
 }
 
@@ -3512,6 +3522,7 @@ pub struct ConversationRuntime<C, T> {
     /// response — replaces repricing the whole session at whichever model is active now.
     spend: Spend,
     compaction_config: CompactionConfig,
+    postponed_text_cut: bool,
     /// How far the provider's real token count outran the local `chars/4` estimate on
     /// the last trustworthy sample. Scales [`Self::compaction_target_tokens`] so the
     /// `Declined` check means something for dense content (chela#844 W3-1). Reset to
@@ -3527,6 +3538,7 @@ pub struct ConversationRuntime<C, T> {
     /// `session.task_state` after every mutation so save/load and compaction
     /// use the same value.
     task_state: Option<TaskState>,
+    task_created_by_wake: bool,
     /// chela#888 P3a: the durable session goal. Persisted in the `goals` table BEFORE this
     /// copy changes; rendered into every request's tail block (outside compaction).
     goal: Option<String>,
@@ -3590,7 +3602,7 @@ pub struct ConversationRuntime<C, T> {
     retry_backoff_base_secs: f64,
     /// chela#517 A3: time-windowed seen-set for user-input content hashes.
     /// Bounded ring (100) — see `INPUT_DEDUP_WINDOW_SECS` for the window.
-    seen_user_inputs: std::collections::VecDeque<(u64, Arc<Instant>)>,
+    seen_user_inputs: std::collections::VecDeque<(u64, Arc<Instant>, Option<String>)>,
     pending_retry: Option<(Option<TaskState>, bool)>,
     pending_framed_send: bool,
     /// chela#651 P1d-2: notes taken this turn; notes a failed attempt took (taken again).
@@ -3627,6 +3639,7 @@ pub struct ConversationRuntime<C, T> {
     /// (no interrupt surface) for every existing construction site — plain
     /// REPL, one-shot, pool — which is the byte-for-byte-unchanged guarantee.
     interrupt_token: Option<crate::interrupt::CancellationToken>,
+    input_ending: Option<Box<dyn Fn() -> bool + Send + Sync>>,
     /// chela#839: the mid-turn steering mailbox (plain `--interactive` only;
     /// the REPL opens/closes it around each turn). `None` (the default)
     /// keeps today's behaviour byte-for-byte for one-shot, framed, pool and
@@ -3745,6 +3758,7 @@ struct TurnSnapshot {
     turn_number: u32,
     current_ping: Option<PingContext>,
     task_state: Option<TaskState>,
+    task_created_by_wake: bool,
     delegation_info: Option<DelegationInfo>,
     /// chela#792: the advisory latches as the turn began — a rolled-back attempt's warning
     /// is gone from history, so its latch must go with it or the retry is never warned.
@@ -3822,12 +3836,14 @@ where
             usage_tracker,
             spend,
             compaction_config: CompactionConfig::default(),
+            postponed_text_cut: false,
             estimate_ratio: 1.0,
             last_request_estimate: None,
             refused_images: HashSet::new(),
             observer: Box::new(NoopObserver),
             turn_number: 0,
             task_state,
+            task_created_by_wake: false,
             goal: None,
             goal_set_by: None,
             goal_load_error: None,
@@ -3866,6 +3882,7 @@ where
             turn_attachment_block: String::new(),
             turn_attachment_slot: None,
             interrupt_token: None,
+            input_ending: None,
             steering: None,
             steers_taken_this_turn: Vec::new(),
             mail: inbound::Inbound::default(),
@@ -4208,6 +4225,7 @@ where
 
     /// chela#412: restore task state from a prior session.
     pub fn restore_task_state(&mut self, state: TaskState) {
+        self.task_created_by_wake = false;
         self.task_state = Some(state);
         self.notify_task_state();
     }
@@ -4244,6 +4262,12 @@ where
     ) -> &mut Self {
         self.interrupt_token = Some(token);
         self
+    }
+
+    /// Stop waiting for background results once interactive input is ending.
+    /// This does not interrupt model calls or tools in the foreground turn.
+    pub fn set_input_ending(&mut self, input_ending: impl Fn() -> bool + Send + Sync + 'static) {
+        self.input_ending = Some(Box::new(input_ending));
     }
 
     /// chela#839: install the steering mailbox (the REPL opens/closes it
@@ -5330,6 +5354,11 @@ where
         self.task_state.as_ref()
     }
 
+    /// A restored task has no known wake origin. Origin is not saved to disk.
+    pub fn task_created_by_wake(&self) -> bool {
+        self.task_created_by_wake
+    }
+
     /// Test-only mutable view of the task-state slot (same crate, tests
     /// module) — lets tests seed a goal via `apply_task_tool_call` without
     /// exposing a public mutation API.
@@ -5349,6 +5378,7 @@ where
     fn auto_task_state_from_delegation(&mut self, delegation: &DelegationInfo, instruction: &str) {
         let mut acs = extract_acs_from_instruction(instruction);
         acs.push(callback_acceptance_criterion(delegation));
+        self.task_created_by_wake = self.wake_check.is_some();
         self.task_state = Some(TaskState {
             goal: extract_goal_from_instruction(instruction, delegation),
             plan: Vec::new(),
@@ -5375,6 +5405,15 @@ where
         Some(ctx)
     }
 
+    fn task_goal_set(&mut self) {
+        self.task_created_by_wake = self.wake_check.is_some();
+        self.last_report_step = None;
+        // A new run of the same goal can be retried independently.
+        let goal = self.task_state.as_ref().map(|state| &state.goal);
+        self.seen_user_inputs
+            .retain(|(_, _, retried)| retried.is_none() || retried.as_ref() != goal);
+    }
+
     fn handle_task_tool(&mut self, tool_name: &str, input: &str) -> (String, bool) {
         // chela#560 (AC2): snapshot the phase before dispatch — a transition
         // below re-queries memory with phase-aware context.
@@ -5382,11 +5421,8 @@ where
         let (output, is_error, updated) =
             apply_task_tool_call(&mut self.task_state, tool_name, input);
         if updated {
-            // chela#554: a fresh set_task_goal replaces the task — stale
-            // step tracking from the previous task must not leak auto-infer
-            // marks into the new one.
             if tool_name == SET_TASK_GOAL_TOOL {
-                self.last_report_step = None;
+                self.task_goal_set();
             }
             self.sync_task_state_to_session();
             self.notify_task_state();
@@ -6079,6 +6115,7 @@ where
             spend: self.spend.since(&bookmark.start_spend),
             outcome,
             task_state: self.task_state.take(),
+            task_created_by_wake: std::mem::take(&mut self.task_created_by_wake),
             delegation_info: self.delegation_info.take(),
         };
         self.completed_tasks.push(completed.clone());
@@ -6152,6 +6189,7 @@ where
         self.mail.reset(self.session_store.as_mut());
         self.turn_number = 0;
         self.task_state = None;
+        self.task_created_by_wake = false;
         // chela#554 review I1 (dev-glm): step tracking is task-scoped — a
         // reset between tasks must not leave the previous task's phase/step
         // armed to auto-infer into whatever task the next input creates.
@@ -6279,7 +6317,7 @@ where
     /// call — losing all summarised context, every time — is indistinguishable from a
     /// healthy one on stdout, on the stream, and in the exit code.
     fn compact_now(&mut self, trigger: &CompactTrigger) -> Result<CompactSummary, RuntimeError> {
-        self.compact_with(trigger)
+        self.compact_with(trigger, false)
     }
 
     /// chela#844 W3-3 re-plan (Invariant O): the ONE place a
@@ -6518,7 +6556,12 @@ where
     /// fixes closing. This is also the seam W3-3's PreCompact hook hangs
     /// from — `trigger.label()` and the instructions are in scope here and
     /// nowhere else.
-    fn compact_with(&mut self, trigger: &CompactTrigger) -> Result<CompactSummary, RuntimeError> {
+    fn compact_with(
+        &mut self,
+        trigger: &CompactTrigger,
+        predicted_only: bool,
+    ) -> Result<CompactSummary, RuntimeError> {
+        self.postponed_text_cut = false;
         // chela#844 W3-3 round 3 (review, Suggestion): sanitize manual
         // instructions ONCE per compaction attempt, here, for the PreCompact
         // hook payload below — the only consumer with no sanitization of its
@@ -6690,13 +6733,14 @@ where
         }
         let target = self.compaction_target_tokens();
         let spend_before = self.spend;
-        let result = compact_session(
+        let result = compact_session_with(
             &self.session,
             self.compaction_config,
             target,
             &mut self.api_client,
             trigger,
             self.tool_executor.display_redactor().as_ref(),
+            predicted_only,
         );
         // chela#869 R1: a summariser request that failed mid-stream is still a call.
         self.report_failed_calls(None, true);
@@ -6753,6 +6797,7 @@ where
                 pre_compact_outcome,
             });
         }
+        self.postponed_text_cut = result.postponed_text_cut;
         // Reports the OUTCOME, not a guess derived from an empty summary string. The
         // string could not tell "declined, nothing was attempted" from "the provider is
         // failing" — opposite diagnoses — and the line built on it announced a mechanical
@@ -6950,7 +6995,7 @@ where
         }
         // chela#43 P2-b: a manual compaction is its own mail turn (re-offers end with it).
         self.mail.turn_start();
-        let summary = self.compact_with(&trigger);
+        let summary = self.compact_with(&trigger, false);
         // chela#870 R1: `/compact` runs between turns, so no turn-end save records its
         // summariser call's spend; a resume would otherwise seed without it.
         self.persist_session();
@@ -7040,6 +7085,7 @@ where
         self.turn_attachment_slot = None;
         self.turn_attachment_block.clear();
         self.mail.turn_end();
+        self.postponed_text_cut = false;
         ended
     }
 
@@ -7054,7 +7100,8 @@ where
         let now = Arc::new(Instant::now());
         for (i, seed) in seeds.into_iter().enumerate() {
             if !seeds[..i].contains(&seed) {
-                self.seen_user_inputs.push_back((seed, Arc::clone(&now)));
+                self.seen_user_inputs
+                    .push_back((seed, Arc::clone(&now), None));
                 if self.seen_user_inputs.len() > INPUT_DEDUP_MAX_ENTRIES {
                     self.seen_user_inputs.pop_front();
                 }
@@ -7088,14 +7135,19 @@ where
         );
         let now = Arc::new(Instant::now());
         if dedup {
-            while let Some((_, at)) = self.seen_user_inputs.front() {
+            while let Some((_, at, _)) = self.seen_user_inputs.front() {
                 if now.duration_since(**at).as_secs() >= INPUT_DEDUP_WINDOW_SECS {
                     self.seen_user_inputs.pop_front();
                 } else {
                     break;
                 }
             }
-            if !framed_send && self.seen_user_inputs.iter().any(|(h, _)| *h == input_hash) {
+            if !framed_send
+                && self
+                    .seen_user_inputs
+                    .iter()
+                    .any(|(h, _, _)| *h == input_hash)
+            {
                 let _ = writeln!(
                     std::io::stderr(),
                     "[chela] duplicate message skipped (content match within {}m)",
@@ -7111,6 +7163,10 @@ where
                 });
             }
         }
+        let retried_goal = retry
+            .as_ref()
+            .and_then(|(state, _)| state.as_ref())
+            .map(|state| state.goal.clone());
         if let Some((state, reset_budget)) = retry {
             if let Some(state) = state {
                 self.restore_task_state(state);
@@ -7121,7 +7177,7 @@ where
         }
         if dedup {
             self.seen_user_inputs
-                .push_back((input_hash, Arc::clone(&now)));
+                .push_back((input_hash, Arc::clone(&now), retried_goal));
             if self.seen_user_inputs.len() > INPUT_DEDUP_MAX_ENTRIES {
                 self.seen_user_inputs.pop_front();
             }
@@ -7130,7 +7186,7 @@ where
             let seen = &mut this.seen_user_inputs;
             // Equal clock readings can belong to different entries.
             // Match the allocation, not the timestamp value.
-            if let Some(index) = seen.iter().position(|(_, at)| Arc::ptr_eq(at, &now)) {
+            if let Some(index) = seen.iter().position(|(_, at, _)| Arc::ptr_eq(at, &now)) {
                 seen.remove(index);
             }
         };
@@ -7554,6 +7610,7 @@ where
             turn_number: self.turn_number,
             current_ping: self.current_ping.clone(),
             task_state: self.task_state.clone(),
+            task_created_by_wake: self.task_created_by_wake,
             delegation_info: self.delegation_info.clone(),
             nudge_sent: NUDGE_SENT_THIS_TURN.with(std::cell::Cell::get),
             write_warned: WRITE_WARNED_THIS_TASK.with(std::cell::Cell::get),
@@ -7561,6 +7618,7 @@ where
     }
 
     fn rollback_to_snapshot(&mut self, snapshot: &TurnSnapshot) {
+        self.postponed_text_cut = false;
         self.session.messages.truncate(snapshot.message_count);
         self.last_request_estimate = None;
         self.mail
@@ -7579,6 +7637,7 @@ where
         let open = |task: &Option<TaskState>| task.as_ref().is_some_and(|state| !state.ended);
         if open(&snapshot.task_state) || !open(&self.task_state) {
             self.task_state = snapshot.task_state.clone();
+            self.task_created_by_wake = snapshot.task_created_by_wake;
         }
         if snapshot.delegation_info.is_some() {
             self.delegation_info = snapshot.delegation_info.clone();
@@ -7594,7 +7653,7 @@ where
     /// window-expiry path is testable without real sleeps.
     #[cfg(test)]
     fn age_input_dedup_for_test(&mut self, target: std::time::Instant) {
-        for (_, at) in self.seen_user_inputs.iter_mut() {
+        for (_, at, _) in self.seen_user_inputs.iter_mut() {
             *Arc::make_mut(at) = target;
         }
     }
@@ -7927,11 +7986,13 @@ where
                 }
             }
             if let Some(task_state) = self.api_client.take_task_state_update() {
-                // chela#554: bridge-mode task replacement — reset the
-                // step-advance tracker so the old task's phase/step
-                // cannot auto-infer ACs into the replacement task.
-                self.last_report_step = None;
                 self.task_state = Some(task_state);
+                if self.api_client.bridge_replaced_task() {
+                    self.task_goal_set();
+                } else {
+                    // The bridge also resets step tracking for other state updates.
+                    self.last_report_step = None;
+                }
                 self.sync_task_state_to_session();
                 self.notify_task_state();
             }
@@ -8187,9 +8248,15 @@ where
                         && self.tool_executor.background_outstanding()
                         && !self.interrupt_ends_turn(false)
                     {
+                        // At the end of the input this waits once: a result that is there,
+                        // or that an agent is just handing over, still goes to the model.
+                        let ending = self.input_ending.as_ref().is_some_and(|ending| ending());
                         ready = self
                             .tool_executor
                             .wait_background(Duration::from_millis(100));
+                        if ending {
+                            break;
+                        }
                     }
                     // An interrupt lands on the top-of-loop check.
                     if ready || self.interrupt_ends_turn(false) {
@@ -8886,8 +8953,10 @@ where
                 // Only a measured trigger may end the turn. After a predicted one the
                 // request is still sent: it may fit the window.
                 let measured = self.usage_tracker.should_compact();
-                let summary = self.compact_now(&CompactTrigger::Auto)?;
-                if summary.stop && measured {
+                // A measured pass that makes up for a postponed cut gets one more request.
+                let postponed = self.postponed_text_cut;
+                let summary = self.compact_with(&CompactTrigger::Auto, !measured)?;
+                if summary.stop && measured && !(postponed && summary.rewrote_session) {
                     exhausted_ending = true;
                     break;
                 }
@@ -10459,7 +10528,7 @@ mod tests {
             runtime
                 .seen_user_inputs
                 .iter()
-                .map(|(hash, _)| *hash)
+                .map(|(hash, _, _)| *hash)
                 .collect::<Vec<_>>()
         });
         // The untrimmed seed precedes the matching trimmed seed, not the send.
@@ -14109,6 +14178,12 @@ mod tests {
         assert_eq!(runtime.api_client.refused, 0, "sent an over-window request");
         assert_eq!(summary.unwrap().ended, TurnEnd::AssistantStopped);
         assert_eq!(runtime.api_client.calls, 2);
+        let messages = &runtime.session().messages;
+        let sent = &messages[..messages.len() - 1];
+        assert!(chela_context::compaction::estimate_messages_tokens(sent, false) <= 24_000);
+        assert!(sent
+            .iter()
+            .any(|m| m.plain_text().contains("truncated by chela")));
     }
 
     #[test]
@@ -14133,39 +14208,354 @@ mod tests {
         assert_eq!(summary.iterations, 2);
     }
 
-    #[test]
-    fn p116_a_prediction_over_the_target_does_not_end_the_turn() {
-        // The large new block is a tool input, which cannot be cut. The next request is
-        // over the 60% target and the 80% trigger, but it fits the window.
-        struct LargeInputApi(WindowCheckingApi);
-        impl ApiClient for LargeInputApi {
-            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
-                let mut outcome = self.0.stream(request)?;
-                for event in &mut outcome.events {
-                    if let AssistantEvent::ToolUse { input, .. } = event {
-                        *input = format!(r#"{{"text":"{}"}}"#, "x".repeat(110_000));
-                    }
-                }
-                Ok(outcome)
+    struct LargeInputApi {
+        window: u32,
+        first_usage: u32,
+        input_chars: usize,
+        followup_batches: Vec<(usize, Option<u32>)>,
+        requests: Vec<ApiRequest>,
+    }
+
+    impl ApiClient for LargeInputApi {
+        fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            let estimate =
+                chela_context::compaction::estimate_messages_tokens(&request.messages, false);
+            let is_summary = |request: &ApiRequest| {
+                request
+                    .system_prompt
+                    .iter()
+                    .any(|text| text == crate::compact::COMPACT_SUMMARY_SYSTEM)
+            };
+            let summary = is_summary(&request);
+            let normal = self.requests.iter().filter(|r| !is_summary(r)).count();
+            self.requests.push(request);
+            if estimate > self.window as usize {
+                return Err(RuntimeError::new(
+                    "413 Payload Too Large: context_length_exceeded",
+                ));
             }
+            let batch = if summary {
+                None
+            } else if normal == 0 {
+                Some((self.input_chars, Some(self.first_usage)))
+            } else {
+                self.followup_batches.get(normal - 1).copied()
+            };
+            let event = if let Some((chars, _)) = batch {
+                AssistantEvent::ToolUse {
+                    id: format!("new-call-{normal}"),
+                    name: "noop".into(),
+                    input: format!(r#"{{"text":"{}"}}"#, "x".repeat(chars)),
+                }
+            } else {
+                AssistantEvent::TextDelta(if summary { "summary" } else { "finished" }.into())
+            };
+            Ok(finished(vec![
+                event,
+                AssistantEvent::Usage(TokenUsage {
+                    input_tokens: batch
+                        .and_then(|(_, usage)| usage)
+                        .unwrap_or(estimate as u32),
+                    ..TokenUsage::default()
+                }),
+                AssistantEvent::MessageStop,
+            ]))
         }
-        let mut runtime = ConversationRuntime::new(
-            Session::new(),
-            LargeInputApi(WindowCheckingApi {
+    }
+
+    fn large_input_runtime(
+        history: bool,
+        first_usage: u32,
+        input_chars: usize,
+    ) -> ConversationRuntime<LargeInputApi, StaticToolExecutor> {
+        let mut session = Session::new();
+        if history {
+            session.push(ConversationMessage::user_text("old prompt"));
+            session.push(ConversationMessage::assistant(vec![ContentBlock::Text {
+                text: "old response".into(),
+            }]));
+        }
+        ConversationRuntime::new(
+            session,
+            LargeInputApi {
                 window: 40_000,
-                ratio: 1.0,
-                calls: 0,
-                refused: 0,
-            }),
+                first_usage,
+                input_chars,
+                followup_batches: vec![],
+                requests: vec![],
+            },
             StaticToolExecutor::new().register("noop", |_| Ok("ok".into())),
             PermissionPolicy::allow_all(),
             vec![],
         )
-        .with_context_window(40_000);
+        .with_context_window(40_000)
+        .with_retry_backoff_base(0.0)
+    }
+
+    fn request_prompt(request: &ApiRequest) -> String {
+        request
+            .messages
+            .iter()
+            .map(|m| m.plain_text())
+            .find(|text| text.starts_with('p'))
+            .unwrap()
+    }
+
+    #[test]
+    fn p116_a_prediction_over_the_target_does_not_end_the_turn() {
+        // The large new block is a tool input, which cannot be cut. The next request is
+        // over the 60% target and the 80% trigger, but it fits the window.
+        let mut runtime = large_input_runtime(false, 6_001, 110_000);
+        let prompt = "p".repeat(24_000);
+        let summary = runtime.run_turn(&prompt).unwrap();
+        assert_eq!(summary.ended, TurnEnd::AssistantStopped);
+        let requests = &runtime.api_client.requests;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            request_prompt(&requests[1]),
+            prompt,
+            "next request lost prompt text"
+        );
+    }
+
+    #[test]
+    fn p116_measured_compaction_still_cuts_when_text_cannot_fit() {
+        let mut runtime = large_input_runtime(false, 33_000, 110_000);
+        let summary = runtime.run_turn("p".repeat(24_000)).unwrap();
+        assert_eq!(summary.ended, TurnEnd::ContextExhausted);
+        assert_eq!(runtime.api_client.requests.len(), 1);
+        assert!(runtime.session().messages.iter().any(|m| {
+            m.plain_text().starts_with(&"p".repeat(1024))
+                && m.plain_text().contains("truncated by chela")
+        }));
+    }
+
+    #[test]
+    fn p116_prediction_keeps_text_whole_after_a_summary() {
+        let mut runtime = large_input_runtime(true, 6_007, 110_000);
+        let prompt = "p".repeat(24_000);
+        let summary = runtime.run_turn(&prompt).unwrap();
+        assert_eq!(summary.ended, TurnEnd::AssistantStopped);
+        let requests = &runtime.api_client.requests;
+        assert_eq!(requests.len(), 3);
+        assert!(requests[1].messages[0].plain_text().contains("old prompt"));
+        assert!(requests[2].messages[0]
+            .plain_text()
+            .starts_with(chela_context::compaction::SUMMARY_PREFIX));
+        assert_eq!(request_prompt(&requests[2]), prompt);
+    }
+
+    #[test]
+    fn p729_postponed_cut_allows_third_request() {
+        let (runtime, ended) = run_postponed_cut(vec![(12_000, None)]);
+        assert_eq!(ended, TurnEnd::AssistantStopped);
+        let requests = &runtime.api_client.requests;
+        assert_eq!(requests.len(), 3);
+        assert_eq!(request_prompt(&requests[1]), "p".repeat(24_000));
+        assert!(request_prompt(&requests[2]).contains("truncated by chela"));
+    }
+
+    #[test]
+    fn p729_blocked_measured_cut_ends_turn_without_extra_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("prediction-allowed");
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PreCompact": [{
+                "command": ["sh", "-c", "test ! -e \"$1\" || exit 2; touch \"$1\"", "sh", marker],
+                "fail_mode": "closed"
+            }]
+        }))
+        .unwrap();
+        let mut runtime = large_input_runtime(false, 6_001, 110_000)
+            .with_compaction_config(CompactionConfig {
+                preserve_recent_messages: 9,
+                ..CompactionConfig::default()
+            })
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(dir.path());
+        runtime.api_client.followup_batches = vec![(12_000, Some(39_000))];
+        let prompt = "p".repeat(24_000);
+        let summary = runtime.run_turn(&prompt).unwrap();
+        assert!(marker.exists(), "the prediction must have run its hook");
+        let requests = &runtime.api_client.requests;
+        assert_eq!(request_prompt(&requests[1]), prompt);
+        assert_eq!(summary.ended, TurnEnd::ContextExhausted);
+        assert_eq!(requests.len(), 2);
+    }
+
+    #[test]
+    fn p729_prediction_keeps_orphan_repair_when_it_cannot_fit() {
+        let mut runtime = large_input_runtime(false, 6_001, 110_000);
+        runtime.session.push(ConversationMessage::tool_result(
+            "orphan", "noop", "ok", false,
+        ));
+        let prompt = "p".repeat(24_000);
+        let summary = runtime.run_turn(&prompt).unwrap();
+        assert_eq!(summary.ended, TurnEnd::AssistantStopped);
+        let requests = &runtime.api_client.requests;
+        assert_eq!(requests.len(), 2);
+        let has_orphan = |messages: &[ConversationMessage]| {
+            messages.iter().flat_map(|m| &m.blocks).any(|block| {
+                matches!(block, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "orphan")
+            })
+        };
+        assert!(has_orphan(&requests[0].messages));
+        assert!(
+            !has_orphan(&requests[1].messages),
+            "next request kept the orphan"
+        );
+        assert!(
+            !has_orphan(&runtime.session().messages),
+            "session kept the orphan"
+        );
+        assert_eq!(request_prompt(&requests[1]), prompt);
+    }
+
+    #[test]
+    fn p729_second_measured_trigger_still_ends_turn() {
+        let (runtime, ended) = run_postponed_cut(vec![(12_000, None), (12_000, Some(33_000))]);
+        assert_eq!(ended, TurnEnd::ContextExhausted);
+        assert_eq!(runtime.api_client.requests.len(), 3);
+    }
+
+    #[test]
+    fn p729_postponed_cut_allows_all_five_tool_batches() {
+        let mut runtime = large_input_runtime(false, 6_020, 109_989);
+        for _ in 0..3 {
+            runtime
+                .session
+                .push(ConversationMessage::user_text("archived prompt"));
+            runtime
+                .session
+                .push(ConversationMessage::assistant(vec![ContentBlock::Text {
+                    text: "archived answer".into(),
+                }]));
+        }
+        runtime.api_client.followup_batches = vec![(9_800, None); 4];
         let summary = runtime.run_turn("p".repeat(24_000)).unwrap();
         assert_eq!(summary.ended, TurnEnd::AssistantStopped);
-        assert_eq!(runtime.api_client.0.calls, 2);
-        assert_eq!(runtime.api_client.0.refused, 0);
+        assert_eq!(summary.iterations, 6); // Five tool batches, then the final answer.
+    }
+
+    fn run_postponed_cut(
+        followup_batches: Vec<(usize, Option<u32>)>,
+    ) -> (
+        ConversationRuntime<LargeInputApi, StaticToolExecutor>,
+        TurnEnd,
+    ) {
+        let mut runtime =
+            large_input_runtime(false, 6_001, 110_000).with_compaction_config(CompactionConfig {
+                preserve_recent_messages: 9,
+                ..CompactionConfig::default()
+            });
+        runtime.api_client.followup_batches = followup_batches;
+        let ended = runtime.run_turn("p".repeat(24_000)).unwrap().ended;
+        (runtime, ended)
+    }
+
+    #[test]
+    fn p729_prediction_that_saves_nothing_leaves_session_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("post-compact-ran");
+        let hooks: chela_hooks::HooksSection = serde_json::from_value(serde_json::json!({
+            "PostCompact": [{"command":["/usr/bin/touch", marker]}]
+        }))
+        .unwrap();
+        let mut runtime = large_input_runtime(false, 6_001, 110_000)
+            .with_hook_engine(chela_hooks::HookEngine::new(hooks))
+            .with_compact_hook_cwd(dir.path());
+        runtime
+            .session
+            .push(ConversationMessage::user_text("p".repeat(24_000)));
+        runtime.session.push(ConversationMessage::assistant(vec![
+            ContentBlock::ToolUse {
+                id: "call".into(),
+                name: "noop".into(),
+                input: format!(r#"{{"text":"{}"}}"#, "x".repeat(110_000)),
+            },
+        ]));
+        runtime.session.push(ConversationMessage::tool_result(
+            "call", "noop", "ok", false,
+        ));
+        let before = runtime.session.messages.clone();
+
+        let summary = runtime.compact_with(&CompactTrigger::Auto, true).unwrap();
+        assert!(!marker.exists(), "PostCompact ran without freeing room");
+        assert!(runtime.postponed_text_cut);
+        assert!(!summary.rewrote_session);
+        assert_eq!(summary.tokens_before, summary.tokens_after);
+        assert!(summary.exhausted);
+        assert!(
+            before == runtime.session.messages,
+            "session messages changed"
+        );
+    }
+
+    #[test]
+    fn p116_provider_overflow_after_an_uncut_prediction_retries() {
+        // The failed request is rolled back, but the old text survives and needs rescue.
+        let mut runtime = large_input_runtime(false, 6_001, 145_000);
+        let old_text = "old text ".repeat(12_000);
+        runtime
+            .session
+            .push(ConversationMessage::user_text(&old_text));
+        let prompt = "p".repeat(24_000);
+        let summary = runtime.run_turn(&prompt).unwrap();
+        assert_eq!(summary.ended, TurnEnd::AssistantStopped);
+        let requests = &runtime.api_client.requests;
+        assert_eq!(requests.len(), 3);
+        assert_eq!(request_prompt(&requests[1]), prompt);
+        assert!(requests[1]
+            .messages
+            .iter()
+            .any(|m| m.plain_text() == old_text));
+        assert!(
+            chela_context::compaction::estimate_messages_tokens(&requests[1].messages, false)
+                > 40_000
+        );
+        assert_eq!(request_prompt(&requests[2]), prompt);
+        let rescued = requests[2]
+            .messages
+            .iter()
+            .map(ConversationMessage::plain_text)
+            .find(|text| text.starts_with("old text "))
+            .unwrap();
+        assert!(rescued.len() < old_text.len());
+        assert!(rescued.contains("truncated by chela"));
+        assert!(!requests[2].messages.iter().any(|m| m
+            .blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolUse { .. }))));
+
+        // When even the surviving tool input exceeds the target, overflow recovery
+        // still cuts the old text rather than restoring it as a prediction would.
+        let mut runtime =
+            large_input_runtime(false, 6_001, 145_000).with_compaction_config(CompactionConfig {
+                preserve_recent_messages: 8,
+                ..CompactionConfig::default()
+            });
+        let old_text = "old text ".repeat(1_800);
+        runtime
+            .session
+            .push(ConversationMessage::user_text(&old_text));
+        runtime.session.push(ConversationMessage::assistant(vec![
+            ContentBlock::ToolUse {
+                id: "old-call".into(),
+                name: "noop".into(),
+                input: format!(r#"{{"text":"{}"}}"#, "x".repeat(104_000)),
+            },
+        ]));
+        runtime.session.push(ConversationMessage::tool_result(
+            "old-call", "noop", "ok", false,
+        ));
+        assert!(runtime
+            .run_turn(&prompt)
+            .unwrap_err()
+            .is_context_exhausted_after_compaction());
+        assert!(runtime.session.messages.iter().any(|m| {
+            let text = m.plain_text();
+            text.starts_with("old text ") && text.contains("truncated by chela")
+        }));
     }
 
     // chela#844 W3-1 — calibration at the runtime-loop level (B1, B5, B6, B7, B9).

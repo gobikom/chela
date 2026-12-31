@@ -132,6 +132,153 @@ async fn a_claude_without_setting_sources_fails_and_is_not_retried() {
     assert_eq!(runs, "run\n", "claude was started again without the flag");
 }
 
+/// One turn of a fake `claude` that, like the real one, sends stream events (`event`) only
+/// when it is asked to. `body` is what it prints after the user message.
+async fn turn_of(
+    name: &str,
+    body: &str,
+) -> Result<Vec<chela_kernel::AssistantEvent>, chela_kernel::RuntimeError> {
+    let _guard = CLAUDE_BIN_LOCK.lock().await;
+    let dir = std::env::temp_dir().join(format!("chela-747-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("tmp dir");
+    let fake = dir.join("claude");
+    exec_support::write_executable(
+        &fake,
+        format!(
+            r##"#!/bin/bash
+partial=
+for a in "$@"; do [[ $a == --include-partial-messages ]] && partial=1; done
+event() {{ [[ -z $partial ]] || printf '{{"type":"stream_event","event":%s}}\n' "$1"; }}
+IFS= read -r init
+echo '{{"type":"control_response","success":true}}'
+IFS= read -r user
+event '{{"type":"message_start","message":{{"id":"m1","model":"claude-sonnet-5","content":[],"usage":{{"input_tokens":2,"cache_read_input_tokens":90,"output_tokens":4}}}}}}'
+{body}
+"##
+        ),
+    );
+    unsafe { std::env::set_var("CLAUDE_BIN", &fake) };
+    let spawned =
+        chela_providers::agent_sdk::AgentSession::spawn("agent/claude-sonnet-5", None, &[]).await;
+    unsafe { std::env::remove_var("CLAUDE_BIN") };
+    let request = chela_kernel::ApiRequest {
+        system_prompt: vec![],
+        task_state: None,
+        ledger_block: None,
+        turn_skill: None,
+        messages: vec![chela_context::ConversationMessage::user_text("hi")],
+    };
+    let outcome = spawned
+        .expect("spawn")
+        .send_turn(&request, &mut NoTools, None)
+        .await;
+    let _ = std::fs::remove_dir_all(&dir);
+    outcome.map(|outcome| outcome.events)
+}
+
+/// chela#747: an answer is counted with its last, final output count, and its text arrives
+/// once. The `result` total differs, so it cannot stand in for the call's own count.
+#[tokio::test]
+async fn a_long_answer_is_counted_with_its_final_usage() {
+    use chela_kernel::AssistantEvent;
+    let events = turn_of(
+        "usage",
+        r##"event '{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"A long answer"}}'
+echo '{"type":"assistant","message":{"id":"m1","model":"claude-sonnet-5","content":[{"type":"text","text":"A long answer"}],"usage":{"input_tokens":2,"cache_read_input_tokens":90,"output_tokens":4}}}'
+event '{"type":"message_delta","delta":{"stop_reason":null},"usage":{"output_tokens":20}}'
+event '{"type":"message_delta","delta":{"stop_reason":null},"usage":{"output_tokens":487}}'
+event '{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{}}'
+event '{"type":"message_stop"}'
+echo '{"type":"result","session_id":"s","subtype":"success","usage":{"input_tokens":2,"cache_read_input_tokens":90,"output_tokens":500}}'
+read -r rest"##,
+    )
+    .await
+    .expect("turn");
+    let texts: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            AssistantEvent::TextDelta(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, ["A long answer"]);
+    let calls: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            AssistantEvent::SubprocessCall { usage, .. } => Some(usage.expect("usage")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls.len(), 1, "{events:?}");
+    assert_eq!(calls[0].output_tokens, 487);
+    assert_eq!(calls[0].cache_read_input_tokens, 90);
+}
+
+/// chela#747: a call that only started, then claude's own sign-in error and a clean exit, is
+/// a sign-in failure and not an answer.
+#[tokio::test]
+async fn a_started_call_does_not_turn_a_rejection_into_an_answer() {
+    let error = turn_of(
+        "rejected",
+        r##"echo '{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"Invalid API key"}]}}'"##,
+    )
+    .await
+    .map(|_| ())
+    .expect_err("a rejected turn");
+    assert!(error.to_string().contains("rejected the turn"), "{error}");
+    assert!(error.is_auth_failure(), "{error}");
+}
+
+/// chela#747: a turn that ran a tool is not taken back by a later sign-in error and a clean
+/// exit, though its call only started.
+#[tokio::test]
+async fn a_started_call_that_ran_a_tool_is_not_a_rejection() {
+    turn_of(
+        "tool",
+        r##"echo '{"type":"control_request","request_id":"r","request":{"subtype":"mcp_message","server_name":"chela","message":{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"test"}}}}'
+IFS= read -r answer
+echo '{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"Invalid API key"}]}}'"##,
+    )
+    .await
+    .expect("an incomplete turn");
+}
+
+/// chela#747: so with text that arrived only as stream events.
+#[tokio::test]
+async fn a_started_call_that_streamed_text_is_not_a_rejection() {
+    turn_of(
+        "streamed",
+        r##"event '{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}'
+echo '{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"Invalid API key"}]}}'"##,
+    )
+    .await
+    .expect("an incomplete turn");
+}
+
+/// chela#747: a delta with no counts leaves the counts of the one before it in place, also
+/// when claude ends without a `result`.
+#[tokio::test]
+async fn an_empty_last_count_does_not_drop_the_one_before() {
+    let events = turn_of(
+        "empty",
+        r##"echo '{"type":"assistant","message":{"id":"m1","model":"claude-sonnet-5","content":[{"type":"text","text":"Hi"}],"usage":{"input_tokens":2,"cache_read_input_tokens":90,"output_tokens":4}}}'
+event '{"type":"message_delta","delta":{"stop_reason":null},"usage":{"output_tokens":20}}'
+event '{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{}}'
+event '{"type":"message_stop"}'"##,
+    )
+    .await
+    .expect("turn");
+    let calls: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            chela_kernel::AssistantEvent::SubprocessCall { usage, .. } => Some(*usage),
+            _ => None,
+        })
+        .collect();
+    let usage = calls[0].expect("measured");
+    assert_eq!((usage.input_tokens, usage.output_tokens), (2, 20));
+}
+
 // chela#395: the shared ETXTBSY-safe `write_executable` (one source for every test binary).
 #[allow(dead_code)]
 mod exec_support {

@@ -27,7 +27,7 @@ type Seen = Arc<Mutex<Vec<(String, String, Instant)>>>;
 fn collecting() -> (ProgressSink, Seen) {
     let seen: Seen = Arc::default();
     let into = seen.clone();
-    let sink: ProgressSink = Arc::new(move |id, chunk| {
+    let sink: ProgressSink = Arc::new(move |id, chunk, _| {
         into.lock()
             .unwrap()
             .push((id.to_string(), chunk.to_string(), Instant::now()));
@@ -158,7 +158,7 @@ fn a_slow_sink_does_not_delay_the_command_or_the_result() {
     let (_lock, _token) = lock();
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = calls.clone();
-    let slow: ProgressSink = Arc::new(move |_, _| {
+    let slow: ProgressSink = Arc::new(move |_, _, _| {
         counted.fetch_add(1, Ordering::SeqCst);
         std::thread::sleep(Duration::from_secs(20));
     });
@@ -193,8 +193,8 @@ fn concurrent_calls_keep_their_own_ids_and_buffers() {
     let (inner, seen) = collecting();
     let marks = tempfile::tempdir().unwrap();
     let dir = marks.path().to_path_buf();
-    let sink: ProgressSink = Arc::new(move |id, chunk| {
-        inner(id, chunk);
+    let sink: ProgressSink = Arc::new(move |id, chunk, closed| {
+        inner(id, chunk, closed);
         let _ = std::fs::write(dir.join(id), b"");
     });
     let all_marked = IDS
@@ -354,7 +354,7 @@ fn no_delivery_finishes_after_the_call_returns() {
     let (_lock, _token) = lock();
     let ends: Arc<Mutex<Vec<Instant>>> = Arc::default();
     let into = ends.clone();
-    let sink: ProgressSink = Arc::new(move |_, _| {
+    let sink: ProgressSink = Arc::new(move |_, _, _| {
         std::thread::sleep(Duration::from_millis(150));
         into.lock().unwrap().push(Instant::now());
     });

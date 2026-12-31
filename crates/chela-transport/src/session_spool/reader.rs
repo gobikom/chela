@@ -110,12 +110,18 @@ pub struct Demux {
     /// lock, and the reader takes the queue lock BEFORE the emitter lock, so
     /// taking the queue lock here could deadlock.
     halted: AtomicBool,
+    stdin_closed: AtomicBool,
     /// Offered to and closed only under the queue lock, so a steer is always on one side of the
     /// turn's end. `None`: a steer is a prompt.
     steering: Option<Arc<dyn SteerInbox>>,
 }
 
 impl Demux {
+    #[must_use]
+    pub fn stdin_closed(&self) -> bool {
+        self.stdin_closed.load(Ordering::SeqCst)
+    }
+
     #[must_use]
     pub fn with_steering(inbox: Arc<dyn SteerInbox>) -> Self {
         Self {
@@ -374,6 +380,11 @@ impl Reader {
                             if n == 0 {
                                 #[cfg(not(unix))]
                                 return "stdin read unsupported on this OS".to_string();
+                                #[cfg(unix)]
+                                self.context
+                                    .demux
+                                    .stdin_closed
+                                    .store(true, Ordering::SeqCst);
                                 #[cfg(unix)]
                                 return "input source ended (stdin EOF)".to_string();
                             }

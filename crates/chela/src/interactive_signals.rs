@@ -815,6 +815,15 @@ fn plain_signal_loop_with(
 /// panic from code that catch doesn't wrap.
 pub(crate) struct ExitGuard;
 
+impl ExitGuard {
+    pub(crate) fn finish(self, background: Option<&chela_tools::subagent::Background>) {
+        drop(self);
+        if let Some(background) = background {
+            background.wait_for_exit_reports(EXIT_GRACE);
+        }
+    }
+}
+
 impl Drop for ExitGuard {
     fn drop(&mut self) {
         sweep_on_exit();

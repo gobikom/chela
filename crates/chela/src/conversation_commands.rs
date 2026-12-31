@@ -244,30 +244,60 @@ pub(crate) struct Retry {
     resend: Option<Payload>,
     /// The last prompt was refused for its skill or an attachment, and never ran.
     pub(crate) refused: bool,
+    last_failure_was_wake: bool,
+}
+
+pub(crate) fn record_failure_origin<C: ApiClient, T: ToolExecutor + SkillPreparer>(
+    last_failure_was_wake: &mut bool,
+    wake: bool,
+    result: &Result<TurnSummary, RuntimeError>,
+    runtime: &ConversationRuntime<C, T>,
+) {
+    if match result {
+        Err(_) => true,
+        Ok(summary) => {
+            ended_task_outcome(summary.ended, runtime).is_some_and(crate::is_retryable_outcome)
+        }
+    } {
+        *last_failure_was_wake = wake;
+    }
 }
 
 impl Retry {
     /// Ends the turn's task where the plain chat archives it.
     pub(crate) fn turn_ended<C: ApiClient, T: ToolExecutor + SkillPreparer>(
         &mut self,
-        payload: &Payload,
+        payload: Option<&Payload>,
         result: &Result<TurnSummary, RuntimeError>,
         runtime: &mut ConversationRuntime<C, T>,
     ) {
-        // A skipped duplicate clears the refusal but leaves the task and retry targets alone.
-        self.refused = false;
+        let wake = payload.is_none();
+        if !wake {
+            self.refused = false;
+        }
         if matches!(result, Ok(s) if s.ended == TurnEnd::DuplicateSkipped) {
             return;
         }
+        record_failure_origin(&mut self.last_failure_was_wake, wake, result, runtime);
         let outcome = match result {
             Err(error) if error.is_transient() => return,
             Err(error) => Some(error_task_outcome(error)),
             Ok(summary) => ended_task_outcome(summary.ended, runtime),
         };
-        self.resend = None;
+        if !wake {
+            self.resend = None;
+        }
         let Some(outcome) = outcome else { return };
-        let task = runtime.end_task();
-        if task.is_none() && matches!(result, Err(e) if e.is_credits_exhausted()) {
+        // Wakes leave the framed task lifecycle alone unless they end a retryable typed task.
+        if wake && (runtime.task_created_by_wake() || !crate::is_retryable_outcome(outcome)) {
+            return;
+        }
+        let task = runtime
+            .end_task()
+            .filter(|_| !runtime.task_created_by_wake());
+        if let Some(payload) = payload
+            .filter(|_| task.is_none() && matches!(result, Err(e) if e.is_credits_exhausted()))
+        {
             let mut prompt = payload.clone();
             prompt.remove("steer_ids");
             self.resend = Some(prompt);
@@ -284,7 +314,10 @@ impl Retry {
         if let Some(payload) = &self.resend {
             return Ok((payload.clone(), None));
         }
-        let (outcome, state) = self.failed.clone().ok_or(NOTHING_TO_RETRY)?;
+        let (outcome, state) = self
+            .failed
+            .clone()
+            .ok_or_else(|| nothing_to_retry(self.last_failure_was_wake))?;
         let text = resume_prompt(outcome, &state).into();
         Ok((
             Payload::from_iter([("text".to_string(), text)]),
@@ -293,7 +326,13 @@ impl Retry {
     }
 }
 
-pub(crate) const NOTHING_TO_RETRY: &str = "no retryable failed task found — nothing to retry";
+pub(crate) fn nothing_to_retry(wake: bool) -> &'static str {
+    if wake {
+        "The last failed turn was a wake, which cannot be retried."
+    } else {
+        "no retryable failed task found — nothing to retry"
+    }
+}
 
 /// The `command_reply` code of a `/goal` answer.
 pub(crate) fn goal_code<C: ApiClient, T: ToolExecutor + SkillPreparer>(
@@ -491,6 +530,7 @@ mod tests {
                 failed: Some((TaskOutcome::Failed, TaskState::new("previous"))),
                 resend: Some(Payload::new()),
                 refused: true,
+                last_failure_was_wake: false,
             };
             let skipped = Ok(TurnSummary {
                 ended: TurnEnd::DuplicateSkipped,
@@ -500,7 +540,31 @@ mod tests {
                 usage: Default::default(),
                 context_exhausted: false,
             });
-            retry.turn_ended(&Payload::new(), &skipped, &mut runtime);
+            let cases = [
+                (Ok(TurnEnd::DoneFailed), true),
+                (Ok(TurnEnd::ContextExhausted), true),
+                (Ok(TurnEnd::Interrupted), true),
+                (Ok(TurnEnd::Done), false),
+                (Ok(TurnEnd::DuplicateSkipped), false),
+                (Err(RuntimeError::of_known_kind("no", "turn_failed")), true),
+                (Err(RuntimeError::transient("try later")), true),
+                (
+                    Err(RuntimeError::of_known_kind("limit", "max-iterations")),
+                    true,
+                ),
+            ];
+            for (end, failed) in cases {
+                let result = end.map(|ended| TurnSummary {
+                    ended,
+                    ..skipped.as_ref().unwrap().clone()
+                });
+                for wake in [false, true] {
+                    let mut origin = !wake;
+                    record_failure_origin(&mut origin, wake, &result, &runtime);
+                    assert_eq!(origin, if failed { wake } else { !wake });
+                }
+            }
+            retry.turn_ended(Some(&Payload::new()), &skipped, &mut runtime);
             assert!(!retry.refused);
             assert!(!runtime.task_state().unwrap().ended);
             assert!(retry.resend.is_some());
@@ -512,7 +576,7 @@ mod tests {
             }))
             .unwrap();
             retry.turn_ended(
-                &payload,
+                Some(&payload),
                 &Err(RuntimeError::credits_exhausted("p", "m")),
                 &mut runtime,
             );
