@@ -97,8 +97,11 @@ mark keeps the mark whole, then ` …`. The line is shown whole, as before, when
 such JSON (plain text, HTML, a body cut short at 64 KiB) or when the message's own string is
 spelled with JSON escapes (`\"`, `\n`, `\u…`). The line is masked once for the credential scrub,
 the registered-secret redaction and the JSON-escaped spelling (`sk\u002dant…`, a key split by an
-escaped zero-width space, a registered value written as `\u…` escapes), and the terminal line
-shows the same text as the `error` event. Both are checked against the text the release before
+escaped zero-width space, a registered value written as `\u…` escapes), with the JSON reading
+used wherever a raw provider body reaches a display sink: the error event and terminal line, the
+renderer's error line, provider retry/fallback and login diagnostics, the `--result` error
+summary and the framed session error event. The terminal line shows the same text as the
+`error` event. Both are checked against the text the release before
 this one showed: when either would show any run of characters the old one did not, both show the
 old text, with the JSON-escaped spellings masked on it (the whole text masked as
 `[REDACTED:unaligned]` when a piece would still show); there the two can differ, as they

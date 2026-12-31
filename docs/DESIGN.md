@@ -1215,7 +1215,10 @@ resume(session_id) -> session                           # reattach from SQLite s
     Every event shares one ordered writer: a client that stops reading its pipe holds back
     the result and the end of the turn as well as progress, so it must keep reading.
     For direct calls, clients should still ignore a late chunk for an id that already has
-    a `tool_result`. When present, `tool_result` stays the authoritative output (itself cut in the middle when long); the command's timeout, output cap,
+    a `tool_result`. When present, `tool_result` stays the authoritative output: registered
+    secret values are masked on the complete text before the long-result cut, the size is
+    checked again after masking, and the cut never lands inside a `[REDACTED:…]` marker
+    (text with no registered value is byte-for-byte the old cut); the command's timeout, output cap,
     interrupt and process-group kill are the ones it has without the flag. Without the flag
     no sink exists and the wire is unchanged. `chela-tui` does not pass the flag itself (an older
     chela refuses it and would not start); given it (`chela-tui --include-tool-progress`), it

@@ -381,7 +381,7 @@ fn build_fallback_client(
     // Install the registered-secret display redactor as a plain closure (no new dependency).
     let redact_secrets = redactor.clone();
     let fb = fb.with_display_redactor(std::sync::Arc::new(move |text: &str| {
-        redact_secrets.redact_for_display(text)
+        redact_secrets.redact_for_display_json(text)
     }));
     let (fb, added) = fold_fallback_groups(fb, &groups, |fb_model| {
         build_bare_client(
@@ -1203,6 +1203,53 @@ mod tests {
             fb.provider_concurrency(),
             1,
             "provider_concurrency = 1 from config must reach the built client"
+        );
+    }
+
+    /// The built fallback client's display redactor reads a raw provider body with its JSON
+    /// encoding, so the rate-limit diagnostic masks an escaped spelling.
+    #[test]
+    fn built_fallback_redactor_masks_a_json_escaped_provider_body() {
+        struct RateLimitClient(String);
+        impl ApiClient for RateLimitClient {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                Err(RuntimeError::rate_limited(self.0.clone(), None))
+            }
+            fn reset_conversation(&mut self) -> Result<(), RuntimeError> {
+                Ok(())
+            }
+            fn set_ping_context(&mut self, _ping: PingContext) {}
+        }
+        const SECRET: &str = "Qa7SyNtHeTiCbLuEcEdAr9817";
+        let escaped: String = SECRET
+            .encode_utf16()
+            .map(|u| format!("\\u{u:04x}"))
+            .collect();
+        let raw = format!(
+            r#"codex returned 400 Bad Request: {{"error":{{"message":"bad {escaped} here"}}}}"#
+        );
+        let redactor = chela_context::redactor::SecretRedactor::new(
+            &[("DIAG_KEY".to_string(), SECRET.to_string())].into(),
+        );
+        let config = ChelaConfig::defaults_in("/tmp/chela-fallback-client-test-home-601");
+        let primary = Box::new(RateLimitClient(raw)) as Box<dyn ApiClient>;
+        let mut fb = super::build_fallback_client(
+            primary,
+            "gpt-5.2",
+            &[],
+            &config,
+            &BTreeSet::new(),
+            false,
+            &redactor,
+        )
+        .with_rate_limit_config(0, 1, 2, 10);
+        let shown = fb
+            .stream(request())
+            .expect_err("rate limit is exhausted")
+            .to_string();
+        assert!(
+            !shown.contains("\\u0051") && !shown.contains(SECRET) && shown.contains("[REDACTED:"),
+            "{shown}"
         );
     }
 }

@@ -1,0 +1,14 @@
+# chela#601 error-body JSON reading and tool-result mask-before-cut.
+# chela-context, chela-transport and chela-tools: the JSON reading for raw provider
+# bodies, the masked truncation with marker-safe cuts, and the shared executor's
+# mask-before-cut path. chela: the error-line wiring, the fallback/login renderers,
+# the --result error summary and the framed session error event.
+# Measured with scripts/loc-count.py (all .rs files of crates/CRATE/src):
+# chela 32995 -> 33027 (+32); chela-context 14784 -> 14806 (+22);
+# chela-transport 13229 -> 13235 (+6); chela-tools 30435 -> 30489 (+54);
+# chela-providers 13759 -> 13760 (+1, within its existing cap, no bump needed).
+[budgets]
+chela = 32
+chela-context = 22
+chela-transport = 6
+chela-tools = 54
