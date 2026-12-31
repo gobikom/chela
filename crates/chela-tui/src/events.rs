@@ -1465,13 +1465,8 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
                 if live.proposals.pop_front().is_some_and(|(_, runs)| runs) {
                     live.input_turn = false;
                     live.settle();
-                    // An error answer ran nothing: its taken command is not the skipped prompt.
-                    if v.get("code")
-                        .and_then(Value::as_str)
-                        .is_some_and(|code| code != "ok")
-                    {
-                        live.input_facts.push(InputFact::NoTurn);
-                    }
+                    // It is over: a prompt skipped later is not this command.
+                    live.input_facts.push(InputFact::NoTurn("/proposals"));
                 }
             }
             let lines = v["lines"].as_array().into_iter().flatten();
@@ -1959,7 +1954,7 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
                 live.settle(); // that prompt starts no turn
             }
             if code == "retry_failed" {
-                live.input_facts.push(InputFact::NoTurn);
+                live.input_facts.push(InputFact::NoTurn("/retry"));
             }
             // A sandbox that started can still turn bash off if files are not protected.
             live.sandbox_off &= code != "sandbox_confinement_downgraded";

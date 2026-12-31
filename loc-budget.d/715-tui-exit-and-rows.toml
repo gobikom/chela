@@ -1,6 +1,6 @@
 # Refs chela#715: no drawing after a signal ends a stopped background job, SIGINT handled
 # like TERM, failed commands clear the taken prompt, refusal rows wrap by word, and cut
 # output lines count the characters left out.
-# Measured production LOC with scripts/loc-count.py, tests excluded: chela-tui 9967 before, 10063 after, delta 96.
+# Measured production LOC with scripts/loc-count.py, tests excluded: chela-tui 9967 before, 10065 after, delta 98.
 [budgets]
-chela-tui = 96
+chela-tui = 98

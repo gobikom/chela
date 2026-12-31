@@ -1977,7 +1977,9 @@ fn on_closed(app: &mut App, why: String) {
 /// Whether a line is routed agent mail, which a duplicate never announces on screen.
 fn routed_mail(text: &str) -> bool {
     let text = text.trim_start();
-    let text = text.strip_prefix("/steer").map_or(text, str::trim_start);
+    let steer = text.strip_prefix("/steer");
+    let steer = steer.filter(|rest| rest.starts_with(char::is_whitespace));
+    let text = steer.map_or(text, str::trim_start);
     (text.starts_with("[Ping from ") || text.starts_with("[Reply from ")) && text.contains(']')
 }
 
@@ -16712,6 +16714,7 @@ mod wire_tests {
         assert!(routed_mail("/steer [Reply from a] x") && !routed_mail("/steer x"));
         assert!(routed_mail(" /steer [Reply from a] x"));
         assert!(routed_mail("/steer\t[Reply from a] x"));
+        assert!(!routed_mail("/steer[Reply from a] x"), "a prompt, no steer");
         // A command taken before the mail is not the skipped prompt.
         let (mut app, mut out) = wired();
         queue_start(&mut app);
@@ -16757,29 +16760,45 @@ mod wire_tests {
         app.pending.clear();
         feed(&mut app, duplicate.clone());
         assert!(!text(&app).contains(notice), "{}", text(&app));
+        for code in ["failed", "ok"] {
+            let (mut app, mut out) = wired();
+            queue_start(&mut app);
+            feed(
+                &mut app,
+                json!({"type": "process_start", "input_events": true,
+                "commands": ["proactive", "proposals"]}),
+            );
+            type_line(&mut app, "/proposals approve 7", &mut out);
+            feed(&mut app, taken(1, "command", 0));
+            assert!(app.queue.taken_text().is_some());
+            feed(
+                &mut app,
+                json!({"type": "command_reply", "command": "proposals", "code": code,
+                "lines": ["[proposals] #7 is not open"]}),
+            );
+            assert!(
+                app.queue.taken_text().is_none(),
+                "the approval opened no turn"
+            );
+            assert!(!app.live.busy);
+            app.pending.clear();
+            feed(&mut app, duplicate.clone());
+            assert!(!text(&app).contains(notice), "{}", text(&app));
+        }
+        // A late failure of the command before it does not clear a prompt.
         let (mut app, mut out) = wired();
         queue_start(&mut app);
+        type_line(&mut app, "hello", &mut out);
+        feed(&mut app, taken(1, "turn", 0));
         feed(
             &mut app,
-            json!({"type": "process_start", "input_events": true,
-                "commands": ["proactive", "proposals"]}),
+            json!({"type": "error", "code": "retry_failed", "fatal": false,
+                "message": "nothing to retry"}),
         );
-        type_line(&mut app, "/proposals approve 7", &mut out);
-        feed(&mut app, taken(1, "command", 0));
-        assert!(app.queue.taken_text().is_some());
-        feed(
-            &mut app,
-            json!({"type": "command_reply", "command": "proposals", "code": "failed",
-                "lines": ["[proposals] #7 is not open"]}),
-        );
-        assert!(
-            app.queue.taken_text().is_none(),
-            "the failed approval opened no turn"
-        );
-        assert!(!app.live.busy);
+        assert_eq!(app.queue.taken_text(), Some("hello"));
         app.pending.clear();
         feed(&mut app, duplicate);
-        assert!(!text(&app).contains(notice), "{}", text(&app));
+        assert!(text(&app).contains(notice), "{}", text(&app));
     }
 
     /// #609: a wake turn is busy from task_start to turn_end, Esc interrupts it, alt+enter

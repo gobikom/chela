@@ -25,7 +25,7 @@ pub enum InputFact {
     },
     Unpaired,
     /// A taken command that opened no turn (a failed `/retry` or `/proposals approve`).
-    NoTurn,
+    NoTurn(&'static str),
     Rejected {
         seq: u64,
         not_delivered: bool,
@@ -330,10 +330,16 @@ impl InputQueue {
                     line.state = SettledSteer;
                 }
             }
-            InputFact::NoTurn => self.taken = None,
+            InputFact::NoTurn(command) => self.no_turn(command),
             InputFact::Unpaired => {}
         }
         (rows, starts_turn)
+    }
+
+    /// `command` opened no turn. A prompt taken after it stays.
+    fn no_turn(&mut self, command: &str) {
+        self.taken
+            .take_if(|(_, text, _)| text.trim_start().starts_with(command));
     }
 
     /// A frame left without a take, so no `waiting` came with it.
@@ -462,8 +468,8 @@ impl InputQueue {
                     .for_each(|(_, _, _, settled)| *settled = true);
                 return out;
             }
-            InputFact::NoTurn => {
-                self.taken = None;
+            InputFact::NoTurn(command) => {
+                self.no_turn(command);
                 return out;
             }
             InputFact::Rejected { .. } | InputFact::ModelDone(_) => return out,
