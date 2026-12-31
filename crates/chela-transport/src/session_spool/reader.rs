@@ -82,7 +82,8 @@ pub trait InterruptSink: Send + Sync {
 pub struct BgAnswer {
     /// At most 50 items, agents first, then monitors, oldest first.
     pub items: Vec<crate::BgStateItem>,
-    /// Accepted background helpers waiting for a running slot.
+    /// Accepted background helpers not listed in `items`: waiting for a slot,
+    /// starting, or just ending.
     pub queued: usize,
     /// Items left out over the 50-item limit.
     pub omitted: usize,

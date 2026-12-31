@@ -3,9 +3,9 @@
 # from both executors; chela-tools reads helpers and queue together; chela-transport gets
 # the event and answers on the reader thread.
 # Measured production LOC against 4b3b80e9 (scripts/loc-count.py, tests excluded):
-# chela 32995 before, 33155 after; chela-tools 30435 before, 30447 after;
-# chela-transport 13229 before, 13332 after.
+# chela 32995 before, 33176 after; chela-tools 30435 before, 30449 after;
+# chela-transport 13229 before, 13337 after.
 [budgets]
-chela = 160
-chela-tools = 12
-chela-transport = 103
+chela = 181
+chela-tools = 14
+chela-transport = 108

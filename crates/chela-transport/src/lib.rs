@@ -584,14 +584,18 @@ pub enum Event {
     },
     /// chela#782: the state of background work after a framed `bg` with empty args,
     /// before its `command_reply`. `items`, `queued` and `omitted` are present only when
-    /// `state` is `ok`.
+    /// `state` is `ok`. Not emitted in a session with work-queue receipts, where `bg`
+    /// keeps the queued path (`input_received`, `input_taken`, `command_reply`).
     BgState {
         input_id: String,
         state: BgStateKind,
         #[serde(skip_serializing_if = "Option::is_none")]
         items: Option<Vec<BgStateItem>>,
+        /// Accepted background helpers not listed in `items`: waiting for a slot,
+        /// starting, or just ending.
         #[serde(skip_serializing_if = "Option::is_none")]
         queued: Option<usize>,
+        /// Items left out over the 50-item limit.
         #[serde(skip_serializing_if = "Option::is_none")]
         omitted: Option<usize>,
     },

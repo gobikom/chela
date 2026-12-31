@@ -87,12 +87,18 @@ monitors: at most 50, agents first, then monitors, oldest first. Each item has `
 `idle_secs`. A monitor also has `source`: `session` for the session's own executor or
 `bridge` for an `agent/` model's policy bridge. Labels and ids go through the same
 redaction as `/bg`; labels are at most 200 characters and ids at most 128. `queued` counts
-background helpers accepted but not running yet, and `omitted` counts items over the
-50-item limit. "Nothing running" is only `ok` with empty `items`, `queued` 0 and `omitted`
-0. `unavailable` carries no other field and means a source could not be read; it never means
-nothing runs. The reader answers this command itself, during a turn too, without a model
-request or the work queue. It is never emitted for a plain Terminal `/bg`; `/bg` with
-non-empty arguments keeps its usual reply and emits no `bg_state`.
+background helpers accepted and not listed in `items`: waiting for a running slot,
+starting, or just ending. `omitted` counts items over the 50-item limit. "Nothing running"
+is only `ok` with empty `items`, `queued` 0 and `omitted` 0; the prose reply says
+`Background: N waiting or starting` when no rows are listed and `queued` is N, and adds
+`N more waiting or starting` after the rows when some are listed. `unavailable` carries no
+other field and means a source could not be read; it never means nothing runs. The reader
+answers this command itself, during a turn too, without a model request or the work queue,
+except when work-queue receipts are on (`--approval-channel` and `CHELA_INPUT_EVENTS=1`):
+then the session keeps `bg` on the ordinary queued path (`input_received`, `input_taken`
+with kind `command`, then its `command_reply`) and emits no `bg_state`. It is never emitted
+for a plain Terminal `/bg`; `/bg` with non-empty arguments keeps its usual reply and emits
+no `bg_state`.
 
 An `/undo` or `/redo` emits one `turn_files` event with `turn` (the selected turn number,
 or `null` if none could be selected), `action` (`undo` or `redo`), and `files` (a list of

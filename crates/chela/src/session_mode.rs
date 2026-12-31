@@ -1197,7 +1197,14 @@ fn run_framed_loop(
             input_events,
             allow_set_model,
             allow_chat_commands,
-            background: Some(bundle.background_query.clone()),
+            // chela#782: a client that asked for work-queue receipts (chela-tui) keeps
+            // `bg` on the old queued path (`input_received`, `input_taken`, then
+            // `command_reply`): a mid-turn `user` take would be a turn boundary to it.
+            background: if input_events {
+                None
+            } else {
+                Some(bundle.background_query.clone())
+            },
             approvals: approvals.clone(),
             plans: plans.clone(),
         },

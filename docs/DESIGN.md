@@ -1309,7 +1309,10 @@ resume(session_id) -> session                           # reattach from SQLite s
     wakes unarmed), `nothing_to_compact`, `interrupted` or `blocked` (a PreCompact hook or an
     unreadable goal). A `goal_state` event comes before each `goal` reply ([events.md](events.md)).
     A `bg` with empty `args` is answered by the reader directly, during a turn too, and a
-    `bg_state` event comes before its reply ([events.md](events.md)).
+    `bg_state` event comes before its reply ([events.md](events.md)), except with work-queue
+    receipts on (`--approval-channel` and `CHELA_INPUT_EVENTS=1`): then `bg` keeps the
+    ordinary queued path (`input_received`, `input_taken`, then its `command_reply`, with
+    no `bg_state`), since a client may take a mid-turn `user` take as a turn boundary.
     A turn counts as running while `compact`
     works, so an `interrupt` cancels it and leaves the history; one that comes later is refused
     `no_turn_running`. A billing error is the plain REPL's `credits_exhausted` `error` event, then
@@ -1343,6 +1346,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     popped but not yet reported taken or `not_delivered`. It counts steers that became
     prompts (a merged prompt counts once), but not steers in the running turn's inbox.
     Dropped queued work gets `input_ack` with `not_delivered`, not an `input_taken`.
+    `bg` with empty `args` is queued and taken like other commands when receipts are on,
+    and produces no `bg_state`.
     Without either opt-in, ordinary work has no queue receipts and
     `process_start.input_events` is absent. The environment flag is not passed to children.
     **steer** (chela#609, `--approval-channel` or `--allow-chat-commands`, refused

@@ -2459,7 +2459,7 @@ fn framed_bg_state_is_empty_between_turns_and_non_empty_args_keep_the_reply() {
     assert_eq!(state["items"], json!([]));
     assert_eq!(state["queued"], 0);
     assert_eq!(state["omitted"], 0);
-    assert_eq!(codes(&chat, "bg").last().map(String::as_str), None);
+    assert_eq!(codes(&chat, "bg").last().map(String::as_str), Some("none"));
     assert!(chat.has(Evidence::Reply("bg", "Background: nothing running")));
     let id = chat.frame(command_frame("bg", "now"));
     assert_eq!(chat.wait_ack(&id)["status"], "accepted");
@@ -2487,6 +2487,61 @@ fn framed_bg_state_needs_the_chat_flag_or_the_human_channel() {
     assert_eq!(ack["reason"], "no_human_channel", "{ack}");
     assert!(!chat.has(Evidence::Event("bg_state", "")));
     assert!(!chat.has(REPLY));
+    chat.finish();
+}
+
+/// chela#782: a client that asked for work-queue receipts keeps the old queued `bg`
+/// path: `input_received`, `input_taken` with kind `command`, then the reply, and no
+/// `bg_state`.
+#[test]
+fn framed_bg_with_input_events_keeps_the_queued_path_and_emits_no_bg_state() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, _| Reply::text("ok"));
+    let mut chat = Chat::start_with_env(
+        Loop::Framed,
+        &sandbox,
+        &mock,
+        &["--approval-channel"],
+        Some("1"),
+        None,
+    );
+    chat.wait_event("process_start", "");
+    assert_eq!(chat.events()[0]["input_events"], true);
+    let id = chat.frame(command_frame("bg", ""));
+    let ack = chat.wait_ack(&id);
+    assert_eq!(ack["status"], "accepted", "{ack}");
+    chat.wait_evidence(Evidence::Reply("bg", "Background: nothing running"));
+    let events = chat.events();
+    let ack_at = events
+        .iter()
+        .position(|e| e["type"] == "input_ack" && e["input_id"] == id.as_str())
+        .expect("ack");
+    let received = events
+        .iter()
+        .position(|e| e["type"] == "input_received" && e["input_seq"] == 1)
+        .expect("input_received");
+    let taken = events
+        .iter()
+        .position(|e| e["type"] == "input_taken" && e["input_seq"] == 1)
+        .expect("input_taken");
+    let reply = events
+        .iter()
+        .position(|e| e["type"] == "command_reply" && e["command"] == "bg")
+        .expect("command_reply");
+    assert!(
+        ack_at < received && received < taken && taken < reply,
+        "{}",
+        chat.report()
+    );
+    assert_eq!(events[received]["disposition"], "queue");
+    assert_eq!(events[taken]["source"], "user");
+    assert_eq!(events[taken]["kind"], "command");
+    assert!(
+        !events.iter().any(|e| e["type"] == "bg_state"),
+        "{}",
+        chat.report()
+    );
+    assert!(mock.bodies().is_empty());
     chat.finish();
 }
 

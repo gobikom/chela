@@ -12232,12 +12232,22 @@ const REPLY_COLS: usize = 120;
 /// The most skills one `/skills` reply lists; the rest is a count.
 const SKILLS_REPLY_MAX: usize = 200;
 
-/// `/bg`'s prose for one already-read list.
-fn bg_views_reply(views: &[chela_transport::text::BgView]) -> String {
+/// `/bg`'s prose for one already-read list. `queued` is the framed answer's count of
+/// accepted helpers not listed in `views`: with none listed it says how many are waiting
+/// or starting instead of "nothing running", and with rows it appends that count.
+fn bg_views_reply(views: &[chela_transport::text::BgView], queued: usize) -> String {
     if views.is_empty() {
-        "Background: nothing running".to_string()
+        if queued == 0 {
+            "Background: nothing running".to_string()
+        } else {
+            format!("Background: {queued} waiting or starting")
+        }
     } else {
-        chela_transport::text::bg_list_lines(views, REPLY_COLS).join("\n")
+        let mut lines = chela_transport::text::bg_list_lines(views, REPLY_COLS);
+        if queued > 0 {
+            lines.push(format!("{queued} more waiting or starting"));
+        }
+        lines.join("\n")
     }
 }
 
@@ -12245,7 +12255,7 @@ fn bg_views_reply(views: &[chela_transport::text::BgView]) -> String {
 /// that panics is "state unavailable", never "nothing running" (chela#1053 M2).
 fn bg_reply(views: &chela_transport::text::BackgroundHandle) -> String {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| views())) {
-        Ok(views) => bg_views_reply(&views),
+        Ok(views) => bg_views_reply(&views, 0),
         Err(_) => chela_transport::text::BG_UNAVAILABLE_LIST.to_string(),
     }
 }
@@ -14152,6 +14162,7 @@ fn bg_state_items(
                 BgViewKind::Agent => BgStateItemKind::Agent,
                 BgViewKind::Monitor => BgStateItemKind::Monitor,
             };
+            let age_secs = view.age.as_secs();
             BgStateItem {
                 kind,
                 source: match kind {
@@ -14160,8 +14171,11 @@ fn bg_state_items(
                 },
                 id: truncate_chars(&view.id, BG_STATE_ID_MAX),
                 label: truncate_chars(&view.label, BG_STATE_LABEL_MAX),
-                age_secs: view.age.as_secs(),
-                idle_secs: view.idle.map(|idle| idle.as_secs()),
+                age_secs,
+                idle_secs: view
+                    .idle
+                    .map(|idle| idle.as_secs())
+                    .filter(|&idle_secs| idle_secs != age_secs),
             }
         })
         .collect();
@@ -14233,7 +14247,7 @@ impl BackgroundSource {
                 items,
                 queued,
                 omitted,
-                reply: bg_views_reply(&views),
+                reply: bg_views_reply(&views, queued),
             },
             views,
         }
@@ -28563,6 +28577,22 @@ mod repl_reply_tests {
     }
 
     #[test]
+    fn bg_views_reply_reports_waiting_or_starting_helpers() {
+        assert_eq!(super::bg_views_reply(&[], 0), "Background: nothing running");
+        assert_eq!(
+            super::bg_views_reply(&[], 2),
+            "Background: 2 waiting or starting"
+        );
+        let rows = [view("review the diff"), view("second")];
+        let listed = chela_transport::text::bg_list_lines(&rows, super::REPLY_COLS).join("\n");
+        assert_eq!(super::bg_views_reply(&rows, 0), listed);
+        assert_eq!(
+            super::bg_views_reply(&rows, 2),
+            format!("{listed}\n2 more waiting or starting")
+        );
+    }
+
+    #[test]
     fn bg_state_items_caps_at_fifty_and_reports_omitted() {
         let rows: Vec<_> = (0..51)
             .map(|i| {
@@ -28611,26 +28641,37 @@ mod repl_reply_tests {
                     id: "0000000b".into(),
                     label: "bridge watch".into(),
                     age: Duration::from_secs(2),
+                    idle: Some(Duration::from_secs(3)),
+                },
+            ),
+            (
+                Some(chela_transport::BgStateSource::Session),
+                BgView {
+                    kind: BgViewKind::Monitor,
+                    id: "0000000c".into(),
+                    label: "idle unknown".into(),
+                    age: Duration::from_secs(4),
                     idle: None,
                 },
             ),
         ];
         let (items, omitted) = super::bg_state_items(&rows);
         assert_eq!(omitted, 0);
-        assert_eq!(items.len(), 2);
+        assert_eq!(items.len(), 3);
         assert_eq!(items[0].kind, chela_transport::BgStateItemKind::Agent);
         assert_eq!(items[0].source, None);
         assert_eq!(items[0].id.chars().count(), 128);
         assert!(items[0].id.ends_with('…'));
         assert_eq!(items[0].label.chars().count(), 200);
         assert!(items[0].label.ends_with('…'));
-        assert_eq!(items[0].idle_secs, Some(1));
+        assert_eq!(items[0].idle_secs, None, "idle equal to the age is omitted");
         assert_eq!(items[1].kind, chela_transport::BgStateItemKind::Monitor);
         assert_eq!(
             items[1].source,
             Some(chela_transport::BgStateSource::Bridge)
         );
-        assert_eq!(items[1].idle_secs, None);
+        assert_eq!(items[1].idle_secs, Some(3), "a differing idle is kept");
+        assert_eq!(items[2].idle_secs, None);
     }
 
     #[test]
