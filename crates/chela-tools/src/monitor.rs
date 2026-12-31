@@ -3987,8 +3987,17 @@ mod snapshot_tests {
         let short = sup
             .start(&input("echo done", "short"), None)
             .expect("start");
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while snap.status().1 == 0 && std::time::Instant::now() < deadline {
+        // A check delivers the end once the reaper has collected it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let waiting = || {
+            !sup.shared
+                .inner
+                .lock()
+                .unwrap_or_else(poisoned)
+                .active
+                .is_empty()
+        };
+        while waiting() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(snap.status(), (0, 1), "finished result unread");
@@ -4194,10 +4203,13 @@ mod snapshot_tests {
         let mut ended = false;
         for _ in 0..3000 {
             let status = snapshot.status();
-            assert!(status == (0, 1) || (!ended && status == (1, 0)), "{status:?}");
+            assert!(
+                status == (0, 1) || (!ended && status == (1, 0)),
+                "{status:?}"
+            );
             ended |= status == (0, 1);
             let inner = sup.shared.inner.lock().unwrap_or_else(poisoned);
-            if inner.finished.iter().any(|f| f.id == id) {
+            if !inner.active.contains_key(&id) {
                 return;
             }
             drop(inner);
