@@ -1000,11 +1000,17 @@ impl FallbackApiClient {
             // surface it at once instead of retrying the SAME model).
             if error.is_rate_limited() {
                 if rate_limit_retries >= self.rate_limit_max_retries {
-                    return Err(RuntimeError::rate_limit_retries_exhausted(
-                        provider_name_for_model(&name),
-                        &name,
-                        rate_limit_retries + 1,
-                    ));
+                    let provider = provider_name_for_model(&name);
+                    let attempts = rate_limit_retries + 1;
+                    let message = format!(
+                        "rate-limit retries exhausted after {attempts} attempt(s) on {provider}/{name}: {error}"
+                    );
+                    let message = apply_redact(&redact, message);
+                    let message = chela_context::redactor::strip_terminal_sequences(&message);
+                    let message = one_line(&apply_redact(&redact, message));
+                    // Leave room for the plain renderer's error label.
+                    let (message, _) = chela_context::truncate_at_char_boundary(&message, 280);
+                    return Err(RuntimeError::rate_limit_retries_exhausted(message));
                 }
                 rate_limit_retries += 1;
                 let (wait, source) = match error.retry_after() {
@@ -1389,7 +1395,10 @@ fn classify(error: &RuntimeError) -> Class {
         return Class::NonRetryable;
     }
     // Auth gets its own backoff in `try_active`, before classify is consulted.
-    if error.is_auth_failure() || error.is_credits_exhausted() {
+    if error.is_auth_failure()
+        || error.is_credits_exhausted()
+        || error.is_rate_limit_retries_exhausted()
+    {
         return Class::NonRetryable;
     }
     // chela#472: context_length_exceeded is a REQUEST error (conversation too
@@ -2857,18 +2866,45 @@ mod tests {
     /// retries it again — see conversation.rs's B11 test).
     #[test]
     fn rate_limit_retries_exhausted_returns_terminal_error() {
-        let primary = ScriptedClient::new("glm-5.3", vec![Err(rate_limited_err("429", None))]);
+        let primary = ScriptedClient::new(
+            "glm-5.3",
+            vec![Err(rate_limited_err("429 try later", None))],
+        );
         let mut fb = wrapper(vec![primary.clone()], vec![1], RecordingSleeper::default())
             .with_jitter(Box::new(FixedJitter(1.0)))
             .with_rate_limit_config(2, 1, 2, 10);
         let error = fb.stream(request()).expect_err("budget must exhaust");
         assert!(error.is_rate_limit_retries_exhausted());
+        assert!(error.to_string().contains("429 try later"), "{error}");
+        assert!(!is_retryable_error(&error), "{error}");
         assert!(
             !error.is_rate_limited(),
             "exhaustion is terminal, not retryable"
         );
         // 1 initial attempt + 2 retries = 3 calls before giving up.
         assert_eq!(primary.attempts(), 3);
+    }
+
+    #[test]
+    fn exhausted_rate_limit_masks_a_registered_value_before_the_cut() {
+        const SECRET: &str = "InventedLongProviderValue0123456789";
+        let redactor = chela_context::redactor::SecretRedactor::new(
+            &std::collections::HashMap::from([("MY_KEY".to_string(), SECRET.to_string())]),
+        );
+        let client = ScriptedClient::new(
+            "glm",
+            vec![Err(rate_limited_err(
+                &format!("429 {} {SECRET} {}", "x".repeat(189), "y".repeat(300)),
+                None,
+            ))],
+        );
+        let mut fb = wrapper(vec![client], vec![1], RecordingSleeper::default())
+            .with_rate_limit_config(0, 1, 2, 10)
+            .with_display_redactor(Arc::new(move |text| redactor.redact_for_display(text)));
+        let error = fb.stream(request()).unwrap_err().to_string();
+        assert!(error.contains("[REDACTED:MY_KEY]"), "{error}");
+        assert!(!error.contains("Invented"), "{error}");
+        assert!(error.chars().count() <= 280, "{error}");
     }
 
     /// chela#882 B9: the per-provider-key `ConcurrencyRegistry` never lets

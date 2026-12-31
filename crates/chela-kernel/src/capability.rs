@@ -3294,8 +3294,8 @@ mod tests {
         ("--session-dir", "moves the session store"),
         ("--detach", "outlives the parent"),
         (
-            "--approval-channel --approval-commands --allow-set-model",
-            "changes the approval gate",
+            "--approval-channel --approval-commands --allow-set-model --allow-chat-commands",
+            "changes approval or signed input permissions",
         ),
         (
             "--proactive --proactive-raise-limits --unattended --idle-min --proactive-max-wall \

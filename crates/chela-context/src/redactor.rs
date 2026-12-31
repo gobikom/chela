@@ -742,6 +742,12 @@ fn folded_form_with(
     scan.f
 }
 
+/// Remove terminal escape sequences and invisible controls, leaving line breaks intact.
+#[must_use]
+pub fn strip_terminal_sequences(text: &str) -> String {
+    folded_form_with(text, false, true, false, true).text
+}
+
 /// chela#440: [`Sink`] and [`Sink::ALL`] from one variant list, so `ALL` names every sink.
 macro_rules! sinks {
     ($($sink:ident),+ $(,)?) => {
@@ -839,6 +845,11 @@ impl SecretRedactor {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Whether display replacement labels can introduce line breaks of their own.
+    pub fn has_multiline_labels(&self) -> bool {
+        self.entries.iter().any(|(label, _)| label.contains('\n'))
     }
 
     /// chela#1330: the byte length of the longest configured secret value (0 when

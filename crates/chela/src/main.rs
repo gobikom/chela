@@ -249,6 +249,10 @@ OPTIONS:
                           servers, unconfined commands, not --sandbox ones) can forge a
                           switch, which changes spend and can send the conversation to
                           another provider. Use a new key for every session.
+        --allow-chat-commands  With --interactive --input-format stream-json: accept
+                          signed steer and the compact and goal command frames
+                          without --approval-channel. Does not harden chela or
+                          change permissions for other frames or tools.
         --proactive           Let timers and background work wake an interactive chat with a goal.
                           Framed input needs --approval-channel; session dirs, detach and attach
                           are not supported. Use /proactive to check or change wake settings.
@@ -1132,6 +1136,8 @@ struct CommonOptions {
     approval_channel: bool,
     /// `--allow-set-model`: accept signed `set_model` frames without the channel.
     allow_set_model: bool,
+    /// `--allow-chat-commands`: accept signed steer, compact and goal without the channel.
+    allow_chat_commands: bool,
     /// chela#609: `--approval-commands auto` — no default `require_approval` for command tools.
     approval_commands_auto: bool,
     /// chela#1011 UX5b: append the intent-line nudge to the system prompt. Set only for
@@ -1522,6 +1528,7 @@ impl Cli {
         let mut detach = false;
         let mut approval_channel = false;
         let mut allow_set_model = false;
+        let mut allow_chat_commands = false;
         let mut approval_commands = None;
         let mut approval_parent_tools: Option<std::collections::BTreeSet<String>> = None;
         let mut hooks_fingerprint: Option<String> = None;
@@ -1808,6 +1815,10 @@ impl Cli {
                     approval_channel = true;
                     index += 1;
                 }
+                "--allow-chat-commands" => {
+                    allow_chat_commands = true;
+                    index += 1;
+                }
                 "--allow-set-model" => {
                     allow_set_model = true;
                     index += 1;
@@ -1933,6 +1944,12 @@ impl Cli {
         }
         if proactive && (session_dir.is_some() || detach || attach_dir.is_some()) {
             return Err("--proactive cannot use --session-dir, --detach or --attach".into());
+        }
+        // Check before the one-shot proactive early return can drop the flag.
+        if allow_chat_commands && !(interactive && input_format.is_some() && !sessions) {
+            return Err(
+                "--allow-chat-commands needs --interactive --input-format stream-json".into(),
+            );
         }
         let one_shot_proactive = proactive && !interactive;
         if wall.is_some() && !one_shot_proactive {
@@ -2425,6 +2442,7 @@ impl Cli {
                 detach,
                 approval_channel,
                 allow_set_model,
+                allow_chat_commands,
                 approval_commands_auto: approval_commands == Some(true),
                 approval_parent_tools: approval_parent_tools.clone(),
                 hooks_fingerprint: hooks_fingerprint.clone(),
@@ -3052,6 +3070,7 @@ fn run_doctor(json: bool) -> i32 {
             "ready": ready,
             "approval_channel": {"available": refused.is_none(), "reason": refused},
             "allow_set_model": cfg!(unix),
+            "allow_chat_commands": cfg!(unix),
             "orchestrate_no_commands": true,
             "orchestrate_sandbox": true,
             "approval_chat_default_sandbox": true,
@@ -7826,6 +7845,7 @@ fn build_runtime_with_emitter(
             }
         }),
         commands: Vec::new(),
+        steer: false,
     };
     // A duplicate can be present without contributing any text of its own.
     let instructions = if layers
@@ -9037,7 +9057,7 @@ fn instruction_scope(hermetic: bool, no_user: bool) -> chela_kernel::Instruction
 /// `chela -p` with no flags (no parsing, no registry lookup).
 #[rustfmt::skip] // one line: chela crate LOC budget
 fn supervisor_default_options() -> CommonOptions {
-    CommonOptions { model: None, model_registry_path: None, registry: None, cwd: None, policy: None, auth: None, output_format: OutputFormat::Text, verbose: false, trusted_paths: Vec::new(), sandbox_preset: None, sandbox_gh: SandboxGh::default(), sandbox_tmux: SandboxTmux::default(), fallback_models: Vec::new(), resume: false, continue_session: false, continue_id: None, sessions: false, persist: false, profile: None, mcp_allowlist: None, recall_server: None, tools: None, system_prompt_file: None, hermetic: None, no_user_instructions: false, input_format: None, session_dir: None, detach: false, approval_channel: false, allow_set_model: false, approval_commands_auto: false, intent_nudge: false, approval_parent_tools: None, hooks_fingerprint: None, proactive: false, proactive_limits: chela_tools::budget::Limits::default(), proactive_raise_limits: false, unattended_idle_min: None, include_partial_messages: false, include_tool_progress: false, sandbox_default: Default::default() }
+    CommonOptions { model: None, model_registry_path: None, registry: None, cwd: None, policy: None, auth: None, output_format: OutputFormat::Text, verbose: false, trusted_paths: Vec::new(), sandbox_preset: None, sandbox_gh: SandboxGh::default(), sandbox_tmux: SandboxTmux::default(), fallback_models: Vec::new(), resume: false, continue_session: false, continue_id: None, sessions: false, persist: false, profile: None, mcp_allowlist: None, recall_server: None, tools: None, system_prompt_file: None, hermetic: None, no_user_instructions: false, input_format: None, session_dir: None, detach: false, approval_channel: false, allow_set_model: false, allow_chat_commands: false, approval_commands_auto: false, intent_nudge: false, approval_parent_tools: None, hooks_fingerprint: None, proactive: false, proactive_limits: chela_tools::budget::Limits::default(), proactive_raise_limits: false, unattended_idle_min: None, include_partial_messages: false, include_tool_progress: false, sandbox_default: Default::default() }
 }
 
 /// chela#1202: the one-shot → common options conversion, its own function so a test can pin that
@@ -9079,6 +9099,7 @@ fn one_shot_common(
         detach: false,
         approval_channel: false,
         allow_set_model: false,
+        allow_chat_commands: false,
         approval_commands_auto: false,
         intent_nudge: false,
         approval_parent_tools: options.approval_parent_tools,
@@ -10433,7 +10454,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     let mut pending_prompt: Option<String> = None;
     // chela#1013: the `input_seq` of the first steer in `pending_prompt`.
     let mut pending_seq: u64 = 0;
-    let mut credits_retry_prompt: Option<String> = None;
+    let mut retry_prompt = conversation_commands::PromptRetry::<String>::default();
+    let mut resolved_retry = 0;
     let mut last_failure_was_wake = false;
     let mut final_code = ExitCode::Clean;
     // chela#827 PR-A review (round 3): structured counterpart to the
@@ -10692,6 +10714,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             let sink = reply_json.then_some(&emitter);
             orchestrate_repl::say(&secret_redactor, sink, "orchestrate", &notice);
         }
+        let retry = matches!(action, LineAction::Retry);
         let mut retry_state = None;
         let prompt = match action {
             LineAction::Skip => continue,
@@ -10706,8 +10729,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 }
                 break;
             }
-            LineAction::Retry if credits_retry_prompt.is_some() => {
-                credits_retry_prompt.take().expect("checked above")
+            LineAction::Retry if retry_prompt.resend.is_some() => {
+                retry_prompt.resend.clone().expect("checked above")
             }
             LineAction::Retry => {
                 // chela#489: /retry — re-inject last failed task.
@@ -10716,7 +10739,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 // archive with task_state None (set_task_goal never ran) and
                 // .last() found only the husk, blocking the recovery flow.
                 // Clone needed data up front to avoid borrow conflict.
-                match select_retry_task(runtime.completed_tasks()) {
+                let completed = runtime.completed_tasks();
+                match select_retry_task(completed.get(resolved_retry..).unwrap_or(completed)) {
                     Some((outcome, state)) => {
                         let prompt = conversation_commands::resume_prompt(outcome, &state);
                         retry_state = Some(state);
@@ -10727,13 +10751,15 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         // silent no-ops in stream-json mode, exactly where the
                         // auth-failure `/model` + `/retry` hint sends drivers. Emit the
                         // event and keep an stderr fallback for both modes.
-                        let message =
-                            conversation_commands::nothing_to_retry(last_failure_was_wake);
+                        let message = conversation_commands::nothing_to_retry(
+                            last_failure_was_wake,
+                            retry_prompt.context_overflow,
+                        );
                         emitter.emit_lossy(&retry_failed(message));
                         if let Some(ref renderer) = text_renderer {
                             lock_renderer(renderer).render_error(
                                 "retry",
-                                if last_failure_was_wake {
+                                if last_failure_was_wake || retry_prompt.context_overflow {
                                     message
                                 } else {
                                     "No retryable failed task found. Nothing to retry."
@@ -10939,10 +10965,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // chela#876 PR-A: no kernel echo while the turn runs — typed or
         // pasted lines surface as `chela: queued` acks instead of raw bytes
         // interleaved with the turn's output.
-        // A new turn supersedes the last billing-blocked prompt.
+        // A new typed turn supersedes the last failed prompt.
         let wake = wake_source.is_some();
-        if !wake {
-            credits_retry_prompt = None;
+        if !wake && !retry {
+            retry_prompt = Default::default();
         }
         let busy_echo = plain_input::BusyEcho::begin();
         // chela#836: known race, shared with Ctrl-C and deliberately not
@@ -11022,6 +11048,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                                 } else {
                                     None
                                 };
+                                if retry {
+                                    runtime.retry_with(retry_state.clone(), false);
+                                }
                                 runtime.run_turn_with_skill(
                                     file_notes.prompt_with_shared(&user_msg),
                                     &skill_context,
@@ -11149,8 +11178,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     } else {
                         None
                     };
-                    if let Some(state) = retry_state {
-                        runtime.retry_with(Some(state), false);
+                    if retry {
+                        runtime.retry_with(retry_state.clone(), false);
                     }
                     runtime.run_turn(file_notes.prompt_with_shared(&prompt))
                 },
@@ -11204,6 +11233,16 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             &outcome,
             &runtime,
         );
+        if !wake {
+            retry_prompt.record(&outcome, &runtime, || prompt);
+        }
+        if conversation_commands::retry_goal_succeeded(
+            retry_state.as_ref().map(|state| state.goal.as_str()),
+            &outcome,
+            &runtime,
+        ) {
+            resolved_retry = runtime.completed_tasks().len();
+        }
         match outcome {
             Ok(summary) => {
                 auth_unresolved = false;
@@ -11416,13 +11455,6 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         break;
                     }
                     continue;
-                }
-                if !wake
-                    && error.is_credits_exhausted()
-                    && (runtime.task_state().is_none() || runtime.task_created_by_wake())
-                {
-                    // The typed prompt has no retryable task state of its own.
-                    credits_retry_prompt = Some(prompt);
                 }
                 let error_message = interactive_error_advice(code, &error);
                 // The task ended — with an error. Its billed responses still count:
@@ -12970,7 +13002,9 @@ fn interactive_error_advice(code: ExitCode, error: &chela_kernel::RuntimeError) 
             "{error} — your conversation is preserved; re-send, or `/model <name>` to switch \
              models, then `/retry`"
         ),
-        _ if error.is_credits_exhausted() => error.to_string(),
+        _ if error.is_rate_limit_retries_exhausted() || error.is_credits_exhausted() => {
+            error.to_string()
+        }
         _ => format!("{error} — your conversation is preserved; re-send your message to retry"),
     }
 }
@@ -20104,6 +20138,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn allow_chat_commands_requires_framed_interactive_input() {
+        let flag = ["--allow-chat-commands"];
+        let framed = ["--interactive", "--input-format", "stream-json"];
+        for argv in [
+            &[][..],
+            &["--interactive"],
+            &["-p", "x"],
+            &["--attach", "/tmp/x"],
+            &["--input-format", "stream-json"],
+            &["--sessions", "--input-format", "stream-json"],
+            &["-p", "x", "--proactive", "--proactive-max-wall", "5m"],
+        ] {
+            let argv = [argv, &flag].concat();
+            assert!(
+                matches!(Cli::parse(&args(&argv)), Err(m) if m == "--allow-chat-commands needs --interactive --input-format stream-json"),
+                "{argv:?}"
+            );
+        }
+        for policy in ["allow-all", "headless"] {
+            for sandbox in ["read-only", "workspace-write", "danger-full-access"] {
+                for channel in [&[][..], &["--approval-channel"]] {
+                    let argv = [
+                        &framed[..],
+                        &flag,
+                        &["--policy", policy, "--sandbox", sandbox],
+                        &["--allow-set-model", "--continue", "abc"],
+                        channel,
+                    ]
+                    .concat();
+                    let Ok(Cli::Interactive(options)) = Cli::parse(&args(&argv)) else {
+                        panic!("framed session must parse: {argv:?}");
+                    };
+                    assert!(options.allow_chat_commands && options.allow_set_model);
+                    assert_eq!(options.approval_channel, !channel.is_empty());
+                    assert_eq!(options.continue_id.as_deref(), Some("abc"));
+                    assert!(!options.proactive);
+                }
+            }
+        }
+        for other in ["--proactive", "--orchestrate", "--supervise"] {
+            let argv = [&framed[..], &flag, &[other]].concat();
+            assert!(Cli::parse(&args(&argv)).is_err(), "{argv:?}");
+        }
+    }
+
     /// chela#609: `--approval-commands` means something only on a channel session, so
     /// every other mode refuses it instead of dropping it.
     #[test]
@@ -22716,6 +22796,7 @@ truncated-stream gap"
                 detach: false,
                 approval_channel: false,
                 allow_set_model: false,
+                allow_chat_commands: false,
                 approval_commands_auto: false,
                 intent_nudge: false,
                 approval_parent_tools: None,
@@ -22769,6 +22850,7 @@ truncated-stream gap"
                 detach: false,
                 approval_channel: false,
                 allow_set_model: false,
+                allow_chat_commands: false,
                 approval_commands_auto: false,
                 intent_nudge: false,
                 approval_parent_tools: None,
@@ -22835,6 +22917,7 @@ truncated-stream gap"
                 detach: false,
                 approval_channel: false,
                 allow_set_model: false,
+                allow_chat_commands: false,
                 approval_commands_auto: false,
                 intent_nudge: false,
                 approval_parent_tools: None,
@@ -25773,6 +25856,7 @@ truncated-stream gap"
                 detach: false,
                 approval_channel: false,
                 allow_set_model: false,
+                allow_chat_commands: false,
                 approval_commands_auto: false,
                 intent_nudge: false,
                 approval_parent_tools: None,
@@ -28846,6 +28930,10 @@ mod t1202_tests {
         assert!(common.no_user_instructions);
         assert_eq!(common.approval_parent_tools, Some(set(&["bash"])));
         assert!(!common.approval_channel, "a child is never itself attended");
+        assert!(
+            !common.allow_chat_commands,
+            "a child does not take chat frames"
+        );
     }
 
     #[test]
