@@ -203,7 +203,7 @@ pub fn run(mut cmd: Command, max: (usize, Duration), stop: &AtomicBool) -> Optio
     let Some(mut child) = spawned.flatten() else {
         return Some(Err(NONE.into()));
     };
-    let _counted = signals::PanelChild::new(); // #619: until it is reaped, below
+    let _counted = signals::PanelChild::with_pid(child.id()); // #619: until it is reaped, below
     let pipe = child.stdout.take().expect("piped");
     let mut out = pipe.take(max.0 as u64 + 1);
     let (tx, rx) = mpsc::channel();

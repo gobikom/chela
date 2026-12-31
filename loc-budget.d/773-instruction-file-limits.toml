@@ -1,7 +1,7 @@
 # Refs #773: instruction files up to 64,000 characters reach the model whole, and the warning
 # names the limit that cut a file and every file that was left out.
 # The prompt is built in chela-kernel, so the warning cannot move to another crate.
-# Measured production LOC against main c6c7ade0 (scripts/loc-gate.sh, tests excluded):
-# chela-kernel 24001 before, 24029 after.
+# Measured production LOC against main 3d4adb94 (scripts/loc-gate.sh, tests excluded):
+# chela-kernel 24069 before, 24097 after.
 [budgets]
 chela-kernel = 27
