@@ -4791,3 +4791,52 @@ fn read_request(stream: &mut TcpStream) -> Option<String> {
     reader.read_exact(&mut body).ok()?;
     Some(String::from_utf8_lossy(&body).into_owned())
 }
+
+#[test]
+fn one_shot_warns_about_background_work_that_still_runs() {
+    let sandbox = Sandbox::new();
+    write_agent(&sandbox);
+    let (started, child_started) = std::sync::mpsc::channel();
+    let child_started = std::sync::Mutex::new(child_started);
+    let started = std::sync::Mutex::new(started);
+    let mock = Mock::start_with_stream(move |body, _, _| {
+        if !is_parent(body) {
+            let _ = started.lock().unwrap().send(());
+            std::thread::sleep(Duration::from_secs(60));
+            return Reply::text("child report");
+        }
+        match body.matches(r#""type":"tool_result""#).count() {
+            0 => start_reviewer(),
+            _ => {
+                let _ = child_started
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(20));
+                Reply::tool("done", &json!({"summary": "started it"}))
+            }
+        }
+    });
+    let out = Command::new(env!("CARGO_BIN_EXE_chela"))
+        .args(["-p", "go", "--output-format", "stream-json"])
+        .args(["--policy", "allow-all"])
+        .current_dir(sandbox.path("ws"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", sandbox.path("home"))
+        .env("CHELA_HOME", sandbox.path("chela-home"))
+        .env("CLAUDE_CONFIG_HOME", sandbox.path("no-claude-store"))
+        .env("TMPDIR", sandbox.path("tmp"))
+        .env("CHELA_MODEL", "claude-opus-5")
+        .env("CHELA_AGENT_ID", "parent")
+        .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+        .env("ANTHROPIC_BASE_URL", &mock.url)
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn chela");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("background work was still running"),
+        "{stderr}"
+    );
+}

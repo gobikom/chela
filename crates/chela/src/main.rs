@@ -9164,11 +9164,15 @@ fn report_unused_background(background: Option<&chela_tools::subagent::Backgroun
     let Some(background) = background else {
         return;
     };
-    let notices = background.take();
-    if notices.is_empty() && !background.has_done() {
+    if !background.snapshot().is_empty() {
+        chela_transport::feprintln!(
+            "[chela] WARNING: background work was still running and is stopped: a one-shot run does not wait for it"
+        );
+    }
+    let count = background.take().len();
+    if count == 0 {
         return;
     }
-    let count = notices.len().max(1);
     let (result, verb) = if count == 1 {
         ("result", "was")
     } else {

@@ -118,6 +118,30 @@ fn one_line(text: &impl std::fmt::Display) -> String {
     }
 }
 
+/// One provider error as one masked line, without terminal sequences. Taking a sequence out
+/// can join or cut a secret, so a text that holds both is not shown at all.
+fn error_detail(redact: &Option<DisplayRedactor>, error: &impl std::fmt::Display) -> String {
+    let raw = error.to_string();
+    let plain = one_line(&raw);
+    let masked = apply_redact(redact, plain.clone());
+    let once = apply_redact(redact, raw.clone());
+    let bare = one_line(&chela_context::redactor::strip_terminal_sequences(&raw));
+    if bare == plain {
+        return masked;
+    }
+    let shown = apply_redact(
+        redact,
+        one_line(&chela_context::redactor::strip_terminal_sequences(&once)),
+    );
+    if [&masked, &once, &shown]
+        .iter()
+        .any(|text| text.contains("[REDACTED"))
+    {
+        return "error text hidden: it mixes a secret with terminal sequences".to_string();
+    }
+    shown
+}
+
 /// Total attempts per model per `stream()` call: 3 attempts = 2 sleeps.
 const DEFAULT_MAX_ATTEMPTS: usize = 3;
 /// First backoff between attempts of one model; doubles per attempt.
@@ -945,7 +969,7 @@ impl FallbackApiClient {
                         format!(
                             "[chela] auth failed on {name} ({}) — retrying same model in {secs}s \
                              ({auth_retry}/{})",
-                            one_line(&error),
+                            error_detail(&redact, &error),
                             self.auth_backoff_secs.len()
                         ),
                     ),
@@ -974,7 +998,7 @@ impl FallbackApiClient {
                         let _ = writeln!(
                             stderr(),
                             "[chela] WARNING: credential reload failed for {name}: {}",
-                            one_line(&reload)
+                            error_detail(&redact, &reload)
                         );
                     }
                     Ok(()) if rejected.is_some() && client.credential_fingerprint() == rejected => {
@@ -1003,10 +1027,9 @@ impl FallbackApiClient {
                     let provider = provider_name_for_model(&name);
                     let attempts = rate_limit_retries + 1;
                     let message = format!(
-                        "rate-limit retries exhausted after {attempts} attempt(s) on {provider}/{name}: {error}"
+                        "rate-limit retries exhausted after {attempts} attempt(s) on {provider}/{name}: {}",
+                        error_detail(&redact, &error)
                     );
-                    let message = apply_redact(&redact, message);
-                    let message = chela_context::redactor::strip_terminal_sequences(&message);
                     let message = one_line(&apply_redact(&redact, message));
                     // Leave room for the plain renderer's error label.
                     let (message, _) = chela_context::truncate_at_char_boundary(&message, 280);
@@ -1039,14 +1062,13 @@ impl FallbackApiClient {
                 client.rollback_failed_turn();
                 if spent + wait <= budget {
                     let line = format!(
-                        "[chela] rate limited on {provider}/{name} ({error}) — retry \
+                        "[chela] rate limited on {provider}/{name} ({}) — retry \
                          {rate_limit_retries}/{max} in {secs}s ({source})",
+                        error_detail(&redact, &error),
                         provider = provider_name_for_model(&name),
                         max = self.rate_limit_max_retries,
                         secs = wait.as_secs(),
                     );
-                    let line = apply_redact(&redact, line);
-                    let line = chela_context::redactor::strip_terminal_sequences(&line);
                     push_note(&notes, one_line(&apply_redact(&redact, line)));
                 }
                 wait_within_budget!(wait, &error);
@@ -2917,14 +2939,52 @@ mod tests {
             .iter()
             .find(|line| line.contains("rate limited"))
             .expect("rate limit retry note");
-        assert!(note.contains("retry later"), "{note:?}");
         assert!(
             !note.contains("31m") && !note.contains("[0m") && !note.contains("[32"),
             "{note:?}"
         );
         assert!(!note.contains('\x1b'), "{note:?}");
-        assert!(note.contains("[REDACTED:MY_KEY]"), "{note:?}");
+        assert!(note.contains("error text hidden"), "{note:?}");
         assert!(!note.contains("BlueCedar"), "{note:?}");
+    }
+
+    #[test]
+    fn error_detail_never_shows_more_than_the_plain_reading() {
+        const KEY: &str = "QaSyntheticBlueCedar7174";
+        const SPACED: &str = "Invented Spaced Value 5521";
+        let redactor =
+            chela_context::redactor::SecretRedactor::new(&std::collections::HashMap::from([
+                ("MY_KEY".to_string(), KEY.to_string()),
+                ("SPACED".to_string(), SPACED.to_string()),
+            ]));
+        let redact: Option<DisplayRedactor> =
+            Some(Arc::new(move |text| redactor.redact_for_display(text)));
+        // An escape byte takes the next byte with it.
+        let shown = error_detail(&redact, &"429 Qa\x1bSyntheticBlueCedar7174");
+        assert!(!shown.contains("BlueCedar"), "{shown:?}");
+        let shown = error_detail(&redact, &"401 QaSynthetic\x1b[32mBlueCedar7174");
+        assert!(!shown.contains("BlueCedar"), "{shown:?}");
+        // Two values, each readable in one form only.
+        let shown = error_detail(
+            &redact,
+            &"Qa\x1bSyntheticBlueCedar7174 Invented \x1b[1mSpaced Value 5521",
+        );
+        assert!(
+            !shown.contains("BlueCedar") && !shown.contains("Spaced"),
+            "{shown:?}"
+        );
+        for gap in ["\n", "\r", "\t"] {
+            let shown = error_detail(&redact, &SPACED.replacen(' ', gap, 1));
+            assert_eq!(shown, "[REDACTED:SPACED]", "{gap:?}");
+        }
+        assert_eq!(
+            error_detail(&redact, &"\x1b[31mretry later\x1b[0m"),
+            "retry later"
+        );
+        assert_eq!(
+            error_detail(&redact, &format!("bad key {KEY}")),
+            "bad key [REDACTED:MY_KEY]"
+        );
     }
 
     #[test]
