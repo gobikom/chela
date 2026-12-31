@@ -1378,8 +1378,9 @@ fn resized_top(
     } else {
         cursor.y.saturating_sub(old.y)
     };
-    // Widening can join rows, so the old vertical offset is not a safe bound.
-    if size.width > area.width && prefix.is_some() {
+    // Every row was placed by cursor position, so a wider terminal has no wrap of ours to
+    // join. A cursor in another column means that it did: erase nothing above it.
+    if size.width > area.width && prefix.is_some() && cursor.x != old.x {
         return cursor.y;
     }
     if size.width >= area.width || size.width < 2 {
@@ -10916,11 +10917,34 @@ mod panel_tests {
     }
 
     #[test]
-    fn display_715_widening_does_not_assume_the_old_vertical_offset() {
+    fn resize_wider_leaves_no_old_frame() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        app.pending.clear();
+        app.input.set("kept draft");
+        let mut terminal = inline(Probe::new(40, 30, 6));
+        app.screen_size = terminal.size().unwrap();
+        terminal.backend_mut().grid[5][0] = "shell text".into();
+        repaint(&mut terminal, &mut app).unwrap();
+        for _ in 0..2 {
+            for row in &mut terminal.backend_mut().grid {
+                row.extend(vec![" ".to_string(); 40]);
+            }
+            resize_terminal(&mut terminal, &mut app, false).unwrap();
+            repaint(&mut terminal, &mut app).unwrap();
+            let rows = screen_of(&terminal);
+            let boxes = rows.iter().filter(|row| row.contains("kept draft"));
+            assert_eq!(boxes.count(), 1, "{rows:#?}");
+            assert!(rows[5].starts_with("shell text"), "{rows:#?}");
+        }
+    }
+
+    #[test]
+    fn display_715_widening_with_a_moved_column_erases_nothing_above() {
         let area = Rect::new(0, 6, 40, VIEWPORT_ROWS);
         assert_eq!(
             resized_top(
-                Position::new(1, 13),
+                Position::new(41, 13),
                 Position::new(1, 7),
                 Some(&[]),
                 Size::new(120, 20),
