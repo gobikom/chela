@@ -378,16 +378,20 @@ impl PlainSession {
                 });
             }
         }
-        if ignore_terminal_signals {
-            // SAFETY: only signal dispositions are touched, in the child after
-            // fork and before exec.
-            unsafe {
-                cmd.pre_exec(|| {
-                    libc::signal(libc::SIGHUP, libc::SIG_IGN);
-                    libc::signal(libc::SIGINT, libc::SIG_IGN);
-                    Ok(())
-                });
-            }
+        // The shell that runs the tests may itself ignore SIGHUP; do not inherit that.
+        let disposition = if ignore_terminal_signals {
+            libc::SIG_IGN
+        } else {
+            libc::SIG_DFL
+        };
+        // SAFETY: only signal dispositions are touched, in the child after
+        // fork and before exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::signal(libc::SIGHUP, disposition);
+                libc::signal(libc::SIGINT, disposition);
+                Ok(())
+            });
         }
         let mut child = cmd.spawn().expect("spawn chela");
         drop(cmd); // closes the parent copy of a PTY slave

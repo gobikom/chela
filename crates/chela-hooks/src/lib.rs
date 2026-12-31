@@ -902,7 +902,10 @@ mod unix_hook {
         let mut until = deadline;
         let (group, ready) = match group {
             Ok(group) => (group, Ok(())),
-            Err(e) => (None, Err(format!("spawn failed: {e}"))),
+            Err(e) => {
+                owner.state().swept = true;
+                (None, Err(format!("spawn failed: {e}")))
+            }
         };
         let done = ready.and_then(|()| {
             for fd in [
@@ -979,9 +982,7 @@ mod unix_hook {
         if done.is_err() {
             // Reap asynchronously if the kernel has not finished killing the leader.
             if matches!(child.try_wait(), Ok(None)) {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
+                let _ = std::thread::Builder::new().spawn(move || child.wait());
             }
         } else {
             let status = child.wait().map_err(|e| format!("wait failed: {e}"))?;
@@ -998,7 +999,7 @@ mod unix_hook {
             Ok(HookRun {
                 code: 1,
                 stdout: String::new(),
-                stderr: String::new(),
+                stderr: "hook stopped before it finished".into(),
             })
         } else {
             Err(done.unwrap_err())
@@ -2066,6 +2067,11 @@ mod tests {
             });
             let pids = started(&marker);
             let result = rx.recv_timeout(LIMIT);
+            // A killed process can stay visible for a moment on a busy machine.
+            let end = Instant::now() + Duration::from_millis(500);
+            while pid_alive(pids[0]) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             let alive = pid_alive(pids[0]);
             kill(pids[0]);
             let _ = run.join();
@@ -2202,6 +2208,41 @@ mod tests {
         }
 
         #[test]
+        fn a_hook_refused_by_a_fast_exit_cannot_approve() {
+            let dir = capture_dir("fast-exit");
+            let status = isolated(&dir.join("unused"), "fast").wait();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(status.unwrap().success());
+        }
+
+        /// Hooks keep starting while a fast exit begins. One whose spawn it refuses reports a
+        /// nonzero result: an error would approve the call in fail-open mode.
+        fn hook_refused_by_a_fast_exit() -> ! {
+            use std::sync::atomic::{AtomicI32, Ordering};
+            static STOPPED: AtomicI32 = AtomicI32::new(0);
+            static ERRORS: AtomicI32 = AtomicI32::new(0);
+            for _ in 0..8 {
+                std::thread::spawn(|| loop {
+                    let command = ["/usr/bin/true".to_string()];
+                    match run_hook_command(&command, 30, "test", "PreToolUse", "", 4096) {
+                        Ok(run) => STOPPED.fetch_add(i32::from(run.code != 0), Ordering::SeqCst),
+                        Err(error) => {
+                            println!("{error}");
+                            ERRORS.fetch_add(1, Ordering::SeqCst)
+                        }
+                    };
+                });
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            // The sweep keeps the spawn gate until the process ends, so the result is read here.
+            chela_policy::process_registry::fast_sweep_for_exit(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                println!("stopped {}", STOPPED.load(Ordering::SeqCst));
+                std::process::exit(ERRORS.load(Ordering::SeqCst).min(1));
+            })
+        }
+
+        #[test]
         #[ignore = "runs in its own test process to isolate the exit sweep"]
         fn isolated_hook_process() {
             let marker = std::path::PathBuf::from(std::env::var_os("HOOK_TEST_MARKER").unwrap());
@@ -2211,6 +2252,9 @@ mod tests {
                 std::fs::write(marker, format!("{}\n", std::process::id())).unwrap();
                 std::thread::sleep(Duration::from_secs(300));
                 return;
+            }
+            if std::env::var("HOOK_TEST_SCENARIO").as_deref() == Ok("fast") {
+                hook_refused_by_a_fast_exit();
             }
             // SAFETY: initialize a private signal set and block SIGTERM in this thread.
             let set = unsafe {
