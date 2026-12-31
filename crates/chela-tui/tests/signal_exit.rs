@@ -72,6 +72,18 @@ impl Tui {
         args: &[&str],
         configure: impl FnOnce(&mut Command, &std::path::Path),
     ) -> Self {
+        let tui = Self::spawn_configured(program, tag, ignore_hup, args, configure);
+        until("the first frame", || tui.wrote("ctrl+c"));
+        tui
+    }
+
+    fn spawn_configured(
+        program: PathBuf,
+        tag: &str,
+        ignore_hup: bool,
+        args: &[&str],
+        configure: impl FnOnce(&mut Command, &std::path::Path),
+    ) -> Self {
         let dir = std::env::temp_dir().join(format!("chela-tui-sig-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("work")).unwrap();
@@ -136,7 +148,7 @@ impl Tui {
         let resize_on_query = Arc::new(Mutex::new(None));
         let resize = resize_on_query.clone();
         let reader = std::thread::spawn(move || answer(fd, &into, &stopped, &resize));
-        let tui = Tui {
+        Tui {
             child,
             dir,
             master: Some(master),
@@ -145,9 +157,7 @@ impl Tui {
             stop,
             resize_on_query,
             reader: Some(reader),
-        };
-        until("the first frame", || tui.wrote("ctrl+c"));
-        tui
+        }
     }
 
     fn wrote(&self, text: &str) -> bool {
@@ -471,6 +481,32 @@ fn term_during_a_panel_read_ends_both_children_and_restores_the_terminal() {
         .filter(|name| name.starts_with("tui-stderr-"))
         .collect();
     assert!(left.is_empty(), "the watchdog ended it: {left:?}");
+}
+
+/// An external SIGINT gets the clean end of SIGTERM: children end, the terminal comes back.
+#[test]
+fn int_ends_chela_tui_and_restores_the_terminal() {
+    let mut tui = Tui::start("int", false);
+    let pids = [tui.pid("session"), tui.read_tasks()];
+    tui.signal(libc::SIGINT);
+    assert_eq!(tui.exit().signal(), Some(libc::SIGINT));
+    assert_gone(&pids);
+    tui.assert_restored();
+}
+
+/// A SIGINT that arrives before raw mode is on still ends the program.
+#[test]
+fn int_before_raw_mode_ends_the_program() {
+    let program = PathBuf::from(env!("CARGO_BIN_EXE_chela-tui"));
+    let mut tui = Tui::spawn_configured(
+        program,
+        "int-early",
+        false,
+        &["--no-answer-approvals"],
+        |_, _| {},
+    );
+    tui.signal(libc::SIGINT);
+    assert_eq!(tui.exit().signal(), Some(libc::SIGINT));
 }
 
 /// #527: chela-tui stopped the chela of the read, or of the action, itself: no limit was reached
