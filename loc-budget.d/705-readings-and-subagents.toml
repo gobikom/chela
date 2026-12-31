@@ -1,0 +1,9 @@
+# Refs chela#705: monitor results survive a rollback, one-shot monitor warnings count
+# evicted unread results and read the real process state, approval refusals reach the
+# parent, a model switch updates the model sub-agents inherit, /retry survives closed stderr.
+# Measured production LOC against 4b3b80e9 (scripts/loc-count.py, tests excluded):
+# chela-kernel 24092 before, 24118 after; chela-tools 30435 before, 30499 after;
+# chela 32995 before, 32996 after (still at its cap).
+[budgets]
+chela-kernel = 25
+chela-tools = 64

@@ -643,9 +643,15 @@ impl MonitorSnapshot {
     /// (monitors that run or are being ended, finished results not yet read by a check or stop)
     #[must_use]
     pub fn status(&self) -> (usize, usize) {
-        let inner = self.shared.inner.lock().unwrap_or_else(poisoned);
-        let unread = inner.finished.iter().filter(|f| !f.delivered).count();
-        (inner.active.len(), unread)
+        let mut inner = self.shared.inner.lock().unwrap_or_else(poisoned);
+        let mut running = 0;
+        for handle in inner.active.values_mut() {
+            if still_running(handle) {
+                running += 1;
+            }
+        }
+        let unread = inner.finished.iter().filter(|f| !f.delivered).count() + inner.evicted_unread;
+        (running, unread)
     }
 }
 
@@ -668,6 +674,20 @@ struct SupervisorInner {
     finished: VecDeque<FinishedResult>,
     max_concurrent: usize,
     next_id: u64,
+    /// Unread results evicted to make room in `finished`.
+    evicted_unread: usize,
+}
+
+/// Whether a handle's process is still running, reading its real state rather than
+/// waiting for the reaper's poll.
+fn still_running(handle: &mut MonitorHandle) -> bool {
+    match &mut handle.state {
+        MonitorState::Running => handle
+            .child
+            .as_mut()
+            .is_none_or(|c| c.try_wait().map(|s| s.is_none()).unwrap_or(true)),
+        MonitorState::CleanupOwned { exited, .. } => !*exited,
+    }
 }
 
 /// A finished monitor's terminal state, retrievable by id while retained.
@@ -694,9 +714,11 @@ pub struct FinishedResult {
 enum MonitorState {
     Running,
     /// Tombstone: a cleanup worker owns the child/readers; `pgid` retained for Drop
-    /// SIGKILL; `worker` is `Option` so it can be `take()`n for joining.
+    /// SIGKILL; `worker` is `Option` so it can be `take()`n for joining. `exited` is
+    /// true when the child had already exited (a natural finish, not a TTL stop).
     CleanupOwned {
         worker: Option<std::thread::JoinHandle<FinishedResult>>,
+        exited: bool,
     },
 }
 
@@ -814,6 +836,7 @@ impl MonitorSupervisor {
                 finished: VecDeque::new(),
                 max_concurrent: MAX_ACTIVE,
                 next_id: 0,
+                evicted_unread: 0,
             }),
             shutdown: (Mutex::new(false), Condvar::new()),
             closed: AtomicBool::new(false),
@@ -1216,7 +1239,7 @@ impl Drop for MonitorSupervisor {
         // handle afterwards: the worker already reaped its child.
         for (_id, mut handle) in entries {
             match &mut handle.state {
-                MonitorState::CleanupOwned { worker } => {
+                MonitorState::CleanupOwned { worker, .. } => {
                     if let Some(w) = worker.take() {
                         let _ = w.join();
                     }
@@ -1594,7 +1617,7 @@ fn reaper_loop(shared: Arc<SupervisorShared>, grace: Duration) {
             let mut inner = shared.inner.lock().unwrap_or_else(poisoned);
             let mut out = Vec::new();
             for (id, h) in inner.active.iter_mut() {
-                if let MonitorState::CleanupOwned { worker } = &mut h.state {
+                if let MonitorState::CleanupOwned { worker, .. } = &mut h.state {
                     if worker.as_ref().is_none_or(|w| w.is_finished()) {
                         out.push((id.clone(), worker.take()));
                     }
@@ -1676,6 +1699,7 @@ fn reaper_loop(shared: Arc<SupervisorShared>, grace: Duration) {
             });
             handle.state = MonitorState::CleanupOwned {
                 worker: Some(worker),
+                exited: true,
             };
         }
 
@@ -1746,6 +1770,7 @@ fn reaper_loop(shared: Arc<SupervisorShared>, grace: Duration) {
             });
             handle.state = MonitorState::CleanupOwned {
                 worker: Some(worker),
+                exited: false,
             };
         }
     }
@@ -1754,7 +1779,11 @@ fn reaper_loop(shared: Arc<SupervisorShared>, grace: Duration) {
 fn push_finished(inner: &mut SupervisorInner, result: FinishedResult) {
     inner.finished.push_back(result);
     while inner.finished.len() > MAX_FINISHED {
-        inner.finished.pop_front();
+        if let Some(old) = inner.finished.pop_front() {
+            if !old.delivered {
+                inner.evicted_unread += 1;
+            }
+        }
     }
 }
 
@@ -4096,5 +4125,95 @@ mod snapshot_tests {
         let label = display_label(&format!("poll {token}"), None);
         assert!(!label.contains("ghp_"), "{label}");
         assert!(label.contains("[REDACTED"), "{label}");
+    }
+
+    fn snapshot_for(inner: SupervisorInner) -> MonitorSnapshot {
+        MonitorSnapshot {
+            shared: Arc::new(SupervisorShared {
+                inner: Mutex::new(inner),
+                shutdown: (Mutex::new(false), Condvar::new()),
+                closed: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    fn empty_inner() -> SupervisorInner {
+        SupervisorInner {
+            active: HashMap::new(),
+            finished: VecDeque::new(),
+            max_concurrent: MAX_ACTIVE,
+            next_id: 0,
+            evicted_unread: 0,
+        }
+    }
+
+    fn finished_result(id: &str, delivered: bool) -> FinishedResult {
+        FinishedResult {
+            monitor_id: id.to_string(),
+            description: String::new(),
+            output: format!("out-{id}"),
+            exit_code: Some(0),
+            signal: None,
+            timed_out: false,
+            dropped_final_bytes: 0,
+            delivered,
+            remainder: Vec::new(),
+        }
+    }
+
+    /// chela#705: an unread result evicted to make room is still counted as unread.
+    #[test]
+    fn monitor_status_counts_ejected_unread_results() {
+        let mut inner = empty_inner();
+        for i in 0..MAX_FINISHED {
+            push_finished(&mut inner, finished_result(&format!("r{i}"), false));
+        }
+        push_finished(&mut inner, finished_result("last", false));
+        assert_eq!(
+            snapshot_for(inner).status(),
+            (0, MAX_FINISHED + 1),
+            "the evicted unread result is counted"
+        );
+        let mut inner = empty_inner();
+        for i in 0..MAX_FINISHED {
+            push_finished(&mut inner, finished_result(&format!("r{i}"), true));
+        }
+        push_finished(&mut inner, finished_result("last", false));
+        assert_eq!(
+            snapshot_for(inner).status(),
+            (0, 1),
+            "an evicted delivered result is not counted"
+        );
+    }
+
+    /// chela#705: a command whose process has ended is not "still running" before a poll.
+    #[test]
+    fn monitor_status_reads_the_real_process_state() {
+        let mut child = Command::new("true").spawn().expect("spawn");
+        child.wait().expect("wait");
+        let handle = MonitorHandle {
+            state: MonitorState::Running,
+            armed: false,
+            pgid: 0,
+            group: None,
+            child: Some(child),
+            stdout: None,
+            stderr: None,
+            stdout_buf: Arc::new(Mutex::new(BoundedBuffer::new())),
+            stderr_buf: Arc::new(Mutex::new(BoundedBuffer::new())),
+            stdout_pipe: RedactionPipeline::new(),
+            stderr_pipe: RedactionPipeline::new(),
+            deadline: Instant::now() + Duration::from_secs(60),
+            started: Instant::now(),
+            description: "done".into(),
+            redactor: None,
+        };
+        let mut inner = empty_inner();
+        inner.active.insert("a".to_string(), handle);
+        assert_eq!(
+            snapshot_for(inner).status().0,
+            0,
+            "a finished command is not running"
+        );
     }
 }
