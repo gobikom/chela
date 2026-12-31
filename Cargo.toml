@@ -18,6 +18,22 @@ strip = "symbols"
 lto = "thin"
 codegen-units = 1
 
+# The redactor and scrub tests spend most of their time inside the regex engine, which is several
+# times slower without optimization (chela#769). Optimizing only these crates more than halves the
+# CPU time of those tests. It changes dev and test builds, never a release build, and the debug
+# assertions and overflow checks stay on.
+[profile.dev.package.regex-automata]
+opt-level = 2
+
+[profile.dev.package.regex-syntax]
+opt-level = 2
+
+[profile.dev.package.aho-corasick]
+opt-level = 2
+
+[profile.dev.package.memchr]
+opt-level = 2
+
 # Pinned to match the vendored claw-code snapshot (vendor/MANIFEST.md) so the
 # extracted code compiles against the dependency versions it was written for.
 [workspace.dependencies]
