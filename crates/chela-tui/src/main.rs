@@ -1253,12 +1253,19 @@ fn resize_terminal<B: FreshBackend>(
                 .flat_map(|row| replay_row(row, size.width))
                 .collect()
         };
-        // Every row that can be visible is ours, whatever the terminal did to it.
-        let owned = !first && rows.len() >= usize::from(size.height);
+        // Every row that can be visible is ours, whatever the terminal did to it. Saved rows
+        // count, not wrapped ones: shell text above a few long rows can still be on screen.
+        let owned = !first && app.transcript.len() >= usize::from(size.height.max(app.max_height));
         let cursor = if owned || app.frame_cursor.y == u16::MAX {
             None
         } else {
-            Some(terminal.backend_mut().get_cursor_position()?)
+            let cursor = terminal.backend_mut().get_cursor_position();
+            // Without an answer a resize takes the uncertain path; it does not end the program.
+            if first {
+                Some(cursor?)
+            } else {
+                cursor.ok()
+            }
         };
         let current = terminal.size()?;
         if size != current {
@@ -10559,6 +10566,9 @@ mod panel_tests {
         let mut terminal = inline(Probe::new(24, VIEWPORT_ROWS + 4, 4));
         app.screen_size = terminal.size().unwrap();
         repaint(&mut terminal, &mut app).unwrap();
+        for _ in 0..VIEWPORT_ROWS {
+            app.push_row(vec![Span::raw("filler")]);
+        }
         for index in 1..=4 {
             app.push_row(vec![Span::styled(
                 format!("row{index} e\u{301}界🦞 tail{index}"),
@@ -10920,6 +10930,84 @@ mod panel_tests {
         for index in 1..=40 {
             assert!(all.contains(&format!("end{index:02}")), "{index}: {all}");
         }
+    }
+
+    #[test]
+    fn display_715_narrowing_a_few_long_rows_keeps_the_shell_text_above() {
+        let mut app = app_with(START);
+        app.pending.clear();
+        let mut probe = Probe::new(40, 24, 8);
+        for (index, row) in probe.grid.iter_mut().take(8).enumerate() {
+            row[0] = format!("SHELL{index}");
+        }
+        let mut terminal = inline(probe);
+        app.screen_size = terminal.size().unwrap();
+        repaint(&mut terminal, &mut app).unwrap();
+        for _ in 0..4 {
+            app.push_row(vec![Span::raw("x".repeat(39))]);
+        }
+        flush(&mut terminal, &mut app).unwrap();
+        for row in &mut terminal.backend_mut().grid {
+            row.truncate(4);
+        }
+        let screen = terminal.backend_mut();
+        screen.at.0 = screen.at.0.min(3);
+        resize_terminal(&mut terminal, &mut app, true).unwrap();
+        let screen = terminal.backend();
+        let all = screen.off.join("\n") + "\n" + &screen.rows().join("\n");
+        for index in 0..8 {
+            assert!(all.contains(&format!("SHELL{index}")), "{index}: {all}");
+        }
+    }
+
+    #[test]
+    fn display_715_a_screen_above_the_saved_limit_loses_nothing() {
+        let mut app = app_with(START);
+        app.pending.clear();
+        let height = TRANSCRIPT_ROWS as u16 + 20;
+        let mut terminal = inline(Probe::new(80, height, height - 10));
+        app.screen_size = terminal.size().unwrap();
+        repaint(&mut terminal, &mut app).unwrap();
+        let last = TRANSCRIPT_ROWS + 10;
+        for index in 1..=last {
+            app.push_row(vec![Span::raw(format!(
+                "row {index:03} {}",
+                "x".repeat(60)
+            ))]);
+        }
+        flush(&mut terminal, &mut app).unwrap();
+        settle_unsure(&mut app, Instant::now() + Duration::from_secs(1));
+        for row in &mut terminal.backend_mut().grid {
+            row.truncate(40);
+        }
+        resize_terminal(&mut terminal, &mut app, true).unwrap();
+        let screen = terminal.backend();
+        let all = screen.off.join("\n") + "\n" + &screen.rows().join("\n");
+        for index in 1..=last {
+            assert!(all.contains(&format!("row {index:03}")), "{index}");
+        }
+    }
+
+    #[test]
+    fn display_715_a_resize_without_a_cursor_answer_goes_on() {
+        let mut app = app_with(START);
+        app.pending.clear();
+        app.input.set("live draft");
+        let mut terminal = inline(Probe::new(40, 24, 4));
+        app.screen_size = terminal.size().unwrap();
+        repaint(&mut terminal, &mut app).unwrap();
+        app.push_row(vec![Span::raw("kept row")]);
+        flush(&mut terminal, &mut app).unwrap();
+        let screen = terminal.backend_mut();
+        screen.fail_query = true;
+        for _ in 0..4 {
+            screen.grid.push(vec![" ".into(); 40]);
+        }
+        resize_terminal(&mut terminal, &mut app, true).unwrap();
+        let visible = terminal.backend().rows().join("\n");
+        assert!(visible.contains("kept row"), "{visible:?}");
+        assert_eq!(visible.matches('┌').count(), 1, "{visible:?}");
+        assert_eq!(visible.matches("live draft").count(), 1, "{visible:?}");
     }
 
     #[test]

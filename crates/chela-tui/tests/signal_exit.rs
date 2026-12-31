@@ -396,14 +396,24 @@ fn resize_delivers_a_waiting_row_after_the_burst() {
     std::fs::write(tui.dir.join("next-row"), format!("{row}\n")).unwrap();
     let before = tui.seen.lock().unwrap().0.len();
     *tui.resize_on_query.lock().unwrap() = Some((79, tui.dir.clone()));
-    resize_pty(tui.slave.as_raw_fd(), 80, 30);
-    until("both cursor queries", || {
+    let queries = || {
         let seen = tui.seen.lock().unwrap();
         String::from_utf8_lossy(&seen.0[before..])
             .matches("\x1b[6n")
             .count()
-            >= 2
+    };
+    // A resize that meets the start-up rows half written leaves the cursor unknown, so it sends
+    // no query: the next one does.
+    let (mut width, mut last) = (80, Instant::now());
+    resize_pty(tui.slave.as_raw_fd(), width, 30);
+    until("the first cursor query", || {
+        if queries() == 0 && last.elapsed() >= Duration::from_secs(1) {
+            (width, last) = (161 - width, Instant::now());
+            resize_pty(tui.slave.as_raw_fd(), width, 30);
+        }
+        queries() > 0
     });
+    until("both cursor queries", || queries() >= 2);
     until("the transcript row", || tui.wrote("resize transcript row"));
     tui.send(b"\x03");
     let status = tui.exit();
