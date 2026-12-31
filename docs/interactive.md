@@ -27,8 +27,11 @@ can still be retried if it failed during a wake that continued it. If the last f
 was a wake and there is nothing else to retry, `/retry` says the wake cannot be retried.
 Use `/proactive status`, `/proactive pause 5m` or
 `/proactive off` to control wakes. A hard STOP stays in force after the file is removed;
-use `/proactive resume` to release it. If a STOP file is present at startup, wakes are
-never armed in that session, even after `/proactive resume`.
+use `/proactive resume` to release it. If a hard STOP is present at startup, wakes arm
+only after a successful resume, unless you turned them off or the wake budget refuses another wake.
+`/proactive status` shows a hard hold even if wakes are off or never armed. Each hard hold
+can interrupt one running turn and is reported once, including after a soft STOP at startup.
+A soft STOP at startup still leaves wakes unarmed for that session.
 
 For framed input, this works only over stdin with `--approval-channel`, not with
 `--session-dir`, `--detach` or `--attach`. `chela-tui` keeps answering approvals on by
@@ -36,8 +39,9 @@ default for `--proactive` and the interactive proactive flags beside it; only
 `--no-answer-approvals` turns it off. With `--unattended`, calls that need approval
 are saved as proposals while you are idle. Use `/proposals` to list them and
 `/proposals approve <id>` to run one you have reviewed. While a hard STOP is in force an approval
-is refused, nothing runs, and that proposal is used up. This holds in both the plain and the
-framed chat.
+is refused, nothing runs, and that proposal is used up. An approved command that exits
+with an error or is killed reports why it failed, and the proposal is still used up.
+This holds in both plain and framed chat.
 
 ## Commands
 
@@ -45,8 +49,9 @@ framed chat.
 sign-in and credit errors) and had no task of its own. A prompt that was too large is
 not resent unchanged. Framed clients can send file attachments and skills, which
 are kept on a resend. The terminal UI does not send file attachments.
-`/retry` can resume a failed task even if an earlier run of the same task goal was already
-retried. In a framed chat, two separately sent idle steers with the same text each run as a
+`/retry` can resume a failed task again after an unsuccessful retry, even when the generated
+prompt is identical. A new run of the same goal can be retried independently.
+In a framed chat, two separately sent idle steers with the same text each run as a
 prompt (agent mail still uses body deduplication). Delivering the same frame ID again does
 not run it again.
 
@@ -108,6 +113,11 @@ Likewise chela exits (policy block) instead of starting a fresh session when `--
 fresh session replaces the named one only when there is no such session or it has no goal. A goal-bearing
 session still owned by a live process counts: retry after up to 120 s, or start without
 `--resume`/`--continue`.
+When an interrupted turn has opened a history entry, chela attempts to save the history as it
+stands, with an interruption note but no unfinished streamed text. Compaction can fold the
+prompt and earlier work into a summary. `--continue <id>` restores the last saved history.
+If the kernel stops an attachment turn at its initial interrupt check, it adds no message.
+Attachment contents are not stored in the prompt; the saved prompt uses a placeholder.
 Resuming a session that recorded a handoff commit (`--continue <id> --result`, or `--continue` /
 `--resume`, which resume the directory's latest session) also checks the git HEAD of the
 working directory: if HEAD cannot be read there (not a repository, git fails) or names another

@@ -21,7 +21,7 @@ use chela_kernel::approval::{
 };
 use chela_kernel::interrupt::CancellationToken;
 use chela_kernel::steering::SteeringInbox;
-use chela_kernel::{RuntimeError, TurnEnd, TurnSummary, UserShellLedger, UserShellOutcome};
+use chela_kernel::{RuntimeError, TurnEnd, TurnSummary, UserShellOutcome};
 use chela_transport::session_spool::approvals::{action_hash, Approvals, Decision};
 use chela_transport::session_spool::input::{
     read_auth_init, wait_readable, Frame, FrameKind, FrameVerifier, RejectReason, SessionKey,
@@ -1143,6 +1143,7 @@ fn run_framed_loop(
     }
     let mut held_reported = None;
     let mut stop_reported = (Stop::None, false);
+    let mut report_stop = |event: &Event| emitter.emit_lossy(event);
     let reader = spawn_reader(
         source,
         ReaderContext {
@@ -1183,7 +1184,6 @@ fn run_framed_loop(
 
     let mut tasks_completed: u32 = 0;
     let mut last_work = Instant::now();
-    let mut ledger = UserShellLedger::default();
     let (code, reason) = match &reader {
         Err(error) => {
             elog!("chela: input reader failed to start: {error}");
@@ -1221,6 +1221,12 @@ fn run_framed_loop(
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     break (FAIL_CLOSED, Some(EndReason::ReaderDead));
+                }
+            }
+            if proactive.is_none() {
+                wake_rx.try_iter().for_each(drop);
+                if let Some(halt) = &halt_control {
+                    halt.report_hard_after_recv(&mut report_stop);
                 }
             }
             // Leftover steers run first, then queued frames in arrival order.
@@ -1301,9 +1307,12 @@ fn run_framed_loop(
                             runtime.compact_manual(text.map(str::to_string))
                         });
                     demux.set_turn_running(false);
+                    if let Some(halt) = &halt_control {
+                        halt.report_hard(&mut report_stop);
+                    }
                     let id = frame.id().unwrap_or("");
                     if frame.kind == FrameKind::UserShell {
-                        let event = user_shell(runtime, &mut ledger, id, field("command"));
+                        let event = user_shell(runtime, id, field("command"));
                         emitter.emit_lossy(&event);
                     } else if frame.kind == FrameKind::ReadFile {
                         let max = frame
@@ -1371,6 +1380,7 @@ fn run_framed_loop(
                                 proactive.as_ref(),
                                 halt_control.as_ref(),
                                 Instant::now(),
+                                &mut report_stop,
                             ) {
                                 Some((code, text)) => reply(code, &text),
                                 None => reply("unavailable", "/proactive needs --proactive"),
@@ -1380,7 +1390,6 @@ fn run_framed_loop(
                                 name,
                                 args,
                                 runtime,
-                                &mut ledger,
                                 &bundle.secret_redactor,
                                 &emitter,
                                 true,
@@ -1429,8 +1438,8 @@ fn run_framed_loop(
                         // P1c 3b: the user edited it in their own editor; no
                         // identity is recorded (only Edit/Write records one).
                         runtime.mark_reads_stale();
-                        ledger.external_edit(field("path"));
-                    } else if !ledger.share(field("shell_id")) {
+                        runtime.user_shell_ledger().external_edit(field("path"));
+                    } else if !runtime.user_shell_ledger().share(field("shell_id")) {
                         emitter.emit_lossy(&Event::Error {
                             code: "share_unknown".to_string(),
                             fatal: false,
@@ -1559,15 +1568,13 @@ fn run_framed_loop(
                     not_delivered(&*sink, [&frame]);
                     continue 'session;
                 }
-                // The kernel prepends the plan notes queued since the last turn.
                 let (input, skill) = match skill_turn {
                     Some((name, (user_msg, skill_context))) => {
+                        runtime.set_original_skill_input(field("text"), &name);
                         emitter.emit_lossy(&Event::SkillLoaded { name });
-                        // The same pending edit notes and shared shell blocks a plain
-                        // prompt gets, so a skill turn is not run on stale file knowledge.
-                        (ledger.prompt_with_shared(&user_msg), Some(skill_context))
+                        (user_msg, Some(skill_context))
                     }
-                    None => (ledger.prompt_with_shared(field("text")), None),
+                    None => (field("text").to_owned(), None),
                 };
                 // chela#417: held, and written by the emitter right before this prompt's
                 // first `turn_start`, so a prompt the kernel never opens a turn for
@@ -1597,6 +1604,9 @@ fn run_framed_loop(
                 };
                 chela_tools::turn_files::end_turn();
                 close_turn(&emitter, &demux, &*sink, &token, &result);
+                if let Some(halt) = &halt_control {
+                    halt.report_hard(&mut report_stop);
+                }
                 ack_skipped_steer(&*sink, &frame, &result);
                 last_work = Instant::now();
                 if let Some(goal) = goal {
@@ -1625,7 +1635,6 @@ fn run_framed_loop(
                 p,
                 &wake_rx,
                 runtime,
-                &token,
                 &emitter,
                 &mut stop_reported,
                 &mut held_reported,
@@ -1644,7 +1653,7 @@ fn run_framed_loop(
                 }
                 if let Some(result) = run_wake_turn(
                     runtime,
-                    ledger.file_replay_notes(&text),
+                    text,
                     event,
                     &bundle.start_cwd,
                     &*sink,
@@ -1661,6 +1670,9 @@ fn run_framed_loop(
                         auth_unresolved = unresolved_auth_after_turn(auth_unresolved, &result);
                     }
                     tasks_completed += finish_turn(&emitter, &result, usage_ledger.end_turn());
+                    if let Some(halt) = &halt_control {
+                        halt.report_hard(&mut report_stop);
+                    }
                     report_budget_close(Some(p), &emitter);
                     refresh_goal_hold(Some(p), runtime, &mut held_reported);
                 }
@@ -1668,6 +1680,9 @@ fn run_framed_loop(
         },
     };
 
+    if let Some(halt) = &halt_control {
+        halt.report_hard(&mut report_stop);
+    }
     // chela#339: the loop is over; a stalled-stderr watchdog must not cut the teardown short.
     crate::interactive_signals::mark_orderly_shutdown();
     // Halt and drain FIRST, then join the reader (it sees the halt at its
@@ -1803,7 +1818,6 @@ fn model_switch_result(
 /// a run is kept in `ledger` so the user can `share` it.
 fn user_shell<C, T>(
     runtime: &mut chela_kernel::ConversationRuntime<C, T>,
-    ledger: &mut UserShellLedger,
     id: &str,
     command: &str,
 ) -> Event
@@ -1813,7 +1827,7 @@ where
 {
     let (exit_code, output, truncated, blocked) = match runtime.run_user_shell(command) {
         UserShellOutcome::Ran(run) => {
-            ledger.record(id, command, &run);
+            runtime.user_shell_ledger().record(id, command, &run);
             (run.exit_code, run.output, run.truncated, None)
         }
         UserShellOutcome::Blocked { policy_id, reason } => (None, reason, false, Some(policy_id)),
@@ -1994,7 +2008,6 @@ fn next_framed_wake<
     proactive: &proactive::Proactive,
     nudges: &std::sync::mpsc::Receiver<PlainInput>,
     runtime: &chela_kernel::ConversationRuntime<C, T>,
-    token: &CancellationToken,
     emitter: &StreamEmitter,
     stop_reported: &mut (Stop, bool),
     held_reported: &mut Option<String>,
@@ -2007,7 +2020,9 @@ fn next_framed_wake<
             emitter.emit_lossy(event);
         }
     };
-    let stop = proactive::stop_after_recv(proactive, token, stop_reported, &mut report);
+    let stop = proactive::stop_after_recv(proactive, stop_reported, &mut |event| {
+        emitter.emit_lossy(event)
+    });
     if !nudged {
         return proactive::Wake::Idle;
     }
@@ -3444,7 +3459,6 @@ mod tests {
                     &p,
                     &rx,
                     &runtime,
-                    &CancellationToken::new(),
                     &emitter,
                     &mut (Stop::None, false),
                     &mut held,
@@ -3473,6 +3487,42 @@ mod tests {
                 .matches(&format!(r#""type":"{kind}""#))
                 .count()
         }
+    }
+
+    #[test]
+    fn framed_resume_does_not_arm_a_startup_hard_stop_with_a_closed_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let stop = dir.path().join("proactive/STOP");
+        std::fs::create_dir(stop.parent().unwrap()).unwrap();
+        std::fs::write(&stop, "hard").unwrap();
+        let hub = Arc::new(chela_kernel::wake::WakeHub::new(Duration::ZERO));
+        let budget = Arc::new(chela_tools::budget::ProactiveBudget::new(Default::default()));
+        budget.close("test budget exhausted");
+        let setup = proactive::setup(hub.clone(), dir.path().into(), "test", None, Some(budget));
+        let halt = setup.control();
+        let proactive::Setup::Armed(p) = setup else {
+            panic!("startup hard STOP must keep the wake thread available");
+        };
+        let status = proactive::framed_command_reply(
+            "status",
+            Some(&p),
+            Some(&halt),
+            Instant::now(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(!status.1.contains("to start wakes"), "{status:?}");
+        std::fs::remove_file(stop).unwrap();
+        let reply = proactive::framed_command_reply(
+            "resume",
+            Some(&p),
+            Some(&halt),
+            Instant::now(),
+            &mut |_| {},
+        );
+        assert_eq!(reply.unwrap().0, "ok");
+        assert!(!halt.held());
+        assert!(!hub.armed());
     }
 
     #[test]
@@ -3547,7 +3597,6 @@ mod tests {
             }
             let capture = TestCapture::default();
             let emitter = StreamEmitter::new(Box::new(capture.clone()), "test");
-            let token = CancellationToken::new();
             let (tx, rx) = std::sync::mpsc::channel();
             let (mut stop_reported, mut held) = ((Stop::None, false), None);
             for tick in 0..2 {
@@ -3556,7 +3605,6 @@ mod tests {
                     &p,
                     &rx,
                     &runtime,
-                    &token,
                     &emitter,
                     &mut stop_reported,
                     &mut held,
@@ -3617,7 +3665,6 @@ mod tests {
                     &p,
                     &rx,
                     &wake_runtime(Arc::default()),
-                    &CancellationToken::new(),
                     &emitter,
                     &mut (Stop::None, false),
                     &mut None,
@@ -3677,7 +3724,6 @@ mod tests {
             &p,
             &rx,
             &wake_runtime(Arc::default()),
-            &CancellationToken::new(),
             &emitter,
             &mut (Stop::None, false),
             &mut None,

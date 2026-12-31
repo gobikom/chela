@@ -10147,7 +10147,6 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             elog!("{}", intent_nudge::unrecognised_warning(&value));
         }
     }
-    let mut file_notes = chela_kernel::UserShellLedger::default();
     let orchestrate_restricted = orchestrate_restricted(&options);
     let bundle = match build_runtime(options, true) {
         Ok(b) => b,
@@ -10448,6 +10447,12 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         proactive::WakeReport::Stderr(line) => chela_transport::feprintln!("{line}"),
         proactive::WakeReport::Diagnostic(line) => elog!("{line}"),
     };
+    let mut report_stop = |event: &Event| {
+        if let Event::ProactiveStop { hard, path } = event {
+            chela_transport::feprintln!("{}", proactive::latched_line(*hard, path));
+        }
+        emitter.emit_lossy(event);
+    };
     let mut stop_reported = (chela_kernel::wake::Stop::None, false);
     let mut line = String::new();
     // chela#839 (B3): a pending steer runs ahead of queued plain lines.
@@ -10455,7 +10460,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // chela#1013: the `input_seq` of the first steer in `pending_prompt`.
     let mut pending_seq: u64 = 0;
     let mut retry_prompt = conversation_commands::PromptRetry::<String>::default();
-    let mut resolved_retry = 0;
+    let mut resolved_retries = HashMap::new();
     let mut last_failure_was_wake = false;
     let mut final_code = ExitCode::Clean;
     // chela#827 PR-A review (round 3): structured counterpart to the
@@ -10616,14 +10621,12 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 let input = input_rx.recv();
                 // chela#999 PR-1 v2: one STOP read per recv, reported before any
                 // input is consumed (enforcement is the wake thread's halt flag).
-                let stop = proactive.as_ref().map(|p| {
-                    proactive::stop_after_recv(
-                        p,
-                        &interrupt_token,
-                        &mut stop_reported,
-                        &mut report_wake,
-                    )
-                });
+                let stop = proactive
+                    .as_ref()
+                    .map(|p| proactive::stop_after_recv(p, &mut stop_reported, &mut report_stop));
+                if let Some(halt) = halt_control.as_ref().filter(|_| proactive.is_none()) {
+                    halt.report_hard_after_recv(&mut report_stop);
+                }
                 let (Ok(plain_input::PlainInput::Wake), Some(p), Some(stop)) =
                     (&input, proactive.as_ref(), stop)
                 else {
@@ -10739,8 +10742,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 // archive with task_state None (set_task_goal never ran) and
                 // .last() found only the husk, blocking the recovery flow.
                 // Clone needed data up front to avoid borrow conflict.
-                let completed = runtime.completed_tasks();
-                match select_retry_task(completed.get(resolved_retry..).unwrap_or(completed)) {
+                match select_unresolved_retry_task(runtime.completed_tasks(), &resolved_retries) {
                     Some((outcome, state)) => {
                         let prompt = conversation_commands::resume_prompt(outcome, &state);
                         retry_state = Some(state);
@@ -10799,7 +10801,6 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     &name,
                     &args,
                     &mut runtime,
-                    &mut file_notes,
                     &secret_redactor,
                     &emitter,
                     reply_json,
@@ -10853,6 +10854,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 let report = runtime.compact_manual(arg);
                 drop(busy_echo);
                 drop(turn_guard);
+                if let Some(halt) = &halt_control {
+                    halt.report_hard(&mut report_stop);
+                }
                 refresh_status_block(&text_renderer);
                 match report {
                     Ok(report) => report_manual_compact(&report, &text_renderer),
@@ -10884,7 +10888,14 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // armed or not, for `resume`).
         if let Some(reply) = proactive_arg(trimmed).and_then(|arg| {
             let now = std::time::Instant::now();
-            proactive::repl_command(arg, proactive.as_ref(), halt_control.as_ref(), now)
+            proactive::repl_command_reply(
+                arg,
+                proactive.as_ref(),
+                halt_control.as_ref(),
+                now,
+                &mut report_stop,
+            )
+            .map(|(_, text)| text)
         }) {
             chela_transport::feprintln!("{reply}");
             if let Some(ref renderer) = text_renderer {
@@ -10914,6 +10925,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             let reply = proposals::command(arg, u, run, redact);
             drop(busy_echo);
             drop(turn_guard);
+            if let Some(halt) = &halt_control {
+                halt.report_hard(&mut report_stop);
+            }
             chela_transport::feprintln!("{reply}");
             if let Some(ref renderer) = text_renderer {
                 lock_renderer(renderer).render_prompt_block();
@@ -11048,13 +11062,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                                 } else {
                                     None
                                 };
+                                runtime.set_original_skill_input(skill_args, skill_name);
                                 if retry {
                                     runtime.retry_with(retry_state.clone(), false);
                                 }
-                                runtime.run_turn_with_skill(
-                                    file_notes.prompt_with_shared(&user_msg),
-                                    &skill_context,
-                                )
+                                runtime.run_turn_with_skill(user_msg, &skill_context)
                             },
                         )
                     }
@@ -11155,7 +11167,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         } else {
                             None
                         };
-                        runtime.run_turn(file_notes.prompt_with_shared(&prompt))
+                        if retry {
+                            runtime.retry_with(retry_state.clone(), false);
+                        }
+                        runtime.run_turn(&prompt)
                     },
                 )
             }
@@ -11181,7 +11196,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     if retry {
                         runtime.retry_with(retry_state.clone(), false);
                     }
-                    runtime.run_turn(file_notes.prompt_with_shared(&prompt))
+                    runtime.run_turn(&prompt)
                 },
             )
         };
@@ -11191,6 +11206,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         chela_tools::turn_files::end_turn();
         drop(busy_echo);
         drop(turn_guard);
+        if let Some(halt) = &halt_control {
+            halt.report_hard(&mut report_stop);
+        }
         if goal_check {
             let failed = !matches!(&outcome, Ok(summary) if summary.ended != TurnEnd::Interrupted);
             let done = proactive::after_turn(
@@ -11236,12 +11254,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         if !wake {
             retry_prompt.record(&outcome, &runtime, || prompt);
         }
-        if conversation_commands::retry_goal_succeeded(
-            retry_state.as_ref().map(|state| state.goal.as_str()),
-            &outcome,
-            &runtime,
-        ) {
-            resolved_retry = runtime.completed_tasks().len();
+        if let Some(state) = retry_state.filter(|state| {
+            conversation_commands::retry_goal_succeeded(&state.goal, &outcome, &runtime)
+        }) {
+            resolved_retries.insert(state.goal, runtime.completed_tasks().len());
         }
         match outcome {
             Ok(summary) => {
@@ -11537,6 +11553,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             }
         }
     }
+    if let Some(halt) = &halt_control {
+        halt.report_hard(&mut report_stop);
+    }
     // chela#1349: every line still queued when the session ends is reported once, so a
     // typed line is never dropped silently (the TUI's `closed()` wording, plain prefix).
     while let Ok(item) = input_rx.try_recv() {
@@ -11663,13 +11682,29 @@ fn is_retryable_outcome(outcome: TaskOutcome) -> bool {
     !matches!(outcome, TaskOutcome::Done | TaskOutcome::PolicyDenied)
 }
 
+#[cfg(test)]
 fn select_retry_task(
     completed: &[chela_kernel::conversation::CompletedTask],
 ) -> Option<(TaskOutcome, TaskState)> {
+    select_unresolved_retry_task(completed, &HashMap::new())
+}
+
+fn select_unresolved_retry_task(
+    completed: &[chela_kernel::conversation::CompletedTask],
+    resolved: &HashMap<String, usize>,
+) -> Option<(TaskOutcome, TaskState)> {
     let ended = completed
         .iter()
-        .filter(|t| !t.task_created_by_wake)
-        .map(|t| (t.outcome, t.task_state.as_ref()));
+        .enumerate()
+        .filter(|(_, t)| !t.task_created_by_wake)
+        .map(|(i, t)| {
+            (
+                t.outcome,
+                t.task_state
+                    .as_ref()
+                    .filter(|s| resolved.get(&s.goal).is_none_or(|cutoff| i >= *cutoff)),
+            )
+        });
     conversation_commands::last_retryable(ended)
 }
 
@@ -17139,11 +17174,11 @@ mod tests {
     }
 
     #[test]
-    fn final_message_and_tool_result_withhold_whole_but_deltas_do_not() {
+    fn message_and_tool_result_mask_hidden_splits_including_deltas() {
         use chela_kernel::TurnObserver;
         let (mut stream, recorder) = redacting_stream_observer(&[], None);
-        let split = format!("sample ghp_{}[1;31m{}", "K7".repeat(4), "q9".repeat(14));
-        let mark = "[REDACTED:unaligned]";
+        let split = format!("sample ghp_{}\u{2060}{}", "K7".repeat(4), "q9".repeat(14));
+        let mark = "sample [REDACTED:github-token]";
         stream.partial = Some(chela_context::redactor::StreamingRedactor::new(
             stream.redactor.clone(),
         ));
@@ -17158,11 +17193,13 @@ mod tests {
         let events: Vec<_> = recorder.events().collect();
         assert_eq!(events.len(), 3);
         assert_eq!(events[0]["type"], "message_delta");
-        assert_eq!(events[0]["text"], split);
+        assert_eq!(events[0]["text"], mark);
         assert_eq!(events[1]["type"], "message");
         assert_eq!(events[1]["text"], mark);
         assert_eq!(events[2]["type"], "tool_result");
-        assert_eq!(events[2]["output"], mark);
+        let output: serde_json::Value =
+            serde_json::from_str(events[2]["output"].as_str().unwrap()).unwrap();
+        assert_eq!(output["stdout"], mark);
     }
 
     fn assert_all_secret_splits(hidden_forms: &[&str]) {
@@ -20573,15 +20610,18 @@ mod tests {
         const SRC: &str = include_str!("main.rs");
         let prod = SRC.split(TESTS_MOD).next().expect("test mod exists");
         assert_eq!(prod.matches("forced exit may leave").count(), 0);
-        assert_eq!(prod.matches("proactive::repl_command(").count(), 1);
+        assert_eq!(prod.matches("proactive::repl_command_reply(").count(), 1);
         assert_eq!(prod.matches("proactive::command(").count(), 0);
         let wake = include_str!("proactive.rs")
             .split(TESTS_MOD)
             .next()
             .expect("proactive test mod exists");
         assert_eq!(prod.matches("proactive::stop_after_recv(").count(), 1);
-        assert_eq!(wake.matches("&latched_line(*hard, path)").count(), 1);
-        assert_eq!(wake.matches("p.stop_state()").count(), 1);
+        assert_eq!(
+            prod.matches("proactive::latched_line(*hard, path)").count(),
+            1
+        );
+        assert_eq!(wake.matches("p.halt.read()").count(), 1);
         assert_eq!(prod.matches("proactive::stop_state(").count(), 0);
         assert_eq!(prod.matches("proactive::start(").count(), 1);
         assert_eq!(wake.matches(".map(Setup::control)").count(), 1);
@@ -32475,10 +32515,10 @@ mod k8_superset_tests {
                 assert!(shown.contains("[REDACTED:"), "{shown}");
                 assert!(!shown.contains(part), "{shown}");
             }
-            // The same input on main's path shows it.
-            let old =
+            // One text alone reads hidden splits; the other two spellings need both texts.
+            let single =
                 super::error_message_shown(redactor.redact_for_display(&raw), Some(&redactor));
-            assert!(old.contains(part), "{old}");
+            assert_eq!(single.contains(part), part != "xTabcdQQ", "{single}");
         }
     }
 

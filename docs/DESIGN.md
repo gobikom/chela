@@ -1107,7 +1107,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     as calls that need approval, calls made while the session is unattended, and calls after the
     expiry date of an override file entry. Other layers (tiers, hooks, profiles) can still
     refuse `bash` without it; no decision or exit code changes. Body dedup uses the whole
-    text after any routing prefix, within a 300 s window. A body replay in framed input
+    original input after any routing prefix, before chat adds notes, within a 300 s window.
+    Attachments and skills still distinguish requests. A body replay in framed input
     (for example, pasted `[Ping from …]` or `[Reply from …]` mail) makes no provider call:
     its accepted `input_ack` is followed directly by `turn_end {stop_reason: "duplicate_skipped"}`,
     with no `turn_start` or `message`. A host's non-mail `prompt` with a fresh frame ID runs
@@ -1295,21 +1296,24 @@ resume(session_id) -> session                           # reattach from SQLite s
     and there is no retry target, `retry_failed` says the wake cannot be retried.
     A signed `proposals approve` runs with interrupts enabled.
     While a hard STOP is in force, each approval is refused before its action starts.
+    Each hard STOP hold can interrupt one running turn and emits one `killed_by_switch`.
+    A resume reports an unseen hold before releasing it.
     A `tasks` command holds the next turn for up to about 34 s, while the
     reader goes on. A client sends the frame only when `commands` lists the name.
     `goal`, `compact`, `proactive` and `proposals` answer with one `command_reply` each, which has a
     `code`: `ok`, `refused` (the goal was not changed, the approval was refused, or a STOP file holds
-    `resume`), `failed` (also a goal that cannot be stored, or wrong usage), `unavailable` (the session
-    was not started with the flag), `nothing_to_compact`, `interrupted` or `blocked` (a PreCompact
-    hook or an unreadable goal); no other reply has one. A turn counts as running while `compact`
+    `resume`), `failed` (an approved command failed, the goal could not be stored, or wrong usage),
+    `unavailable` (the session was not started with the flag, or a startup STOP left proactive
+    wakes unarmed), `nothing_to_compact`, `interrupted` or `blocked` (a PreCompact hook or an
+    unreadable goal). A turn counts as running while `compact`
     works, so an `interrupt` cancels it and leaves the history; one that comes later is refused
     `no_turn_running`. A billing error is the plain REPL's `credits_exhausted` `error` event, then
     the reply with `failed` and no lines; after another provider error the oldest messages are
     dropped without a summary and the code is `ok`. `retry` becomes a prompt before any check of a
-    prompt runs, so it skips none. A retry that runs restores any saved task state and, in the
-    framed loop, resets the task budget (the plain REPL resets it at task end). A skipped
-    duplicate leaves the task state and budget alone in both loops. Setting a task goal again
-    lets a new failed run be retried even when its generated retry prompt matches an earlier one.
+    prompt runs, including skill and attachment checks. A retry of a stored goal runs even if
+    the generated prompt repeats; a replayed command ID is still rejected by the reader. A retry
+    that runs restores any saved task state and, in the framed loop, resets the task budget
+    (the plain REPL resets it at task end). A skipped duplicate leaves task state and budget alone.
     Otherwise a task ends where the plain REPL ends it and the same rule picks
     the task to resume, but this loop never archives one: the session keeps the state, marked as
     ended, and the model still sees it. Both loops can resend a typed prompt that failed at the
@@ -1400,7 +1404,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     longest value over 2 MiB, nothing is read. Text is appended to the prompt as `\n\n[attachment i/n: <path>, <size> bytes]\n<text>\n[end attachment i/n]`
     under one 100000-byte budget shared in order; the part over the budget is cut at a character
     boundary and followed by `\n[truncated: showed S of N bytes]`; once the budget is spent a later
-    text file is `[attachment i/n: <path>, <size> bytes, not inlined — attachment budget used]` (a binary one is still sniffed and gets the binary line below). The block goes to the model only: memory recall, delegation parsing and ping routing read the original prompt. The block is also kept out of durable history (chela#76): the session and its store hold the prompt plus `[prompt attachments: N bytes, sent with this turn only and not kept in history]`, each provider request of that turn expands the placeholder, and later turns see only the placeholder; a turn interrupted before its first provider call leaves no message (chela#77). The context estimate counts the expanded text; if compaction moves the message the block follows it, and if compaction folds it into a summary the request's system prompt says the attachment content is no longer available (never a bare placeholder as if seen). File text and path labels reach the model with credential shapes (`pattern_scrub`, not only configured values) masked and the frame markers defanged with a space after the bracket: any `[` (or fullwidth `［`) whose following letters, with case, spacing (NBSP, zero-width and bidi characters included) and character width folded away, spell `attachment`, `end attachment`, `truncated` or `prompt attachments`; when the read stopped before the end of the file the last window of the masked text is never shown, so a credential cut by the read limit leaves no prefix even when masking shrank the text (the cut is not trusted to sit at the budget); a label is one line with brackets turned to parentheses; a second path to a file already inlined (`a.txt`, `./a.txt`) is noted, not repeated. The expanded block is bound to the turn's own user message by its stable id and role, so an older identical placeholder or an assistant echo of it never takes the block. Not covered: hardlinks that the gate admits (as `read_file`). The input dedup key covers a digest of the whole block, so the same prompt with a different attachment is not a duplicate (chela#75). A file
+    text file is `[attachment i/n: <path>, <size> bytes, not inlined — attachment budget used]` (a binary one is still sniffed and gets the binary line below). The block goes to the model only: memory recall, delegation parsing and ping routing read the original prompt. The block is also kept out of durable history (chela#76): the session and its store hold the prompt plus `[prompt attachments: N bytes, sent with this turn only and not kept in history]`, each provider request of that turn expands the placeholder, and later turns see only the placeholder; a turn stopped at the kernel’s initial attachment interrupt check leaves no message (chela#77). The context estimate counts the expanded text; if compaction moves the message the block follows it, and if compaction folds it into a summary the request's system prompt says the attachment content is no longer available (never a bare placeholder as if seen). File text and path labels reach the model with credential shapes (`pattern_scrub`, not only configured values) masked and the frame markers defanged with a space after the bracket: any `[` (or fullwidth `［`) whose following letters, with case, spacing (NBSP, zero-width and bidi characters included) and character width folded away, spell `attachment`, `end attachment`, `truncated` or `prompt attachments`; when the read stopped before the end of the file the last window of the masked text is never shown, so a credential cut by the read limit leaves no prefix even when masking shrank the text (the cut is not trusted to sit at the budget); a label is one line with brackets turned to parentheses; a second path to a file already inlined (`a.txt`, `./a.txt`) is noted, not repeated. The expanded block is bound to the turn's own user message by its stable id and role, so an older identical placeholder or an assistant echo of it never takes the block. Not covered: hardlinks that the gate admits (as `read_file`). The input dedup key covers a digest of the whole block, so the same prompt with a different attachment is not a duplicate (chela#75). A file
     with a NUL in its first 8192 bytes or invalid UTF-8 is `[attachment i/n: <path>, <size> bytes, binary
     — not inlined]`. All or nothing for structural refusals: one refused file refuses the prompt before any provider call,
     with one non-fatal `error {code: attachment_refused, message: "attachment i/n refused: attachment.<rule>"}`
@@ -1574,7 +1578,13 @@ resume(session_id) -> session                           # reattach from SQLite s
   sweeps its groups, including monitors, if it can still run and finishes in that time; a
   command that is only starting can be missed. Other tools finish before `turn_end {stop_reason: interrupted}`;
   `interrupt_pending {tool}` reports the wait (MCP has a request timeout; a blocked syscall
-  has no bound). `await_reply` checks the token on each ~100 ms poll instead.
+  has no bound). `await_reply` checks the token on each ~100 ms poll instead. When a turn
+  ends as interrupted after opening a history entry, the kernel attempts to save the
+  current history, spend, and an interruption note, but not unfinished streamed text.
+  Compaction can fold prompts and earlier work into a summary. If an interrupt stops a
+  retry before it starts, the kernel saves the history from the attempt it was about to
+  retry. `--continue <id>` restores the last saved history and uses the next turn number.
+  Framed stdin EOF alone drains queued work.
 - **One-shot signals:** TERM, INT, HUP and QUIT sweep tracked groups before exiting by the signal.
   A process's own thread can still reap an unowned group leader while the sweep holds its group number.
   A nested `chela -p` started by a command gets the same signal grace as the outer one-shot,

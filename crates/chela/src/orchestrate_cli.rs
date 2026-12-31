@@ -892,13 +892,10 @@ impl LoopHooks for Observer {
             let msg = "another run asked for a stricter sandbox level; run this again";
             return Err(diagnostic(err, r, ExitCode::TaskFailed, msg));
         }
-        // If we crash during submission, a resume must keep this level.
-        let appended = if recorded == sandbox {
-            None
-        } else {
-            (lock.record_level(sandbox))
-                .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?
-        };
+        // If we crash during submission, a resume must keep this level. A level the records
+        // already hold is not copied: on a case-insensitive disk it can be another batch's.
+        let appended = (lock.record_level(sandbox.filter(|_| recorded != sandbox)))
+            .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
         let before = appended.and_then(|_| scope.rows(writer).ok());
         if let Err(mut e) = scope.submit(writer, &self.batch, label) {
             // Submit can refuse after commit. Keep the stricter level unless both reads agree.
@@ -906,9 +903,7 @@ impl LoopHooks for Observer {
                 before.is_some_and(|before| scope.rows(writer).is_ok_and(|after| before == after))
             }) {
                 if let Err(restore) = lock.restore_record(len) {
-                    e.push_str(&format!(
-                        "; could not restore the batch's sandbox record: {restore}"
-                    ));
+                    e.push_str(&format!("; {restore}"));
                 }
             }
             return Err(diagnostic(err, r, ExitCode::PolicyBlock, &e));
@@ -2096,6 +2091,48 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_sandbox_level_is_kept_but_not_copied() {
+        let fx = Fixture::new();
+        let mut observer = fx.observer();
+        let (mut lock, current) = batch_lock::acquire(fx.dir.path(), &fx.cwd, "batch").unwrap();
+        let old = fx.dir.path().join("legacy.lock");
+        std::fs::write(&old, "read-only\n").unwrap();
+        lock.legacy = Some(std::fs::File::open(&old).unwrap());
+        observer.lock = Some(lock);
+        let writer = &mut fx.db();
+        let path = current.clone();
+        writer
+            .create_scalar_function(
+                "sandbox_record",
+                0,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                move |_| Ok(std::fs::read_to_string(&path).unwrap()),
+            )
+            .unwrap();
+        writer
+            .execute_batch(
+                "CREATE TEMP TRIGGER check_record BEFORE INSERT ON ledger_tasks BEGIN
+                SELECT CASE WHEN sandbox_record() != ''
+                    THEN RAISE(ABORT, 'legacy sandbox was copied') END;
+                END;",
+            )
+            .unwrap();
+        let r = observer.redactor.clone();
+        let mut err = Vec::new();
+        let result = observer.before_loop(
+            writer,
+            &fx.cwd,
+            "in-process",
+            &r,
+            &mut err,
+            Some(SandboxPreset::ReadOnly),
+        );
+        assert!(result.is_ok(), "{}", String::from_utf8_lossy(&err));
+        assert_eq!(std::fs::read_to_string(current).unwrap(), "");
+        assert_eq!(std::fs::read_to_string(old).unwrap(), "read-only\n");
+    }
+
+    #[test]
     fn sandbox_is_on_disk_during_submit_and_refusal_restores_the_record() {
         for older in ["", "danger-full-access\nworkspace-write\n"] {
             let fx = Fixture::new();
@@ -2140,11 +2177,11 @@ mod tests {
     }
 
     #[test]
-    fn equal_sandbox_leaves_lock_record_unchanged_on_repeated_start() {
+    fn equal_sandbox_repairs_a_cut_record_and_leaves_it_unchanged_on_repeated_start() {
         let fx = Fixture::new();
         let (lock, path) = batch_lock::acquire(fx.dir.path(), &fx.cwd, "batch").unwrap();
         let recorded = b"workspace-write\nread-only\n";
-        std::fs::write(&path, recorded).unwrap();
+        std::fs::write(&path, b"workspace-write\nread-on").unwrap();
         let mut observer = fx.observer();
         observer.lock = Some(lock);
         let mut writer = fx.db();
