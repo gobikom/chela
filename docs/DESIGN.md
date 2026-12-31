@@ -1375,10 +1375,11 @@ resume(session_id) -> session                           # reattach from SQLite s
     authenticity check. Use a fresh key per session. The flag does not enable attachments,
     proactive mode, or ordinary input receipts, does not change policy or sandbox, and is not
     passed to sub-agents. A goal set this way is the operator's goal: it can replace an earlier
-    operator goal, is saved with the session and is still there if you continue without the flag.
+    operator goal and, when the session is saved, is still there if you continue without the flag.
     Setting it does not start proactive mode. `compact` runs the operator's configured `PreCompact`
-    hooks with the `manual` trigger and passes them the text given with the command. There is no
-    approval prompt for this, and the client cannot choose the program. The flag is independent of
+    and `PostCompact` hooks with the `manual` trigger. They get the text given with the command,
+    cleaned and cut at 2,000 characters, and `PostCompact` output can be added to the model's
+    context. There is no approval prompt for this, and the client cannot choose the program. The flag is independent of
     `--allow-set-model` and adds nothing with the channel. `chela doctor --json` reports support as
     `allow_chat_commands`.
     **prompt skill** (chela#65 item 6, no channel needed): `prompt {text, skill?}`, where `skill` is a name from `process_start.skills[].name` (`[a-z0-9][a-z0-9:_-]{0,63}`; any other shape or a non-string is acked `rejected`/`malformed`) and `text` is then the skill's `$ARGUMENTS` and may be empty or absent. Without `skill` the frame is unchanged and `text` must be non-blank. The ack is `accepted`; at the turn boundary the name is looked up in the filesystem skills (the same set as the REPL `/name`; built-in skills are not resolved). A known skill emits `skill_loaded {name}` (the validated name only, never the skill text), then runs the turn with the skill as system context for that turn alone (the next prompt has none). An unknown name gives one non-fatal `error {code: unknown_skill}` and an unreadable file `error {code: skill_unreadable}`; both run no turn, emit no `skill_loaded` or `turn_start`, and the next prompt works. The skill body appears in no event;
