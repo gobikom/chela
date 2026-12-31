@@ -640,18 +640,16 @@ impl MonitorSnapshot {
         entries
     }
 
-    /// (monitors that run or are being ended, finished results not yet read by a check or stop)
+    /// (monitors that run or are being ended, finished results not yet read by a check or stop).
+    /// A command that has ended but waits for the reaper is a finished result.
     #[must_use]
     pub fn status(&self) -> (usize, usize) {
         let mut inner = self.shared.inner.lock().unwrap_or_else(poisoned);
-        let mut running = 0;
-        for handle in inner.active.values_mut() {
-            if still_running(handle) {
-                running += 1;
-            }
-        }
-        let unread = inner.finished.iter().filter(|f| !f.delivered).count() + inner.evicted_unread;
-        (running, unread)
+        let active = inner.active.len();
+        let running = inner.active.values_mut().map(still_running);
+        let running = running.filter(|r| *r).count();
+        let finished = inner.finished.iter().filter(|f| !f.delivered).count();
+        (running, active - running + finished + inner.evicted_unread)
     }
 }
 
@@ -4186,6 +4184,28 @@ mod snapshot_tests {
         );
     }
 
+    /// chela#705: from its end on, a command is one unread result, also while the reaper
+    /// has not moved it yet: the one-shot warning must never lose it.
+    #[test]
+    fn a_finished_monitor_is_counted_at_every_moment() {
+        let mut sup = MonitorSupervisor::new();
+        let id = sup.start(&input("exit 0", "short"), None).expect("start");
+        let snapshot = sup.snapshot_handle();
+        let mut ended = false;
+        for _ in 0..3000 {
+            let status = snapshot.status();
+            assert!(status == (0, 1) || (!ended && status == (1, 0)), "{status:?}");
+            ended |= status == (0, 1);
+            let inner = sup.shared.inner.lock().unwrap_or_else(poisoned);
+            if inner.finished.iter().any(|f| f.id == id) {
+                return;
+            }
+            drop(inner);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the reaper never collected the monitor");
+    }
+
     /// chela#705: a command whose process has ended is not "still running" before a poll.
     #[test]
     fn monitor_status_reads_the_real_process_state() {
@@ -4211,9 +4231,9 @@ mod snapshot_tests {
         let mut inner = empty_inner();
         inner.active.insert("a".to_string(), handle);
         assert_eq!(
-            snapshot_for(inner).status().0,
-            0,
-            "a finished command is not running"
+            snapshot_for(inner).status(),
+            (0, 1),
+            "a finished command is an unread result, not a running one"
         );
     }
 }

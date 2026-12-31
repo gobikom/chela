@@ -1401,19 +1401,16 @@ fn write_capable(tools: &BTreeSet<String>, approval: &BTreeSet<String>) -> bool 
 }
 
 impl SubagentContext {
-    /// Commands and writes this child holds but refuses, because the session asks before them.
+    /// Tools this child holds but refuses, because the session does not simply allow them.
     /// Without an attended parent the set is not handed down, so it says nothing.
     fn approval_refusal_note(&self, tools: &BTreeSet<String>) -> Option<String> {
         let asked: Vec<&str> = tools
             .intersection(self.ceiling.approval_tools())
             .map(String::as_str)
-            .filter(|tool| {
-                chela_policy::is_command_tool(tool) || matches!(*tool, "write_file" | "edit_file")
-            })
             .collect();
         (self.ceiling.attended() && !asked.is_empty()).then(|| {
             format!(
-                "this sub-agent could not use {}: the session asks before these tools, and a sub-agent cannot ask",
+                "this sub-agent could not use {}: the session does not allow these tools without asking, and a sub-agent cannot ask",
                 asked.join(", ")
             )
         })
@@ -4035,7 +4032,7 @@ pub(crate) mod tests {
         });
         let out = ctx.run_blocking("c", fork).expect("ok");
         assert!(
-            out.contains("this sub-agent could not use bash: the session asks"),
+            out.contains("this sub-agent could not use bash: the session does not allow"),
             "{out}"
         );
         assert!(out.ends_with("ok"), "the summary stays last: {out}");
@@ -4053,9 +4050,19 @@ pub(crate) mod tests {
             )
             .expect("ok");
         assert!(
-            out.contains("this sub-agent could not use write_file: the session asks"),
+            out.contains("this sub-agent could not use write_file: the session does not allow"),
             "{out}"
         );
+
+        // Any tool the child refuses is named, an MCP tool too.
+        let f = Fixture::new("approval-note-mcp", &writes("ok"));
+        let mut ctx = f.ctx();
+        ctx.ceiling = fixture_ceiling(&f.dir, |c| {
+            c.tools.insert("mcp__srv__act".to_string());
+            (c.attended, c.approval_tools) = (true, ["mcp__srv__act".to_string()].into());
+        });
+        let out = ctx.run_blocking("m", fork).expect("ok");
+        assert!(out.contains("could not use mcp__srv__act: "), "{out}");
 
         // Without an attended parent the child does not get the set.
         let f = Fixture::new("approval-note-headless", &writes("ok"));
