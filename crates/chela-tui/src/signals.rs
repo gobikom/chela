@@ -98,6 +98,25 @@ mod unix {
         }
     }
 
+    /// Waits up to `timeout` for terminal input, and records a terminal that went away.
+    pub fn wait_input(timeout: Duration) {
+        let mut input = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one initialized pollfd; the call consumes no input.
+        let result = unsafe { libc::poll(&mut input, 1, timeout.as_millis() as libc::c_int) };
+        if result < 0 {
+            terminal_error(&std::io::Error::last_os_error());
+        } else if input.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+            terminal_error(&std::io::ErrorKind::UnexpectedEof.into());
+        } else if input.revents & libc::POLLNVAL != 0 {
+            // macOS answers so for a /dev/tty that works.
+            std::thread::sleep(timeout);
+        }
+    }
+
     pub fn has_controlling_tty() -> bool {
         // SAFETY: tcgetpgrp only queries this descriptor.
         unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) >= 0 }

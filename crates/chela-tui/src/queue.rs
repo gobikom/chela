@@ -1,7 +1,7 @@
 //! Shows chela's input queue when `process_start.input_events` is true.
 //! Plain receipts pair by write order; framed receipts name the frame number.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
@@ -118,6 +118,8 @@ pub struct InputQueue {
     framed_waiting: Option<usize>,
     /// Framed lines that `closed` listed as not run.
     listed: BTreeMap<u64, String>,
+    /// Steers that `closed` listed as not confirmed sent (quit), by `input_seq`.
+    listed_steers: BTreeSet<u64>,
     /// Written to chela, not yet answered by `input_received`, oldest first.
     sent: VecDeque<Sent>,
     /// BUX-3 #1351: lines echoed the old way while no `process_start` has come; listed
@@ -291,7 +293,8 @@ impl InputQueue {
                 if let Some(line) = self.frames.remove(&seq) {
                     self.taken.take_if(|(n, ..)| *n == seq);
                     self.no_longer_waits(line.state);
-                    if not_delivered || !line.echoed {
+                    // A steer's rejection is the notice rows already written by `events`.
+                    if !line.steer && (not_delivered || !line.echoed) {
                         rows.push(not_run(
                             if not_delivered {
                                 "not_delivered"
@@ -596,15 +599,17 @@ impl InputQueue {
         };
         let mut steers = Vec::new();
         if reason == "quit" {
-            steers.extend(
-                self.steers
-                    .drain(..)
-                    .filter(|(_, _, _, settled)| !settled)
-                    .map(|(_, text, _, _)| steer_row(&text)),
-            );
+            for (seq, text, _, settled) in self.steers.drain(..) {
+                if !settled {
+                    self.listed_steers.insert(seq);
+                    steers.push(steer_row(&text));
+                }
+            }
         }
-        self.frames.retain(|_, line| {
+        let listed_steers = &mut self.listed_steers;
+        self.frames.retain(|seq, line| {
             if reason == "quit" && line.state == FrameState::Steering {
+                listed_steers.insert(*seq);
                 steers.push(steer_row(&steer_text(&line.text)));
             }
             matches!(
@@ -642,6 +647,11 @@ impl InputQueue {
     /// Whether `closed` listed a line that chela can still say it took.
     pub fn may_be_taken(&self) -> bool {
         !self.listed.is_empty()
+    }
+
+    /// Whether `closed` already reported this steer as not confirmed sent.
+    pub fn steer_listed(&self, seq: u64) -> bool {
+        self.listed_steers.contains(&seq)
     }
 
     /// The text of a line listed as not run that chela took all the same, before it ended.

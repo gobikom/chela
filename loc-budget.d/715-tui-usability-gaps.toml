@@ -1,0 +1,7 @@
+# Refs chela#715: multi-file read_files names after ctrl+o, terminal hang-up wait, proactive
+# stderr replies as notice rows without the approval channel, one report for a dropped steer,
+# and least-important-first strip parts below 80 columns.
+# Measured production LOC with scripts/loc-count.py, tests excluded: chela-tui 10065 before,
+# 10240 after, delta 175.
+[budgets]
+chela-tui = 175

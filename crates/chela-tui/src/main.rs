@@ -29,7 +29,9 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ratatui::backend::{Backend, ClearType, CrosstermBackend};
@@ -280,6 +282,8 @@ fn locale_is_not_utf8() -> bool {
 enum Msg {
     Line(String),
     Note(String),
+    /// A line chela wrote to its stderr log (the plain chat prints command replies there).
+    Stderr(String),
     /// chela's stdout ended (exit, crash or read error): the session is over.
     Closed(String),
     ApprovalRefused(String),
@@ -401,6 +405,45 @@ fn open_stderr_log() -> std::io::Result<(File, PathBuf)> {
 
 type Spawned = (Child, ChildStdin, PathBuf);
 
+/// Stops the stderr tail when the stdout reader ends (or on an early return).
+struct TailStop(Arc<AtomicBool>);
+
+impl Drop for TailStop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Reads new lines of chela's stderr log as they arrive, each one once. Only the
+/// plain chat writes replies there; the framed chat sends `command_reply` events.
+fn tail_stderr(path: PathBuf, tx: Sender<Msg>, stop: Arc<AtomicBool>) {
+    use std::io::{Read, Seek, SeekFrom};
+    let (mut offset, mut partial) = (0u64, Vec::new());
+    while !stop.load(Ordering::Relaxed) {
+        if let Ok(mut file) = File::open(&path) {
+            if file.seek(SeekFrom::Start(offset)).is_ok() {
+                let mut bytes = Vec::new();
+                if file.read_to_end(&mut bytes).is_ok() {
+                    offset += bytes.len() as u64;
+                    partial.extend_from_slice(&bytes);
+                    while let Some(at) = partial.iter().position(|&b| b == b'\n') {
+                        let mut line: Vec<u8> = partial.drain(..=at).collect();
+                        line.pop();
+                        if line.last() == Some(&b'\r') {
+                            line.pop();
+                        }
+                        let text = String::from_utf8_lossy(&line).into_owned();
+                        if !text.trim().is_empty() && tx.send(Msg::Stderr(text)).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Starts the replay, or chela; with a `wire` (chela#471) its first stdin line is the session key.
 fn spawn_source(
     mode: &Mode,
@@ -457,7 +500,14 @@ fn spawn_source(
             let shown = log.display().to_string();
             let (wired, read_log) = (wire.is_some(), log.clone());
             let (bin, mut check_sandbox) = (bin.to_owned(), check_sandbox);
+            let stop = Arc::new(AtomicBool::new(false));
+            if !wired {
+                let (tail_tx, tail_log, stop) = (tx.clone(), log.clone(), stop.clone());
+                std::thread::spawn(move || tail_stderr(tail_log, tail_tx, stop));
+            }
+            let stdout_stop = stop.clone();
             std::thread::spawn(move || {
+                let _stop = TailStop(stdout_stop);
                 let mut reader = BufReader::new(stdout);
                 let mut buf = Vec::new();
                 let mut early = Vec::new();
@@ -1149,9 +1199,11 @@ const BATCH_WAIT: Duration = Duration::from_millis(1500);
 /// output ends.
 /// The terminal is restored by now.
 fn last_notices(rx: &Receiver<Msg>, app: &mut App, wait: Duration, ended: bool) {
-    let live = &mut app.live;
     let end = Instant::now() + wait;
-    while (!live.batches.is_empty() || ended && app.queue.may_be_taken()) && Instant::now() < end {
+    while (!app.live.batches.is_empty()
+        || ended && (app.queue.may_be_taken() || !app.live.steers.is_empty()))
+        && Instant::now() < end
+    {
         let left = end.saturating_duration_since(Instant::now());
         let line = match rx.recv_timeout(left) {
             Ok(Msg::Line(line)) => line,
@@ -1163,17 +1215,35 @@ fn last_notices(rx: &Receiver<Msg>, app: &mut App, wait: Duration, ended: bool) 
             let lines = event["lines"].as_array().into_iter().flatten();
             for line in lines.filter_map(|l| l.as_str()) {
                 batch_row(line);
-                live.batch_line(line);
+                app.live.batch_line(line);
             }
         } else if event["type"] == "process_end" {
-            // It answered every command it ran.
-            live.batches.retain(|batch| batch != events::ASKED);
+            // It answered every command it ran, and no steer ack follows.
+            app.live.batches.retain(|batch| batch != events::ASKED);
+            app.live.steers.clear();
         } else if let Some(text) = app.queue.taken_late(&event) {
             batch_row(&format!(
                 "chela took this line as it ended, so it may have run: {text}"
             ));
+        } else if let Some(row) = late_steer_ack(app, &event) {
+            batch_row(&row);
         }
     }
+}
+
+/// An `input_ack` that drops a steer after the quit: one row unless `closed` already
+/// reported that steer as not confirmed sent.
+fn late_steer_ack(app: &mut App, event: &serde_json::Value) -> Option<String> {
+    if event["type"] != "input_ack" || event["status"] != "rejected" {
+        return None;
+    }
+    let id = event["input_id"].as_str()?;
+    let at = app.live.steers.iter().position(|(_, open, _)| open == id)?;
+    let (seq, _, text) = app.live.steers.remove(at)?;
+    if app.queue.steer_listed(seq) {
+        return None;
+    }
+    Some(events::steer_dropped(event, &text))
 }
 
 fn batch_row(line: &str) {
@@ -1198,6 +1268,18 @@ fn apply_msg(app: &mut App, msg: Msg, width: u16) {
     match msg {
         Msg::Line(l) => on_line(app, &l, width),
         Msg::Note(n) => app.push_row(vec![Span::styled(n, events::notice_style(events::dim()))]),
+        Msg::Stderr(line) => {
+            // With the approval channel the replies arrive as `command_reply` events. Other
+            // stderr text stays in the log.
+            let text = line.strip_prefix("chela: ").unwrap_or(&line);
+            let reply = ["[proactive] ", "[proposals] "];
+            if app.wire.is_none() && reply.iter().any(|tag| text.starts_with(tag)) {
+                let line = scrub::scrub(&events::sanitize(line));
+                if !line.trim().is_empty() {
+                    app.push_row(queue::note(line));
+                }
+            }
+        }
         Msg::ApprovalRefused(why) if !app.quit => app.unwire = Some(why),
         Msg::ApprovalRefused(why) => on_closed(app, why),
         Msg::Closed(n) => on_closed(app, n),
@@ -1612,7 +1694,7 @@ fn event_loop(
             draw_frame(terminal, app)?;
             after_frame(terminal, app)?;
         }
-        let ready = event_input(event::poll(Duration::from_millis(15)));
+        let ready = event_input(input_ready(Duration::from_millis(15)));
         if signals::pending().is_some() {
             quit(app);
         } else if signals::take_suspend() {
@@ -1620,7 +1702,7 @@ fn event_loop(
             continue;
         } else if ready?.unwrap_or(false) {
             let more = || {
-                let ready = event_input(event::poll(MORE_WAIT));
+                let ready = event_input(input_ready(MORE_WAIT));
                 signals::pending().is_some() || ready.ok().flatten().unwrap_or(true)
             };
             let out = stdin.as_deref_mut().map(|w| w as &mut dyn Write);
@@ -1644,6 +1726,29 @@ fn event_loop(
     Err(std::io::Error::other(
         "terminal resized before transcript could be drawn",
     ))
+}
+
+/// Waits for terminal input like crossterm's poll, but detects a terminal that went away
+/// first: crossterm treats a hung-up tty as readable and spins on its empty reads.
+#[cfg(unix)]
+fn input_ready(timeout: Duration) -> std::io::Result<bool> {
+    // First without a wait: crossterm may already hold events it read earlier (a paste), and
+    // the terminal shows nothing for those.
+    for wait in [Duration::ZERO, timeout] {
+        signals::wait_input(wait);
+        if signals::pending().is_some() {
+            return Ok(false);
+        }
+        if event::poll(Duration::ZERO)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(not(unix))]
+fn input_ready(timeout: Duration) -> std::io::Result<bool> {
+    event::poll(timeout)
 }
 
 fn read_event<B: Backend<Error = std::io::Error>>(
@@ -3143,38 +3248,64 @@ fn draw(f: &mut Frame, app: &mut App) {
         )],
     };
     // #454: running sub-agents; #472: an allow-all session says so for its whole life.
-    match app.live.agents.len() {
-        0 => {}
-        n => strip_line.push(Span::styled(
-            format!(" · {n} agent{}", if n == 1 { "" } else { "s" }),
-            dim,
-        )),
-    }
+    let status_width: usize = strip_line.iter().map(|span| cells(&span.content)).sum();
+    let agents = match app.live.agents.len() {
+        0 => String::new(),
+        n => format!(" · {n} agent{}", if n == 1 { "" } else { "s" }),
+    };
     // The resolved policy `process_start` reports, else (no policy field yet) what the arguments said.
-    if app.live.policy_allow_all.unwrap_or(app.allow_all) {
-        strip_line.push(Span::styled(" · policy allow-all", events::fg(Color::Red)));
-    }
+    let allow_all = app.live.policy_allow_all.unwrap_or(app.allow_all);
     // Count buffered channel lines as well as plain lines sent before process_start.
     let n = app.queue.unanswered() + app.startup_lines.iter().flatten().count();
     let waiting = (!app.live.started && n > 0).then(|| {
         let (sand, dots) = (events::glyph("⧗", "~"), events::glyph("…", "..."));
         format!("{sand} waiting for chela to start{dots} ({n})")
     });
-    if let Some(queued) = waiting.or_else(|| app.queue.strip_text()) {
-        strip_line.push(Span::styled(
-            format!("   {queued}"),
-            Style::new().fg(Color::Yellow),
-        ));
-    }
     let width = usize::from(strip.width);
-    let priority_width: usize = strip_line.iter().map(|span| cells(&span.content)).sum();
-    let turn = format!("   turn {}", app.live.turn);
+    let mut queued = waiting
+        .or_else(|| app.queue.strip_text())
+        .map_or(String::new(), |queued| format!("   {queued}"));
+    let preview = queued.split_off(queued.find(": ").unwrap_or(queued.len()));
+    let mark = if allow_all {
+        " · policy allow-all"
+    } else {
+        ""
+    };
+    let yellow = Style::new().fg(Color::Yellow);
+    let mut parts = [
+        (agents, dim),
+        (mark.to_string(), events::fg(Color::Red)),
+        (queued, yellow),
+        (preview, yellow),
+        (format!("   turn {}", app.live.turn), dim),
+    ];
     let cost = format!(" · {}", app.live.session_cost());
-    let mut figures_width = priority_width + cells(&turn);
-    strip_line.push(Span::styled(turn, dim));
-    // Reserve the whole cost before giving any space to the command.
-    if figures_width + cells(&cost) <= width {
+    let mut figures_width: usize =
+        status_width + parts.iter().map(|(text, _)| cells(text)).sum::<usize>();
+    let cost_shown = figures_width + cells(&cost) <= width;
+    if cost_shown {
         figures_width += cells(&cost);
+    }
+    if width < 80 && app.live.tool.is_some() && !app.live.tool_summary.is_empty() {
+        // Least important first, until the command has room: the queued preview, the turn, the
+        // agents, the queue count. The allow-all mark always stays. When even that makes no
+        // room, nothing is dropped.
+        let (all, whole) = (parts.clone(), figures_width);
+        let has_room = |used: usize| width.saturating_sub(used + 3) >= 7;
+        for at in [3, 4, 0, 2] {
+            if !has_room(figures_width) {
+                figures_width -= cells(&parts[at].0);
+                parts[at].0.clear();
+            }
+        }
+        if !has_room(figures_width) {
+            (parts, figures_width) = (all, whole);
+        }
+    }
+    let shown = parts.into_iter().filter(|(text, _)| !text.is_empty());
+    strip_line.extend(shown.map(|(text, style)| Span::styled(text, style)));
+    // Reserve the whole cost before giving any space to the command.
+    if cost_shown {
         strip_line.push(Span::styled(cost, dim));
     }
     strip_line.push(Span::styled(format!(" · events {}", app.live.events), dim));
@@ -6704,6 +6835,38 @@ mod queue_tests {
         );
     }
 
+    /// Every file of a multi-file `read_files` call is named on its own row when opened.
+    #[test]
+    fn multi_file_read_files_expansion_names_every_file() {
+        let _g = events::display_test_lock();
+        for grouped in [true, false] {
+            let mut app = new_app(true);
+            app.live.grouped_tools = grouped;
+            let files = ["src/a.rs", "src/b.rs", "src/c.rs"];
+            tool_call(
+                &mut app,
+                "r",
+                "read_files",
+                serde_json::json!({"files": files.map(|path| serde_json::json!({"path": path}))}),
+            );
+            let results = files.map(|path| serde_json::json!({"path": path, "content": "x"}));
+            tool_output(
+                &mut app,
+                "r",
+                &serde_json::json!({"results": results}).to_string(),
+                false,
+            );
+            let rows = open_output(&mut app);
+            for path in files {
+                assert_eq!(
+                    rows.iter().filter(|row| row.trim_start() == path).count(),
+                    1,
+                    "grouped={grouped}: {rows:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn quiet_tool_rows_keep_failed_shell_calls_and_results_between_groups() {
         let _g = events::display_test_lock();
@@ -7283,6 +7446,44 @@ mod queue_tests {
         }
     }
 
+    /// At 40 columns with a queued line the running tool's command keeps room: the
+    /// queued preview and the least important parts go first, but 80 columns do not change.
+    #[test]
+    fn narrow_strip_with_a_queued_line_keeps_the_command() {
+        let _g = events::display_test_lock();
+        let mut app = new_app(true);
+        app.queue.sent("queued line");
+        on_line(
+            &mut app,
+            r#"{"type":"input_received","input_seq":1,"disposition":"queue","waiting":1}"#,
+            80,
+        );
+        tool_call(
+            &mut app,
+            "s",
+            "bash",
+            serde_json::json!({"command":"echo the command"}),
+        );
+        let row = approval_card_tests::row_containing(&mut app, 40, "bash");
+        assert!(row.contains("echo"), "{row}");
+        assert!(row.contains("queued (1)"), "{row}");
+        // The allow-all mark never gives way, and without a command nothing does.
+        app.allow_all = true;
+        for width in 30..80 {
+            let row = approval_card_tests::row_containing(&mut app, width, "bash");
+            assert!(row.contains("policy allow-all"), "{width}: {row}");
+        }
+        app.allow_all = false;
+        let tool = app.live.tool.take();
+        let row = approval_card_tests::row_containing(&mut app, 40, "queued");
+        assert!(row.contains("queued (1): queued"), "{row}");
+        app.live.tool = tool;
+        // 80 columns keep the whole queued preview and the command.
+        let wide = approval_card_tests::row_containing(&mut app, 80, "bash");
+        assert!(wide.contains("queued line"), "{wide}");
+        assert!(wide.contains("echo"), "{wide}");
+    }
+
     #[test]
     fn quiet_tool_rows_expansion_has_row_and_byte_bounds_and_yields_to_later_diff() {
         let _g = events::display_test_lock();
@@ -7368,9 +7569,11 @@ mod queue_tests {
             "{wide}"
         );
         let narrow = approval_card_tests::row_containing(&mut app, 58, "policy allow-all");
-        assert!(!narrow.contains("echo"));
-        let queue = app.queue.strip_text().unwrap();
-        assert!(narrow.contains(&queue), "{narrow}");
+        // At a narrow width the preview gives way to the command; the count stays.
+        assert!(narrow.contains("echo"), "{narrow}");
+        assert!(narrow.contains("queued (1)"), "{narrow}");
+        assert!(!narrow.contains("queued prompt"), "{narrow}");
+        assert!(!narrow.contains(&token), "{narrow}");
         tool_output(
             &mut app,
             "s",
@@ -16988,7 +17191,13 @@ mod wire_tests {
         assert!(app.live.busy);
         feed(&mut app, rejected("t1", "not_delivered"));
         assert!(!app.live.busy);
-        assert_eq!(text(&app).matches("not run (not_delivered)").count(), 1);
+        let rows = text(&app);
+        assert_eq!(
+            rows.matches("steer dropped (not_delivered").count(),
+            1,
+            "{rows}"
+        );
+        assert_eq!(rows.matches("not run (not_delivered)").count(), 0, "{rows}");
     }
 
     /// #609: an approval card in a wake turn works as in any turn.
@@ -17068,6 +17277,68 @@ mod wire_tests {
         }
     }
 
+    /// A steer chela drops at the quit is reported once, not twice and not never.
+    #[test]
+    fn a_dropped_steer_at_quit_is_reported_once() {
+        let _g = events::display_test_lock();
+        let accepted = |line: &str| {
+            let (mut app, mut out) = starting();
+            queue_start(&mut app);
+            feed(&mut app, json!({"type": "turn_start"}));
+            type_line(&mut app, line, &mut out);
+            feed(
+                &mut app,
+                json!({"type": "input_received", "input_seq": 1,
+                "disposition": "steer", "waiting": 0}),
+            );
+            (app, out)
+        };
+        // Read before the quit drain: one notice, no second not-run row.
+        let (mut app, _) = accepted("/steer go left");
+        feed(&mut app, rejected("t1", "not_delivered"));
+        let rows = text(&app);
+        assert_eq!(
+            rows.matches("steer dropped (not_delivered").count(),
+            1,
+            "{rows}"
+        );
+        assert_eq!(rows.matches("not run (not_delivered)").count(), 0, "{rows}");
+
+        // Quit while the steer waits unconfirmed: the quit row is the one report.
+        let (mut app, mut out) = accepted("/steer keep");
+        type_line(&mut app, "/exit", &mut out);
+        let (_tx, rx) = mpsc::channel();
+        exit_drain(&mut app, &rx, 200);
+        let rows = text(&app);
+        assert_eq!(
+            rows.matches("steer not confirmed sent (quit): keep")
+                .count(),
+            1,
+            "{rows}"
+        );
+        let ack = rejected("t1", "not_delivered");
+        assert_eq!(late_steer_ack(&mut app, &ack), None);
+        assert_eq!(rows.matches("steer dropped").count(), 0, "{rows}");
+
+        // A steer settled after its turn: not listed at quit, then dropped after it.
+        let (mut app, mut out) = accepted("/steer use rg");
+        feed(&mut app, json!({"type": "turn_end"}));
+        type_line(&mut app, "/exit", &mut out);
+        let (_tx, rx) = mpsc::channel();
+        exit_drain(&mut app, &rx, 200);
+        let rows = text(&app);
+        assert!(
+            !rows.contains("not run") && !rows.contains("steer not confirmed"),
+            "{rows}"
+        );
+        let ack = rejected("t1", "not_delivered");
+        assert_eq!(
+            late_steer_ack(&mut app, &ack).as_deref(),
+            Some("steer dropped (not_delivered; a turn that read it may have acted on it): use rg")
+        );
+        assert_eq!(late_steer_ack(&mut app, &ack), None, "only once");
+    }
+
     #[test]
     fn work_queue_receipts_do_not_echo_a_framed_line_again() {
         let (mut app, mut out) = starting();
@@ -17082,13 +17353,13 @@ mod wire_tests {
         type_line(&mut app, "/steer go left", &mut out);
         assert_eq!(text(&app).matches("❯ /steer go left").count(), 1);
         feed(&mut app, rejected("t2", "not_delivered"));
-        assert!(text(&app).contains("steer dropped (not_delivered"));
+        let rows = text(&app);
         assert_eq!(
-            text(&app)
-                .matches("not run (not_delivered): /steer go left")
-                .count(),
-            1
+            rows.matches("steer dropped (not_delivered").count(),
+            1,
+            "{rows}"
         );
+        assert_eq!(rows.matches("not run (not_delivered)").count(), 0, "{rows}");
     }
 
     #[test]
@@ -17592,10 +17863,10 @@ mod wire_tests {
             on_closed(&mut app, "child gone".into());
             let rows = text(&app);
             assert_eq!(
-                rows.matches("not run (not_delivered): /steer leftover")
-                    .count(),
+                rows.matches("steer dropped (not_delivered").count(),
                 if skipped { 2 } else { 0 }
             );
+            assert!(!rows.contains("not run (not_delivered)"), "{rows}");
             assert!(!rows.contains("not run (chela exited)"));
         }
     }
@@ -18459,5 +18730,70 @@ exit 2
         assert_eq!(plain::wants_answers(&later), None);
         assert!(parse_args(args(&["--answer-approvals", "--replay", "f"])).is_err());
         assert!(HELP.contains("--answer-approvals") && HELP.contains("--no-answer-approvals"));
+    }
+
+    /// Lines chela writes to stderr (a /proactive reply in the plain chat) are notice
+    /// rows without the channel; with the channel its `command_reply` event is the only row.
+    #[test]
+    fn stderr_replies_are_notice_rows_without_the_channel_only() {
+        let _g = events::display_test_lock();
+        let secret = format!("ghp_{}", "F".repeat(36));
+        let line = format!("[proactive] status {secret}\t\u{1b}[31mred");
+        let (mut plain, _) = starting();
+        plain.wire = None;
+        apply_msg(&mut plain, Msg::Stderr(line.clone()), 200);
+        let rows = text(&plain);
+        assert_eq!(rows.matches("[proactive] status").count(), 1, "{rows}");
+        assert!(
+            rows.contains("  ↳ [proactive] status [REDACTED:github-token] [31mred"),
+            "{rows}"
+        );
+        assert!(!rows.contains(&secret), "{rows}");
+        apply_msg(
+            &mut plain,
+            Msg::Stderr("chela: [proposals] #1 open".into()),
+            200,
+        );
+        apply_msg(&mut plain, Msg::Stderr("chela: a warning".into()), 200);
+        let rows = text(&plain);
+        assert!(rows.contains("[proposals] #1 open"), "{rows}");
+        assert!(!rows.contains("a warning"), "{rows}");
+        let (mut framed, _) = wired();
+        apply_msg(&mut framed, Msg::Stderr(line), 200);
+        assert!(text(&framed).is_empty(), "{}", text(&framed));
+    }
+
+    /// The stderr tail emits each complete line once, even when a line is still being written.
+    #[test]
+    fn stderr_tail_reads_each_line_once() {
+        let path = std::env::temp_dir().join(format!("chela-tui-tail-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, "first\nhalf").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let tailer = {
+            let (path, stop) = (path.clone(), stop.clone());
+            std::thread::spawn(move || tail_stderr(path, tx, stop))
+        };
+        let mut got = Vec::new();
+        let end = Instant::now() + Duration::from_secs(2);
+        let mut appended = false;
+        while got.len() < 2 && Instant::now() < end {
+            if let Ok(Msg::Stderr(line)) = rx.recv_timeout(Duration::from_millis(50)) {
+                got.push(line);
+            }
+            if !appended && !got.is_empty() {
+                let mut file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .unwrap();
+                writeln!(file, " second").unwrap();
+                appended = true;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        tailer.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(got, ["first", "half second"]);
     }
 }
