@@ -543,6 +543,10 @@ resume(session_id) -> session                           # reattach from SQLite s
   3. `chela`: `$CHELA_HOME/instructions.md`.
   4. `folder`: folder instruction files, from ancestors down to the cwd.
 
+  Each instruction file is limited to 64,000 characters, and all instruction files
+  together to 80,000 characters. A file that is cut or dropped by either limit is
+  reported on stderr.
+
   The Codex and chela global files must be regular files, not symlinks. Unreadable or
   invalid UTF-8 files in these two layers are skipped with a one-line stderr warning.
   The existing size limits apply: Claude and folder files get their legacy share of the
