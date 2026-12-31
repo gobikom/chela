@@ -1046,3 +1046,37 @@ fn confined_tmux_grant_permits_unconfined_host_exec() {
 mod exec_support {
     include!("../../../test-support/write_executable.rs");
 }
+
+/// chela#601: the sandboxed path masks a registered value before the result is cut, like
+/// the unconfined one, wherever the cut falls in it.
+#[test]
+#[cfg(unix)]
+fn confined_bash_masks_a_registered_value_before_the_cut() {
+    use chela_context::{redactor::SecretRedactor, ToolOutputBudgets};
+    use chela_kernel::{config::SandboxPreset, ToolExecutor};
+    use chela_tools::ChelaToolExecutor;
+
+    const VALUE: &str = "Qa7SyNtHeTiCbLuEcEdAr9817";
+    let _guard = lock();
+    let ws = scratch("mask-ws");
+    let _cleanup = Cleanup(vec![ws.clone()]);
+    std::env::set_current_dir(&ws).expect("cwd");
+    if confined("echo control-ran", serde_json::json!({})).is_none() {
+        return;
+    }
+    let values: std::collections::HashMap<String, String> =
+        [("PROBE_KEY".to_string(), VALUE.to_string())].into();
+    let input = serde_json::json!({ "command": format!("printf '%s' '{}'", VALUE.repeat(40)) });
+    for budget in [230, 237, 244, 251] {
+        let out = ChelaToolExecutor::new()
+            .with_sandbox_preset(Some(SandboxPreset::WorkspaceWrite))
+            .with_redactor(SecretRedactor::new(&values))
+            .with_budgets(ToolOutputBudgets::default().with_budget("bash", budget))
+            .execute("bash", &input.to_string())
+            .expect("bash");
+        assert!(out.contains("[REDACTED:PROBE_KEY]"), "{budget}: {out}");
+        for i in 0..VALUE.len() - 4 {
+            assert!(!out.contains(&VALUE[i..i + 5]), "{budget}: {out}");
+        }
+    }
+}

@@ -859,7 +859,7 @@ pub(crate) fn execute_tool(
             from_value::<ReadFileInput>(input).and_then(|i| run_read_file(i, max_chars, &ctx()?))
         }
         "read_files" => from_value::<read_files::ReadFilesInput>(input)
-            .and_then(|i| read_files::run_read_files(i, &ctx()?, background))
+            .and_then(|i| read_files::run_read_files(i, &ctx()?, redactor, background))
             .map(|text| {
                 (
                     truncate_output(text, max_chars),
@@ -3313,10 +3313,11 @@ impl ToolExecutor for ChelaToolExecutor {
             let ctx =
                 confinement_or_workspace(self.confinement.as_ref()).map_err(ToolError::new)?;
             let background = self.subagents.as_ref().map(|c| c.background.as_ref());
-            let result =
-                read_files::run_read_files(parsed, &ctx, background).map_err(ToolError::new)?;
+            let redactor = self.redactor.as_ref();
+            let result = read_files::run_read_files(parsed, &ctx, redactor, background)
+                .map_err(ToolError::new)?;
             let max_chars = self.budgets.for_tool(tool_name);
-            let rendered = redact_and_truncate(self.redactor.as_ref(), result, max_chars);
+            let rendered = redact_and_truncate(redactor, result, max_chars);
             self.cache
                 .remember(tool_name, &input_value, rendered.text.len(), witness);
             return Ok(rendered.text);
@@ -3341,11 +3342,12 @@ impl ToolExecutor for ChelaToolExecutor {
 
         let background = self.subagents.as_ref().map(|c| c.background.as_ref());
         let outcome = if tool_name == "bash" && self.sandbox_preset.is_some() {
+            let max_chars = self.budgets.tightened(self.context_pct).for_tool(tool_name);
             from_value::<BashCommandInput>(&value)
                 .and_then(|i| {
                     run_bash(
                         i,
-                        self.budgets.tightened(self.context_pct).for_tool(tool_name),
+                        max_chars,
                         self.sandbox_preset,
                         &self.sandbox_gh,
                         &self.sandbox_tmux,
@@ -3353,6 +3355,7 @@ impl ToolExecutor for ChelaToolExecutor {
                         self.git_author.as_ref(),
                     )
                 })
+                .map(|rendered| redact_rendered(self.redactor.as_ref(), rendered, max_chars))
                 .map(not_file_scoped)
         } else if let Some(result) = self.try_content_tool(tool_name, &value) {
             result
@@ -17686,6 +17689,39 @@ mod mask_before_cut_tests {
         );
         assert_eq!(windows(value, &out), 0, "{out}");
         markers_whole(&out);
+    }
+
+    /// `read_files` cuts a file to its own total cap before the result budget: a value
+    /// across that cut is masked at every offset, and ordinary text is cut as before.
+    #[test]
+    fn read_files_masks_a_value_across_its_own_cut() {
+        const CAP: usize = 24_000;
+        let dir = std::env::temp_dir().join(format!("chela-601-rf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("long.txt");
+        let ctx = ConfinementContext::with_trusted(vec![dir.clone()]).expect("ctx");
+        let secret = SECRETS[0].1;
+        let read = |text: &str, r: Option<&SecretRedactor>| -> Value {
+            std::fs::write(&path, text).expect("write");
+            let input = serde_json::from_value(json!({ "files": [{ "path": path }] }));
+            let out = read_files::run_read_files(input.expect("input"), &ctx, r, None);
+            let out: Value = serde_json::from_str(&out.expect("read")).expect("json");
+            out["results"][0].clone()
+        };
+        let r = redactor();
+        for offset in 0..=secret.len() {
+            let start = CAP - offset;
+            let text = format!("{}{secret}{}", "x".repeat(start), "y".repeat(100));
+            let got = read(&text, Some(&r));
+            let content = got["content"].as_str().expect("content");
+            assert_eq!(windows(secret, content), 0, "offset {offset}");
+            assert_eq!(got["truncated"], true, "offset {offset}");
+            assert!(content.len() <= CAP, "offset {offset}: {}", content.len());
+            markers_whole(content);
+        }
+        let plain = "é ".repeat(CAP);
+        assert_eq!(read(&plain, Some(&r)), read(&plain, None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Seeded old-vs-new comparison over 20,000 texts: ordinary texts byte-identical,
