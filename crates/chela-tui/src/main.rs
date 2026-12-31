@@ -615,6 +615,7 @@ struct App {
     emoji_len: Option<usize>, // draft length while it holds U+FE0F, as of the last frame
     screen_size: Size,
     transcript: VecDeque<Line<'static>>,
+    visible_transcript: usize,
     frame_cursor: Position,
     frame_prefix: Option<Vec<u16>>,
     cancelled_quit: bool, // quit by a second ctrl+c while a turn ran
@@ -754,6 +755,7 @@ fn start_app(mode: &Mode, work: ledger::Reads) -> App {
         emoji_len: None,
         screen_size: Size::ZERO,
         transcript: VecDeque::new(),
+        visible_transcript: 0,
         frame_cursor: Position::ORIGIN,
         frame_prefix: None,
         cancelled_quit: false,
@@ -854,7 +856,7 @@ fn unwire(app: &mut App, mode: &Mode, why: &str) {
         (old.pending, old.input, old.width, old.startup_lines);
     app.history = old.history;
     app.screen_size = old.screen_size;
-    app.transcript = old.transcript;
+    (app.transcript, app.visible_transcript) = (old.transcript, old.visible_transcript);
     app.frame_cursor = old.frame_cursor;
     app.frame_prefix = old.frame_prefix;
     app.pending.push(unwired_row(why));
@@ -1192,15 +1194,15 @@ fn resize_terminal<B: FreshBackend>(
 ) -> Result<u16, B::Error> {
     let mut size = terminal.size()?;
     for _ in 0..3 {
-        if (!changed && size == app.screen_size) || size.width == 0 || size.height == 0 {
+        if (!changed && size == app.screen_size) || size.width < 2 || size.height == 0 {
             break;
         }
         let old = terminal.get_frame().area();
         let height = size.height.min(VIEWPORT_ROWS);
         let top = size.height - height;
-        // A clipping terminal may still show shell rows even if wrapping alone fills the screen.
+        // Cached rows that have left the screen do not prove ownership.
         let mut keep = old.y.max(top);
-        let covered = size.width >= 2 && keep > 0 && app.transcript.len() >= usize::from(keep);
+        let covered = keep > 0 && app.visible_transcript >= usize::from(keep);
         let cursor = if covered || app.frame_cursor.y == u16::MAX {
             // An interrupted write can leave the cursor on the transcript, not the frame.
             None
@@ -1217,6 +1219,7 @@ fn resize_terminal<B: FreshBackend>(
             app.transcript
                 .range(offset..)
                 .flat_map(|row| wrap_painted(&row.spans, size.width))
+                .flat_map(|row| events::fence_row(row, size.width, wrap_painted))
                 .collect()
         } else {
             Vec::new()
@@ -1230,6 +1233,7 @@ fn resize_terminal<B: FreshBackend>(
                 resize_area(terminal, app, size, cursor)?
             };
             relocate(terminal, area)?;
+            app.visible_transcript = if covered { usize::from(top) } else { 0 };
             app.frame_prefix = None;
             app.frame_cursor = Position::ORIGIN;
             app.screen_size = size;
@@ -1382,6 +1386,18 @@ fn resized_top(
     top.unwrap_or(cursor.y)
 }
 
+fn sample_resize(app: &mut App, sample: &mut (Size, Instant, bool), size: Size) {
+    if sample.0 != size {
+        *sample = (size, Instant::now(), true);
+        app.card_fits = false;
+        app.card_shown = None;
+        app.refusal = None;
+        if let Some(confirm) = app.panel.as_mut().and_then(|panel| panel.confirm.as_mut()) {
+            confirm.2 = None;
+        }
+    }
+}
+
 fn event_loop(
     terminal: &mut DefaultTerminal,
     app: &mut App,
@@ -1400,9 +1416,7 @@ fn event_loop(
         // Let input polling run between size samples; back-to-back ioctls can
         // agree in the middle of a burst.
         let size = terminal.size()?;
-        if resize_sample.0 != size {
-            resize_sample = (size, Instant::now(), true);
-        }
+        sample_resize(app, &mut resize_sample, size);
         let width = if app.screen_size == Size::ZERO
             || (resize_sample.2 && resize_sample.1.elapsed() >= Duration::from_millis(65))
         {
@@ -1436,6 +1450,7 @@ fn event_loop(
         if signals::pending().is_some() {
             quit(app);
         } else if ready?.unwrap_or(false) {
+            sample_resize(app, &mut resize_sample, terminal.size()?);
             let key = event_input(event::read())?;
             if let Some(key) = key.filter(|_| signals::pending().is_none()) {
                 let more = || {
@@ -1447,7 +1462,7 @@ fn event_loop(
             }
         }
     }
-    if finish(terminal, app, rx)? {
+    if finish(terminal, app, rx, resize_sample.2)? {
         return Ok(());
     }
     // The terminal is restored before the error path prints these rows.
@@ -1521,8 +1536,9 @@ fn finish<B: FreshBackend>(
     terminal: &mut Terminal<B>,
     app: &mut App,
     rx: &Receiver<Msg>,
+    changed: bool,
 ) -> Result<bool, B::Error> {
-    let width = resize_terminal(terminal, app, false)?;
+    let width = resize_terminal(terminal, app, changed)?;
     exit_drain(app, rx, width);
     for _ in 0..3 {
         if !placed(terminal, app)? {
@@ -1547,7 +1563,8 @@ fn placed<B: Backend>(terminal: &mut Terminal<B>, app: &App) -> Result<bool, B::
 }
 
 fn placement_matches(area: Rect, placed: Size, current: Size) -> bool {
-    area.width == current.width
+    current.width >= 2
+        && area.width == current.width
         && area.bottom() <= current.height
         && !area.is_empty()
         && (placed == Size::ZERO || placed == current)
@@ -1907,7 +1924,7 @@ fn flush<B: FreshBackend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(
     let height = size.height;
     let width = area.width;
     let mut redraw = false;
-    flush_with(app, width, |mut rows| {
+    let count = flush_with(app, width, |mut rows| {
         let down = rows.len().min(usize::from(height - area.bottom())) as u16;
         if down > 0 {
             let screen = terminal.backend_mut();
@@ -1946,6 +1963,9 @@ fn flush<B: FreshBackend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(
         }
         Ok(())
     })?;
+    app.visible_transcript = (app.visible_transcript + count)
+        .min(usize::from(area.y))
+        .min(app.transcript.len());
     if area.y != old_top {
         relocate(terminal, area)?;
     }
@@ -1988,8 +2008,9 @@ fn flush_with<E>(
     app: &mut App,
     width: u16,
     mut draw: impl FnMut(&[Line<'static>]) -> Result<(), E>,
-) -> Result<(), E> {
+) -> Result<usize, E> {
     let rows = transcript_rows(app.pending.iter().cloned(), width);
+    let count = rows.len();
     for chunk in rows.chunks(200) {
         draw(chunk)?;
     }
@@ -1998,7 +2019,7 @@ fn flush_with<E>(
         .extend(rows.into_iter().rev().take(TRANSCRIPT_ROWS).rev());
     let excess = app.transcript.len().saturating_sub(TRANSCRIPT_ROWS);
     app.transcript.drain(..excess);
-    Ok(())
+    Ok(count)
 }
 
 /// T2: a row of opened output (ctrl+o) starts with this empty span. `transcript_rows` wraps such a
@@ -4184,6 +4205,7 @@ mod approval_card_tests {
             emoji_len: None,
             screen_size: Size::ZERO,
             transcript: VecDeque::new(),
+            visible_transcript: 0,
             frame_cursor: Position::ORIGIN,
             frame_prefix: None,
             cancelled_quit: false,
@@ -10549,6 +10571,98 @@ mod panel_tests {
     }
 
     #[test]
+    fn resize_exit_recovers_when_size_returns_before_settling() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        app.pending = vec![vec![Span::raw("transcript with its tail")]];
+        let mut terminal = inline(Probe::new(24, VIEWPORT_ROWS + 1, 1));
+        app.screen_size = terminal.size().unwrap();
+        flush(&mut terminal, &mut app).unwrap();
+        let mut sample = (app.screen_size, Instant::now(), false);
+        sample_resize(&mut app, &mut sample, Size::new(10, VIEWPORT_ROWS + 1));
+        terminal.backend_mut().blank(0..1, 10..24);
+        assert!(finish(&mut terminal, &mut app, &mpsc::channel().1, sample.2).unwrap());
+        assert!(screen_of(&terminal)
+            .join("\n")
+            .contains("transcript with its tail"));
+    }
+
+    #[test]
+    fn resize_fences_a_replayed_continuation() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        let mark = events::closing_mark();
+        let style = Style::new().fg(Color::Red);
+        app.pending = vec![vec![Span::styled(format!("aa{mark}XYZ"), style)]];
+        let mut terminal = inline(Probe::new(24, VIEWPORT_ROWS + 4, 4));
+        app.screen_size = terminal.size().unwrap();
+        for _ in 0..3 {
+            app.push_row(vec![Span::raw("text")]);
+        }
+        flush(&mut terminal, &mut app).unwrap();
+        for row in &mut terminal.backend_mut().grid {
+            row.truncate(2);
+        }
+        resize_terminal(&mut terminal, &mut app, false).unwrap();
+        let screen = terminal.backend();
+        let rows = screen
+            .off
+            .iter()
+            .cloned()
+            .chain(screen.rows())
+            .collect::<Vec<_>>();
+        assert!(
+            rows.iter().any(|row| row == &format!("\\{mark}")),
+            "{rows:?}"
+        );
+        assert!(!rows.iter().any(|row| row.starts_with(mark)), "{rows:?}");
+    }
+
+    #[test]
+    fn resize_shrink_then_grow_keeps_shell_text() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        app.pending.clear();
+        let mut terminal = inline(Probe::new(80, 30, 15));
+        app.screen_size = terminal.size().unwrap();
+        terminal.backend_mut().grid[10][0] = "shell text".into();
+        repaint(&mut terminal, &mut app).unwrap();
+        for row in ["transcript one", "transcript two"] {
+            app.push_row(vec![Span::raw(row)]);
+        }
+        flush(&mut terminal, &mut app).unwrap();
+        let screen = terminal.backend_mut();
+        screen.grid.truncate(11);
+        screen.at.1 = 10;
+        resize_terminal(&mut terminal, &mut app, false).unwrap();
+        repaint(&mut terminal, &mut app).unwrap();
+        assert!(screen_of(&terminal).join("\n").contains("shell text"));
+        terminal.backend_mut().grid.push(vec![" ".into(); 80]);
+        resize_terminal(&mut terminal, &mut app, false).unwrap();
+        assert!(screen_of(&terminal).join("\n").contains("shell text"));
+    }
+
+    #[test]
+    fn resize_width_one_leaves_a_wide_glyph_waiting() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        app.pending = vec![vec![Span::raw("界")]];
+        let mut terminal = inline(Probe::new(1, VIEWPORT_ROWS + 1, 1));
+        app.screen_size = terminal.size().unwrap();
+        flush(&mut terminal, &mut app).unwrap();
+        assert_eq!(app.pending.len(), 1);
+        assert!(app.transcript.is_empty());
+        assert!(!placed(&mut terminal, &app).unwrap());
+        for row in &mut terminal.backend_mut().grid {
+            row.push(" ".into());
+        }
+        resize_terminal(&mut terminal, &mut app, false).unwrap();
+        flush(&mut terminal, &mut app).unwrap();
+        assert!(app.pending.is_empty());
+        assert!(screen_of(&terminal).join("\n").contains('界'));
+    }
+
+    #[test]
     fn display_715_narrowing_keeps_the_transcript() {
         let mut app = app_with(START);
         app.input.set("kept draft");
@@ -10585,7 +10699,7 @@ mod panel_tests {
         assert!(app.quit);
         let (tx, rx) = mpsc::channel();
         tx.send(Msg::Note("last transcript row".into())).unwrap();
-        finish(&mut terminal, &mut app, &rx).unwrap();
+        finish(&mut terminal, &mut app, &rx, false).unwrap();
         let rows = screen_of(&terminal);
         let top = usize::from(terminal.get_frame().area().y);
         let transcript = &rows[..top];
@@ -10722,7 +10836,7 @@ mod panel_tests {
         screen.width_after_query = Some(39);
         let (tx, rx) = mpsc::channel();
         tx.send(Msg::Note("last transcript row".into())).unwrap();
-        finish(&mut terminal, &mut app, &rx).unwrap();
+        finish(&mut terminal, &mut app, &rx, false).unwrap();
         assert!(app.pending.is_empty());
         assert!(screen_of(&terminal)
             .iter()
@@ -10749,7 +10863,7 @@ mod panel_tests {
         terminal.backend_mut().height = Some(0);
         let (tx, rx) = mpsc::channel();
         tx.send(Msg::Note("owed at exit".into())).unwrap();
-        assert!(!finish(&mut terminal, &mut app, &rx).unwrap());
+        assert!(!finish(&mut terminal, &mut app, &rx, false).unwrap());
         assert!(error_exit_rows(&mut app, &rx)
             .iter()
             .any(|r| r == "owed at exit"));
@@ -10860,7 +10974,7 @@ mod panel_tests {
         tx.send(Msg::Note("owed row".into())).unwrap();
         app.input.set("kept draft");
         stale(&mut terminal);
-        finish(&mut terminal, &mut app, &rx).unwrap();
+        finish(&mut terminal, &mut app, &rx, false).unwrap();
         let rows = grid(&terminal);
         assert!(rows.iter().any(|r| r.contains("owed row")), "{rows:?}");
         assert!(rows.iter().any(|r| r.contains("kept draft")), "{rows:?}");
@@ -12086,7 +12200,7 @@ else echo "did $2 $3"; fi"#;
         let mut terminal = panel_tests::inline(TestBackend::new(w, 40));
         app.screen_size = terminal.size().unwrap();
         quit(app);
-        finish(&mut terminal, app, &rx).unwrap();
+        finish(&mut terminal, app, &rx, false).unwrap();
         let cells = &terminal.backend().buffer().content;
         let row = |r: &[ratatui::buffer::Cell]| r.iter().map(|c| c.symbol()).collect::<String>();
         let rows = cells.chunks(usize::from(w)).map(row);
@@ -12728,6 +12842,23 @@ else echo "did $2 $3"; fi"#;
             assert!(notices(&app).is_empty(), "{tab}: {:?}", notices(&app));
         }
         assert!(w.is_empty() && app.input.is_empty() && app.live.work.acting.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resize_disarms_task_denial_before_redraw() {
+        let _g = events::display_test_lock();
+        let mut app = app_with(START);
+        let dir = acting_chela("resize-denial", &mut app);
+        on_tasks(&mut app);
+        key(&mut app, KeyCode::Char('d'), &mut Vec::new());
+        drawn_for(&mut app, Some(1));
+        assert_eq!(asked(&app), Some((1, "4", true)));
+        let mut sample = (Size::new(100, VIEWPORT_ROWS), Instant::now(), false);
+        sample_resize(&mut app, &mut sample, Size::new(40, VIEWPORT_ROWS));
+        key(&mut app, KeyCode::Char('y'), &mut Vec::new());
+        settle(&mut app);
+        assert!(acts(&dir).is_empty());
     }
 
     /// Only a command that was drawn whole can be confirmed: in a panel too narrow for it
@@ -14918,6 +15049,18 @@ mod wire_tests {
                 assert!(frames(&out).is_empty(), "{mods:?} {c}");
             }
         }
+    }
+
+    #[test]
+    fn resize_disarms_approval_card_before_redraw() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = asked();
+        let mut sample = (Size::new(100, VIEWPORT_ROWS), Instant::now(), false);
+        sample_resize(&mut app, &mut sample, Size::new(40, VIEWPORT_ROWS));
+        press(&mut app, 'y', &mut out);
+        assert!(frames(&out).is_empty());
+        assert!(app.live.pending_approval.is_some());
+        assert!(!app.card_fits && app.card_shown.is_none());
     }
 
     /// A card that comes back was not on screen: it is drawn and read again first.

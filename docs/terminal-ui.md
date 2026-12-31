@@ -53,7 +53,7 @@ The panel then shows the whole command (`run chela mcp enable docs --json?`), an
 - a read that no longer lists the row, or lists it changed in any column as shown (for a task also in its whole reason, which names the request it waits on, though the row shows only its first 64 characters)
 - 30 seconds since the action key was pressed
 
-In a terminal too narrow to show the whole command, or the whole footer sentence that says where it runs (under 59 columns), the panel says so and `y` runs nothing. The 30 seconds go on meanwhile. A terminal made wide enough within them shows the command again, with `y` counting from 300 ms after that.
+A size change disarms the question. If the terminal is too narrow to show the whole command or the footer sentence that says where it runs (under 59 columns), the panel says so and `y` runs nothing. The 30 seconds go on meanwhile. Once the whole question is drawn again, `y` counts after 300 ms.
 
 ### Approving a task
 

@@ -377,7 +377,7 @@ fn resize_pty(fd: i32, cols: u16, rows: u16) {
 }
 
 #[test]
-fn resize_delivers_a_waiting_row_after_the_cursor_reply() {
+fn resize_delivers_a_waiting_row_after_the_burst() {
     let mut tui = Tui::start_with("resize-rows", false, &["--model", "resize-rows-polite"]);
     let row = r#"{"type":"command_reply","command":"tasks","lines":["resize transcript row"]}"#;
     std::fs::write(tui.dir.join("next-row"), format!("{row}\n")).unwrap();
