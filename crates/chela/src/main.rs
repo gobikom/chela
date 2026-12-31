@@ -6723,7 +6723,7 @@ fn subagent_event_sink(
     hub: Option<Arc<chela_kernel::wake::WakeHub>>,
     redactor: chela_context::redactor::SecretRedactor,
 ) -> chela_tools::subagent::NoteSink {
-    use chela_tools::subagent::SubagentNote;
+    use chela_tools::subagent::{SubagentEndReason, SubagentNote};
     Arc::new(move |note| {
         let required = matches!(&note, SubagentNote::Decision { .. });
         let event = match note {
@@ -6799,11 +6799,50 @@ fn subagent_event_sink(
                 duration_secs,
                 cost_usd,
                 child_log,
+                reason,
             } => Event::SubagentEnd {
                 call_id: wire_id(&redactor, &call_id),
                 status: status.to_string(),
                 duration_secs,
                 cost_usd,
+                reason: reason.filter(|_| status != "ok").map(|text| {
+                    let redact = |text: &str| {
+                        let text = redactor.redact_for_display(text);
+                        match child_log.as_deref() {
+                            Some(path) => {
+                                text.replace(&redactor.redact_for_display(path), "[child log]")
+                            }
+                            None => text,
+                        }
+                    };
+                    let breaks = ['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'];
+                    let line = match text {
+                        SubagentEndReason::Message(text) => redact(&text)
+                            .split(breaks)
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned(),
+                        SubagentEndReason::Fatal(text) => redact(&text)
+                            .split(breaks)
+                            .find(|line| !line.trim().is_empty())
+                            .unwrap_or_default()
+                            .to_owned(),
+                        SubagentEndReason::Stderr { exit, text } => {
+                            let exit = redact(&exit);
+                            let text = redact(&text);
+                            text.rsplit(breaks)
+                                .map(str::trim_start)
+                                .find(|line| {
+                                    // Show only explicit errors, not startup or notice text.
+                                    ["❌ ", "[chela] ERROR: ", "error: "]
+                                        .iter()
+                                        .any(|p| line.starts_with(p))
+                                })
+                                .map_or_else(|| exit.clone(), |line| format!("{exit}: {line}"))
+                        }
+                    };
+                    line.chars().take(200).collect()
+                }),
                 child_log: child_log.map(|log| redactor.redact_for_display(&log)),
             },
         };
@@ -10395,6 +10434,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // chela#1013: the `input_seq` of the first steer in `pending_prompt`.
     let mut pending_seq: u64 = 0;
     let mut credits_retry_prompt: Option<String> = None;
+    let mut last_failure_was_wake = false;
     let mut final_code = ExitCode::Clean;
     // chela#827 PR-A review (round 3): structured counterpart to the
     // eprintln below, so a stream-json consumer can tell a dead signal
@@ -10687,12 +10727,17 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         // silent no-ops in stream-json mode, exactly where the
                         // auth-failure `/model` + `/retry` hint sends drivers. Emit the
                         // event and keep an stderr fallback for both modes.
-                        let message = conversation_commands::NOTHING_TO_RETRY;
+                        let message =
+                            conversation_commands::nothing_to_retry(last_failure_was_wake);
                         emitter.emit_lossy(&retry_failed(message));
                         if let Some(ref renderer) = text_renderer {
                             lock_renderer(renderer).render_error(
                                 "retry",
-                                "No retryable failed task found. Nothing to retry.",
+                                if last_failure_was_wake {
+                                    message
+                                } else {
+                                    "No retryable failed task found. Nothing to retry."
+                                },
                                 true,
                             );
                         } else {
@@ -10895,7 +10940,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // pasted lines surface as `chela: queued` acks instead of raw bytes
         // interleaved with the turn's output.
         // A new turn supersedes the last billing-blocked prompt.
-        credits_retry_prompt = None;
+        let wake = wake_source.is_some();
+        if !wake {
+            credits_retry_prompt = None;
+        }
         let busy_echo = plain_input::BusyEcho::begin();
         // chela#836: known race, shared with Ctrl-C and deliberately not
         // "fixed" — any STOP read by the reader thread before
@@ -10933,7 +10981,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             prompt: task_prompt,
             prompt_truncated: task_prompt_truncated,
             model: Some(model_for_pricing.clone()),
-            wake_source: wake_source.take(),
+            wake_source,
         });
         // chela#839: steers are accepted until the post-turn close.
         steering_inbox.open();
@@ -11150,6 +11198,12 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             }
         }
 
+        conversation_commands::record_failure_origin(
+            &mut last_failure_was_wake,
+            wake,
+            &outcome,
+            &runtime,
+        );
         match outcome {
             Ok(summary) => {
                 auth_unresolved = false;
@@ -11363,8 +11417,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     }
                     continue;
                 }
-                if error.is_credits_exhausted() && runtime.task_state().is_none() {
-                    // Billing rejected the turn before it saved any task state.
+                if !wake
+                    && error.is_credits_exhausted()
+                    && (runtime.task_state().is_none() || runtime.task_created_by_wake())
+                {
+                    // The typed prompt has no retryable task state of its own.
                     credits_retry_prompt = Some(prompt);
                 }
                 let error_message = interactive_error_advice(code, &error);
@@ -11577,7 +11634,10 @@ fn is_retryable_outcome(outcome: TaskOutcome) -> bool {
 fn select_retry_task(
     completed: &[chela_kernel::conversation::CompletedTask],
 ) -> Option<(TaskOutcome, TaskState)> {
-    let ended = completed.iter().map(|t| (t.outcome, t.task_state.as_ref()));
+    let ended = completed
+        .iter()
+        .filter(|t| !t.task_created_by_wake)
+        .map(|t| (t.outcome, t.task_state.as_ref()));
     conversation_commands::last_retryable(ended)
 }
 
@@ -18663,6 +18723,7 @@ mod tests {
             duration_secs: 0.1,
             cost_usd: None,
             child_log: None,
+            reason: None,
         })
         .unwrap();
         let events: Vec<serde_json::Value> = recorder.events().collect();
@@ -18705,10 +18766,19 @@ mod tests {
     /// B65 S4 (#1352): a registered secret as subagent metadata never reaches the NDJSON.
     #[test]
     fn subagent_lifecycle_metadata_is_redacted() {
-        use chela_tools::subagent::SubagentNote;
+        use chela_tools::subagent::{SubagentEndReason, SubagentNote};
         let known = format!("vk{}", "s".repeat(20));
-        let secrets: std::collections::HashMap<String, String> =
-            [("VK".to_string(), known.clone())].into();
+        let path = "/private/child.log";
+        let across_path = format!("fake-secret-before-{path}-and-after");
+        let across_line = "fake-secret-before\nand-after";
+        let across_limit = format!("fake-secret-{}", "q".repeat(215));
+        let secrets = [
+            ("VK".into(), known.clone()),
+            ("PATH_OVERLAP".into(), across_path.clone()),
+            ("LINE_OVERLAP".into(), across_line.into()),
+            ("LIMIT_OVERLAP".into(), across_limit.clone()),
+        ]
+        .into();
         let redactor = chela_context::redactor::SecretRedactor::new(&secrets);
         let recorder = std::sync::Arc::new(EventRecorder::new());
         let emitter = chela_transport::StreamEmitter::new(
@@ -18729,8 +18799,46 @@ mod tests {
             duration_secs: 0.1,
             cost_usd: None,
             child_log: Some(known.clone()),
+            reason: Some(SubagentEndReason::Message("not shown on success".into())),
         })
         .unwrap();
+        sink(SubagentNote::End {
+            call_id: "c2".into(),
+            status: "error",
+            duration_secs: 0.1,
+            cost_usd: None,
+            child_log: Some("/private/child.log".into()),
+            reason: Some(SubagentEndReason::Message(format!(
+                "failure {known} /private/child.log {}\nnot sent",
+                "é".repeat(210)
+            ))),
+        })
+        .unwrap();
+        for (text, marker) in [
+            (across_path.as_str(), "[REDACTED:PATH_OVERLAP]"),
+            (across_line, "[REDACTED:LINE_OVERLAP]"),
+            (across_limit.as_str(), "[REDACTED:LIMIT_OVERLAP]"),
+        ] {
+            sink(SubagentNote::End {
+                call_id: "c3".into(),
+                status: "error",
+                duration_secs: 0.1,
+                cost_usd: None,
+                child_log: Some(path.into()),
+                reason: Some(SubagentEndReason::Message(text.into())),
+            })
+            .unwrap();
+            assert_eq!(recorder.events().last().unwrap()["reason"], marker);
+        }
+        let events: Vec<_> = recorder.events().collect();
+        assert!(events[1].get("reason").is_none());
+        let reason = events[2]["reason"].as_str().unwrap();
+        assert!(
+            reason.starts_with("failure [REDACTED:VK] [child log]"),
+            "{reason}"
+        );
+        assert_eq!(reason.chars().count(), 200);
+        assert!(!reason.contains('\n'));
         let wire = recorder
             .events()
             .map(|e| e.to_string())
@@ -18738,6 +18846,95 @@ mod tests {
             .join("\n");
         assert!(!wire.contains(&known), "{wire}");
         assert!(wire.contains("[REDACTED:VK]"), "{wire}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_failure_reason_uses_the_first_nonempty_fatal_line() {
+        check_child_failure_reason(
+            Some("\n  \nprovider rejected the child\nprivate continuation"),
+            "",
+            "provider rejected the child",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_failure_reason_redacts_whole_diagnostics() {
+        let secret = "synthetic secret\non two lines";
+        check_child_failure_reason(
+            Some(&format!("{secret} was rejected")),
+            "",
+            "[REDACTED:TEST] was rejected",
+        );
+        check_child_failure_reason(
+            None,
+            &format!("\nerror: {secret}\n[agents] note: closing"),
+            "child exited 3: error: [REDACTED:TEST]",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_failure_reason_uses_the_last_stderr_error() {
+        check_child_failure_reason(
+            None,
+            "\nerror: earlier failure\nerror: child could not start\n[agents] note: closing",
+            "child exited 3: error: child could not start",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_failure_reason_omits_ambiguous_stderr() {
+        check_child_failure_reason(
+            None,
+            "\nambiguous output\n[agents] note: closing",
+            "child exited 3",
+        );
+    }
+
+    #[cfg(unix)]
+    fn check_child_failure_reason(message: Option<&str>, stderr: &str, expected: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (mut ctx, recorder, emitter, _) = fanout_runner(&base, 3, None);
+        let secrets = [("TEST".into(), "synthetic secret\non two lines".into())].into();
+        ctx.on_note = Some(super::subagent_event_sink(
+            emitter,
+            None,
+            chela_context::redactor::SecretRedactor::new(&secrets),
+        ));
+        let event = message.map_or_else(
+            || serde_json::json!({"type":"other"}),
+            |message| serde_json::json!({"type":"error", "fatal":true, "message": message}),
+        );
+        let stderr = format!("[prompt] system prompt: 12 chars{stderr}");
+        crate::exec_support::write_executable_mode(
+            &ctx.chela_bin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' '{stderr}' >&2\n\
+             L=\"$(dirname \"$0\")/events-$CHELA_AGENT_ID-$CHELA_SESSION_NAME-0-$$.jsonl\"\n\
+             printf '%s\\n' '{event}' > \"$L\"\nexit 3\n"
+            ),
+            0o700,
+        );
+        let error = ctx
+            .run_blocking(
+                "fatal",
+                r#"{"subagent_type":"fork","description":"d","prompt":"p"}"#,
+            )
+            .unwrap_err();
+        let fatal = message.map_or_else(String::new, |message| format!(" (fatal: {message})"));
+        assert_eq!(
+            error.to_string(),
+            format!("child exited 3: {stderr}{fatal}")
+        );
+        let end = recorder
+            .events()
+            .find(|e| e["type"] == "subagent_end")
+            .unwrap();
+        assert_eq!(end["reason"], expected, "{end}");
     }
 
     /// chela#65 item 8b: a progress note becomes one `subagent_progress` line whose
@@ -22773,6 +22970,7 @@ truncated-stream gap"
             spend: chela_context::Spend::default(),
             outcome: TaskOutcome::Exhausted,
             task_state: None,
+            task_created_by_wake: false,
             delegation_info: None,
         }
     }
