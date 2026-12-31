@@ -1,8 +1,9 @@
 use chela_transport::main_compat;
 pub use chela_transport::scrub::pattern_scrub;
 use chela_transport::scrub::{
-    credential_prefix_tail, current_only, flat_block_spans, is_marker_label, is_pattern_label,
-    only_rules, replace_spans, spans_by_alignment, withhold_split, Only, Span,
+    credential_prefix_tail, current_only, flat_block_spans, hidden_split_spans, is_marker_label,
+    is_pattern_label, only_rules, place_by_alignment, replace_spans, spans_by_alignment,
+    withhold_split, Only, Span,
 };
 #[cfg(not(test))]
 use chela_transport::scrub::{credential_spans, pattern_spans};
@@ -884,7 +885,17 @@ impl SecretRedactor {
     ///
     /// Inside an [`only_rules`] scope the sink is just what step 1 or 2 asks for.
     fn run(&self, sink: Sink, text: &str) -> String {
-        self.withhold(text, &|t| self.run_with(sink, t, true))
+        self.withhold(text, &|t| {
+            let out = self.run_with(sink, t, true);
+            if matches!(sink, Sink::Display | Sink::DisplayJson) {
+                return out;
+            }
+            let extra = hidden_split_spans(t, |view| self.known_spans(view, true));
+            if extra.is_empty() {
+                return out;
+            }
+            replace_spans(&out, place_by_alignment(t, &out, extra))
+        })
     }
 
     /// chela#601: `sink(text)`, or one marker for all of it when a value of this redactor or a
@@ -1026,6 +1037,9 @@ impl SecretRedactor {
             Sink::Display => {
                 let mut spans = self.display_spans(text);
                 spans.extend(self.fold_spans(text, false, Some(&spans)));
+                spans.extend(hidden_split_spans(text, |view| {
+                    self.known_spans(view, true)
+                }));
                 replace_spans(text, spans)
             }
             Sink::DisplayJson => replace_spans(text, self.display_json_sink_spans(text)),
@@ -1260,19 +1274,23 @@ impl SecretRedactor {
     /// The known-value half of [`Self::display_spans`]; `exempt`: not inside a genuine marker.
     fn known_spans(&self, text: &str, exempt: bool) -> Vec<Span> {
         let mut spans = Vec::new();
-        let markers = marker_ranges(text, self.marker_label_window(), |label| {
-            exempt
-                && is_marker_label(label)
-                && (is_pattern_label(label) || self.entries.iter().any(|(k, _)| k == label))
-        });
+        let markers = if exempt {
+            marker_ranges(text, self.marker_label_window(), |label| {
+                is_marker_label(label)
+                    && (is_pattern_label(label) || self.entries.iter().any(|(k, _)| k == label))
+            })
+        } else {
+            Vec::new()
+        };
         for (key, value) in self.entries.iter() {
             spans.extend(
                 starts(text, value, !exempt)
                     .map(|at| at..at + value.len())
-                    // chela#1075: a known value lying ENTIRELY inside a genuine marker (a
-                    // value containing "REDACTED") must not nest a second marker in it.
-                    // Partial overlap is not enough: that would let a forged marker hide it.
-                    .filter(|r| !markers.iter().any(|m| m.start <= r.start && r.end <= m.end))
+                    // A forged marker that only overlaps the value cannot shield it.
+                    .filter(|r| {
+                        let i = markers.partition_point(|m| m.start <= r.start);
+                        i == 0 || markers[i - 1].end < r.end
+                    })
                     .map(|range| Span {
                         range,
                         label: key.clone(),
@@ -1284,8 +1302,8 @@ impl SecretRedactor {
     }
 
     /// chela#1012: the redaction for text shown on a terminal — known values and
-    /// well-known credential shapes ([`pattern_scrub`]), both found on the ORIGINAL text,
-    /// overlapping spans merged and replaced once. A known value's name wins when it covers
+    /// well-known credential shapes ([`pattern_scrub`]), including matches across hidden forms,
+    /// with overlapping spans merged and replaced once. A known value's name wins when it covers
     /// the whole merged span; a short known value inside a token can no longer hide the
     /// token's remainder from the pattern pass. The pattern pass runs even when no secret
     /// is loaded. Callers redact the whole text BEFORE any truncation, so no prefix of a
@@ -1441,6 +1459,8 @@ impl SecretRedactor {
     pub fn display_json_sink_spans(&self, text: &str) -> Vec<Span> {
         let mut spans = self.display_json_spans(text);
         spans.extend(self.fold_spans(text, true, Some(&spans)));
+        let extra = hidden_split_spans(text, |view| self.known_spans(view, true));
+        spans.extend(extra);
         spans
     }
 
@@ -1653,6 +1673,14 @@ impl SecretRedactor {
             lines,
             more: rest.count(),
         }
+    }
+
+    /// Mask split registered values after the monitor's ordinary scrub.
+    #[must_use]
+    pub fn redact_monitor_splits(&self, text: &str) -> String {
+        let mut spans = hidden_split_spans(text, |view| self.known_spans(view, true));
+        spans.retain(|s| s.known);
+        replace_spans(text, spans)
     }
 
     /// Redact, then — if the capture is incomplete — conservatively truncate
@@ -5137,6 +5165,8 @@ mod tests {
                     ),
                     ("display_safe", SecretRedactor::display_safe),
                 ] {
+                    // The hidden-view scan adds a bounded amount of work.
+                    let bound = |main| 2 * main + 64 * text.len();
                     let (work, main) = against(
                         || {
                             std::hint::black_box(f(&r, &text));
@@ -5145,14 +5175,14 @@ mod tests {
                         || {
                             std::hint::black_box(only_rules(Only::Main, || f(&r, &text)));
                         },
-                        |main| 2 * main + 40 * text.len(),
+                        bound,
                     );
                     // `display_safe` sanitizes first: its folds may read less than the text.
                     // Asserted per case: a cost a break fails on the first one.
                     assert!(
                         (text.len() / 2..16 * text.len()).contains(&work.read)
                             && work.passes <= main.passes + 32
-                            && work.bytes < 2 * main.bytes + 40 * text.len(),
+                            && work.bytes < bound(main.bytes),
                         "{sink} {lead} {unit:?}: {} bytes of text, {work:?} against main's {main:?}",
                         text.len()
                     );
