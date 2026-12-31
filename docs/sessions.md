@@ -29,8 +29,8 @@ the keys `list --json` gives for the session (at any age) and three more:
 ```
 
 - `messages` is oldest first. The store keeps each message's position in the session, so a
-  compaction summary stands in front of the messages it kept; sessions compacted and saved
-  before positions were stored keep the order they were saved in. `role` is `user` or `assistant`; `text` is redacted as the text
+  compaction summary stands in front of the messages it kept; a session last saved
+  before positions were stored still shows the summary after them. `role` is `user` or `assistant`; `text` is redacted as the text
   form redacts it and can hold line breaks. `saved_at` is when the message was first saved to
   the store, not when it was typed. `tools` (absent when empty) holds bare tool names.
 - Not given: system prompts, reasoning, chela's injected notes, tool inputs and tool results.
@@ -105,7 +105,7 @@ chela sessions show <id> [--all-cwd] [--full | --json]
 `list --json` ให้ของเซสชันนั้น (เก่าแค่ไหนก็ได้) และเพิ่มสามคีย์ `messages`, `omitted_messages`, `compacted`
 (ตัวอย่างอยู่ในส่วนภาษาอังกฤษ)
 
-- `messages` เรียงเก่าสุดก่อน ฐานข้อมูลเก็บตำแหน่งของแต่ละข้อความในเซสชัน บทสรุปของ compaction จึงอยู่หน้าข้อความที่เก็บไว้ และเซสชันที่ compact แล้วบันทึกก่อนมีการเก็บตำแหน่งจะคงลำดับเดิมที่บันทึกไว้ `role` เป็น `user` หรือ `assistant` ส่วน `text` ปิดบังความลับแบบเดียวกับรูปแบบข้อความ
+- `messages` เรียงเก่าสุดก่อน ฐานข้อมูลเก็บตำแหน่งของแต่ละข้อความในเซสชัน บทสรุปของ compaction จึงอยู่หน้าข้อความที่เก็บไว้ ส่วนเซสชันที่บันทึกครั้งสุดท้ายก่อนมีการเก็บตำแหน่งจะยังแสดงบทสรุปไว้หลังข้อความเหล่านั้น `role` เป็น `user` หรือ `assistant` ส่วน `text` ปิดบังความลับแบบเดียวกับรูปแบบข้อความ
   และมีการขึ้นบรรทัดใหม่ได้ `saved_at` คือเวลาที่บันทึกลงฐานข้อมูลครั้งแรก ไม่ใช่เวลาที่พิมพ์ `tools`
   (ไม่มีคีย์นี้เมื่อว่าง) มีเฉพาะชื่อเครื่องมือ
 - ไม่ให้: system prompt, reasoning, หมายเหตุที่ chela แทรกเอง, อินพุตและผลลัพธ์ของเครื่องมือ
