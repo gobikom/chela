@@ -32,7 +32,7 @@
 //! | Provider error (dropped request) | `Interrupted` | `a_provider_error_during_an_interrupt_ends_the_turn_interrupted` |
 //! | Provider error that is a terminal policy block (agent/ bridge) | stays `Err` (exit code kept) | `precedence_a_terminal_policy_error_from_the_provider_is_not_an_interrupt` |
 //! | In-loop `DenyTerminal` | stays `Err` (never re-read) | `precedence_a_deny_terminal_keeps_its_exit_code_under_an_interrupt` |
-//! | Transient retry backoff | backoff cut short; `Interrupted` at the retry's loop-top poll, no second request | `precedence_an_interrupt_during_a_retry_backoff_ends_the_turn_at_once` |
+//! | Transient retry backoff | backoff cut short, or an interrupt before the retry's first loop-top check keeps the failed attempt; `Interrupted`, no second request | `precedence_an_interrupt_during_a_retry_backoff_ends_the_turn_at_once`, `interrupt_before_retry_keeps_work_and_steer_and_acks_mail_once` |
 //! | Context overflow → compaction completed, exhausted | stays `Err` (exhaustion kept) | `precedence_a_completed_exhausting_compaction_wins_over_an_interrupt` |
 //! | Context overflow → summariser dropped by the interrupt | `Interrupted`, no retry, history untouched | `an_interrupt_during_overflow_compaction_ends_the_turn_without_a_retry` |
 //! | Proactive compaction, summariser dropped (`SummariserFailed`) | no drop-oldest fallback; history untouched; `Interrupted` | `an_interrupted_summariser_never_rewrites_history` |
