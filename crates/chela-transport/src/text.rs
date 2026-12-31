@@ -2970,7 +2970,7 @@ pub fn visible_one_line(text: &str) -> String {
 }
 
 /// chela#1053 M2: `/bg` and the tray row when the background snapshot panicked.
-const BG_UNAVAILABLE_LIST: &str = "Background: state unavailable";
+pub const BG_UNAVAILABLE_LIST: &str = "Background: state unavailable";
 const BG_UNAVAILABLE_TRAY: &str = "⧗ background state unavailable · /bg";
 
 /// chela#1011 UX6: the one-row busy hint, plain text, at most `cols` columns.

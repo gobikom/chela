@@ -133,6 +133,49 @@ pub enum GoalStateKind {
     None,
 }
 
+/// chela#782: `bg_state.state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BgStateKind {
+    /// The snapshot was read; `items`, `queued` and `omitted` are present.
+    Ok,
+    /// A source could not be read; no other field is present.
+    Unavailable,
+}
+
+/// chela#782: what one `bg_state.items` entry is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BgStateItemKind {
+    Agent,
+    Monitor,
+}
+
+/// chela#782: which executor's monitor list a monitor came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BgStateSource {
+    /// The session runtime's own executor.
+    Session,
+    /// The policy bridge executor of an `agent/` model.
+    Bridge,
+}
+
+/// chela#782: one running background agent or monitor in `bg_state.items`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BgStateItem {
+    pub kind: BgStateItemKind,
+    /// Only monitors carry a source: the same id can exist in both monitor lists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<BgStateSource>,
+    pub id: String,
+    pub label: String,
+    pub age_secs: u64,
+    /// Time since the last progress, absent when it does not differ from the age.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_secs: Option<u64>,
+}
+
 /// chela#651 P1a / chela#827 PR-A: `process_end.reason` — why a session
 /// (framed, or plain `--interactive`) ended other than by a user `end`.
 /// Every non-clean cause exits 10 (fail-closed) except `idle_timeout` and
@@ -538,6 +581,19 @@ pub enum Event {
         /// Whether the session store was read and holds this goal, only when `state` is `set`.
         #[serde(skip_serializing_if = "Option::is_none")]
         saved: Option<bool>,
+    },
+    /// chela#782: the state of background work after a framed `bg` with empty args,
+    /// before its `command_reply`. `items`, `queued` and `omitted` are present only when
+    /// `state` is `ok`.
+    BgState {
+        input_id: String,
+        state: BgStateKind,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        items: Option<Vec<BgStateItem>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        queued: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        omitted: Option<usize>,
     },
     /// chela#651 P1b: a tool call needs the human's approval (`--approval-channel`
     /// only). Answer with an `approval_answer` frame echoing `id` as `request_id`
@@ -1120,6 +1176,7 @@ impl Event {
             Self::InputTaken { .. } => "input_taken",
             Self::SteerApplied { .. } => "steer_applied",
             Self::GoalState { .. } => "goal_state",
+            Self::BgState { .. } => "bg_state",
             Self::InterruptPending { .. } => "interrupt_pending",
             Self::AttachChanged { .. } => "attach_changed",
             Self::InputRejected { .. } => "input_rejected",
@@ -5394,6 +5451,59 @@ mod subagent_event_tests {
             serde_json::to_string(&none).unwrap(),
             r#"{"type":"goal_state","input_id":"c","state":"none"}"#
         );
+    }
+
+    #[test]
+    fn bg_state_serializes_both_states() {
+        let ok = Event::BgState {
+            input_id: "b1".into(),
+            state: BgStateKind::Ok,
+            items: Some(vec![
+                BgStateItem {
+                    kind: BgStateItemKind::Agent,
+                    source: None,
+                    id: "call_1".into(),
+                    label: "reviewer".into(),
+                    age_secs: 12,
+                    idle_secs: Some(3),
+                },
+                BgStateItem {
+                    kind: BgStateItemKind::Monitor,
+                    source: Some(BgStateSource::Session),
+                    id: "0000000a".into(),
+                    label: "watch tests".into(),
+                    age_secs: 34,
+                    idle_secs: None,
+                },
+                BgStateItem {
+                    kind: BgStateItemKind::Monitor,
+                    source: Some(BgStateSource::Bridge),
+                    id: "0000000b".into(),
+                    label: "bridge watch".into(),
+                    age_secs: 5,
+                    idle_secs: Some(5),
+                },
+            ]),
+            queued: Some(0),
+            omitted: Some(0),
+        };
+        assert_eq!(
+            serde_json::to_string(&ok).unwrap(),
+            r#"{"type":"bg_state","input_id":"b1","state":"ok","items":[{"kind":"agent","id":"call_1","label":"reviewer","age_secs":12,"idle_secs":3},{"kind":"monitor","source":"session","id":"0000000a","label":"watch tests","age_secs":34},{"kind":"monitor","source":"bridge","id":"0000000b","label":"bridge watch","age_secs":5,"idle_secs":5}],"queued":0,"omitted":0}"#
+        );
+        assert_eq!(ok.type_name(), "bg_state");
+        let unavailable = Event::BgState {
+            input_id: "b2".into(),
+            state: BgStateKind::Unavailable,
+            items: None,
+            queued: None,
+            omitted: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&unavailable).unwrap(),
+            r#"{"type":"bg_state","input_id":"b2","state":"unavailable"}"#
+        );
+        assert_eq!(unavailable.type_name(), "bg_state");
     }
 
     /// chela#1013 AC-A6: each input event serializes with its snake_case names and no

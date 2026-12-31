@@ -64,6 +64,9 @@ pub trait ReaderEventSink: Send + Sync {
     fn attach_changed(&self, epoch: u64, nonce_c: &str);
     /// `input_received` for accepted work with frame number `n`.
     fn input_received(&self, n: u64, disposition: InputDisposition, waiting: usize);
+    /// chela#782: the answer to a framed `bg` with empty args. `None` means a source
+    /// panicked (state unavailable). Emits `bg_state`, then the `command_reply`.
+    fn bg_answer(&self, input_id: &str, answer: Option<&BgAnswer>);
 }
 
 /// The reader's handle on "cancel the running turn now" — a tiny trait, not a
@@ -72,6 +75,25 @@ pub trait ReaderEventSink: Send + Sync {
 /// inside `run_turn` and cannot drain messages until the turn returns.
 pub trait InterruptSink: Send + Sync {
     fn interrupt_now(&self);
+}
+
+/// chela#782: what a framed `bg` with empty args reports, from one snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BgAnswer {
+    /// At most 50 items, agents first, then monitors, oldest first.
+    pub items: Vec<crate::BgStateItem>,
+    /// Accepted background helpers waiting for a running slot.
+    pub queued: usize,
+    /// Items left out over the 50-item limit.
+    pub omitted: usize,
+    /// The prose `/bg` replies with.
+    pub reply: String,
+}
+
+/// chela#782: the read-only background snapshot for a framed `bg` with empty args,
+/// called on the reader thread. A panic makes the whole state unavailable.
+pub trait BackgroundQuery: Send + Sync {
+    fn read(&self) -> BgAnswer;
 }
 
 /// The kernel's steering inbox, behind a trait for the same reason.
@@ -331,6 +353,8 @@ pub struct ReaderContext {
     pub allow_set_model: bool,
     /// `--allow-chat-commands`: allow steer and a limited set of commands without the channel.
     pub allow_chat_commands: bool,
+    /// chela#782: the background snapshot for a framed `bg` with empty args.
+    pub background: Option<Arc<dyn BackgroundQuery>>,
     /// chela#651 P1b: pending approval requests that `approval_answer` frames
     /// are routed to (only reachable with the human channel).
     pub approvals: Arc<super::approvals::Approvals>,
@@ -680,6 +704,33 @@ impl Reader {
                     ack(AckStatus::Rejected, Some(RejectReason::Malformed));
                     return true;
                 }
+                // chela#782: a framed `bg` with empty args is a read-only snapshot, answered
+                // here so it works during a turn without touching the work queue.
+                if frame.kind == FrameKind::Command
+                    && frame
+                        .payload
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("bg")
+                    && frame
+                        .payload
+                        .get("args")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|args| args.trim().is_empty())
+                {
+                    if let Some(query) = &context.background {
+                        if context.demux.is_halted() {
+                            ack(AckStatus::Rejected, Some(RejectReason::NotDelivered));
+                            return true;
+                        }
+                        let answer =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| query.read()))
+                                .ok();
+                        ack(AckStatus::Accepted, None);
+                        context.sink.bg_answer(&id, answer.as_ref());
+                        return true;
+                    }
+                }
                 let mut queue = context.demux.lock();
                 let n = frame.n();
                 let scoped = steer && only_this_reply(&frame);
@@ -754,7 +805,8 @@ fn set_model_permitted(human_channel: bool, allow_set_model: bool) -> bool {
 }
 
 /// chela#761: the channel-less command allowlist, also sent in `process_start.commands`.
-pub const CHAT_COMMAND_NAMES: [&str; 2] = ["compact", "goal"];
+/// chela#782 adds the read-only `bg`.
+pub const CHAT_COMMAND_NAMES: [&str; 3] = ["compact", "goal", "bg"];
 
 /// Whether a human-channel frame is permitted, independently of its shape or phase.
 /// The chat opt-in still needs a valid frame MAC, but does not harden the process.
@@ -970,6 +1022,7 @@ mod tests {
         acks: Mutex<Vec<(String, AckStatus, Option<RejectReason>)>>,
         attach_changed: AtomicUsize,
         steers: Mutex<Vec<(u64, InputDisposition, usize)>>,
+        bgs: Mutex<Vec<(String, Option<BgAnswer>)>>,
     }
     impl ReaderEventSink for RecordingSink {
         fn input_received(&self, n: u64, disposition: InputDisposition, waiting: usize) {
@@ -983,6 +1036,26 @@ mod tests {
         }
         fn attach_changed(&self, _epoch: u64, _nonce: &str) {
             self.attach_changed.fetch_add(1, Ordering::SeqCst);
+        }
+        fn bg_answer(&self, input_id: &str, answer: Option<&BgAnswer>) {
+            self.bgs
+                .lock()
+                .unwrap()
+                .push((input_id.to_string(), answer.cloned()));
+        }
+    }
+
+    struct FixedQuery(BgAnswer);
+    impl BackgroundQuery for FixedQuery {
+        fn read(&self) -> BgAnswer {
+            self.0.clone()
+        }
+    }
+
+    struct PanicQuery;
+    impl BackgroundQuery for PanicQuery {
+        fn read(&self) -> BgAnswer {
+            panic!("snapshot panic")
         }
     }
 
@@ -1022,6 +1095,7 @@ mod tests {
                 input_events: false,
                 allow_set_model: false,
                 allow_chat_commands: false,
+                background: None,
                 approvals: Arc::new(super::super::approvals::Approvals::default()),
                 plans: Arc::new(super::super::plans::Plans::new(
                     super::super::plans::PlanSink::new(
@@ -1737,7 +1811,8 @@ mod tests {
             {
                 check(
                     json!({"type": "command", "name": name, "args": ""}),
-                    (!(chat && matches!(name, "compact" | "goal"))).then_some(NoHumanChannel),
+                    (!(chat && matches!(name, "compact" | "goal" | "bg")))
+                        .then_some(NoHumanChannel),
                 );
             }
             for frame in [
@@ -1782,7 +1857,12 @@ mod tests {
                 .collect();
             let mut expected = Vec::new();
             if chat {
-                expected.extend([FrameKind::Command, FrameKind::Command, FrameKind::Prompt]);
+                expected.extend([
+                    FrameKind::Command,
+                    FrameKind::Command,
+                    FrameKind::Command,
+                    FrameKind::Prompt,
+                ]);
             }
             if model {
                 expected.push(FrameKind::SetModel);
@@ -1792,10 +1872,16 @@ mod tests {
     }
 
     /// chela#609: while a turn runs a `command` is acked at once and only queued, in arrival
-    /// order with prompts. Mutant: run it in the reader (the queue goes red).
+    /// order with prompts; chela#782 answers a framed `bg` with empty args directly instead.
     #[test]
     fn every_command_is_queued_during_a_turn() {
         let mut f = fixture();
+        f.reader.context.background = Some(Arc::new(FixedQuery(BgAnswer {
+            items: Vec::new(),
+            queued: 0,
+            omitted: 0,
+            reply: "Background: nothing running".to_string(),
+        })));
         f.demux.set_turn_running(true);
         f.reader.handle(work("prompt", "p1", 1));
         for (n, name) in (2..).zip(COMMAND_NAMES) {
@@ -1811,13 +1897,105 @@ mod tests {
             &"x".repeat(4096),
         ));
         assert!(acks(&f).iter().all(|(_, s, _)| *s == AckStatus::Accepted));
+        let bgs = f.sink.bgs.lock().unwrap();
+        assert_eq!(bgs.len(), 1);
+        assert_eq!(bgs[0].0, "bg");
+        drop(bgs);
         let queued = f.demux.close_and_drain();
         let ids: Vec<_> = queued.iter().filter_map(|w| w.id()).collect();
-        assert_eq!(ids[0], "p1");
-        assert_eq!(ids[1..after_names - 1], COMMAND_NAMES);
-        assert_eq!(ids[after_names - 1..], ["list", "long"]);
+        let expected: Vec<String> = std::iter::once("p1".to_string())
+            .chain(
+                COMMAND_NAMES
+                    .iter()
+                    .filter(|name| **name != "bg")
+                    .map(|name| (*name).to_string()),
+            )
+            .chain(["list".to_string(), "long".to_string()])
+            .collect();
+        assert_eq!(ids, expected);
         assert!(queued[1..].iter().all(|w| w.kind == FrameKind::Command));
         assert_eq!(f.interrupt.0.load(Ordering::SeqCst), 0);
+    }
+
+    /// chela#782: an empty `bg` is answered between turns too, without touching the queue,
+    /// and its non-empty form keeps the queued path without an answer here.
+    #[test]
+    fn empty_bg_is_answered_directly_and_non_empty_bg_is_queued() {
+        let mut f = fixture();
+        let answer = BgAnswer {
+            items: vec![crate::BgStateItem {
+                kind: crate::BgStateItemKind::Monitor,
+                source: Some(crate::BgStateSource::Session),
+                id: "0000000a".into(),
+                label: "watch tests".into(),
+                age_secs: 3,
+                idle_secs: None,
+            }],
+            queued: 2,
+            omitted: 0,
+            reply: "Background (1)\n  monitor  0000000a watch tests".into(),
+        };
+        f.reader.context.background = Some(Arc::new(FixedQuery(answer.clone())));
+        assert!(f.reader.handle(command("b1", 1, "bg", "")));
+        assert_eq!(
+            acks(&f),
+            vec![("b1".to_string(), AckStatus::Accepted, None)]
+        );
+        assert_eq!(
+            f.sink.bgs.lock().unwrap().clone(),
+            vec![("b1".to_string(), Some(answer))]
+        );
+        assert!(f.demux.is_idle(), "the queue was not touched");
+        assert!(
+            matches!(f.receiver.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "no queue wake was sent"
+        );
+        assert!(f.reader.handle(command("b2", 2, "bg", "now")));
+        assert_eq!(f.sink.bgs.lock().unwrap().len(), 1);
+        let queued = f.demux.close_and_drain();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].id(), Some("b2"));
+    }
+
+    /// chela#782: a list that cannot be read (panic) makes the whole answer unavailable.
+    #[test]
+    fn a_panicking_background_query_is_unavailable() {
+        let mut f = fixture();
+        f.reader.context.background = Some(Arc::new(PanicQuery));
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let handled = f.reader.handle(command("b1", 1, "bg", ""));
+        std::panic::set_hook(hook);
+        assert!(handled);
+        assert_eq!(
+            acks(&f),
+            vec![("b1".to_string(), AckStatus::Accepted, None)]
+        );
+        assert_eq!(
+            f.sink.bgs.lock().unwrap().clone(),
+            vec![("b1".to_string(), None::<BgAnswer>)]
+        );
+        assert!(f.demux.is_idle());
+    }
+
+    /// chela#782: many `bg` frames are answered one by one on the reader thread, so none
+    /// waits in a queue that could grow.
+    #[test]
+    fn many_bg_frames_do_not_accumulate_in_the_queue() {
+        let mut f = fixture();
+        f.reader.context.background = Some(Arc::new(FixedQuery(BgAnswer {
+            items: Vec::new(),
+            queued: 0,
+            omitted: 0,
+            reply: "Background: nothing running".to_string(),
+        })));
+        f.demux.set_turn_running(true);
+        for n in 1..=200 {
+            assert!(f.reader.handle(command(&format!("b{n}"), n, "bg", "")));
+            assert!(f.demux.is_idle());
+        }
+        assert_eq!(f.sink.bgs.lock().unwrap().len(), 200);
+        assert_eq!(acks(&f).len(), 200);
     }
 
     #[test]
@@ -2303,6 +2481,7 @@ mod tests {
             }
             fn attach_changed(&self, _: u64, _: &str) {}
             fn input_received(&self, _: u64, _: InputDisposition, _: usize) {}
+            fn bg_answer(&self, _: &str, _: Option<&BgAnswer>) {}
         }
         let mut f = fixture();
         f.reader.context.input_events = true;
@@ -2331,6 +2510,7 @@ mod tests {
                 assert!(self.0.queue.try_lock().is_err());
                 assert_eq!(self.2.fetch_add(1, Ordering::SeqCst), 1);
             }
+            fn bg_answer(&self, _: &str, _: Option<&BgAnswer>) {}
         }
         use InputDisposition::{Queue, Steer, SteerAsPrompt};
         for (disposition, channel, opt_in, expected) in [

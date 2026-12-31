@@ -131,7 +131,8 @@ commit, chela exits (policy block) naming the commit and the directory. Run it f
 repository at that commit, or start a fresh run without `--continue`.
 
 `/bg` (chela#1011) lists the background agents and monitors still running — kind, id,
-label and age — or `Background: nothing running`. On a terminal the pinned status block
+label and age — or `Background: nothing running`. Monitors of an `agent/` model's policy
+bridge are included. On a terminal the pinned status block
 also ends with one dim tray row (`⧗ 2 agents (…) · 1 monitor (…) · /bg`) while any are
 running; monitor descriptions go through the monitor's secret redactor.
 

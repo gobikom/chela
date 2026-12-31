@@ -28,8 +28,9 @@ use chela_transport::session_spool::input::{
 };
 use chela_transport::session_spool::plans::{self, Cause, Plans, Resolution};
 use chela_transport::session_spool::reader::{
-    human_frame_permitted, not_delivered, spawn_reader, Demux, InputSource, InterruptSink,
-    ReaderContext, ReaderEventSink, ReaderMessage, SteerInbox, CHAT_COMMAND_NAMES, COMMAND_NAMES,
+    human_frame_permitted, not_delivered, spawn_reader, BgAnswer, Demux, InputSource,
+    InterruptSink, ReaderContext, ReaderEventSink, ReaderMessage, SteerInbox, CHAT_COMMAND_NAMES,
+    COMMAND_NAMES,
 };
 use chela_transport::session_spool::session::{
     create_private_file, open_session_file, pid_alive, validate_private_session_dir,
@@ -38,7 +39,7 @@ use chela_transport::session_spool::session::{
 };
 use chela_transport::session_spool::INPUT_SPOOL_MAX_BYTES;
 use chela_transport::{
-    AckStatus, EndReason, Event, ExitCode, GoalStateKind, InputDisposition, InputKind,
+    AckStatus, BgStateKind, EndReason, Event, ExitCode, GoalStateKind, InputDisposition, InputKind,
     StreamEmitter,
 };
 
@@ -75,6 +76,7 @@ const RACED_ANSWER_GRACE: Duration = Duration::from_secs(10);
 /// The reader's ack/event sink: the session emitter.
 struct EmitterSink {
     emitter: StreamEmitter,
+    redactor: chela_context::redactor::SecretRedactor,
 }
 
 impl ReaderEventSink for EmitterSink {
@@ -99,6 +101,28 @@ impl ReaderEventSink for EmitterSink {
             disposition,
             waiting,
         });
+    }
+    fn bg_answer(&self, input_id: &str, answer: Option<&BgAnswer>) {
+        let (state, items, queued, omitted) = match answer {
+            Some(answer) => (
+                BgStateKind::Ok,
+                Some(answer.items.clone()),
+                Some(answer.queued),
+                Some(answer.omitted),
+            ),
+            None => (BgStateKind::Unavailable, None, None, None),
+        };
+        self.emitter.emit_lossy(&Event::BgState {
+            input_id: input_id.to_string(),
+            state,
+            items,
+            queued,
+            omitted,
+        });
+        let reply = answer.map_or(chela_transport::text::BG_UNAVAILABLE_LIST, |answer| {
+            answer.reply.as_str()
+        });
+        say_coded(&self.redactor, Some(&self.emitter), "bg", None, reply);
     }
 }
 
@@ -1098,6 +1122,7 @@ fn run_framed_loop(
     }))));
     let sink = Arc::new(EmitterSink {
         emitter: emitter.clone(),
+        redactor: bundle.secret_redactor.clone(),
     });
     // A spool write failure stops ACTING, not only writing: the running turn
     // is cancelled and input is halted at once (lock-free, see the hook doc).
@@ -1172,6 +1197,7 @@ fn run_framed_loop(
             input_events,
             allow_set_model,
             allow_chat_commands,
+            background: Some(bundle.background_query.clone()),
             approvals: approvals.clone(),
             plans: plans.clone(),
         },
@@ -2543,6 +2569,7 @@ mod tests {
         };
         let sink = super::EmitterSink {
             emitter: emitter.clone(),
+            redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
         };
         sink.attach_changed(1, "n1");
         assert_eq!(events().len(), 1);
@@ -2571,6 +2598,73 @@ mod tests {
         assert_eq!(all[4]["replay"], true);
         assert!(all[2].get("replay").is_none());
         assert_eq!(all[4]["steps"], all[2]["steps"]);
+    }
+
+    /// chela#782: a direct `bg` answer emits `bg_state` before its `command_reply`, and a
+    /// panicking source becomes one `unavailable` event with the existing prose.
+    #[test]
+    fn emitter_sink_puts_bg_state_before_the_reply() {
+        use chela_transport::session_spool::reader::{BgAnswer, ReaderEventSink};
+        #[derive(Clone, Default)]
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let capture = Capture::default();
+        let emitter = StreamEmitter::new(Box::new(capture.clone()), "t");
+        let events = || -> Vec<serde_json::Value> {
+            String::from_utf8(capture.0.lock().unwrap().clone())
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        };
+        let sink = super::EmitterSink {
+            emitter,
+            redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
+        };
+        let answer = BgAnswer {
+            items: vec![chela_transport::BgStateItem {
+                kind: chela_transport::BgStateItemKind::Monitor,
+                source: Some(chela_transport::BgStateSource::Session),
+                id: "0000000a".into(),
+                label: "watch".into(),
+                age_secs: 4,
+                idle_secs: None,
+            }],
+            queued: 2,
+            omitted: 1,
+            reply: "Background (1)".into(),
+        };
+        sink.bg_answer("b1", Some(&answer));
+        let all = events();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0]["type"], "bg_state");
+        assert_eq!(all[0]["input_id"], "b1");
+        assert_eq!(all[0]["state"], "ok");
+        assert_eq!(all[0]["queued"], 2);
+        assert_eq!(all[0]["omitted"], 1);
+        assert_eq!(all[0]["items"][0]["source"], "session");
+        assert_eq!(all[1]["type"], "command_reply");
+        assert_eq!(all[1]["command"], "bg");
+        assert_eq!(all[1]["lines"][0], "Background (1)");
+        sink.bg_answer("b2", None);
+        let all = events();
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[2]["type"], "bg_state");
+        assert_eq!(all[2]["input_id"], "b2");
+        assert_eq!(all[2]["state"], "unavailable");
+        assert!(all[2].get("items").is_none(), "{}", all[2]);
+        assert!(all[2].get("queued").is_none(), "{}", all[2]);
+        assert!(all[2].get("omitted").is_none(), "{}", all[2]);
+        assert_eq!(all[3]["type"], "command_reply");
+        assert_eq!(all[3]["lines"][0], "Background: state unavailable");
     }
 
     /// chela#417: the `task_start` a framed prompt emits gives the plan its task number
@@ -3250,6 +3344,7 @@ mod tests {
         let capture = approval_gate::Shared::default();
         let sink = EmitterSink {
             emitter: StreamEmitter::new(Box::new(capture.clone()), "t"),
+            redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
         };
         let frame = Frame {
             kind: FrameKind::Steer,
@@ -3819,7 +3914,15 @@ mod tests {
                 "hard STOP must cancel a running turn (unarmed={unarmed})"
             );
             assert!(background.halted());
-            assert!(demux.end_turn(&EmitterSink { emitter }, || true).is_none());
+            assert!(demux
+                .end_turn(
+                    &EmitterSink {
+                        emitter,
+                        redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
+                    },
+                    || true
+                )
+                .is_none());
             std::fs::remove_file(&stop_file).unwrap();
             if let Some(p) = &started.proactive {
                 assert!(hub.offer(WakeSource::BackgroundDone));
@@ -3842,6 +3945,7 @@ mod tests {
         let emitter = StreamEmitter::new(Box::new(std::io::sink()), "test");
         let sink = EmitterSink {
             emitter: emitter.clone(),
+            redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
         };
         let token = CancellationToken::new();
         let mut runtime = wake_runtime(requests.clone());

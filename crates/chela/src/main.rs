@@ -42,6 +42,7 @@ use chela_providers::{classify_auth_failure, resolve_startup_auth};
 use chela_tools::msg_send::MSG_SEND_TOOL;
 use chela_tools::{AnthropicRuntimeClient, ChelaToolExecutor};
 use chela_transport::scrub::whole_text;
+use chela_transport::session_spool::reader::{BackgroundQuery, BgAnswer};
 use chela_transport::text::TextRenderer;
 use chela_transport::{EndReason, Event, ExitCode, StreamEmitter, UsageTotals};
 use sha2::{Digest, Sha256};
@@ -250,7 +251,7 @@ OPTIONS:
                           switch, which changes spend and can send the conversation to
                           another provider. Use a new key for every session.
         --allow-chat-commands  With --interactive --input-format stream-json: accept
-                          signed steer and the compact and goal command frames
+                          signed steer and the compact, goal and bg command frames
                           without --approval-channel. Does not harden chela or
                           change permissions for other frames or tools.
         --proactive           Let timers and background work wake an interactive chat with a goal.
@@ -1136,7 +1137,7 @@ struct CommonOptions {
     approval_channel: bool,
     /// `--allow-set-model`: accept signed `set_model` frames without the channel.
     allow_set_model: bool,
-    /// `--allow-chat-commands`: accept signed steer, compact and goal without the channel.
+    /// `--allow-chat-commands`: accept signed steer, compact, goal and bg without the channel.
     allow_chat_commands: bool,
     /// chela#609: `--approval-commands auto` — no default `require_approval` for command tools.
     approval_commands_auto: bool,
@@ -6523,6 +6524,8 @@ struct RuntimeBundle {
     text_renderer: Option<Arc<Mutex<TextRenderer>>>,
     /// chela#1011 UX4: the tray / `/bg` view, installed next to the pending-tool handle.
     background_view: chela_transport::text::BackgroundHandle,
+    /// chela#782: the reader-side snapshot for a framed `bg` with empty args.
+    background_query: Arc<dyn BackgroundQuery>,
     _mcp_runtime_guard: Option<tokio::runtime::Runtime>,
     skill_summaries: Vec<(String, String)>,
     skill_count: usize,
@@ -7918,24 +7921,27 @@ fn build_runtime_with_emitter(
         Some(hub) => executor.with_wake(Arc::clone(hub)),
         None => executor,
     };
-    // chela#1011 UX4: running background agents and monitors as plain data for the
-    // tray and `/bg` (chela-transport needs no chela-tools dependency).
+    // chela#1011 UX4 / chela#782: running background agents and monitors as plain data for
+    // the tray, `/bg` and a framed `bg_state`. Both executors are read: the session
+    // runtime's (`session`) and, for an `agent/` model, the policy bridge's (`bridge`).
     // `background` is `None` when subagents are disabled: no agents, monitors only.
-    let monitor_snapshot = executor.monitor_snapshot();
-    let agents_view = background.clone();
-    let bg_redactor = secret_redactor.clone();
-    let background_view: chela_transport::text::BackgroundHandle = Arc::new(move || {
-        let now = std::time::Instant::now();
-        let entries = agents_view
-            .as_ref()
-            .map(|b| b.snapshot())
-            .unwrap_or_default()
-            .into_iter();
-        entries
-            .chain(monitor_snapshot.entries())
-            .map(|e| bg_view(e, now, &bg_redactor))
-            .collect()
+    let mut monitors = vec![(
+        chela_transport::BgStateSource::Session,
+        executor.monitor_snapshot(),
+    )];
+    if let Some(snapshot) = bridge.as_ref().map(|b| b.monitor_snapshot()) {
+        monitors.push((chela_transport::BgStateSource::Bridge, snapshot));
+    }
+    let background_source = Arc::new(BackgroundSource {
+        agents: background.clone(),
+        monitors,
+        redactor: secret_redactor.clone(),
     });
+    let background_view: chela_transport::text::BackgroundHandle = {
+        let source = Arc::clone(&background_source);
+        Arc::new(move || source.read_snapshot().views)
+    };
+    let background_query: Arc<dyn BackgroundQuery> = background_source;
     // Add skill tool spec to extra_tools so the provider sends it to the model.
     let mut extra_tools = extra_tools;
     push_wake_tool(&mut extra_tools, &allowed);
@@ -8617,6 +8623,7 @@ fn build_runtime_with_emitter(
         model_for_pricing,
         text_renderer,
         background_view,
+        background_query,
         _mcp_runtime_guard,
         skill_summaries,
         skill_count,
@@ -9285,6 +9292,7 @@ fn run_one_shot_with_lifetime(
         text_renderer,
         // chela#1011 UX4: one-shot mode has no `/bg` and no pinned block to tray.
         background_view: _,
+        background_query: _,
         _mcp_runtime_guard,
         skill_summaries: _,
         skill_count,
@@ -10201,6 +10209,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         mut model_for_pricing,
         text_renderer,
         background_view,
+        background_query: _,
         _mcp_runtime_guard,
         skill_summaries,
         skill_count,
@@ -12208,13 +12217,21 @@ const REPLY_COLS: usize = 120;
 /// The most skills one `/skills` reply lists; the rest is a count.
 const SKILLS_REPLY_MAX: usize = 200;
 
+/// `/bg`'s prose for one already-read list.
+fn bg_views_reply(views: &[chela_transport::text::BgView]) -> String {
+    if views.is_empty() {
+        "Background: nothing running".to_string()
+    } else {
+        chela_transport::text::bg_list_lines(views, REPLY_COLS).join("\n")
+    }
+}
+
 /// `/bg` in a stream-json session (chela#463): the rows the text renderer lists. A snapshot
 /// that panics is "state unavailable", never "nothing running" (chela#1053 M2).
 fn bg_reply(views: &chela_transport::text::BackgroundHandle) -> String {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| views())) {
-        Ok(views) if views.is_empty() => "Background: nothing running".to_string(),
-        Ok(views) => chela_transport::text::bg_list_lines(&views, REPLY_COLS).join("\n"),
-        Err(_) => "Background: state unavailable".to_string(),
+        Ok(views) => bg_views_reply(&views),
+        Err(_) => chela_transport::text::BG_UNAVAILABLE_LIST.to_string(),
     }
 }
 
@@ -14084,6 +14101,133 @@ fn bg_view(
         idle: (e.last_activity != e.started).then(|| since(e.last_activity)),
         id: chela_tools::monitor::display_label(&e.id, Some(secrets)),
         label: chela_tools::monitor::display_label(&e.label, Some(secrets)),
+    }
+}
+
+/// chela#782: `bg_state` limits (items, label and id in characters).
+const BG_STATE_MAX_ITEMS: usize = 50;
+const BG_STATE_LABEL_MAX: usize = 200;
+const BG_STATE_ID_MAX: usize = 128;
+
+/// A string cut to at most `max` characters, ending in `…` when cut.
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let mut cut: String = text.chars().take(max.saturating_sub(1)).collect();
+        cut.push('…');
+        cut
+    }
+}
+
+/// chela#782: the `bg_state` items from display rows already in report order, capped at
+/// the item limit; also returns how many items were left out.
+fn bg_state_items(
+    rows: &[(
+        Option<chela_transport::BgStateSource>,
+        chela_transport::text::BgView,
+    )],
+) -> (Vec<chela_transport::BgStateItem>, usize) {
+    use chela_transport::text::BgViewKind;
+    use chela_transport::{BgStateItem, BgStateItemKind};
+    let mut items: Vec<BgStateItem> = rows
+        .iter()
+        .map(|(source, view)| {
+            let kind = match view.kind {
+                BgViewKind::Agent => BgStateItemKind::Agent,
+                BgViewKind::Monitor => BgStateItemKind::Monitor,
+            };
+            BgStateItem {
+                kind,
+                source: match kind {
+                    BgStateItemKind::Agent => None,
+                    BgStateItemKind::Monitor => *source,
+                },
+                id: truncate_chars(&view.id, BG_STATE_ID_MAX),
+                label: truncate_chars(&view.label, BG_STATE_LABEL_MAX),
+                age_secs: view.age.as_secs(),
+                idle_secs: view.idle.map(|idle| idle.as_secs()),
+            }
+        })
+        .collect();
+    let omitted = items.len().saturating_sub(BG_STATE_MAX_ITEMS);
+    items.truncate(BG_STATE_MAX_ITEMS);
+    (items, omitted)
+}
+
+/// chela#782: the session's background sources, read together for the tray, `/bg` and the
+/// framed `bg_state` answer.
+struct BackgroundSource {
+    agents: Option<Arc<chela_tools::subagent::Background>>,
+    monitors: Vec<(
+        chela_transport::BgStateSource,
+        chela_tools::monitor::MonitorSnapshot,
+    )>,
+    redactor: chela_context::redactor::SecretRedactor,
+}
+
+struct BackgroundSnapshot {
+    views: Vec<chela_transport::text::BgView>,
+    answer: BgAnswer,
+}
+
+impl BackgroundSource {
+    /// Read every source once: agents first, then monitors from both executors, oldest
+    /// first. A source panic propagates; callers turn it into "state unavailable".
+    fn read_snapshot(&self) -> BackgroundSnapshot {
+        let now = std::time::Instant::now();
+        let (agents, queued) = self
+            .agents
+            .as_ref()
+            .map_or_else(|| (Vec::new(), 0), |bg| bg.snapshot_with_queued());
+        let mut monitor_rows: Vec<(
+            chela_transport::BgStateSource,
+            chela_tools::subagent::BgEntry,
+        )> = Vec::new();
+        for (source, snapshot) in &self.monitors {
+            monitor_rows.extend(snapshot.entries().into_iter().map(|entry| (*source, entry)));
+        }
+        monitor_rows.sort_by_key(|(_, entry)| entry.started);
+        let rows: Vec<(
+            Option<chela_transport::BgStateSource>,
+            chela_tools::subagent::BgEntry,
+        )> = agents
+            .into_iter()
+            .map(|entry| (None, entry))
+            .chain(
+                monitor_rows
+                    .into_iter()
+                    .map(|(source, entry)| (Some(source), entry)),
+            )
+            .collect();
+        let views: Vec<chela_transport::text::BgView> = rows
+            .iter()
+            .map(|(_, entry)| bg_view(entry.clone(), now, &self.redactor))
+            .collect();
+        let item_rows: Vec<(
+            Option<chela_transport::BgStateSource>,
+            chela_transport::text::BgView,
+        )> = rows
+            .iter()
+            .map(|(source, _)| *source)
+            .zip(views.iter().cloned())
+            .collect();
+        let (items, omitted) = bg_state_items(&item_rows);
+        BackgroundSnapshot {
+            answer: BgAnswer {
+                items,
+                queued,
+                omitted,
+                reply: bg_views_reply(&views),
+            },
+            views,
+        }
+    }
+}
+
+impl BackgroundQuery for BackgroundSource {
+    fn read(&self) -> BgAnswer {
+        self.read_snapshot().answer
     }
 }
 
@@ -28401,6 +28545,97 @@ mod repl_reply_tests {
         let reply = bg_reply(&broken);
         std::panic::set_hook(hook);
         assert_eq!(reply, "Background: state unavailable");
+    }
+
+    #[test]
+    fn bg_state_items_caps_at_fifty_and_reports_omitted() {
+        let rows: Vec<_> = (0..51)
+            .map(|i| {
+                (
+                    Some(chela_transport::BgStateSource::Session),
+                    BgView {
+                        kind: BgViewKind::Monitor,
+                        id: format!("{i:08x}"),
+                        label: format!("m{i}"),
+                        age: Duration::from_secs(i),
+                        idle: None,
+                    },
+                )
+            })
+            .collect();
+        let (items, omitted) = super::bg_state_items(&rows);
+        assert_eq!(items.len(), 50);
+        assert_eq!(omitted, 1);
+        assert_eq!(items[0].id, "00000000");
+        assert_eq!(items[49].id, "00000031");
+        assert_eq!(items[0].kind, chela_transport::BgStateItemKind::Monitor);
+        assert_eq!(
+            items[0].source,
+            Some(chela_transport::BgStateSource::Session)
+        );
+        assert_eq!(items[0].age_secs, 0);
+    }
+
+    #[test]
+    fn bg_state_items_cuts_long_labels_and_ids_and_agents_have_no_source() {
+        let rows = vec![
+            (
+                None,
+                BgView {
+                    kind: BgViewKind::Agent,
+                    id: "x".repeat(200),
+                    label: "é".repeat(250),
+                    age: Duration::from_secs(1),
+                    idle: Some(Duration::from_secs(1)),
+                },
+            ),
+            (
+                Some(chela_transport::BgStateSource::Bridge),
+                BgView {
+                    kind: BgViewKind::Monitor,
+                    id: "0000000b".into(),
+                    label: "bridge watch".into(),
+                    age: Duration::from_secs(2),
+                    idle: None,
+                },
+            ),
+        ];
+        let (items, omitted) = super::bg_state_items(&rows);
+        assert_eq!(omitted, 0);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].kind, chela_transport::BgStateItemKind::Agent);
+        assert_eq!(items[0].source, None);
+        assert_eq!(items[0].id.chars().count(), 128);
+        assert!(items[0].id.ends_with('…'));
+        assert_eq!(items[0].label.chars().count(), 200);
+        assert!(items[0].label.ends_with('…'));
+        assert_eq!(items[0].idle_secs, Some(1));
+        assert_eq!(items[1].kind, chela_transport::BgStateItemKind::Monitor);
+        assert_eq!(
+            items[1].source,
+            Some(chela_transport::BgStateSource::Bridge)
+        );
+        assert_eq!(items[1].idle_secs, None);
+    }
+
+    #[test]
+    fn bg_state_label_with_secret_and_newline_is_masked_and_on_one_line() {
+        let token = format!("ghp_{}", "a".repeat(36));
+        let now = std::time::Instant::now();
+        let entry = chela_tools::subagent::BgEntry {
+            id: "call_7".into(),
+            kind: chela_tools::subagent::BgKind::Agent,
+            label: format!("rev {token}\nsecond"),
+            started: now,
+            last_activity: now,
+        };
+        let none = chela_context::redactor::SecretRedactor::new(&Default::default());
+        let view = super::bg_view(entry, now, &none);
+        let (items, _) = super::bg_state_items(&[(None, view)]);
+        let label = &items[0].label;
+        assert!(!label.contains("ghp_"), "{label}");
+        assert!(label.contains("[REDACTED:github-token]"), "{label}");
+        assert!(!label.contains('\n') && !label.contains('\r'), "{label:?}");
     }
 
     fn skill(name: &str) -> (String, String) {
