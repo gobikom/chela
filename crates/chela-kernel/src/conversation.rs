@@ -4337,8 +4337,19 @@ where
         };
         // chela#10: a replay never enters the model's context, nor do its images.
         drop(self.tool_executor.take_images());
+        let display = self.tool_executor.take_display();
         match result {
-            Ok(output) => ApprovedOutcome::Ran { ok: true, output },
+            Ok(output) => match display
+                .map(|display| display.status)
+                .filter(|status| status.failed() || status.unknown())
+                .and_then(chela_context::ResultStatus::label)
+            {
+                Some(reason) => ApprovedOutcome::Ran {
+                    ok: false,
+                    output: format!("command failed: {reason}\n{output}"),
+                },
+                None => ApprovedOutcome::Ran { ok: true, output },
+            },
             Err(error) => ApprovedOutcome::Ran {
                 ok: false,
                 output: error.to_string(),
@@ -6178,6 +6189,7 @@ where
         self.mail.reset(self.session_store.as_mut());
         self.turn_number = 0;
         self.task_state = None;
+        self.pending_retry = None;
         self.task_created_by_wake = false;
         // chela#554 review I1 (dev-glm): step tracking is task-scoped — a
         // reset between tasks must not leave the previous task's phase/step
@@ -10665,6 +10677,32 @@ mod tests {
         runtime.retry_with(None, true);
         runtime.run_turn("new retry").unwrap();
         assert_eq!(runtime.api_client.0, 0);
+    }
+
+    #[test]
+    fn reset_discards_a_pending_retry_without_resetting_the_next_framed_budget() {
+        struct Budget(u32);
+        impl ApiClient for Budget {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                SimpleApi.stream(request)
+            }
+            fn reset_task_budget(&mut self) -> TaskBudgetReset {
+                self.0 = 0;
+                TaskBudgetReset::Applied
+            }
+        }
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            Budget(42),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec![],
+        );
+        runtime.retry_with(Some(TaskState::new("old task")), true);
+        runtime.reset().unwrap();
+        runtime.set_framed_prompt("new prompt");
+        runtime.run_turn("new prompt").unwrap();
+        assert_eq!((runtime.task_state(), runtime.api_client.0), (None, 42));
     }
 
     #[test]
@@ -26944,6 +26982,57 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             );
             let ran = ran.borrow().clone();
             (outcome, ran)
+        }
+
+        #[test]
+        fn approved_command_requires_a_clean_status() {
+            use chela_context::{Preview, ResultStatus, ToolDisplay};
+
+            struct Displaying(ResultStatus);
+            impl ToolExecutor for Displaying {
+                fn execute(&mut self, _: &str, _: &str) -> Result<String, ToolError> {
+                    Ok("command output".into())
+                }
+                fn take_display(&mut self) -> Option<ToolDisplay> {
+                    Some(ToolDisplay {
+                        status: self.0,
+                        preview: Preview::Unavailable,
+                        milestone: None,
+                    })
+                }
+            }
+            impl SkillPreparer for Displaying {
+                fn prepare_skill(&self, _: &str) -> Result<SkillExecution, ToolError> {
+                    unreachable!("no skill call")
+                }
+            }
+
+            for (status, reason) in [
+                (ResultStatus::Clean, None),
+                (ResultStatus::Exit(0), None),
+                (ResultStatus::ReadError, Some("read error")),
+                (ResultStatus::ReapFailed, Some("reap failed")),
+                (ResultStatus::Unknown, Some("status unknown")),
+            ] {
+                let mut runtime = ConversationRuntime::new(
+                    Session::new(),
+                    SimpleApi,
+                    Displaying(status),
+                    engine(),
+                    vec![],
+                );
+                let crate::ApprovedOutcome::Ran { ok, output } =
+                    runtime.run_approved_tool("bash", r#"{"command":"true"}"#)
+                else {
+                    panic!("approval refused: {status:?}");
+                };
+                assert_eq!(ok, reason.is_none(), "{status:?}");
+                let expected = reason.map_or_else(
+                    || "command output".into(),
+                    |reason| format!("command failed: {reason}\ncommand output"),
+                );
+                assert_eq!(output, expected);
+            }
         }
 
         /// chela#1180: `run_approved_call` hands the exact id, tool and input to `execute_call`,
