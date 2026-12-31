@@ -120,7 +120,12 @@ fn run_row(run: &AgentRun) -> Row {
     let secs = secs.unwrap_or_default();
     let [kind, model, at] = [&run.kind, &run.model, &run.state].map(|text| shown(text));
     let styles = [Style::new(), dim, state, dim, dim];
-    row([kind, model, at, run.work.clone(), secs], styles)
+    let work = if run.reason.is_empty() {
+        run.work.clone()
+    } else {
+        run.reason.clone()
+    };
+    row([kind, model, at, work, secs], styles)
 }
 
 /// #469: the rows of a Tasks or MCP answer, the id or the name first, without the last `hidden` cells.
@@ -493,6 +498,7 @@ mod tests {
             state: state.into(),
             running: state == "running",
             work: work.into(),
+            reason: String::new(),
             secs,
             since: None,
         }
@@ -1124,6 +1130,43 @@ mod tests {
             answer(&mut live, at, Ok(new));
             panel.confirm = Some((at * 3, asked.clone(), None, Instant::now()));
             assert!(panel.pending(&live).is_some(), "{id}");
+        }
+    }
+
+    #[test]
+    fn ended_agent_rows_show_a_clean_clipped_reason() {
+        let _g = events::display_test_lock();
+        for width in [80u16, 40] {
+            let mut live = Live::test();
+            events::apply(
+                r#"{"type":"subagent_start","call_id":"c","subagent_type":"review"}"#,
+                &mut live,
+                width,
+            );
+            let end = serde_json::json!({"type":"subagent_end", "call_id":"c", "status":"error",
+                "reason":format!("Bad\u{7} request {}\nnot shown", "界".repeat(100)), "child_log":"/private/child.log"});
+            let transcript = events::apply(&end.to_string(), &mut live, width);
+            let ended: String = transcript
+                .last()
+                .unwrap()
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            assert!(
+                ended.contains("error") && ended.contains("Bad request"),
+                "{ended}"
+            );
+            assert!(unicode_width::UnicodeWidthStr::width(ended.as_str()) <= usize::from(width));
+            let mut panel = Panel::default();
+            let rows = shown_rows(&mut panel, &live, usize::from(width - 2), 6);
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            assert!(
+                row.contains("error") && row.contains("Bad request"),
+                "{row}"
+            );
+            assert!(!row.contains('\u{7}') && !row.contains('\n') && !row.contains("child.log"));
+            assert!(unicode_width::UnicodeWidthStr::width(row.as_str()) <= usize::from(width - 2));
         }
     }
 
