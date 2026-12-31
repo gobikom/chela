@@ -1591,9 +1591,15 @@ fn allow_chat_commands_advertises_and_runs_only_compact_and_goal() {
 #[test]
 fn allow_chat_commands_reports_when_a_reply_only_steer_is_applied() {
     let sandbox = Sandbox::new();
-    let (mock, gate) = held_mock(0, |n| match n {
-        0 => Reply::goal(),
-        _ => Reply::text("ok"),
+    let gates = [Gate::default(), Gate::default()];
+    let waits = gates.clone();
+    let mock = Mock::start(move |_, n| {
+        waits[n].wait();
+        if n == 0 {
+            Reply::goal()
+        } else {
+            Reply::text("ok")
+        }
     });
     let mut chat = Chat::start_as(
         Loop::Framed,
@@ -1605,14 +1611,17 @@ fn allow_chat_commands_reports_when_a_reply_only_steer_is_applied() {
     assert_eq!(chat.events()[0]["steer_outcomes"], true);
     chat.say("run it");
     chat.wait("the request", |c| c.mock.bodies().len() == 1);
-    chat.scoped_steer("steer this reply");
-    gate.open();
+    let id = chat.scoped_steer("steer this reply");
+    gates[0].open();
+    chat.wait("the second request", |c| c.mock.bodies().len() == 2);
+    // The receipt is out while the request that carries the steer has no answer yet.
+    chat.wait_event("steer_applied", "");
+    gates[1].open();
     chat.wait_turns(1);
     let events = chat.events();
     let at = |kind: &str| events.iter().position(|e| e["type"] == kind).unwrap();
     let applied = at("steer_applied");
-    assert_eq!(events[applied]["input_seqs"], json!([2]));
-    assert_eq!(events[at("input_received")]["input_seq"], 2);
+    assert_eq!(events[applied]["input_ids"], json!([id]));
     let reply = events
         .iter()
         .position(|e| e["type"] == "message" && e["text"] == "ok")
@@ -2773,11 +2782,18 @@ fn steers_reach_the_running_turn_as_one_message() {
         assert_eq!(chat.steer("then right"), "steer");
         gate.open();
         chat.wait_turns(1);
+        let ids: Vec<_> = chat
+            .events()
+            .iter()
+            .filter(|e| e["type"] == "input_ack")
+            .skip(1)
+            .map(|e| e["input_id"].clone())
+            .collect();
         let events = chat.events();
         let applied = events.iter().position(|e| e["type"] == "steer_applied");
         if kind == Loop::Framed {
             let at = applied.expect("framed steer receipt");
-            assert_eq!(events[at]["input_seqs"], json!([2, 3]));
+            assert_eq!(events[at]["input_ids"], json!(ids));
             let reply = events
                 .iter()
                 .position(|e| e["type"] == "message" && e["text"] == "ok")
@@ -2895,7 +2911,7 @@ fn a_turn_retry_resends_an_applied_reply_only_steer_without_another_outcome() {
     let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
     chat.say("run it");
     chat.wait("the request", |c| c.mock.bodies().len() == 1);
-    chat.scoped_steer("keep steering");
+    let id = chat.scoped_steer("keep steering");
     gate.open();
     chat.wait_event("turn_retry", "");
     chat.wait_turns(1);
@@ -2910,9 +2926,9 @@ fn a_turn_retry_resends_an_applied_reply_only_steer_without_another_outcome() {
         .events()
         .into_iter()
         .filter(|e| e["type"] == "steer_applied")
-        .map(|e| e["input_seqs"].clone())
+        .map(|e| e["input_ids"].clone())
         .collect();
-    assert_eq!(applied, [json!([2])]);
+    assert_eq!(applied, [json!([id])]);
     assert!(chat.undelivered().is_empty());
     chat.finish();
 }

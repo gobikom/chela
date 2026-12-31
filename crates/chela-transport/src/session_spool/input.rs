@@ -736,6 +736,18 @@ mod tests {
             panic!("signed steer was refused");
         };
         assert_eq!(frame.payload["only_this_reply"], true);
+
+        // An explicit `false` is signed as sent, not as if it had been left out.
+        let mut value = value;
+        value["only_this_reply"] = false.into();
+        let mut stripped: serde_json::Value =
+            serde_json::from_str(&sign_frame(&key(), &value)).unwrap();
+        stripped.as_object_mut().unwrap().remove("only_this_reply");
+        let mut verifier = FrameVerifier::new(key());
+        assert!(matches!(
+            verifier.verify_line(&stripped.to_string()),
+            Verified::Unauthenticated
+        ));
     }
 
     #[test]

@@ -3153,7 +3153,11 @@ mod tests {
     #[test]
     fn steer_applied_draws_no_row() {
         let mut live = Live::default();
-        assert!(line(r#"{"type":"steer_applied","input_seqs":[2,3]}"#, &mut live).is_empty());
+        assert!(line(
+            r#"{"type":"steer_applied","input_ids":["a","b"]}"#,
+            &mut live
+        )
+        .is_empty());
     }
 
     #[test]

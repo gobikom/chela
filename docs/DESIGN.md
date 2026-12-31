@@ -768,7 +768,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     `--approval-channel` and `CHELA_INPUT_EVENTS=1`, framed sessions also advertise
     `process_start.input_events: true` and report queued work as described below.
     Framed steer receipts do not need the environment flag.
-    A steer applied mid-turn never gets `input_taken`; a framed one gets `steer_applied`.
+    A steer applied mid-turn gets no `input_taken`, unless a rollback made it a later prompt;
+    a framed one gets `steer_applied`.
     These events are written under the stdin reader's lock, so a client must keep draining
     stdout: one that stops reading also stops chela reading stdin, a typed `STOP` included
     (SIGINT still works). chela-tui turns them on for its child and reads stdout on its own
@@ -1360,9 +1361,12 @@ resume(session_id) -> session                           # reattach from SQLite s
     `only_this_reply`, covered by the MAC like every field. `false` means the same as leaving
     it out; a non-boolean value is `malformed`. A reply-only steer is rejected with `steer_unavailable`
     if no turn can take it (including a closed or full inbox), never queued as a prompt.
-    Before sending a request that first includes framed steers, the session emits
-    `steer_applied {input_seqs:[…]}`, in message order, using the same `n` values as
-    `input_received.input_seq`. This requires no input-events opt-in. Rollback can
+    Just before the request that first includes framed steers, the session emits
+    `steer_applied {input_ids:[…]}`, in message order, with the ids their `input_ack` carried
+    (frame numbers restart when a client reattaches). From then on the steer belongs to the
+    reply, like its prompt: if the request cannot be sent (a refused budget, no free provider
+    slot) or fails, the turn's error is the answer and no rejection follows. The scope is about
+    admission: an applied steer stays in the history that later replies read. The receipt requires no input-events opt-in. Rollback can
     re-offer a steer without repeating the receipt; legacy steers can still fall back
     or get `not_delivered` after rollback. An accepted reply-only steer gets either
     that receipt or one rejected `input_ack` with `not_delivered` at the end of the turn,

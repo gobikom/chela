@@ -508,13 +508,14 @@ pub enum Event {
         kind: InputKind,
         waiting: usize,
     },
-    /// Framed steers first included in an outgoing request, in message order. Numbers are
-    /// `input_received.input_seq` values. A rolled-back retry can include the same steers
+    /// Framed steers that became part of the running reply, in message order, by the ids of
+    /// their frames (`input_ack.input_id`). Emitted before the request that first includes
+    /// them; if that request cannot be sent or fails, the turn's error says so. A rolled-back retry can include the same steers
     /// again without another event. A steer with `only_this_reply: true` never gets
     /// `not_delivered` after this event; a legacy steer can still fall back to a prompt
     /// or get `not_delivered` after rollback.
     SteerApplied {
-        input_seqs: Vec<u64>,
+        input_ids: Vec<String>,
     },
     /// chela#651 P1b: a tool call needs the human's approval (`--approval-channel`
     /// only). Answer with an `approval_answer` frame echoing `id` as `request_id`
@@ -5326,13 +5327,13 @@ mod subagent_event_tests {
     }
 
     #[test]
-    fn steer_applied_serializes_with_input_sequences_only() {
+    fn steer_applied_serializes_with_input_ids_only() {
         let applied = Event::SteerApplied {
-            input_seqs: vec![3, 5],
+            input_ids: vec!["a".into(), "b".into()],
         };
         assert_eq!(
             serde_json::to_string(&applied).unwrap(),
-            r#"{"type":"steer_applied","input_seqs":[3,5]}"#
+            r#"{"type":"steer_applied","input_ids":["a","b"]}"#
         );
         assert_eq!(applied.type_name(), "steer_applied");
     }

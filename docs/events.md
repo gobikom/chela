@@ -57,9 +57,11 @@ about command tools and framed chat input:
 - `steer_outcomes: true` (chela#763), advertised alongside `steer: true`: steers support
   `only_this_reply: true` and `steer_applied` receipts.
 
-`steer_applied {input_seqs}` lists newly applied framed steers, by their
-`input_received.input_seq`, in the order they enter the outgoing conversation request.
-It does not imply a successful provider response or that the provider acted on the steer.
+`steer_applied {input_ids}` lists newly applied framed steers, by their
+`input_ack.input_id`, in the order they enter the conversation of the running reply. It is
+written just before the request that first includes them. It does not imply that the request
+was sent or answered (the turn's error tells that) or that the model acted on the steer.
+An applied steer stays in the history that later replies read.
 It needs no input-events opt-in and is never emitted for a plain Terminal steer. After
 rollback a retry can include the same steer without repeating its receipt. A steer with
 `only_this_reply: true` never becomes a prompt: it is rejected with `steer_unavailable`

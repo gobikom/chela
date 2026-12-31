@@ -1079,8 +1079,8 @@ fn run_framed_loop(
         let demux = demux.clone();
         let emitter = emitter.clone();
         move |slots| {
-            demux.steer_applied(slots, |input_seqs| {
-                emitter.emit_lossy(&Event::SteerApplied { input_seqs });
+            demux.steer_applied(slots, |input_ids| {
+                emitter.emit_lossy(&Event::SteerApplied { input_ids });
             });
         }
     });

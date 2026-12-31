@@ -173,20 +173,20 @@ impl Demux {
         None
     }
 
-    /// The kernel offers this batch just before sending its request, which may fail.
+    /// The kernel offers this batch just before its request, which may still not be sent.
     /// Report newly applied steers under the admission lock so receipts always come first.
-    /// Slots, unlike signed frame numbers, cannot repeat across attach epochs within one turn.
-    pub fn steer_applied(&self, slots: &[usize], report: impl FnOnce(Vec<u64>)) {
+    /// Frame numbers restart when a client reattaches, so the receipt names ids.
+    pub fn steer_applied(&self, slots: &[usize], report: impl FnOnce(Vec<String>)) {
         let mut queue = self.lock();
-        let input_seqs: Vec<_> = slots
+        let input_ids: Vec<_> = slots
             .iter()
             .filter_map(|&slot| {
                 let (frame, applied) = &mut queue.steers[slot];
-                (!std::mem::replace(applied, true)).then(|| frame.n())
+                (!std::mem::replace(applied, true)).then(|| frame.id().map(str::to_string))?
             })
             .collect();
-        if !input_seqs.is_empty() {
-            report(input_seqs);
+        if !input_ids.is_empty() {
+            report(input_ids);
         }
     }
 
@@ -2067,6 +2067,22 @@ mod tests {
         }
         assert_scoped_steer_refused(&mut f, cap + 1);
         assert_eq!(inbox.close().len(), WORK_QUEUE_CAPACITY);
+    }
+
+    /// A reattach restarts the frame numbers inside one turn; the ids still tell steers apart.
+    #[test]
+    fn applied_steers_keep_their_ids_across_a_reattach() {
+        let (mut f, _) = steered();
+        f.reader.handle(steer("old", 2));
+        f.reader.context.verifier.lock().unwrap().accept_hello();
+        f.reader.handle(signed(
+            serde_json::json!({"type":"steer", "id":"new", "epoch":1, "n":2, "text":"hi"}),
+        ));
+        let mut told = Vec::new();
+        f.demux.steer_applied(&[0], |ids| told.push(ids));
+        f.demux.steer_applied(&[0, 1], |ids| told.push(ids));
+        f.demux.steer_applied(&[0, 1], |ids| told.push(ids));
+        assert_eq!(told, [["old"], ["new"]]);
     }
 
     #[test]
