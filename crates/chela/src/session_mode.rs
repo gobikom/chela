@@ -1419,9 +1419,6 @@ fn run_framed_loop(
                                     Some(bundle.secret_redactor.display_safe(goal)),
                                     Some(runtime.goal_saved()),
                                 ),
-                                None if runtime.goal_load_error().is_some() => {
-                                    (GoalStateKind::Unreadable, None, None)
-                                }
                                 None => (GoalStateKind::None, None, None),
                             };
                             emitter.emit_lossy(&Event::GoalState {

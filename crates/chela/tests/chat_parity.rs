@@ -2269,6 +2269,12 @@ fn goal_state_before_reply(chat: &mut Chat, id: &str) -> Value {
     };
     chat.wait("the goal_state and its reply", |c| find(c).is_some());
     let (state, reply, event) = find(chat).expect("just seen");
+    let sent = chat
+        .events()
+        .iter()
+        .filter(|e| e["type"] == "goal_state" && e["input_id"] == id)
+        .count();
+    assert_eq!(sent, 1, "{}", chat.report());
     assert!(
         state < reply,
         "goal_state must precede the reply: {}",
@@ -2341,6 +2347,32 @@ fn framed_goal_state_reports_saved_false_without_a_store() {
     assert_eq!(state["state"], "set");
     assert_eq!(state["text"], "ship it");
     assert_eq!(state["saved"], false);
+    chat.finish();
+}
+
+/// `saved` compares with the stored row, and a failed write still tells the goal that is in use.
+#[test]
+fn framed_goal_state_follows_the_store() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, _| Reply::text("ok"));
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+    let id = chat.frame(command_frame("goal", "ship it"));
+    assert_eq!(goal_state_before_reply(&mut chat, &id)["saved"], true);
+
+    let db = rusqlite::Connection::open(sandbox.path("chela-home/sessions.db")).unwrap();
+    assert_eq!(db.execute("UPDATE goals SET goal='other'", []).unwrap(), 1);
+    let id = chat.frame(command_frame("goal", ""));
+    let state = goal_state_before_reply(&mut chat, &id);
+    assert_eq!(state["text"], "ship it");
+    assert_eq!(state["saved"], false);
+
+    db.execute("DROP TABLE goals", []).unwrap();
+    let id = chat.frame(command_frame("goal", "a new goal"));
+    let state = goal_state_before_reply(&mut chat, &id);
+    assert_eq!(state["state"], "set");
+    assert_eq!(state["text"], "ship it");
+    assert_eq!(state["saved"], false);
+    assert_eq!(codes(&chat, "goal").last().unwrap(), "failed");
     chat.finish();
 }
 

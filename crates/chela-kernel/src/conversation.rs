@@ -3960,7 +3960,8 @@ where
         self.goal.as_deref()
     }
 
-    /// chela#772: whether the goal this runtime holds is the one in the session store.
+    /// chela#772: whether the session store holds the goal of this runtime. A store that is
+    /// missing or cannot be read answers `false`.
     pub fn goal_saved(&self) -> bool {
         let Some(goal) = self.goal.as_deref() else {
             return false;

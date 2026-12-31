@@ -131,8 +131,6 @@ pub enum GoalStateKind {
     Set,
     /// No goal is set.
     None,
-    /// The stored goal could not be loaded (`goal_load_error`).
-    Unreadable,
 }
 
 /// chela#651 P1a / chela#827 PR-A: `process_end.reason` — why a session
@@ -534,10 +532,10 @@ pub enum Event {
     GoalState {
         input_id: String,
         state: GoalStateKind,
-        /// The goal, redacted as in the reply, only when `state` is `set`.
+        /// The whole goal with secrets masked, only when `state` is `set`.
         #[serde(skip_serializing_if = "Option::is_none")]
         text: Option<String>,
-        /// Whether the goal is in the session store, only when `state` is `set`.
+        /// Whether the session store was read and holds this goal, only when `state` is `set`.
         #[serde(skip_serializing_if = "Option::is_none")]
         saved: Option<bool>,
     },
@@ -2215,7 +2213,7 @@ mod tests {
 
     use super::{
         CommitDecision, DeliveryFailure, EmitterInner, Event, ExitCode, FailureRecorder,
-        GoalStateKind, StreamEmitter, HEARTBEAT_INTERVAL,
+        StreamEmitter, HEARTBEAT_INTERVAL,
     };
     use std::fs::File;
     use std::io::{BufWriter, Write};
@@ -5395,16 +5393,6 @@ mod subagent_event_tests {
         assert_eq!(
             serde_json::to_string(&none).unwrap(),
             r#"{"type":"goal_state","input_id":"c","state":"none"}"#
-        );
-        let unreadable = Event::GoalState {
-            input_id: "d".into(),
-            state: GoalStateKind::Unreadable,
-            text: None,
-            saved: None,
-        };
-        assert_eq!(
-            serde_json::to_string(&unreadable).unwrap(),
-            r#"{"type":"goal_state","input_id":"d","state":"unreadable"}"#
         );
     }
 
