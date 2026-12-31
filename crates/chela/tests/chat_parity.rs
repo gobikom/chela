@@ -827,7 +827,10 @@ fn hard_stop_interrupts_a_held_reply_with_a_full_stderr_pipe() {
 
     // The kernel logs its own interruption before turn_end. Observe the dropped
     // request first, while neither the reply nor stderr can make progress.
-    socket.set_read_timeout(Some(WAIT)).unwrap();
+    // Give up before the provider client's own 60 s read timeout can close the connection.
+    socket
+        .set_read_timeout(Some(Duration::from_secs(45)))
+        .unwrap();
     let closed = socket.read(&mut [0]);
     assert!(
         matches!(closed, Ok(0)),
