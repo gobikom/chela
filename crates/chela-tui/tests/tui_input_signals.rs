@@ -366,11 +366,13 @@ fn a_job_sent_to_the_background_stops_again_and_fg_resumes_it() {
     until("the line sent after fg", || shell.lines() == "hello\n");
 }
 
-/// A TERM or HUP sent to a stopped job ends it and its session on the CONT.
+/// A TERM or HUP sent to a stopped job ends it and its session on the CONT, drawing nothing
+/// on the terminal that the shell has then.
 #[test]
 fn a_stopped_job_ends_by_a_signal_once_it_is_continued() {
     for (tag, signal) in [("term", libc::SIGTERM), ("hup", libc::SIGHUP)] {
         let (shell, pid, session) = job_in_a_shell(tag);
+        let before = shell.written().len();
         // SAFETY: the job of our own shell.
         unsafe {
             assert_eq!(libc::kill(pid, signal), 0);
@@ -379,9 +381,40 @@ fn a_stopped_job_ends_by_a_signal_once_it_is_continued() {
         let gone = |pid| state(pid).is_empty() || state(pid).starts_with('Z');
         until("the job ended", || gone(pid));
         until("the session ended", || gone(session));
+        std::thread::sleep(Duration::from_millis(100));
+        let written = shell.written();
+        let after = &written[before..];
+        for bad in [
+            "enter send",
+            "\x1b[?2004l",
+            "\x1b[<1u",
+            "\x1b[?25h",
+            "\x1b[?2004h",
+        ] {
+            assert!(
+                !after.contains(bad),
+                "{tag}: drew on the shell's terminal: {bad:?} in {after:?}"
+            );
+        }
         shell.send(b"echo $((40+2))x\r");
         until("the shell works", || shell.wrote("42x"));
     }
+}
+
+/// A stopped job that gets TERM and then `fg` ends the normal way, restoring the terminal.
+#[test]
+fn a_stopped_job_ended_by_a_signal_after_fg_keeps_the_normal_end() {
+    let (shell, pid, session) = job_in_a_shell("fg-term");
+    let before = shell.written().len();
+    // SAFETY: the job of our own shell.
+    unsafe { assert_eq!(libc::kill(pid, libc::SIGTERM), 0) };
+    shell.send(b"fg\r");
+    let gone = |pid| state(pid).is_empty() || state(pid).starts_with('Z');
+    until("the job ended", || gone(pid));
+    until("the session ended", || gone(session));
+    let restored = |needle: &str| shell.written()[before..].contains(needle);
+    until("bracketed paste off", || restored("\x1b[?2004l"));
+    until("cursor shape reset", || restored("\x1b[<1u"));
 }
 
 /// The shared fake-script writer (one source file, see `test-support/`).
