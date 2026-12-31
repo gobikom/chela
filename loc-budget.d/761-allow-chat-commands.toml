@@ -1,4 +1,8 @@
-# Refs chela#761: framed chat opt-in, startup/doctor facts and reader permission.
+# Refs chela#761: a framed client without the approval channel may opt in to signed steer, compact
+# and goal frames. chela gets the flag, its validation, the doctor key and the startup facts;
+# chela-transport gets the reader permission and the new startup field.
+# Measured production LOC against 4c05b865 (scripts/loc-count.py, tests excluded):
+# chela 32721 before, 32751 after; chela-transport 12939 before, 12970 after.
 [budgets]
 chela = 30
 chela-transport = 31

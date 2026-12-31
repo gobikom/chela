@@ -1586,6 +1586,33 @@ fn allow_chat_commands_advertises_and_runs_only_compact_and_goal() {
     chat.finish();
 }
 
+/// The operator goal survives a named continuation without the chat opt-in.
+#[test]
+fn allow_chat_commands_saves_the_goal_for_a_continued_session() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, _| Reply::text("ok"));
+    let mut chat = Chat::start_as(Loop::Framed, &sandbox, &mock, &["--allow-chat-commands"]);
+    let goal = "ship the change";
+    let id = chat.frame(command_frame("goal", goal));
+    assert_eq!(chat.wait_ack(&id)["status"], "accepted");
+    chat.wait_evidence(Evidence::Reply("goal", "goal set"));
+    chat.finish();
+
+    let session_id = sandbox.only_session_id();
+    let mut chat = Chat::start_as(Loop::Framed, &sandbox, &mock, &["--continue", &session_id]);
+    let id = chat.frame(command_frame("goal", "clear"));
+    let ack = chat.wait_ack(&id);
+    assert_eq!(ack["status"], "rejected", "{ack}");
+    assert_eq!(ack["reason"], "no_human_channel", "{ack}");
+    chat.say("go on");
+    chat.wait_turns(1);
+    let bodies = mock.bodies();
+    assert_eq!(bodies.len(), 1, "{bodies:#?}");
+    assert!(bodies[0].contains(goal), "{}", bodies[0]);
+    assert!(!chat.has(REPLY));
+    chat.finish();
+}
+
 /// `/tasks` and `/orchestrate` stay off in a session with CLI restrictions and say so; a reply
 /// goes through the redactor.
 #[test]

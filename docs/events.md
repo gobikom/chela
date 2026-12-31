@@ -47,9 +47,11 @@ about command tools and framed chat input:
   (`status`, `bg`, `skills`, `model`, `tasks`, `orchestrate`, `goal`, `compact`, `retry`,
   `changes`, `diff`, `undo`, `redo`).
   Proactive approval sessions also list `proactive`, and unattended ones list `proposals`.
-  A frame for either command when its flag is off gets `command_reply` with code
-  `unavailable`. With `--allow-chat-commands` and no `--approval-channel`, `commands` is
-  exactly `["compact", "goal"]`. Without either flag, it is left out.
+  With the approval channel, a frame for either command when its flag is off gets
+  `command_reply` with code `unavailable`. With `--allow-chat-commands` and no
+  `--approval-channel`, `commands` is exactly `["compact", "goal"]`. Every other command
+  name, including `proactive` and `proposals`, gets `input_ack` with status `rejected` and
+  reason `no_human_channel`, with no `command_reply`. Without either flag, `commands` is left out.
 - `steer: true` (chela#761): the framed session accepts signed `steer` frames, with
   `--approval-channel` or `--allow-chat-commands`. Otherwise it is left out.
 

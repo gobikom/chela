@@ -4082,6 +4082,15 @@ fn assert_sub_agents_keep_commands(tag: &str, flag: &str) {
         &[flag, "--policy", "allow-all", "--cwd", &ws],
         "{}",
     );
+    if flag == "--allow-chat-commands" {
+        let start = session
+            .seen
+            .iter()
+            .find(|e| e["type"] == "process_start")
+            .expect("parent process_start");
+        assert_eq!(start["steer"], true, "{start}");
+        assert_eq!(start["commands"], json!(["compact", "goal"]), "{start}");
+    }
     session.send(json!({"type": "prompt", "id": "p1", "text": "delegate"}));
     session.wait_for("turn_end", |e| e["type"] == "turn_end");
     let (events, _, root) = session.finish();
@@ -4102,7 +4111,10 @@ fn allow_chat_commands_steers_during_a_tool_and_prompts_when_idle() {
         |root| {
             let made = Command::new("mkfifo").arg(root.join("hold")).status();
             assert!(made.expect("mkfifo").success());
-            bash_call_sse("cat hold")
+            tool_call_sse(
+                "bash",
+                &json!({"command": "cat hold", "timeout": chela_tools::bash::MAX_TIMEOUT_MS}),
+            )
         },
         false,
         &[],

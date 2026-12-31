@@ -1268,17 +1268,20 @@ resume(session_id) -> session                           # reattach from SQLite s
     size}` or `{id, path, refused: <rule>}` with the reason on `policy_block`;
     **model switch** (chela#51, `--approval-channel` or `--allow-set-model` only, refused `not_permitted` otherwise): `set_model {model}` is a work frame, acked at once and run at the next turn boundary in arrival order with prompts, so a prompt sent before it runs on the old model and one sent after it on the new one; send `interrupt` first to switch now. `model` is 1 to 128 bytes, no control character, not starting with `-` (else `malformed`); a registry alias resolves as `/model` resolves it. The history is kept, and an `agent/` or `chela/` model not already in the chain is not built at runtime. Exactly one `model_switch_result {id, code, ...}` answers each accepted frame; on a success the audit `model_switch {from, to}` event comes just before it. `code` is `switched` (with `from`, `to`, `provider`, `provider_changed`, `in_chain`, `auth`: `ok|expired|unknown`; `in_chain: false` means the name was accepted as given and its spelling and sign-in are verified on the first turn, whose failure is that turn's normal error and is not undone), `already_active` (`from == to`), `invalid_model`, `restart_required`, `sign_in_required` (a stored login is expired, checked before any build) or `build_failed`. A failure changes nothing, carries the target's `provider` label and no model name or free text (detail goes to stderr, redacted). Only an explicit frame switches the model. A client of an older chela gets the frame refused `malformed`, so gate on that ack.
     **typed command** (chela#609): `command {name, args}` is a work frame, acked at once and run
-    between turns in arrival order with prompts. Without `--approval-channel`, only the exact
-    names `compact` and `goal` are admitted, and only with `--allow-chat-commands`. All other
-    names (including a missing or non-string name) are refused `no_human_channel` before
-    shape checks. `--allow-set-model` does not admit commands. With the channel, `name` is
-    normally one of `process_start.commands` (`status`, `bg`, `skills`, `model`, `tasks`,
+    between turns in arrival order with prompts. The signature, envelope and fencing are checked
+    first, then permission, then the payload's shape. Without `--approval-channel`, only the exact
+    names `compact` and `goal` are admitted, and only with `--allow-chat-commands`. With that flag
+    alone, every other name, including `proactive` and `proposals`, gets `input_ack` with status
+    `rejected` and reason `no_human_channel`, with no `command_reply`. A missing or non-string
+    name is refused the same way. `--allow-set-model` does not admit commands. With the channel,
+    `name` is normally one of `process_start.commands` (`status`, `bg`, `skills`, `model`, `tasks`,
     `orchestrate`, `goal`, `compact`, `retry`, `changes`, `diff`, `undo`, `redo`, plus `proactive`
     with `--proactive` and `proposals` with `--unattended`). For any admitted frame, `args` is
     a string of at most 4096 bytes in one line (no line
     break and no control character but a tab); for `model` it is empty or `--list` (a name goes through `set_model`), for `retry` empty. Unknown names or invalid
-    `args` are `malformed`. A framed `proactive` or `proposals` command without its flag gets
-    `command_reply` with code `unavailable`; other extra keys are ignored. Both loops call the same functions, so the refusals are the same
+    `args` are `malformed`. With the channel, a framed `proactive` or `proposals` command
+    without its flag gets `command_reply` with code `unavailable`. Other extra keys are ignored.
+    Both loops call the same functions, so the refusals are the same
     (`tasks` and `orchestrate` in a session with CLI restrictions, such as `--sandbox` or
     `--policy`; a sandbox set only as `sandbox.preset` in `config.json` is not one, as in the
     plain REPL: the workers of a batch that `orchestrate` starts then run commands without asking through this session's
@@ -1371,8 +1374,13 @@ resume(session_id) -> session                           # reattach from SQLite s
     or approval authority. The process is not hardened, so the frame MAC is the only
     authenticity check. Use a fresh key per session. The flag does not enable attachments,
     proactive mode, or ordinary input receipts, does not change policy or sandbox, and is not
-    passed to sub-agents. It is independent of `--allow-set-model` and adds nothing with the
-    channel. `chela doctor --json` reports support as `allow_chat_commands`.
+    passed to sub-agents. A goal set this way is the operator's goal: it can replace an earlier
+    operator goal, is saved with the session and is still there if you continue without the flag.
+    Setting it does not start proactive mode. `compact` runs the operator's configured `PreCompact`
+    hooks with the `manual` trigger and passes them the text given with the command. There is no
+    approval prompt for this, and the client cannot choose the program. The flag is independent of
+    `--allow-set-model` and adds nothing with the channel. `chela doctor --json` reports support as
+    `allow_chat_commands`.
     **prompt skill** (chela#65 item 6, no channel needed): `prompt {text, skill?}`, where `skill` is a name from `process_start.skills[].name` (`[a-z0-9][a-z0-9:_-]{0,63}`; any other shape or a non-string is acked `rejected`/`malformed`) and `text` is then the skill's `$ARGUMENTS` and may be empty or absent. Without `skill` the frame is unchanged and `text` must be non-blank. The ack is `accepted`; at the turn boundary the name is looked up in the filesystem skills (the same set as the REPL `/name`; built-in skills are not resolved). A known skill emits `skill_loaded {name}` (the validated name only, never the skill text), then runs the turn with the skill as system context for that turn alone (the next prompt has none). An unknown name gives one non-fatal `error {code: unknown_skill}` and an unreadable file `error {code: skill_unreadable}`; both run no turn, emit no `skill_loaded` or `turn_start`, and the next prompt works. The skill body appears in no event;
     **prompt attachments** (chela#1330, `--approval-channel` only, as `read_file`: a prompt that carries an `attachments` member of any shape is acked `rejected`/`no_human_channel` without the channel, and a prompt without the member is unchanged): `prompt {text, attachments?}`, where
     `attachments` is 1 to 10 distinct non-blank strings of at most 4096 bytes without NUL, each a
