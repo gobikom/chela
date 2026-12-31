@@ -3970,6 +3970,18 @@ where
         self.goal.as_deref()
     }
 
+    /// chela#772: whether the session store holds the goal of this runtime. A store that is
+    /// missing or cannot be read answers `false`.
+    pub fn goal_saved(&self) -> bool {
+        let Some(goal) = self.goal.as_deref() else {
+            return false;
+        };
+        self.session_store
+            .as_ref()
+            .and_then(|store| store.load_goal().ok().flatten())
+            .is_some_and(|row| row.goal == goal)
+    }
+
     /// chela#888 P3a: set the durable goal. Write-first: the store commits BEFORE memory
     /// changes, and a failed write leaves the in-memory goal untouched. Returns whether the
     /// goal was persisted (`false` when this session has no store).
