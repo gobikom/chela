@@ -405,12 +405,16 @@ fn open_stderr_log() -> std::io::Result<(File, PathBuf)> {
 
 type Spawned = (Child, ChildStdin, PathBuf);
 
-/// Stops the stderr tail when the stdout reader ends (or on an early return).
-struct TailStop(Arc<AtomicBool>);
+/// The stderr tail; dropped when the stdout reader ends, it waits for the tail's last read.
+struct Tail(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
 
-impl Drop for TailStop {
+impl Drop for Tail {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
+        if let Some(tail) = self.1.take() {
+            tail.thread().unpark();
+            let _ = tail.join();
+        }
     }
 }
 
@@ -419,28 +423,33 @@ impl Drop for TailStop {
 fn tail_stderr(path: PathBuf, tx: Sender<Msg>, stop: Arc<AtomicBool>) {
     use std::io::{Read, Seek, SeekFrom};
     let (mut offset, mut partial) = (0u64, Vec::new());
-    while !stop.load(Ordering::Relaxed) {
+    loop {
+        // Read before the read: what was written until then is still shown.
+        let last = stop.load(Ordering::Relaxed);
         if let Ok(mut file) = File::open(&path) {
             if file.seek(SeekFrom::Start(offset)).is_ok() {
                 let mut bytes = Vec::new();
                 if file.read_to_end(&mut bytes).is_ok() {
                     offset += bytes.len() as u64;
                     partial.extend_from_slice(&bytes);
-                    while let Some(at) = partial.iter().position(|&b| b == b'\n') {
-                        let mut line: Vec<u8> = partial.drain(..=at).collect();
-                        line.pop();
-                        if line.last() == Some(&b'\r') {
-                            line.pop();
-                        }
-                        let text = String::from_utf8_lossy(&line).into_owned();
-                        if !text.trim().is_empty() && tx.send(Msg::Stderr(text)).is_err() {
+                    let whole = partial
+                        .iter()
+                        .rposition(|&b| b == b'\n')
+                        .map_or(0, |at| at + 1);
+                    let rest = partial.split_off(if last { partial.len() } else { whole });
+                    for line in std::mem::replace(&mut partial, rest).split(|&b| b == b'\n') {
+                        let text = String::from_utf8_lossy(line).trim_end().to_string();
+                        if !text.is_empty() && tx.send(Msg::Stderr(text)).is_err() {
                             return;
                         }
                     }
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(100));
+        if last {
+            return;
+        }
+        std::thread::park_timeout(Duration::from_millis(100));
     }
 }
 
@@ -500,14 +509,15 @@ fn spawn_source(
             let shown = log.display().to_string();
             let (wired, read_log) = (wire.is_some(), log.clone());
             let (bin, mut check_sandbox) = (bin.to_owned(), check_sandbox);
-            let stop = Arc::new(AtomicBool::new(false));
+            let mut tail = Tail(Arc::new(AtomicBool::new(false)), None);
             if !wired {
-                let (tail_tx, tail_log, stop) = (tx.clone(), log.clone(), stop.clone());
-                std::thread::spawn(move || tail_stderr(tail_log, tail_tx, stop));
+                let (tail_tx, tail_log, stop) = (tx.clone(), log.clone(), tail.0.clone());
+                tail.1 = Some(std::thread::spawn(move || {
+                    tail_stderr(tail_log, tail_tx, stop)
+                }));
             }
-            let stdout_stop = stop.clone();
             std::thread::spawn(move || {
-                let _stop = TailStop(stdout_stop);
+                let tail = tail;
                 let mut reader = BufReader::new(stdout);
                 let mut buf = Vec::new();
                 let mut early = Vec::new();
@@ -575,6 +585,7 @@ fn spawn_source(
                 for line in early {
                     let _ = tx.send(Msg::Line(line));
                 }
+                drop(tail); // its last lines come before `Closed`
                 let _ = tx.send(Msg::Closed(format!(
                     "chela is no longer running ({why}); stderr: {shown} — ctrl+c to quit"
                 )));
@@ -1207,7 +1218,7 @@ fn last_notices(rx: &Receiver<Msg>, app: &mut App, wait: Duration, ended: bool) 
         let left = end.saturating_duration_since(Instant::now());
         let line = match rx.recv_timeout(left) {
             Ok(Msg::Line(line)) => line,
-            Ok(Msg::Note(_)) => continue,
+            Ok(Msg::Note(_) | Msg::Stderr(_)) => continue,
             _ => return,
         };
         let event: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
@@ -1732,6 +1743,12 @@ fn event_loop(
 /// first: crossterm treats a hung-up tty as readable and spins on its empty reads.
 #[cfg(unix)]
 fn input_ready(timeout: Duration) -> std::io::Result<bool> {
+    // A replay may have another stdin: crossterm then reads /dev/tty. Asked once, since a
+    // terminal that went away is no terminal any more.
+    static STDIN_IS_TERMINAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !STDIN_IS_TERMINAL.get_or_init(|| std::io::stdin().is_terminal()) {
+        return event::poll(timeout);
+    }
     // First without a wait: crossterm may already hold events it read earlier (a paste), and
     // the terminal shows nothing for those.
     for wait in [Duration::ZERO, timeout] {
@@ -6849,7 +6866,8 @@ mod queue_tests {
                 "read_files",
                 serde_json::json!({"files": files.map(|path| serde_json::json!({"path": path}))}),
             );
-            let results = files.map(|path| serde_json::json!({"path": path, "content": "x"}));
+            let mut results = files.map(|path| serde_json::json!({"path": path, "content": "x"}));
+            results[1] = serde_json::json!({"path": files[1], "error": "permission denied"});
             tool_output(
                 &mut app,
                 "r",
@@ -6857,7 +6875,7 @@ mod queue_tests {
                 false,
             );
             let rows = open_output(&mut app);
-            for path in files {
+            for path in ["src/a.rs", "src/b.rs: permission denied", "src/c.rs"] {
                 assert_eq!(
                     rows.iter().filter(|row| row.trim_start() == path).count(),
                     1,
@@ -17320,6 +17338,21 @@ mod wire_tests {
         assert_eq!(late_steer_ack(&mut app, &ack), None);
         assert_eq!(rows.matches("steer dropped").count(), 0, "{rows}");
 
+        // Quit before chela confirmed that it read the line: still one report.
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        feed(&mut app, json!({"type": "turn_start"}));
+        type_line(&mut app, "/steer soon", &mut out);
+        type_line(&mut app, "/exit", &mut out);
+        let (_tx, rx) = mpsc::channel();
+        exit_drain(&mut app, &rx, 200);
+        let rows = text(&app);
+        let row = "not run (quit): /steer soon";
+        assert_eq!(rows.matches(row).count(), 1, "{rows}");
+        let ack = rejected("t1", "not_delivered");
+        assert_eq!(late_steer_ack(&mut app, &ack), None);
+        assert!(app.live.steers.is_empty(), "the ack was for that steer");
+
         // A steer settled after its turn: not listed at quit, then dropped after it.
         let (mut app, mut out) = accepted("/steer use rg");
         feed(&mut app, json!({"type": "turn_end"}));
@@ -17714,6 +17747,7 @@ mod wire_tests {
         last_notices(&rx, &mut app, Duration::from_secs(5), false);
         assert!(rx.try_recv().is_ok(), "read only once chela ended");
         tx.send(Msg::Note("a note".into())).unwrap();
+        tx.send(Msg::Stderr("[proactive] a line".into())).unwrap();
         tx.send(next()).unwrap();
         last_notices(&rx, &mut app, Duration::from_millis(50), true);
         assert_eq!(app.queue.taken_late(&taken(3, "turn", 1)), None, "told");
@@ -18791,9 +18825,18 @@ exit 2
                 appended = true;
             }
         }
-        stop.store(true, Ordering::Relaxed);
-        tailer.join().unwrap();
+        // What was written just before the end is read too, also without a line break.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        write!(file, "third\r\n\nlast").unwrap();
+        drop(Tail(stop, Some(tailer)));
         let _ = std::fs::remove_file(&path);
-        assert_eq!(got, ["first", "half second"]);
+        got.extend(rx.try_iter().filter_map(|msg| match msg {
+            Msg::Stderr(line) => Some(line),
+            _ => None,
+        }));
+        assert_eq!(got, ["first", "half second", "third", "last"]);
     }
 }

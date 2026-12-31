@@ -608,6 +608,9 @@ impl InputQueue {
         }
         let listed_steers = &mut self.listed_steers;
         self.frames.retain(|seq, line| {
+            if reason == "quit" && line.state == FrameState::Sent {
+                listed_steers.insert(*seq); // its row is `not run`: chela can still take it
+            }
             if reason == "quit" && line.state == FrameState::Steering {
                 listed_steers.insert(*seq);
                 steers.push(steer_row(&steer_text(&line.text)));
@@ -649,7 +652,7 @@ impl InputQueue {
         !self.listed.is_empty()
     }
 
-    /// Whether `closed` already reported this steer as not confirmed sent.
+    /// Whether `closed` already reported this steer.
     pub fn steer_listed(&self, seq: u64) -> bool {
         self.listed_steers.contains(&seq)
     }

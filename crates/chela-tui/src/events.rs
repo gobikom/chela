@@ -797,11 +797,11 @@ pub fn steer_dropped(ack: &Value, text: &str) -> String {
     format!("steer dropped ({why}): {text}")
 }
 
-/// One row per file of a `read_files` result, so ctrl+o can name them all. `None`
-/// when the document is not that shape.
+/// One row per file of a `read_files` result, so ctrl+o can name them all, with the error of
+/// a file that was not read. `None` for one file or when the document is not that shape.
 fn read_files_rows(doc: &Value) -> Option<Vec<String>> {
     let files = doc["results"].as_array()?;
-    if files.is_empty()
+    if files.len() < 2
         || files
             .iter()
             .any(|file| file.get("path").and_then(Value::as_str).is_none())
@@ -811,7 +811,13 @@ fn read_files_rows(doc: &Value) -> Option<Vec<String>> {
     Some(
         files
             .iter()
-            .map(|file| bound(&row_of(file, "path")))
+            .map(|file| {
+                let mut row = row_of(file, "path");
+                if file["error"].is_string() {
+                    row += &format!(": {}", row_of(file, "error"));
+                }
+                bound(&row)
+            })
             .collect(),
     )
 }
