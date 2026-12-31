@@ -13001,7 +13001,7 @@ fn held_exit(held: bool, code: ExitCode, result_code: i32) -> (ExitCode, i32) {
 
 /// chela#1299: the structured class a turn-failure `error` event carries — the exit-outcome
 /// code, and whether re-sending unchanged may succeed (transient or rate limited; a context
-/// overflow needs `/clear` first).
+/// overflow needs a smaller context first).
 fn turn_error_class(error: &chela_kernel::RuntimeError) -> chela_transport::ErrorClass {
     chela_transport::ErrorClass {
         kind: exit_outcome_for_turn_error(error).1.to_string(),
@@ -13010,7 +13010,7 @@ fn turn_error_class(error: &chela_kernel::RuntimeError) -> chela_transport::Erro
 }
 
 /// The recovery advice for a failed turn, keyed on the exit code the REPL
-/// will use (chela#525). Extracted so the /clear arm is pinnable by test —
+/// will use (chela#525). Extracted so the context-exhausted arm is pinnable by test —
 /// deleting it would fall through to the "re-send" catch-all chela#512 closed.
 /// (ProviderAuth never reaches here: the REPL's chela#627 auth branch runs first.)
 fn interactive_error_advice(code: ExitCode, error: &chela_kernel::RuntimeError) -> String {
@@ -13021,8 +13021,10 @@ fn interactive_error_advice(code: ExitCode, error: &chela_kernel::RuntimeError) 
             .to_string(),
         // chela#512: compaction could not get the session under the window —
         // "re-send" advice would dead-loop (same payload, same 413). The
-        // honest recovery is a fresh context.
-        ExitCode::ContextExhausted => format!("{error} — run `/clear` or start a new session"),
+        // honest recovery is a larger window or a fresh context.
+        ExitCode::ContextExhausted => format!(
+            "{error} — switch to a larger-context model with `/model <name>`, or start a new session"
+        ),
         // chela#858: a bridgeless agent/ client refuses every turn — re-sending
         // cannot give it a bridge mid-session.
         _ if error.kind() == "agent-no-policy-bridge" => format!(
@@ -13031,8 +13033,8 @@ fn interactive_error_advice(code: ExitCode, error: &chela_kernel::RuntimeError) 
         ),
         // chela#844 W3-3 re-plan (Invariant O): a PreCompact hook blocked the
         // auto-compaction this retry needed — this is a policy decision, not
-        // an overflow `/clear` can fix; re-sending or clearing cannot change
-        // the hook's verdict.
+        // an overflow; re-sending or a smaller context cannot change the hook's
+        // verdict.
         _ if error.kind() == "compaction_blocked_by_hook" => format!(
             "{error}; fix the hook's condition (for example run /pre-compact) or remove the hook"
         ),
@@ -21415,19 +21417,21 @@ truncated-stream gap"
         assert_eq!(ExitCode::ContextExhausted.code(), 4);
     }
 
-    // chela#525: pin the /clear advice itself. The exit-code mapping above
+    // chela#525: pin the advice itself. The exit-code mapping above
     // says nothing about the sentence the user sees — deleting the
     // ContextExhausted arm of `interactive_error_advice` would fall through
     // to the "re-send" catch-all (the dead loop chela#512 closed) and every
     // other test would stay green.
     #[test]
-    fn context_exhausted_advice_names_clear_not_resend() {
+    fn context_exhausted_advice_names_a_way_out_not_resend() {
         let inner = chela_kernel::RuntimeError::new("413: context_length_exceeded");
         let error = chela_kernel::RuntimeError::context_exhausted_after_compaction(inner);
         let advice = interactive_error_advice(ExitCode::ContextExhausted, &error);
         assert!(
-            advice.contains("/clear"),
-            "must advise /clear, got: {advice}"
+            advice.contains("/model <name>")
+                && advice.contains("a new session")
+                && !advice.contains("/clear"),
+            "must name what works, got: {advice}"
         );
         assert!(
             !advice.contains("re-send"),
