@@ -4041,11 +4041,7 @@ fn unknown_slash_prompt_retries_like_an_ordinary_one() {
             chat.report()
         );
         assert!(
-            !chat
-                .stderr
-                .lock()
-                .unwrap()
-                .contains("duplicate message skipped"),
+            !chat.stderr.lock().unwrap().contains("prompt not sent"),
             "{prompt:?}: {}",
             chat.report()
         );
@@ -5163,4 +5159,23 @@ fn one_shot_warns_about_background_work_that_still_runs() {
         stderr.contains("background work was still running"),
         "{stderr}"
     );
+}
+
+/// A repeated typed prompt is told in plain words; repeated agent mail keeps its own notice.
+#[test]
+fn a_repeated_prompt_says_that_it_was_not_sent() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, _| Reply::text("ok"));
+    let mut chat = Chat::start(Loop::Plain, &sandbox, &mock, &[]);
+    let said = |chat: &Chat, text: &str| chat.stderr.lock().unwrap().contains(text);
+    chat.say("same words");
+    chat.wait_turns(1);
+    chat.say("same words");
+    // The terminal UI's `DUPLICATE_NOTICE` says the same.
+    let notice = "prompt not sent: the same text was sent in the last 5 minutes; change it to send it again\n";
+    chat.wait("the notice", |c| said(c, notice));
+    assert!(!said(&chat, "duplicate message skipped"));
+    chat.say("[Reply from agent] same words");
+    chat.wait("the mail notice", |c| said(c, "duplicate message skipped"));
+    assert_eq!(mock.bodies().len(), 1);
 }

@@ -208,6 +208,12 @@ impl InputQueue {
         matches!(self.taken, Some((n, _, true)) if n == seq)
     }
 
+    /// The text of the line chela took last as a new turn, before its turn boundary.
+    pub fn taken_text(&self) -> Option<&str> {
+        let taken = self.taken.as_ref().filter(|(.., turn)| *turn);
+        taken.map(|(_, text, _)| text.as_str())
+    }
+
     pub fn frames_busy(&self) -> bool {
         self.framed_waiting.unwrap_or(0) > 0
             || self.frames.values().any(|line| {
@@ -447,6 +453,7 @@ impl InputQueue {
         let waiting = match fact {
             InputFact::TurnBoundary => {
                 // These steers may still be promoted, but no longer get a quit row.
+                self.taken = None;
                 self.steers
                     .iter_mut()
                     .for_each(|(_, _, _, settled)| *settled = true);
@@ -521,6 +528,7 @@ impl InputQueue {
                             dropped.extend(drained.filter_map(|(_, t, e)| t.map(|t| (t, e))));
                             match self.strip.pop_front() {
                                 Some((_, Some(text), echoed)) if shown => {
+                                    self.taken = Some((seq, text.clone(), kind == "turn"));
                                     if !echoed {
                                         echo(&mut out, &text);
                                     }
