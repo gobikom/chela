@@ -1,0 +1,6 @@
+# Refs #768: keep a session's message order across a reload by storing each message's
+# position, with one shared order clause for every reader. The store belongs to chela-context.
+# Measured production LOC against 4177e5e8 (scripts/loc-count.py, tests excluded):
+# chela-context 14737 before, 14759 after.
+[budgets]
+chela-context = 22
