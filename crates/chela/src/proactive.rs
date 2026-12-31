@@ -1777,10 +1777,19 @@ pub(crate) fn repl_command_reply(
     };
     if let Some(h) = halt.filter(|_| status) {
         let StopRead {
-            level: stop, path, ..
+            level: stop,
+            path,
+            unreadable,
+            ..
         } = h.halt.read();
         if stop != Stop::None {
-            let line = stop_status_line(stop, path.as_deref());
+            let line = if unreadable && path.is_none() {
+                "[proactive] hard STOP still in force (a STOP file cannot be read): wakes held; \
+                 fix the file, then /proactive resume"
+                    .to_string()
+            } else {
+                stop_status_line(stop, path.as_deref())
+            };
             if let Some(p) = armed.filter(|p| p.halt.arm_on_resume.load(Ordering::SeqCst)) {
                 text = line;
                 if path.is_some() {
@@ -2632,6 +2641,45 @@ mod tests {
             std::fs::create_dir(&path).unwrap();
             let status = command("status");
             assert!(status.contains("hard STOP still in force"), "{status}");
+        }
+    }
+
+    /// chela#715: with the latch held and a STOP file unreadable, status names the
+    /// refusal's own first step instead of claiming resume releases the hold.
+    #[cfg(unix)]
+    #[test]
+    fn status_with_a_latched_unreadable_stop_names_the_fix() {
+        for soft_start in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            if soft_start {
+                write_stop(home.path(), "STOP", "soft");
+            }
+            let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+            let setup = setup(hub, home.path().into(), "test", None, None);
+            let halt = setup.control();
+            let armed = match &setup {
+                Setup::Armed(p) => Some(p),
+                Setup::Unarmed(_) => None,
+            };
+            let command = |arg| {
+                repl_command_reply(arg, armed, Some(&halt), Instant::now(), &mut |_| {}).unwrap()
+            };
+            let path = write_stop(home.path(), "STOP", "hard");
+            assert!(halt.held());
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            let (_, status) = command("status");
+            assert!(status.contains("hard STOP still in force"), "{status}");
+            assert!(
+                status.contains("fix the file, then /proactive resume"),
+                "{status}"
+            );
+            assert!(!status.contains("resume releases it"), "{status}");
+            let (_, refused) = command("resume");
+            assert!(
+                refused.contains("fix the file, then /proactive resume"),
+                "{refused}"
+            );
         }
     }
 

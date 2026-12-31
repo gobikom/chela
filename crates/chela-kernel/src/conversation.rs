@@ -28152,6 +28152,77 @@ mod subagent_batch_tests {
         );
     }
 
+    /// chela#715: a background result that arrives while the `done` response is in
+    /// flight is kept, and delivered with the next turn (plain or framed).
+    #[test]
+    fn background_result_waiting_at_done_reaches_the_next_turn() {
+        struct DoneThenQueue {
+            background: Arc<Mutex<Vec<String>>>,
+            requests: Arc<Mutex<Vec<ApiRequest>>>,
+            calls: usize,
+        }
+        impl ApiClient for DoneThenQueue {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    self.background
+                        .lock()
+                        .expect("lock")
+                        .push("Background agent a1 (rev) finished: ok\nreport".to_string());
+                    return Ok(finished(vec![
+                        AssistantEvent::ToolUse {
+                            id: "d1".to_string(),
+                            name: DONE_TOOL.to_string(),
+                            input: r#"{"summary":"finished"}"#.to_string(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ]));
+                }
+                self.requests.lock().expect("lock").push(request);
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("next".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+        for framed in [false, true] {
+            let executor = Batcher::default();
+            let background = Arc::clone(&executor.background);
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                DoneThenQueue {
+                    background,
+                    requests: Arc::clone(&requests),
+                    calls: 0,
+                },
+                executor,
+                Box::new(AllowAllPolicy) as Box<dyn PolicyEngine>,
+                vec!["system".to_string()],
+            );
+            let first = runtime.run_turn("go").expect("done turn");
+            assert_eq!(first.ended, TurnEnd::Done);
+            if framed {
+                runtime.set_framed_prompt("next");
+            }
+            runtime.run_turn("next").expect("next turn");
+            let requests = requests.lock().expect("lock");
+            let texts = request_user_texts(&requests[0]);
+            let prompt = texts
+                .iter()
+                .position(|text| text == "next")
+                .expect("next prompt");
+            let notice = texts
+                .iter()
+                .position(|text| text.contains("Background agent a1 (rev) finished: ok"))
+                .expect("background result");
+            assert!(
+                prompt < notice,
+                "framed={framed}: the result follows the next prompt: {texts:?}"
+            );
+        }
+    }
+
     /// chela#1378: the skill-prepare stderr line masks a registered secret value the
     /// model put in the skill name, and leaves an ordinary name verbatim.
     #[test]

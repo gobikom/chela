@@ -1,0 +1,4 @@
+# Refs chela#715: honest error advice for an oversized prompt and a one-shot warning for an unused background result.
+# Production LOC from scripts/loc-count.py against the current tree: chela 32911 to 32943.
+[budgets]
+chela = 32

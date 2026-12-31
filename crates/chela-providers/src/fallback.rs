@@ -1038,20 +1038,16 @@ impl FallbackApiClient {
                 );
                 client.rollback_failed_turn();
                 if spent + wait <= budget {
-                    push_note(
-                        &notes,
-                        apply_redact(
-                            &redact,
-                            format!(
-                                "[chela] rate limited on {provider}/{name} ({error}) — retry \
-                                 {rate_limit_retries}/{max} in {secs}s ({source})",
-                                provider = provider_name_for_model(&name),
-                                error = one_line(&error),
-                                max = self.rate_limit_max_retries,
-                                secs = wait.as_secs(),
-                            ),
-                        ),
+                    let line = format!(
+                        "[chela] rate limited on {provider}/{name} ({error}) — retry \
+                         {rate_limit_retries}/{max} in {secs}s ({source})",
+                        provider = provider_name_for_model(&name),
+                        max = self.rate_limit_max_retries,
+                        secs = wait.as_secs(),
                     );
+                    let line = apply_redact(&redact, line);
+                    let line = chela_context::redactor::strip_terminal_sequences(&line);
+                    push_note(&notes, one_line(&apply_redact(&redact, line)));
                 }
                 wait_within_budget!(wait, &error);
                 continue;
@@ -2883,6 +2879,44 @@ mod tests {
         );
         // 1 initial attempt + 2 retries = 3 calls before giving up.
         assert_eq!(primary.attempts(), 3);
+    }
+
+    /// chela#715: a rate-limit retry warning strips the whole colour sequence, not
+    /// just its ESC byte, and still masks a secret split by that sequence.
+    #[test]
+    fn rate_limit_retry_note_strips_colour_sequences_and_masks_secrets() {
+        const SECRET: &str = "QaSyntheticBlueCedar7174";
+        let redactor = chela_context::redactor::SecretRedactor::new(
+            &std::collections::HashMap::from([("MY_KEY".to_string(), SECRET.to_string())]),
+        );
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        let primary = ScriptedClient::new(
+            "glm-5.3",
+            vec![
+                Err(rate_limited_err(
+                    "\x1b[31mretry later\x1b[0m QaSynthetic\x1b[32mBlueCedar7174",
+                    Some(Duration::from_secs(1)),
+                )),
+                Ok(ok_outcome()),
+            ],
+        );
+        let mut fb = wrapper(vec![primary], vec![1], RecordingSleeper::default())
+            .with_display_redactor(Arc::new(move |text| redactor.redact_for_display(text)));
+        fb.notes = Some(notes.clone());
+        assert!(fb.stream(request()).is_ok());
+        let lines = notes.lock().unwrap();
+        let note = lines
+            .iter()
+            .find(|line| line.contains("rate limited"))
+            .expect("rate limit retry note");
+        assert!(note.contains("retry later"), "{note:?}");
+        assert!(
+            !note.contains("31m") && !note.contains("[0m") && !note.contains("[32"),
+            "{note:?}"
+        );
+        assert!(!note.contains('\x1b'), "{note:?}");
+        assert!(note.contains("[REDACTED:MY_KEY]"), "{note:?}");
+        assert!(!note.contains("BlueCedar"), "{note:?}");
     }
 
     #[test]

@@ -9159,6 +9159,26 @@ fn write_session_id_file(session_id: &str) {
     }
 }
 
+/// Tell the person when a one-shot run ends without a next turn to use a waiting background result.
+fn report_unused_background(background: Option<&chela_tools::subagent::Background>) {
+    let Some(background) = background else {
+        return;
+    };
+    let notices = background.take();
+    if notices.is_empty() && !background.has_done() {
+        return;
+    }
+    let count = notices.len().max(1);
+    let (result, verb) = if count == 1 {
+        ("result", "was")
+    } else {
+        ("results", "were")
+    };
+    chela_transport::feprintln!(
+        "[chela] WARNING: {count} background {result} {verb} not used: a one-shot run has no next turn"
+    );
+}
+
 fn run_one_shot_with_lifetime(
     options: OneShotOptions,
     lifetime: Option<&lifetime::Lifetime>,
@@ -9280,7 +9300,7 @@ fn run_one_shot_with_lifetime(
         secret_redactor,
         // chela#999 PR-1: --proactive is plain --interactive only.
         wake_hub: _,
-        background: _,
+        background,
         budget: _,
         unattended: _,
         ledger_watch: _,
@@ -9617,6 +9637,7 @@ fn run_one_shot_with_lifetime(
             reason: None,
             usage,
         };
+        report_unused_background(background.as_deref());
         return published_exit(life.finish(
             &emitter,
             code,
@@ -9647,6 +9668,7 @@ fn run_one_shot_with_lifetime(
             },
         )
     };
+    report_unused_background(background.as_deref());
 
     // chela#347 (AC3): delegation callback safety net — runs for BOTH the Ok
     // and Err endings (R3 fix), in BOTH one-shot and interactive modes
@@ -13015,9 +13037,11 @@ fn interactive_error_advice(code: ExitCode, error: &chela_kernel::RuntimeError) 
             "{error}; fix the hook's condition (for example run /pre-compact) or remove the hook"
         ),
         // chela#639 review r2: an overflow whose retry budget ran out is wrapped
-        // as retries_exhausted too — re-sending the same payload cannot fit.
+        // as retries_exhausted too — re-sending the same payload cannot fit, and
+        // `/retry` refuses an unchanged oversized prompt. Name only what helps.
         _ if error.is_context_overflow() => format!(
-            "{error} — run `/clear`, or `/model <name>` to a larger-context model, then `/retry`"
+            "{error} — shorten the prompt, run `/compact`, or switch to a larger-context model \
+             with `/model <name>`, then send it again"
         ),
         // chela#639 review: a provider outage outlasted the retries and nothing
         // switches automatically (chela#627) — point at the manual escape.
@@ -21100,15 +21124,25 @@ truncated-stream gap"
         );
         let plain = super::interactive_error_advice(ExitCode::TaskFailed, &RuntimeError::new("x"));
         assert!(!plain.contains("/model"), "{plain}");
-        // r2: an exhausted context-overflow retry points at /clear, not re-send.
+        // r2: an oversized prompt cannot be resent unchanged; name what helps and
+        // keep `/retry` out of it (it refuses that prompt).
         let overflow = RuntimeError::exhausted_retries(RuntimeError::transient(
             "zai returned 400: context_length_exceeded",
         ));
-        let advice = super::interactive_error_advice(ExitCode::TaskFailed, &overflow);
-        assert!(
-            advice.contains("/clear") && !advice.contains("re-send"),
-            "{advice}"
-        );
+        for error in [
+            overflow,
+            RuntimeError::new("zai returned 400: context_length_exceeded"),
+        ] {
+            let advice = super::interactive_error_advice(ExitCode::TaskFailed, &error);
+            assert!(
+                advice.contains("shorten")
+                    && advice.contains("/compact")
+                    && advice.contains("/model <name>")
+                    && !advice.contains("/retry")
+                    && !advice.contains("/clear"),
+                "{advice}"
+            );
+        }
     }
 
     /// chela#125: env-based credentials must trigger policy activation.
