@@ -1,4 +1,4 @@
 # Refs chela#715: rebuild the visible transcript on resize without erasing scrollback.
-# Production LOC from scripts/loc-count.py: chela-tui 9285 to 9694 (previous cap: 9285).
+# Production LOC from scripts/loc-count.py: chela-tui 9285 to 9689 (previous cap: 9285).
 [budgets]
-chela-tui = 409
+chela-tui = 404
