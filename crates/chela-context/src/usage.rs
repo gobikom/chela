@@ -480,6 +480,10 @@ pub const CONTEXT_OVERFLOW_PHRASES: &[&str] = &[
     "maximum context length",
     "failed to buffer the request body",
     "body: length limit exceeded",
+    "request_too_large",
+    "413 payload too large",
+    "prompt is too long",
+    "input is too long",
 ];
 
 #[cfg(test)]
@@ -1721,6 +1725,9 @@ mod tests {
             "This request would exceed the maximum context length of 200000 tokens.",
             "anthropic api returned 413 Payload Too Large: Failed to buffer the request body: length limit exceeded",
             "glm returned 400: input exceeds the context window for glm-5.2",
+            "anthropic returned 413 Payload Too Large (request_too_large): Request exceeds the maximum size",
+            "anthropic returned 400 Bad Request: prompt is too long",
+            "deepseek returned 400: input is too long",
         ];
         for msg in &real_errors {
             let lower = msg.to_lowercase();
@@ -1738,6 +1745,9 @@ mod tests {
             "rate limit exceeded, retry after 30s",
             "header length limit exceeded",
             "URI length limit exceeded by proxy",
+            "zai returned 429: too many tokens per minute",
+            "openai returned 429: Request too large for the model on tokens per min (TPM): Limit 10000, Requested 12000",
+            "anthropic returned 400 Bad Request: max_tokens: 64000 > 8192, which is the maximum allowed number of output tokens",
         ];
         for msg in &unrelated {
             let lower = msg.to_lowercase();

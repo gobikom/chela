@@ -5038,3 +5038,63 @@ fn one_shot_warns_about_background_work_that_still_runs() {
         "{stderr}"
     );
 }
+
+fn run_one_shot_with_mock(sandbox: &Sandbox, mock: &Mock) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_chela"))
+        .args(["-p", "go", "--output-format", "stream-json"])
+        .args(["--policy", "allow-all"])
+        .current_dir(sandbox.path("ws"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", sandbox.path("home"))
+        .env("CHELA_HOME", sandbox.path("chela-home"))
+        .env("CLAUDE_CONFIG_HOME", sandbox.path("no-claude-store"))
+        .env("TMPDIR", sandbox.path("tmp"))
+        .env("CHELA_MODEL", "claude-opus-5")
+        .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+        .env("ANTHROPIC_BASE_URL", &mock.url)
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn chela")
+}
+
+#[test]
+fn one_shot_warns_about_a_running_monitor_it_stops() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, n| match n {
+        0 => Reply::tool(
+            "monitor_start",
+            &json!({"command": "sleep 30", "description": "long watch", "timeoutSecs": 60}),
+        ),
+        _ => Reply::tool("done", &json!({"summary": "started"})),
+    });
+    let out = run_one_shot_with_mock(&sandbox, &mock);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("background work was still running and is stopped"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn one_shot_warns_about_an_unread_finished_monitor_result() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, n| match n {
+        0 => Reply::tool(
+            "monitor_start",
+            &json!({"command": "echo monitor-done", "description": "quick", "timeoutSecs": 60}),
+        ),
+        _ => {
+            std::thread::sleep(Duration::from_millis(2500));
+            Reply::tool("done", &json!({"summary": "started"}))
+        }
+    });
+    let out = run_one_shot_with_mock(&sandbox, &mock);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("background result was not used: a one-shot run has no next turn"),
+        "{stderr}"
+    );
+}

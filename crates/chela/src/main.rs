@@ -6523,6 +6523,8 @@ struct RuntimeBundle {
     text_renderer: Option<Arc<Mutex<TextRenderer>>>,
     /// chela#1011 UX4: the tray / `/bg` view, installed next to the pending-tool handle.
     background_view: chela_transport::text::BackgroundHandle,
+    /// chela#705: monitor state at a one-shot end, for the unused-work warning.
+    monitor_snapshot: chela_tools::monitor::MonitorSnapshot,
     _mcp_runtime_guard: Option<tokio::runtime::Runtime>,
     skill_summaries: Vec<(String, String)>,
     skill_count: usize,
@@ -7922,6 +7924,7 @@ fn build_runtime_with_emitter(
     // tray and `/bg` (chela-transport needs no chela-tools dependency).
     // `background` is `None` when subagents are disabled: no agents, monitors only.
     let monitor_snapshot = executor.monitor_snapshot();
+    let monitor_status = monitor_snapshot.clone();
     let agents_view = background.clone();
     let bg_redactor = secret_redactor.clone();
     let background_view: chela_transport::text::BackgroundHandle = Arc::new(move || {
@@ -8617,6 +8620,7 @@ fn build_runtime_with_emitter(
         model_for_pricing,
         text_renderer,
         background_view,
+        monitor_snapshot: monitor_status,
         _mcp_runtime_guard,
         skill_summaries,
         skill_count,
@@ -9161,16 +9165,18 @@ fn write_session_id_file(session_id: &str) {
 }
 
 /// Tell the person when a one-shot run ends without a next turn to use a waiting background result.
-fn report_unused_background(background: Option<&chela_tools::subagent::Background>) {
-    let Some(background) = background else {
-        return;
-    };
-    if !background.snapshot().is_empty() {
+fn report_unused_background(
+    background: Option<&chela_tools::subagent::Background>,
+    monitors: &chela_tools::monitor::MonitorSnapshot,
+) {
+    let (monitor_running, monitor_unread) = monitors.status();
+    let agents_running = background.is_some_and(|b| !b.snapshot().is_empty());
+    if agents_running || monitor_running > 0 {
         chela_transport::feprintln!(
             "[chela] WARNING: background work was still running and is stopped: a one-shot run does not wait for it"
         );
     }
-    let count = background.take().len();
+    let count = background.map_or(0, |b| b.take().len()) + monitor_unread;
     if count == 0 {
         return;
     }
@@ -9285,6 +9291,7 @@ fn run_one_shot_with_lifetime(
         text_renderer,
         // chela#1011 UX4: one-shot mode has no `/bg` and no pinned block to tray.
         background_view: _,
+        monitor_snapshot,
         _mcp_runtime_guard,
         skill_summaries: _,
         skill_count,
@@ -9642,7 +9649,7 @@ fn run_one_shot_with_lifetime(
             reason: None,
             usage,
         };
-        report_unused_background(background.as_deref());
+        report_unused_background(background.as_deref(), &monitor_snapshot);
         return published_exit(life.finish(
             &emitter,
             code,
@@ -9673,7 +9680,7 @@ fn run_one_shot_with_lifetime(
             },
         )
     };
-    report_unused_background(background.as_deref());
+    report_unused_background(background.as_deref(), &monitor_snapshot);
 
     // chela#347 (AC3): delegation callback safety net — runs for BOTH the Ok
     // and Err endings (R3 fix), in BOTH one-shot and interactive modes
@@ -10201,6 +10208,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         mut model_for_pricing,
         text_renderer,
         background_view,
+        monitor_snapshot: _,
         _mcp_runtime_guard,
         skill_summaries,
         skill_count,
