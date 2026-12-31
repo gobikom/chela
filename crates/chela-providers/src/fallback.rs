@@ -1203,9 +1203,11 @@ impl ApiClient for FallbackApiClient {
     }
 
     fn take_awaited_replies(&mut self) -> Vec<String> {
-        self.groups[self.active_group].models[self.active_model]
-            .client
-            .take_awaited_replies()
+        self.groups
+            .iter_mut()
+            .flat_map(|group| &mut group.models)
+            .flat_map(|model| model.client.take_awaited_replies())
+            .collect()
     }
 
     fn bridge_replaced_task(&self) -> bool {
@@ -4177,6 +4179,9 @@ mod tests {
             "agent/test".into(),
         );
         assert!(fallback.stream(request()).is_err());
+        fallback.add_model_runtime(Box::new(Bridge(Vec::new())), "another/model".into());
+        let active = fallback.groups.len() - 1;
+        fallback.set_active(active, 0).unwrap();
         assert_eq!(fallback.take_awaited_replies(), ["first", "second"]);
         assert!(fallback.take_awaited_replies().is_empty());
     }

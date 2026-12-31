@@ -1199,10 +1199,62 @@ fn framed_mail_is_deduped_before_the_external_edit_note() {
     chat.say("[Reply from another agent] already handled");
     chat.wait_turns(2);
     assert_eq!(mock.bodies().len(), 1, "{}", chat.report());
+    let refused = chat.frame(json!({
+        "type": "prompt", "text": "refused", "attachments": ["missing.md"]
+    }));
+    assert_eq!(chat.wait_ack(&refused)["status"], "accepted");
+    chat.wait_event("error", "\"code\":\"attachment_refused\"");
+    assert_eq!(mock.bodies().len(), 1, "{}", chat.report());
     chat.say("[Reply from another agent] new request");
     chat.wait_turns(3);
-    assert_eq!(mock.bodies().len(), 2);
+    let bodies = mock.bodies();
+    assert_eq!(bodies.len(), 2);
+    assert!(last_prompt(&bodies[1]).contains("notes.md"));
+    chat.say("another request");
+    chat.wait_turns(4);
+    assert!(!last_prompt(&mock.bodies()[2]).contains("notes.md"));
     chat.finish();
+}
+
+#[test]
+fn routed_skill_dedup_ignores_delivery_header_in_both_chats() {
+    for kind in BOTH {
+        let sandbox = Sandbox::new();
+        for name in ["tidy", "review"] {
+            let skill = sandbox.path(&format!("ws/.claude/skills/{name}"));
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::write(
+                skill.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: test skill\n---\nSummarize $ARGUMENTS"),
+            )
+            .unwrap();
+        }
+        let mock = Mock::start(|_, _| Reply::text("ok"));
+        let mut chat = Chat::start(kind, &sandbox, &mock, &[]);
+        for (i, (skill, text, calls)) in [
+            ("tidy", "[Ping from a] same body", 1),
+            ("tidy", "[Reply from b] same body", 1),
+            ("tidy", "[Ping from a] another body", 2),
+            ("review", "[Reply from b] same body", 3),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            match kind {
+                Loop::Plain => chat.say(&format!("/{skill} {text}")),
+                Loop::Framed => {
+                    drop(chat.frame(json!({"type": "prompt", "text": text, "skill": skill})))
+                }
+            }
+            chat.wait_turns(i + 1);
+            let bodies = mock.bodies();
+            assert_eq!(bodies.len(), calls, "{kind:?}: {skill} {text}");
+            if i == 0 {
+                assert!(bodies[0].contains("Summarize [Ping from a] same body"));
+            }
+        }
+        chat.finish();
+    }
 }
 
 #[test]
@@ -2006,6 +2058,9 @@ const RETRIES: &[(&str, &str)] = &[
         "A",
     ),
     ("A finishes, B fails, retry stops", "B"),
+    ("A fails, retry finishes", "nothing"),
+    ("A fails, retry fails, retry finishes", "nothing"),
+    ("A fails, B fails, retry finishes", "A"),
     // Billing refused a prompt: its goal, else the prompt itself until another one runs.
     ("A unpaid", "A"),
     ("- unpaid", "again"),
@@ -2029,9 +2084,8 @@ const RETRIES: &[(&str, &str)] = &[
 fn a_retry_runs_the_same_in_both_loops() {
     let check = |(steps, want): &(&str, &str)| {
         let (plain, framed) = want.split_once('|').unwrap_or((want, want));
-        for (kind, want) in [(Loop::Plain, plain), (Loop::Framed, framed)] {
-            assert_eq!(retry_after(kind, steps), want, "{steps}, {kind:?}");
-        }
+        let actual = BOTH.map(|kind| retry_after(kind, steps));
+        assert_eq!(actual, [plain, framed], "{steps} (plain, framed)");
     };
     for rows in RETRIES.chunks(6) {
         std::thread::scope(|s| {
