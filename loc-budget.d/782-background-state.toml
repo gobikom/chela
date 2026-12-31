@@ -1,0 +1,11 @@
+# Refs chela#782: a framed bg command answers with the running background work as data,
+# also during a turn and also for the monitors of an agent model. chela builds the list
+# from both executors; chela-tools reads helpers and queue together; chela-transport gets
+# the event and answers on the reader thread.
+# Measured production LOC against 4b3b80e9 (scripts/loc-count.py, tests excluded):
+# chela 32995 before, 33155 after; chela-tools 30435 before, 30447 after;
+# chela-transport 13229 before, 13332 after.
+[budgets]
+chela = 160
+chela-tools = 12
+chela-transport = 103

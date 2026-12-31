@@ -1192,9 +1192,17 @@ fn failed_wake(kind: Loop, status: Option<&'static str>, human_failed: bool) {
         });
         if human_failed {
             chat.wait_turns(turns + 1);
-            let replay = last_prompt(mock.bodies().last().unwrap());
+            let body = mock.bodies().last().unwrap().clone();
+            let request: Value = serde_json::from_str(&body).unwrap();
+            let replay = request["messages"].to_string();
             assert!(
                 replay.contains("keep this prompt") && !replay.contains("[chela wake]"),
+                "{kind:?}: {replay}"
+            );
+            // The failed wake gave its background result back, so the retry carries it once.
+            assert_eq!(
+                replay.matches("child report").count(),
+                1,
                 "{kind:?}: {replay}"
             );
         } else {
@@ -4386,8 +4394,23 @@ fn unknown_slash_prompt_retries_like_an_ordinary_one() {
 
 #[test]
 fn one_shot_warns_about_a_background_result_it_did_not_use() {
+    unused_background_result(false);
+}
+
+/// The request that carried the result succeeded, a later one failed: the rollback took it back.
+#[test]
+fn one_shot_warns_about_a_result_that_a_failed_turn_gave_back() {
+    unused_background_result(true);
+}
+
+fn unused_background_result(fails: bool) {
     let sandbox = Sandbox::new();
     write_agent(&sandbox);
+    std::fs::write(
+        sandbox.path("chela-home/config.json"),
+        r#"{"max_retries":0,"rate_limit_max_retries":0}"#,
+    )
+    .unwrap();
     let logs = sandbox.path("chela-home/logs");
     let mock = Mock::start_with_stream(move |body, _, _| {
         if !is_parent(body) {
@@ -4395,6 +4418,7 @@ fn one_shot_warns_about_a_background_result_it_did_not_use() {
         }
         match body.matches(r#""type":"tool_result""#).count() {
             0 => start_reviewer(),
+            2 => Reply::error("mock provider failure"),
             _ => {
                 // Let the child finish and its completion notice reach the queue
                 // before the model ends the one-shot turn with `done`.
@@ -4418,6 +4442,9 @@ fn one_shot_warns_about_a_background_result_it_did_not_use() {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 std::thread::sleep(Duration::from_millis(500));
+                if fails {
+                    return Reply::tool("bash", &json!({"command": "true"}));
+                }
                 Reply::tool("done", &json!({"summary": "started it"}))
             }
         }
@@ -4451,8 +4478,8 @@ fn one_shot_warns_about_a_background_result_it_did_not_use() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
-        out.status.code(),
-        Some(0),
+        out.status.code() == Some(0),
+        !fails,
         "stdout: {stdout}\nstderr: {stderr}"
     );
     assert!(
@@ -5510,6 +5537,66 @@ fn one_shot_warns_about_background_work_that_still_runs() {
     assert_eq!(out.status.code(), Some(0), "{stderr}");
     assert!(
         stderr.contains("background work was still running"),
+        "{stderr}"
+    );
+}
+
+fn run_one_shot_with_mock(sandbox: &Sandbox, mock: &Mock) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_chela"))
+        .args(["-p", "go", "--output-format", "stream-json"])
+        .args(["--policy", "allow-all"])
+        .current_dir(sandbox.path("ws"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", sandbox.path("home"))
+        .env("CHELA_HOME", sandbox.path("chela-home"))
+        .env("CLAUDE_CONFIG_HOME", sandbox.path("no-claude-store"))
+        .env("TMPDIR", sandbox.path("tmp"))
+        .env("CHELA_MODEL", "claude-opus-5")
+        .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+        .env("ANTHROPIC_BASE_URL", &mock.url)
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn chela")
+}
+
+#[test]
+fn one_shot_warns_about_a_running_monitor_it_stops() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, n| match n {
+        0 => Reply::tool(
+            "monitor_start",
+            &json!({"command": "sleep 30", "description": "long watch", "timeoutSecs": 60}),
+        ),
+        _ => Reply::tool("done", &json!({"summary": "started"})),
+    });
+    let out = run_one_shot_with_mock(&sandbox, &mock);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("background work was still running and is stopped"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn one_shot_warns_about_an_unread_finished_monitor_result() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, n| match n {
+        0 => Reply::tool(
+            "monitor_start",
+            &json!({"command": "echo monitor-done", "description": "quick", "timeoutSecs": 60}),
+        ),
+        _ => {
+            std::thread::sleep(Duration::from_millis(2500));
+            Reply::tool("done", &json!({"summary": "started"}))
+        }
+    });
+    let out = run_one_shot_with_mock(&sandbox, &mock);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("background result was not used: a one-shot run has no next turn"),
         "{stderr}"
     );
 }

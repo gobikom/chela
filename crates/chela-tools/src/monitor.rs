@@ -639,6 +639,14 @@ impl MonitorSnapshot {
         entries.sort_by_key(|e| e.started);
         entries
     }
+
+    /// (monitors that run or are being ended, finished results not yet read by a check or stop)
+    #[must_use]
+    pub fn status(&self) -> (usize, usize) {
+        let inner = self.shared.inner.lock().unwrap_or_else(poisoned);
+        let unread = inner.finished.iter().filter(|f| !f.delivered).count();
+        (inner.active.len(), unread)
+    }
 }
 
 /// Session-owned monitor supervisor. Plain field on `ChelaToolExecutor`; no
@@ -1162,7 +1170,9 @@ impl MonitorSupervisor {
         );
         drop(group);
         let mut inner = self.shared.inner.lock().unwrap_or_else(poisoned);
-        push_finished(&mut inner, result.clone());
+        let mut stored = result.clone();
+        stored.delivered = true;
+        push_finished(&mut inner, stored);
         Ok(result)
     }
 }
@@ -3935,6 +3945,28 @@ mod snapshot_tests {
         assert_eq!(entries[0].label, "ci watch");
         sup.stop(&id).expect("stop");
         assert!(snap.entries().is_empty(), "a stopped monitor is not listed");
+    }
+
+    #[test]
+    fn monitor_status_counts_running_and_unread_results() {
+        let mut sup = MonitorSupervisor::new();
+        let snap = sup.snapshot_handle();
+        assert_eq!(snap.status(), (0, 0));
+        let running = sup.start(&input("sleep 30", "watch"), None).expect("start");
+        assert_eq!(snap.status(), (1, 0));
+        sup.stop(&running).expect("stop");
+        assert_eq!(snap.status(), (0, 0), "a stop delivers the result");
+
+        let short = sup
+            .start(&input("echo done", "short"), None)
+            .expect("start");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while snap.status().1 == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(snap.status(), (0, 1), "finished result unread");
+        sup.check(&short).expect("check");
+        assert_eq!(snap.status(), (0, 0), "check delivers the result");
     }
 
     /// T20c: a description containing a secret the monitor's redactor knows never

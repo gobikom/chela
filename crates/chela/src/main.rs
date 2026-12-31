@@ -6526,6 +6526,8 @@ struct RuntimeBundle {
     background_view: chela_transport::text::BackgroundHandle,
     /// chela#782: the reader-side snapshot for a framed `bg` with empty args.
     background_query: Arc<dyn BackgroundQuery>,
+    /// chela#705: monitor state at a one-shot end, for the unused-work warning.
+    monitor_snapshot: chela_tools::monitor::MonitorSnapshot,
     _mcp_runtime_guard: Option<tokio::runtime::Runtime>,
     skill_summaries: Vec<(String, String)>,
     skill_count: usize,
@@ -7925,10 +7927,9 @@ fn build_runtime_with_emitter(
     // the tray, `/bg` and a framed `bg_state`. Both executors are read: the session
     // runtime's (`session`) and, for an `agent/` model, the policy bridge's (`bridge`).
     // `background` is `None` when subagents are disabled: no agents, monitors only.
-    let mut monitors = vec![(
-        chela_transport::BgStateSource::Session,
-        executor.monitor_snapshot(),
-    )];
+    let monitor_snapshot = executor.monitor_snapshot();
+    let monitor_status = monitor_snapshot.clone();
+    let mut monitors = vec![(chela_transport::BgStateSource::Session, monitor_snapshot)];
     if let Some(snapshot) = bridge.as_ref().map(|b| b.monitor_snapshot()) {
         monitors.push((chela_transport::BgStateSource::Bridge, snapshot));
     }
@@ -8624,6 +8625,7 @@ fn build_runtime_with_emitter(
         text_renderer,
         background_view,
         background_query,
+        monitor_snapshot: monitor_status,
         _mcp_runtime_guard,
         skill_summaries,
         skill_count,
@@ -9168,16 +9170,19 @@ fn write_session_id_file(session_id: &str) {
 }
 
 /// Tell the person when a one-shot run ends without a next turn to use a waiting background result.
-fn report_unused_background(background: Option<&chela_tools::subagent::Background>) {
-    let Some(background) = background else {
-        return;
-    };
-    if !background.snapshot().is_empty() {
+fn report_unused_background(
+    background: Option<&chela_tools::subagent::Background>,
+    monitors: &chela_tools::monitor::MonitorSnapshot,
+    returned: usize,
+) {
+    let (monitor_running, monitor_unread) = monitors.status();
+    let agents_running = background.is_some_and(|b| !b.snapshot().is_empty());
+    if agents_running || monitor_running > 0 {
         chela_transport::feprintln!(
             "[chela] WARNING: background work was still running and is stopped: a one-shot run does not wait for it"
         );
     }
-    let count = background.take().len();
+    let count = background.map_or(0, |b| b.take().len()) + monitor_unread + returned;
     if count == 0 {
         return;
     }
@@ -9293,6 +9298,7 @@ fn run_one_shot_with_lifetime(
         // chela#1011 UX4: one-shot mode has no `/bg` and no pinned block to tray.
         background_view: _,
         background_query: _,
+        monitor_snapshot,
         _mcp_runtime_guard,
         skill_summaries: _,
         skill_count,
@@ -9650,7 +9656,11 @@ fn run_one_shot_with_lifetime(
             reason: None,
             usage,
         };
-        report_unused_background(background.as_deref());
+        report_unused_background(
+            background.as_deref(),
+            &monitor_snapshot,
+            runtime.unused_notices(),
+        );
         return published_exit(life.finish(
             &emitter,
             code,
@@ -9681,7 +9691,11 @@ fn run_one_shot_with_lifetime(
             },
         )
     };
-    report_unused_background(background.as_deref());
+    report_unused_background(
+        background.as_deref(),
+        &monitor_snapshot,
+        runtime.unused_notices(),
+    );
 
     // chela#347 (AC3): delegation callback safety net — runs for BOTH the Ok
     // and Err endings (R3 fix), in BOTH one-shot and interactive modes
@@ -10210,6 +10224,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         text_renderer,
         background_view,
         background_query: _,
+        monitor_snapshot: _,
         _mcp_runtime_guard,
         skill_summaries,
         skill_count,
