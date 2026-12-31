@@ -4091,7 +4091,7 @@ fn assert_sub_agents_keep_commands(tag: &str, flag: &str) {
         assert_eq!(start["steer"], true, "{start}");
         assert_eq!(
             start["commands"],
-            json!(["compact", "goal", "bg"]),
+            json!(["compact", "goal", "bg", "bg_stop"]),
             "{start}"
         );
     }

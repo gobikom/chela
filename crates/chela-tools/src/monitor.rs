@@ -42,6 +42,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use chela_context::redactor::SecretRedactor;
+use chela_transport::BgStopOutcome;
 
 use crate::subagent::{BgEntry, BgKind};
 use serde::Deserialize;
@@ -622,22 +623,67 @@ impl MonitorSnapshot {
                         h.description.clone(),
                         h.redactor.clone(),
                         h.started,
+                        h.started_unix_ms,
                     )
                 })
                 .collect()
         };
         let mut entries: Vec<BgEntry> = running
             .into_iter()
-            .map(|(id, description, redactor, started)| BgEntry {
-                id,
-                kind: BgKind::Monitor,
-                label: display_label(&description, redactor.as_ref()),
-                started,
-                last_activity: started,
-            })
+            .map(
+                |(id, description, redactor, started, started_unix_ms)| BgEntry {
+                    id,
+                    kind: BgKind::Monitor,
+                    label: display_label(&description, redactor.as_ref()),
+                    started,
+                    last_activity: started,
+                    started_unix_ms: Some(started_unix_ms),
+                },
+            )
             .collect();
         entries.sort_by_key(|e| e.started);
         entries
+    }
+
+    /// chela#782 part 2: ask the reaper to end one running monitor now. The monitor's
+    /// deadline is set to now and the user mark is set, so the reaper's existing
+    /// SIGTERM → grace → SIGKILL path ends it. No signal is sent and no wait happens
+    /// here; only the registry lock and, after it is dropped, the reaper's wake-up.
+    pub fn request_stop(&self, monitor_id: &str, started_unix_ms: u64) -> BgStopOutcome {
+        let mut inner = self.shared.inner.lock().unwrap_or_else(poisoned);
+        if self.shared.closed.load(Ordering::SeqCst) {
+            return BgStopOutcome::Unavailable;
+        }
+        if inner.finished.iter().any(|f| f.monitor_id == monitor_id) {
+            return BgStopOutcome::AlreadyFinished;
+        }
+        let Some(handle) = inner.active.get_mut(monitor_id) else {
+            return BgStopOutcome::NotFound;
+        };
+        if handle.started_unix_ms != started_unix_ms {
+            return BgStopOutcome::NotFound;
+        }
+        if handle.stop_requested {
+            return BgStopOutcome::Stopping;
+        }
+        if !matches!(handle.state, MonitorState::Running) {
+            return BgStopOutcome::AlreadyFinished;
+        }
+        if handle
+            .child
+            .as_mut()
+            .is_none_or(|c| c.try_wait().map(|s| s.is_some()).unwrap_or(true))
+        {
+            return BgStopOutcome::AlreadyFinished;
+        }
+        handle.stop_requested = true;
+        handle.deadline = Instant::now();
+        drop(inner);
+        // Same lock order as the reaper's wait: never hold `inner` while taking this.
+        let (lock, cvar) = &self.shared.shutdown;
+        let _flag = lock.lock().unwrap_or_else(poisoned);
+        cvar.notify_one();
+        BgStopOutcome::Stopping
     }
 
     /// (monitors that run or are being ended, finished results not yet read by a check or stop)
@@ -680,6 +726,8 @@ pub struct FinishedResult {
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
     pub timed_out: bool,
+    /// chela#782 part 2: true when the user's stop request made the reaper end the program.
+    pub stopped_by_user: bool,
     /// Every byte the stream will never deliver (live drops + finish-time overflow, #654).
     pub dropped_final_bytes: usize,
     /// chela#610: flips after the final output has been delivered by a check/stop,
@@ -721,6 +769,11 @@ struct MonitorHandle {
     deadline: Instant,
     /// chela#1011 UX4: when the monitor was started (tray / `/bg` age).
     started: Instant,
+    /// chela#782 part 2: wall-clock start in unix milliseconds, part of a stop target.
+    started_unix_ms: u64,
+    /// chela#782 part 2: a framed `bg_stop` asked for this monitor to end; the reaper
+    /// reads it when it stores the result.
+    stop_requested: bool,
     description: String,
     redactor: Option<SecretRedactor>,
 }
@@ -798,6 +851,8 @@ pub struct MonitorCheckResult {
     pub has_more: bool,
     pub dropped_bytes: usize,
     pub remaining_secs: Option<u64>,
+    /// chela#782 part 2: carried on every page of a finished result the user stopped.
+    pub stopped_by_user: bool,
 }
 
 impl MonitorSupervisor {
@@ -1020,6 +1075,8 @@ impl MonitorSupervisor {
             stderr_pipe: RedactionPipeline::new(),
             deadline,
             started: Instant::now(),
+            started_unix_ms: unix_ms_now(),
+            stop_requested: false,
             description: input.description.clone(),
             redactor,
         };
@@ -1061,6 +1118,7 @@ impl MonitorSupervisor {
                     has_more,
                     dropped_bytes: dropped,
                     remaining_secs: None,
+                    stopped_by_user: finished.stopped_by_user,
                 });
             }
             if !finished.remainder.is_empty() {
@@ -1074,6 +1132,7 @@ impl MonitorSupervisor {
                     has_more,
                     dropped_bytes: dropped,
                     remaining_secs: None,
+                    stopped_by_user: finished.stopped_by_user,
                 });
             }
             return Ok(MonitorCheckResult {
@@ -1082,6 +1141,7 @@ impl MonitorSupervisor {
                 has_more: false,
                 dropped_bytes: finished.dropped_final_bytes,
                 remaining_secs: None,
+                stopped_by_user: finished.stopped_by_user,
             });
         }
         let handle = inner
@@ -1236,6 +1296,12 @@ fn poisoned<T>(e: std::sync::PoisonError<T>) -> T {
     e.into_inner()
 }
 
+fn unix_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 fn unknown_monitor(monitor_id: &str) -> String {
     format!(
         "unknown monitor_id `{monitor_id}` — it may have finished and been evicted \
@@ -1341,6 +1407,7 @@ fn check_handle(handle: &mut MonitorHandle, budget: usize) -> Result<MonitorChec
         has_more: pending > 0,
         dropped_bytes: dropped,
         remaining_secs: None,
+        stopped_by_user: false,
     })
 }
 
@@ -1567,6 +1634,7 @@ fn build_finished_result(
         exit_code,
         signal,
         timed_out,
+        stopped_by_user: false,
         dropped_final_bytes: dropped_final,
         delivered: false,
     }
@@ -1604,9 +1672,15 @@ fn reaper_loop(shared: Arc<SupervisorShared>, grace: Duration) {
         };
         for (id, worker) in completed {
             let Some(w) = worker else { continue };
-            let Ok(result) = w.join() else { continue };
+            let Ok(mut result) = w.join() else { continue };
             let mut inner = shared.inner.lock().unwrap_or_else(poisoned);
             if let Some(mut handle) = inner.active.remove(&id) {
+                // The user's stop ended the program only when the reaper terminated it;
+                // a natural exit before the reaper acted keeps `timed_out` false as built.
+                if handle.stop_requested && result.timed_out {
+                    result.stopped_by_user = true;
+                    result.timed_out = false;
+                }
                 handle.armed = false; // worker reaped the child; Drop must not re-signal
                 drop(handle);
             }
@@ -1776,13 +1850,18 @@ pub fn render_check(result: &MonitorCheckResult) -> String {
         out.push('\n');
     }
     out.push_str(&format!(
-        "[monitor] pending_bytes={} has_more={} dropped_bytes={}{}",
+        "[monitor] pending_bytes={} has_more={} dropped_bytes={}{}{}",
         result.pending_bytes,
         result.has_more,
         result.dropped_bytes,
         match result.remaining_secs {
             Some(secs) => format!(" remaining_secs={secs}"),
             None => String::new(),
+        },
+        if result.stopped_by_user {
+            " stopped_by_user=true"
+        } else {
+            ""
         },
     ));
     out
@@ -1792,12 +1871,17 @@ pub fn render_check(result: &MonitorCheckResult) -> String {
 pub fn render_finished(result: &FinishedResult) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "[monitor {}] finished: exit_code={:?} signal={:?} timed_out={} dropped_bytes={}\n",
+        "[monitor {}] finished: exit_code={:?} signal={:?} timed_out={} dropped_bytes={}{}\n",
         result.monitor_id,
         result.exit_code,
         result.signal,
         result.timed_out,
-        result.dropped_final_bytes
+        result.dropped_final_bytes,
+        if result.stopped_by_user {
+            " stopped_by_user=true"
+        } else {
+            ""
+        },
     ));
     if !result.output.is_empty() {
         out.push_str(&result.output);
@@ -2918,6 +3002,8 @@ mod tests_isolation {
             stderr_pipe: RedactionPipeline::new(),
             deadline: Instant::now() + Duration::from_secs(60),
             started: Instant::now(),
+            started_unix_ms: 0,
+            stop_requested: false,
             description: "chela#633 test".to_string(),
             redactor: None,
         }
@@ -3912,6 +3998,279 @@ mod tests_isolation {
             let r = check_handle(&mut handle, PAGE_BUDGET_BYTES).expect("check");
             assert_eq!(r.dropped_bytes, 0, "stderr={stderr}: {r:?}");
         }
+    }
+}
+
+/// chela#782 part 2: a framed `bg_stop` requests a stop through the reaper.
+#[cfg(test)]
+mod tests_user_stop {
+    use super::*;
+
+    fn start_input(command: &str, timeout_secs: u64) -> MonitorStartInput {
+        serde_json::from_value(serde_json::json!({
+            "command": command,
+            "description": "test",
+            "timeoutSecs": timeout_secs,
+        }))
+        .expect("valid input")
+    }
+
+    fn started_ms(sup: &MonitorSupervisor, id: &str) -> u64 {
+        sup.snapshot_handle()
+            .entries()
+            .into_iter()
+            .find(|e| e.id == id)
+            .and_then(|e| e.started_unix_ms)
+            .expect("running monitor has a start time")
+    }
+
+    fn wait_finished(sup: &MonitorSupervisor, id: &str) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let done = {
+                let inner = sup.shared.inner.lock().unwrap_or_else(poisoned);
+                inner.finished.iter().any(|f| f.monitor_id == id)
+            };
+            if done {
+                return;
+            }
+            assert!(Instant::now() < deadline, "monitor {id} did not finish");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn stored_result(sup: &MonitorSupervisor, id: &str) -> FinishedResult {
+        let inner = sup.shared.inner.lock().unwrap_or_else(poisoned);
+        inner
+            .finished
+            .iter()
+            .find(|f| f.monitor_id == id)
+            .cloned()
+            .expect("finished result")
+    }
+
+    fn wait_pgrep_nonempty(pattern: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if !pgrep_survivors(pattern).is_empty() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "no process matched {pattern:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn wait_pgrep_empty(pattern: &str) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let found = pgrep_survivors(pattern);
+            if found.is_empty() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "survivors for {pattern:?}: {found}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Stopping one monitor ends its whole group and leaves another monitor running.
+    #[test]
+    fn user_stop_removes_only_the_requested_group() {
+        let (sleeper_a, pattern_a) = unique_sleep(31);
+        let (sleeper_b, pattern_b) = unique_sleep(32);
+        let mut sup = MonitorSupervisor::with_grace(Duration::from_millis(200));
+        let snap = sup.snapshot_handle();
+        let id_a = sup
+            .start(
+                &start_input(&format!("trap '' TERM; {sleeper_a}"), 60),
+                None,
+            )
+            .expect("start A");
+        let id_b = sup
+            .start(&start_input(&format!("{sleeper_b} # b"), 60), None)
+            .expect("start B");
+        wait_pgrep_nonempty(&pattern_a);
+        wait_pgrep_nonempty(&pattern_b);
+        let started = started_ms(&sup, &id_a);
+        assert_eq!(snap.request_stop(&id_a, started), BgStopOutcome::Stopping);
+        wait_finished(&sup, &id_a);
+        wait_pgrep_empty(&pattern_a);
+        wait_pgrep_nonempty(&pattern_b);
+        let entries = snap.entries();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].id, id_b);
+        sup.stop(&id_b).expect("stop B");
+        wait_pgrep_empty(&pattern_b);
+    }
+
+    /// A user stop keeps the output, reports `stopped_by_user` instead of `timed_out`,
+    /// and repeat checks keep the mark.
+    #[test]
+    fn user_stop_result_is_marked_on_every_check_page() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ready = dir.path().join("ready");
+        let (sleeper, _) = unique_sleep(33);
+        let command = format!(
+            "echo stopped-output; touch '{}'; {sleeper}",
+            ready.display()
+        );
+        let mut sup = MonitorSupervisor::with_grace(Duration::from_millis(100));
+        let id = sup.start(&start_input(&command, 60), None).expect("start");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(Instant::now() < deadline, "the monitor did not write");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let started = started_ms(&sup, &id);
+        assert_eq!(
+            sup.snapshot_handle().request_stop(&id, started),
+            BgStopOutcome::Stopping
+        );
+        wait_finished(&sup, &id);
+        let stored = stored_result(&sup, &id);
+        assert!(stored.stopped_by_user);
+        assert!(!stored.timed_out, "a user stop is not timed_out");
+        let rendered = render_finished(&stored);
+        assert!(rendered.contains("timed_out=false"), "{rendered}");
+        assert!(rendered.contains("stopped_by_user=true"), "{rendered}");
+        let first = sup.check(&id).expect("first check");
+        assert!(first.output.contains("stopped-output"), "{first:?}");
+        assert!(first.stopped_by_user);
+        assert!(render_check(&first).contains("stopped_by_user=true"));
+        let second = sup.check(&id).expect("second check");
+        assert!(second.stopped_by_user);
+        assert!(render_check(&second).contains("stopped_by_user=true"));
+        let third = sup.check(&id).expect("third check");
+        assert!(third.stopped_by_user);
+        assert!(render_check(&third).contains("stopped_by_user=true"));
+    }
+
+    /// A real time-out still says `timed_out=true` and has no user mark; a natural
+    /// exit has neither.
+    #[test]
+    fn timeout_and_natural_end_are_not_marked_by_user() {
+        let mut sup = MonitorSupervisor::with_grace(Duration::ZERO);
+        let (sleeper, pattern) = unique_sleep(34);
+        let id = sup.start(&start_input(&sleeper, 1), None).expect("start");
+        wait_finished(&sup, &id);
+        let stored = stored_result(&sup, &id);
+        assert!(stored.timed_out);
+        assert!(!stored.stopped_by_user);
+        let rendered = render_finished(&stored);
+        assert!(rendered.contains("timed_out=true"), "{rendered}");
+        assert!(!rendered.contains("stopped_by_user"), "{rendered}");
+        let check = sup.check(&id).expect("timeout check");
+        assert!(!check.stopped_by_user);
+        assert!(!render_check(&check).contains("stopped_by_user"));
+        wait_pgrep_empty(&pattern);
+
+        let id = sup
+            .start(&start_input("echo natural-end", 60), None)
+            .expect("start natural");
+        wait_finished(&sup, &id);
+        let stored = stored_result(&sup, &id);
+        assert!(!stored.timed_out);
+        assert!(!stored.stopped_by_user);
+        let rendered = render_finished(&stored);
+        assert!(rendered.contains("timed_out=false"), "{rendered}");
+        assert!(!rendered.contains("stopped_by_user"), "{rendered}");
+        let check = sup.check(&id).expect("natural check");
+        assert!(check.output.contains("natural-end"), "{check:?}");
+        assert!(!check.stopped_by_user);
+        assert!(!render_check(&check).contains("stopped_by_user"));
+    }
+
+    /// A program that ended by itself before the reaper acted is not marked stopped by
+    /// the user.
+    #[test]
+    fn a_program_that_ended_first_is_not_marked_by_user() {
+        let mut sup = MonitorSupervisor::new();
+        let snap = sup.snapshot_handle();
+        let id = sup
+            .start(&start_input("echo bye; exit 0", 60), None)
+            .expect("start");
+        let started = started_ms(&sup, &id);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let settled = {
+                let mut inner = sup.shared.inner.lock().unwrap_or_else(poisoned);
+                if inner.finished.iter().any(|f| f.monitor_id == id) {
+                    true
+                } else if let Some(handle) = inner.active.get_mut(&id) {
+                    if matches!(handle.state, MonitorState::Running) {
+                        handle
+                            .child
+                            .as_mut()
+                            .is_some_and(|c| c.try_wait().map(|s| s.is_some()).unwrap_or(false))
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                }
+            };
+            if settled {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the child did not exit");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            snap.request_stop(&id, started),
+            BgStopOutcome::AlreadyFinished
+        );
+        wait_finished(&sup, &id);
+        let stored = stored_result(&sup, &id);
+        assert!(!stored.timed_out);
+        assert!(!stored.stopped_by_user);
+        let check = sup.check(&id).expect("check");
+        assert!(!check.stopped_by_user);
+        assert!(!render_finished(&stored).contains("stopped_by_user"));
+    }
+
+    /// Wrong start time and unknown id are `not_found`; the wrong-time monitor still
+    /// runs. Two requests say `stopping`, and a finished id is `already_finished`.
+    #[test]
+    fn user_stop_outcomes_follow_the_live_handle() {
+        let mut sup = MonitorSupervisor::new();
+        let snap = sup.snapshot_handle();
+        let (sleeper, pattern) = unique_sleep(35);
+        let id = sup.start(&start_input(&sleeper, 60), None).expect("start");
+        let started = started_ms(&sup, &id);
+        assert_eq!(
+            snap.request_stop(&id, started.wrapping_add(1)),
+            BgStopOutcome::NotFound
+        );
+        assert_eq!(
+            snap.request_stop("ffffffff", started),
+            BgStopOutcome::NotFound
+        );
+        wait_pgrep_nonempty(&pattern);
+        assert_eq!(snap.request_stop(&id, started), BgStopOutcome::Stopping);
+        assert_eq!(snap.request_stop(&id, started), BgStopOutcome::Stopping);
+        wait_finished(&sup, &id);
+        assert_eq!(
+            snap.request_stop(&id, started),
+            BgStopOutcome::AlreadyFinished
+        );
+        wait_pgrep_empty(&pattern);
+    }
+
+    /// A closed supervisor answers `unavailable`.
+    #[test]
+    fn user_stop_after_close_is_unavailable() {
+        let (sleeper, pattern) = unique_sleep(36);
+        let (snap, id, started) = {
+            let mut sup = MonitorSupervisor::new();
+            let snap = sup.snapshot_handle();
+            let id = sup.start(&start_input(&sleeper, 60), None).expect("start");
+            let started = started_ms(&sup, &id);
+            (snap, id, started)
+        };
+        assert_eq!(snap.request_stop(&id, started), BgStopOutcome::Unavailable);
+        wait_pgrep_empty(&pattern);
     }
 }
 

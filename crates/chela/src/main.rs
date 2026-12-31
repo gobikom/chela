@@ -251,7 +251,7 @@ OPTIONS:
                           switch, which changes spend and can send the conversation to
                           another provider. Use a new key for every session.
         --allow-chat-commands  With --interactive --input-format stream-json: accept
-                          signed steer and the compact, goal and bg command frames
+                          signed steer and the compact, goal, bg and bg_stop command frames
                           without --approval-channel. Does not harden chela or
                           change permissions for other frames or tools.
         --proactive           Let timers and background work wake an interactive chat with a goal.
@@ -1137,7 +1137,7 @@ struct CommonOptions {
     approval_channel: bool,
     /// `--allow-set-model`: accept signed `set_model` frames without the channel.
     allow_set_model: bool,
-    /// `--allow-chat-commands`: accept signed steer, compact, goal and bg without the channel.
+    /// `--allow-chat-commands`: accept signed steer, compact, goal, bg and bg_stop without the channel.
     allow_chat_commands: bool,
     /// chela#609: `--approval-commands auto` — no default `require_approval` for command tools.
     approval_commands_auto: bool,
@@ -14150,6 +14150,7 @@ fn truncate_chars(text: &str, max: usize) -> String {
 fn bg_state_items(
     rows: &[(
         Option<chela_transport::BgStateSource>,
+        Option<String>,
         chela_transport::text::BgView,
     )],
 ) -> (Vec<chela_transport::BgStateItem>, usize) {
@@ -14157,7 +14158,7 @@ fn bg_state_items(
     use chela_transport::{BgStateItem, BgStateItemKind};
     let mut items: Vec<BgStateItem> = rows
         .iter()
-        .map(|(source, view)| {
+        .map(|(source, target, view)| {
             let kind = match view.kind {
                 BgViewKind::Agent => BgStateItemKind::Agent,
                 BgViewKind::Monitor => BgStateItemKind::Monitor,
@@ -14176,6 +14177,10 @@ fn bg_state_items(
                     .idle
                     .map(|idle| idle.as_secs())
                     .filter(|&idle_secs| idle_secs != age_secs),
+                target: match kind {
+                    BgStateItemKind::Agent => None,
+                    BgStateItemKind::Monitor => target.clone(),
+                },
             }
         })
         .collect();
@@ -14235,11 +14240,20 @@ impl BackgroundSource {
             .collect();
         let item_rows: Vec<(
             Option<chela_transport::BgStateSource>,
+            Option<String>,
             chela_transport::text::BgView,
         )> = rows
             .iter()
-            .map(|(source, _)| *source)
             .zip(views.iter().cloned())
+            .map(|((source, entry), view)| {
+                let target = match (&entry.kind, *source) {
+                    (chela_tools::subagent::BgKind::Monitor, Some(source)) => entry
+                        .started_unix_ms
+                        .map(|ms| format!("monitor:{}:{}:{ms}", bg_source_name(source), entry.id)),
+                    _ => None,
+                };
+                (*source, target, view)
+            })
             .collect();
         let (items, omitted) = bg_state_items(&item_rows);
         BackgroundSnapshot {
@@ -14257,6 +14271,25 @@ impl BackgroundSource {
 impl BackgroundQuery for BackgroundSource {
     fn read(&self) -> BgAnswer {
         self.read_snapshot().answer
+    }
+
+    fn stop(
+        &self,
+        source: chela_transport::BgStateSource,
+        monitor_id: &str,
+        started_ms: u64,
+    ) -> chela_transport::BgStopOutcome {
+        match self.monitors.iter().find(|(s, _)| *s == source) {
+            Some((_, snapshot)) => snapshot.request_stop(monitor_id, started_ms),
+            None => chela_transport::BgStopOutcome::NotFound,
+        }
+    }
+}
+
+fn bg_source_name(source: chela_transport::BgStateSource) -> &'static str {
+    match source {
+        chela_transport::BgStateSource::Session => "session",
+        chela_transport::BgStateSource::Bridge => "bridge",
     }
 }
 
@@ -19606,6 +19639,7 @@ mod tests {
                 label: format!("rev {split}{tail}"),
                 started: now,
                 last_activity: now,
+                started_unix_ms: None,
             };
             let none = chela_context::redactor::SecretRedactor::new(&Default::default());
             let view = super::bg_view(entry, now, &none);
@@ -19639,6 +19673,7 @@ mod tests {
             label: "sekritvalue123456".to_string(),
             started: now,
             last_activity: now,
+            started_unix_ms: None,
         };
         let view = super::bg_view(entry, now, &redactor);
         assert_eq!(view.label, "[REDACTED:BUX_SECRET]");
@@ -19713,6 +19748,7 @@ mod tests {
                 label: text.into(),
                 started: now,
                 last_activity: now,
+                started_unix_ms: None,
             };
             let bg = super::bg_view(entry, now, &redactor).label;
             let view = super::agent_view(bux4_child(text, text), now, &redactor);
@@ -19782,6 +19818,7 @@ mod tests {
                 label: "reviewer".to_string(),
                 started: now,
                 last_activity: now,
+                started_unix_ms: None,
             };
             let view = super::bg_view(entry, now, &redactor);
             for cols in [80, 120, 200] {
@@ -20132,6 +20169,7 @@ mod tests {
             label: "sekritvalue123456".to_string(),
             started: now,
             last_activity: now,
+            started_unix_ms: None,
         };
         let view = super::bg_view(entry, now, &bux3_redactor());
         for (w, h) in [(80, 24), (120, 40)] {
@@ -20180,6 +20218,7 @@ mod tests {
             label: "sekritvalue123456".to_string(),
             started: now,
             last_activity: now,
+            started_unix_ms: None,
         };
         views.push(super::bg_view(agent, now, &redactor));
         // The renderer's own second layer, on a raw label no producer pass saw.
@@ -28598,6 +28637,7 @@ mod repl_reply_tests {
             .map(|i| {
                 (
                     Some(chela_transport::BgStateSource::Session),
+                    Some(format!("monitor:session:{i:08x}:1767225600000")),
                     BgView {
                         kind: BgViewKind::Monitor,
                         id: format!("{i:08x}"),
@@ -28626,6 +28666,7 @@ mod repl_reply_tests {
         let rows = vec![
             (
                 None,
+                None,
                 BgView {
                     kind: BgViewKind::Agent,
                     id: "x".repeat(200),
@@ -28636,6 +28677,7 @@ mod repl_reply_tests {
             ),
             (
                 Some(chela_transport::BgStateSource::Bridge),
+                Some("monitor:bridge:0000000b:1767225600000".into()),
                 BgView {
                     kind: BgViewKind::Monitor,
                     id: "0000000b".into(),
@@ -28646,6 +28688,7 @@ mod repl_reply_tests {
             ),
             (
                 Some(chela_transport::BgStateSource::Session),
+                Some("monitor:session:0000000c:1767225604000".into()),
                 BgView {
                     kind: BgViewKind::Monitor,
                     id: "0000000c".into(),
@@ -28672,6 +28715,50 @@ mod repl_reply_tests {
         );
         assert_eq!(items[1].idle_secs, Some(3), "a differing idle is kept");
         assert_eq!(items[2].idle_secs, None);
+        assert_eq!(items[0].target, None, "agents have no stop target");
+        assert_eq!(
+            items[1].target.as_deref(),
+            Some("monitor:bridge:0000000b:1767225600000")
+        );
+        assert_eq!(
+            items[2].target.as_deref(),
+            Some("monitor:session:0000000c:1767225604000")
+        );
+    }
+
+    /// chela#782: monitors of both lists are shown together, oldest first.
+    #[test]
+    fn background_source_merges_both_monitor_lists_oldest_first() {
+        use chela_tools::monitor::{MonitorStartInput, MonitorSupervisor};
+        let start = |supervisor: &mut MonitorSupervisor, name: &str| {
+            let input: MonitorStartInput = serde_json::from_value(
+                serde_json::json!({"command": "sleep 30", "description": name}),
+            )
+            .unwrap();
+            supervisor.start(&input, None).unwrap();
+        };
+        let mut session = MonitorSupervisor::new();
+        let mut bridge = MonitorSupervisor::new();
+        start(&mut session, "first");
+        start(&mut bridge, "second");
+        start(&mut session, "third");
+        let source = super::BackgroundSource {
+            agents: None,
+            monitors: vec![
+                (
+                    chela_transport::BgStateSource::Session,
+                    session.snapshot_handle(),
+                ),
+                (
+                    chela_transport::BgStateSource::Bridge,
+                    bridge.snapshot_handle(),
+                ),
+            ],
+            redactor: chela_context::redactor::SecretRedactor::new(&Default::default()),
+        };
+        let answer = source.read_snapshot().answer;
+        let labels: Vec<_> = answer.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, ["first", "second", "third"]);
     }
 
     #[test]
@@ -28684,10 +28771,11 @@ mod repl_reply_tests {
             label: format!("rev {token}\nsecond"),
             started: now,
             last_activity: now,
+            started_unix_ms: None,
         };
         let none = chela_context::redactor::SecretRedactor::new(&Default::default());
         let view = super::bg_view(entry, now, &none);
-        let (items, _) = super::bg_state_items(&[(None, view)]);
+        let (items, _) = super::bg_state_items(&[(None, None, view)]);
         let label = &items[0].label;
         assert!(!label.contains("ghp_"), "{label}");
         assert!(label.contains("[REDACTED:github-token]"), "{label}");

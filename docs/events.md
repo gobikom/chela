@@ -44,12 +44,13 @@ about command tools and framed chat input:
   expiry date of an override file entry (`CHELA_POLICY_OVERRIDE` has no expiry). With `confinement_active:
   true` commands are confined regardless; with `policy: allow-all` there is no rule to lift.
 - `commands` (chela#609): the slash commands this session takes as signed `command` frames
-  (`status`, `bg`, `skills`, `model`, `tasks`, `orchestrate`, `goal`, `compact`, `retry`,
+  (`status`, `bg`, `bg_stop`, `skills`, `model`, `tasks`, `orchestrate`, `goal`, `compact`, `retry`,
   `changes`, `diff`, `undo`, `redo`).
   Proactive approval sessions also list `proactive`, and unattended ones list `proposals`.
   With the approval channel, a frame for either command when its flag is off gets
   `command_reply` with code `unavailable`. With `--allow-chat-commands` and no
-  `--approval-channel`, `commands` is exactly `["compact", "goal", "bg"]`. Every other command
+  `--approval-channel`, `commands` is exactly `["compact", "goal", "bg", "bg_stop"]`. A session
+  with work-queue receipts does not list `bg_stop`. Every other command
   name, including `proactive` and `proposals`, in a valid, current frame gets `input_ack` with
   status `rejected` and reason `no_human_channel`, with no `command_reply`. Without either flag, `commands` is left out.
 - `steer: true` (chela#761): the framed session accepts signed `steer` frames, with
@@ -85,7 +86,9 @@ empty arguments and precedes its `command_reply`. `input_id` is the command fram
 monitors: at most 50, agents first, then monitors, oldest first. Each item has `kind`
 (`agent` or `monitor`), `id`, `label`, `age_secs` and, when it differs from the age,
 `idle_secs`. A monitor also has `source`: `session` for the session's own executor or
-`bridge` for an `agent/` model's policy bridge. Labels and ids go through the same
+`bridge` for an `agent/` model's policy bridge, and `target`, an opaque string for `bg_stop`
+(`monitor:session:0000000a:1767225600000` or `monitor:bridge:…`). Agents have no `target`.
+Labels and ids go through the same
 redaction as `/bg`; labels are at most 200 characters and ids at most 128. `queued` counts
 background helpers accepted and not listed in `items`: waiting for a running slot,
 starting, or just ending. `omitted` counts items over the 50-item limit. "Nothing running"
@@ -99,6 +102,21 @@ then the session keeps `bg` on the ordinary queued path (`input_received`, `inpu
 with kind `command`, then its `command_reply`) and emits no `bg_state`. It is never emitted
 for a plain Terminal `/bg`; `/bg` with non-empty arguments keeps its usual reply and emits
 no `bg_state`.
+
+`bg_stopped {input_id, target, outcome}` follows a framed `bg_stop` and precedes its
+`command_reply`. `target` is the trimmed request target, a monitor's `target` from `bg_state`.
+Anything of another shape, an unknown source, an id that is not 8 lowercase hex digits, a time
+that is not a plain u64, or a target over 80 bytes is refused `malformed` and stops nothing.
+`outcome` is `stopping` (the request was taken, or an earlier user stop already was),
+`already_finished` (the program ended, its end is being handled for another reason, or it is
+finished), `not_found` (no such id, or the start time does not match a live monitor), or
+`unavailable` (the supervisor is closed, or the stop panicked). `stopping` means only that the
+request was taken: a client reads `bg` again to see the monitor gone. A program that ignores
+SIGTERM is killed after the grace time. A user stop's finished result keeps its output for
+`monitor_check`, marked `stopped_by_user`; it is not `timed_out`. The reader answers `bg_stop`
+itself, during a turn too, without a model request or the work queue. With work-queue receipts
+on (`--approval-channel` and `CHELA_INPUT_EVENTS=1`) it is refused `unsupported_in_this_phase`,
+never enters the queue, and `process_start.commands` does not list it.
 
 An `/undo` or `/redo` emits one `turn_files` event with `turn` (the selected turn number,
 or `null` if none could be selected), `action` (`undo` or `redo`), and `files` (a list of
