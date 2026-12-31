@@ -1,0 +1,4 @@
+# Refs chela#715: relocate the inline viewport without erasing the transcript on resize.
+# Production LOC from scripts/loc-count.py: chela-tui 9285 to 9475 (previous cap: 9285).
+[budgets]
+chela-tui = 190

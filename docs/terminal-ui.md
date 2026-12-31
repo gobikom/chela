@@ -6,6 +6,8 @@ The draft box starts at one text row and grows to six, with fewer rows on short 
 
 ## Keys in the input box
 
+The transcript is written once above the live viewport. When the window is resized, the TUI uses the terminal's cursor reply to locate the old viewport. If the terminal reflows rows in a way the TUI cannot identify, some of the old box may remain. The TUI does not erase scrollback. Quitting with an unsent draft still leaves it on screen to read or copy.
+
 Left and Right move by one character cluster; Backspace and Delete remove one before or after the cursor. Home and End go to the ends of the row as shown. On a full row followed by a wrap or a typed newline, End stops before the last cluster because there is no cell after it. At the end of a full draft, End puts the cursor on a new display row without inserting a newline. Up and Down move through wrapped rows and typed newlines, keeping your starting column until you press another key or recall a history entry.
 
 Up at the first row recalls older entries. Down at the last row recalls newer entries and brings back your draft after the newest one. Editing a recalled entry makes it your draft, in place of the one you had before. History includes sent prompts and commands, is kept only in memory for this session, and holds up to 100 entries or 1 MiB. A single entry over 1 MiB is not kept. Approval edits are not saved in history. Open menus and panels take their own navigation keys.

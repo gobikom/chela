@@ -1,7 +1,7 @@
 //! chela-tui — Rich TUI client over chela's stream-json (epic chela#651, T1).
 //!
-//! Inline ratatui viewport: the transcript goes into the terminal's own scrollback via
-//! `insert_before`; only the bottom viewport redraws. `--plain`, or stdin/stdout that is
+//! The transcript goes into the terminal's scrollback; only the bottom viewport redraws.
+//! `--plain`, or stdin/stdout that is
 //! not a terminal, `exec`s `chela --interactive` with the same arguments, so the plain
 //! REPL runs unchanged and no TUI byte is written first (see `plain`).
 
@@ -31,7 +31,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
-use ratatui::backend::{Backend, ClearType};
+use ratatui::backend::{Backend, ClearType, CrosstermBackend};
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -39,7 +39,7 @@ use ratatui::crossterm::event::{
     PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::{execute, terminal};
-use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
@@ -612,8 +612,11 @@ struct App {
     short_told: bool,   // the too-short notice is written, and nothing changed since
     width: u16,         // the terminal's columns at the last loop turn, for /help
     emoji_len: Option<usize>, // draft length while it holds U+FE0F, as of the last frame
+    screen_size: Size,
+    frame_cursor: Position,
+    frame_rows: Vec<Vec<u16>>,
     cancelled_quit: bool, // quit by a second ctrl+c while a turn ran
-    nothing_left: bool, // at the quit chela held no line it could still run
+    nothing_left: bool,   // at the quit chela held no line it could still run
     /// The connection used to answer approvals on this screen.
     wire: Option<wire::Wire>,
     /// Startup input waits until we know which session will read it.
@@ -747,6 +750,9 @@ fn start_app(mode: &Mode, work: ledger::Reads) -> App {
         short_told: false,
         width: 80,
         emoji_len: None,
+        screen_size: Size::ZERO,
+        frame_cursor: Position::ORIGIN,
+        frame_rows: Vec::new(),
         cancelled_quit: false,
         nothing_left: false,
         wire: None,
@@ -844,6 +850,9 @@ fn unwire(app: &mut App, mode: &Mode, why: &str) {
     (app.pending, app.input, app.width, app.startup_lines) =
         (old.pending, old.input, old.width, old.startup_lines);
     app.history = old.history;
+    app.screen_size = old.screen_size;
+    app.frame_cursor = old.frame_cursor;
+    app.frame_rows = old.frame_rows;
     app.pending.push(unwired_row(why));
 }
 
@@ -982,7 +991,7 @@ fn run(mode: Mode, answers: Option<bool>, grouped: bool) -> std::io::Result<()> 
     let first = setup(&mode, approval_start(&mode, answers), wire::Wire::open);
     let mut child = first.spawn(&bin, tx)?;
     let mut terminal = ratatui::init_with_options(TerminalOptions {
-        viewport: Viewport::Inline(VIEWPORT_ROWS),
+        viewport: Viewport::Fixed(Rect::ZERO),
     });
     let mut guard = TermGuard { kbd: false };
     let kbd_enhanced = terminal::supports_keyboard_enhancement().unwrap_or(false);
@@ -1007,10 +1016,9 @@ fn run(mode: Mode, answers: Option<bool>, grouped: bool) -> std::io::Result<()> 
                 .inspect_err(signals::terminal_error)
         },
     );
-    if result.is_err() {
-        // After an error there is no last frame, on purpose: the loop may have failed on the
-        // terminal itself, so only the viewport is blanked, and the rows owed go to stderr below.
-        let _ = clear_viewport(&mut terminal); // no last frame was left: the prompt must not land in the box
+    if result.is_err() && terminal.size().ok() == Some(app.screen_size) {
+        // Don't erase at the stale coordinates of a viewport that failed to resize.
+        let _ = clear_viewport(&mut terminal);
     }
     drop(guard); // terminal restored before anything is printed below
     if result.is_err() {
@@ -1153,6 +1161,117 @@ fn drain(app: &mut App, rx: &Receiver<Msg>, width: u16, cap: Option<usize>) {
     }
 }
 
+trait FreshBackend: Backend {
+    fn fresh(&mut self) -> Self;
+}
+
+impl FreshBackend for CrosstermBackend<std::io::Stdout> {
+    fn fresh(&mut self) -> Self {
+        CrosstermBackend::new(std::io::stdout())
+    }
+}
+
+fn relocate<B: FreshBackend>(terminal: &mut Terminal<B>, area: Rect) -> Result<(), B::Error> {
+    *terminal = Terminal::with_options(
+        terminal.backend_mut().fresh(),
+        TerminalOptions {
+            viewport: Viewport::Fixed(area),
+        },
+    )?;
+    Ok(())
+}
+
+fn resize_terminal<B: FreshBackend>(
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+) -> Result<u16, B::Error> {
+    let size = terminal.size()?;
+    if let Some(area) = resize_area(terminal, app, size)? {
+        relocate(terminal, area)?;
+        app.frame_rows.clear();
+        app.frame_cursor = Position::ORIGIN;
+    }
+    app.screen_size = size;
+    Ok(size.width)
+}
+
+/// Resize before writing transcript rows or drawing. A fixed viewport avoids
+/// Ratatui's erase of the whole screen on a narrower terminal.
+fn resize_area<B: Backend>(
+    terminal: &mut Terminal<B>,
+    app: &App,
+    size: Size,
+) -> Result<Option<Rect>, B::Error> {
+    if size == app.screen_size {
+        return Ok(None);
+    }
+    let old_area = terminal.get_frame().area();
+    if size.width == 0 || size.height == 0 {
+        return Ok(Some(Rect::ZERO));
+    }
+    let cursor = terminal.backend_mut().get_cursor_position()?;
+    let top =
+        resized_top(cursor, app.frame_cursor, &app.frame_rows, size, old_area).min(size.height);
+    let height = size.height.min(VIEWPORT_ROWS);
+    let scroll = top.saturating_sub(size.height - height);
+    let screen = terminal.backend_mut();
+    if !app.frame_rows.is_empty() && top < size.height {
+        screen.set_cursor_position((0, top))?;
+        screen.clear_region(ClearType::AfterCursor)?;
+    }
+    if scroll != 0 {
+        screen.set_cursor_position((0, size.height - 1))?;
+        screen.append_lines(scroll)?;
+    }
+    Ok(Some(Rect::new(0, top - scroll, size.width, height)))
+}
+
+fn resized_top(cursor: Position, old: Position, rows: &[Vec<u16>], size: Size, area: Rect) -> u16 {
+    // The column distinguishes clipping from wrapping when the cursor itself
+    // wrapped. If both models give the same column, prefer the later row.
+    let clipped_x = old.x.min(size.width.saturating_sub(1));
+    // A clipped cursor can be pinned to the last row without the frame moving.
+    // Do not infer a higher frame boundary from that reply.
+    let clipped_top = if cursor.y == size.height.saturating_sub(1) {
+        cursor.y.saturating_sub(old.y).max(area.y.min(size.height))
+    } else {
+        cursor.y.saturating_sub(old.y)
+    };
+    if cursor.x == clipped_x || size.width >= area.width || size.width < 2 {
+        return clipped_top;
+    }
+    let mut extra = 0u16;
+    let mut cursor_col = 0;
+    let width = u32::from(size.width);
+    for (i, row) in rows.iter().take(usize::from(old.y) + 1).enumerate() {
+        let mut col = 0;
+        let mut x = 0;
+        for &w in row {
+            let w = u32::from(w);
+            if i == usize::from(old.y) && x + w > u32::from(old.x) {
+                break;
+            }
+            if col + w > width {
+                extra = extra.saturating_add(1);
+                col = 0;
+            }
+            col += w.min(width);
+            x += w;
+        }
+        cursor_col = col;
+    }
+    if u32::from(cursor.x) == cursor_col % width {
+        cursor
+            .y
+            .saturating_sub(old.y)
+            .saturating_sub(extra.saturating_add(u16::from(cursor_col == width)))
+    } else {
+        // The reply does not match our reflow model. Don't clear above the
+        // cursor row on the strength of a guessed frame offset.
+        cursor.y
+    }
+}
+
 fn event_loop(
     terminal: &mut DefaultTerminal,
     app: &mut App,
@@ -1167,7 +1286,7 @@ fn event_loop(
             quit(app);
             break;
         }
-        let width = terminal.size()?.width;
+        let width = resize_terminal(terminal, app)?;
         app.width = width;
         drain(app, rx, width, Some(500));
         if app.unwire.is_some() {
@@ -1183,7 +1302,7 @@ fn event_loop(
             }
             check_start_wait(app, Instant::now());
         }
-        terminal.draw(|f| draw(f, app))?;
+        draw_frame(terminal, app)?;
         after_frame(terminal, app)?;
         let ready = event_input(event::poll(Duration::from_millis(15)));
         if signals::pending().is_some() {
@@ -1264,12 +1383,12 @@ fn after_frame<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<
 }
 
 /// The way out of the loop: chela's unread lines, the rows owed, then the last frame.
-fn finish<B: Backend>(
+fn finish<B: FreshBackend>(
     terminal: &mut Terminal<B>,
     app: &mut App,
     rx: &Receiver<Msg>,
 ) -> Result<(), B::Error> {
-    let width = terminal.size()?.width;
+    let width = resize_terminal(terminal, app)?;
     exit_drain(app, rx, width);
     flush(terminal, app)?;
     last_frame(terminal, app)
@@ -1293,6 +1412,9 @@ fn leave_screen<B: Backend>(terminal: &mut Terminal<B>, no_draft: bool) -> Resul
         return clear_viewport(terminal);
     }
     let area = terminal.get_frame().area();
+    if area.is_empty() {
+        return Ok(());
+    }
     let screen = terminal.backend_mut();
     screen.set_cursor_position(Position::new(0, area.bottom().saturating_sub(1)))?;
     screen.append_lines(1)
@@ -1301,15 +1423,17 @@ fn leave_screen<B: Backend>(terminal: &mut Terminal<B>, no_draft: bool) -> Resul
 /// Blanks the inline viewport and puts the cursor on its first row, where the
 /// shell can show its next prompt.
 fn clear_viewport<B: Backend>(terminal: &mut Terminal<B>) -> Result<(), B::Error> {
-    let top = terminal.get_frame().area().as_position();
+    let area = terminal.get_frame().area();
+    if area.is_empty() {
+        return Ok(());
+    }
+    let top = area.as_position();
     let screen = terminal.backend_mut();
     screen.set_cursor_position(top)?;
     screen.clear_region(ClearType::AfterCursor)
 }
 
-/// #468 r2: draws every cell of the viewport again, as a resize does, in one write (no blank
-/// frame first). It sends no cursor query of its own: `Terminal::clear` waits for the cursor
-/// position, and fails without it. `draw` still resizes after a size change, as every frame does.
+/// Draw every cell again without making an extra cursor query or writing a blank frame first.
 fn repaint<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B::Error> {
     // The frame is compared with a buffer of blanks that no drawn cell equals (a colour the UI
     // never uses), so every cell is written, blanks too. The symbol stays a blank so that the
@@ -1318,7 +1442,44 @@ fn repaint<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), 
     seen.set_fg(Color::Rgb(1, 2, 3));
     terminal.current_buffer_mut().content.fill(seen);
     terminal.swap_buffers();
-    terminal.draw(|f| draw(f, app)).map(|_| ())
+    draw_frame(terminal, app)
+}
+
+fn draw_frame<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B::Error> {
+    let area = terminal.get_frame().area();
+    let frame = terminal.draw(|f| draw(f, app))?;
+    app.frame_rows.resize_with(area.height as usize, Vec::new);
+    for (row, (line, widths)) in frame
+        .buffer
+        .content
+        .chunks(usize::from(area.width.max(1)))
+        .zip(&mut app.frame_rows)
+        .enumerate()
+    {
+        let cursor_prefix = if row == usize::from(app.frame_cursor.y) {
+            usize::from(app.frame_cursor.x)
+        } else {
+            0
+        };
+        let end = line
+            .iter()
+            .rposition(|c| c.symbol() != " ")
+            .map_or(0, |x| x + 1)
+            .max(cursor_prefix);
+        widths.clear();
+        let mut x = 0;
+        while x < end {
+            let w = cells(line[x].symbol()).max(1);
+            widths.push(w as u16);
+            x += w;
+        }
+    }
+    if app.frame_cursor == Position::ORIGIN && !area.is_empty() {
+        // A hidden cursor also needs a known position for the next resize.
+        let screen = terminal.backend_mut();
+        screen.set_cursor_position(area.as_position())?;
+    }
+    Ok(())
 }
 
 /// #468 r1: true when the last frame's overlay (card, panel, slash list) was a new one.
@@ -1591,56 +1752,86 @@ fn transcript_rows(
         .collect()
 }
 
-fn flush<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B::Error> {
+fn flush<B: FreshBackend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(), B::Error> {
     if app.pending.is_empty() {
         return Ok(());
     }
-    let width = terminal.size()?.width;
+    let size = terminal.size()?;
+    let mut area = terminal.get_frame().area();
+    if area.width != size.width || area.bottom() > size.height || area.is_empty() {
+        // No trustworthy viewport (for example, an unanswered resize). Keep the rows owed.
+        return Ok(());
+    }
+    let old_top = area.y;
+    let height = size.height;
+    let width = area.width;
     let mut redraw = false;
-    flush_with(app, width, |chunk| {
-        // A terminal takes a scroll region of one row for the whole screen, so `insert_before`
-        // shifts a viewport that sits at the bottom when it has one row above it, or none (#606:
-        // at `VIEWPORT_ROWS` rows or fewer it is the whole screen). Those rows are written by
-        // hand, one at a time, and the viewport is drawn again (`redraw`). With one row above,
-        // the screen scrolls once (the old row goes to the scrollback) and the row is drawn over
-        // row 0; with none, the row is drawn first and the scroll takes it to the scrollback.
-        let one_at_a_time = terminal.get_frame().area().y <= 1;
-        for rows in chunk.chunks(if one_at_a_time { 1 } else { chunk.len() }) {
-            let (area, height) = (terminal.get_frame().area(), terminal.size()?.height);
-            if area.y > 1 || area.bottom() < height {
-                terminal.insert_before(rows.len() as u16, |buf| {
-                    for (i, row) in rows.iter().enumerate() {
-                        buf.set_line(0, i as u16, row, buf.area.width);
-                    }
-                })?;
-                continue;
-            }
-            let blank = Buffer::empty(Rect::new(0, 0, width, 1));
-            let mut line = blank.clone();
-            line.set_line(0, 0, &rows[0], width);
+    flush_with(app, width, |mut rows| {
+        let down = rows.len().min(usize::from(height - area.bottom())) as u16;
+        if down > 0 {
             let screen = terminal.backend_mut();
-            let scroll = |screen: &mut B| {
-                screen.set_cursor_position((0, height.saturating_sub(1)))?;
-                screen.append_lines(1)
+            screen.scroll_region_down(area.y..area.bottom() + down, down)?;
+            write_rows(screen, area.y, width, &rows[..usize::from(down)])?;
+            area.y += down;
+            rows = &rows[usize::from(down)..];
+        }
+        while !rows.is_empty() {
+            let screen = terminal.backend_mut();
+            let count = if area.y > 1 {
+                let n = rows.len().min(usize::from(area.y)) as u16;
+                screen.scroll_region_up(0..area.y, n)?;
+                write_rows(screen, area.y - n, width, &rows[..usize::from(n)])?;
+                usize::from(n)
+            } else {
+                // A one-row scroll region is not supported. Blank the box before
+                // scrolling the whole screen so none of it can enter scrollback.
+                if !redraw {
+                    screen.set_cursor_position((0, area.y))?;
+                    screen.clear_region(ClearType::AfterCursor)?;
+                }
+                if area.y == 1 {
+                    scroll_one(screen, height)?;
+                }
+                screen.set_cursor_position((0, 0))?;
+                screen.clear_region(ClearType::CurrentLine)?;
+                write_rows(screen, 0, width, &rows[..1])?;
+                if area.y == 0 {
+                    scroll_one(screen, height)?;
+                }
+                redraw = true;
+                1
             };
-            if area.y == 1 {
-                scroll(screen)?;
-            }
-            screen.set_cursor_position((0, 0))?;
-            screen.clear_region(ClearType::CurrentLine)?;
-            screen.draw(blank.diff_iter(&line))?;
-            if area.y == 0 {
-                scroll(screen)?;
-            }
-            screen.flush()?;
-            redraw = true;
+            rows = &rows[count..];
         }
         Ok(())
     })?;
-    if redraw {
+    if area.y != old_top {
+        relocate(terminal, area)?;
+    }
+    if redraw || area.y != old_top {
         repaint(terminal, app)?;
     }
     Ok(())
+}
+
+fn scroll_one<B: Backend>(screen: &mut B, height: u16) -> Result<(), B::Error> {
+    screen.set_cursor_position((0, height - 1))?;
+    screen.append_lines(1)
+}
+
+fn write_rows<B: Backend>(
+    screen: &mut B,
+    y: u16,
+    width: u16,
+    rows: &[Line<'static>],
+) -> Result<(), B::Error> {
+    let blank = Buffer::empty(Rect::new(0, y, width, rows.len() as u16));
+    let mut buf = blank.clone();
+    for (i, row) in rows.iter().enumerate() {
+        buf.set_line(0, y + i as u16, row, width);
+    }
+    screen.draw(blank.diff_iter(&buf))?;
+    screen.flush()
 }
 
 /// Rows leave `pending` only after every chunk drew; on an error they stay for E8, so a
@@ -1705,9 +1896,8 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io:
         }
         return Ok(());
     }
-    // AC-649-J: the inline viewport is write-once (`insert_before` cannot edit an
-    // already-flushed row), so "expand" appends the full diff as new rows rather
-    // than toggling the collapsed one back and forth.
+    // AC-649-J: transcript rows are write-once, so "expand" appends the full diff as new rows
+    // rather than toggling the collapsed one back and forth.
     if ctrl && k.code == KeyCode::Char('o') {
         // Close the current group first: it is the most recent one.
         app.flush_tools();
@@ -2495,6 +2685,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     let found = slash_items(app);
     app.slash.shown = !found.is_empty();
     let area = f.area();
+    app.frame_cursor = Position::ORIGIN;
     app.width = area.width;
     let draft = (!card && !work).then(|| app.input.wrapped(draft_width(area.width)));
     let [strip, list_area, input_area, status] = if let Some((rows, ..)) = &draft {
@@ -2617,7 +2808,10 @@ fn draw(f: &mut Frame, app: &mut App) {
             app.last_notice = None;
         }
         let waits = app.wire.is_some() && !app.closed;
-        let refusal = draw_approval(f, appr, &app.input, waits, input_area, status);
+        let (refusal, cursor) = draw_approval(f, appr, &app.input, waits, input_area, status);
+        if let Some(cursor) = cursor {
+            app.frame_cursor = Position::new(cursor.x, cursor.y - area.y);
+        }
         let fits = refusal.is_none();
         let key = approval_key(appr);
         if app.card_shown.as_ref().is_some_and(|(k, _)| *k != key) {
@@ -2750,7 +2944,9 @@ fn draw(f: &mut Frame, app: &mut App) {
     f.render_widget(Paragraph::new(shown).block(block), input_area);
     if !inner.is_empty() {
         let col = col.min(usize::from(inner.width - 1)) as u16;
-        f.set_cursor_position((inner.x + col, inner.y + (row - first) as u16));
+        let cursor = Position::new(inner.x + col, inner.y + (row - first) as u16);
+        app.frame_cursor = Position::new(cursor.x, cursor.y - area.y);
+        f.set_cursor_position(cursor);
     }
 
     let model = if app.live.model.is_empty() {
@@ -3131,7 +3327,8 @@ fn draw_approval(
     waits: bool,
     input_area: Rect,
     status: Rect,
-) -> Option<String> {
+) -> (Option<String>, Option<Position>) {
+    let mut cursor = None;
     let dim = events::dim();
     let yellow = events::fg(Color::Yellow);
     let mut title = vec![
@@ -3220,7 +3417,9 @@ fn draw_approval(
         f.render_widget(Paragraph::new(shown), inner);
         if fits {
             let col = (col as u16).min(inner.width.saturating_sub(1));
-            f.set_cursor_position((inner.x + col, inner.y + (row - first) as u16));
+            let at = Position::new(inner.x + col, inner.y + (row - first) as u16);
+            cursor = Some(at);
+            f.set_cursor_position(at);
         }
         edit_refusal
     } else {
@@ -3395,7 +3594,7 @@ fn draw_approval(
         status.width as usize,
     );
     f.render_widget(Paragraph::new(Line::from(hints)), status);
-    refusal
+    (refusal, cursor)
 }
 
 #[cfg(test)]
@@ -3831,6 +4030,9 @@ mod approval_card_tests {
             short_told: false,
             width: 80,
             emoji_len: None,
+            screen_size: Size::ZERO,
+            frame_cursor: Position::ORIGIN,
+            frame_rows: Vec::new(),
             cancelled_quit: false,
             nothing_left: false,
             wire: None,
@@ -10047,10 +10249,32 @@ mod panel_tests {
         }
     }
 
+    impl FreshBackend for TestBackend {
+        fn fresh(&mut self) -> Self {
+            self.clone()
+        }
+    }
+
+    impl FreshBackend for Probe {
+        fn fresh(&mut self) -> Self {
+            let blank = Self::new(self.grid[0].len() as u16, self.grid.len() as u16, 0);
+            std::mem::replace(self, blank)
+        }
+    }
+
     /// An inline terminal of `rows` rows whose viewport starts at row `top`.
-    fn inline<B: Backend>(backend: B) -> Terminal<B> {
-        let viewport = Viewport::Inline(VIEWPORT_ROWS);
-        Terminal::with_options(backend, TerminalOptions { viewport }).unwrap()
+    pub(super) fn inline<B: Backend>(mut backend: B) -> Terminal<B> {
+        let size = backend.size().unwrap();
+        let at = backend.get_cursor_position().unwrap();
+        let height = size.height.min(VIEWPORT_ROWS);
+        let area = Rect::new(0, at.y.min(size.height - height), size.width, height);
+        Terminal::with_options(
+            backend,
+            TerminalOptions {
+                viewport: Viewport::Fixed(area),
+            },
+        )
+        .unwrap()
     }
 
     fn grid(t: &Terminal<TestBackend>) -> Vec<String> {
@@ -10069,11 +10293,13 @@ mod panel_tests {
         let mut app = app_with(START);
         app.input.set("kept draft");
         let mut terminal = inline(Probe::new(40, VIEWPORT_ROWS, 0));
+        app.screen_size = terminal.size().unwrap();
         repaint(&mut terminal, &mut app).unwrap();
         for row in &mut terminal.backend_mut().grid {
             row.push(" ".into());
         }
         let before = terminal.backend().queries.get();
+        resize_terminal(&mut terminal, &mut app).unwrap();
         repaint(&mut terminal, &mut app).unwrap();
         assert_eq!(terminal.backend().queries.get() - before, 1);
         assert!(terminal
@@ -10084,13 +10310,150 @@ mod panel_tests {
     }
 
     #[test]
+    fn display_715_narrowing_keeps_the_transcript() {
+        let mut app = app_with(START);
+        app.input.set("kept draft");
+        let mut terminal = inline(Probe::new(80, 24, 12));
+        app.screen_size = terminal.size().unwrap();
+        repaint(&mut terminal, &mut app).unwrap();
+        let screen = terminal.backend_mut();
+        for row in &mut screen.grid {
+            row.truncate(40);
+        }
+        screen.grid[11][0] = "transcript".into();
+        // A clipped terminal keeps the cursor row and clips the column, if needed.
+        screen.at.0 = screen.at.0.min(39);
+        resize_terminal(&mut terminal, &mut app).unwrap();
+        repaint(&mut terminal, &mut app).unwrap();
+        assert!(screen_of(&terminal)[11].starts_with("transcript"));
+    }
+
+    #[test]
+    fn display_715_exit_after_resize_clears_before_scrolling() {
+        let mut app = app_with(START);
+        app.input.set("one\ntwo\nthree\nfour\nfive\nsix");
+        let mut terminal = inline(Probe::new(60, 17, 5));
+        app.screen_size = terminal.size().unwrap();
+        repaint(&mut terminal, &mut app).unwrap();
+        let screen = terminal.backend_mut();
+        for row in &mut screen.grid {
+            row.push(" ".into());
+        }
+        // The terminal has moved the frame and cursor down into the spare rows.
+        screen.scroll(0..17, 2, false);
+        screen.at.1 += 2;
+        ctrl(&mut app, 'c', &mut Vec::new());
+        assert!(app.quit);
+        let (tx, rx) = mpsc::channel();
+        tx.send(Msg::Note("last transcript row".into())).unwrap();
+        finish(&mut terminal, &mut app, &rx).unwrap();
+        let rows = screen_of(&terminal);
+        // The shell line scrolls the final viewport up by one.
+        let top = usize::from(terminal.get_frame().area().y - 1);
+        let transcript = &rows[..top];
+        assert_eq!(
+            transcript
+                .iter()
+                .filter(|row| !row.trim().is_empty())
+                .map(|r| r.trim())
+                .collect::<Vec<_>>(),
+            ["last transcript row"],
+            "{rows:?}"
+        );
+        assert!(terminal
+            .backend()
+            .off
+            .iter()
+            .all(|row| row.trim().is_empty()));
+    }
+
+    #[test]
+    fn display_715_resize_offsets() {
+        let old = Position::new(8, 3);
+        let rows = vec![
+            vec![],
+            ["a", "界", "น้ำ", "b", "c", "d"]
+                .map(|s| cells(s) as u16)
+                .to_vec(),
+            vec![1; 8],
+            vec![1; 9],
+        ];
+        for top in [1, 12] {
+            let area = Rect::new(0, top, 10, 10);
+            // The wide cells force the first line into three rows, not two.
+            assert_eq!(
+                resized_top(
+                    Position::new(0, top + 8),
+                    old,
+                    &rows,
+                    Size::new(4, 30),
+                    area
+                ),
+                top
+            );
+            // In the clipped model the same resize never erases the preceding row.
+            assert_eq!(
+                resized_top(
+                    Position::new(3, top + 3),
+                    old,
+                    &rows,
+                    Size::new(4, 30),
+                    area
+                ),
+                top
+            );
+            // Width and then height change again: use the freshly drawn frame.
+            let narrow = Rect::new(0, top, 4, 10);
+            let draft = Position::new(2, 4);
+            assert_eq!(
+                resized_top(
+                    Position::new(2, top + 4),
+                    draft,
+                    &[],
+                    Size::new(10, 30),
+                    narrow
+                ),
+                top
+            );
+            assert_eq!(
+                resized_top(
+                    Position::new(2, top + 6),
+                    draft,
+                    &[],
+                    Size::new(4, 32),
+                    narrow
+                ),
+                top + 2
+            );
+        }
+    }
+
+    #[test]
+    fn display_715_height_clip_can_hide_the_whole_old_frame() {
+        let mut app = app_with(START);
+        app.input.set("draft");
+        let mut terminal = inline(Probe::new(60, 24, 14));
+        app.screen_size = terminal.size().unwrap();
+        repaint(&mut terminal, &mut app).unwrap();
+        let screen = terminal.backend_mut();
+        screen.grid.truncate(12);
+        screen.grid[11][0] = "last transcript row".into();
+        screen.at.1 = 11;
+        resize_terminal(&mut terminal, &mut app).unwrap();
+        assert!(screen_of(&terminal)[1].starts_with("last transcript row"));
+    }
+
+    #[test]
     fn display_715_flush_does_not_underflow_at_zero_height() {
         let mut app = app_with(START);
         let mut terminal = inline(Probe::new(40, VIEWPORT_ROWS, 0));
         terminal.backend_mut().height = Some(0);
         app.push_row(vec![Span::raw("row to flush")]);
         flush(&mut terminal, &mut app).unwrap();
-        assert!(app.pending.is_empty());
+        assert!(
+            !app.pending.is_empty(),
+            "a zero-height screen cannot show the row"
+        );
     }
 
     /// 514-1, 514-2, 514-5: on an inline viewport with a cell above it, `repaint` leaves that
@@ -10295,7 +10658,7 @@ mod panel_tests {
             terminal.draw(|f| draw(f, &mut app)).unwrap();
             after_frame(&mut terminal, &mut app).unwrap();
             match open {
-                // The first row of two is drawn by `insert_before` (the viewport has room below it).
+                // The first row of two pushes the viewport into the spare row below it.
                 "none" => app
                     .pending
                     .extend([vec![Span::raw("first")], vec![Span::raw(text)]]),
@@ -11396,10 +11759,8 @@ else echo "did $2 $3"; fi"#;
     #[cfg(unix)]
     fn left_by_quit(app: &mut App, w: u16) -> String {
         let (_tx, rx) = std::sync::mpsc::channel();
-        let options = TerminalOptions {
-            viewport: Viewport::Inline(VIEWPORT_ROWS),
-        };
-        let mut terminal = Terminal::with_options(TestBackend::new(w, 40), options).unwrap();
+        let mut terminal = panel_tests::inline(TestBackend::new(w, 40));
+        app.screen_size = terminal.size().unwrap();
         quit(app);
         finish(&mut terminal, app, &rx).unwrap();
         let cells = &terminal.backend().buffer().content;

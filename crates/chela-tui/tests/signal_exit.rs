@@ -346,6 +346,36 @@ fn assert_gone(pids: &[i32]) {
 }
 
 #[test]
+fn narrowing_with_a_draft_does_not_clear_the_screen() {
+    let mut tui = Tui::start_with("resize", false, &["polite"]);
+    tui.send(b"\x1b[200~resize-draft\x1b[201~");
+    until("the draft", || tui.wrote("resize-draft"));
+    let before = tui.seen.lock().unwrap().0.len();
+    let size = libc::winsize {
+        ws_row: 30,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: the ioctl reads the supplied size and resizes only this test's pty.
+    assert_eq!(
+        unsafe { libc::ioctl(tui.slave.as_raw_fd(), libc::TIOCSWINSZ, &size) },
+        0
+    );
+    until("resize query and draft redraw", || {
+        let seen = tui.seen.lock().unwrap();
+        let output = String::from_utf8_lossy(&seen.0[before..]);
+        output.contains("\x1b[6n") && output.contains("resize-draft")
+    });
+    tui.send(b"\x03");
+    assert!(tui.exit().success());
+    let seen = tui.seen.lock().unwrap();
+    let output = String::from_utf8_lossy(&seen.0[before..]);
+    assert_eq!(output.matches("\x1b[6n").count(), 1);
+    assert!(!output.contains("\x1b[2J"), "resize cleared the transcript");
+}
+
+#[test]
 fn term_during_a_panel_read_ends_both_children_and_restores_the_terminal() {
     let mut tui = Tui::start("term", false);
     let pids = [tui.pid("session"), tui.read_tasks()];
