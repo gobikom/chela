@@ -184,7 +184,8 @@ pub fn offered(name: &str, commands: &[String]) -> bool {
 
 /// Whether a chela of this version takes `/name`: before `process_start` it may still announce it.
 pub fn may_come(name: &str) -> bool {
-    COMMAND_NAMES.contains(&name)
+    // This client asks for receipts, and chela never announces `bg_stop` with them.
+    name != "bg_stop" && COMMAND_NAMES.contains(&name)
 }
 
 /// `STOP` and `/stop` cancel. `/steer` and `/model <name>` need no announcement;
@@ -391,7 +392,8 @@ mod tests {
         for line in ["/queue", "/", "/Status"] {
             assert!(frame(line).unwrap_err().ends_with(NOT_HERE), "{line}");
         }
-        for line in ["/model opus", "/nope", "/steer x"] {
+        // `/bg_stop` never comes to this client, so it is no command here, before or after the start.
+        for line in ["/model opus", "/nope", "/steer x", "/bg_stop x"] {
             assert!(frame(line).is_ok(), "{line}");
         }
     }

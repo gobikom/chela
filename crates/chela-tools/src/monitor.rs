@@ -666,7 +666,8 @@ impl MonitorSnapshot {
         if handle.stop_requested {
             return BgStopOutcome::Stopping;
         }
-        if !matches!(handle.state, MonitorState::Running) {
+        // Past its time limit it ends as a time-out, even if the reaper has not acted yet.
+        if !matches!(handle.state, MonitorState::Running) || Instant::now() >= handle.deadline {
             return BgStopOutcome::AlreadyFinished;
         }
         if handle
@@ -1208,12 +1209,13 @@ impl MonitorSupervisor {
         let stderr_buf = Arc::clone(&handle.stderr_buf);
         let redactor = handle.redactor.clone();
         let description = handle.description.clone();
+        let stop_requested = handle.stop_requested;
         handle.armed = false; // this path reaps child + joins readers itself
                               // chela#1062: stays registered until the final SIGKILL below.
         let group = handle.group.take();
         drop(handle);
 
-        let result = terminate_with_grace(
+        let mut result = terminate_with_grace(
             child,
             pgid,
             stdout,
@@ -1229,6 +1231,11 @@ impl MonitorSupervisor {
             shared,
         );
         drop(group);
+        // The user's stop was taken first; this call only got to the program before the reaper.
+        if stop_requested {
+            result.stopped_by_user = true;
+            result.timed_out = false;
+        }
         let mut inner = self.shared.inner.lock().unwrap_or_else(poisoned);
         let mut stored = result.clone();
         stored.delivered = true;
@@ -4255,6 +4262,50 @@ mod tests_user_stop {
             snap.request_stop(&id, started),
             BgStopOutcome::AlreadyFinished
         );
+        wait_pgrep_empty(&pattern);
+    }
+
+    /// The model's own stop of a monitor the user is already stopping keeps the user's mark.
+    #[test]
+    fn a_model_stop_after_a_user_stop_keeps_the_mark() {
+        let (sleeper, pattern) = unique_sleep(37);
+        let mut sup = MonitorSupervisor::new();
+        let id = sup.start(&start_input(&sleeper, 60), None).expect("start");
+        // The mark alone, so the reaper cannot end the program before the call below.
+        {
+            let mut inner = sup.shared.inner.lock().unwrap_or_else(poisoned);
+            inner.active.get_mut(&id).expect("running").stop_requested = true;
+        }
+        let result = sup.stop(&id).expect("stop");
+        assert!(result.stopped_by_user);
+        assert!(!result.timed_out);
+        let stored = stored_result(&sup, &id);
+        assert!(stored.stopped_by_user);
+        assert!(!stored.timed_out);
+        wait_pgrep_empty(&pattern);
+    }
+
+    /// A monitor past its time limit ends as a time-out, also when the user's stop comes
+    /// before the reaper.
+    #[test]
+    fn a_user_stop_after_the_time_limit_stays_a_time_out() {
+        let (sleeper, pattern) = unique_sleep(38);
+        let mut sup = MonitorSupervisor::with_grace(Duration::ZERO);
+        let snap = sup.snapshot_handle();
+        let id = sup.start(&start_input(&sleeper, 60), None).expect("start");
+        let started = started_ms(&sup, &id);
+        {
+            let mut inner = sup.shared.inner.lock().unwrap_or_else(poisoned);
+            inner.active.get_mut(&id).expect("running").deadline = Instant::now();
+        }
+        assert_eq!(
+            snap.request_stop(&id, started),
+            BgStopOutcome::AlreadyFinished
+        );
+        wait_finished(&sup, &id);
+        let stored = stored_result(&sup, &id);
+        assert!(stored.timed_out);
+        assert!(!stored.stopped_by_user);
         wait_pgrep_empty(&pattern);
     }
 

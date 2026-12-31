@@ -1362,7 +1362,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     prompts (a merged prompt counts once), but not steers in the running turn's inbox.
     Dropped queued work gets `input_ack` with `not_delivered`, not an `input_taken`.
     `bg` with empty `args` is queued and taken like other commands when receipts are on,
-    and produces no `bg_state`. `bg_stop` is refused `unsupported_in_this_phase`, never
+    and produces no `bg_state`. A well-formed `bg_stop` is refused `unsupported_in_this_phase`, never
     enters the queue, and is not listed in `process_start.commands`.
     Without either opt-in, ordinary work has no queue receipts and
     `process_start.input_events` is absent. The environment flag is not passed to children.

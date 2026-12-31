@@ -3,9 +3,10 @@
 # chela-transport gets the target, the event and the reader's direct answer; chela routes
 # the request to the right monitor list and writes the reply.
 # Measured production LOC against 23e56962 (scripts/loc-count.py, tests excluded):
-# chela 33176 before, 33227 after; chela-tools 30449 before, 30536 after;
-# chela-transport 13337 before, 13455 after.
+# chela 33176 before, 33227 after; chela-tools 30449 before, 30543 after;
+# chela-transport 13337 before, 13455 after; chela-tui 10065 before, 10066 after.
 [budgets]
 chela = 51
-chela-tools = 87
+chela-tools = 94
 chela-transport = 118
+chela-tui = 1

@@ -2214,6 +2214,29 @@ mod tests {
         ));
     }
 
+    /// chela#782: a session that has ended stops nothing and queues nothing.
+    #[test]
+    fn a_halted_session_refuses_bg_stop() {
+        use crate::BgStopOutcome;
+        let mut f = fixture();
+        let query = Arc::new(StopQuery::new(BgStopOutcome::Stopping));
+        f.reader.context.background = Some(query.clone());
+        f.demux.halt();
+        let target = "monitor:session:0000000a:1767225600000";
+        f.reader.handle(command("s1", 1, "bg_stop", target));
+        assert_eq!(
+            acks(&f),
+            vec![(
+                "s1".to_string(),
+                AckStatus::Rejected,
+                Some(RejectReason::NotDelivered)
+            )]
+        );
+        assert!(query.calls.lock().unwrap().is_empty());
+        assert!(f.sink.stops.lock().unwrap().is_empty());
+        assert!(f.demux.lock().queue.is_empty());
+    }
+
     /// chela#782: every malformed target is refused as `malformed` before the query is
     /// called, and nothing enters the queue.
     #[test]

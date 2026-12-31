@@ -115,8 +115,8 @@ request was taken: a client reads `bg` again to see the monitor gone. A program 
 SIGTERM is killed after the grace time. A user stop's finished result keeps its output for
 `monitor_check`, marked `stopped_by_user`; it is not `timed_out`. The reader answers `bg_stop`
 itself, during a turn too, without a model request or the work queue. With work-queue receipts
-on (`--approval-channel` and `CHELA_INPUT_EVENTS=1`) it is refused `unsupported_in_this_phase`,
-never enters the queue, and `process_start.commands` does not list it.
+on (`--approval-channel` and `CHELA_INPUT_EVENTS=1`) a well-formed one is refused
+`unsupported_in_this_phase` (a malformed one `malformed`, as always), it never enters the queue, and `process_start.commands` does not list it.
 
 An `/undo` or `/redo` emits one `turn_files` event with `turn` (the selected turn number,
 or `null` if none could be selected), `action` (`undo` or `redo`), and `files` (a list of
