@@ -120,7 +120,7 @@ fn one_line(text: &impl std::fmt::Display) -> String {
 
 /// One provider error as one masked line, without terminal sequences. Taking a sequence out can
 /// join or cut a secret. So when the text with the sequences left in hides something, the result
-/// must be that text with characters left out, else no text is shown.
+/// must be that text with characters left out and no fewer masks, else no text is shown.
 fn error_detail(redact: &Option<DisplayRedactor>, error: &impl std::fmt::Display) -> String {
     let raw = error.to_string();
     let plain = apply_redact(redact, one_line(&raw));
@@ -129,7 +129,9 @@ fn error_detail(redact: &Option<DisplayRedactor>, error: &impl std::fmt::Display
     let shown = apply_redact(redact, one_line(&bare));
     let mut rest = plain.chars();
     let mut visible = shown.chars().filter(|c| !c.is_whitespace());
-    if plain.contains("[REDACTED") && !visible.all(|c| rest.any(|p| p == c)) {
+    let masks = |text: &str| text.matches("[REDACTED").count();
+    if masks(&shown) < masks(&plain) || masks(&plain) > 0 && !visible.all(|c| rest.any(|p| p == c))
+    {
         return "error text hidden: a secret in it cannot be masked safely".to_string();
     }
     shown
@@ -2956,6 +2958,11 @@ mod tests {
         for (sent, want) in [
             // An escape byte takes the next byte with it.
             ("429 Qa\x1bSyntheticBlueCedar7174", HIDDEN),
+            // The rest of the value also stands, spread out, in another sequence.
+            (
+                "Qa\x1bSyntheticBlueCedar7174 \x1b]0;zQzazyznztzhzeztzizczBzlzuzezCzezdzazrz7z1z7z4\x07",
+                HIDDEN,
+            ),
             // Two values, each readable in one form only.
             (
                 "Qa\x1bSyntheticBlueCedar7174 Invented \x1b[1mSpaced Value 5521",
