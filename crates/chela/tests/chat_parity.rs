@@ -4201,6 +4201,53 @@ fn closed_stderr_does_not_panic_before_a_one_shot_prompt() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("one-shot completed"));
 }
 
+/// chela#705: `/retry` with nothing to retry writes a message that a gone stderr reader
+/// must not turn into a panic (exit 101).
+#[cfg(unix)]
+#[test]
+fn retry_with_nothing_to_retry_survives_a_closed_stderr() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let sandbox = Sandbox::new();
+    let (read, write) = UnixStream::pair().expect("stderr socket");
+    drop(read);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
+        .args([
+            "--interactive",
+            "--output-format",
+            "stream-json",
+            "--policy",
+            "allow-all",
+        ])
+        .current_dir(sandbox.path("ws"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", sandbox.path("home"))
+        .env("CHELA_HOME", sandbox.path("chela-home"))
+        .env("CHELA_MODEL", "claude-opus-5")
+        .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+        .env("CHELA_INPUT_EVENTS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(OwnedFd::from(write)))
+        .spawn()
+        .expect("spawn chela");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"/retry\n/exit\n")
+        .expect("write input");
+    let out = child.wait_with_output().expect("wait");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr closed: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
 #[test]
 fn framed_eof_drains_queued_prompts_before_reader_dead() {
     let sandbox = Sandbox::new();
