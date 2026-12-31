@@ -29,7 +29,8 @@ Use `/proactive status`, `/proactive pause 5m` or
 `/proactive off` to control wakes. A hard STOP stays in force after the file is removed;
 use `/proactive resume` to release it. If a hard STOP is present at startup, wakes arm
 only after a successful resume, unless you turned them off or the budget is closed.
-`/proactive status` shows that STOP holds the wakes until resume, not that wakes are off.
+`/proactive status` shows a hard hold even if wakes are off or never armed. Each hard hold
+can interrupt one running turn and is reported once, including after a soft STOP at startup.
 A soft STOP at startup still leaves wakes unarmed for that session.
 
 For framed input, this works only over stdin with `--approval-channel`, not with

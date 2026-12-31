@@ -208,8 +208,10 @@ impl BatchLock {
     fn append_level(&mut self, text: &str) -> Result<(), String> {
         self.current
             .write_all(format!("{text}\n").as_bytes())
-            .and_then(|()| self.current.sync_all())
-            .map_err(|e| format!("write the batch's sandbox record: {e}"))
+            .map_err(|e| format!("write the batch's sandbox record: {e}"))?;
+        self.current
+            .sync_all()
+            .map_err(|e| format!("sync the batch's sandbox record: {e}"))
     }
 
     pub(crate) fn restore_record(&self, len: u64) -> io::Result<()> {

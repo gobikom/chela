@@ -722,6 +722,55 @@ fn framed_proactive_status_reports_the_effective_stop() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+#[cfg(unix)]
+#[test]
+fn plain_unarmed_chat_reports_a_hard_stop_while_idle() {
+    let sandbox = Sandbox::new();
+    let path = sandbox.path("chela-home/proactive/STOP");
+    std::fs::create_dir(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "soft").unwrap();
+    let mock = Mock::start(|_, _| Reply::text("ok"));
+    let mut chat = Chat::start(Loop::Plain, &sandbox, &mock, &["--proactive"]);
+    chat.say("/proactive status");
+    chat.wait_evidence(Evidence::Stderr("not armed"));
+    std::fs::write(&path, "hard").unwrap();
+    chat.wait_event("killed_by_switch", "\"hard\":true");
+    std::fs::remove_file(path).unwrap();
+    chat.say("/proactive resume");
+    chat.wait_evidence(Evidence::Stderr("hard STOP released"));
+    assert_eq!(
+        chat.events()
+            .iter()
+            .filter(|e| e["type"] == "killed_by_switch" && e["hard"] == true)
+            .count(),
+        1
+    );
+    chat.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn plain_armed_chat_reports_a_hard_stop_at_turn_end() {
+    let sandbox = Sandbox::new();
+    let (mock, gate) = held_mock(0, |_| Reply::text("ok"));
+    let mut chat = Chat::start(Loop::Plain, &sandbox, &mock, &["--proactive"]);
+    chat.say("run it");
+    chat.wait("the request", |c| c.mock.bodies().len() == 1);
+    let path = sandbox.path("chela-home/proactive/STOP");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "hard").unwrap();
+    chat.wait_event("turn_end", "interrupted");
+    std::fs::remove_file(path).unwrap();
+    gate.open();
+    let events = chat.events();
+    let hard = events
+        .iter()
+        .position(|e| e["type"] == "killed_by_switch" && e["hard"] == true);
+    let ended = events.iter().position(|e| e["type"] == "turn_end").unwrap();
+    assert!(hard.is_some_and(|i| i < ended), "{}", chat.report());
+    chat.finish();
+}
+
 #[test]
 fn framed_hard_stop_reports_each_latch_after_a_soft_start() {
     let sandbox = Sandbox::new();
@@ -741,7 +790,7 @@ fn framed_hard_stop_reports_each_latch_after_a_soft_start() {
     for (latch, replies) in [(1, 3), (2, 4)] {
         std::fs::write(&path, "hard").unwrap();
         assert!(
-            chat.poll(Duration::from_secs(5), |c| hard_events(c) >= latch),
+            chat.poll(WAIT, |c| hard_events(c) >= latch),
             "no hard STOP event; {}",
             chat.report()
         );
@@ -1418,7 +1467,7 @@ fn failed_proposal_reports_why_and_is_used_up() {
             chat.wait_evidence(command_text(kind, "proposals", command));
             send_command(&mut chat, kind, "proposals", &format!("approve {id}"));
             assert!(
-                chat.poll(Duration::from_secs(10), |c| match kind {
+                chat.poll(WAIT, |c| match kind {
                     Loop::Plain => c.stderr.lock().unwrap().contains(&format!("#{id} failed")),
                     Loop::Framed => codes(c, "proposals")
                         .last()

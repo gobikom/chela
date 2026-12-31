@@ -1285,6 +1285,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     and there is no retry target, `retry_failed` says the wake cannot be retried.
     A signed `proposals approve` runs with interrupts enabled.
     While a hard STOP is in force, each approval is refused before its action starts.
+    Each hard STOP hold can interrupt one running turn and emits one `killed_by_switch`.
+    A resume reports an unseen hold before releasing it.
     A `tasks` command holds the next turn for up to about 34 s, while the
     reader goes on. A client sends the frame only when `commands` lists the name.
     `goal`, `compact`, `proactive` and `proposals` answer with one `command_reply` each, which has a

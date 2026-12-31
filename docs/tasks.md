@@ -139,9 +139,10 @@ error's fixed `kind: detail` text once per failing transition and backs off 300 
 database lock (`SQLITE_BUSY`/`LOCKED`) on the writer is contention, not a fault: it is retried
 after a short 1 s delay instead of the 300 s backoff. A panic in the thread is logged once per
 failing transition and also backs off 300 s and waits (never a hot loop; the recovery is logged
-when a tick succeeds again). While a STOP file is active, or the hub is disarmed
-(`/proactive off`) or paused, the thread neither probes, sweeps nor offers a `Ledger` wake; it
-rechecks every 250 ms and resumes when the gate opens (a sweep that moved rows just before the
+when a tick succeeds again). While a STOP file is active, a hard STOP is still held after file
+removal, or the hub is disarmed (`/proactive off`) or paused, the thread neither probes, sweeps
+nor offers a `Ledger` wake; it rechecks every 250 ms and resumes when the gate opens (a sweep
+that moved rows just before the
 gate closed still offers its `Ledger` wake once the gate re-opens). Each selected queue
 runs in its own `BEGIN IMMEDIATE` transaction through the existing `reclaim_expired`: an
 expired lease with attempts left returns to `queued`, one at `max_attempts` becomes `failed`
