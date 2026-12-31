@@ -2864,6 +2864,7 @@ fn an_interrupt_returns_an_unapplied_reply_only_steer() {
     chat.wait_event("turn_end", "interrupted");
     gate.open();
     assert_eq!(chat.undelivered(), [json!(id)]);
+    assert!(!chat.has(Evidence::Event("steer_applied", "")));
     chat.finish();
 }
 
@@ -2878,6 +2879,7 @@ fn a_hard_error_returns_an_unapplied_reply_only_steer() {
     gate.open();
     chat.wait_turns(1);
     assert_eq!(chat.undelivered(), [json!(id)]);
+    assert!(!chat.has(Evidence::Event("steer_applied", "")));
     chat.finish();
 }
 
@@ -2893,6 +2895,7 @@ fn closing_returns_an_unapplied_reply_only_steer() {
     chat.wait_event("process_end", "");
     gate.open();
     assert_eq!(chat.undelivered(), [json!(id)]);
+    assert!(!chat.has(Evidence::Event("steer_applied", "")));
 }
 
 #[test]

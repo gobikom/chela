@@ -1365,8 +1365,10 @@ resume(session_id) -> session                           # reattach from SQLite s
     `steer_applied {input_ids:[…]}`, in message order, with the ids their `input_ack` carried
     (frame numbers restart when a client reattaches). From then on the steer belongs to the
     reply, like its prompt: if the request cannot be sent (a refused budget, no free provider
-    slot) or fails, the turn's error is the answer and no rejection follows. The scope is about
-    admission: an applied steer stays in the history that later replies read. The receipt requires no input-events opt-in. Rollback can
+    slot) or fails, the turn's error is the answer and no rejection follows a reply-only steer.
+    The scope is about admission: an applied steer stays wherever the reply's history is kept
+    (rolling a failed request back drops it). An `agent/…` turn applies only what arrived
+    before its single request. The receipt requires no input-events opt-in. Rollback can
     re-offer a steer without repeating the receipt; legacy steers can still fall back
     or get `not_delivered` after rollback. An accepted reply-only steer gets either
     that receipt or one rejected `input_ack` with `not_delivered` at the end of the turn,

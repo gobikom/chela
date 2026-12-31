@@ -61,7 +61,8 @@ about command tools and framed chat input:
 `input_ack.input_id`, in the order they enter the conversation of the running reply. It is
 written just before the request that first includes them. It does not imply that the request
 was sent or answered (the turn's error tells that) or that the model acted on the steer.
-An applied steer stays in the history that later replies read.
+An applied steer stays wherever the reply's history is kept; rolling a failed request back
+drops it. Give every steer a new id: receipts and rejections name steers by id only.
 It needs no input-events opt-in and is never emitted for a plain Terminal steer. After
 rollback a retry can include the same steer without repeating its receipt. A steer with
 `only_this_reply: true` never becomes a prompt: it is rejected with `steer_unavailable`

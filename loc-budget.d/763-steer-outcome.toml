@@ -1,5 +1,5 @@
 # Refs chela#763: a signed steer can be limited to the running reply, and an event says when
-# steers entered a request. chela wires the receipt to the framed loop; chela-kernel carries each
+# steers joined the running reply. chela wires the receipt to the framed loop; chela-kernel carries each
 # steer's slot through the inbox and a retry; chela-transport gets the event, the field, the
 # rejection and the startup fact; chela-tui draws the event as nothing.
 # Measured production LOC against dea68c56 (scripts/loc-count.py, tests excluded):
