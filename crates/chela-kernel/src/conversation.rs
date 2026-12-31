@@ -7491,9 +7491,14 @@ where
             }
         };
         cleanup_prompts(self, turn_base_len);
-        if summary.ended == TurnEnd::Interrupted {
-            // An interrupted prompt can be sent again inside the dedup window.
+        if matches!(
+            summary.ended,
+            TurnEnd::Interrupted | TurnEnd::ContextExhausted
+        ) {
+            // The prompt can be sent again inside the dedup window.
             forget_input(self);
+        }
+        if summary.ended == TurnEnd::Interrupted {
             if self.turn_number != snapshot.turn_number {
                 self.session.push(ConversationMessage::injected_text(
                     "[chela: The preceding turn was interrupted before it finished.]",
@@ -14833,6 +14838,7 @@ mod tests {
             m.plain_text().starts_with(&"p".repeat(1024))
                 && m.plain_text().contains("truncated by chela")
         }));
+        assert!(runtime.seen_user_inputs.is_empty(), "it can be sent again");
     }
 
     #[test]

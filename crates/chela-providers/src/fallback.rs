@@ -119,15 +119,17 @@ fn one_line(text: &impl std::fmt::Display) -> String {
 }
 
 /// One provider error as one masked line, without terminal sequences. Taking a sequence out can
-/// join or cut a secret. So when the text with the sequences left in hides something, both
-/// readings must agree, else no text is shown: neither shows what the other hides.
+/// join or cut a secret. So when the text with the sequences left in hides something, the result
+/// must be that text with characters left out, else no text is shown.
 fn error_detail(redact: &Option<DisplayRedactor>, error: &impl std::fmt::Display) -> String {
     let raw = error.to_string();
     let plain = apply_redact(redact, one_line(&raw));
     let once = apply_redact(redact, raw);
     let bare = chela_context::redactor::strip_terminal_sequences(&once);
     let shown = apply_redact(redact, one_line(&bare));
-    if plain.contains("[REDACTED") && !plain.split_whitespace().eq(shown.split_whitespace()) {
+    let mut rest = plain.chars();
+    let mut visible = shown.chars().filter(|c| !c.is_whitespace());
+    if plain.contains("[REDACTED") && !visible.all(|c| rest.any(|p| p == c)) {
         return "error text hidden: a secret in it cannot be masked safely".to_string();
     }
     shown
@@ -2968,6 +2970,11 @@ mod tests {
                 "slow down [REDACTED:MY_KEY]",
             ),
             ("\x1b[31mretry later\x1b[0m", "retry later"),
+            // A sequence elsewhere does not hide a text whose secret is masked.
+            (
+                "429 bad key QaSyntheticBlueCedar7174 \x1b[31mretry\x1b[0m please",
+                "429 bad key [REDACTED:MY_KEY] retry please",
+            ),
         ] {
             assert_eq!(error_detail(&redact, &sent), want, "{sent:?}");
         }
