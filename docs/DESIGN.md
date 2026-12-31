@@ -1303,11 +1303,14 @@ resume(session_id) -> session                           # reattach from SQLite s
     Otherwise a task ends where the plain REPL ends it and the same rule picks
     the task to resume, but this loop never archives one: the session keeps the state, marked as
     ended, and the model still sees it. Three things differ from the plain REPL. A prompt that
-    billing refused with no goal open is sent again whole, also after a skipped duplicate or, with
-    `max_retries` 0, a transient error. The resend keeps the original prompt's body dedup rule,
-    including the exemption for non-mail host prompts. A prompt refused for its skill or an
-    attachment blocks `/retry` until another prompt runs or is skipped as a duplicate. A skill
-    that cannot be read leaves an open goal open. With nothing to retry the answer is the
+    billing refused without a retryable task of its own is sent again whole, also after a skipped
+    duplicate or, with `max_retries` 0, a transient error. The resend keeps the original prompt's
+    body dedup rule, including the exemption for non-mail host prompts. A wake-created task is
+    not a retry target, but framed chat can still include its task state with the typed prompt
+    and its billing resend. Plain chat archives that state when the typed turn fails.
+    A prompt refused for its skill or an attachment blocks `/retry` until another prompt runs
+    or is skipped as a duplicate. A skill that cannot be read leaves an open goal open. With
+    nothing to retry the answer is the
     `error` event `retry_failed` alone.
     **Work queue receipts** (chela#609, `--approval-channel` and `CHELA_INPUT_EVENTS=1`):
     `process_start.input_events` is `true`. After its accepted `input_ack`, each ordinary

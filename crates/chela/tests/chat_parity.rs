@@ -873,6 +873,25 @@ fn wake_retry_origin(kind: Loop) {
                 || c.events().iter().any(|e| e["code"] == "retry_failed")
         });
         let bodies = mock.bodies();
+        if typed_goal.is_none() && wake_goal == Some("wake goal") {
+            let typed = bodies[..requests]
+                .iter()
+                .find(|body| last_prompt(body).contains("typed billing prompt"))
+                .expect("first typed request");
+            let retry = bodies.get(requests).expect("retried typed request");
+            let wake_state = r"# Current Task State\nPhase: planning\nGoal: wake goal";
+            let first = last_prompt(typed);
+            let replay = last_prompt(retry);
+            assert!(
+                first.contains(wake_state),
+                "{kind:?}, first attempt: {first}"
+            );
+            assert_eq!(
+                replay.contains(wake_state),
+                kind == Loop::Framed,
+                "{replay}"
+            );
+        }
         let replay = bodies.get(requests).map(|body| {
             let body: Value = serde_json::from_str(body).unwrap();
             body["messages"]

@@ -1,10 +1,10 @@
 # Refs chela#715: prefer the fatal child message over stderr notices; redact before selecting a line.
 # Production LOC from scripts/loc-count.py against origin/main: chela 32621 to 32721,
-# chela-kernel 23775 to 23814, chela-tools 30188 to 30276, chela-providers 13726 to 13731,
+# chela-kernel 23775 to 23813, chela-tools 30188 to 30276, chela-providers 13726 to 13731,
 # chela-transport 12937 to 12939, chela-tui 9269 to 9285.
 [budgets]
 chela = 100
-chela-kernel = 39
+chela-kernel = 38
 chela-tools = 88
 chela-providers = 5
 chela-transport = 2

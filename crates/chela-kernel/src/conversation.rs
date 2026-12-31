@@ -5405,6 +5405,15 @@ where
         Some(ctx)
     }
 
+    fn task_goal_set(&mut self) {
+        self.task_created_by_wake = self.wake_check.is_some();
+        self.last_report_step = None;
+        // A new run of the same goal can be retried independently.
+        let goal = self.task_state.as_ref().map(|state| &state.goal);
+        self.seen_user_inputs
+            .retain(|(_, _, retried)| retried.is_none() || retried.as_ref() != goal);
+    }
+
     fn handle_task_tool(&mut self, tool_name: &str, input: &str) -> (String, bool) {
         // chela#560 (AC2): snapshot the phase before dispatch — a transition
         // below re-queries memory with phase-aware context.
@@ -5412,16 +5421,8 @@ where
         let (output, is_error, updated) =
             apply_task_tool_call(&mut self.task_state, tool_name, input);
         if updated {
-            // chela#554: a fresh set_task_goal replaces the task — stale
-            // step tracking from the previous task must not leak auto-infer
-            // marks into the new one.
             if tool_name == SET_TASK_GOAL_TOOL {
-                self.task_created_by_wake = self.wake_check.is_some();
-                self.last_report_step = None;
-                // A newly set goal can fail independently of a previous run of the same goal.
-                let goal = self.task_state.as_ref().map(|state| &state.goal);
-                self.seen_user_inputs
-                    .retain(|(_, _, retried)| retried.is_none() || retried.as_ref() != goal);
+                self.task_goal_set();
             }
             self.sync_task_state_to_session();
             self.notify_task_state();
@@ -7985,14 +7986,13 @@ where
                 }
             }
             if let Some(task_state) = self.api_client.take_task_state_update() {
-                // chela#554: bridge-mode task replacement — reset the
-                // step-advance tracker so the old task's phase/step
-                // cannot auto-infer ACs into the replacement task.
-                self.last_report_step = None;
-                if self.api_client.bridge_replaced_task() {
-                    self.task_created_by_wake = self.wake_check.is_some();
-                }
                 self.task_state = Some(task_state);
+                if self.api_client.bridge_replaced_task() {
+                    self.task_goal_set();
+                } else {
+                    // The bridge also resets step tracking for other state updates.
+                    self.last_report_step = None;
+                }
                 self.sync_task_state_to_session();
                 self.notify_task_state();
             }
