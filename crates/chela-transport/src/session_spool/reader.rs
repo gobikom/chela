@@ -78,9 +78,9 @@ pub trait InterruptSink: Send + Sync {
 pub trait SteerInbox: Send + Sync {
     fn open(&self);
     /// False when it is closed: the text was not taken.
-    fn offer(&self, text: &str) -> bool;
-    /// Closes the inbox and returns its unread count, at most the number of successful offers.
-    fn close(&self) -> usize;
+    fn offer(&self, text: &str, slot: usize) -> bool;
+    /// Closes the inbox and returns the turn-local slots of its unread steers.
+    fn close(&self) -> Vec<usize>;
 }
 
 /// Acks frames that will never run `not_delivered`, each steer in a merged prompt too.
@@ -136,17 +136,29 @@ impl Demux {
         self.steering.iter().for_each(|inbox| inbox.open());
     }
 
-    /// The turn is over. The steers it did not read become one prompt before the queued work,
-    /// or come back for [`not_delivered`] when `discard` says not to run them or the session ends.
+    /// Finish the turn, rejecting unread reply-only steers before queuing the ordinary leftovers.
     #[must_use]
-    pub fn end_turn(&self, discard: impl FnOnce() -> bool) -> Option<Frame> {
+    pub fn end_turn(
+        &self,
+        sink: &dyn ReaderEventSink,
+        discard: impl FnOnce() -> bool,
+    ) -> Option<Frame> {
         let mut queue = self.lock();
         self.set_turn_running_locked(false);
-        let left = self.steering.as_ref().map_or(0, |inbox| inbox.close());
-        // A failed turn gives back what it read; on success the unread texts are the newest ones.
-        let mut steers = std::mem::take(&mut queue.steers);
-        debug_assert!(left <= steers.len());
-        let steers = steers.split_off(steers.len().saturating_sub(left));
+        let left = self
+            .steering
+            .as_ref()
+            .map_or_else(Vec::new, |inbox| inbox.close());
+        let mut steers = Vec::new();
+        for (slot, (frame, applied)) in std::mem::take(&mut queue.steers).into_iter().enumerate() {
+            if only_this_reply(&frame) {
+                if !applied {
+                    not_delivered(sink, [&frame]);
+                }
+            } else if left.contains(&slot) {
+                steers.push(frame);
+            }
+        }
         let mut merged = steers.first()?.clone();
         let texts: Vec<_> = steers.iter().map(steer_text).collect();
         let ids: Vec<_> = steers.iter().filter_map(Frame::id).collect();
@@ -159,6 +171,23 @@ impl Demux {
         }
         queue.queue.push_front(merged);
         None
+    }
+
+    /// The kernel offers this batch just before its request, which may still not be sent.
+    /// Report newly applied steers under the admission lock so receipts always come first.
+    /// Frame numbers restart when a client reattaches, so the receipt names ids.
+    pub fn steer_applied(&self, slots: &[usize], report: impl FnOnce(Vec<String>)) {
+        let mut queue = self.lock();
+        let input_ids: Vec<_> = slots
+            .iter()
+            .filter_map(|&slot| {
+                let (frame, applied) = &mut queue.steers[slot];
+                (!std::mem::replace(applied, true)).then(|| frame.id().map(str::to_string))?
+            })
+            .collect();
+        if !input_ids.is_empty() {
+            report(input_ids);
+        }
     }
 
     /// Resolve the popped frame as taken or `not_delivered` without letting a receipt overtake it.
@@ -234,6 +263,14 @@ impl Demux {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+fn only_this_reply(frame: &Frame) -> bool {
+    frame
+        .payload
+        .get("only_this_reply")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
 }
 
 fn steer_text(frame: &Frame) -> &str {
@@ -632,7 +669,12 @@ impl Reader {
                 let mut frame = frame;
                 let steer = frame.kind == FrameKind::Steer;
                 let extras = ["skill", "attachments", STEER_IDS];
-                let steer_ok = !steer || !extras.iter().any(|k| frame.payload.contains_key(*k));
+                let steer_ok = !steer
+                    || (!extras.iter().any(|k| frame.payload.contains_key(*k))
+                        && frame
+                            .payload
+                            .get("only_this_reply")
+                            .is_none_or(serde_json::Value::is_boolean));
                 if !(has_field && attachments_ok && model_ok && skill_ok && command_ok && steer_ok)
                 {
                     ack(AckStatus::Rejected, Some(RejectReason::Malformed));
@@ -640,18 +682,29 @@ impl Reader {
                 }
                 let mut queue = context.demux.lock();
                 let n = frame.n();
+                let scoped = steer && only_this_reply(&frame);
                 if queue.closed || context.demux.is_halted() {
-                    ack(AckStatus::Rejected, Some(RejectReason::NotDelivered));
+                    let reason = if scoped {
+                        RejectReason::SteerUnavailable
+                    } else {
+                        RejectReason::NotDelivered
+                    };
+                    ack(AckStatus::Rejected, Some(reason));
                     return true;
                 }
                 if steer {
+                    let slot = queue.steers.len();
                     let mut inbox = context.demux.steering.iter();
-                    if queue.steers.len() < WORK_QUEUE_CAPACITY
-                        && inbox.any(|inbox| inbox.offer(steer_text(&frame)))
+                    if slot < WORK_QUEUE_CAPACITY
+                        && inbox.any(|inbox| inbox.offer(steer_text(&frame), slot))
                     {
-                        queue.steers.push(frame);
+                        queue.steers.push((frame, false));
                         ack(AckStatus::Accepted, None);
                         (context.sink).input_received(n, InputDisposition::Steer, queue.len());
+                        return true;
+                    }
+                    if scoped {
+                        ack(AckStatus::Rejected, Some(RejectReason::SteerUnavailable));
                         return true;
                     }
                     frame.kind = FrameKind::Prompt;
@@ -817,8 +870,8 @@ pub struct WorkQueue {
     closed: bool,
     /// The supervisor popped one frame but has not reported its disposition yet.
     in_flight: bool,
-    /// The steers the running turn accepted, oldest first.
-    steers: Vec<Frame>,
+    /// The steers the running turn accepted, oldest first, and whether each was applied.
+    steers: Vec<(Frame, bool)>,
 }
 
 impl WorkQueue {
@@ -1219,7 +1272,7 @@ mod tests {
         f.demux.set_turn_running(true);
         f.reader.handle(work("interrupt", "i2", 2));
         assert_eq!(f.interrupt.0.load(Ordering::SeqCst), 1);
-        assert!(f.demux.end_turn(|| false).is_none());
+        assert!(f.demux.end_turn(&*f.sink, || false).is_none());
         f.reader.handle(work("interrupt", "i3", 3));
         assert_eq!(f.interrupt.0.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -1943,25 +1996,25 @@ mod tests {
             ]
         );
         assert_eq!(f.demux.close_and_drain().len(), usize::from(!in_turn));
-        assert_eq!(inbox.close(), usize::from(in_turn));
+        assert_eq!(inbox.close().len(), usize::from(in_turn));
     }
 
     /// An inbox that is open between `open` and `close`, as the kernel's is.
     #[derive(Default)]
-    struct Inbox(Mutex<(bool, Vec<String>)>);
+    struct Inbox(Mutex<(bool, Vec<usize>)>);
     impl SteerInbox for Inbox {
         fn open(&self) {
             self.0.lock().unwrap().0 = true;
         }
-        fn offer(&self, text: &str) -> bool {
+        fn offer(&self, _text: &str, slot: usize) -> bool {
             let mut inbox = self.0.lock().unwrap();
             if inbox.0 {
-                inbox.1.push(text.to_string());
+                inbox.1.push(slot);
             }
             inbox.0
         }
-        fn close(&self) -> usize {
-            std::mem::take(&mut *self.0.lock().unwrap()).1.len()
+        fn close(&self) -> Vec<usize> {
+            std::mem::take(&mut *self.0.lock().unwrap()).1
         }
     }
 
@@ -1978,6 +2031,89 @@ mod tests {
         signed(serde_json::json!({"type": "steer", "id": id, "epoch": 0, "n": n, "text": id}))
     }
 
+    fn scoped_steer(n: u64) -> BoundedLine {
+        signed(
+            serde_json::json!({"type": "steer", "id": "scoped", "epoch": 0, "n": n,
+            "text": "this reply", "only_this_reply": true}),
+        )
+    }
+
+    fn assert_scoped_steer_refused(f: &mut Fixture, n: u64) {
+        f.reader.handle(scoped_steer(n));
+        assert_eq!(
+            acks(f).pop().unwrap(),
+            (
+                "scoped".into(),
+                AckStatus::Rejected,
+                Some(RejectReason::SteerUnavailable),
+            )
+        );
+        assert!(f.demux.pop(false).is_none());
+    }
+
+    #[test]
+    fn a_scoped_steer_is_refused_when_idle() {
+        let (mut f, _) = steered();
+        assert!(f.demux.end_turn(&*f.sink, || false).is_none());
+        assert_scoped_steer_refused(&mut f, 1);
+    }
+
+    #[test]
+    fn a_scoped_steer_is_refused_once_the_session_is_closing() {
+        let (mut f, _) = steered();
+        f.demux.close_and_drain();
+        assert_scoped_steer_refused(&mut f, 1);
+    }
+
+    #[test]
+    fn a_scoped_steer_is_refused_when_the_inbox_is_full() {
+        let (mut f, inbox) = steered();
+        let cap = WORK_QUEUE_CAPACITY as u64;
+        for n in 1..=cap {
+            f.reader.handle(steer(&format!("s{n}"), n));
+        }
+        assert_scoped_steer_refused(&mut f, cap + 1);
+        assert_eq!(inbox.close().len(), WORK_QUEUE_CAPACITY);
+    }
+
+    /// A reattach restarts the frame numbers inside one turn; the ids still tell steers apart.
+    #[test]
+    fn applied_steers_keep_their_ids_across_a_reattach() {
+        let (mut f, _) = steered();
+        f.reader.handle(steer("old", 2));
+        f.reader.context.verifier.lock().unwrap().accept_hello();
+        f.reader.handle(signed(
+            serde_json::json!({"type":"steer", "id":"new", "epoch":1, "n":2, "text":"hi"}),
+        ));
+        let mut told = Vec::new();
+        f.demux.steer_applied(&[0], |ids| told.push(ids));
+        f.demux.steer_applied(&[0, 1], |ids| told.push(ids));
+        f.demux.steer_applied(&[0, 1], |ids| told.push(ids));
+        assert_eq!(told, [["old"], ["new"]]);
+    }
+
+    #[test]
+    fn false_scope_keeps_the_idle_steer_fallback() {
+        let (mut f, _) = steered();
+        assert!(f.demux.end_turn(&*f.sink, || false).is_none());
+        f.reader.handle(signed(
+            serde_json::json!({"type":"steer", "id":"s", "epoch":0,
+            "n":1, "text":"hi", "only_this_reply":false}),
+        ));
+        assert_eq!(f.demux.pop(false).unwrap().kind, FrameKind::Prompt);
+    }
+
+    #[test]
+    fn only_this_reply_must_be_a_boolean() {
+        let (mut f, inbox) = steered();
+        f.reader.handle(signed(
+            serde_json::json!({"type":"steer", "id":"s", "epoch":0,
+            "n":1, "text":"hi", "only_this_reply":"true"}),
+        ));
+        assert_eq!(acks(&f)[0].2, Some(RejectReason::Malformed));
+        assert!(inbox.close().is_empty());
+    }
+
     /// chela#609: what the turn did not read is ONE prompt before the queued work, and every one
     /// of its ids is answered when it does not run.
     #[test]
@@ -1989,7 +2125,7 @@ mod tests {
         inbox.0.lock().unwrap().1.clear(); // the turn read it
         f.reader.handle(steer("a", 3));
         f.reader.handle(steer("b", 4));
-        assert!(f.demux.end_turn(|| false).is_none());
+        assert!(f.demux.end_turn(&*f.sink, || false).is_none());
         f.reader.handle(steer("late", 5));
         let used = InputDisposition::Steer;
         assert_eq!(
@@ -2036,7 +2172,10 @@ mod tests {
                 f.reader.handle(steer("c", 3));
                 assert_eq!(acks(&f)[2].2, Some(RejectReason::NotDelivered));
             }
-            let dropped = f.demux.end_turn(|| stopped).expect("the leftovers");
+            let dropped = f
+                .demux
+                .end_turn(&*f.sink, || stopped)
+                .expect("the leftovers");
             not_delivered(&*f.sink, [&dropped]);
             let refused = ["a", "b"].map(|id| (id.to_string(), AckStatus::Rejected, lost));
             assert_eq!(acks(&f)[if halted { 3 } else { 2 }..], refused);
@@ -2047,7 +2186,7 @@ mod tests {
         for n in 1..=2 * cap + 1 {
             f.reader.handle(steer(&format!("s{n}"), n));
         }
-        assert_eq!(inbox.close(), WORK_QUEUE_CAPACITY);
+        assert_eq!(inbox.close().len(), WORK_QUEUE_CAPACITY);
         let first = f.demux.pop(false).unwrap();
         assert_eq!((first.kind, first.n()), (FrameKind::Prompt, cap + 1));
         let receipts = f.sink.steers.lock().unwrap();
@@ -2086,7 +2225,7 @@ mod tests {
             let ack = acks(&f).pop().unwrap();
             assert_eq!(ack.2, Some(RejectReason::Malformed), "{n}");
         }
-        assert_eq!(inbox.close(), 0);
+        assert_eq!(inbox.close().len(), 0);
         assert!(f.demux.close_and_drain().is_empty());
     }
 
@@ -2136,7 +2275,7 @@ mod tests {
         f.reader.context.input_events = true;
         f.reader.handle(steer("a", 1));
         f.reader.handle(steer("b", 2));
-        assert!(f.demux.end_turn(|| false).is_none());
+        assert!(f.demux.end_turn(&*f.sink, || false).is_none());
         let merged = f.demux.pop(true).unwrap();
         assert_eq!((merged.kind, merged.n()), (FrameKind::Steer, 1));
         assert_eq!(merged.payload[STEER_IDS], serde_json::json!(["a", "b"]));
@@ -2206,7 +2345,7 @@ mod tests {
             f.reader.context.human_channel = channel;
             f.reader.context.input_events = opt_in;
             if !running {
-                assert!(f.demux.end_turn(|| false).is_none());
+                assert!(f.demux.end_turn(&*f.sink, || false).is_none());
             }
             let sink = Arc::new(AtAck(f.demux.clone(), disposition, AtomicUsize::new(0)));
             f.reader.context.sink = sink.clone();
@@ -2216,7 +2355,7 @@ mod tests {
                 _ => steer("a", 1),
             });
             assert_eq!(sink.2.load(Ordering::SeqCst), expected);
-            assert_eq!(f.demux.end_turn(|| true).is_some(), running);
+            assert_eq!(f.demux.end_turn(&*f.sink, || true).is_some(), running);
         }
     }
 

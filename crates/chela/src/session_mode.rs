@@ -108,11 +108,11 @@ impl SteerInbox for KernelInbox {
     fn open(&self) {
         self.0.open();
     }
-    fn offer(&self, text: &str) -> bool {
-        self.0.offer(text.to_string()).is_ok()
+    fn offer(&self, text: &str, slot: usize) -> bool {
+        self.0.offer_framed(text.to_string(), slot)
     }
-    fn close(&self) -> usize {
-        self.0.close().len()
+    fn close(&self) -> Vec<usize> {
+        self.0.close_framed()
     }
 }
 
@@ -1030,6 +1030,7 @@ fn run_framed_loop(
     }
     bundle.start_facts.steer =
         human_frame_permitted(human_channel, allow_chat_commands, FrameKind::Steer, None);
+    bundle.start_facts.steer_outcomes = bundle.start_facts.steer;
     // Emitted through the BUNDLE's emitter — the one the runtime observer
     // holds — so a spool whose first line is this process_start proves the
     // kernel's turn events share the session spool (ci/test-session-dir.sh).
@@ -1074,6 +1075,15 @@ fn run_framed_loop(
     let steering = Arc::new(SteeringInbox::default());
     runtime.with_steering_inbox(steering.clone());
     let demux = Arc::new(Demux::with_steering(Arc::new(KernelInbox(steering))));
+    runtime.set_steer_applied({
+        let demux = demux.clone();
+        let emitter = emitter.clone();
+        move |slots| {
+            demux.steer_applied(slots, |input_ids| {
+                emitter.emit_lossy(&Event::SteerApplied { input_ids });
+            });
+        }
+    });
     runtime.set_input_ending({
         let demux = Arc::clone(&demux);
         move || demux.stdin_closed()
@@ -2122,7 +2132,7 @@ fn close_turn(
     result: &Result<TurnSummary, RuntimeError>,
 ) {
     emitter.discard_deferred_task_start();
-    let dropped = demux.end_turn(|| discard_steers(token, result));
+    let dropped = demux.end_turn(sink, || discard_steers(token, result));
     not_delivered(sink, &dropped);
     // Explain writes that could not record file identity.
     for note in chela_tools::take_session_notes() {
@@ -3794,7 +3804,7 @@ mod tests {
                 "hard STOP must cancel a running turn (unarmed={unarmed})"
             );
             assert!(background.halted());
-            assert!(demux.end_turn(|| true).is_none());
+            assert!(demux.end_turn(&EmitterSink { emitter }, || true).is_none());
             std::fs::remove_file(&stop_file).unwrap();
             if let Some(p) = &started.proactive {
                 assert!(hub.offer(WakeSource::BackgroundDone));

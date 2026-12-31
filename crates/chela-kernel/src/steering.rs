@@ -9,7 +9,12 @@ use std::sync::{Mutex, PoisonError};
 #[derive(Default)]
 struct SteerState {
     open: bool,
-    items: Vec<String>,
+    items: Vec<Steer>,
+}
+
+pub(crate) struct Steer {
+    pub text: String,
+    pub slot: Option<usize>,
 }
 
 /// The turn-scoped steering mailbox, shared by reader and loop.
@@ -36,6 +41,22 @@ impl SteeringInbox {
     /// Ignoring the return silently drops steers — hence `must_use`.
     #[must_use]
     pub fn close(&self) -> Vec<String> {
+        self.close_items()
+            .into_iter()
+            .map(|item| item.text)
+            .collect()
+    }
+
+    /// Close the framed inbox and identify leftovers by their turn-local slots.
+    #[must_use]
+    pub fn close_framed(&self) -> Vec<usize> {
+        self.close_items()
+            .into_iter()
+            .filter_map(|item| item.slot)
+            .collect()
+    }
+
+    fn close_items(&self) -> Vec<Steer> {
         let mut state = self.lock();
         state.open = false;
         std::mem::take(&mut state.items)
@@ -45,17 +66,31 @@ impl SteeringInbox {
     /// steer; `Err(text)` gives the text back when no turn is running so
     /// the caller can send it as an ordinary prompt instead.
     pub fn offer(&self, text: String) -> Result<usize, String> {
+        self.offer_item(Steer { text, slot: None })
+            .map_err(|item| item.text)
+    }
+
+    /// Offer a framed steer with its turn-local slot.
+    pub fn offer_framed(&self, text: String, slot: usize) -> bool {
+        self.offer_item(Steer {
+            text,
+            slot: Some(slot),
+        })
+        .is_ok()
+    }
+
+    pub(crate) fn offer_item(&self, item: Steer) -> Result<usize, Steer> {
         let mut state = self.lock();
         if state.open {
-            state.items.push(text);
+            state.items.push(item);
             Ok(state.items.len())
         } else {
-            Err(text)
+            Err(item)
         }
     }
 
     /// The conversation loop, at its top-of-loop injection point.
-    pub fn take(&self) -> Vec<String> {
+    pub(crate) fn take(&self) -> Vec<Steer> {
         let mut state = self.lock();
         if state.open {
             std::mem::take(&mut state.items)
@@ -67,11 +102,12 @@ impl SteeringInbox {
 
 /// One user message: prefix, then every steer in order, blank-separated.
 #[must_use]
-pub fn render(items: &[String]) -> Option<String> {
+pub(crate) fn render(items: &[Steer]) -> Option<String> {
     if items.is_empty() {
         return None;
     }
-    Some(format!("{STEERING_PREFIX}\n{}", items.join("\n\n")))
+    let texts: Vec<_> = items.iter().map(|item| item.text.as_str()).collect();
+    Some(format!("{STEERING_PREFIX}\n{}", texts.join("\n\n")))
 }
 
 #[cfg(test)]
@@ -82,13 +118,21 @@ mod tests {
     #[test]
     fn render_joins_in_order_and_prefixes_once() {
         assert_eq!(render(&[]), None);
-        let one = render(&["fix X".to_string()]).expect("one");
+        let item = |text: &str| Steer {
+            text: text.to_string(),
+            slot: None,
+        };
+        let one = render(&[item("fix X")]).expect("one");
         assert_eq!(one, "[The user is steering this turn]\nfix X");
-        let two = render(&["a".to_string(), "b".to_string()]).expect("two");
+        let two = render(&[item("a"), item("b")]).expect("two");
         assert_eq!(
             two, "[The user is steering this turn]\na\n\nb",
             "two steers are ONE message in order"
         );
+    }
+
+    fn texts(items: Vec<Steer>) -> Vec<String> {
+        items.into_iter().map(|item| item.text).collect()
     }
 
     #[test]
@@ -99,7 +143,7 @@ mod tests {
         inbox.open();
         assert_eq!(inbox.offer("a".to_string()), Ok(1));
         assert_eq!(inbox.offer("b".to_string()), Ok(2), "pending count grows");
-        assert_eq!(inbox.take(), vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(texts(inbox.take()), vec!["a".to_string(), "b".to_string()]);
         assert!(inbox.take().is_empty(), "take drains");
         assert!(inbox.close().is_empty(), "drained close returns nothing");
         assert_eq!(
@@ -131,7 +175,7 @@ mod tests {
                 }
                 rejected
             });
-            let mut seen = inbox.take();
+            let mut seen = texts(inbox.take());
             seen.extend(inbox.close());
             seen.extend(offers.join().expect("racer"));
             seen.sort();

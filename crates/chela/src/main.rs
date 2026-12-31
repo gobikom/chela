@@ -7846,6 +7846,7 @@ fn build_runtime_with_emitter(
         }),
         commands: Vec::new(),
         steer: false,
+        steer_outcomes: false,
     };
     // A duplicate can be present without contributing any text of its own.
     let instructions = if layers

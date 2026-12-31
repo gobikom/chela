@@ -377,8 +377,8 @@ pub enum FrameKind {
     SetModel,
     /// chela#609: a chat command (`COMMAND_NAMES`); answered by `command_reply`.
     Command,
-    /// chela#609: text for the running turn, or a prompt when none runs. In the work queue: the
-    /// steers a turn left over.
+    /// chela#609: text for the running turn, or a prompt if the turn cannot take it
+    /// (unless `only_this_reply` is true). In the work queue: legacy steers a turn left over.
     Steer,
     End,
     AttachHello,
@@ -425,6 +425,8 @@ pub enum RejectReason {
     QueueFull,
     /// The session ended before this queued work ran, or a steer was dropped.
     NotDelivered,
+    /// A `steer` scoped to this reply cannot enter the running turn's inbox.
+    SteerUnavailable,
     /// An `interrupt` arrived while no turn was running.
     NoTurnRunning,
     /// A P1b–P1d frame type that this build does not route yet.
@@ -717,6 +719,35 @@ mod tests {
             Verified::Rejected { reason, .. } => reason,
             other => panic!("expected Rejected, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn steer_scope_is_authenticated_and_preserved() {
+        let value = serde_json::json!({"type":"steer", "id":"s", "epoch":0, "n":1, "text":"hi", "only_this_reply":true});
+        let mut verifier = FrameVerifier::new(key());
+        let signed = sign_frame(&key(), &value);
+        let mut changed: serde_json::Value = serde_json::from_str(&signed).unwrap();
+        changed["only_this_reply"] = false.into();
+        assert!(matches!(
+            verifier.verify_line(&changed.to_string()),
+            Verified::Unauthenticated
+        ));
+        let Verified::Frame(frame) = verifier.verify_line(&signed) else {
+            panic!("signed steer was refused");
+        };
+        assert_eq!(frame.payload["only_this_reply"], true);
+
+        // An explicit `false` is signed as sent, not as if it had been left out.
+        let mut value = value;
+        value["only_this_reply"] = false.into();
+        let mut stripped: serde_json::Value =
+            serde_json::from_str(&sign_frame(&key(), &value)).unwrap();
+        stripped.as_object_mut().unwrap().remove("only_this_reply");
+        let mut verifier = FrameVerifier::new(key());
+        assert!(matches!(
+            verifier.verify_line(&stripped.to_string()),
+            Verified::Unauthenticated
+        ));
     }
 
     #[test]
