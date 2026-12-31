@@ -27,6 +27,9 @@
   Trade-off: the target dir is not pre-cleaned on a prefix restore or pruned at save (first
   save ≈1.07 GB of the 10 GB cache quota); the action also exports `CARGO_INCREMENTAL=0`
   (chela#195).
+- Dev and test builds optimize four regex crates (`[profile.dev.package.*]` in `Cargo.toml`,
+  chela#769): the redactor and scrub tests spend most of their time there. Workspace crates stay
+  unoptimized, and debug assertions and overflow checks stay on everywhere.
 
 ## Bench quickstart
 
