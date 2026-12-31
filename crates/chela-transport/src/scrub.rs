@@ -3820,7 +3820,7 @@ const DISPLAY_HIDDEN: &str = concat!(
         r"|(?i:\\+u009b)",
         r"|(?i:\\+u00(?:90|98|9[d-f]))",
         r"[\]PX^_]",
-        // A backslash that starts no escape of a control character is part of the title.
+        // A backslash is part of the title unless a letter that can start an escape follows it.
         r"(?:[^\\\x07\x1b\x{9c}]|\\+[^\\\x07\x1b\x{9c}uUxX0eEaA])*",
         r"(?:[^\\\x07\x1b\x{90}\x{98}\x{9c}-\x{9f}]|\\+[^\\\x07\x1b\x{90}\x{98}\x{9c}-\x{9f}uUxX0eEaA])*",
         r"|(?i:\\+u00(?:07|9c))"
@@ -4705,7 +4705,7 @@ mod tests {
             (9, "\u{9d}title\u{9c}"),
             (9, r"\u001b[31m"),
             (9, r"\u009b31m"),
-            (9, r"\u001b]title\u009c"),
+            (9, r"\u001b]0;title\u009c"),
             (9, r"\u001b]C:\work\u0007"),
             (9, "\u{9d}C:\\work\x07"),
             (9, r"\u009dC:\work\u009c"),

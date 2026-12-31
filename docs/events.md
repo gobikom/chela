@@ -88,7 +88,7 @@ controls; the separate whole-text check covers more forms. A word glued to a ven
 across a colour sequence can be masked with the token. Three cases keep the second half
 readable here: a token that is already complete before an invisible character, a terminal
 sequence that never ends inside the credential, and a terminal title that holds a backslash
-followed by `u`, `x`, `0`, `e` or `a`.
+followed by `0` or by `u`, `x`, `e` or `a` in either case.
 
 Whole-text withholding is off when `CHELA_SUBAGENT` is set. Otherwise, if ordinary redaction
 may still show a registered value or vendor-prefix token split by hidden characters, it can
