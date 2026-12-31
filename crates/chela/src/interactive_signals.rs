@@ -345,7 +345,7 @@ impl SignalThread {
         let collected = Arc::new(AtomicBool::new(false));
         let guard = TerminalGuard {
             flag: exited.clone(),
-            cancel: move || token.cancel(),
+            cancel: move || cancel_turn_and_hooks(&token),
         };
         let seen = collected.clone();
         std::thread::Builder::new()
@@ -558,6 +558,12 @@ fn terminal_interrupt_hook(
     }
 }
 
+// Cancel before the hook can return an approval.
+pub(crate) fn cancel_turn_and_hooks(token: &CancellationToken) {
+    token.cancel();
+    chela_policy::process_registry::interrupt_hooks();
+}
+
 /// The shared first-Ctrl-C policy (chela#836): cancel the running turn, or
 /// hint when idle. Both the signal thread's first-SIGINT branch and the
 /// stdin reader's typed `STOP`/`/stop` route through this function so the
@@ -569,7 +575,7 @@ pub(crate) fn cancel_running_turn_or_hint(
     note: &dyn Fn(&str),
 ) -> bool {
     if turn_running.load(Ordering::SeqCst) {
-        token.cancel();
+        cancel_turn_and_hooks(token);
         true
     } else {
         // chela#999 PR-1 (B15): idle Ctrl-C also drops pending wakes.

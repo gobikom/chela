@@ -61,10 +61,21 @@ impl Tui {
     }
 
     fn start_program(program: PathBuf, tag: &str, ignore_hup: bool, args: &[&str]) -> Self {
+        Self::start_configured(program, tag, ignore_hup, args, |_, _| {})
+    }
+
+    fn start_configured(
+        program: PathBuf,
+        tag: &str,
+        ignore_hup: bool,
+        args: &[&str],
+        configure: impl FnOnce(&mut Command, &std::path::Path),
+    ) -> Self {
         let dir = std::env::temp_dir().join(format!("chela-tui-sig-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("work")).unwrap();
         std::fs::create_dir(dir.join("user-home")).unwrap();
+        std::fs::create_dir(dir.join("tmp")).unwrap();
         let fake = dir.join("chela");
         let at = dir.display();
         std::fs::write(dir.join("batch.sh"), BATCH).unwrap();
@@ -95,6 +106,7 @@ impl Tui {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", dir.join("user-home"))
+            .env("TMPDIR", dir.join("tmp"))
             .env("CHELA_HOME", dir.join("home"))
             .env("CHELA_BIN", &fake)
             .env("TERM", "xterm-256color")
@@ -102,6 +114,7 @@ impl Tui {
             .stdin(end())
             .stdout(end())
             .stderr(end());
+        configure(&mut cmd, &dir);
         // SAFETY: only async-signal-safe calls between fork and exec.
         unsafe {
             cmd.pre_exec(move || {
@@ -481,6 +494,163 @@ fn a_quit_and_a_term_ask_chela_twice_before_they_kill_it() {
         let terms = std::fs::read_to_string(tui.dir.join("terms")).unwrap();
         assert_eq!(terms, "term\nterm\n", "quit: {quit}");
         tui.assert_restored();
+    }
+}
+
+// Run with both packages selected so Cargo builds the real session binary too.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[ignore = "requires cargo build -p chela alongside the TUI test"]
+fn real_tui_shutdown_kills_the_hook_group() {
+    use serde_json::json;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    let program = PathBuf::from(env!("CARGO_BIN_EXE_chela-tui"));
+    let chela = program.with_file_name("chela");
+    assert!(chela.is_file(), "build the chela binary first");
+    let wired_program = may_hold_a_key("real-hook-tui");
+    #[cfg(target_os = "macos")]
+    let wired_chela = {
+        let copy = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("real-hook-chela-{}", std::process::id()));
+        std::fs::copy(&chela, &copy).unwrap();
+        let sign = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/sign-macos.sh");
+        assert!(Command::new(sign).arg(&copy).status().unwrap().success());
+        copy
+    };
+    #[cfg(not(target_os = "macos"))]
+    let wired_chela = chela.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().map_while(Result::ok) {
+            let _ = stream.set_read_timeout(Some(LIMIT));
+            let _ = stream.set_write_timeout(Some(LIMIT));
+            let mut request = BufReader::new(&mut stream);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if request.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            if request.read_exact(&mut vec![0; length]).is_err() {
+                continue;
+            }
+            let blocks = [
+                json!({"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[],"model":"mock","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":5,"output_tokens":1}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"bash","input":{}}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"touch tool-ran\"}"}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"input_tokens":0,"output_tokens":1}}),
+                json!({"type":"message_stop"}),
+            ];
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            );
+            for block in blocks {
+                let _ = write!(
+                    stream,
+                    "event: {}\ndata: {block}\n\n",
+                    block["type"].as_str().unwrap()
+                );
+            }
+        }
+    });
+
+    for (tag, mode, signal) in [
+        ("plain-term", "--no-answer-approvals", Some(libc::SIGTERM)),
+        ("plain-hup", "--no-answer-approvals", Some(libc::SIGHUP)),
+        ("plain-ctrl-c", "--no-answer-approvals", None),
+        ("framed-esc", "--answer-approvals", None),
+        ("framed-ctrl-c", "--answer-approvals", None),
+        ("term", "--answer-approvals", Some(libc::SIGTERM)),
+        ("hup", "--answer-approvals", Some(libc::SIGHUP)),
+        ("int", "--answer-approvals", Some(libc::SIGINT)),
+    ] {
+        let (tui_program, chela_program) = if mode == "--answer-approvals" {
+            (&wired_program, &wired_chela)
+        } else {
+            (&program, &chela)
+        };
+        let mut tui = Tui::start_configured(
+            tui_program.clone(),
+            tag,
+            false,
+            &[mode, "--policy", "allow-all"],
+            |cmd, dir| {
+                std::fs::create_dir(dir.join("home")).unwrap();
+                std::fs::write(dir.join("home/config.json"), json!({"hooks":{"PreToolUse":[{
+                "tool":"bash", "timeout_secs":30, "fail_mode":"open",
+                "command":["/bin/sh","-c","trap '' TERM INT; sleep 300 & ps -ww -o command= -p \"$PPID\" > hook-parent; printf '%s %s\\n' $$ $! > hook.tmp; mv hook.tmp hook-ready; wait"]
+            }]}}).to_string()).unwrap();
+                cmd.env("CHELA_BIN", chela_program)
+                    .env("CHELA_MODEL", "claude-opus-5")
+                    .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+                    .env("ANTHROPIC_BASE_URL", &url);
+            },
+        );
+        tui.send(b"run it\r");
+        let ready = tui.dir.join("work/hook-ready");
+        until("pre-tool hook", || ready.exists());
+        let pids: Vec<i32> = std::fs::read_to_string(ready)
+            .unwrap()
+            .split_whitespace()
+            .map(|pid| pid.parse().unwrap())
+            .collect();
+        assert_eq!(pids.len(), 2);
+        struct Hook(Vec<i32>);
+        impl Drop for Hook {
+            fn drop(&mut self) {
+                for &pid in &self.0 {
+                    if alive(pid) {
+                        // SAFETY: these are the exact PIDs reported by this test's hook.
+                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                    }
+                }
+            }
+        }
+        let hook = Hook(pids);
+        let parent = std::fs::read_to_string(tui.dir.join("work/hook-parent")).unwrap();
+        assert_eq!(
+            parent.contains("--input-format stream-json"),
+            mode == "--answer-approvals",
+            "{tag}: {parent}"
+        );
+        if tag == "framed-esc" {
+            tui.send(b"\x1b");
+        } else if let Some(signal) = signal {
+            tui.signal(signal);
+        } else {
+            tui.send(b"\x03");
+            std::thread::sleep(Duration::from_millis(300));
+            tui.send(b"\x03");
+        }
+        if tag != "framed-esc" {
+            tui.exit();
+        }
+        until(&format!("hook and sleep to exit ({tag})"), || {
+            hook.0.iter().all(|pid| {
+                let out = Command::new("/bin/ps")
+                    .args(["-o", "stat=", "-p", &pid.to_string()])
+                    .output()
+                    .unwrap();
+                let state = String::from_utf8_lossy(&out.stdout);
+                let state = state.trim();
+                state.is_empty() || state.starts_with('Z')
+            })
+        });
+        assert!(!tui.dir.join("work/tool-ran").exists());
+        if tag == "framed-esc" {
+            assert!(tui.child.try_wait().unwrap().is_none());
+            tui.signal(libc::SIGTERM);
+            tui.exit();
+        }
     }
 }
 
