@@ -24,6 +24,8 @@ pub enum InputFact {
         waiting: usize,
     },
     Unpaired,
+    /// A taken command that opened no turn (a failed `/retry` or `/proposals approve`).
+    NoTurn,
     Rejected {
         seq: u64,
         not_delivered: bool,
@@ -328,6 +330,7 @@ impl InputQueue {
                     line.state = SettledSteer;
                 }
             }
+            InputFact::NoTurn => self.taken = None,
             InputFact::Unpaired => {}
         }
         (rows, starts_turn)
@@ -457,6 +460,10 @@ impl InputQueue {
                 self.steers
                     .iter_mut()
                     .for_each(|(_, _, _, settled)| *settled = true);
+                return out;
+            }
+            InputFact::NoTurn => {
+                self.taken = None;
                 return out;
             }
             InputFact::Rejected { .. } | InputFact::ModelDone(_) => return out,

@@ -537,10 +537,15 @@ fn spawn_source(
 /// Restores the terminal on every exit from `run`, including `?` and unwinding.
 struct TermGuard {
     kbd: bool,
+    /// A signal ended it in the background: the terminal is the shell's then.
+    skip: bool,
 }
 
 impl Drop for TermGuard {
     fn drop(&mut self) {
+        if self.skip {
+            return;
+        }
         let mut out = std::io::stdout();
         if self.kbd {
             let _ = execute!(out, PopKeyboardEnhancementFlags);
@@ -1014,13 +1019,22 @@ fn run(mode: Mode, answers: Option<bool>, grouped: bool) -> std::io::Result<()> 
     let work = work_reads(&mode, &bin, std::env::var_os("PATH"));
     let had_controlling_tty = signals::has_controlling_tty();
     signals::install(had_controlling_tty); // before there is a child to leave behind
+    if let Some(signal) = signals::pending() {
+        signals::die(signal); // a signal before raw mode needs neither a child nor a restore
+    }
     let first = setup(&mode, approval_start(&mode, answers), wire::Wire::open);
+    if let Some(signal) = signals::pending() {
+        signals::die(signal);
+    }
     // Raw mode before the child starts: keys typed before the first frame are not
     // line-buffered, and those already buffered are drained and read as raw keys.
     let mut terminal = ratatui::init_with_options(TerminalOptions {
         viewport: Viewport::Fixed(Rect::ZERO),
     });
-    let mut guard = TermGuard { kbd: false };
+    let mut guard = TermGuard {
+        kbd: false,
+        skip: false,
+    };
     let kbd_enhanced = terminal::supports_keyboard_enhancement().unwrap_or(false);
     let mut out = std::io::stdout();
     execute!(out, EnableBracketedPaste)?;
@@ -1059,9 +1073,15 @@ fn run(mode: Mode, answers: Option<bool>, grouped: bool) -> std::io::Result<()> 
             .inspect_err(signals::terminal_error)
         },
     );
-    if result.is_err() && terminal.size().ok() == Some(app.screen_size) {
+    if result.is_err()
+        && !signals::ended_in_background()
+        && terminal.size().ok() == Some(app.screen_size)
+    {
         // Don't erase at the stale coordinates of a viewport that failed to resize.
         let _ = clear_viewport(&mut terminal);
+    }
+    if signals::ended_in_background() {
+        guard.skip = true;
     }
     drop(guard); // terminal restored before anything is printed below
     if result.is_err() {
@@ -1112,7 +1132,9 @@ fn run(mode: Mode, answers: Option<bool>, grouped: bool) -> std::io::Result<()> 
     }
     if let Some(signal) = signals::pending() {
         drop(app); // the panel's reads kill and reap their children
-        let _ = terminal.show_cursor();
+        if !signals::ended_in_background() {
+            let _ = terminal.show_cursor();
+        }
         signals::die(signal); // `terminal` is not dropped: it prints, and may have hung up
     }
     exit_error(result, died)
@@ -1155,6 +1177,9 @@ fn last_notices(rx: &Receiver<Msg>, app: &mut App, wait: Duration, ended: bool) 
 }
 
 fn batch_row(line: &str) {
+    if signals::ended_in_background() {
+        return;
+    }
     let line = scrub::scrub(&events::sanitize(line.to_string()));
     let _ = writeln!(std::io::stderr(), "{}", stderr_safe(&line));
 }
@@ -1481,9 +1506,12 @@ fn suspend(terminal: &mut DefaultTerminal, app: &mut App, kbd: bool) -> std::io:
     }
     terminal::disable_raw_mode()?;
     signals::stop_children();
-    signals::stop_self();
+    let owned = signals::stop_self();
     signals::continue_children();
     if signals::pending().is_some() {
+        if !owned {
+            signals::background_end();
+        }
         return Ok(()); // it ends now, with the terminal as the shell has it
     }
     terminal::enable_raw_mode()?;
@@ -1605,6 +1633,9 @@ fn event_loop(
                 out,
             )?;
         }
+    }
+    if signals::ended_in_background() {
+        return Ok(()); // the shell has the terminal: draw nothing
     }
     if finish(terminal, app, rx, resize_sample.2)? {
         return Ok(());
@@ -1945,7 +1976,8 @@ fn on_closed(app: &mut App, why: String) {
 
 /// Whether a line is routed agent mail, which a duplicate never announces on screen.
 fn routed_mail(text: &str) -> bool {
-    let text = text.strip_prefix("/steer ").unwrap_or(text).trim_start();
+    let text = text.trim_start();
+    let text = text.strip_prefix("/steer").map_or(text, str::trim_start);
     (text.starts_with("[Ping from ") || text.starts_with("[Reply from ")) && text.contains(']')
 }
 
@@ -4506,6 +4538,31 @@ mod approval_card_tests {
             ),
             "ENDEN",
         );
+        // A refused read_file tool call: its error row wraps by word at 40 and 60 columns.
+        for width in [40u16, 60] {
+            let mut app = queue_tests::new_app(false);
+            let call = serde_json::json!({
+                "type": "tool_call", "id": "r1", "name": "read_file",
+                "input": serde_json::json!({"path": "a"}).to_string()
+            });
+            events::apply(&call.to_string(), &mut app.live, width);
+            let line = serde_json::json!({
+                "type": "tool_result", "id": "r1",
+                "output": format!("refused by policy rule: {reason}"), "is_error": true
+            });
+            let rows = transcript_rows(
+                events::apply(&line.to_string(), &mut app.live, width),
+                width,
+            );
+            assert_words(
+                rows,
+                &format!(
+                    "  {}  refused by policy rule: {reason}",
+                    events::glyph("⎿", "L")
+                ),
+                "ENDEN",
+            );
+        }
         // The Alt+Enter refusal of a multi-line draft.
         let mut app = queue_tests::new_app(false);
         app.input.insert("a\nb");
@@ -7035,8 +7092,8 @@ mod queue_tests {
             "output",
         );
         let rows = open_output(&mut app);
-        assert!(rows[1].contains("bash echo ") && rows[1].ends_with('…'));
-        assert!(rows[1].len() > 1000 && rows[1].len() < 1100);
+        assert!(rows[1].contains("bash echo ") && rows[1].contains("more characters not shown"));
+        assert!(rows[1].len() > 1000 && rows[1].len() < 1200);
     }
 
     #[test]
@@ -7229,7 +7286,10 @@ mod queue_tests {
         let _g = events::display_test_lock();
         for (body, expected) in [
             ("x".to_string(), "x".to_string()),
-            ("น้ำ".repeat(334), format!("{}…", "น้ำ".repeat(333))),
+            (
+                "น้ำ".repeat(334),
+                format!("{}… 3 more characters not shown", "น้ำ".repeat(333)),
+            ),
         ] {
             let mut app = grouped_app();
             let output = format!("{body}\n").repeat(9);
@@ -7395,6 +7455,37 @@ mod queue_tests {
             text.iter().all(|r| r.starts_with(" │ ") && cells(r) <= 40),
             "{text:?}"
         );
+    }
+
+    /// A cut line in an opened output says how many characters were left out at any width.
+    #[test]
+    fn opened_long_line_reports_left_out_characters_within_width() {
+        let _g = events::display_test_lock();
+        let mut app = new_app(true);
+        let long = "y".repeat(5000);
+        let out = serde_json::json!({
+            "type": "tool_result", "id": "1", "output": format!("{long}\nshort")
+        });
+        on_line(&mut app, &out.to_string(), 80);
+        app.pending.clear();
+        app.width = 80;
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL, None);
+        for width in [20u16, 40, 80] {
+            let rows = transcript_rows(app.pending.iter().cloned(), width);
+            let text: Vec<String> = rows.iter().map(Line::to_string).collect();
+            assert!(
+                text.iter().all(|r| cells(r) <= usize::from(width)),
+                "{width}: {text:?}"
+            );
+            let joined: String = text
+                .iter()
+                .map(|r| r.strip_prefix(" │ ").unwrap_or(r))
+                .collect();
+            assert!(
+                joined.contains("… 4000 more characters not shown"),
+                "{width}: {joined}"
+            );
+        }
     }
 
     /// 514-17: after ctrl+c twice in a turn the last frame is the same whether chela's cancel
@@ -16619,10 +16710,12 @@ mod wire_tests {
         }
         assert!(routed_mail(" [Ping from a] x") && !routed_mail("[Ping from a x"));
         assert!(routed_mail("/steer [Reply from a] x") && !routed_mail("/steer x"));
+        assert!(routed_mail(" /steer [Reply from a] x"));
+        assert!(routed_mail("/steer\t[Reply from a] x"));
         // A command taken before the mail is not the skipped prompt.
         let (mut app, mut out) = wired();
         queue_start(&mut app);
-        type_line(&mut app, "/status", &mut out);
+        type_line(&mut app, "/compact", &mut out);
         feed(&mut app, taken(1, "command", 0));
         assert!(app.queue.taken_text().is_none());
         app.pending.clear();
@@ -16637,6 +16730,53 @@ mod wire_tests {
             json!({"type": "input_ack", "input_id": "t1", "status": "accepted"}),
         );
         feed(&mut app, taken(1, "turn", 0));
+        app.pending.clear();
+        feed(&mut app, duplicate);
+        assert!(!text(&app).contains(notice), "{}", text(&app));
+    }
+
+    /// A failed `/retry` or `/proposals approve` opened no turn, so a duplicate skipped turn
+    /// is not that command's prompt and shows no notice.
+    #[test]
+    fn duplicate_skipped_prompt_notice_excludes_failed_commands() {
+        let _g = events::display_test_lock();
+        let notice = events::DUPLICATE_NOTICE;
+        let duplicate = json!({"type": "turn_end", "stop_reason": "duplicate_skipped"});
+        let (mut app, mut out) = wired();
+        queue_start(&mut app);
+        type_line(&mut app, "/retry", &mut out);
+        feed(&mut app, taken(1, "command", 0));
+        assert_eq!(app.queue.taken_text(), Some("/retry"));
+        feed(
+            &mut app,
+            json!({"type": "error", "code": "retry_failed", "fatal": false,
+                "message": "nothing to retry"}),
+        );
+        assert!(app.queue.taken_text().is_none(), "the retry opened no turn");
+        assert!(!app.live.busy);
+        app.pending.clear();
+        feed(&mut app, duplicate.clone());
+        assert!(!text(&app).contains(notice), "{}", text(&app));
+        let (mut app, mut out) = wired();
+        queue_start(&mut app);
+        feed(
+            &mut app,
+            json!({"type": "process_start", "input_events": true,
+                "commands": ["proactive", "proposals"]}),
+        );
+        type_line(&mut app, "/proposals approve 7", &mut out);
+        feed(&mut app, taken(1, "command", 0));
+        assert!(app.queue.taken_text().is_some());
+        feed(
+            &mut app,
+            json!({"type": "command_reply", "command": "proposals", "code": "failed",
+                "lines": ["[proposals] #7 is not open"]}),
+        );
+        assert!(
+            app.queue.taken_text().is_none(),
+            "the failed approval opened no turn"
+        );
+        assert!(!app.live.busy);
         app.pending.clear();
         feed(&mut app, duplicate);
         assert!(!text(&app).contains(notice), "{}", text(&app));
