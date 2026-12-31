@@ -118,18 +118,16 @@ fn one_line(text: &impl std::fmt::Display) -> String {
     }
 }
 
-/// One provider error as one masked line. Taking a control character out can join or cut a
-/// secret, so a text that holds one is not shown. Line breaks and tabs are masked in both
-/// readings, as sent and as one line; when both hide something and they differ, neither is shown.
+/// One provider error as one masked line, without terminal sequences. Taking a sequence out can
+/// join or cut a secret. So when the text with the sequences left in hides something, both
+/// readings must agree, else no text is shown: neither shows what the other hides.
 fn error_detail(redact: &Option<DisplayRedactor>, error: &impl std::fmt::Display) -> String {
     let raw = error.to_string();
-    if raw.contains(|c: char| c.is_control() && !"\r\n\t".contains(c)) {
-        return "error text hidden: it holds terminal control characters".to_string();
-    }
-    let folded = one_line(&raw);
-    let plain = apply_redact(redact, folded.clone());
-    let shown = apply_redact(redact, one_line(&apply_redact(redact, raw)));
-    if shown != plain && (plain != folded || plain.contains("[REDACTED")) {
+    let plain = apply_redact(redact, one_line(&raw));
+    let once = apply_redact(redact, raw);
+    let bare = chela_context::redactor::strip_terminal_sequences(&once);
+    let shown = apply_redact(redact, one_line(&bare));
+    if plain.contains("[REDACTED") && !plain.split_whitespace().eq(shown.split_whitespace()) {
         return "error text hidden: a secret in it cannot be masked safely".to_string();
     }
     shown
@@ -2937,7 +2935,7 @@ mod tests {
             "{note:?}"
         );
         assert!(!note.contains('\x1b'), "{note:?}");
-        assert!(note.contains("error text hidden"), "{note:?}");
+        assert!(note.contains("retry later [REDACTED:MY_KEY]"), "{note:?}");
         assert!(!note.contains("BlueCedar"), "{note:?}");
     }
 
@@ -2952,20 +2950,26 @@ mod tests {
             ]));
         let redact: Option<DisplayRedactor> =
             Some(Arc::new(move |text| redactor.redact_for_display(text)));
-        // Any other control character can cut a secret or join its parts: nothing is shown.
-        for sent in [
-            "429 Qa\x1bSyntheticBlueCedar7174",
-            "429 Qa\x1b[SyntheticBlueCedar7174",
-            "401 QaSynthetic\x1b[32mBlueCedar7174",
-            "401 QaSynthetic\u{9b}32mBlueCedar7174",
-            "Qa\x08SyntheticBlueCedar7174 Invented \x1b[1mSpaced Value 5521",
-            "\x1b[31mretry later\x1b[0m",
+        const HIDDEN: &str = "error text hidden: a secret in it cannot be masked safely";
+        for (sent, want) in [
+            // An escape byte takes the next byte with it.
+            ("429 Qa\x1bSyntheticBlueCedar7174", HIDDEN),
+            // Two values, each readable in one form only.
+            (
+                "Qa\x1bSyntheticBlueCedar7174 Invented \x1b[1mSpaced Value 5521",
+                HIDDEN,
+            ),
+            (
+                "401 QaSynthetic\x1b[32mBlueCedar7174",
+                "401 [REDACTED:MY_KEY]",
+            ),
+            (
+                "slow down\x07 QaSyntheticBlueCedar7174",
+                "slow down [REDACTED:MY_KEY]",
+            ),
+            ("\x1b[31mretry later\x1b[0m", "retry later"),
         ] {
-            assert_eq!(
-                error_detail(&redact, &sent),
-                "error text hidden: it holds terminal control characters",
-                "{sent:?}"
-            );
+            assert_eq!(error_detail(&redact, &sent), want, "{sent:?}");
         }
         let token = format!("ghp_{}", "F".repeat(36));
         for gap in ["\n", "\r", "\t"] {

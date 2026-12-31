@@ -1,5 +1,6 @@
-# Refs chela#715: honest advice for an oversized prompt, a one-shot warning for unused background work, and provider errors shown only when no control character can split a secret in them.
-# Production LOC from scripts/loc-count.py: chela 32914 to 32952, chela-providers 13748 to 13757.
+# Refs chela#715: honest advice for an oversized prompt, a one-shot warning for unused background work, and provider errors hidden when a control character changes what is masked in them.
+# Production LOC from scripts/loc-count.py: chela 32925 to 32963, chela-providers 13747 to 13755, chela-kernel 23947 to 23948.
 [budgets]
 chela = 38
-chela-providers = 9
+chela-providers = 8
+chela-kernel = 1

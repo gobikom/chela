@@ -7396,13 +7396,14 @@ where
                             this.requeue_steers();
                             this.keep_plan_notes();
                             cleanup_prompts(this, turn_base_len);
+                            // The advice for each of these failures is to send the prompt again.
+                            forget_input(this);
                         };
                         let summary = match self.compact_with(&CompactTrigger::Auto, false, true) {
                             Ok(summary) => summary,
                             Err(error) => {
                                 abandon_retry(self);
                                 self.persist_session();
-                                forget_input(self);
                                 return Err(error);
                             }
                         };
@@ -15062,6 +15063,9 @@ mod tests {
             let text = m.plain_text();
             text.starts_with("old text ") && text.contains("truncated by chela")
         }));
+        // chela#715: the advice is to send the prompt again, so it is not a duplicate.
+        let resend = runtime.run_turn(&prompt);
+        assert!(!matches!(&resend, Ok(turn) if turn.ended == TurnEnd::DuplicateSkipped));
     }
 
     // chela#844 W3-1 — calibration at the runtime-loop level (B1, B5, B6, B7, B9).
@@ -15921,6 +15925,10 @@ mod tests {
             .run_turn("go")
             .expect_err("an unrecoverable overflow stays an error under an interrupt");
         assert!(error.is_context_exhausted_after_compaction(), "{error}");
+        assert!(
+            runtime.seen_user_inputs.is_empty(),
+            "a re-send must not be skipped as a duplicate"
+        );
     }
 
     /// Tool-error arm: a tool that fails while the interrupt lands is data, as
@@ -16792,6 +16800,10 @@ mod tests {
             .expect_err("a hook-blocked auto compaction must fail the turn");
 
         assert_eq!(error.kind(), "compaction_blocked_by_hook");
+        assert!(
+            runtime.seen_user_inputs.is_empty(),
+            "a re-send must not be skipped as a duplicate"
+        );
         assert!(error.to_string().contains("handoff stale"));
         assert!(
             !error.to_string().to_lowercase().contains("clear"),
