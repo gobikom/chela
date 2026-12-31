@@ -98,6 +98,19 @@ impl SteeringInbox {
             Vec::new()
         }
     }
+
+    /// Rollback puts `items` back in front of any that arrived since, in their old
+    /// order. Closed: every item comes back for the caller's warning.
+    pub(crate) fn requeue(&self, items: Vec<Steer>) -> Vec<Steer> {
+        let mut state = self.lock();
+        if !state.open {
+            return items;
+        }
+        let mut all = items;
+        all.append(&mut state.items);
+        state.items = all;
+        Vec::new()
+    }
 }
 
 /// One user message: prefix, then every steer in order, blank-separated.
@@ -133,6 +146,51 @@ mod tests {
 
     fn texts(items: Vec<Steer>) -> Vec<String> {
         items.into_iter().map(|item| item.text).collect()
+    }
+
+    #[test]
+    fn requeue_puts_old_steers_first_in_their_old_order() {
+        let inbox = SteeringInbox::default();
+        inbox.open();
+        inbox.offer("late".to_string()).unwrap();
+        let back = inbox.requeue(vec![
+            Steer {
+                text: "old-1".to_string(),
+                slot: Some(1),
+            },
+            Steer {
+                text: "old-2".to_string(),
+                slot: Some(2),
+            },
+        ]);
+        assert!(back.is_empty());
+        let taken = inbox.take();
+        assert_eq!(
+            taken
+                .iter()
+                .map(|item| item.text.as_str())
+                .collect::<Vec<_>>(),
+            ["old-1", "old-2", "late"]
+        );
+        assert_eq!(taken[0].slot, Some(1));
+        assert_eq!(taken[2].slot, None);
+    }
+
+    #[test]
+    fn requeue_into_a_closed_inbox_returns_every_item() {
+        let inbox = SteeringInbox::default();
+        let back = inbox.requeue(vec![
+            Steer {
+                text: "a".to_string(),
+                slot: None,
+            },
+            Steer {
+                text: "b".to_string(),
+                slot: Some(2),
+            },
+        ]);
+        assert_eq!(texts(back), ["a", "b"]);
+        assert!(inbox.take().is_empty());
     }
 
     #[test]
