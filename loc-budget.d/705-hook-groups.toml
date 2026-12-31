@@ -1,0 +1,7 @@
+# Bound hook process groups and pipe I/O (chela#705).
+# Production LOC from scripts/loc-count.py vs origin/main: hooks 778 to 1059,
+# policy 13959 to 13997, CLI 32721 to 32726.
+[budgets]
+chela = 5
+chela-hooks = 281
+chela-policy = 38

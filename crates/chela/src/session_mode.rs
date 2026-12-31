@@ -127,7 +127,7 @@ impl InterruptSink for TokenInterrupt {
     /// pre-empted, say so at once (`interrupt_pending {tool}`); the turn then
     /// ends `interrupted` when that tool returns.
     fn interrupt_now(&self) {
-        self.token.cancel();
+        crate::interactive_signals::cancel_turn_and_hooks(&self.token);
         if let Some(tool) = self.token.pending_tool() {
             self.emitter.emit_lossy(&Event::InterruptPending { tool });
         }
