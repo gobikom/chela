@@ -3778,6 +3778,21 @@ struct TurnSnapshot {
     write_warned: bool,
 }
 
+/// A failed attempt kept whole until the retry passes its first loop-top
+/// interrupt check, so an interrupt just before the retry saves it instead of
+/// the rolled-back history.
+struct FailedAttempt {
+    session: Session,
+    state: TurnSnapshot,
+    estimate: Option<(usize, usize)>,
+    postponed_cut: bool,
+    /// Returned results that were still waiting: all others are in `session`.
+    pending_notices: Vec<String>,
+    /// Message ids of `session` the rollback keeps, for the mail rollback.
+    kept_mail_ids: Vec<u64>,
+    overflow: bool,
+}
+
 impl<C, T> ConversationRuntime<C, T>
 where
     C: ApiClient,
@@ -3973,6 +3988,18 @@ where
     /// chela#888 P3a: the durable session goal, if one is set.
     pub fn goal(&self) -> Option<&str> {
         self.goal.as_deref()
+    }
+
+    /// chela#772: whether the session store holds the goal of this runtime. A store that is
+    /// missing or cannot be read answers `false`.
+    pub fn goal_saved(&self) -> bool {
+        let Some(goal) = self.goal.as_deref() else {
+            return false;
+        };
+        self.session_store
+            .as_ref()
+            .and_then(|store| store.load_goal().ok().flatten())
+            .is_some_and(|row| row.goal == goal)
     }
 
     /// chela#888 P3a: set the durable goal. Write-first: the store commits BEFORE memory
@@ -7311,6 +7338,7 @@ where
         self.steers_taken_this_turn.clear();
         self.taken_notices.clear();
         let mut snapshot = self.turn_snapshot();
+        let mut failed_attempt: Option<FailedAttempt> = None;
         // retry_count lives outside the snapshot — survives rollback.
         let mut retry_count: u32 = 0;
         let max_retries = self.max_retries;
@@ -7332,8 +7360,20 @@ where
         };
 
         let summary = loop {
-            match self.run_turn_inner(&input_str, &mut snapshot) {
-                Ok(summary) => break summary,
+            let outcome = self.run_turn_inner(
+                &input_str,
+                &mut snapshot,
+                &mut failed_attempt,
+                prompt_notes.len(),
+            );
+            match outcome {
+                // Still there: the retry was interrupted before its first loop-top check.
+                Ok(summary) => match failed_attempt.take() {
+                    Some(attempt) if summary.ended == TurnEnd::Interrupted => {
+                        break self.restore_failed_attempt(attempt);
+                    }
+                    _ => break summary,
+                },
                 Err(error) => {
                     let retryable = error.is_context_overflow() || error.is_transient();
                     let within_budget = retry_count < max_retries;
@@ -7383,43 +7423,21 @@ where
                     }
 
                     retry_count += 1;
-                    // Preserve the whole attempt until we commit to retrying. A proactive
-                    // compaction may have rewritten even the pre-turn part of this history.
-                    let attempt = self.session.clone();
-                    let attempt_state = self.position_snapshot();
-                    let estimate = self.last_request_estimate;
-                    let postponed_cut = self.postponed_text_cut;
+                    // Preserve the whole attempt until the retry passes its first
+                    // loop-top check. A proactive compaction may have rewritten even
+                    // the pre-turn part of this history.
+                    let overflow = error.is_context_overflow();
+                    let mut failed = FailedAttempt {
+                        session: self.session.clone(),
+                        state: self.position_snapshot(),
+                        estimate: self.last_request_estimate,
+                        postponed_cut: self.postponed_text_cut,
+                        pending_notices: self.pending_notices.clone(),
+                        kept_mail_ids: Vec::new(),
+                        overflow,
+                    };
                     self.rollback_to_snapshot(&snapshot);
                     self.api_client.rollback_failed_turn();
-                    let overflow = error.is_context_overflow();
-                    let settle_mail = |this: &mut Self, attempt: &Session| {
-                        // Compare with the messages of `attempt` that the rollback keeps —
-                        // the same rule as `rollback_to_snapshot`. On the overflow path a
-                        // second compaction has run, but it numbers from the preserved
-                        // `next_id`, so its ids are not in `attempt`: this is the rolled-back
-                        // list from before it.
-                        let kept: Vec<u64> = attempt
-                            .messages
-                            .iter()
-                            .filter(|m| {
-                                kept_by_rollback(snapshot.first_id, &this.compaction_added, m.id)
-                            })
-                            .map(|m| m.id)
-                            .collect();
-                        this.mail.rollback(&kept, this.session_store.as_mut());
-                        if overflow {
-                            this.mail
-                                .audit(&mut this.session, this.session_store.as_mut());
-                        }
-                    };
-                    let restore_attempt = |this: &mut Self, attempt| {
-                        this.session = attempt;
-                        this.restore_attempt_state(attempt_state);
-                        this.last_request_estimate = estimate;
-                        this.postponed_text_cut = postponed_cut;
-                        this.pending_notices.clear();
-                        this.interrupted_turn()
-                    };
 
                     if overflow {
                         compact_decline_streak += 1;
@@ -7431,8 +7449,15 @@ where
                             max_retries,
                             compact_decline_streak,
                         );
-                        let abandon_retry = |this: &mut Self| {
-                            settle_mail(this, &attempt);
+                        let abandon_retry = |this: &mut Self, failed: &mut FailedAttempt| {
+                            // Compare with the messages of `attempt` that the rollback keeps —
+                            // the same rule as `rollback_to_snapshot`. On the overflow path a
+                            // second compaction has run, but it numbers from the preserved
+                            // `next_id`, so its ids are not in `attempt`: this is the rolled-back
+                            // list from before it.
+                            failed.kept_mail_ids =
+                                this.kept_mail_ids(&failed.session, snapshot.first_id);
+                            this.settle_failed_mail(failed);
                             this.requeue_steers();
                             this.keep_plan_notes();
                             cleanup_prompts(this, turn_base_len);
@@ -7442,7 +7467,7 @@ where
                         let summary = match self.compact_with(&CompactTrigger::Auto, false, true) {
                             Ok(summary) => summary,
                             Err(error) => {
-                                abandon_retry(self);
+                                abandon_retry(self, &mut failed);
                                 self.persist_session();
                                 return Err(error);
                             }
@@ -7455,16 +7480,16 @@ where
                         // happen to set (auto's critical-occupancy mirror).
                         if let PreCompactOutcome::Blocked { reason } = &summary.pre_compact_outcome
                         {
-                            abandon_retry(self);
+                            abandon_retry(self, &mut failed);
                             return Err(RuntimeError::compaction_blocked_by_hook(reason.clone()));
                         }
                         if summary.stop {
-                            abandon_retry(self);
+                            abandon_retry(self, &mut failed);
                             return Err(RuntimeError::context_exhausted_after_compaction(error));
                         }
                         // An interrupt during this compaction is not a decline.
                         if self.interrupt_ends_turn(false) {
-                            break restore_attempt(self, attempt);
+                            break self.restore_failed_attempt(failed);
                         }
                         // chela#570: compact declined (local estimate under
                         // target) but the provider still rejects. After 2
@@ -7472,7 +7497,7 @@ where
                         // (wrong context window, proxy limit, upstream cap)
                         // — retrying cannot help.
                         if compact_decline_streak >= 2 {
-                            abandon_retry(self);
+                            abandon_retry(self, &mut failed);
                             let _ = writeln!(
                                 std::io::stderr(),
                                 "[chela] compact declined {} times but provider still rejects — \
@@ -7518,15 +7543,14 @@ where
                         std::time::Duration::from_secs_f64(delay),
                     );
                     if self.interrupt_ends_turn(false) {
-                        break restore_attempt(self, attempt);
+                        break self.restore_failed_attempt(failed);
                     }
 
-                    settle_mail(self, &attempt);
-                    self.requeue_steers();
-                    // The retried prompt already carries its initial notes.
-                    let later = self.plan_notes_taken.split_off(prompt_notes.len());
-                    self.plan_notes_held.extend(later);
+                    // The kept mail ids depend on the old snapshot and on
+                    // `compaction_added`, which the new snapshot clears.
+                    failed.kept_mail_ids = self.kept_mail_ids(&failed.session, snapshot.first_id);
                     snapshot = self.turn_snapshot();
+                    failed_attempt = Some(failed);
                 }
             }
         };
@@ -7565,16 +7589,59 @@ where
         &self.api_client
     }
 
+    /// Message ids of a failed attempt that its rollback keeps (pre-turn ids and
+    /// ids a compaction added during the attempt).
+    fn kept_mail_ids(&self, attempt: &Session, snapshot_first_id: u64) -> Vec<u64> {
+        attempt
+            .messages
+            .iter()
+            .filter(|m| kept_by_rollback(snapshot_first_id, &self.compaction_added, m.id))
+            .map(|m| m.id)
+            .collect()
+    }
+
+    /// Settle a failed attempt's mail: entries whose message the rollback dropped
+    /// lose their claim and are charged once; an overflow retry also audits the
+    /// compacted session.
+    fn settle_failed_mail(&mut self, failed: &FailedAttempt) {
+        self.mail
+            .rollback(&failed.kept_mail_ids, self.session_store.as_mut());
+        if failed.overflow {
+            self.mail
+                .audit(&mut self.session, self.session_store.as_mut());
+        }
+    }
+
+    /// The retry has passed its first loop-top check: give the failed attempt's
+    /// mail, steers and later plan notes up to it, in the old wait-path order.
+    fn give_up_failed_attempt(&mut self, failed: FailedAttempt, prompt_notes_len: usize) {
+        self.settle_failed_mail(&failed);
+        self.requeue_steers();
+        // The retried prompt already carries its initial notes.
+        let later = self.plan_notes_taken.split_off(prompt_notes_len);
+        self.plan_notes_held.extend(later);
+    }
+
+    /// An interrupt before the retry passes its first loop-top check saves the
+    /// whole failed attempt, exactly as an interrupt during the wait does.
+    fn restore_failed_attempt(&mut self, failed: FailedAttempt) -> TurnSummary {
+        self.session = failed.session;
+        self.restore_attempt_state(failed.state);
+        self.last_request_estimate = failed.estimate;
+        self.postponed_text_cut = failed.postponed_cut;
+        self.pending_notices = failed.pending_notices;
+        self.interrupted_turn()
+    }
+
     fn requeue_steers(&mut self) {
         if let Some(inbox) = &self.steering {
-            for item in self.steers_taken_this_turn.drain(..) {
-                if let Err(item) = inbox.offer_item(item) {
-                    let text = item.text;
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "[chela] steering dropped: inbox closed during rollback ({text:?})"
-                    );
-                }
+            let items = std::mem::take(&mut self.steers_taken_this_turn);
+            for item in inbox.requeue(items) {
+                let text = item.text;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[chela] steering dropped: inbox closed during rollback ({text:?})"
+                );
             }
         }
     }
@@ -7885,6 +7952,8 @@ where
         &mut self,
         user_input: impl Into<String>,
         snapshot: &mut TurnSnapshot,
+        failed_attempt: &mut Option<FailedAttempt>,
+        prompt_notes_len: usize,
     ) -> Result<TurnSummary, RuntimeError> {
         #[cfg(feature = "test-hooks")]
         match std::env::var("CHELA_TEST_PANIC_TURN").as_deref() {
@@ -8024,6 +8093,12 @@ where
                     context_exhausted: false,
                     ended: TurnEnd::Interrupted,
                 });
+            }
+            // The retry has passed its first loop-top check: the failed attempt it
+            // was about to retry is given up here, before notices, mail and steers
+            // are drained for this attempt.
+            if let Some(attempt) = failed_attempt.take() {
+                self.give_up_failed_attempt(attempt, prompt_notes_len);
             }
             // chela#750: finished background agents reach the model here, which is turn
             // start and every batch boundary, as ONE user message (never inside a tool
@@ -15816,6 +15891,414 @@ mod tests {
                 .count()
         };
         assert_eq!((count("received steer"), count("unread steer")), (1, 0));
+    }
+
+    /// A retry's interrupt lands in the window after the wait, in the retry's
+    /// pre-loop `clear_ping_context` (the rollback calls it too, before the
+    /// observer has seen `on_turn_retry`).
+    fn interrupt_before_retry_scenario(with_attachment: bool) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct WorkThenUnavailable {
+            calls: Rc<RefCell<usize>>,
+            token: crate::interrupt::CancellationToken,
+            retries: Arc<AtomicUsize>,
+            with_attachment: bool,
+        }
+        impl ApiClient for WorkThenUnavailable {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                let call = {
+                    let mut calls = self.calls.borrow_mut();
+                    *calls += 1;
+                    *calls
+                };
+                match call {
+                    1 => {
+                        if self.with_attachment {
+                            assert!(request
+                                .messages
+                                .iter()
+                                .any(|m| m.plain_text().contains("FILEMARKER")));
+                        }
+                        for text in ["received steer", "pending test mail"] {
+                            assert!(request
+                                .messages
+                                .iter()
+                                .any(|m| m.plain_text().contains(text)));
+                        }
+                        Ok(finished(vec![
+                            AssistantEvent::ToolUse {
+                                id: "worked".into(),
+                                name: "task_phase".into(),
+                                input: r#"{"phase":"executing"}"#.into(),
+                            },
+                            AssistantEvent::MessageStop,
+                        ]))
+                    }
+                    2 => {
+                        assert!(request
+                            .messages
+                            .iter()
+                            .any(|m| m.plain_text().contains("executing")));
+                        Err(RuntimeError::transient("503 overloaded"))
+                    }
+                    n => panic!("provider called after the interrupt ({n})"),
+                }
+            }
+            fn clear_ping_context(&mut self) {
+                if self.retries.load(Ordering::SeqCst) >= 1 {
+                    self.token.cancel();
+                }
+            }
+        }
+        struct RetrySeen(Arc<AtomicUsize>);
+        impl TurnObserver for RetrySeen {
+            fn on_turn_retry(&mut self, _: u32, _: u32, _: &str, _: f64) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let token = crate::interrupt::CancellationToken::new();
+        let retries = Arc::new(AtomicUsize::new(0));
+        let calls = Rc::new(RefCell::new(0));
+        let inbox = Arc::new(crate::steering::SteeringInbox::default());
+        let (_dir, store, mail_id) = cut_turn_store();
+        let mut session = Session::new();
+        session.task_state = Some(sample_task_state(TaskPhase::Planning));
+        let mut runtime = ConversationRuntime::new(
+            session,
+            WorkThenUnavailable {
+                calls: Rc::clone(&calls),
+                token: token.clone(),
+                retries: Arc::clone(&retries),
+                with_attachment,
+            },
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".into()],
+        )
+        .with_session_store(store)
+        .with_retry_backoff_base(0.0)
+        .with_observer(Box::new(RetrySeen(Arc::clone(&retries))));
+        runtime.with_interrupt_token(token);
+        runtime.with_steering_inbox(Arc::clone(&inbox));
+        if with_attachment {
+            runtime.set_attachment_block(ATTACHMENT_BLOCK.into());
+        }
+        inbox.open();
+        inbox.offer("received steer".into()).unwrap();
+        assert_eq!(runtime.run_turn("go").unwrap().ended, TurnEnd::Interrupted);
+        assert_eq!(*calls.borrow(), 2, "no provider call after the interrupt");
+        let store = runtime.session_store().unwrap();
+        let saved = store.load_runtime_state().unwrap();
+        assert_eq!(saved.turn_number, 1);
+        assert_eq!(runtime.task_state().unwrap().phase, TaskPhase::Executing);
+        assert_eq!(runtime.session().task_state, runtime.task_state().cloned());
+        let expected_prompt = if with_attachment {
+            format!(
+                "go{}",
+                crate::attachment_placeholder(ATTACHMENT_BLOCK.len())
+            )
+        } else {
+            "go".to_string()
+        };
+        assert_eq!(saved.session.messages[0].plain_text(), expected_prompt);
+        assert!(saved.session.messages.iter().any(|m| matches!(&m.blocks[..],
+            [ContentBlock::ToolResult { tool_use_id, is_error: false, .. }] if tool_use_id == "worked"
+        )));
+        for text in ["received steer", "pending test mail"] {
+            assert_eq!(
+                saved
+                    .session
+                    .messages
+                    .iter()
+                    .filter(|m| m.plain_text().contains(text))
+                    .count(),
+                1,
+                "{text}"
+            );
+        }
+        assert!(inbox.close().is_empty());
+        assert!(store
+            .mail_pull(&Default::default())
+            .unwrap()
+            .iter()
+            .all(|row| row.id != mail_id));
+        assert_eq!(runtime.mail.status().lock().unwrap().acks_total, 1);
+    }
+
+    #[test]
+    fn interrupt_before_retry_keeps_work_and_steer_and_acks_mail_once() {
+        interrupt_before_retry_scenario(false);
+    }
+
+    #[test]
+    fn interrupt_before_an_attachment_retry_keeps_work_and_steer_and_acks_mail_once() {
+        interrupt_before_retry_scenario(true);
+    }
+
+    #[test]
+    fn interrupt_before_retry_saves_the_applied_framed_steer_and_not_the_unread_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        struct OfferThenUnavailable {
+            inbox: Arc<crate::steering::SteeringInbox>,
+            token: crate::interrupt::CancellationToken,
+            retries: Arc<AtomicUsize>,
+        }
+        impl ApiClient for OfferThenUnavailable {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                assert!(request
+                    .messages
+                    .iter()
+                    .any(|m| m.plain_text().contains("received steer")));
+                assert!(self.inbox.offer_framed("unread steer".into(), 8));
+                Err(RuntimeError::transient("503 overloaded"))
+            }
+            fn clear_ping_context(&mut self) {
+                if self.retries.load(Ordering::SeqCst) >= 1 {
+                    self.token.cancel();
+                }
+            }
+        }
+        struct RetrySeen(Arc<AtomicUsize>);
+        impl TurnObserver for RetrySeen {
+            fn on_turn_retry(&mut self, _: u32, _: u32, _: &str, _: f64) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let token = crate::interrupt::CancellationToken::new();
+        let retries = Arc::new(AtomicUsize::new(0));
+        let inbox = Arc::new(crate::steering::SteeringInbox::default());
+        let (_dir, store, _) = cut_turn_store();
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            OfferThenUnavailable {
+                inbox: Arc::clone(&inbox),
+                token: token.clone(),
+                retries: Arc::clone(&retries),
+            },
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".into()],
+        )
+        .with_session_store(store)
+        .with_retry_backoff_base(0.0)
+        .with_observer(Box::new(RetrySeen(Arc::clone(&retries))));
+        runtime.with_interrupt_token(token);
+        runtime.with_steering_inbox(Arc::clone(&inbox));
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&applied);
+        runtime.set_steer_applied(move |slots| seen.lock().unwrap().extend_from_slice(slots));
+        inbox.open();
+        assert!(inbox.offer_framed("received steer".into(), 7));
+        assert_eq!(runtime.run_turn("go").unwrap().ended, TurnEnd::Interrupted);
+        assert_eq!(*applied.lock().unwrap(), [7]);
+        assert_eq!(
+            inbox.close_framed(),
+            [8],
+            "the unread steer goes back to the sender"
+        );
+        let store = runtime.session_store().unwrap();
+        let saved = store.load_runtime_state().unwrap().session;
+        let count = |text: &str| {
+            saved
+                .messages
+                .iter()
+                .filter(|m| m.plain_text().contains(text))
+                .count()
+        };
+        assert_eq!((count("received steer"), count("unread steer")), (1, 0));
+    }
+
+    #[test]
+    fn interrupt_before_the_second_retry_keeps_the_second_attempts_work() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct TwoWorkThenUnavailable {
+            calls: Rc<RefCell<usize>>,
+            token: crate::interrupt::CancellationToken,
+            retries: Arc<AtomicUsize>,
+        }
+        impl ApiClient for TwoWorkThenUnavailable {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                let call = {
+                    let mut calls = self.calls.borrow_mut();
+                    *calls += 1;
+                    *calls
+                };
+                match call {
+                    1 => Ok(finished(vec![
+                        AssistantEvent::ToolUse {
+                            id: "first-id".into(),
+                            name: "work".into(),
+                            input: "first".into(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ])),
+                    2 => Err(RuntimeError::transient("503 overloaded")),
+                    3 => {
+                        assert!(request
+                            .messages
+                            .iter()
+                            .all(|m| !m.plain_text().contains("ran first")));
+                        Ok(finished(vec![
+                            AssistantEvent::ToolUse {
+                                id: "second-id".into(),
+                                name: "work".into(),
+                                input: "second".into(),
+                            },
+                            AssistantEvent::MessageStop,
+                        ]))
+                    }
+                    4 => Err(RuntimeError::transient("503 overloaded")),
+                    n => panic!("provider called after the interrupt ({n})"),
+                }
+            }
+            fn clear_ping_context(&mut self) {
+                if self.retries.load(Ordering::SeqCst) >= 2 {
+                    self.token.cancel();
+                }
+            }
+        }
+        struct RetrySeen(Arc<AtomicUsize>);
+        impl TurnObserver for RetrySeen {
+            fn on_turn_retry(&mut self, _: u32, _: u32, _: &str, _: f64) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let token = crate::interrupt::CancellationToken::new();
+        let retries = Arc::new(AtomicUsize::new(0));
+        let calls = Rc::new(RefCell::new(0));
+        let (_dir, store, _) = cut_turn_store();
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            TwoWorkThenUnavailable {
+                calls: Rc::clone(&calls),
+                token: token.clone(),
+                retries: Arc::clone(&retries),
+            },
+            StaticToolExecutor::new().register("work", |input| Ok(format!("ran {input}"))),
+            PermissionPolicy::allow_all(),
+            vec!["system".into()],
+        )
+        .with_session_store(store)
+        .with_max_retries(2)
+        .with_retry_backoff_base(0.0)
+        .with_observer(Box::new(RetrySeen(Arc::clone(&retries))));
+        runtime.with_interrupt_token(token);
+        assert_eq!(runtime.run_turn("go").unwrap().ended, TurnEnd::Interrupted);
+        assert_eq!(*calls.borrow(), 4, "no provider call after the interrupt");
+        let store = runtime.session_store().unwrap();
+        let saved = store.load_runtime_state().unwrap();
+        assert_eq!(saved.turn_number, 1);
+        let has_result = |id: &str| {
+            saved.session.messages.iter().any(|m| {
+                matches!(&m.blocks[..],
+                    [ContentBlock::ToolResult { tool_use_id, .. }] if tool_use_id == id)
+            })
+        };
+        assert!(
+            has_result("second-id"),
+            "the second attempt's work is saved"
+        );
+        assert!(
+            !has_result("first-id"),
+            "the first attempt stays rolled back"
+        );
+    }
+
+    #[test]
+    fn a_retry_shows_requeued_steers_before_ones_that_arrived_later() {
+        use std::sync::{Arc, Mutex};
+        struct OfferLateOnFail {
+            inbox: Arc<crate::steering::SteeringInbox>,
+            requests: Arc<Mutex<Vec<Vec<String>>>>,
+            calls: usize,
+        }
+        impl ApiClient for OfferLateOnFail {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                let users: Vec<String> = request
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == MessageRole::User)
+                    .map(|m| m.plain_text())
+                    .collect();
+                self.requests.lock().unwrap().push(users);
+                self.calls += 1;
+                if self.calls == 1 {
+                    self.inbox.offer("late steer".into()).unwrap();
+                    Err(RuntimeError::transient("503 overloaded"))
+                } else {
+                    Ok(finished(vec![
+                        AssistantEvent::TextDelta("ok".into()),
+                        AssistantEvent::MessageStop,
+                    ]))
+                }
+            }
+        }
+        let inbox = Arc::new(crate::steering::SteeringInbox::default());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            OfferLateOnFail {
+                inbox: Arc::clone(&inbox),
+                requests: Arc::clone(&requests),
+                calls: 0,
+            },
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".into()],
+        )
+        .with_retry_backoff_base(0.0);
+        runtime.with_steering_inbox(Arc::clone(&inbox));
+        inbox.open();
+        inbox.offer("old steer".into()).unwrap();
+        runtime.run_turn("go").unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let retry = requests[1].join("\n");
+        let old = retry.find("old steer").expect("old steer");
+        let late = retry.find("late steer").expect("late steer");
+        assert!(old < late, "the old steer leads the retry: {retry}");
+        assert_eq!(retry.matches("old steer").count(), 1);
+        assert_eq!(retry.matches("late steer").count(), 1);
+    }
+
+    #[test]
+    fn an_attachment_interrupt_before_the_retry_leaves_the_attempt_to_restore() {
+        let token = crate::interrupt::CancellationToken::new();
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            RecordingClient(Rc::new(RefCell::new(Vec::new()))),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".into()],
+        );
+        runtime.with_interrupt_token(token.clone());
+        runtime.set_attachment_block(ATTACHMENT_BLOCK.into());
+        token.cancel();
+        let mut snapshot = runtime.turn_snapshot();
+        let failed = super::FailedAttempt {
+            session: Session::new(),
+            state: runtime.position_snapshot(),
+            estimate: None,
+            postponed_cut: false,
+            pending_notices: Vec::new(),
+            kept_mail_ids: Vec::new(),
+            overflow: false,
+        };
+        let mut option = Some(failed);
+        let summary = runtime
+            .run_turn_inner("go", &mut snapshot, &mut option, 0)
+            .expect("interrupted turn is Ok");
+        assert_eq!(summary.ended, TurnEnd::Interrupted);
+        assert!(
+            option.is_some(),
+            "the early attachment return leaves the attempt to the retry loop"
+        );
     }
 
     // ---- chela#651 P1a-int: error-path precedence boundary tests -------------
@@ -27376,6 +27859,39 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             assert_eq!(note_messages(&runtime), vec![NOTES.to_string()]);
         }
 
+        /// The retried prompt already carries its initial notes; notes a failed
+        /// attempt took later wait for the next turn when the retry does not need them.
+        #[test]
+        fn a_successful_retry_keeps_prompt_notes_and_holds_later_ones() {
+            let gate = NotesGate {
+                at: 2,
+                ..NotesGate::default()
+            };
+            let replies = [Some(true), None, Some(false), Some(false)];
+            let mut runtime =
+                scripted(&gate, &replies, RuntimeError::transient("blip")).with_max_retries(1);
+            runtime.plan_notes_held.push(crate::approval::PlanNote {
+                plan_id: "prompt-plan".into(),
+                step_id: None,
+                retry: false,
+            });
+            runtime.run_turn("go").expect("retried turn");
+            let first = note_messages(&runtime);
+            assert_eq!(first.len(), 1, "{first:?}");
+            assert!(first[0].contains("prompt-plan") && first[0].ends_with("\n\ngo"));
+            assert!(!first[0].contains("plan-1-a"));
+            assert_eq!(
+                runtime.plan_notes_held.len(),
+                2,
+                "{:?}",
+                runtime.plan_notes_held
+            );
+            runtime.run_turn("again").expect("next turn");
+            assert!(note_messages(&runtime)
+                .iter()
+                .any(|text| text.contains("plan-1-a") && text.ends_with("\n\nagain")));
+        }
+
         /// P1d-2 review r1: a turn that fails after taking notes keeps them (and the
         /// prompt's own notes) for the next turn, whose prompt they lead.
         #[test]
@@ -29439,6 +29955,28 @@ mod subagent_batch_tests {
         assert_eq!(count(3), 1, "still once in the history");
     }
 
+    /// chela#771: the interrupted retry saves the failed attempt, which holds the result already.
+    #[test]
+    fn an_interrupt_before_the_retry_keeps_the_background_result_once() {
+        struct CancelOnRetry(crate::interrupt::CancellationToken);
+        impl TurnObserver for CancelOnRetry {
+            fn on_turn_retry(&mut self, _: u32, _: u32, _: &str, _: f64) {
+                self.0.cancel();
+            }
+        }
+        let token = crate::interrupt::CancellationToken::new();
+        let (runtime, requests) = notice_runtime(vec![Step::Tool, Step::Transient, Step::Text]);
+        let mut runtime = runtime.with_observer(Box::new(CancelOnRetry(token.clone())));
+        runtime.with_interrupt_token(token.clone());
+        let summary = runtime.run_turn("go").expect("interrupted");
+        assert_eq!(summary.ended, TurnEnd::Interrupted);
+        assert_eq!(runtime.unused_notices(), 0);
+        token.reset();
+        runtime.run_turn("next").expect("next turn");
+        let requests = requests.lock().expect("lock");
+        assert_eq!(notice_count(&requests[2]), 1, "{requests:?}");
+    }
+
     #[test]
     fn a_result_that_waits_is_counted_and_ends_with_a_reset() {
         let (runtime, _) = notice_runtime(vec![Step::Fatal]);
@@ -30399,6 +30937,115 @@ mod rollback_after_compaction_tests {
             messages[0].id
         );
         assert_fresh_ids(runtime.session());
+    }
+
+    #[test]
+    fn interrupt_before_overflow_retry_keeps_the_attempt() {
+        use crate::interrupt::CancellationToken;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct OverflowThenInterrupt {
+            calls: usize,
+            summaries: usize,
+            token: CancellationToken,
+            retries: Arc<AtomicUsize>,
+        }
+        impl ApiClient for OverflowThenInterrupt {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                if request.messages.first().is_some_and(|message| {
+                    message
+                        .plain_text()
+                        .starts_with("Summarise this conversation:")
+                }) {
+                    self.summaries += 1;
+                    return Ok(finished(vec![
+                        AssistantEvent::TextDelta("they did some work".into()),
+                        AssistantEvent::Usage(TokenUsage {
+                            input_tokens: 5,
+                            output_tokens: 3,
+                            ..TokenUsage::default()
+                        }),
+                        AssistantEvent::MessageStop,
+                    ]));
+                }
+                self.calls += 1;
+                match self.calls {
+                    1 => Ok(finished(vec![
+                        AssistantEvent::ToolUse {
+                            id: "c1".into(),
+                            name: "noop".into(),
+                            input: "{}".into(),
+                        },
+                        AssistantEvent::ToolUse {
+                            id: "c2".into(),
+                            name: "noop".into(),
+                            input: "{}".into(),
+                        },
+                        AssistantEvent::Usage(TokenUsage {
+                            input_tokens: 950,
+                            ..TokenUsage::default()
+                        }),
+                        AssistantEvent::MessageStop,
+                    ])),
+                    2 => Err(RuntimeError::new(
+                        "413 Payload Too Large: context_length_exceeded",
+                    )),
+                    n => panic!("provider called after the interrupt ({n})"),
+                }
+            }
+            fn clear_ping_context(&mut self) {
+                if self.retries.load(Ordering::SeqCst) >= 1 {
+                    self.token.cancel();
+                }
+            }
+        }
+        struct RetrySeen(Arc<AtomicUsize>);
+        impl super::TurnObserver for RetrySeen {
+            fn on_turn_retry(&mut self, _: u32, _: u32, _: &str, _: f64) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let token = CancellationToken::new();
+        let retries = Arc::new(AtomicUsize::new(0));
+        let mut runtime = ConversationRuntime::new(
+            pre_attempt_session(),
+            OverflowThenInterrupt {
+                calls: 0,
+                summaries: 0,
+                token: token.clone(),
+                retries: Arc::clone(&retries),
+            },
+            StaticToolExecutor::new().register("noop", |_| Ok("ok".into())),
+            PermissionPolicy::allow_all(),
+            vec!["system".into()],
+        )
+        .with_context_window(1_000)
+        .with_compaction_config(CompactionConfig {
+            preserve_recent_messages: 8,
+            ..CompactionConfig::default()
+        })
+        .with_retry_backoff_base(0.0)
+        .with_observer(Box::new(RetrySeen(Arc::clone(&retries))));
+        runtime.with_interrupt_token(token);
+        let summary = runtime.run_turn(PROMPT).expect("interrupted turn is Ok");
+        assert_eq!(summary.ended, TurnEnd::Interrupted);
+        assert_eq!(runtime.api_client_ref().calls, 2, "no retry request");
+        assert_eq!(
+            runtime.api_client_ref().summaries,
+            1,
+            "the overflow compaction ran"
+        );
+        let messages = &runtime.session().messages;
+        assert!(messages.iter().any(|m| m.plain_text() == PROMPT));
+        assert!(has_tool_id(messages, "c1") && has_tool_id(messages, "c2"));
+        assert!(messages
+            .iter()
+            .all(|m| m.plain_text() != "they did some work"));
+        assert!(messages
+            .iter()
+            .any(|m| m.plain_text().contains("interrupted")));
+        assert_tool_pairs(messages);
     }
 
     #[test]

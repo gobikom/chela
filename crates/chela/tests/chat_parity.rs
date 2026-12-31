@@ -2258,6 +2258,132 @@ fn a_goal_answer_is_redacted_and_the_goal_reaches_the_model() {
     chat.finish();
 }
 
+/// Waits for a framed goal command's `goal_state` and its reply, and asserts the state event
+/// came first.
+fn goal_state_before_reply(chat: &mut Chat, id: &str) -> Value {
+    let find = |c: &Chat| -> Option<(usize, usize, Value)> {
+        let events = c.events();
+        let ack = events
+            .iter()
+            .position(|e| e["type"] == "input_ack" && e["input_id"] == id)?;
+        let state = events
+            .iter()
+            .position(|e| e["type"] == "goal_state" && e["input_id"] == id)?;
+        let reply = events[ack + 1..]
+            .iter()
+            .position(|e| e["type"] == "command_reply" && e["command"] == "goal")?;
+        let reply = ack + 1 + reply;
+        Some((state, reply, events[state].clone()))
+    };
+    chat.wait("the goal_state and its reply", |c| find(c).is_some());
+    let (state, reply, event) = find(chat).expect("just seen");
+    let sent = chat
+        .events()
+        .iter()
+        .filter(|e| e["type"] == "goal_state" && e["input_id"] == id)
+        .count();
+    assert_eq!(sent, 1, "{}", chat.report());
+    assert!(
+        state < reply,
+        "goal_state must precede the reply: {}",
+        chat.report()
+    );
+    event
+}
+
+#[test]
+fn framed_goal_state_reports_set_show_refused_and_clear() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, _| Reply::text("ok"));
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+
+    let id = chat.frame(command_frame("goal", "ship it"));
+    let state = goal_state_before_reply(&mut chat, &id);
+    assert_eq!(state["input_id"], json!(id));
+    assert_eq!(state["state"], "set");
+    assert_eq!(state["text"], "ship it");
+    assert_eq!(state["saved"], true);
+
+    let id = chat.frame(command_frame("goal", ""));
+    let state = goal_state_before_reply(&mut chat, &id);
+    assert_eq!(state["input_id"], json!(id));
+    assert_eq!(state["state"], "set");
+    assert_eq!(state["text"], "ship it");
+    assert_eq!(state["saved"], true);
+
+    let id = chat.frame(command_frame("goal", &"x".repeat(2001)));
+    let state = goal_state_before_reply(&mut chat, &id);
+    assert_eq!(state["input_id"], json!(id));
+    assert_eq!(state["state"], "set");
+    assert_eq!(state["text"], "ship it");
+    assert_eq!(state["saved"], true);
+
+    let id = chat.frame(command_frame("goal", "clear"));
+    let state = goal_state_before_reply(&mut chat, &id);
+    assert_eq!(state["input_id"], json!(id));
+    assert_eq!(state["state"], "none");
+    assert!(state.get("text").is_none(), "{state}");
+    assert!(state.get("saved").is_none(), "{state}");
+    chat.finish();
+}
+
+#[test]
+fn framed_goal_state_text_is_redacted() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, _| Reply::text("ok"));
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+    let token = format!("ghp_{}", "abcdefghijklmnopqrstuvwxyz0123456789");
+    let id = chat.frame(command_frame("goal", &format!("ship it with {token}")));
+    let state = goal_state_before_reply(&mut chat, &id);
+    assert_eq!(state["input_id"], json!(id));
+    assert_eq!(state["state"], "set");
+    assert_eq!(state["text"], "ship it with [REDACTED:github-token]");
+    assert_eq!(state["saved"], true);
+    assert!(!chat.report().contains(&token), "{}", chat.report());
+    chat.finish();
+}
+
+#[test]
+fn framed_goal_state_reports_saved_false_without_a_store() {
+    let sandbox = Sandbox::new();
+    std::fs::create_dir_all(sandbox.path("chela-home/sessions.db")).unwrap();
+    let mock = Mock::start(|_, _| Reply::text("ok"));
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+    let id = chat.frame(command_frame("goal", "ship it"));
+    let state = goal_state_before_reply(&mut chat, &id);
+    assert_eq!(state["input_id"], json!(id));
+    assert_eq!(state["state"], "set");
+    assert_eq!(state["text"], "ship it");
+    assert_eq!(state["saved"], false);
+    chat.finish();
+}
+
+/// `saved` compares with the stored row, and a failed write still tells the goal that is in use.
+#[test]
+fn framed_goal_state_follows_the_store() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, _| Reply::text("ok"));
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+    let id = chat.frame(command_frame("goal", "ship it"));
+    assert_eq!(goal_state_before_reply(&mut chat, &id)["saved"], true);
+
+    let db = rusqlite::Connection::open(sandbox.path("chela-home/sessions.db")).unwrap();
+    assert_eq!(db.execute("UPDATE goals SET goal='other'", []).unwrap(), 1);
+    let id = chat.frame(command_frame("goal", ""));
+    let state = goal_state_before_reply(&mut chat, &id);
+    assert_eq!(state["text"], "ship it");
+    assert_eq!(state["saved"], false);
+
+    db.execute("DROP TABLE goals", []).unwrap();
+    let id = chat.frame(command_frame("goal", "a new goal"));
+    let state = goal_state_before_reply(&mut chat, &id);
+    assert_eq!(state["state"], "set");
+    assert_eq!(state["text"], "ship it");
+    assert_eq!(state["saved"], false);
+    assert_eq!(codes(&chat, "goal").last().unwrap(), "failed");
+    chat.finish();
+}
+
 /// An interrupt stops the summariser and leaves the history; one that comes after `/compact` is
 /// refused and does not touch the next prompt.
 #[test]
