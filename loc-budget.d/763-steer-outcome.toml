@@ -2,8 +2,8 @@
 # steers joined the running reply. chela wires the receipt to the framed loop; chela-kernel carries each
 # steer's slot through the inbox and a retry; chela-transport gets the event, the field, the
 # rejection and the startup fact; chela-tui draws the event as nothing.
-# Measured production LOC against c401fc03 (scripts/loc-count.py, tests excluded):
-# chela 32832 before, 32843 after; chela-kernel 23819 before, 23864 after;
+# Measured production LOC against 5887c06f (scripts/loc-count.py, tests excluded):
+# chela 32911 before, 32922 after; chela-kernel 23831 before, 23876 after;
 # chela-transport 12970 before, 13036 after; chela-tui 9285 before, 9286 after.
 [budgets]
 chela = 11
