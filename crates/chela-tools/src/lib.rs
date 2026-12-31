@@ -4711,6 +4711,11 @@ fn map_provider_error(error: chela_providers::ApiError) -> RuntimeError {
         RuntimeError::new(format!("api returned 408 Request Timeout: {error}"))
     } else if error.is_retryable() {
         RuntimeError::transient(error.to_string())
+    } else if matches!(
+        error,
+        chela_providers::ApiError::Api { .. } | chela_providers::ApiError::Json(_)
+    ) {
+        RuntimeError::of_known_kind(error.to_string(), "provider_response")
     } else {
         RuntimeError::new(error.to_string())
     }

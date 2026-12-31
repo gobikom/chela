@@ -741,6 +741,12 @@ fn folded_form_with(
     scan.f
 }
 
+/// Remove terminal escape sequences and invisible controls, leaving line breaks intact.
+#[must_use]
+pub fn strip_terminal_sequences(text: &str) -> String {
+    folded_form_with(text, false, true, false, true).text
+}
+
 /// chela#440: [`Sink`] and [`Sink::ALL`] from one variant list, so `ALL` names every sink.
 macro_rules! sinks {
     ($($sink:ident),+ $(,)?) => {
