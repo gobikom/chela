@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 
 use ratatui::backend::{Backend, ClearType, CrosstermBackend};
 use ratatui::buffer::{Buffer, Cell};
+use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
@@ -783,7 +784,7 @@ fn start_app(mode: &Mode, work: ledger::Reads) -> App {
 fn approval_sandbox_supported(bin: &str, timeout: Duration) -> bool {
     use std::io::Read;
 
-    let _counted = signals::PanelChild::new();
+    let mut counted = signals::PanelChild::new();
     let Ok(mut child) = Command::new(bin)
         .args(["doctor", "--json"])
         .stdin(Stdio::null())
@@ -793,6 +794,7 @@ fn approval_sandbox_supported(bin: &str, timeout: Duration) -> bool {
     else {
         return false;
     };
+    counted.track(child.id());
     let end = Instant::now() + timeout;
     let mut pipe = child.stdout.take().unwrap().take(8192);
     let (tx, rx) = mpsc::channel();
@@ -1012,7 +1014,8 @@ fn run(mode: Mode, answers: Option<bool>, grouped: bool) -> std::io::Result<()> 
     let had_controlling_tty = signals::has_controlling_tty();
     signals::install(had_controlling_tty); // before there is a child to leave behind
     let first = setup(&mode, approval_start(&mode, answers), wire::Wire::open);
-    let mut child = first.spawn(&bin, tx)?;
+    // Raw mode before the child starts: keys typed before the first frame are not
+    // line-buffered, and those already buffered are drained and read as raw keys.
     let mut terminal = ratatui::init_with_options(TerminalOptions {
         viewport: Viewport::Fixed(Rect::ZERO),
     });
@@ -1027,16 +1030,32 @@ fn run(mode: Mode, answers: Option<bool>, grouped: bool) -> std::io::Result<()> 
         )?;
         guard.kbd = true;
     }
+    let early = take_early_events();
+    let mut child = first.spawn(&bin, tx)?;
     let mut app = first.app(work);
     app.live.grouped_tools = grouped;
+    let mut early = Some(early);
     let result = sessions(
         &mut app,
         (&mode, &bin),
         &mut child,
         &mut rx,
-        |app, rx, stdin| {
-            event_loop(&mut terminal, app, rx, stdin, had_controlling_tty)
-                .inspect_err(signals::terminal_error)
+        |app, rx, mut stdin| {
+            if let Some(events) = early.take() {
+                for event in events {
+                    let out = stdin.as_deref_mut().map(|w| w as &mut dyn Write);
+                    on_event(event, app, || false, out)?;
+                }
+            }
+            event_loop(
+                &mut terminal,
+                app,
+                rx,
+                stdin,
+                had_controlling_tty,
+                kbd_enhanced,
+            )
+            .inspect_err(signals::terminal_error)
         },
     );
     if result.is_err() && terminal.size().ok() == Some(app.screen_size) {
@@ -1447,12 +1466,74 @@ fn sample_resize(app: &mut App, sample: &mut (Size, Instant, bool), size: Size) 
     settle_unsure(app, now);
 }
 
+/// Put the terminal back as at exit, stop this process and its children, then on
+/// SIGCONT enable raw mode and the other modes again and redraw the box in place.
+fn suspend(terminal: &mut DefaultTerminal, app: &mut App, kbd: bool) -> std::io::Result<()> {
+    clear_viewport(terminal)?;
+    {
+        let mut out = std::io::stdout();
+        if kbd {
+            execute!(out, PopKeyboardEnhancementFlags)?;
+        }
+        execute!(out, DisableBracketedPaste, Show)?;
+        out.flush()?;
+    }
+    terminal::disable_raw_mode()?;
+    signals::stop_children();
+    signals::stop_self();
+    signals::continue_children();
+    terminal::enable_raw_mode()?;
+    {
+        let mut out = std::io::stdout();
+        execute!(out, EnableBracketedPaste)?;
+        if kbd {
+            execute!(
+                out,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )?;
+        }
+        out.flush()?;
+    }
+    app.card_fits = false;
+    app.card_shown = None;
+    app.refusal = None;
+    if let Some(confirm) = app.panel.as_mut().and_then(|panel| panel.confirm.as_mut()) {
+        confirm.2 = None;
+    }
+    let size = terminal.size()?;
+    let height = size.height.min(VIEWPORT_ROWS);
+    let cursor = terminal.backend_mut().get_cursor_position().ok();
+    let top = cursor.map_or(size.height, |cursor| {
+        let unfinished = cursor.x != 0;
+        cursor
+            .y
+            .saturating_add(u16::from(unfinished))
+            .min(size.height)
+    });
+    let scroll = top.saturating_sub(size.height - height);
+    if scroll != 0 {
+        let screen = terminal.backend_mut();
+        screen.set_cursor_position((0, size.height - 1))?;
+        screen.append_lines(scroll)?;
+    }
+    let area = Rect::new(0, top - scroll, size.width, height);
+    relocate(terminal, area)?;
+    app.frame_cursor = Position::ORIGIN;
+    app.screen_size = size;
+    app.max_height = 0;
+    app.shrank = false;
+    app.unsure = 0;
+    repaint(terminal, app)?;
+    Ok(())
+}
+
 fn event_loop(
     terminal: &mut DefaultTerminal,
     app: &mut App,
     rx: &Receiver<Msg>,
     mut stdin: Option<&mut ChildStdin>,
     had_controlling_tty: bool,
+    kbd_enhanced: bool,
 ) -> std::io::Result<()> {
     let mut last_tick = Instant::now();
     let mut resize_sample = (Size::ZERO, last_tick, false);
@@ -1461,6 +1542,10 @@ fn event_loop(
         if signals::pending().is_some() {
             quit(app);
             break;
+        }
+        if signals::take_suspend() {
+            suspend(terminal, app, kbd_enhanced)?;
+            continue;
         }
         // Let input polling run between size samples; back-to-back ioctls can
         // agree in the middle of a burst.
@@ -1498,6 +1583,9 @@ fn event_loop(
         let ready = event_input(event::poll(Duration::from_millis(15)));
         if signals::pending().is_some() {
             quit(app);
+        } else if signals::take_suspend() {
+            suspend(terminal, app, kbd_enhanced)?;
+            continue;
         } else if ready?.unwrap_or(false) {
             let more = || {
                 let ready = event_input(event::poll(MORE_WAIT));
@@ -1538,6 +1626,25 @@ fn read_event<B: Backend<Error = std::io::Error>>(
         on_event(key, app, more, out)?;
     }
     Ok(())
+}
+
+/// Keys that arrived before raw mode was set are line-buffered by the tty and
+/// reach us as Ctrl+J instead of Enter. Read them once here, as Enter, before the
+/// first frame. A bracketed paste stays one paste with its line breaks.
+fn take_early_events() -> Vec<Event> {
+    let mut events = Vec::new();
+    while event::poll(Duration::ZERO).unwrap_or(false) {
+        let Ok(event) = event::read() else { break };
+        events.push(match event {
+            Event::Key(k)
+                if k.code == KeyCode::Char('j') && k.modifiers == KeyModifiers::CONTROL =>
+            {
+                Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            }
+            other => other,
+        });
+    }
+    events
 }
 
 fn event_input<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
@@ -1832,11 +1939,28 @@ fn on_closed(app: &mut App, why: String) {
     }
 }
 
+/// Whether a line is routed agent mail, which a duplicate never announces on screen.
+fn routed_mail(text: &str) -> bool {
+    let text = text.trim_start();
+    text.starts_with("[Ping from ") || text.starts_with("[Reply from ")
+}
+
 /// One stream-json line from chela: transcript rows, then the input queue facts it
 /// carried (chela#1013), then an approval edit it interrupted.
 fn on_line(app: &mut App, line: &str, width: u16) {
     let started = app.live.started;
+    let duplicate = serde_json::from_str::<serde_json::Value>(line)
+        .is_ok_and(|v| v["type"] == "turn_end" && v["stop_reason"] == "duplicate_skipped");
+    if duplicate {
+        // Agent mail skipped as a repeat is not a prompt this screen sent.
+        let local = app
+            .queue
+            .taken_text()
+            .is_some_and(|text| !routed_mail(text));
+        app.live.skip_duplicate_notice = !local;
+    }
     let lines = events::apply(line, &mut app.live, width);
+    app.live.skip_duplicate_notice = false;
     let active = !app.live.process_ended();
     app.pending.extend(lines);
     if !started && app.live.started {
@@ -2654,7 +2778,13 @@ fn send_input(app: &mut App, stdin: Option<&mut dyn Write>, line: &str, typed: b
                 wire::frame_for(line, &app.live.skills, announced(&app.live)).and_then(|frame| {
                     let text = (frame["type"] == "steer")
                         .then(|| frame["text"].as_str().unwrap().to_owned());
-                    let starts_turn = frame["type"] == "prompt" || frame["name"] == "retry";
+                    let proposals = frame["type"] == "command" && frame["name"] == "proposals";
+                    let approves = proposals
+                        && frame["args"]
+                            .as_str()
+                            .is_some_and(|args| args.split_whitespace().next() == Some("approve"));
+                    let starts_turn =
+                        frame["type"] == "prompt" || frame["name"] == "retry" || approves;
                     let compact = frame["name"] == "compact";
                     let model = frame["type"] == "set_model";
                     let framed_work = starts_turn || text.is_some() || frame["type"] == "command";
@@ -2680,6 +2810,9 @@ fn send_input(app: &mut App, stdin: Option<&mut dyn Write>, line: &str, typed: b
                     }
                     if compact {
                         app.live.compacts.push(id.clone());
+                    }
+                    if proposals {
+                        app.live.proposals.push_back((id.clone(), approves));
                     }
                     if starts_turn || compact {
                         app.live.busy = true;
@@ -2875,7 +3008,7 @@ fn steer(app: &mut App, stdin: Option<&mut dyn Write>) {
     if !wire::one_typed_line(app.input.text()) {
         app.push_row(vec![Span::styled(
             "  (steer is one line, without control characters; draft kept — enter queues it instead)",
-            events::dim(),
+            events::notice_style(events::dim()),
         )]);
         return;
     }
@@ -4327,6 +4460,58 @@ mod approval_card_tests {
 
     fn rendered_text(app: &mut App) -> String {
         rendered_text_at(app, 60, VIEWPORT_ROWS)
+    }
+
+    #[test]
+    fn refusal_rows_wrap_by_word_not_by_character() {
+        let _g = events::display_test_lock();
+        events::set_ascii(false);
+        let words =
+            |text: &str| -> Vec<String> { text.split_whitespace().map(str::to_string).collect() };
+        let assert_words = |rows: Vec<Line<'static>>, expected: &str, whole: &str| {
+            let words = words(expected);
+            let rows: Vec<String> = rows
+                .iter()
+                .map(|r| r.spans.iter().map(|s| s.content.as_ref()).collect())
+                .collect();
+            assert!(
+                rows.iter().any(|r| r.contains(whole)),
+                "{whole:?} was cut: {rows:?}"
+            );
+            for row in &rows {
+                let last = row.split_whitespace().last().unwrap_or("");
+                assert!(
+                    words.iter().any(|w| w == last),
+                    "row ends mid-word: {row:?}"
+                );
+            }
+        };
+        // A refused file read.
+        let mut app = queue_tests::new_app(false);
+        let reason = "firefly marigold dragonfly ENDEN";
+        let line = serde_json::json!({
+            "type": "read_file_result", "path": "a", "refused": "rule", "reason": reason
+        })
+        .to_string();
+        let rows = transcript_rows(events::apply(&line, &mut app.live, 200), 28);
+        assert_words(
+            rows,
+            &format!(
+                "  {}  read a · refused by rule: {reason}",
+                events::glyph("⎿", "L")
+            ),
+            "ENDEN",
+        );
+        // The Alt+Enter refusal of a multi-line draft.
+        let mut app = queue_tests::new_app(false);
+        app.input.insert("a\nb");
+        steer(&mut app, None);
+        let rows = transcript_rows(app.pending, 28);
+        assert_words(
+            rows,
+            "  (steer is one line, without control characters; draft kept — enter queues it instead)",
+            "characters;",
+        );
     }
 
     #[test]
@@ -16261,6 +16446,171 @@ mod wire_tests {
                 (&json!(name), &json!(args))
             );
         }
+    }
+
+    /// A command that runs a proposal is a turn: ctrl+c stops that run, not the program.
+    #[test]
+    fn approved_proposal_is_interrupted_by_ctrl_c_and_the_session_goes_on() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = wired();
+        queue_start(&mut app);
+        feed(
+            &mut app,
+            json!({"type": "process_start", "input_events": true,
+                "commands": ["proactive", "proposals"]}),
+        );
+        app.pending.clear();
+        type_line(&mut app, "/proposals approve 7", &mut out);
+        let sent = frames(&out);
+        assert_eq!(sent.last().unwrap().0, FrameKind::Command);
+        assert_eq!(sent.last().unwrap().1["name"], json!("proposals"));
+        assert_eq!(sent.last().unwrap().1["args"], json!("approve 7"));
+        assert!(app.live.busy, "the approved run is busy");
+        feed(&mut app, taken(1, "command", 0));
+        app.pending.clear();
+        key(
+            &mut app,
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            &mut out,
+        );
+        assert!(!app.quit, "the first ctrl+c stops the run, not the program");
+        assert!(app.live.busy);
+        assert_eq!(frames(&out).last().unwrap().0, FrameKind::Interrupt);
+        feed(
+            &mut app,
+            json!({"type": "command_reply", "command": "proposals",
+                "code": "ok", "lines": ["[proposals] #7 executed"]}),
+        );
+        assert!(!app.live.busy, "the session goes on after the run");
+        assert!(!app.quit);
+        // A second ctrl+c while it runs still quits.
+        let (mut app, mut out) = wired();
+        queue_start(&mut app);
+        feed(
+            &mut app,
+            json!({"type": "process_start", "input_events": true,
+                "commands": ["proactive", "proposals"]}),
+        );
+        type_line(&mut app, "/proposals approve 8", &mut out);
+        feed(&mut app, taken(1, "command", 0));
+        key(
+            &mut app,
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            &mut out,
+        );
+        assert!(!app.quit && app.live.busy);
+        key(
+            &mut app,
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            &mut out,
+        );
+        assert!(app.quit, "second ctrl+c quits");
+    }
+
+    /// Only the reply to an approval ends its run, and a refused approval runs nothing.
+    #[test]
+    fn a_proposals_reply_only_ends_the_run_of_its_own_approval() {
+        let _g = events::display_test_lock();
+        let reply = || {
+            json!({"type": "command_reply", "command": "proposals", "code": "ok",
+                "lines": ["[proposals] one line"]})
+        };
+        let (mut app, mut out) = wired();
+        queue_start(&mut app);
+        feed(
+            &mut app,
+            json!({"type": "process_start", "input_events": true,
+                "commands": ["proactive", "proposals"]}),
+        );
+        type_line(&mut app, "/proposals list", &mut out);
+        assert!(!app.live.busy, "a list runs nothing");
+        type_line(&mut app, "/proposals approve 7", &mut out);
+        assert!(app.live.busy);
+        feed(&mut app, reply());
+        assert!(app.live.busy, "the list was answered, not the approval");
+        feed(&mut app, taken(1, "command", 1));
+        feed(&mut app, taken(2, "command", 0));
+        feed(&mut app, reply());
+        assert!(!app.live.busy);
+        // A list answered while a sent prompt still waits.
+        type_line(&mut app, "/proposals list", &mut out);
+        type_line(&mut app, "a prompt", &mut out);
+        feed(&mut app, reply());
+        assert!(app.live.busy, "the prompt is still to run");
+        feed(&mut app, taken(3, "command", 1));
+        feed(&mut app, taken(4, "turn", 0));
+        feed(
+            &mut app,
+            json!({"type": "turn_end", "stop_reason": "end_turn"}),
+        );
+        assert!(!app.live.busy);
+        type_line(&mut app, "/proposals approve 8", &mut out);
+        assert!(app.live.busy);
+        let id = app.live.proposals[0].0.clone();
+        feed(
+            &mut app,
+            json!({"type": "input_ack", "input_id": id, "status": "rejected",
+                "reason": "malformed"}),
+        );
+        assert!(!app.live.busy, "a refused approval runs nothing");
+        assert!(app.live.proposals.is_empty());
+        // A chela that reports no input events: the replies alone tell.
+        let (mut app, mut out) = wired();
+        feed(
+            &mut app,
+            json!({"type": "process_start", "commands": ["proactive", "proposals"]}),
+        );
+        type_line(&mut app, "/proposals list", &mut out);
+        type_line(&mut app, "/proposals approve 7", &mut out);
+        feed(&mut app, reply());
+        assert!(app.live.busy, "the list was answered, not the approval");
+        feed(&mut app, reply());
+        assert!(!app.live.busy);
+    }
+
+    /// A duplicate-skipped prompt says so; agent mail skipped the same way stays quiet.
+    #[test]
+    fn duplicate_skipped_prompt_notice_excludes_agent_mail() {
+        let _g = events::display_test_lock();
+        let notice = events::DUPLICATE_NOTICE;
+        let duplicate = json!({"type": "turn_end", "stop_reason": "duplicate_skipped"});
+        // A prompt this screen sent.
+        let (mut app, mut out) = wired();
+        queue_start(&mut app);
+        type_line(&mut app, "hello", &mut out);
+        feed(
+            &mut app,
+            json!({"type": "input_ack", "input_id": "t1", "status": "accepted"}),
+        );
+        feed(&mut app, taken(1, "turn", 0));
+        app.pending.clear();
+        feed(&mut app, duplicate.clone());
+        let rows = text(&app);
+        assert!(rows.contains(notice), "{rows}");
+        assert!(!app.live.busy);
+        // A host agent-mail frame (not a line from this screen).
+        let (mut app, mut out) = wired();
+        queue_start(&mut app);
+        type_line(&mut app, "unrelated", &mut out);
+        app.pending.clear();
+        feed(&mut app, taken(2, "turn", 0));
+        feed(&mut app, duplicate.clone());
+        assert!(!text(&app).contains(notice), "{}", text(&app));
+        // Routed mail typed or pasted here is agent mail too.
+        let (mut app, mut out) = wired();
+        queue_start(&mut app);
+        type_line(&mut app, "[Reply from agent] hello", &mut out);
+        feed(
+            &mut app,
+            json!({"type": "input_ack", "input_id": "t1", "status": "accepted"}),
+        );
+        feed(&mut app, taken(1, "turn", 0));
+        app.pending.clear();
+        feed(&mut app, duplicate);
+        assert!(!text(&app).contains(notice), "{}", text(&app));
     }
 
     /// #609: a wake turn is busy from task_start to turn_end, Esc interrupts it, alt+enter

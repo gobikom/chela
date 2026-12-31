@@ -7214,11 +7214,12 @@ where
                     .iter()
                     .any(|(h, _, _)| *h == input_hash)
             {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "[chela] duplicate message skipped (content match within {}m)",
-                    INPUT_DEDUP_WINDOW_SECS / 60
-                );
+                let notice = if strip_routing_prefix(input).len() == input.len() {
+                    "prompt not sent: the same text was sent in the last 5 minutes; change it, or use /retry if that one failed"
+                } else {
+                    "duplicate message skipped (content match within 5m)"
+                };
+                let _ = writeln!(std::io::stderr(), "[chela] {notice}");
                 return Ok(TurnSummary {
                     assistant_messages: vec![],
                     tool_results: vec![],

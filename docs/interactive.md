@@ -45,6 +45,10 @@ This holds in both plain and framed chat.
 
 ## Commands
 
+A prompt with the same text as one from the last five minutes is not sent. Plain chat and
+the terminal UI say so: change the text, or use `/retry` if that one failed. Skipped agent
+mail adds no such row in the terminal UI.
+
 `/retry` can resend the newest typed prompt if it failed at the provider (including
 sign-in and credit errors) and had no task of its own. A prompt that was too large is
 not resent unchanged. Framed clients can send file attachments and skills, which

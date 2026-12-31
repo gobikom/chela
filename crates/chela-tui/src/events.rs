@@ -122,6 +122,7 @@ impl Live {
         self.busy = self.turn_open
             || self.input_turn
             || !self.compacts.is_empty()
+            || self.proposals.iter().any(|(_, approves)| *approves)
             || !self.promoted_steers.is_empty();
     }
 
@@ -271,6 +272,8 @@ pub fn fence_row(
 
 /// How long with no event but `heartbeat` before AC-649-M's stuck card shows.
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(600);
+/// The row for a prompt skipped as a repeat (same words as plain chat's stderr notice).
+pub const DUPLICATE_NOTICE: &str = "prompt not sent: the same text was sent in the last 5 minutes; change it, or use /retry if that one failed";
 
 #[derive(Default)]
 pub struct Live {
@@ -318,6 +321,8 @@ pub struct Live {
     input_turn: bool,
     /// The ids of the `/compact` frames chela has not answered yet: it works until it has.
     pub compacts: Vec<String>,
+    /// The `/proposals` frames chela has not answered yet, and whether each one runs a proposal.
+    pub proposals: VecDeque<(String, bool)>,
     /// Frame number, ack id, and text for steer notices.
     pub steers: VecDeque<(u64, String, String)>,
     /// Steers queued as prompts, in arrival order, until chela takes them.
@@ -349,6 +354,8 @@ pub struct Live {
     /// The most recent `turn_end.stop_reason`, read back by `task_end` since
     /// `TaskEnd` carries no stop-reason field of its own.
     pub last_stop_reason: String,
+    /// The event loop sets this for a duplicate skip of agent mail (not a TUI line).
+    pub skip_duplicate_notice: bool,
     /// Set when a NEW `approval_request` supersedes one that was mid-edit
     /// (`editing == true`): `apply()` has no access to `app.input`, so the
     /// event loop must reset it itself on the next tick — otherwise the
@@ -1064,6 +1071,7 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
                 live.steers.clear();
                 live.promoted_steers.clear();
                 live.compacts.clear();
+                live.proposals.clear();
                 (
                     live.busy,
                     live.turn_open,
@@ -1428,6 +1436,13 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
                 live.compacts.remove(0); // answered in the order they were sent
                 live.settle();
             }
+            if v["command"] == "proposals" {
+                // Answered in the order they were sent; only an approval ran like a turn.
+                if live.proposals.pop_front().is_some_and(|(_, runs)| runs) {
+                    live.input_turn = false;
+                    live.settle();
+                }
+            }
             let lines = v["lines"].as_array().into_iter().flatten();
             let lines = lines.filter_map(|l| l.as_str());
             if v["command"] == "orchestrate" {
@@ -1514,6 +1529,8 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
                     return vec![crate::queue::note(format!("steer dropped ({why}): {text}"))];
                 }
                 live.compacts.retain(|id| v["input_id"] != id.as_str());
+                live.proposals
+                    .retain(|(id, _)| v["input_id"] != id.as_str());
                 live.settle(); // a refused prompt starts no turn
                 if let Some((_, card)) = answered {
                     return vec![answer_refused(live, card, &str_of(&v, "reason"))];
@@ -1719,6 +1736,15 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
             live.cost_partial |= usage_partial(&v);
             let reason = str_of(&v, "stop_reason");
             live.last_stop_reason = reason.clone();
+            if reason == "duplicate_skipped" {
+                if live.skip_duplicate_notice {
+                    return vec![];
+                }
+                return vec![vec![s(
+                    format!("  {} {}", glyph("↳", "->"), DUPLICATE_NOTICE),
+                    notice_style(fg(Color::Yellow)),
+                )]];
+            }
             let (gl, color) = match reason.as_str() {
                 "done" | "assistant_stopped" => (glyph("✓", "OK"), Color::Green),
                 "context_exhausted" | "interrupted" => (glyph("▲", "!"), Color::Yellow),
@@ -1918,6 +1944,7 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
             live.exit_code = v["exit_code"].as_i64();
             (live.busy, live.turn_open, live.input_turn) = (false, false, false);
             live.compacts.clear();
+            live.proposals.clear();
             live.promoted_steers.clear();
             live.stop_tools();
             live.batches.retain(|batch| batch != ASKED); // it answered every command it ran
@@ -2063,6 +2090,7 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
             let is_refused = !v[refused].is_null();
             let bad = is_refused || (shell && v["exit_code"] != 0);
             let style = if bad { fg(Color::Red) } else { dim() };
+            let shown_style = if is_refused { notice_style(style) } else { style };
             let rest = if !is_refused {
                 let lines: Vec<String> = str_of(&v, body).lines().map(bound).collect();
                 let more = keep_output(live, &lines, 0, style);
@@ -2092,7 +2120,7 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
             };
             vec![vec![s(
                 format!("  {}  {what} · {rest}", glyph("⎿", "L")),
-                style,
+                shown_style,
             )]]
         }
         other => vec![vec![s(format!("[{}]", first_line(other)), dim())]],
@@ -2134,6 +2162,28 @@ fn answer_refused(live: &mut Live, card: PendingApproval, reason: &str) -> Logic
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_skipped_shows_the_prompt_not_sent_row() {
+        let mut live = Live::default();
+        let out = line(
+            r#"{"type":"turn_end","stop_reason":"duplicate_skipped"}"#,
+            &mut live,
+        );
+        let text = plain(&out);
+        assert_eq!(text, format!("  ↳ {}", DUPLICATE_NOTICE));
+        assert!(text.contains("same text was sent in the last 5 minutes"));
+        assert!(text.contains("change it"));
+        assert!(text.contains("/retry"));
+        // Tagged as a notice so the transcript wraps it by word.
+        assert!(out[0][0].style.sub_modifier.contains(Modifier::UNDERLINED));
+        live.skip_duplicate_notice = true;
+        let out = line(
+            r#"{"type":"turn_end","stop_reason":"duplicate_skipped"}"#,
+            &mut live,
+        );
+        assert!(out.is_empty(), "agent mail skip shows no row");
+    }
 
     #[test]
     fn bound_to_keeps_thai_clusters_whole() {
