@@ -840,6 +840,11 @@ impl SecretRedactor {
         self.entries.is_empty()
     }
 
+    /// Whether display replacement labels can introduce line breaks of their own.
+    pub fn has_multiline_labels(&self) -> bool {
+        self.entries.iter().any(|(label, _)| label.contains('\n'))
+    }
+
     /// chela#1330: the byte length of the longest configured secret value (0 when
     /// none). A text cut anywhere leaves at most this many bytes minus one of a
     /// value on one side, so a scan window that reaches this far past the cut
