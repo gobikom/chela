@@ -1304,7 +1304,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     `resume`), `failed` (an approved command failed, the goal could not be stored, or wrong usage),
     `unavailable` (the session was not started with the flag, or a startup STOP left proactive
     wakes unarmed), `nothing_to_compact`, `interrupted` or `blocked` (a PreCompact hook or an
-    unreadable goal); no other reply has one. A turn counts as running while `compact`
+    unreadable goal). A turn counts as running while `compact`
     works, so an `interrupt` cancels it and leaves the history; one that comes later is refused
     `no_turn_running`. A billing error is the plain REPL's `credits_exhausted` `error` event, then
     the reply with `failed` and no lines; after another provider error the oldest messages are

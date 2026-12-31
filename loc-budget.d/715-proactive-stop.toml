@@ -1,6 +1,6 @@
 # Refs chela#715: recover and sync batch records, centralize hard STOP and resume,
 # report proposal outcomes once, and discard stale retries. Measured with scripts/loc-count.py
-# against origin/main (4c05b865): chela 32721 to 32799; chela-kernel 23813 to 23825.
+# against origin/main (dea68c56): chela 32827 to 32906; chela-kernel 23819 to 23831.
 [budgets]
-chela = 78
+chela = 79
 chela-kernel = 12

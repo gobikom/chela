@@ -45,8 +45,8 @@ in `config.json` is in force. A rerun or resume needs no flag, a stricter level 
 record from then on, and a looser one changes nothing. If only the config sets a level, nothing
 is recorded. Deleting or emptying the batch's lock records under `orchestrate-locks/` forgets the
 level. A cut final line is read as the strongest level it could have recorded; the batch
-still keeps all stricter levels from complete lines. A level kept in a legacy lock record is
-copied and synced to the current record before submission; the legacy record is not changed.
+still keeps all stricter levels from complete lines. A level kept in a legacy lock record
+stays in force while that record exists; it is not copied and the legacy record is not changed.
 On Unix, the lock directory and its parent are synced before submission too.
 A malformed or oversized record refuses the run and asks for a new `batch_id`; an I/O error
 names the operation that failed.

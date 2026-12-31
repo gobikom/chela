@@ -892,8 +892,9 @@ impl LoopHooks for Observer {
             let msg = "another run asked for a stricter sandbox level; run this again";
             return Err(diagnostic(err, r, ExitCode::TaskFailed, msg));
         }
-        // If we crash during submission, a resume must keep this level.
-        let appended = (lock.record_level(sandbox))
+        // If we crash during submission, a resume must keep this level. A level the records
+        // already hold is not copied: on a case-insensitive disk it can be another batch's.
+        let appended = (lock.record_level(sandbox.filter(|_| recorded != sandbox)))
             .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
         let before = appended.and_then(|_| scope.rows(writer).ok());
         if let Err(mut e) = scope.submit(writer, &self.batch, label) {
@@ -2090,7 +2091,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_sandbox_is_copied_before_submission() {
+    fn a_legacy_sandbox_level_is_kept_but_not_copied() {
         let fx = Fixture::new();
         let mut observer = fx.observer();
         let (mut lock, current) = batch_lock::acquire(fx.dir.path(), &fx.cwd, "batch").unwrap();
@@ -2111,8 +2112,8 @@ mod tests {
         writer
             .execute_batch(
                 "CREATE TEMP TRIGGER check_record BEFORE INSERT ON ledger_tasks BEGIN
-                SELECT CASE WHEN sandbox_record() != 'read-only\n'
-                    THEN RAISE(ABORT, 'legacy sandbox was not copied') END;
+                SELECT CASE WHEN sandbox_record() != ''
+                    THEN RAISE(ABORT, 'legacy sandbox was copied') END;
                 END;",
             )
             .unwrap();
@@ -2127,7 +2128,7 @@ mod tests {
             Some(SandboxPreset::ReadOnly),
         );
         assert!(result.is_ok(), "{}", String::from_utf8_lossy(&err));
-        assert_eq!(std::fs::read_to_string(current).unwrap(), "read-only\n");
+        assert_eq!(std::fs::read_to_string(current).unwrap(), "");
         assert_eq!(std::fs::read_to_string(old).unwrap(), "read-only\n");
     }
 
