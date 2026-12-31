@@ -421,6 +421,11 @@ pub trait ApiClient {
         None
     }
 
+    /// Take all replies read successfully by the client-owned tool bridge, even on stream failure.
+    fn take_awaited_replies(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Whether the bridge successfully set a new task goal in this request.
     fn bridge_replaced_task(&self) -> bool {
         false
@@ -629,6 +634,10 @@ impl ApiClient for Box<dyn ApiClient> {
 
     fn take_task_state_update(&mut self) -> Option<TaskState> {
         (**self).take_task_state_update()
+    }
+
+    fn take_awaited_replies(&mut self) -> Vec<String> {
+        (**self).take_awaited_replies()
     }
 
     fn bridge_replaced_task(&self) -> bool {
@@ -1776,7 +1785,10 @@ const REPEAT_OUTPUT_ESCALATE_AT: usize = 3;
 /// delivered under two different routing prefixes is still the same body —
 /// then hashes every byte of the body with FNV-1a (no external crate).
 fn hash_input_body(input: &str) -> u64 {
-    let body = strip_routing_prefix(input);
+    hash_body(strip_routing_prefix(input))
+}
+
+fn hash_body(body: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in body.as_bytes() {
         hash ^= u64::from(*byte);
@@ -1792,7 +1804,13 @@ fn hash_input_body(input: &str) -> u64 {
 /// there is one, is part of the key too: the same input under another skill (or with
 /// none) is a different request.
 fn hash_input_with_attachments(input: &str, block: &str, skill: Option<&str>) -> u64 {
-    let mut hash = hash_input_body(input);
+    let routed = strip_routing_prefix(input);
+    let body = if routed.len() == input.len() {
+        input
+    } else {
+        routed.trim_end()
+    };
+    let mut hash = hash_body(body);
     if block.is_empty() && skill.is_none() {
         return hash;
     }
@@ -3589,6 +3607,8 @@ pub struct ConversationRuntime<C, T> {
     task_goal_set_this_turn: bool,
     pending_retry: Option<(Option<TaskState>, bool)>,
     pending_framed_send: bool,
+    pending_skill_input: Option<(String, String)>,
+    user_shell_ledger: UserShellLedger,
     /// chela#651 P1d-2: notes taken this turn; notes a failed attempt took (taken again).
     plan_notes_taken: Vec<crate::approval::PlanNote>,
     plan_notes_held: Vec<crate::approval::PlanNote>,
@@ -3853,6 +3873,8 @@ where
             task_goal_set_this_turn: false,
             pending_retry: None,
             pending_framed_send: false,
+            pending_skill_input: None,
+            user_shell_ledger: UserShellLedger::default(),
             plan_notes_taken: Vec::new(),
             plan_notes_held: Vec::new(),
             recent_assistant_prefixes: std::collections::VecDeque::new(),
@@ -6749,6 +6771,7 @@ where
             self.tool_executor.display_redactor().as_ref(),
             predicted_only,
         );
+        self.drain_awaited_replies();
         // chela#869 R1: a summariser request that failed mid-stream is still a call.
         self.report_failed_calls(None, true);
         let result = result?;
@@ -7081,17 +7104,34 @@ where
             !text.starts_with("[Ping from ") && !text.starts_with("[Reply from ");
     }
 
+    /// Use the skill's arguments and name for dedup, not the expanded instructions.
+    pub fn set_original_skill_input(&mut self, args: &str, name: &str) {
+        self.pending_skill_input = Some((args.to_owned(), name.to_owned()));
+    }
+
+    pub fn user_shell_ledger(&mut self) -> &mut UserShellLedger {
+        &mut self.user_shell_ledger
+    }
+
+    fn drain_awaited_replies(&mut self) {
+        for body in self.api_client.take_awaited_replies() {
+            self.seed_reply_dedup(&body);
+        }
+    }
+
     pub fn run_turn(&mut self, user_input: impl Into<String>) -> Result<TurnSummary, RuntimeError> {
         self.task_goal_set_this_turn = false;
         let framed_send = std::mem::take(&mut self.pending_framed_send);
         let retry = self.pending_retry.take();
-        // Taken first: a refused or skipped turn must not leave it for the next one.
+        // Taken first: a refused or skipped turn must not leave metadata for the next one.
+        let original_input = self.pending_skill_input.take();
         self.turn_attachment_block = std::mem::take(&mut self.pending_attachment_block);
         // chela#43 P2-b: one mail turn around every exit of the retry loop.
         self.mail.turn_start();
         // chela#43 P6-c: one ledger probe per user turn; compaction refreshes it mid-turn.
         self.refresh_ledger_block();
-        let ended = self.run_turn_retrying(user_input.into(), retry, framed_send);
+        self.drain_awaited_replies();
+        let ended = self.run_turn_retrying(user_input.into(), original_input, retry, framed_send);
         // The block is for this turn's requests only, whatever the ending.
         self.turn_attachment_slot = None;
         self.turn_attachment_block.clear();
@@ -7111,6 +7151,7 @@ where
         let now = Arc::new(Instant::now());
         for (i, seed) in seeds.into_iter().enumerate() {
             if !seeds[..i].contains(&seed) {
+                self.seen_user_inputs.retain(|(hash, _, _)| *hash != seed);
                 self.seen_user_inputs
                     .push_back((seed, Arc::clone(&now), None));
                 if self.seen_user_inputs.len() > INPUT_DEDUP_MAX_ENTRIES {
@@ -7123,12 +7164,13 @@ where
     fn run_turn_retrying(
         &mut self,
         user_input: String,
+        original_input: Option<(String, String)>,
         retry: Option<(Option<TaskState>, bool)>,
         framed_send: bool,
     ) -> Result<TurnSummary, RuntimeError> {
         self.refuse_turn_if_goal_unloaded()?;
         let input_str = user_input;
-        let resending = matches!(&retry, Some((None, _)));
+        let resending = retry.is_some();
         // chela#517 A3: user-input dedup — content-hash + time-window, ONCE
         // per logical input (here, not in run_turn_inner, so the transient
         // retry loop below never mistakes a retry for a duplicate). The
@@ -7140,10 +7182,21 @@ where
         // wake text, and the goal self-check must run for each. Skipping the second wake
         // blocks the goal for no answer and leaves waiting mail undelivered.
         let dedup = self.wake_check.is_none();
+        // Unrouted prompts keep trailing whitespace; routed mail trims it, and a
+        // generated retry prompt is stored without its trailing newline.
+        let (input, skill) = match &original_input {
+            Some((text, name)) => (text.as_str(), Some(name.as_str())),
+            None => (input_str.as_str(), None),
+        };
+        let key_input = if matches!(retry, Some((Some(_), _))) {
+            input.trim_end()
+        } else {
+            input
+        };
         let input_hash = hash_input_with_attachments(
-            &input_str,
+            key_input,
             &self.turn_attachment_block,
-            self.turn_skill.as_deref(),
+            skill.or(self.turn_skill.as_deref()),
         );
         let now = Arc::new(Instant::now());
         if dedup {
@@ -7208,7 +7261,12 @@ where
         // Truncating back to this length at cleanup removes ALL of them
         // regardless of push order (replaces the pop()-based cleanup whose
         // correctness depended on that order).
-        // chela#651 P1d-2: queued notes lead the prompt (a skipped duplicate takes none).
+        // chela#651 P1d-2: queued notes lead the prompt; a skipped duplicate keeps them for the next.
+        let input_str = if self.wake_check.is_some() {
+            self.user_shell_ledger.file_replay_notes(&input_str)
+        } else {
+            self.user_shell_ledger.prompt_with_shared(&input_str)
+        };
         let prompt_notes = self.take_plan_notes();
         let input_str = match crate::plan::render_notes(&prompt_notes) {
             Some(notes) => format!("{notes}\n\n{input_str}"),
@@ -7989,6 +8047,9 @@ where
             let mut announced = HashSet::new();
             let streamed =
                 self.stream_retrying_refused_images(request, &model, iterations, &mut announced);
+            // A bridge may have read replies before the provider failed or was interrupted.
+            // Like direct tool calls, those reads survive the turn's rollback.
+            self.drain_awaited_replies();
             let outcome = match streamed {
                 Ok(outcome) => outcome,
                 // chela#651 P1a-int: an interrupt drops the in-flight provider
@@ -10487,6 +10548,101 @@ mod tests {
     }
 
     #[test]
+    fn queued_prompt_notes_survive_skips_and_refusals_in_order() {
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            SimpleApi,
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec![],
+        );
+        let replay = "[Reply from another agent] handled mail";
+        runtime.run_turn("[Ping from agent] handled mail").unwrap();
+        let ledger = runtime.user_shell_ledger();
+        ledger.external_edit("notes.md");
+        ledger.file_replay(1, false, 1);
+        let shell_run = super::UserShellRun {
+            exit_code: Some(0),
+            output: replay.to_owned(),
+            truncated: false,
+        };
+        for id in ["first shell", "second shell"] {
+            ledger.record(id, id, &shell_run);
+            assert!(ledger.share(id));
+        }
+        runtime.set_framed_prompt(replay);
+        assert_eq!(
+            runtime.run_turn(replay).unwrap().ended,
+            TurnEnd::DuplicateSkipped
+        );
+        runtime.user_shell_ledger().file_replay(1, true, 1);
+        runtime.goal_load_error = Some("unreadable".into());
+        assert!(runtime.run_turn("refused").is_err());
+        runtime.goal_load_error = None;
+        let request = "explain that output";
+        let user_text = |runtime: &ConversationRuntime<SimpleApi, StaticToolExecutor>| {
+            runtime
+                .session()
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == chela_context::MessageRole::User)
+                .unwrap()
+                .plain_text()
+        };
+        runtime.run_turn(request).unwrap();
+        let text = user_text(&runtime);
+        let mut rest = text.as_str();
+        for part in [
+            "notes.md",
+            "undid 1",
+            "redid 1",
+            "first shell",
+            "second shell",
+            request,
+        ] {
+            rest = rest
+                .split_once(part)
+                .unwrap_or_else(|| panic!("missing {part}: {text}"))
+                .1;
+        }
+        runtime.run_turn("later").unwrap();
+        assert_eq!(user_text(&runtime), "later");
+    }
+
+    #[test]
+    fn skill_key_is_taken_even_when_the_turn_is_refused_or_skipped() {
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            SimpleApi,
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec![],
+        );
+        let mail = "[Reply from agent] seen";
+        runtime.set_original_skill_input(mail, "review");
+        runtime
+            .run_turn_with_skill("arguments", "instructions")
+            .unwrap();
+        runtime.goal_load_error = Some("unreadable".into());
+        runtime.set_original_skill_input(mail, "review");
+        assert!(runtime
+            .run_turn_with_skill("refused", "instructions")
+            .is_err());
+        runtime.goal_load_error = None;
+        assert!(runtime.pending_skill_input.is_none());
+        runtime.set_original_skill_input(mail, "review");
+        assert_eq!(
+            runtime
+                .run_turn_with_skill("arguments", "instructions")
+                .unwrap()
+                .ended,
+            TurnEnd::DuplicateSkipped
+        );
+        assert!(runtime.pending_skill_input.is_none());
+    }
+
+    #[test]
     fn long_input_dedup_checks_the_tail() {
         let mut runtime = ConversationRuntime::new(
             Session::new(),
@@ -10591,6 +10747,153 @@ mod tests {
     }
 
     #[test]
+    fn repeated_reply_seed_refreshes_without_evicting_other_mail() {
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            SimpleApi,
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec![],
+        );
+        runtime.run_turn("[Ping from agent] handled").unwrap();
+        let reply = "[Reply from agent] line one\nline two \n";
+        runtime.seed_reply_dedup(reply);
+        let len = runtime.seen_user_inputs.len();
+        let aged = std::time::Instant::now() - std::time::Duration::from_secs(301);
+        runtime.age_input_dedup_for_test(aged);
+        runtime.seed_reply_dedup(reply);
+        assert_eq!(runtime.seen_user_inputs.len(), len);
+        assert_eq!(
+            **runtime
+                .seen_user_inputs
+                .front()
+                .map(|(_, at, _)| at)
+                .unwrap(),
+            aged
+        );
+        assert_eq!(
+            runtime.run_turn(reply).unwrap().ended,
+            TurnEnd::DuplicateSkipped
+        );
+    }
+
+    #[test]
+    fn routed_mail_dedup_ignores_trailing_whitespace_but_typed_text_does_not() {
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            SimpleApi,
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec![],
+        );
+        for (text, end) in [
+            ("[Ping from a] mail \n", TurnEnd::AssistantStopped),
+            ("[Reply from b] mail", TurnEnd::DuplicateSkipped),
+            ("typed \n", TurnEnd::AssistantStopped),
+            ("typed", TurnEnd::AssistantStopped),
+        ] {
+            assert_eq!(runtime.run_turn(text).unwrap().ended, end);
+        }
+    }
+
+    #[test]
+    fn retry_prompt_replayed_as_mail_matches_with_or_without_its_trailing_newline() {
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            SimpleApi,
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec![],
+        );
+        let retry = "[RETRY] Resume previous task (failed: failed). Goal: a. 0 ACs pending:\n";
+        runtime.retry_with(Some(TaskState::new("a")), false);
+        assert_eq!(
+            runtime.run_turn(retry).unwrap().ended,
+            TurnEnd::AssistantStopped
+        );
+        for mail in [
+            format!("[Ping from tester] {retry}"),
+            format!("[Reply from tester] {}", retry.trim_end()),
+        ] {
+            assert_eq!(
+                runtime.run_turn(mail).unwrap().ended,
+                TurnEnd::DuplicateSkipped
+            );
+        }
+    }
+
+    #[test]
+    fn boxed_bridge_replies_seed_dedup_even_on_failure_and_interrupt() {
+        struct Bridge {
+            replies: Vec<String>,
+            reported: Vec<String>,
+            end: TurnEnd,
+            interrupt: crate::interrupt::CancellationToken,
+        }
+        impl ApiClient for Bridge {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.reported = std::mem::take(&mut self.replies);
+                let end = std::mem::replace(&mut self.end, TurnEnd::AssistantStopped);
+                if end == TurnEnd::Interrupted {
+                    self.interrupt.cancel();
+                }
+                if end != TurnEnd::AssistantStopped {
+                    return Err(RuntimeError::new("provider stopped after reading mail"));
+                }
+                SimpleApi.stream(request)
+            }
+
+            fn take_awaited_replies(&mut self) -> Vec<String> {
+                std::mem::take(&mut self.reported)
+            }
+        }
+
+        for (count, end) in [
+            (1, TurnEnd::AssistantStopped),
+            (2, TurnEnd::AssistantStopped),
+            (2, TurnEnd::DoneFailed),
+            (2, TurnEnd::Interrupted),
+        ] {
+            let interrupt = crate::interrupt::CancellationToken::new();
+            let replies: Vec<_> = (0..count)
+                .map(|i| format!("[Reply from agent] body {i}\nsecond line  "))
+                .collect();
+            let client: Box<dyn ApiClient> = Box::new(Bridge {
+                replies: replies.clone(),
+                reported: Vec::new(),
+                end,
+                interrupt: interrupt.clone(),
+            });
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                client,
+                StaticToolExecutor::new(),
+                PermissionPolicy::allow_all(),
+                vec![],
+            );
+            runtime.with_interrupt_token(interrupt.clone());
+            let result = runtime.run_turn("wait");
+            if end == TurnEnd::DoneFailed {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap().ended, end);
+            }
+            interrupt.reset();
+            for body in replies {
+                assert_eq!(
+                    runtime
+                        .run_turn(crate::one_line(&body).trim_end())
+                        .unwrap()
+                        .ended,
+                    TurnEnd::DuplicateSkipped,
+                    "{count} replies, {end:?}"
+                );
+            }
+            assert!(runtime.api_client.take_awaited_replies().is_empty());
+        }
+    }
+
+    #[test]
     fn long_reply_seed_matches_the_full_and_pane_forms() {
         struct TruncatedReply(Option<String>);
         impl SkillPreparer for TruncatedReply {
@@ -10661,7 +10964,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_retry_leaves_task_state_and_budget_untouched() {
+    fn deliberate_retry_restores_state_and_resets_budget() {
         struct Budget(u32);
         impl ApiClient for Budget {
             fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
@@ -10697,16 +11000,25 @@ mod tests {
             runtime.retry_with(Some(saved.clone()), true);
             assert_eq!(
                 runtime.run_turn("resume").unwrap().ended,
-                TurnEnd::DuplicateSkipped
+                TurnEnd::AssistantStopped
             );
             assert_eq!(
                 (runtime.task_state(), runtime.api_client.0),
-                (current.as_ref(), 42)
+                (Some(&saved), 0)
             );
         }
         assert_eq!(runtime.delegation_info(), Some(&delegation));
         runtime.delegation_info = None;
-        assert_eq!(runtime.api_client.0, 42);
+        runtime.api_client.0 = 42;
+        assert_eq!(
+            runtime.run_turn("[Reply from agent] resume").unwrap().ended,
+            TurnEnd::DuplicateSkipped
+        );
+        assert_eq!(
+            (runtime.task_state(), runtime.api_client.0),
+            (Some(&saved), 42)
+        );
+        runtime.task_state = None;
         runtime.run_turn("unrelated").unwrap();
         assert_eq!((runtime.task_state(), runtime.api_client.0), (None, 42));
         runtime.retry_with(None, true);
@@ -16379,6 +16691,45 @@ mod tests {
                 Some("hook timed out".to_string()),
                 "manual".to_string()
             )]
+        );
+    }
+
+    #[test]
+    fn a_reply_read_by_compaction_is_seen_before_the_next_turn() {
+        struct Bridge(Vec<String>);
+        impl ApiClient for Bridge {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                if request.messages[0]
+                    .plain_text()
+                    .starts_with("Summarise this conversation:")
+                {
+                    self.0
+                        .push("[Reply from peer] read during compaction".into());
+                    return Err(RuntimeError::new("summariser failed after reading mail"));
+                }
+                SimpleApi.stream(request)
+            }
+
+            fn take_awaited_replies(&mut self) -> Vec<String> {
+                std::mem::take(&mut self.0)
+            }
+        }
+        let fixture = runtime_over_budget(20, 4_000);
+        let mut runtime = ConversationRuntime::new(
+            fixture.session,
+            Bridge(vec![]),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec![],
+        );
+        runtime.compaction_config = fixture.compaction_config;
+        runtime.compact_manual(None).unwrap();
+        assert_eq!(
+            runtime
+                .run_turn("[Reply from other] read during compaction")
+                .unwrap()
+                .ended,
+            TurnEnd::DuplicateSkipped,
         );
     }
 

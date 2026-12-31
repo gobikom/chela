@@ -1367,6 +1367,35 @@ fn framed_reports_budget_closed_after_wake_turn() {
 }
 
 #[test]
+fn framed_mail_is_deduped_before_the_external_edit_note() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, _| Reply::text("ok"));
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &[]);
+    chat.say("[Ping from agent] already handled");
+    chat.wait_turns(1);
+    let edit = chat.frame(json!({"type": "external_edit", "path": "notes.md"}));
+    assert_eq!(chat.wait_ack(&edit)["status"], "accepted");
+    chat.say("[Reply from another agent] already handled");
+    chat.wait_turns(2);
+    assert_eq!(mock.bodies().len(), 1, "{}", chat.report());
+    let refused = chat.frame(json!({
+        "type": "prompt", "text": "refused", "attachments": ["missing.md"]
+    }));
+    assert_eq!(chat.wait_ack(&refused)["status"], "accepted");
+    chat.wait_event("error", "\"code\":\"attachment_refused\"");
+    assert_eq!(mock.bodies().len(), 1, "{}", chat.report());
+    chat.say("[Reply from another agent] new request");
+    chat.wait_turns(3);
+    let bodies = mock.bodies();
+    assert_eq!(bodies.len(), 2);
+    assert!(last_prompt(&bodies[1]).contains("notes.md"));
+    chat.say("another request");
+    chat.wait_turns(4);
+    assert!(!last_prompt(&mock.bodies()[2]).contains("notes.md"));
+    chat.finish();
+}
+
+#[test]
 fn identical_timer_firings_each_run_and_charge_once() {
     let sandbox = Sandbox::new();
     let timer = || {
@@ -1403,6 +1432,47 @@ fn identical_timer_firings_each_run_and_charge_once() {
         .collect();
     assert_eq!(charges, [json!(1), json!(2)]);
     chat.finish();
+}
+
+#[test]
+fn routed_skill_dedup_ignores_delivery_header_in_both_chats() {
+    for kind in BOTH {
+        let sandbox = Sandbox::new();
+        for name in ["tidy", "review"] {
+            let skill = sandbox.path(&format!("ws/.claude/skills/{name}"));
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::write(
+                skill.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: test skill\n---\nSummarize $ARGUMENTS"),
+            )
+            .unwrap();
+        }
+        let mock = Mock::start(|_, _| Reply::text("ok"));
+        let mut chat = Chat::start(kind, &sandbox, &mock, &[]);
+        for (i, (skill, text, calls)) in [
+            ("tidy", "[Ping from a] same body", 1),
+            ("tidy", "[Reply from b] same body", 1),
+            ("tidy", "[Ping from a] another body", 2),
+            ("review", "[Reply from b] same body", 3),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            match kind {
+                Loop::Plain => chat.say(&format!("/{skill} {text}")),
+                Loop::Framed => {
+                    drop(chat.frame(json!({"type": "prompt", "text": text, "skill": skill})))
+                }
+            }
+            chat.wait_turns(i + 1);
+            let bodies = mock.bodies();
+            assert_eq!(bodies.len(), calls, "{kind:?}: {skill} {text}");
+            if i == 0 {
+                assert!(bodies[0].contains("Summarize [Ping from a] same body"));
+            }
+        }
+        chat.finish();
+    }
 }
 
 #[test]
@@ -2252,8 +2322,8 @@ fn a_compact_reports_its_outcome_and_its_spend() {
     chat.finish();
 }
 
-/// `/retry` runs the failed task as a new turn, in queue order and also after a model switch;
-/// again after it failed again; never before a failure or after a success.
+/// `/retry` runs a saved failed task in queue order, including after a model switch.
+/// With no saved failure, it runs nothing.
 #[test]
 fn a_retry_runs_only_after_a_failed_turn() {
     let sandbox = Sandbox::new();
@@ -2275,21 +2345,20 @@ fn a_retry_runs_only_after_a_failed_turn() {
     }
     chat.say("go on");
     chat.wait_turns(5);
-    // The third is the text of the second, so the kernel skips it.
+    // Distinct retry commands run even when they generate the same prompt.
     let bodies = mock.bodies();
     let sent = bodies
         .iter()
         .filter(|b| last_prompt(b).contains("[RETRY] Resume"));
-    assert_eq!(sent.count(), 2, "{}", chat.report());
+    assert_eq!(sent.count(), 3, "{}", chat.report());
     assert!(last_prompt(&bodies[2]).contains("Goal: parity goal. 1 ACs pending:"));
-    assert!(bodies[2].contains("claude-sonnet-5") && last_prompt(&bodies[4]).contains("go on"));
-    assert!(chat.has(Evidence::Event("turn_end", "duplicate_skipped")));
+    assert!(bodies[2].contains("claude-sonnet-5") && last_prompt(&bodies[5]).contains("go on"));
     chat.finish();
 }
 
-/// What happens before `/retry`, and what it then runs: a goal, the prompt `again`, `nothing`, or
-/// the text of the retry before, which the kernel skips as a `duplicate`. `a|b`: plain, framed.
-/// A step is the goal the prompt sets (`-` for none, or `retry` for a `/retry`) and its end.
+/// What happens before `/retry`, and what it then runs: a goal, the prompt `again`, or `nothing`.
+/// `a|b`: plain, framed. A step is the goal the prompt sets (`-` for none, or `retry` for a
+/// `/retry`) and its end.
 const RETRIES: &[(&str, &str)] = &[
     ("A fails", "A"),
     ("A stops", "A"),
@@ -2311,16 +2380,19 @@ const RETRIES: &[(&str, &str)] = &[
     // A transient error ends nothing.
     ("A finishes, B pauses", "nothing"),
     ("A finishes, B pauses, - fails", "B"),
-    // A retried goal is open again; only a retry that failed runs once more.
+    // Duplicate mail must not replace a retry target or restore an old task state.
     ("A talks, - repeats, - fails", "A"),
-    ("A fails, retry talks, B fails", "duplicate"),
-    ("A fails, retry talks, - fails", "duplicate"),
-    ("A fails, retry talks, B talks, retry repeats, - fails", "B"),
+    ("A fails, retry talks, B fails", "A"),
+    ("A fails, retry talks, - fails", "A"),
+    ("A fails, retry talks, B talks, - replays-b, - fails", "B"),
     (
-        "A fails, retry talks, B finishes, retry repeats, - unrelated",
-        "duplicate",
+        "A fails, retry talks, B finishes, - replays-b, - unrelated",
+        "A",
     ),
     ("A finishes, B fails, retry stops", "B"),
+    ("A fails, retry finishes", "nothing"),
+    ("A fails, retry fails, retry finishes", "nothing"),
+    ("A fails, B fails, retry finishes", "A"),
     // Billing refused a prompt: its goal, else the prompt itself until another one runs.
     ("A unpaid", "A"),
     ("- unpaid", "again"),
@@ -2344,9 +2416,8 @@ const RETRIES: &[(&str, &str)] = &[
 fn a_retry_runs_the_same_in_both_loops() {
     let check = |(steps, want): &(&str, &str)| {
         let (plain, framed) = want.split_once('|').unwrap_or((want, want));
-        for (kind, want) in [(Loop::Plain, plain), (Loop::Framed, framed)] {
-            assert_eq!(retry_after(kind, steps), want, "{steps}, {kind:?}");
-        }
+        let actual = BOTH.map(|kind| retry_after(kind, steps));
+        assert_eq!(actual, [plain, framed], "{steps} (plain, framed)");
     };
     for rows in RETRIES.chunks(6) {
         std::thread::scope(|s| {
@@ -2436,6 +2507,7 @@ fn retry_after(kind: Loop, steps: &str) -> String {
                 "type": "prompt", "text": "x", "attachments": ["none.md"]
             }))),
             (_, "repeats", _) => chat.say("[Reply from agent] prompt 0"),
+            (_, "replays-b", _) => chat.say("[Reply from agent] prompt 2"),
             (_, "unrelated", _) => chat.say("unrelated work"),
             _ => chat.say(&format!("prompt {n}")),
         }
@@ -2456,7 +2528,7 @@ fn retry_after(kind: Loop, steps: &str) -> String {
             }
         }
         chat.wait("its end", |c| ends(c).len() > ended);
-        if what == "retry" && end == "repeats" {
+        if matches!(end, "repeats" | "replays-b") {
             assert_eq!(ends(&chat)[ended]["stop_reason"], "duplicate_skipped");
             assert_eq!(mock.bodies().len(), sent);
         }
@@ -3409,6 +3481,49 @@ fn a_second_failed_run_of_the_same_goal_can_be_retried() {
             "A",
             "{kind:?}"
         );
+    }
+}
+
+#[test]
+fn a_failed_retry_can_be_run_again_but_its_command_id_cannot() {
+    for kind in BOTH {
+        let sandbox = Sandbox::new();
+        let mock = Mock::start(|_, n| match n {
+            0..=4 => Reply::finished_goal(n),
+            _ => Reply::tool("done", &json!({"summary": "unfinished", "success": false})),
+        });
+        let mut chat = Chat::start(kind, &sandbox, &mock, &[]);
+        chat.say("start the task");
+        chat.wait_turns(1);
+        for turn in 2..=3 {
+            send_command(&mut chat, kind, "retry", "");
+            chat.wait_turns(turn);
+        }
+        let bodies = mock.bodies();
+        assert_eq!(bodies.len(), 8, "{kind:?}: {}", chat.report());
+        assert_eq!(last_prompt(&bodies[6]), last_prompt(&bodies[7]));
+        assert_eq!(
+            chat.events()
+                .iter()
+                .filter(|e| e["stop_reason"] == "done_failure")
+                .count(),
+            3
+        );
+        if kind == Loop::Framed {
+            let mut replay = command_frame("retry", "");
+            replay["id"] = json!("f3");
+            replay["epoch"] = json!(0);
+            replay["n"] = json!(4);
+            chat.write_line(&sign_frame(&chat.key, &replay).to_string())
+                .unwrap();
+            chat.wait("duplicate retry command rejected", |c| {
+                c.events()
+                    .iter()
+                    .any(|e| e["input_id"] == "f3" && e["reason"] == "duplicate")
+            });
+            assert_eq!(mock.bodies().len(), 8);
+        }
+        chat.finish();
     }
 }
 

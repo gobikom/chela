@@ -49,8 +49,9 @@ This holds in both plain and framed chat.
 sign-in and credit errors) and had no task of its own. A prompt that was too large is
 not resent unchanged. Framed clients can send file attachments and skills, which
 are kept on a resend. The terminal UI does not send file attachments.
-`/retry` can resume a failed task even if an earlier run of the same task goal was already
-retried. In a framed chat, two separately sent idle steers with the same text each run as a
+`/retry` can resume a failed task again after an unsuccessful retry, even when the generated
+prompt is identical. A new run of the same goal can be retried independently.
+In a framed chat, two separately sent idle steers with the same text each run as a
 prompt (agent mail still uses body deduplication). Delivering the same frame ID again does
 not run it again.
 

@@ -66,7 +66,6 @@ pub(crate) fn run_file_command<C: ApiClient, T: ToolExecutor + SkillPreparer>(
     name: &str,
     args: &str,
     runtime: &mut ConversationRuntime<C, T>,
-    ledger: &mut chela_kernel::UserShellLedger,
     redactor: &chela_context::redactor::SecretRedactor,
     emitter: &chela_transport::StreamEmitter,
     reply_json: bool,
@@ -111,7 +110,9 @@ pub(crate) fn run_file_command<C: ApiClient, T: ToolExecutor + SkillPreparer>(
                 .count();
             if applied != 0 {
                 runtime.mark_reads_stale();
-                ledger.file_replay(report.turn, redo, applied);
+                runtime
+                    .user_shell_ledger()
+                    .file_replay(report.turn, redo, applied);
             }
             let mut text = format!("Turn {}", report.turn);
             for (path, result) in report.files {
@@ -235,11 +236,10 @@ pub(crate) fn error_task_outcome(error: &RuntimeError) -> TaskOutcome {
     }
 }
 
-/// What `/retry` runs in a framed session. That loop keeps the state of an ended task and never
-/// archives it, so the last retryable one is kept here.
+/// Goal snapshots and provider resends for a framed session, which does not archive tasks.
 #[derive(Default)]
 pub(crate) struct Retry {
-    failed: Option<(TaskOutcome, TaskState)>,
+    failed: Vec<(TaskOutcome, TaskState)>,
     prompt: PromptRetry<Payload>,
     /// The last prompt was refused for its skill or an attachment, and never ran.
     refused: bool,
@@ -289,8 +289,9 @@ impl Retry {
             Err(error) => Some(error_task_outcome(error)),
             Ok(summary) => ended_task_outcome(summary.ended, runtime),
         };
-        if retry_goal_succeeded(retried_goal, result, runtime) {
-            self.failed = None;
+        if let Some(goal) = retried_goal.filter(|goal| retry_goal_succeeded(goal, result, runtime))
+        {
+            self.failed.retain(|(_, state)| state.goal != goal);
         }
         let Some(outcome) = outcome else { return };
         // Wakes leave the framed task lifecycle alone unless they end a retryable typed task.
@@ -300,8 +301,10 @@ impl Retry {
         let task = runtime
             .end_task()
             .filter(|_| !runtime.task_created_by_wake());
-        let ended = [(outcome, task.as_ref())];
-        self.failed = last_retryable(ended.into_iter()).or(self.failed.take());
+        if let Some(task) = task.filter(|_| crate::is_retryable_outcome(outcome)) {
+            self.failed.retain(|(_, state)| state.goal != task.goal);
+            self.failed.push((outcome, task));
+        }
     }
 
     pub(crate) fn refuse_prompt(&mut self) {
@@ -317,7 +320,7 @@ impl Retry {
         if let Some(payload) = &self.prompt.resend {
             return Ok((payload.clone(), None));
         }
-        let (outcome, state) = self.failed.clone().ok_or_else(|| {
+        let (outcome, state) = self.failed.last().cloned().ok_or_else(|| {
             nothing_to_retry(self.last_failure_was_wake, self.prompt.context_overflow)
         })?;
         let text = resume_prompt(outcome, &state).into();
@@ -370,13 +373,13 @@ fn resend_failed_prompt<C: ApiClient, T: ToolExecutor + SkillPreparer>(
 }
 
 pub(crate) fn retry_goal_succeeded<C: ApiClient, T: ToolExecutor + SkillPreparer>(
-    goal: Option<&str>,
+    goal: &str,
     result: &Result<TurnSummary, RuntimeError>,
     runtime: &ConversationRuntime<C, T>,
 ) -> bool {
-    runtime.task_goal_set_this_turn()
-        && matches!(result, Ok(turn) if matches!(turn.ended, TurnEnd::AssistantStopped | TurnEnd::Done))
-        && goal.is_some_and(|goal| runtime.task_state().is_some_and(|state| state.goal == goal))
+    matches!(result, Ok(turn) if turn.ended == TurnEnd::Done
+        || (turn.ended == TurnEnd::AssistantStopped && runtime.task_goal_set_this_turn()))
+        && runtime.task_state().is_some_and(|state| state.goal == goal)
 }
 
 fn retry_needs_smaller_context(error: &RuntimeError) -> bool {
@@ -503,14 +506,16 @@ mod tests {
             chela_kernel::PermissionPolicy::allow_all(),
             vec!["system".into()],
         );
-        let mut ledger = chela_kernel::UserShellLedger::default();
         let emitter = chela_transport::StreamEmitter::new(Box::new(std::io::sink()), "test");
         let r = chela_context::redactor::SecretRedactor::new(&Default::default());
         let patch = chela_tools::turn_files::diff(None, &[], &r).unwrap();
         assert_eq!(patch.0, "ok");
         assert!(patch.1.contains("+text\n"));
-        run_file_command("diff", "", &mut runtime, &mut ledger, &r, &emitter, true);
-        assert_eq!(ledger.prompt_with_shared("next"), "next");
+        run_file_command("diff", "", &mut runtime, &r, &emitter, true);
+        assert_eq!(
+            runtime.user_shell_ledger().prompt_with_shared("next"),
+            "next"
+        );
         assert_eq!(chela_tools::turn_files::diff(None, &[], &r).unwrap(), patch);
     }
 
@@ -586,7 +591,7 @@ mod tests {
                 None
             );
             let mut retry = Retry {
-                failed: Some((TaskOutcome::Failed, TaskState::new("previous"))),
+                failed: vec![(TaskOutcome::Failed, TaskState::new("previous"))],
                 prompt: PromptRetry {
                     resend: Some(Payload::new()),
                     context_overflow: false,
@@ -630,7 +635,7 @@ mod tests {
             assert!(!retry.refused);
             assert!(!runtime.task_state().unwrap().ended);
             assert!(retry.prompt.resend.is_none());
-            assert_eq!(retry.failed.take().unwrap().1.goal, "previous");
+            assert_eq!(retry.failed.pop().unwrap().1.goal, "previous");
 
             runtime.end_task();
             let mut payload = serde_json::from_value(serde_json::json!({
