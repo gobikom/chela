@@ -3460,6 +3460,8 @@ impl TaskOutcome {
     }
 }
 
+type SteerAppliedSink = Box<dyn Fn(&[usize]) + Send + Sync>;
+
 pub struct ConversationRuntime<C, T> {
     session: Session,
     api_client: C,
@@ -3640,15 +3642,11 @@ pub struct ConversationRuntime<C, T> {
     /// REPL, one-shot, pool — which is the byte-for-byte-unchanged guarantee.
     interrupt_token: Option<crate::interrupt::CancellationToken>,
     input_ending: Option<Box<dyn Fn() -> bool + Send + Sync>>,
-    /// chela#839: the mid-turn steering mailbox (plain `--interactive` only;
-    /// the REPL opens/closes it around each turn). `None` (the default)
-    /// keeps today's behaviour byte-for-byte for one-shot, framed, pool and
-    /// tests — no steering surface at all.
+    /// The mid-turn steering mailbox, opened and closed by the caller around each turn.
     steering: Option<std::sync::Arc<crate::steering::SteeringInbox>>,
-    /// chela#839 (review R1): raw steers drained into this attempt's session,
-    /// so the retry loop's rollback can re-offer them — the rollback truncates
-    /// the injected message too.
-    steers_taken_this_turn: Vec<String>,
+    /// Raw steers drained into this attempt's session, so rollback can re-offer them.
+    steers_taken_this_turn: Vec<crate::steering::Steer>,
+    steer_applied: Option<SteerAppliedSink>,
     /// chela#43 P2-b: mail pulled into this session and not yet acked (`inbound`).
     mail: inbound::Inbound,
 }
@@ -3885,6 +3883,7 @@ where
             input_ending: None,
             steering: None,
             steers_taken_this_turn: Vec::new(),
+            steer_applied: None,
             mail: inbound::Inbound::default(),
         }
     }
@@ -4279,6 +4278,11 @@ where
     ) -> &mut Self {
         self.steering = Some(inbox);
         self
+    }
+
+    /// Observe framed steers at the outgoing request boundary.
+    pub fn set_steer_applied(&mut self, report: impl Fn(&[usize]) + Send + Sync + 'static) {
+        self.steer_applied = Some(Box::new(report));
     }
 
     /// chela#651 P1a-int: THE precedence rule for an interrupt observed on a
@@ -7264,8 +7268,9 @@ where
                         // Err arm is a cannot-happen guard (the inbox stays
                         // open across run_turn) — warn instead of vanishing.
                         if let Some(inbox) = &self.steering {
-                            for text in self.steers_taken_this_turn.drain(..) {
-                                if let Err(text) = inbox.offer(text) {
+                            for item in self.steers_taken_this_turn.drain(..) {
+                                if let Err(item) = inbox.offer_item(item) {
+                                    let text = item.text;
                                     let _ = writeln!(
                                         std::io::stderr(),
                                         "[chela] steering dropped: inbox closed during rollback ({text:?})"
@@ -7314,8 +7319,9 @@ where
                     // R2: Err cannot happen (inbox open across run_turn) —
                     // warn instead of vanishing.
                     if let Some(inbox) = &self.steering {
-                        for text in self.steers_taken_this_turn.drain(..) {
-                            if let Err(text) = inbox.offer(text) {
+                        for item in self.steers_taken_this_turn.drain(..) {
+                            if let Err(item) = inbox.offer_item(item) {
+                                let text = item.text;
                                 let _ = writeln!(
                                     std::io::stderr(),
                                     "[chela] steering dropped: inbox closed during rollback ({text:?})"
@@ -7885,12 +7891,13 @@ where
             // and every batch boundary, as ONE user message — after the
             // interrupt check, so STOP in the same step wins and the inbox
             // keeps the item for the REPL's post-turn close.
+            let steer_start = self.steers_taken_this_turn.len();
             if let Some(inbox) = &self.steering {
                 let items = inbox.take();
-                self.steers_taken_this_turn.extend(items.iter().cloned());
                 if let Some(text) = crate::steering::render(&items) {
                     self.session.push(ConversationMessage::injected_text(text));
                 }
+                self.steers_taken_this_turn.extend(items);
             }
             iterations += 1;
             // chela#350: SAFETY BACKSTOP only — the operational terminators
@@ -7943,6 +7950,15 @@ where
             // A background child may finish while we build the request; check at send time.
             if let Some(stop) = self.tool_executor.take_credit_stop() {
                 return Err(stop);
+            }
+            if let Some(report) = &self.steer_applied {
+                let slots: Vec<_> = self.steers_taken_this_turn[steer_start..]
+                    .iter()
+                    .filter_map(|item| item.slot)
+                    .collect();
+                if !slots.is_empty() {
+                    report(&slots);
+                }
             }
             let mut announced = HashSet::new();
             let streamed =

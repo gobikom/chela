@@ -732,6 +732,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     may carry in this session. Without the channel, `--allow-chat-commands` lists only
     `compact` and `goal`. `steer: true` is present when the framed session accepts signed
     steers (with `--approval-channel` or `--allow-chat-commands`), and omitted otherwise.
+    `steer_outcomes: true` accompanies it and advertises reply-only steering and receipts.
     `bash_override: true` (omitted when false) says a policy override, the
     committed file or `CHELA_POLICY_OVERRIDE`, names the rule that turns commands off when
     credentials are available and no sandbox is active (without credentials there is no such
@@ -767,8 +768,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     `--approval-channel` and `CHELA_INPUT_EVENTS=1`, framed sessions also advertise
     `process_start.input_events: true` and report queued work as described below.
     Framed steer receipts do not need the environment flag.
-    A steer applied mid-turn gets `input_received` and never `input_taken`; that is not a
-    leak. These events are written under the stdin reader's lock, so a client must keep draining
+    A steer applied mid-turn never gets `input_taken`; a framed one gets `steer_applied`.
+    These events are written under the stdin reader's lock, so a client must keep draining
     stdout: one that stops reading also stops chela reading stdin, a typed `STOP` included
     (SIGINT still works). chela-tui turns them on for its child and reads stdout on its own
     thread (`crates/chela-tui/src/queue.rs`). Queued work is echoed once, when taken;
@@ -1032,7 +1033,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     frame without `mac`). Session events:
     `input_ack {input_id, status: accepted|rejected, reason?}` for every authenticated
     frame, with `reason` one of `malformed`, `replay`, `duplicate`, `stale_attach`,
-    `queue_full`, `not_delivered`, `no_turn_running`, `unsupported_in_this_phase`,
+    `queue_full`, `not_delivered`, `steer_unavailable`, `no_turn_running`, `unsupported_in_this_phase`,
     `no_human_channel` (P1b: `user_shell`, `plan_decision` and `approval_answer`, and with P1c
     `read_file`, `share` and `external_edit`, `command` and `steer` (chela#609), carry the user's
     authority and are refused without `--approval-channel`, except for the limited
@@ -1337,13 +1338,14 @@ resume(session_id) -> session                           # reattach from SQLite s
     **steer** (chela#609, `--approval-channel` or `--allow-chat-commands`, refused
     `no_human_channel` otherwise): `process_start.steer: true` advertises support.
     The reader decides and acks under the same lock that ends the turn. A running turn reads the
-    text at its next step; otherwise (idle, `compact`, or past 64 steers in one turn) it is queued
-    as a prompt, or refused `queue_full` if the work queue is full. An accepted steer always
+    text at its next step. With `only_this_reply` absent or `false`, if the steer cannot enter
+    the turn (idle, `compact`, or past 64 steers in one turn), it queues as a prompt or is
+    refused `queue_full` if the work queue is full. An accepted steer always
     gets its existing `input_received` (`steer` or `steer_as_prompt`), numbered by the frame's `n`.
     A steer queued as a prompt also gets a take with `source: user` when work receipts are enabled.
-    Leftovers run in arrival order as one prompt before queued work, emitting `input_taken` with
-    `source: steer` and the first frame's `n`. After a transient failure this only happens with
-    `max_retries` 0: by default, exhausting the retries is a hard error.
+    For legacy steers, leftovers run in arrival order as one prompt before queued work, emitting
+    `input_taken` with `source: steer` and the first frame's `n`. After a transient failure this
+    only happens with `max_retries` 0: by default, exhausting the retries is a hard error.
     A stop, session end, hard error, or exhausted context drops the leftovers;
     a duplicate check can skip the merged prompt. In either case every dropped id gets a second
     `input_ack`, `rejected` with `not_delivered`. A hard error takes the whole turn out of the
@@ -1351,6 +1353,19 @@ resume(session_id) -> session                           # reattach from SQLite s
     them, and sending one again may do it twice. Missing, non-string, or blank `text`, and any
     `skill`, `attachments`, or `steer_ids` key are `malformed`. A steer never answers an approval
     or runs as a slash command.
+
+    With `process_start.steer_outcomes: true`, `steer` takes an optional boolean
+    `only_this_reply`, covered by the MAC like every field. `false` means the same as leaving
+    it out; a non-boolean value is `malformed`. A reply-only steer is rejected with `steer_unavailable`
+    if no turn can take it (including a closed or full inbox), never queued as a prompt.
+    Before sending a request that first includes framed steers, the session emits
+    `steer_applied {input_seqs:[…]}`, in message order, using the same `n` values as
+    `input_received.input_seq`. This requires no input-events opt-in. Rollback can
+    re-offer a steer without repeating the receipt; legacy steers can still fall back
+    or get `not_delivered` after rollback. An accepted reply-only steer gets either
+    that receipt or one rejected `input_ack` with `not_delivered` at the end of the turn,
+    before any next queued input starts. It never gets both; process death can prevent
+    either from being written.
     **`--allow-set-model`** (framed interactive input only, else a usage error): accepts
     `set_model` without the approval channel and only adds permission for that frame. It
     changes no policy, sandbox or approval tier and is not passed to sub-agents. The frame MAC

@@ -251,6 +251,9 @@ pub struct StartFacts {
     /// Whether the framed session accepts signed `steer` frames. Omitted when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub steer: bool,
+    /// Whether signed `steer` frames support `only_this_reply` and application receipts.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub steer_outcomes: bool,
 }
 
 /// An instruction layer's load summary, without file paths or contents.
@@ -504,6 +507,14 @@ pub enum Event {
         source: InputSource,
         kind: InputKind,
         waiting: usize,
+    },
+    /// Framed steers first included in an outgoing request, in message order. Numbers are
+    /// `input_received.input_seq` values. A rolled-back retry can include the same steers
+    /// again without another event. A steer with `only_this_reply: true` never gets
+    /// `not_delivered` after this event; a legacy steer can still fall back to a prompt
+    /// or get `not_delivered` after rollback.
+    SteerApplied {
+        input_seqs: Vec<u64>,
     },
     /// chela#651 P1b: a tool call needs the human's approval (`--approval-channel`
     /// only). Answer with an `approval_answer` frame echoing `id` as `request_id`
@@ -1084,6 +1095,7 @@ impl Event {
             Self::InputAck { .. } => "input_ack",
             Self::InputReceived { .. } => "input_received",
             Self::InputTaken { .. } => "input_taken",
+            Self::SteerApplied { .. } => "steer_applied",
             Self::InterruptPending { .. } => "interrupt_pending",
             Self::AttachChanged { .. } => "attach_changed",
             Self::InputRejected { .. } => "input_rejected",
@@ -5225,6 +5237,7 @@ mod subagent_event_tests {
             bash: Some("unconfined"),
             commands: vec!["status", "bg"],
             steer: true,
+            steer_outcomes: true,
         };
         let after = json_of(&start);
         assert_eq!(
@@ -5244,6 +5257,8 @@ mod subagent_event_tests {
         assert_eq!(after["bash"], "unconfined");
         assert_eq!(after["commands"], serde_json::json!(["status", "bg"]));
         assert_eq!(after["steer"], true);
+        assert_eq!(after["steer_outcomes"], true);
+        assert!(before.get("steer_outcomes").is_none());
         // chela#465: the preset bash runs under, and whether chela chose it for a chat.
         assert_eq!(after["sandbox"], "workspace-write");
         assert_eq!(after["sandbox_default"], true);
@@ -5308,6 +5323,18 @@ mod subagent_event_tests {
                 {"kind": "folder", "loaded": true, "file_count": 2}
             ])
         );
+    }
+
+    #[test]
+    fn steer_applied_serializes_with_input_sequences_only() {
+        let applied = Event::SteerApplied {
+            input_seqs: vec![3, 5],
+        };
+        assert_eq!(
+            serde_json::to_string(&applied).unwrap(),
+            r#"{"type":"steer_applied","input_seqs":[3,5]}"#
+        );
+        assert_eq!(applied.type_name(), "steer_applied");
     }
 
     /// chela#1013 AC-A6: each input event serializes with its snake_case names and no
