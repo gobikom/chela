@@ -28,8 +28,8 @@ use chela_transport::session_spool::input::{
 };
 use chela_transport::session_spool::plans::{self, Cause, Plans, Resolution};
 use chela_transport::session_spool::reader::{
-    not_delivered, spawn_reader, Demux, InputSource, InterruptSink, ReaderContext, ReaderEventSink,
-    ReaderMessage, SteerInbox, COMMAND_NAMES,
+    human_frame_permitted, not_delivered, spawn_reader, Demux, InputSource, InterruptSink,
+    ReaderContext, ReaderEventSink, ReaderMessage, SteerInbox, CHAT_COMMAND_NAMES, COMMAND_NAMES,
 };
 use chela_transport::session_spool::session::{
     create_private_file, open_session_file, pid_alive, validate_private_session_dir,
@@ -934,6 +934,7 @@ fn run_framed_loop(
         std::env::var("CHELA_TERMINAL_CHAT").as_deref().ok(),
     );
     let allow_set_model = options.allow_set_model;
+    let allow_chat_commands = options.allow_chat_commands;
     let orchestrate_restricted = crate::orchestrate_restricted(&options);
     let emitter = match &session_dir {
         None => StreamEmitter::stdout(&agent_id),
@@ -1024,7 +1025,11 @@ fn run_framed_loop(
                 _ => true,
             })
             .collect();
+    } else if allow_chat_commands {
+        bundle.start_facts.commands = CHAT_COMMAND_NAMES.to_vec();
     }
+    bundle.start_facts.steer =
+        human_frame_permitted(human_channel, allow_chat_commands, FrameKind::Steer, None);
     // Emitted through the BUNDLE's emitter — the one the runtime observer
     // holds — so a spool whose first line is this process_start proves the
     // kernel's turn events share the session spool (ci/test-session-dir.sh).
@@ -1154,6 +1159,7 @@ fn run_framed_loop(
                 .map(|u| -> Box<dyn Fn() + Send> { Box::new(move || u.on_line(false)) }),
             input_events,
             allow_set_model,
+            allow_chat_commands,
             approvals: approvals.clone(),
             plans: plans.clone(),
         },
