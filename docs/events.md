@@ -108,8 +108,8 @@ no `bg_state`.
 Anything of another shape, an unknown source, an id that is not 8 lowercase hex digits, a time
 that is not a plain u64, or a target over 80 bytes is refused `malformed` and stops nothing.
 `outcome` is `stopping` (the request was taken, or an earlier user stop already was),
-`already_finished` (the program ended, its end is being handled for another reason, or it is
-finished), `not_found` (no such id, or the start time does not match a live monitor), or
+`already_finished` (the program ended, its time limit has passed, its end is being handled for
+another reason, or it is finished; `bg` can still list it for a moment), `not_found` (no such id, or the start time does not match a live monitor), or
 `unavailable` (the supervisor is closed, or the stop panicked). `stopping` means only that the
 request was taken: a client reads `bg` again to see the monitor gone. A program that ignores
 SIGTERM is killed after the grace time. A user stop's finished result keeps its output for

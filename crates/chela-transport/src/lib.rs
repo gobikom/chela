@@ -185,7 +185,8 @@ pub struct BgStateItem {
 pub enum BgStopOutcome {
     /// The stop request was taken, or this monitor was already being stopped by one.
     Stopping,
-    /// The program ended, its end is being handled for another reason, or it is finished.
+    /// The program ended, its time limit has passed, its end is being handled for another
+    /// reason, or it is finished.
     AlreadyFinished,
     /// No such id, or the start time does not match a live monitor.
     NotFound,
