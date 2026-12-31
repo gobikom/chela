@@ -240,8 +240,9 @@ pub(crate) fn error_task_outcome(error: &RuntimeError) -> TaskOutcome {
 #[derive(Default)]
 pub(crate) struct Retry {
     failed: Option<(TaskOutcome, TaskState)>,
-    /// A prompt billing refused without task state: keep its original wire type and text for dedup.
+    /// A failed prompt without its own task: keep the original wire type, skill and attachments.
     resend: Option<Payload>,
+    context_overflow: bool,
     /// The last prompt was refused for its skill or an attachment, and never ran.
     pub(crate) refused: bool,
     last_failure_was_wake: bool,
@@ -270,6 +271,7 @@ impl Retry {
         payload: Option<&Payload>,
         result: &Result<TurnSummary, RuntimeError>,
         runtime: &mut ConversationRuntime<C, T>,
+        retried_goal: Option<&str>,
     ) {
         let wake = payload.is_none();
         if !wake {
@@ -280,12 +282,26 @@ impl Retry {
         }
         record_failure_origin(&mut self.last_failure_was_wake, wake, result, runtime);
         let outcome = match result {
-            Err(error) if error.is_transient() => return,
+            Err(error) if error.is_transient() => None,
             Err(error) => Some(error_task_outcome(error)),
             Ok(summary) => ended_task_outcome(summary.ended, runtime),
         };
-        if !wake {
+        if !wake && !matches!(result, Err(error) if error.is_transient()) {
             self.resend = None;
+        }
+        if !wake {
+            self.context_overflow =
+                matches!(result, Err(error) if retry_needs_smaller_context(error));
+        }
+        if retry_goal_succeeded(retried_goal, result, runtime) {
+            self.failed = None;
+        }
+        if let (Some(payload), Err(error)) = (payload, result) {
+            if resend_failed_prompt(error, runtime) {
+                let mut prompt = payload.clone();
+                prompt.remove("steer_ids");
+                self.resend = Some(prompt);
+            }
         }
         let Some(outcome) = outcome else { return };
         // Wakes leave the framed task lifecycle alone unless they end a retryable typed task.
@@ -295,13 +311,6 @@ impl Retry {
         let task = runtime
             .end_task()
             .filter(|_| !runtime.task_created_by_wake());
-        if let Some(payload) = payload
-            .filter(|_| task.is_none() && matches!(result, Err(e) if e.is_credits_exhausted()))
-        {
-            let mut prompt = payload.clone();
-            prompt.remove("steer_ids");
-            self.resend = Some(prompt);
-        }
         let ended = [(outcome, task.as_ref())];
         self.failed = last_retryable(ended.into_iter()).or(self.failed.take());
     }
@@ -317,7 +326,7 @@ impl Retry {
         let (outcome, state) = self
             .failed
             .clone()
-            .ok_or_else(|| nothing_to_retry(self.last_failure_was_wake))?;
+            .ok_or_else(|| nothing_to_retry(self.last_failure_was_wake, self.context_overflow))?;
         let text = resume_prompt(outcome, &state).into();
         Ok((
             Payload::from_iter([("text".to_string(), text)]),
@@ -326,9 +335,43 @@ impl Retry {
     }
 }
 
-pub(crate) fn nothing_to_retry(wake: bool) -> &'static str {
+pub(crate) fn resend_failed_prompt<C: ApiClient, T: ToolExecutor + SkillPreparer>(
+    error: &RuntimeError,
+    runtime: &ConversationRuntime<C, T>,
+) -> bool {
+    (runtime.task_created_by_wake() || runtime.task_state().is_none_or(|state| state.ended))
+        && !retry_needs_smaller_context(error)
+        && (error.is_transient()
+            || error.is_rate_limited()
+            || error.is_provider_budget_exhausted()
+            || matches!(
+                error.kind(),
+                "provider_response"
+                    | "retries_exhausted"
+                    | "rate_limit_retries_exhausted"
+                    | "credits_exhausted"
+            ))
+}
+
+pub(crate) fn retry_goal_succeeded<C: ApiClient, T: ToolExecutor + SkillPreparer>(
+    goal: Option<&str>,
+    result: &Result<TurnSummary, RuntimeError>,
+    runtime: &ConversationRuntime<C, T>,
+) -> bool {
+    runtime.task_goal_set_this_turn()
+        && matches!(result, Ok(turn) if matches!(turn.ended, TurnEnd::AssistantStopped | TurnEnd::Done))
+        && goal.is_some_and(|goal| runtime.task_state().is_some_and(|state| state.goal == goal))
+}
+
+pub(crate) fn retry_needs_smaller_context(error: &RuntimeError) -> bool {
+    error.is_context_overflow() || error.is_context_exhausted_after_compaction()
+}
+
+pub(crate) fn nothing_to_retry(wake: bool, context_overflow: bool) -> &'static str {
     if wake {
         "The last failed turn was a wake, which cannot be retried."
+    } else if context_overflow {
+        "The failed prompt was too large to resend unchanged. Start a new session or switch to a larger-context model."
     } else {
         "no retryable failed task found — nothing to retry"
     }
@@ -529,6 +572,7 @@ mod tests {
             let mut retry = Retry {
                 failed: Some((TaskOutcome::Failed, TaskState::new("previous"))),
                 resend: Some(Payload::new()),
+                context_overflow: false,
                 refused: true,
                 last_failure_was_wake: false,
             };
@@ -564,7 +608,7 @@ mod tests {
                     assert_eq!(origin, if failed { wake } else { !wake });
                 }
             }
-            retry.turn_ended(Some(&Payload::new()), &skipped, &mut runtime);
+            retry.turn_ended(Some(&Payload::new()), &skipped, &mut runtime, None);
             assert!(!retry.refused);
             assert!(!runtime.task_state().unwrap().ended);
             assert!(retry.resend.is_some());
@@ -579,6 +623,7 @@ mod tests {
                 Some(&payload),
                 &Err(RuntimeError::credits_exhausted("p", "m")),
                 &mut runtime,
+                None,
             );
             payload.remove("steer_ids");
             assert_eq!(retry.prompt().unwrap().0, payload);

@@ -1571,10 +1571,11 @@ fn run_framed_loop(
                 ));
                 let goal = goal_check.then(|| TurnGoal::begin(runtime, &bundle.start_cwd, false));
                 demux.open_steering();
+                let retried_goal = retry_state.as_ref().map(|state| state.goal.clone());
                 if retry {
                     runtime.retry_with(retry_state, true);
                 }
-                // The reader fenced the ID. A billing resend keeps its original wire type.
+                // The reader fenced the ID.
                 if field("type") == "steer"
                     || (!terminal_chat && field("type") == "prompt" && frame.id().is_some())
                 {
@@ -1594,7 +1595,12 @@ fn run_framed_loop(
                 if terminal_chat {
                     auth_unresolved = unresolved_auth_after_turn(auth_unresolved, &result);
                 }
-                last_failed.turn_ended(Some(&frame.payload), &result, runtime);
+                last_failed.turn_ended(
+                    Some(&frame.payload),
+                    &result,
+                    runtime,
+                    retried_goal.as_deref(),
+                );
                 tasks_completed += finish_turn(&emitter, &result, usage_ledger.end_turn());
                 report_budget_close(proactive.as_ref(), &emitter);
                 if let Some(end) = terminal_condition(&emitter, signals, &session_dir, last_work) {
@@ -1640,7 +1646,7 @@ fn run_framed_loop(
                     last_work,
                 ) {
                     last_work = Instant::now();
-                    last_failed.turn_ended(None, &result, runtime);
+                    last_failed.turn_ended(None, &result, runtime, None);
                     if terminal_chat {
                         auth_unresolved = unresolved_auth_after_turn(auth_unresolved, &result);
                     }

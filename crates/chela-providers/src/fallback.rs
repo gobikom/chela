@@ -1000,10 +1000,13 @@ impl FallbackApiClient {
             // surface it at once instead of retrying the SAME model).
             if error.is_rate_limited() {
                 if rate_limit_retries >= self.rate_limit_max_retries {
+                    let detail = one_line(&apply_redact(&redact, error.to_string()));
+                    let (detail, _) = chela_context::truncate_at_char_boundary(&detail, 300);
                     return Err(RuntimeError::rate_limit_retries_exhausted(
                         provider_name_for_model(&name),
                         &name,
                         rate_limit_retries + 1,
+                        detail,
                     ));
                 }
                 rate_limit_retries += 1;
@@ -1389,7 +1392,10 @@ fn classify(error: &RuntimeError) -> Class {
         return Class::NonRetryable;
     }
     // Auth gets its own backoff in `try_active`, before classify is consulted.
-    if error.is_auth_failure() || error.is_credits_exhausted() {
+    if error.is_auth_failure()
+        || error.is_credits_exhausted()
+        || error.is_rate_limit_retries_exhausted()
+    {
         return Class::NonRetryable;
     }
     // chela#472: context_length_exceeded is a REQUEST error (conversation too
@@ -2857,12 +2863,17 @@ mod tests {
     /// retries it again — see conversation.rs's B11 test).
     #[test]
     fn rate_limit_retries_exhausted_returns_terminal_error() {
-        let primary = ScriptedClient::new("glm-5.3", vec![Err(rate_limited_err("429", None))]);
+        let primary = ScriptedClient::new(
+            "glm-5.3",
+            vec![Err(rate_limited_err("429 try later", None))],
+        );
         let mut fb = wrapper(vec![primary.clone()], vec![1], RecordingSleeper::default())
             .with_jitter(Box::new(FixedJitter(1.0)))
             .with_rate_limit_config(2, 1, 2, 10);
         let error = fb.stream(request()).expect_err("budget must exhaust");
         assert!(error.is_rate_limit_retries_exhausted());
+        assert!(error.to_string().contains("429 try later"), "{error}");
+        assert!(!is_retryable_error(&error), "{error}");
         assert!(
             !error.is_rate_limited(),
             "exhaustion is terminal, not retryable"

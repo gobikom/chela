@@ -1,0 +1,8 @@
+# Refs chela#715: /retry after a provider error; keep a goal a failed bridge request accepted.
+# Production LOC from scripts/loc-count.py against origin/main: chela 32721 to 32780,
+# chela-kernel 23813 to 23827, chela-tools 30276 to 30281, chela-providers 13731 to 13737.
+[budgets]
+chela = 59
+chela-kernel = 14
+chela-tools = 5
+chela-providers = 6
