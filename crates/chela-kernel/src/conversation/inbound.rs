@@ -267,8 +267,12 @@ impl Inbound {
 
     /// A rollback truncated this turn's messages: their entries go (the retry pulls the rows
     /// again) and each is charged once. Older entries are never charged here (B39).
-    pub(crate) fn rollback(&mut self, session: &Session, mut store: Option<&mut SessionStore>) {
-        let present = |e: &MailEntry| session.messages.iter().any(|m| m.id == e.message_id);
+    pub(crate) fn rollback(
+        &mut self,
+        messages: &[ConversationMessage],
+        mut store: Option<&mut SessionStore>,
+    ) {
+        let present = |e: &MailEntry| messages.iter().any(|m| m.id == e.message_id);
         let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unacked)
             .into_iter()
             .partition(present);
@@ -874,6 +878,21 @@ mod tests {
             assert_eq!(h.delivered(m), h.carrying(m).first().copied());
             assert_eq!(h.status().acks_total, 1);
         }
+    }
+
+    #[test]
+    fn ordinary_busy_save_then_archive_delivers_mail_once() {
+        let mut h = h();
+        let m = h.put("hello");
+        h.sql(FAIL_SAVES);
+        let summary = h.turn(vec![Step::Text]).unwrap();
+        assert_eq!(summary.ended, crate::TurnEnd::AssistantStopped);
+        assert!(h.degraded());
+        assert_eq!(h.row(m).state, MailState::Pending);
+        h.sql(SAVES_OK);
+        h.rt.archive_completed_task(TaskOutcome::Done);
+        assert_eq!(h.delivered(m), h.carrying(m).first().copied());
+        assert_eq!(h.status().acks_total, 1);
     }
 
     /// B26 + B36: after a reset (message ids restart) the row is eligible, re-injected and

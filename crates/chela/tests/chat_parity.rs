@@ -2397,7 +2397,7 @@ fn provider_failures_without_a_goal_can_be_retried() {
                 if !fail.load(Ordering::SeqCst) {
                     Reply::text("ok")
                 } else if status == "200 OK" {
-                    Reply { status, body: "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"broken stream\"}}\n\n".to_string() }
+                    Reply { status, body: "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"broken stream\"}}\n\n".to_string(), hold_tail: None }
                 } else {
                     Reply::failed(status, "mock provider failure")
                 }
@@ -2465,6 +2465,7 @@ fn newest_oversized_prompt_discards_an_older_resend() {
                     Reply {
                         status: older.status,
                         body: older.body.clone(),
+                        hold_tail: None,
                     }
                 }
             });
