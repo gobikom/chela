@@ -4763,10 +4763,16 @@ fn orchestrate_sandbox_that_cannot_start_refuses_the_batch() {
         "",
         "no level, no record"
     );
-    fs::write(&lock, "read-on").unwrap();
-    let ((code, _, err), sent) = run(&[]);
-    assert_eq!((code, sent), (1, 0), "{err}");
-    assert!(err.contains("sandbox record is not readable"), "{err}");
+    // A cut one counts as the strongest level it could have been.
+    for (record, reason) in [
+        ("read-on", "the read-only sandbox cannot start"),
+        ("read-only\nrubbish", "sandbox record is not readable"),
+    ] {
+        fs::write(&lock, record).unwrap();
+        let ((code, _, err), sent) = run(&[]);
+        assert_eq!((code, sent), (1, 0), "{record}: {err}");
+        assert!(err.contains(reason), "{record}: {err}");
+    }
 }
 
 #[test]

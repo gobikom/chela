@@ -38,13 +38,9 @@ const POLL: Duration = Duration::from_millis(250);
 /// (chela#43 P6-d fix round 2).
 const WATCH_BUSY_RETRY: Duration = Duration::from_secs(1);
 
-/// The session's proactive state, present only with `--proactive` and no
-/// STOP file at start.
+/// The session's proactive state, absent when a soft STOP was present at startup.
 pub(crate) struct Proactive {
     pub(crate) hub: Arc<WakeHub>,
-    pub(crate) background: Option<Arc<Background>>,
-    pub(crate) home: PathBuf,
-    pub(crate) session: Option<String>,
     /// One `Wake` nudge outstanding at a time.
     pub(crate) nudged: Arc<AtomicBool>,
     /// chela#999 PR-2: the session budget (wakes, starts, cost).
@@ -52,8 +48,8 @@ pub(crate) struct Proactive {
     pub(crate) budget: Option<Arc<ProactiveBudget>>,
     /// chela#999 PR-4: the goal gate holds wakes; the wake thread sends no nudge (G19).
     pub(crate) goal_held: Arc<AtomicBool>,
-    /// chela#1041: the hard STOP latch, shared with the REPL's `/proactive resume`.
-    pub(crate) halt: Arc<HaltLatch>,
+    /// The STOP latch shared with the REPL's `/proactive resume`.
+    halt: Arc<HaltLatch>,
     /// chela#43 P2-c2a: the mail wake poller; `None` without a session store.
     pub(crate) mail: Option<Arc<Mutex<MailPoll>>>,
 }
@@ -173,8 +169,7 @@ fn parse_stop(text: &str) -> (Stop, bool) {
     }
 }
 
-/// A `hard` STOP is in force (written by `setup`, [`enforce`] and `HaltControl::resume`); lets
-/// the shared read log say what a read problem does to it.
+/// A hard STOP is in force; used in STOP read diagnostics.
 static HELD_HARD: AtomicBool = AtomicBool::new(false);
 
 /// The log line for a STOP read problem; never echoes file content.
@@ -208,11 +203,13 @@ fn odd_message(path: &Path) -> String {
 fn log_once(problem: Option<String>) {
     static LAST: Mutex<Option<String>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-    if *last != problem {
-        if let Some(message) = &problem {
-            elog!("chela: [proactive] {message}");
-        }
-        *last = problem;
+    if *last == problem {
+        return;
+    }
+    *last = problem.clone();
+    drop(last);
+    if let Some(message) = problem {
+        elog!("chela: [proactive] {message}");
     }
 }
 
@@ -222,15 +219,21 @@ fn log_once(problem: Option<String>) {
 /// is Soft (fail closed for wakes; Soft never halts) and reported as
 /// `unreadable`; the halt latch keeps an earlier Hard through it. Logged once
 /// per change. A Hard wins over a Soft or an unreadable file.
-pub(crate) fn stop_state(home: &Path, session: Option<&str>) -> (Stop, Option<PathBuf>, bool) {
-    stop_state_observed(home, session, |_| {})
+#[cfg(test)]
+fn stop_state(home: &Path, session: Option<&str>) -> (Stop, Option<PathBuf>, bool) {
+    let read = read_stops(home, session);
+    log_once(read.diagnostic);
+    (read.level, read.path, read.unreadable)
 }
 
-pub(crate) fn stop_state_observed(
-    home: &Path,
-    session: Option<&str>,
-    observe: impl FnOnce(Stop),
-) -> (Stop, Option<PathBuf>, bool) {
+struct StopRead {
+    level: Stop,
+    path: Option<PathBuf>,
+    unreadable: bool,
+    diagnostic: Option<String>,
+}
+
+fn read_stops(home: &Path, session: Option<&str>) -> StopRead {
     let dir = home.join("proactive");
     let mut paths = vec![dir.join("STOP")];
     if let Some(name) = session {
@@ -260,9 +263,12 @@ pub(crate) fn stop_state_observed(
             found = (stop, Some(path));
         }
     }
-    observe(found.0);
-    log_once((!messages.is_empty()).then(|| messages.join("\nchela: [proactive] ")));
-    (found.0, found.1, unreadable)
+    StopRead {
+        level: found.0,
+        path: found.1,
+        unreadable,
+        diagnostic: (!messages.is_empty()).then(|| messages.join("\nchela: [proactive] ")),
+    }
 }
 
 /// One-shot treats either STOP level as actionable. Latch immediately, before
@@ -294,11 +300,7 @@ pub(crate) fn probe_one_shot_stop(home: &Path, session: Option<&str>, observe: &
 /// A session started with `--proactive` and a STOP file present: not armed
 /// (B9), but the kill switch is still enforced by [`spawn_halt_thread`].
 pub(crate) struct Unarmed {
-    pub(crate) background: Option<Arc<Background>>,
-    pub(crate) home: PathBuf,
-    pub(crate) session: Option<String>,
-    /// chela#1041: the hard STOP latch (raised at start by a `hard` STOP file).
-    pub(crate) halt: Arc<HaltLatch>,
+    halt: Arc<HaltLatch>,
 }
 
 pub(crate) enum Setup {
@@ -307,9 +309,8 @@ pub(crate) enum Setup {
     Unarmed(Unarmed),
 }
 
-/// Start-up: no STOP file → the hub is armed (and installed for idle
-/// Ctrl-C); a STOP file → the hub stays unarmed, a normal REPL (B9), and the
-/// start level is applied to `Background::set_halted` before returning.
+/// Start the wake thread for a startup hard STOP, but leave the hub unarmed until resume.
+/// A startup soft STOP still leaves only the halt thread running.
 pub(crate) fn setup(
     hub: Arc<WakeHub>,
     home: PathBuf,
@@ -318,40 +319,33 @@ pub(crate) fn setup(
     budget: Option<Arc<ProactiveBudget>>,
 ) -> Setup {
     let session = session_name(agent_id);
-    let (level, path, _) = stop_state(&home, session.as_deref());
-    let start_hard = level == Stop::Hard;
-    if let Some(bg) = background.as_ref() {
-        bg.set_halted(start_hard);
-    }
-    HELD_HARD.store(start_hard, Ordering::SeqCst);
-    let halt = Arc::new(HaltLatch::new(start_hard));
-    if let Some(path) = path {
+    let halt = Arc::new(HaltLatch::new(home, session, background));
+    let read = halt.read();
+    let start_hard = read.level == Stop::Hard;
+    if let Some(path) = read.path.filter(|_| !start_hard) {
         elog!(
             "[proactive] STOP file present ({}): not armed",
             path.display()
         );
-        return Setup::Unarmed(Unarmed {
-            background,
-            home,
-            session,
-            halt,
-        });
+        return Setup::Unarmed(Unarmed { halt });
     }
-    hub.arm();
+    halt.arm_on_resume.store(start_hard, Ordering::SeqCst);
+    if !start_hard {
+        hub.arm();
+        elog!(
+            "[proactive] armed (min gap {}s). Stop: touch {}",
+            MIN_WAKE_GAP.as_secs(),
+            halt.home.join("proactive").join("STOP").display()
+        );
+    } else {
+        elog!("[proactive] hard STOP at startup: wakes held until /proactive resume");
+    }
     let _ = INSTALLED.set(Arc::clone(&hub));
-    elog!(
-        "[proactive] armed (min gap {}s). Stop: touch {}",
-        MIN_WAKE_GAP.as_secs(),
-        home.join("proactive").join("STOP").display()
-    );
     if let Some(budget) = &budget {
         elog!("[proactive] {}", budget.status());
     }
     Setup::Armed(Proactive {
         hub,
-        background,
-        home,
-        session,
         nudged: Arc::new(AtomicBool::new(false)),
         budget,
         goal_held: Arc::new(AtomicBool::new(false)),
@@ -386,7 +380,7 @@ where
     C: chela_kernel::ApiClient,
     T: chela_kernel::ToolExecutor + chela_kernel::SkillPreparer,
 {
-    // chela#999 PR-1: --proactive arms the hub unless a STOP file is present.
+    // The hub and wake thread are installed for a startup hard STOP, but wakes stay disarmed.
     let setup = wake_hub.map(|hub| setup(hub, home.to_path_buf(), agent_id, background, budget));
     // chela#1041: `/proactive resume` lifts a latched hard STOP, armed or not.
     let halt_control = setup.as_ref().map(Setup::control);
@@ -431,14 +425,16 @@ where
                 None
             }
         }
-        // Only the reader may hold a sender, so a closed channel still means EOF.
+        // Unarmed sessions still nudge the loop to report a new hard hold.
         None => {
-            drop(wake_sender);
-            // chela#1048: a STOP file at start leaves the hub unarmed, but a hard
-            // STOP is still enforced for the whole session.
             if let Some(u) = unarmed {
-                spawn_halt_thread(u, turn_running.clone(), interrupt_token.clone())
-                    .map_err(|error| ("halt_thread_spawn_failed", error))?;
+                spawn_halt_thread(
+                    u,
+                    turn_running.clone(),
+                    interrupt_token.clone(),
+                    wake_sender,
+                )
+                .map_err(|error| ("halt_thread_spawn_failed", error))?;
             }
             None
         }
@@ -453,52 +449,158 @@ where
 /// chela#1041: the hard STOP latch. Raised by any poll that reads `hard`; lowered ONLY by
 /// [`HaltLatch::resume`] (the operator's `/proactive resume`). Removing or lowering the file,
 /// or a read error, never lowers it (Invariant HARD-STOP-LATCH).
-pub(crate) struct HaltLatch(AtomicBool);
+struct HaltLatch {
+    home: PathBuf,
+    session: Option<String>,
+    background: Option<Arc<Background>>,
+    state: Mutex<Hold>,
+    arm_on_resume: AtomicBool,
+}
 
-/// What `/proactive resume` found.
+#[derive(Default)]
+struct Hold {
+    // Odd numbers are held; even numbers are released.
+    number: u64,
+    reported: bool,
+    path: Option<PathBuf>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Resume {
+enum Resume {
     Released,
     NotHeld,
     FileHard(PathBuf),
     Unreadable,
+    NewHold,
 }
 
 impl HaltLatch {
-    fn new(hard: bool) -> Self {
-        Self(AtomicBool::new(hard))
-    }
-
-    /// The one place a STOP reading meets the latch (chela#1041): every path that reads
-    /// the files (the polling thread's `enforce` and the REPL's `Proactive::stop_state`)
-    /// calls this, so a `hard` seen by either is latched. Returns the latched level; only
-    /// raises.
-    fn observe(&self, read: Stop) -> bool {
-        if read == Stop::Hard {
-            self.0.store(true, Ordering::SeqCst);
+    fn new(home: PathBuf, session: Option<String>, background: Option<Arc<Background>>) -> Self {
+        Self {
+            home,
+            session,
+            background,
+            state: Mutex::new(Hold::default()),
+            arm_on_resume: AtomicBool::new(false),
         }
-        self.hard()
     }
 
-    pub(crate) fn hard(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+    fn lock(&self) -> std::sync::MutexGuard<'_, Hold> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The operator's release: refused while a file still says `hard` or cannot be read,
-    /// whether or not a latch is held (Q1). A file that says `hard` is refused (and latched)
-    /// even before a poll has seen it; an unreadable one is refused without latching.
-    fn resume(&self, read: Stop, path: Option<PathBuf>, unreadable: bool) -> Resume {
-        if read == Stop::Hard {
-            self.0.store(true, Ordering::SeqCst);
-            Resume::FileHard(path.unwrap_or_default())
-        } else if unreadable {
-            Resume::Unreadable
-        } else if !self.hard() {
-            Resume::NotHeld
-        } else {
-            self.0.store(false, Ordering::SeqCst);
-            Resume::Released
+    fn hard(&self) -> bool {
+        self.lock().hard()
+    }
+
+    fn pending_report(&self) -> Option<u64> {
+        let hold = self.lock();
+        (hold.hard() && !hold.reported).then_some(hold.number)
+    }
+
+    fn set_halted(&self, hard: bool) {
+        HELD_HARD.store(hard, Ordering::SeqCst);
+        if let Some(bg) = &self.background {
+            bg.set_halted(hard);
         }
+    }
+
+    /// Read and publish the hold together. Leave diagnostic I/O to the caller.
+    fn observe(&self, hold: &mut Hold) -> StopRead {
+        let read = read_stops(&self.home, self.session.as_deref());
+        if read.level == Stop::Hard {
+            if !hold.hard() {
+                hold.number += 1;
+                hold.reported = false;
+            }
+            hold.path.clone_from(&read.path);
+        }
+        self.set_halted(hold.hard());
+        read
+    }
+
+    fn read(&self) -> StopRead {
+        let mut hold = self.lock();
+        let mut read = self.observe(&mut hold);
+        if hold.hard() && read.level != Stop::Hard {
+            read.level = Stop::Hard;
+            read.path = None;
+        }
+        drop(hold);
+        log_once(read.diagnostic.take());
+        read
+    }
+
+    /// Only the polls cancel turns; these readers can report without taking the turn token.
+    fn report_hard(&self, report: &mut dyn FnMut(&Event)) {
+        let mut hold = self.lock();
+        if !hold.hard() || hold.reported {
+            return;
+        }
+        let path = hold
+            .path
+            .as_deref()
+            .filter(|path| matches!(read_stop(path), Ok(Some((Stop::Hard, _)))));
+        let event = stop_event(Stop::Hard, path);
+        hold.reported = true;
+        drop(hold);
+        report(&event);
+    }
+
+    /// Both polls cancel at most one running turn per hold, before writing diagnostics.
+    fn poll(
+        &self,
+        turn_running: &AtomicBool,
+        token: &CancellationToken,
+        seen: &mut StopSeen,
+    ) -> (Stop, Stop) {
+        let mut hold = self.lock();
+        let read = self.observe(&mut hold);
+        let hard = hold.hard();
+        if hard && turn_running.load(Ordering::SeqCst) && seen.cancelled != hold.number {
+            seen.cancelled = hold.number;
+            token.cancel();
+        }
+        drop(hold);
+        log_once(read.diagnostic);
+        (read.level, if hard { Stop::Hard } else { read.level })
+    }
+
+    /// Resume may release only a reported hold, after a fresh read under the lock.
+    fn resume(&self, report: &mut dyn FnMut(&Event)) -> Resume {
+        self.read();
+        self.report_hard(report);
+        for _ in 0..2 {
+            let mut hold = self.lock();
+            let read = self.observe(&mut hold);
+            let result = if read.level == Stop::Hard {
+                Some(Resume::FileHard(read.path.unwrap_or_default()))
+            } else if read.unreadable {
+                Some(Resume::Unreadable)
+            } else if !hold.hard() {
+                Some(Resume::NotHeld)
+            } else if hold.reported {
+                hold.number += 1;
+                hold.path = None;
+                self.set_halted(false);
+                Some(Resume::Released)
+            } else {
+                None
+            };
+            drop(hold);
+            self.report_hard(report);
+            log_once(read.diagnostic);
+            if let Some(result) = result {
+                return result;
+            }
+        }
+        Resume::NewHold
+    }
+}
+
+impl Hold {
+    fn hard(&self) -> bool {
+        self.number % 2 == 1
     }
 }
 
@@ -514,53 +616,44 @@ fn resume_line(resume: &Resume) -> String {
         Resume::Unreadable => "[proactive] a STOP file cannot be read: resume refused \
                                (fix the file, then /proactive resume)"
             .to_string(),
+        Resume::NewHold => "[proactive] another hard STOP was held; retry /proactive resume".into(),
     }
 }
 
 /// What the REPL needs to run `/proactive resume`, armed or not.
 pub(crate) struct HaltControl {
     halt: Arc<HaltLatch>,
-    background: Option<Arc<Background>>,
-    home: PathBuf,
-    session: Option<String>,
 }
 
 impl HaltControl {
     /// A hard STOP holds: its file says so now, or it is latched without the file.
     pub(crate) fn held(&self) -> bool {
-        let gate = StopGate {
-            home: &self.home,
-            session: self.session.as_deref(),
-            halt: &self.halt,
-        };
-        gate.stop_state().0 == Stop::Hard
+        self.halt.read().level == Stop::Hard
     }
 
-    /// `/proactive resume`: lowers the latch when no STOP file says `hard` or is unreadable.
+    #[cfg(unix)]
+    pub(crate) fn report_hard_after_recv(&self, report: &mut dyn FnMut(&Event)) {
+        self.halt.read();
+        self.report_hard(report);
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn report_hard(&self, report: &mut dyn FnMut(&Event)) {
+        self.halt.report_hard(report);
+    }
+
     #[cfg(test)]
     fn resume(&self) -> String {
-        self.resume_reply().1
+        self.resume_reply(&mut |_| {}).1
     }
 
-    /// chela#1041: `/proactive resume` lowers the latch when the STOP files allow it.
-    fn resume_reply(&self) -> (&'static str, String) {
-        let (read, path, unreadable) = stop_state(&self.home, self.session.as_deref());
-        let resume = self.halt.resume(read, path, unreadable);
-        if matches!(resume, Resume::FileHard(_)) {
-            // The latch just rose (maybe before any poll saw the file): halt now.
-            if let Some(bg) = &self.background {
-                bg.set_halted(true);
-            }
-        }
+    fn resume_reply(&self, report: &mut dyn FnMut(&Event)) -> (&'static str, String) {
+        let resume = self.halt.resume(report);
         if resume == Resume::Released {
-            if let Some(bg) = &self.background {
-                bg.set_halted(false);
-            }
-            HELD_HARD.store(false, Ordering::SeqCst);
             elog!("proactive: hard STOP released by /proactive resume");
         }
         let code = match resume {
-            Resume::FileHard(_) => "refused",
+            Resume::FileHard(_) | Resume::NewHold => "refused",
             Resume::Unreadable => "failed",
             _ => "ok",
         };
@@ -572,54 +665,23 @@ impl Proactive {
     pub(crate) fn control(&self) -> HaltControl {
         HaltControl {
             halt: Arc::clone(&self.halt),
-            background: self.background.clone(),
-            home: self.home.clone(),
-            session: self.session.clone(),
         }
     }
 
-    /// The effective STOP level (chela#1041, Q2): a `hard` read here raises the latch (the
-    /// REPL may see the file between two polls); a latched hard STOP is `Hard` even after
-    /// the file is gone or lowered, with no path (the REPL then says it is latched).
+    #[cfg(test)]
     pub(crate) fn stop_state(&self) -> (Stop, Option<PathBuf>, bool) {
-        StopGate {
-            home: &self.home,
-            session: self.session.as_deref(),
-            halt: &self.halt,
-        }
-        .stop_state()
-    }
-}
-
-/// One session's STOP files and hard latch: every reader (the REPL and the ledger watch)
-/// reads the files and meets the latch through this one method.
-struct StopGate<'a> {
-    home: &'a Path,
-    session: Option<&'a str>,
-    halt: &'a HaltLatch,
-}
-
-impl StopGate<'_> {
-    fn stop_state(&self) -> (Stop, Option<PathBuf>, bool) {
-        let (stop, path, unreadable) = stop_state(self.home, self.session);
-        if self.halt.observe(stop) && stop != Stop::Hard {
-            return (Stop::Hard, None, unreadable);
-        }
-        (stop, path, unreadable)
+        let read = self.halt.read();
+        (read.level, read.path, read.unreadable)
     }
 }
 
 impl Setup {
     pub(crate) fn control(&self) -> HaltControl {
-        let (halt, background, home, session) = match self {
-            Self::Armed(p) => return p.control(),
-            Self::Unarmed(u) => (&u.halt, &u.background, &u.home, &u.session),
-        };
-        HaltControl {
-            halt: Arc::clone(halt),
-            background: background.clone(),
-            home: home.clone(),
-            session: session.clone(),
+        match self {
+            Self::Armed(p) => p.control(),
+            Self::Unarmed(u) => HaltControl {
+                halt: Arc::clone(&u.halt),
+            },
         }
     }
 }
@@ -627,9 +689,8 @@ impl Setup {
 /// What the wake thread last saw of the STOP files.
 struct StopSeen {
     level: Stop,
-    /// Mid-turn, `hard` already cancelled the token in this Hard period
-    /// (limits that `token.cancel()` to once per period; written nowhere else).
-    cancelled: bool,
+    /// Last hold that cancelled a running turn; zero means none.
+    cancelled: u64,
     /// What the guarded tick last logged about a panic (#166 round 2).
     panics: PanicLog,
 }
@@ -644,34 +705,6 @@ struct PanicLog {
     last: Option<String>,
     held: u64,
     logged_at: Option<Instant>,
-}
-
-/// chela#1048: the halt step shared by the wake thread and the halt-only
-/// thread of an unarmed session: latch the level, write it to
-/// `Background::set_halted` and, mid-turn, cancel the token once per Hard
-/// period. Returns the latched level.
-fn enforce(
-    read: Stop,
-    background: Option<&Background>,
-    turn_running: bool,
-    token: &CancellationToken,
-    seen: &mut StopSeen,
-    latch: &HaltLatch,
-) -> bool {
-    let hard = latch.observe(read);
-    if HELD_HARD.swap(hard, Ordering::SeqCst) != hard && hard {
-        // one line per engage, armed or not (no file content); release is `/proactive resume`
-        elog!("proactive: hard STOP engaged; background agents stopped");
-    }
-    if let Some(bg) = background {
-        bg.set_halted(hard);
-    }
-    if !hard {
-        seen.cancelled = false;
-    } else if turn_running && !std::mem::replace(&mut seen.cancelled, true) {
-        token.cancel();
-    }
-    hard
 }
 
 /// One poll of the wake thread. `Err` when the REPL is gone.
@@ -690,24 +723,15 @@ fn wake_tick(
     seen: &mut StopSeen,
     now: Instant,
 ) -> Result<(), ()> {
-    let (stop, _, _) = stop_state(&proactive.home, proactive.session.as_deref());
-    let running = turn_running.load(Ordering::SeqCst);
-    let hard = enforce(
-        stop,
-        proactive.background.as_deref(),
-        running,
-        token,
-        seen,
-        &proactive.halt,
-    );
-    // chela#1041 (Q2): a latched hard STOP holds wakes after the file is gone or lowered.
-    let level = if hard { Stop::Hard } else { stop };
+    let (stop, level) = proactive.halt.poll(turn_running, token, seen);
     // B2: a completion mid-turn goes through the existing notices path.
-    if running {
+    if turn_running.load(Ordering::SeqCst) {
         return Ok(());
     }
-    let changed = stop != std::mem::replace(&mut seen.level, stop);
+    let changed = stop != std::mem::replace(&mut seen.level, stop)
+        || proactive.halt.pending_report().is_some();
     if proactive
+        .halt
         .background
         .as_ref()
         .is_some_and(|bg| bg.has_done())
@@ -810,9 +834,6 @@ pub(crate) fn spawn_wake_thread(
 ) -> Result<(), String> {
     let mut proactive = Proactive {
         hub: Arc::clone(&proactive.hub),
-        background: proactive.background.clone(),
-        home: proactive.home.clone(),
-        session: proactive.session.clone(),
         nudged: Arc::clone(&proactive.nudged),
         budget: proactive.budget.clone(),
         goal_held: Arc::clone(&proactive.goal_held),
@@ -824,7 +845,7 @@ pub(crate) fn spawn_wake_thread(
         .spawn(move || {
             let mut seen = StopSeen {
                 level: Stop::None,
-                cancelled: false,
+                cancelled: 0,
                 panics: PanicLog::default(),
             };
             loop {
@@ -932,31 +953,14 @@ fn sweep_failed_line(error: &LedgerError) -> String {
 /// The watch gate: a STOP file (or the latched hard STOP), a disarmed hub (`/proactive off`) or
 /// a paused hub closes it. While closed the thread neither probes, sweeps nor offers; it
 /// rechecks at the wake poll rate so it resumes when the gate opens (chela#43 P6-d fix).
-fn watch_gate_open(
-    hub: &WakeHub,
-    home: &Path,
-    session: Option<&str>,
-    halt: &HaltLatch,
-    now: Instant,
-) -> bool {
-    let gate = StopGate {
-        home,
-        session,
-        halt,
-    };
-    gate.stop_state().0 == Stop::None && hub.armed() && !hub.paused(now)
+fn watch_gate_open(hub: &WakeHub, halt: &HaltLatch, now: Instant) -> bool {
+    halt.read().level == Stop::None && hub.armed() && !hub.paused(now)
 }
 
 /// True when the thread must stop before the next queue: its stop flag is set or the gate
 /// closed (chela#43 P6-d fix round 1).
-fn watch_stopped(
-    stop: &AtomicBool,
-    hub: &WakeHub,
-    home: &Path,
-    session: Option<&str>,
-    halt: &HaltLatch,
-) -> bool {
-    stop.load(Ordering::SeqCst) || !watch_gate_open(hub, home, session, halt, Instant::now())
+fn watch_stopped(stop: &AtomicBool, hub: &WakeHub, halt: &HaltLatch) -> bool {
+    stop.load(Ordering::SeqCst) || !watch_gate_open(hub, halt, Instant::now())
 }
 
 impl Drop for LedgerWatch {
@@ -1001,8 +1005,6 @@ pub(crate) fn spawn_ledger_watch(
     let mut subscriber = proactive.hub.subscribe();
     let closer = subscriber.closer();
     let thread_hub = Arc::clone(&proactive.hub);
-    let home = proactive.home.clone();
-    let session = proactive.session.clone();
     let halt = Arc::clone(&proactive.halt);
     let hooks = Arc::new(WatchTestHooks::default());
     let thread_hooks = Arc::clone(&hooks);
@@ -1017,128 +1019,110 @@ pub(crate) fn spawn_ledger_watch(
             let mut pending_offer = false;
             while !thread_stop.load(Ordering::SeqCst) {
                 // A1 shape: a panic is logged and the loop goes on.
-                let tick =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let now = Instant::now();
-                        if !watch_gate_open(&thread_hub, &home, session.as_deref(), &halt, now) {
-                            trigger = LedgerTrigger::default();
-                            activity = false;
-                            let _ = subscriber.wait(POLL);
-                            return;
-                        }
-                        if std::mem::replace(&mut pending_offer, false) {
-                            let _ = thread_hub.offer(WakeSource::Ledger); // #166: result ignored on purpose, behaviour unchanged
-                        }
-                        let action = match thread_hooks.clock(clock.now_ms()) {
-                            Ok(now_ms) => trigger.poll_with_activity(now, now_ms, activity, || {
-                                if thread_hooks.panic_probe.load(Ordering::SeqCst) {
-                                    panic!("injected probe panic");
-                                }
-                                watch_digest_result(probe.digest(&canon, &clock))
-                            }),
-                            Err(error) => trigger.poll_with_activity(now, 0, activity, || {
-                                watch_digest_result(Err(error))
-                            }),
-                        };
-                        thread_hooks.polls.fetch_add(1, Ordering::SeqCst);
+                let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let now = Instant::now();
+                    if !watch_gate_open(&thread_hub, &halt, now) {
+                        trigger = LedgerTrigger::default();
                         activity = false;
-                        match action {
-                            TriggerAction::Wait(wait) => {
-                                activity = subscriber.wait(wait);
+                        let _ = subscriber.wait(POLL);
+                        return;
+                    }
+                    if std::mem::replace(&mut pending_offer, false) {
+                        let _ = thread_hub.offer(WakeSource::Ledger); // #166: result ignored on purpose, behaviour unchanged
+                    }
+                    let action = match thread_hooks.clock(clock.now_ms()) {
+                        Ok(now_ms) => trigger.poll_with_activity(now, now_ms, activity, || {
+                            if thread_hooks.panic_probe.load(Ordering::SeqCst) {
+                                panic!("injected probe panic");
                             }
-                            TriggerAction::Sweep => {
-                                if watch_stopped(
-                                    &thread_stop,
-                                    &thread_hub,
-                                    &home,
-                                    session.as_deref(),
-                                    &halt,
-                                ) {
-                                    return;
-                                }
-                                let outcome = Ledger::new(&mut conn, &clock)
-                                    .reclaim_expired_cwd_until(canon.as_str(), &actor, || {
-                                        watch_stopped(
-                                            &thread_stop,
-                                            &thread_hub,
-                                            &home,
-                                            session.as_deref(),
-                                            &halt,
-                                        )
-                                    });
-                                let outcome = thread_hooks.sweep(outcome);
-                                let stopped = watch_stopped(
-                                    &thread_stop,
-                                    &thread_hub,
-                                    &home,
-                                    session.as_deref(),
-                                    &halt,
-                                );
-                                match outcome {
-                                    Ok(sweep) => {
-                                        let moved: usize = sweep
-                                            .queues
-                                            .iter()
-                                            .map(|(_, r)| r.requeued.len() + r.failed.len())
-                                            .sum();
-                                        if stopped {
-                                            // Gate closed mid-sweep: remember the change so it
-                                            // is offered once the gate re-opens.
-                                            pending_offer |=
-                                                moved > 0 && !thread_stop.load(Ordering::SeqCst);
-                                        } else if moved == 0
-                                            && sweep.failed_queues > 0
-                                            && sweep.first_error.as_ref().is_some_and(ledger_busy)
-                                        {
-                                            // Transient lock: short retry, not the fault backoff.
-                                            trigger.back_off(Instant::now(), WATCH_BUSY_RETRY);
-                                        } else {
-                                            if sweep.failed_queues > 0 {
-                                                if !sweep_failing {
-                                                    elog!(
-                                                        "{}",
-                                                        queues_failed_line(
-                                                            sweep.failed_queues,
-                                                            sweep.first_error.as_ref()
-                                                        )
-                                                    );
-                                                    sweep_failing = true;
-                                                }
-                                                if moved == 0 {
-                                                    trigger.back_off(Instant::now(), WATCH_BACKOFF);
-                                                }
-                                            } else if std::mem::replace(&mut sweep_failing, false) {
+                            watch_digest_result(probe.digest(&canon, &clock))
+                        }),
+                        Err(error) => trigger.poll_with_activity(now, 0, activity, || {
+                            watch_digest_result(Err(error))
+                        }),
+                    };
+                    thread_hooks.polls.fetch_add(1, Ordering::SeqCst);
+                    activity = false;
+                    match action {
+                        TriggerAction::Wait(wait) => {
+                            activity = subscriber.wait(wait);
+                        }
+                        TriggerAction::Sweep => {
+                            if watch_stopped(&thread_stop, &thread_hub, &halt) {
+                                return;
+                            }
+                            let outcome = Ledger::new(&mut conn, &clock).reclaim_expired_cwd_until(
+                                canon.as_str(),
+                                &actor,
+                                || watch_stopped(&thread_stop, &thread_hub, &halt),
+                            );
+                            let outcome = thread_hooks.sweep(outcome);
+                            let stopped = watch_stopped(&thread_stop, &thread_hub, &halt);
+                            match outcome {
+                                Ok(sweep) => {
+                                    let moved: usize = sweep
+                                        .queues
+                                        .iter()
+                                        .map(|(_, r)| r.requeued.len() + r.failed.len())
+                                        .sum();
+                                    if stopped {
+                                        // Gate closed mid-sweep: remember the change so it
+                                        // is offered once the gate re-opens.
+                                        pending_offer |=
+                                            moved > 0 && !thread_stop.load(Ordering::SeqCst);
+                                    } else if moved == 0
+                                        && sweep.failed_queues > 0
+                                        && sweep.first_error.as_ref().is_some_and(ledger_busy)
+                                    {
+                                        // Transient lock: short retry, not the fault backoff.
+                                        trigger.back_off(Instant::now(), WATCH_BUSY_RETRY);
+                                    } else {
+                                        if sweep.failed_queues > 0 {
+                                            if !sweep_failing {
                                                 elog!(
-                                                "chela: [proactive] ledger watch sweep recovered"
-                                            );
+                                                    "{}",
+                                                    queues_failed_line(
+                                                        sweep.failed_queues,
+                                                        sweep.first_error.as_ref()
+                                                    )
+                                                );
+                                                sweep_failing = true;
                                             }
-                                            if moved > 0 {
-                                                let _ = thread_hub.offer(WakeSource::Ledger);
-                                                // #166: result ignored on purpose, behaviour unchanged
-                                            }
-                                        }
-                                    }
-                                    Err(error) => {
-                                        if !stopped {
-                                            if ledger_busy(&error) {
-                                                trigger.back_off(Instant::now(), WATCH_BUSY_RETRY);
-                                            } else {
-                                                if !sweep_failing {
-                                                    elog!("{}", sweep_failed_line(&error));
-                                                    sweep_failing = true;
-                                                }
+                                            if moved == 0 {
                                                 trigger.back_off(Instant::now(), WATCH_BACKOFF);
                                             }
+                                        } else if std::mem::replace(&mut sweep_failing, false) {
+                                            elog!(
+                                                "chela: [proactive] ledger watch sweep recovered"
+                                            );
+                                        }
+                                        if moved > 0 {
+                                            let _ = thread_hub.offer(WakeSource::Ledger);
+                                            // #166: result ignored on purpose, behaviour unchanged
                                         }
                                     }
                                 }
-                                if stopped {
-                                    return;
+                                Err(error) => {
+                                    if !stopped {
+                                        if ledger_busy(&error) {
+                                            trigger.back_off(Instant::now(), WATCH_BUSY_RETRY);
+                                        } else {
+                                            if !sweep_failing {
+                                                elog!("{}", sweep_failed_line(&error));
+                                                sweep_failing = true;
+                                            }
+                                            trigger.back_off(Instant::now(), WATCH_BACKOFF);
+                                        }
+                                    }
                                 }
-                                thread_hooks.sweeps.fetch_add(1, Ordering::SeqCst);
                             }
+                            if stopped {
+                                return;
+                            }
+                            thread_hooks.sweeps.fetch_add(1, Ordering::SeqCst);
                         }
-                    }));
+                    }
+                }));
                 if tick.is_err() {
                     activity = false;
                     thread_hooks.panics.fetch_add(1, Ordering::SeqCst);
@@ -1163,24 +1147,32 @@ pub(crate) fn spawn_ledger_watch(
     })
 }
 
-/// chela#1048: the `chela-halt` thread of a session left unarmed by a STOP
-/// file. It enforces the halt only (never reads stdin, never nudges); the hub
-/// stays unarmed for the whole session.
+/// The halt-only thread enforces hard STOP and nudges once per unreported hold.
 pub(crate) fn spawn_halt_thread(
     unarmed: Unarmed,
     turn_running: Arc<AtomicBool>,
     token: CancellationToken,
+    sender: Sender<PlainInput>,
 ) -> Result<(), String> {
     std::thread::Builder::new()
         .name("chela-halt".to_string())
         .spawn(move || {
             let mut seen = StopSeen {
                 level: Stop::None,
-                cancelled: false,
+                cancelled: 0,
                 panics: PanicLog::default(),
             };
+            let mut nudged = None;
             loop {
                 halt_tick(&unarmed, &turn_running, &token, &mut seen);
+                if let Some(number) = unarmed.halt.pending_report() {
+                    if nudged != Some(number) {
+                        nudged = Some(number);
+                        if sender.send(PlainInput::Wake).is_err() {
+                            break;
+                        }
+                    }
+                }
                 std::thread::sleep(POLL);
             }
         })
@@ -1194,15 +1186,7 @@ fn halt_tick(
     token: &CancellationToken,
     seen: &mut StopSeen,
 ) {
-    let (stop, _, _) = stop_state(&unarmed.home, unarmed.session.as_deref());
-    enforce(
-        stop,
-        unarmed.background.as_deref(),
-        turn_running.load(Ordering::SeqCst),
-        token,
-        seen,
-        &unarmed.halt,
-    );
+    unarmed.halt.poll(turn_running, token, seen);
 }
 
 #[cfg(unix)]
@@ -1225,18 +1209,16 @@ pub(crate) enum WakeReport<'a> {
 #[cfg(unix)]
 pub(crate) fn stop_after_recv(
     p: &Proactive,
-    token: &CancellationToken,
     reported: &mut (Stop, bool),
-    report: &mut dyn FnMut(WakeReport<'_>),
+    report: &mut dyn FnMut(&Event),
 ) -> Stop {
-    // chela#1041: the effective level (a latched hard STOP has no path).
-    let (stop, path, _) = p.stop_state();
-    if stop_changed((stop, path.is_some()), reported) && stop != Stop::None {
-        let event = stop_event(stop, path.as_deref(), token);
-        if let Event::ProactiveStop { hard, path } = &event {
-            report(WakeReport::Stderr(&latched_line(*hard, path)));
-        }
-        report(WakeReport::Event(&event));
+    let StopRead {
+        level: stop, path, ..
+    } = p.halt.read();
+    let changed = stop_changed((stop, path.is_some()), reported);
+    p.halt.report_hard(report);
+    if stop == Stop::Soft && changed {
+        report(&stop_event(stop, path.as_deref()));
     }
     stop
 }
@@ -1667,23 +1649,16 @@ pub(crate) fn budget_closed_event(budget: Option<&ProactiveBudget>, hub: &WakeHu
     events
 }
 
-/// A STOP file held a wake: `hard` also cancels the session token, which
-/// running background agents watch (B8). The REPL emits the returned event.
-pub(crate) fn stop_event(stop: Stop, path: Option<&Path>, token: &CancellationToken) -> Event {
-    let hard = stop == Stop::Hard;
-    if hard {
-        token.cancel();
-    }
+/// Build the report without touching the turn token; only the worker cancels turns.
+fn stop_event(stop: Stop, path: Option<&Path>) -> Event {
     Event::ProactiveStop {
-        hard,
+        hard: stop == Stop::Hard,
         path: path.map(|p| p.display().to_string()).unwrap_or_default(),
     }
 }
 
-/// The REPL reports a STOP level once per change: true when `stop` differs
-/// from the level last reported (a second Hard period reports again).
-/// chela#1041: the key is `(level, file present)`, so a hard STOP that became latched (file
-/// removed or lowered) is reported once more, with the latched text.
+/// The REPL tracks the level and file presence to keep its STOP messages current.
+/// Hard STOP events are tracked separately in the latch until resume.
 pub(crate) fn stop_changed<T: PartialEq + Copy>(stop: T, reported: &mut T) -> bool {
     std::mem::replace(reported, stop) != stop
 }
@@ -1754,13 +1729,14 @@ fn command_reply(
 /// The reply to a `/proactive <arg>` line, or `None` when it is not a command here (no
 /// `--proactive`: the line goes to the model as before).
 /// `resume` works armed or not (Q3); an unarmed session answers other words itself.
+#[cfg(test)]
 pub(crate) fn repl_command(
     arg: &str,
     armed: Option<&Proactive>,
     halt: Option<&HaltControl>,
     now: Instant,
 ) -> Option<String> {
-    repl_command_reply(arg, armed, halt, now).map(|(_, text)| text)
+    repl_command_reply(arg, armed, halt, now, &mut |_| {}).map(|(_, text)| text)
 }
 
 pub(crate) fn repl_command_reply(
@@ -1768,19 +1744,68 @@ pub(crate) fn repl_command_reply(
     armed: Option<&Proactive>,
     halt: Option<&HaltControl>,
     now: Instant,
+    report: &mut dyn FnMut(&Event),
 ) -> Option<(&'static str, String)> {
     let resume = arg.split_whitespace().eq(["resume"]);
-    match (armed, halt) {
-        (_, Some(h)) if resume => Some(h.resume_reply()),
-        (Some(p), _) => Some(command_reply(arg, &p.hub, now, p.budget.as_deref())),
-        (None, Some(_)) => Some((
+    let status = arg.split_whitespace().eq(["status"]);
+    let (code, mut text) = match (armed, halt) {
+        (Some(p), Some(h)) if resume => {
+            let reply = h.resume_reply(report);
+            if !h.halt.hard()
+                && reply.0 == "ok"
+                && p.halt.arm_on_resume.swap(false, Ordering::SeqCst)
+                && wake_allowed(p)
+            {
+                p.hub.arm();
+            }
+            return Some(reply);
+        }
+        (_, Some(h)) if resume => return Some(h.resume_reply(report)),
+        (Some(p), _) => {
+            if arg.split_whitespace().eq(["off"]) {
+                p.halt.arm_on_resume.store(false, Ordering::SeqCst);
+            }
+            command_reply(arg, &p.hub, now, p.budget.as_deref())
+        }
+        (None, Some(_)) => (
             "unavailable",
             "[proactive] not armed (a STOP file was present at start); only /proactive resume \
              applies"
                 .to_string(),
-        )),
-        (None, None) => None,
+        ),
+        (None, None) => return None,
+    };
+    if let Some(h) = halt.filter(|_| status) {
+        let StopRead {
+            level: stop, path, ..
+        } = h.halt.read();
+        if stop != Stop::None {
+            let line = stop_status_line(stop, path.as_deref());
+            if let Some(p) = armed.filter(|p| p.halt.arm_on_resume.load(Ordering::SeqCst)) {
+                text = line;
+                if path.is_some() {
+                    text.push_str("; remove the file, then /proactive resume");
+                    if wake_allowed(p) {
+                        text.push_str(" to start wakes");
+                    }
+                }
+                if let Some(budget) = &p.budget {
+                    text.push('\n');
+                    text.push_str(&budget.status());
+                }
+            } else {
+                text.push('\n');
+                text.push_str(&line);
+            }
+        }
     }
+    Some((code, text))
+}
+
+fn wake_allowed(p: &Proactive) -> bool {
+    p.budget
+        .as_ref()
+        .is_none_or(|b| b.would_refuse(Kind::Wake).is_none())
 }
 
 #[cfg(unix)]
@@ -1789,26 +1814,15 @@ pub(crate) fn framed_command_reply(
     armed: Option<&Proactive>,
     halt: Option<&HaltControl>,
     now: Instant,
+    report: &mut dyn FnMut(&Event),
 ) -> Option<(&'static str, String)> {
     let arg = if arg.trim().is_empty() { "status" } else { arg };
-    let (code, mut text) = repl_command_reply(arg, armed, halt, now)?;
-    if let ("status", Some(h)) = (arg, halt) {
-        let (stop, path, _) = StopGate {
-            home: &h.home,
-            session: h.session.as_deref(),
-            halt: &h.halt,
-        }
-        .stop_state();
-        if stop != Stop::None {
-            let path = path
-                .as_deref()
-                .map(Path::to_string_lossy)
-                .unwrap_or_default();
-            text.push('\n');
-            text.push_str(&latched_line(stop == Stop::Hard, &path));
-        }
-    }
-    Some((code, text))
+    repl_command_reply(arg, armed, halt, now, report)
+}
+
+fn stop_status_line(stop: Stop, path: Option<&Path>) -> String {
+    let path = path.map(Path::to_string_lossy).unwrap_or_default();
+    latched_line(stop == Stop::Hard, &path)
 }
 
 /// The REPL's line for a reported STOP level; `path` is empty when only the latch holds.
@@ -1858,13 +1872,10 @@ mod tests {
         hub.arm();
         Proactive {
             hub,
-            background,
-            home: home.to_path_buf(),
-            session: Some("a".to_string()),
+            halt: Arc::new(HaltLatch::new(home.into(), Some("a".into()), background)),
             nudged: Arc::new(AtomicBool::new(false)),
             budget: None,
             goal_held: Arc::new(AtomicBool::new(false)),
-            halt: Arc::new(HaltLatch::new(false)),
             mail: None,
         }
     }
@@ -1917,13 +1928,10 @@ mod tests {
     fn watch_proactive(home: &Path, hub: Arc<WakeHub>) -> Proactive {
         Proactive {
             hub,
-            background: None,
-            home: home.to_path_buf(),
-            session: None,
+            halt: Arc::new(HaltLatch::new(home.into(), None, None)),
             nudged: Arc::new(AtomicBool::new(false)),
             budget: None,
             goal_held: Arc::new(AtomicBool::new(false)),
-            halt: Arc::new(HaltLatch::new(false)),
             mail: None,
         }
     }
@@ -1966,7 +1974,7 @@ mod tests {
     fn idle_seen() -> StopSeen {
         StopSeen {
             level: Stop::None,
-            cancelled: false,
+            cancelled: 0,
             panics: PanicLog::default(),
         }
     }
@@ -2441,17 +2449,229 @@ mod tests {
         assert!(err.contains("not armed"), "{err}");
     }
 
-    /// T8 (B8) REPL part: Hard cancels the token and names the file; Soft
-    /// does not cancel.
+    #[cfg(unix)]
     #[test]
-    fn hard_stop_cancels_and_reports_killed_by_switch() {
-        let token = CancellationToken::new();
+    fn startup_hard_stop_arms_only_after_resume_and_not_after_off() {
+        for off in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let path = write_stop(home.path(), "STOP", "hard");
+            let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+            let setup = setup(hub.clone(), home.path().into(), "test", None, None);
+            let control = setup.control();
+            let Setup::Armed(p) = &setup else {
+                panic!("missing wake thread")
+            };
+            let command = |arg| {
+                repl_command_reply(arg, Some(p), Some(&control), Instant::now(), &mut |_| {})
+                    .unwrap()
+            };
+            let status = command("status").1;
+            assert!(
+                status.contains("wakes held") && status.contains("/proactive resume"),
+                "{status}"
+            );
+            assert!(!status.contains("[proactive] off"), "{status}");
+            assert!(!hub.armed());
+            assert_eq!(command("resume").0, "refused");
+            if off {
+                assert_eq!(command("off").0, "ok");
+                assert!(command("status").1.starts_with("[proactive] off"));
+            }
+            std::fs::remove_file(&path).unwrap();
+            assert!(control.held());
+            assert!(!hub.armed());
+            if !off {
+                assert!(command("status").1.contains("hard STOP still in force"));
+            }
+            assert_eq!(command("resume").0, "ok");
+            assert!(!control.held());
+            assert_eq!(hub.armed(), !off);
+            if !off {
+                hub.set_timer(Instant::now(), 60, "test").unwrap();
+                assert_eq!(command("off").0, "ok");
+                write_stop(home.path(), "STOP", "hard");
+                assert!(control.held());
+                std::fs::remove_file(&path).unwrap();
+                assert_eq!(command("resume").0, "ok");
+                assert!(!hub.armed());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_hard_stop_with_no_wakes_does_not_arm_on_resume() {
+        for max_wakes in [0, 1] {
+            let home = tempfile::tempdir().unwrap();
+            let path = write_stop(home.path(), "STOP", "hard");
+            let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+            let limits = chela_tools::budget::Limits {
+                max_wakes,
+                ..Default::default()
+            };
+            let budget = Arc::new(ProactiveBudget::new(limits.clone()));
+            if max_wakes == 1 {
+                let store =
+                    SessionStore::open_or_create(&home.path().join("sessions.db"), "m", "/test")
+                        .unwrap();
+                let previous = ProactiveBudget::new(limits);
+                previous.attach_ledger(store.proactive_ledger().unwrap(), false);
+                previous.charge(Kind::Wake).unwrap();
+                budget.attach_ledger(store.proactive_ledger().unwrap(), false);
+                assert!(budget.would_refuse(Kind::Wake).is_some());
+                assert!(budget.exhausted().is_none());
+            }
+            let setup = setup(hub.clone(), home.path().into(), "test", None, Some(budget));
+            let control = setup.control();
+            let Setup::Armed(p) = &setup else {
+                panic!("missing wake thread")
+            };
+            let command = |arg| repl_command(arg, Some(p), Some(&control), Instant::now()).unwrap();
+            let status = command("status");
+            std::fs::remove_file(path).unwrap();
+            assert!(command("resume").contains("released"));
+            assert!(
+                !status.contains("to start wakes") && !hub.armed(),
+                "{status}; armed={}",
+                hub.armed()
+            );
+        }
+    }
+
+    #[test]
+    fn resume_reports_a_hold_raised_between_reads() {
+        let home = tempfile::tempdir().unwrap();
+        let (p, bg) = halting(home.path());
+        let control = p.control();
+        let path = write_stop(home.path(), "STOP", "hard");
+        let mut reports = 0;
+        let result = control.resume_reply(&mut |event| {
+            assert!(bg.halted());
+            assert!(matches!(event, Event::ProactiveStop { hard: true, .. }));
+            reports += 1;
+            if reports == 1 {
+                std::fs::remove_file(&path).unwrap();
+                assert!(control.resume().contains("released"));
+                write_stop(home.path(), "STOP", "hard");
+                let (tx, _rx) = mpsc::channel();
+                wake_tick(
+                    &p,
+                    &AtomicBool::new(false),
+                    &tx,
+                    &CancellationToken::new(),
+                    &mut idle_seen(),
+                    Instant::now(),
+                )
+                .unwrap();
+                std::fs::remove_file(&path).unwrap();
+            }
+        });
+        assert_eq!(reports, 2);
+        assert_eq!(result.0, "ok");
+        assert!(!control.held());
+    }
+
+    #[test]
+    fn resume_reports_an_unreported_hold_before_release() {
+        let home = tempfile::tempdir().unwrap();
+        let (p, bg) = halting(home.path());
+        let path = write_stop(home.path(), "STOP", "hard");
+        let (tx, _rx) = mpsc::channel();
+        wake_tick(
+            &p,
+            &AtomicBool::new(false),
+            &tx,
+            &CancellationToken::new(),
+            &mut idle_seen(),
+            Instant::now(),
+        )
+        .unwrap();
+        let halt = p.control();
+        assert!(halt.held());
+        std::fs::remove_file(path).unwrap();
+        let mut reports = Vec::new();
+        let mut report = |event: &Event| {
+            assert!(bg.halted(), "report before releasing the background halt");
+            assert!(
+                p.halt.state.try_lock().is_ok(),
+                "a slow write blocks no STOP"
+            );
+            reports.push(serde_json::to_value(event).unwrap());
+        };
+        assert_eq!(halt.resume_reply(&mut report).0, "ok");
+        assert!(!halt.held());
+        assert!(!bg.halted());
+        assert_eq!(halt.resume_reply(&mut report).0, "ok");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0]["type"], "killed_by_switch");
+        assert_eq!(reports[0]["hard"], true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plain_status_shows_a_hard_hold_even_when_off_or_unarmed() {
+        for soft_start in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            if soft_start {
+                write_stop(home.path(), "STOP", "soft");
+            }
+            let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+            let setup = setup(hub, home.path().into(), "test", None, None);
+            let halt = setup.control();
+            let armed = match &setup {
+                Setup::Armed(p) => Some(p),
+                Setup::Unarmed(_) => None,
+            };
+            let command = |arg| repl_command(arg, armed, Some(&halt), Instant::now()).unwrap();
+            let path = write_stop(home.path(), "STOP", "hard");
+            assert!(halt.held());
+            std::fs::remove_file(&path).unwrap();
+            let status = command("status");
+            assert!(status.contains("hard STOP still in force"), "{status}");
+            command("off");
+            std::fs::create_dir(&path).unwrap();
+            let status = command("status");
+            assert!(status.contains("hard STOP still in force"), "{status}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_hard_stop_event_even_after_file_removal() {
+        let home = tempfile::tempdir().unwrap();
+        let p = proactive(home.path(), None);
+        let mut reported = (Stop::None, false);
+        let mut events = 0;
+        let mut sample = |expected| {
+            assert_eq!(
+                stop_after_recv(&p, &mut reported, &mut |event| {
+                    if matches!(event, Event::ProactiveStop { hard: true, .. }) {
+                        assert!(
+                            p.halt.state.try_lock().is_ok(),
+                            "a slow write blocks no STOP"
+                        );
+                        events += 1;
+                    }
+                }),
+                Stop::Hard
+            );
+            assert_eq!(events, expected);
+        };
+        let path = write_stop(home.path(), "STOP", "hard");
+        sample(1);
+        std::fs::remove_file(&path).unwrap();
+        sample(1);
+        assert!(p.control().resume().contains("released"));
+        write_stop(home.path(), "STOP", "hard");
+        sample(2);
+    }
+
+    #[test]
+    fn hard_stop_event_names_the_file() {
         let path = PathBuf::from("/h/proactive/STOP");
-        let soft = stop_event(Stop::Soft, Some(&path), &token);
-        assert!(!token.is_cancelled());
+        let soft = stop_event(Stop::Soft, Some(&path));
         assert!(matches!(soft, Event::ProactiveStop { hard: false, .. }));
-        let hard = stop_event(Stop::Hard, Some(&path), &token);
-        assert!(token.is_cancelled());
+        let hard = stop_event(Stop::Hard, Some(&path));
         let json = serde_json::to_value(&hard).expect("json");
         assert_eq!(json["type"], "killed_by_switch");
         assert_eq!(json["path"], "/h/proactive/STOP");
@@ -2662,7 +2882,7 @@ mod tests {
     }
 
     /// T8 (B8): a `hard` STOP acts with no wake pending, and a Soft→Hard
-    /// edit is nudged again, so the REPL reports it and cancels.
+    /// edit is nudged again, so the REPL reports it.
     #[test]
     fn hard_stop_with_empty_hub_and_soft_to_hard() {
         let home = tempfile::tempdir().expect("tmp");
@@ -2685,13 +2905,12 @@ mod tests {
             matches!(rx.try_recv(), Ok(PlainInput::Wake)),
             "Soft→Hard nudged"
         );
-        let (stop, path, _) = stop_state(home.path(), Some("a"));
+        let (stop, _, _) = stop_state(home.path(), Some("a"));
         assert!(matches!(
             next_after_wake(&rx, &p.hub, now, stop, &ACTIVE),
             AfterWake::Stopped
         ));
-        let _ = stop_event(stop, path.as_deref(), &token);
-        assert!(token.is_cancelled(), "the REPL cancels on Hard");
+        assert!(!token.is_cancelled(), "no running turn to cancel");
     }
 
     /// T8 (B8): mid-turn a `hard` STOP cancels the token at once, once per
@@ -2718,10 +2937,12 @@ mod tests {
             p.control().resume(),
             "[proactive] hard STOP released by /proactive resume"
         );
-        wake_tick(&p, &running, &tx, &token, &mut seen, now).expect("tick");
         write_stop(home.path(), "STOP", "hard");
         wake_tick(&p, &running, &tx, &token, &mut seen, now).expect("tick");
-        assert!(token.is_cancelled(), "a new Hard period cancels again");
+        assert!(
+            token.is_cancelled(),
+            "a new Hard period cancels even without an intervening poll"
+        );
     }
 
     fn halting(home: &Path) -> (Proactive, Arc<Background>) {
@@ -2863,9 +3084,6 @@ mod tests {
         );
         assert!(!p.halt.hard());
         assert!(!bg.halted());
-        let latch = HaltLatch::new(false);
-        assert_eq!(latch.resume(Stop::Soft, None, true), Resume::Unreadable);
-        assert!(!latch.hard());
     }
 
     /// B7: resume with no hard STOP in force changes nothing.
@@ -2888,10 +3106,10 @@ mod tests {
         std::fs::remove_file(&path).expect("rm");
         assert_eq!(p.stop_state(), (Stop::Hard, None, false));
         assert!(p.halt.hard());
-        let (tx, _rx) = mpsc::channel();
-        let (idle, token) = (AtomicBool::new(false), CancellationToken::new());
-        wake_tick(&p, &idle, &tx, &token, &mut idle_seen(), Instant::now()).expect("tick");
-        assert!(bg.halted(), "the next poll enforces the latched halt");
+        assert!(
+            bg.halted(),
+            "the REPL read halts background agents without a poll"
+        );
         assert_eq!(
             p.control().resume(),
             "[proactive] hard STOP released by /proactive resume"
@@ -2900,35 +3118,52 @@ mod tests {
         assert!(!bg.halted());
     }
 
-    /// Both STOP-reading paths meet the latch through `HaltLatch::observe` only.
+    /// Every STOP reader raises the latch through the same transition.
     #[test]
     fn every_stop_read_goes_through_observe() {
-        let src = include_str!("proactive.rs");
-        let prod = src.split_once("\n#[cfg(test)]\nmod tests {").unwrap().0;
-        assert_eq!(prod.matches("let hard = latch.observe(read);").count(), 1);
+        let prod = include_str!("proactive.rs")
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .unwrap()
+            .0;
+        let (before, latch) = prod.split_once("impl HaltLatch {").unwrap();
+        let (latch, after) = latch.split_once("impl Hold {").unwrap();
         assert_eq!(
-            prod.matches("if self.halt.observe(stop) && stop != Stop::Hard {")
-                .count(),
-            1
+            latch.matches(".observe(").count(),
+            3,
+            "read, poll and resume"
         );
-        assert_eq!(prod.matches(".observe(").count(), 2);
-        assert_eq!(
-            prod.matches("self.0.store(true").count(),
-            2,
-            "observe and resume's FileHard"
-        );
+        for outside in [before, after] {
+            assert!(!outside.contains(".observe("));
+            assert!(!outside.contains("HELD_HARD.store("));
+            assert!(!outside.contains(".set_halted("));
+            assert!(!outside.contains("hold.number +="));
+        }
+        for (reader, call) in [
+            ("setup", "halt.read()"),
+            ("wake_tick", "proactive.halt.poll("),
+            ("halt_tick", "unarmed.halt.poll("),
+            ("watch_gate_open", "halt.read()"),
+            ("held", "self.halt.read()"),
+            ("report_hard_after_recv", "self.halt.read()"),
+            ("stop_after_recv", "p.halt.read()"),
+            ("resume_reply", "self.halt.resume("),
+            ("repl_command_reply", "h.halt.read()"),
+        ] {
+            let body = prod
+                .split_once(&format!("fn {reader}("))
+                .or_else(|| prod.split_once(&format!("fn {reader}<")))
+                .unwrap()
+                .1
+                .split("\n}")
+                .next()
+                .unwrap();
+            assert!(body.contains(call), "{reader} must use {call}");
+        }
     }
 
     /// A file that says `hard` before any poll saw it: resume is refused and the latch rises.
     #[test]
     fn resume_refuses_an_unpolled_hard_file() {
-        let latch = HaltLatch::new(false);
-        assert_eq!(
-            latch.resume(Stop::Hard, Some(PathBuf::from("/h/STOP")), false),
-            Resume::FileHard(PathBuf::from("/h/STOP"))
-        );
-        assert!(latch.hard());
-        // Through the REPL control: background agents halt at once, before any poll.
         let home = tempfile::tempdir().expect("tmp");
         let (p, bg) = halting(home.path());
         let path = write_stop(home.path(), "STOP", "hard");
@@ -2946,15 +3181,20 @@ mod tests {
     /// B8: resume after the file is removed releases the halt.
     #[test]
     fn resume_releases_after_removal() {
-        let latch = HaltLatch::new(true);
-        assert_eq!(latch.resume(Stop::None, None, false), Resume::Released);
-        assert!(!latch.hard());
-        assert_eq!(latch.resume(Stop::None, None, false), Resume::NotHeld);
-        let latch = HaltLatch::new(true);
-        assert_eq!(
-            latch.resume(Stop::Soft, Some(PathBuf::from("/h/STOP")), false),
-            Resume::Released
-        );
+        for replacement in [None, Some("soft")] {
+            let home = tempfile::tempdir().unwrap();
+            let latch = HaltLatch::new(home.path().into(), None, None);
+            let path = write_stop(home.path(), "STOP", "hard");
+            assert_eq!(latch.read().level, Stop::Hard);
+            if let Some(soft) = replacement {
+                std::fs::write(path, soft).unwrap();
+            } else {
+                std::fs::remove_file(path).unwrap();
+            }
+            assert_eq!(latch.resume(&mut |_| {}), Resume::Released);
+            assert!(!latch.hard());
+            assert_eq!(latch.resume(&mut |_| {}), Resume::NotHeld);
+        }
     }
 
     /// B9: a latched hard STOP with its file gone still holds wakes.
@@ -2982,7 +3222,8 @@ mod tests {
             AfterWake::Stopped
         ));
         assert!(p.hub.ready(now), "the wake stays pending");
-        // wake_tick itself gates on the latched level: a consumed nudge is not re-sent.
+        // Once reported, the held STOP does not keep nudging the REPL.
+        p.halt.report_hard(&mut |_| {});
         while rx.try_recv().is_ok() {}
         p.nudged.store(false, Ordering::SeqCst);
         wake_tick(&p, &idle, &tx, &token, &mut seen, now).expect("tick");
@@ -3040,7 +3281,7 @@ mod tests {
         );
     }
 
-    /// The latched transition is reported once more, keyed on (level, file present).
+    /// Removing the file changes the stderr message, not the hard STOP event.
     #[test]
     fn latched_transition_is_reported_once() {
         let mut reported = (Stop::None, false);
@@ -3230,32 +3471,44 @@ mod tests {
     /// K4, K5: a read error (polled as Soft) keeps Hard, however many polls it lasts.
     #[test]
     fn halt_latch_error_keeps_hard() {
-        let latch = HaltLatch::new(false);
-        assert!(latch.observe(Stop::Hard));
+        let home = tempfile::tempdir().unwrap();
+        let latch = HaltLatch::new(home.path().into(), None, None);
+        let path = write_stop(home.path(), "STOP", "hard");
+        assert_eq!(latch.read().level, Stop::Hard);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(path).unwrap();
         for _ in 0..10 {
-            assert!(latch.observe(Stop::Soft));
+            let read = latch.read();
+            assert!(read.unreadable);
+            assert_eq!(read.level, Stop::Hard);
         }
     }
 
     /// chela#1041: no poll ever lowers the latch, whatever it reads.
     #[test]
     fn halt_latch_never_releases_on_its_own() {
-        let latch = HaltLatch::new(false);
-        assert!(latch.observe(Stop::Hard));
-        for read in [Stop::None, Stop::Soft].repeat(10) {
-            assert!(latch.observe(read));
+        let home = tempfile::tempdir().unwrap();
+        let latch = HaltLatch::new(home.path().into(), None, None);
+        let path = write_stop(home.path(), "STOP", "hard");
+        assert_eq!(latch.read().level, Stop::Hard);
+        for _ in 0..10 {
+            std::fs::write(&path, "soft").unwrap();
+            assert_eq!(latch.read().level, Stop::Hard);
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(latch.read().level, Stop::Hard);
         }
-        assert!(
-            HaltLatch::new(true).observe(Stop::None),
-            "a start-up hard holds"
-        );
     }
 
     /// K9: a read error (polled as Soft) with no earlier Hard does not raise the latch.
     #[test]
     fn halt_latch_error_without_hard_is_soft() {
-        let latch = HaltLatch::new(false);
-        assert!(!latch.observe(Stop::Soft));
+        let home = tempfile::tempdir().unwrap();
+        let latch = HaltLatch::new(home.path().into(), None, None);
+        std::fs::create_dir_all(home.path().join("proactive/STOP")).unwrap();
+        let read = latch.read();
+        assert!(read.unreadable);
+        assert_eq!(read.level, Stop::Soft);
+        assert!(!latch.hard());
     }
 
     /// A STOP path replaced by a directory while Hard never unhalts.
@@ -3294,7 +3547,7 @@ mod tests {
             Some(Arc::clone(&bg)),
             None,
         );
-        assert!(matches!(out, Setup::Unarmed(_)));
+        assert!(matches!(out, Setup::Armed(_)));
         assert!(bg.halted());
         assert!(!hub.armed());
     }
@@ -3306,10 +3559,11 @@ mod tests {
         let home = tempfile::tempdir().expect("tmp");
         let bg = Arc::new(Background::with_limits(1, 4));
         let unarmed = Unarmed {
-            background: Some(Arc::clone(&bg)),
-            home: home.path().to_path_buf(),
-            session: Some("a".to_string()),
-            halt: Arc::new(HaltLatch::new(false)),
+            halt: Arc::new(HaltLatch::new(
+                home.path().into(),
+                Some("a".into()),
+                Some(bg.clone()),
+            )),
         };
         let token = CancellationToken::new();
         let running = AtomicBool::new(true);
@@ -3319,15 +3573,15 @@ mod tests {
         write_stop(home.path(), "STOP-a", "hard");
         halt_tick(&unarmed, &running, &token, &mut seen);
         assert!(bg.halted() && token.is_cancelled());
-        assert!(seen.cancelled);
+        assert_ne!(seen.cancelled, 0);
     }
 
-    /// B4 (chela#1041): a hard STOP at start survives the file's removal in an unarmed
-    /// session; `/proactive resume` releases it and the hub stays unarmed.
+    /// A hard STOP added to a startup-soft session survives file removal.
+    /// Resume releases the hard STOP but does not arm the hub.
     #[test]
     fn unarmed_session_hard_survives_removal() {
         let home = tempfile::tempdir().expect("tmp");
-        let path = write_stop(home.path(), "STOP", "hard");
+        let path = write_stop(home.path(), "STOP", "soft");
         let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
         let bg = Arc::new(Background::with_limits(1, 4));
         let setup = setup(
@@ -3341,6 +3595,8 @@ mod tests {
         let Setup::Unarmed(unarmed) = setup else {
             panic!("expected unarmed");
         };
+        std::fs::write(&path, "hard").unwrap();
+        assert!(control.held());
         std::fs::remove_file(&path).expect("rm");
         let (token, running) = (CancellationToken::new(), AtomicBool::new(false));
         let mut seen = idle_seen();
@@ -3353,7 +3609,7 @@ mod tests {
             "[proactive] hard STOP released by /proactive resume"
         );
         halt_tick(&unarmed, &running, &token, &mut seen);
-        assert!(!bg.halted() && !seen.cancelled);
+        assert!(!bg.halted() && seen.cancelled == 0);
         assert!(!hub.armed());
     }
 
@@ -3386,7 +3642,6 @@ mod tests {
     fn stop_after_recv_reports_changes() {
         let home = tempfile::tempdir().expect("tmp");
         let p = proactive(home.path(), None);
-        let token = CancellationToken::new();
         // Returning to None changes the recorded state but must not report a STOP.
         let mut reported = (Stop::Soft, true);
         for (stop, text) in [(Stop::None, ""), (Stop::Soft, "soft"), (Stop::Hard, "hard")] {
@@ -3395,28 +3650,18 @@ mod tests {
                 vec![]
             } else {
                 let path = write_stop(home.path(), "STOP-a", text);
-                vec![
-                    format!(
-                        "stderr: {}",
-                        latched_line(hard, &path.display().to_string())
-                    ),
-                    format!("stop: {hard} {}", path.display()),
-                ]
+                vec![format!("stop: {hard} {}", path.display())]
             };
             for expected in [expected, vec![]] {
                 let mut reports = Vec::new();
-                let actual = stop_after_recv(&p, &token, &mut reported, &mut |report| {
-                    reports.push(match report {
-                        WakeReport::Stderr(line) => format!("stderr: {line}"),
-                        WakeReport::Event(Event::ProactiveStop { hard, path }) => {
-                            format!("stop: {hard} {path}")
-                        }
-                        _ => panic!("{stop:?}: unexpected report"),
-                    });
+                let actual = stop_after_recv(&p, &mut reported, &mut |event| match event {
+                    Event::ProactiveStop { hard, path } => {
+                        reports.push(format!("stop: {hard} {path}"))
+                    }
+                    _ => panic!("{stop:?}: unexpected report"),
                 });
                 assert_eq!(actual, stop);
-                assert_eq!(reports, expected, "{stop:?}: reports in order");
-                assert_eq!(token.is_cancelled(), hard, "{stop:?}: token cancellation");
+                assert_eq!(reports, expected, "{stop:?}");
             }
         }
     }
