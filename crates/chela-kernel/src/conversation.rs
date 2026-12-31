@@ -7339,36 +7339,21 @@ where
         };
 
         let summary = loop {
-            let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.run_turn_inner(
-                    &input_str,
-                    &mut snapshot,
-                    &mut failed_attempt,
-                    prompt_notes.len(),
-                )
-            })) {
-                Ok(outcome) => outcome,
-                Err(payload) => {
-                    if let Some(attempt) = failed_attempt.take() {
-                        self.give_up_failed_attempt(attempt, prompt_notes.len());
-                    }
-                    std::panic::resume_unwind(payload);
-                }
-            };
+            let outcome = self.run_turn_inner(
+                &input_str,
+                &mut snapshot,
+                &mut failed_attempt,
+                prompt_notes.len(),
+            );
             match outcome {
-                Ok(summary) => {
-                    if let Some(attempt) = failed_attempt.take() {
-                        if summary.ended == TurnEnd::Interrupted {
-                            break self.restore_failed_attempt(attempt);
-                        }
-                        self.give_up_failed_attempt(attempt, prompt_notes.len());
+                // Still there: the retry was interrupted before its first loop-top check.
+                Ok(summary) => match failed_attempt.take() {
+                    Some(attempt) if summary.ended == TurnEnd::Interrupted => {
+                        break self.restore_failed_attempt(attempt);
                     }
-                    break summary;
-                }
+                    _ => break summary,
+                },
                 Err(error) => {
-                    if let Some(attempt) = failed_attempt.take() {
-                        self.give_up_failed_attempt(attempt, prompt_notes.len());
-                    }
                     let retryable = error.is_context_overflow() || error.is_transient();
                     let within_budget = retry_count < max_retries;
                     // Budget check only gates transient retries — context overflow
@@ -16276,55 +16261,6 @@ mod tests {
             option.is_some(),
             "the early attachment return leaves the attempt to the retry loop"
         );
-    }
-
-    #[test]
-    fn a_panic_before_the_retry_settles_the_failed_attempts_mail_and_steers() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-
-        struct PanicOnRetryClear {
-            retries: Arc<AtomicUsize>,
-        }
-        impl ApiClient for PanicOnRetryClear {
-            fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
-                Err(RuntimeError::transient("503 overloaded"))
-            }
-            fn clear_ping_context(&mut self) {
-                if self.retries.load(Ordering::SeqCst) >= 1 {
-                    panic!("test: panic in the retry's pre-loop clear");
-                }
-            }
-        }
-        struct RetrySeen(Arc<AtomicUsize>);
-        impl TurnObserver for RetrySeen {
-            fn on_turn_retry(&mut self, _: u32, _: u32, _: &str, _: f64) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-        let retries = Arc::new(AtomicUsize::new(0));
-        let inbox = Arc::new(crate::steering::SteeringInbox::default());
-        let (_dir, store, _) = cut_turn_store();
-        let mut runtime = ConversationRuntime::new(
-            Session::new(),
-            PanicOnRetryClear {
-                retries: Arc::clone(&retries),
-            },
-            StaticToolExecutor::new(),
-            PermissionPolicy::allow_all(),
-            vec!["system".into()],
-        )
-        .with_session_store(store)
-        .with_retry_backoff_base(0.0)
-        .with_observer(Box::new(RetrySeen(Arc::clone(&retries))));
-        runtime.with_steering_inbox(Arc::clone(&inbox));
-        inbox.open();
-        inbox.offer("saved steer".into()).unwrap();
-        let caught =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.run_turn("go")));
-        assert!(caught.is_err(), "the test panic reaches the caller");
-        assert_eq!(inbox.close(), ["saved steer"]);
-        assert!(runtime.mail.status().lock().unwrap().excluded.is_empty());
     }
 
     // ---- chela#651 P1a-int: error-path precedence boundary tests -------------

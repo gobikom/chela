@@ -1,4 +1,4 @@
 # Refs #771: keep a failed attempt's work when an interrupt lands just before the retry.
-# Production LOC: chela-kernel 23990 to 24072.
+# Production LOC: chela-kernel 23990 to 24057.
 [budgets]
-chela-kernel = 82
+chela-kernel = 67
