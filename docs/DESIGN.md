@@ -1572,7 +1572,11 @@ resume(session_id) -> session                           # reattach from SQLite s
   sweeps its groups, including monitors, if it can still run and finishes in that time; a
   command that is only starting can be missed. Other tools finish before `turn_end {stop_reason: interrupted}`;
   `interrupt_pending {tool}` reports the wait (MCP has a request timeout; a blocked syscall
-  has no bound). `await_reply` checks the token on each ~100 ms poll instead.
+  has no bound). `await_reply` checks the token on each ~100 ms poll instead. When the kernel
+  returns an interrupted turn, it saves the accepted prompt, completed messages and tool
+  results, spend, and an interruption note. `--continue <id>` restores that history and
+  continues with the next turn number; unfinished streamed text is not saved. An attachment
+  prompt stopped before it is sent leaves no turn. Framed stdin EOF alone drains queued work.
 - **One-shot signals:** TERM, INT, HUP and QUIT sweep tracked groups before exiting by the signal.
   A process's own thread can still reap an unowned group leader while the sweep holds its group number.
   A nested `chela -p` started by a command gets the same signal grace as the outer one-shot,

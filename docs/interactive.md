@@ -104,6 +104,9 @@ Likewise chela exits (policy block) instead of starting a fresh session when `--
 fresh session replaces the named one only when there is no such session or it has no goal. A goal-bearing
 session still owned by a live process counts: retry after up to 120 s, or start without
 `--resume`/`--continue`.
+An interrupted turn keeps its prompt and completed work in history, with an interruption
+note but no unfinished streamed text. `--continue <id>` restores it and uses the next turn
+number. An attachment prompt stopped before it is sent is not saved.
 Resuming a session that recorded a handoff commit (`--continue <id> --result`, or `--continue` /
 `--resume`, which resume the directory's latest session) also checks the git HEAD of the
 working directory: if HEAD cannot be read there (not a repository, git fails) or names another

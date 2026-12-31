@@ -3008,6 +3008,76 @@ fn framed_eof_drains_queued_prompts_before_reader_dead() {
     );
 }
 
+#[test]
+fn framed_continue_keeps_prompt_after_stdin_closes_during_streaming() {
+    for interrupt in [false, true] {
+        let sandbox = Sandbox::new();
+        let release = Gate::default();
+        let hold = release.clone();
+        let mock = Mock::start(move |_, n| {
+            if n == 0 {
+                let mut reply = Reply::text("first answer still streaming\n");
+                reply.hold_tail = Some(hold.clone());
+                reply
+            } else {
+                Reply::text("resumed answer")
+            }
+        });
+        let mut chat = Chat::start_as(
+            Loop::Framed,
+            &sandbox,
+            &mock,
+            &["--include-partial-messages"],
+        );
+        chat.say("first prompt to keep");
+        chat.wait_event("message_delta", "first answer still streaming");
+        if interrupt {
+            let id = chat.frame(json!({"type": "interrupt"}));
+            assert_eq!(chat.wait_ack(&id)["status"], "accepted");
+        }
+        chat.stdin.take();
+        if !interrupt {
+            // EOF alone lets in-flight and queued prompts finish.
+            release.open();
+        }
+        chat.assert_exit(10, Some("reader_dead"));
+        release.open();
+        if interrupt {
+            assert!(
+                chat.has(Evidence::Event("turn_end", "interrupted")),
+                "{}",
+                chat.report()
+            );
+        }
+
+        let id = sandbox.only_session_id();
+        let mut resumed = Chat::start_as(Loop::Framed, &sandbox, &mock, &["--continue", &id]);
+        resumed.say("next prompt after resume");
+        resumed.wait_turns(1);
+        let bodies = mock.bodies();
+        let request = &bodies[1];
+        assert!(
+            request.contains("first prompt to keep"),
+            "not resumed: {request}"
+        );
+        assert_eq!(
+            request.contains("preceding turn was interrupted"),
+            interrupt,
+            "{request}"
+        );
+        assert_eq!(
+            request.contains("first answer still streaming"),
+            !interrupt,
+            "{request}"
+        );
+        assert!(resumed
+            .events()
+            .iter()
+            .any(|e| e["type"] == "turn_start" && e["turn"] == 2));
+        resumed.finish();
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn child_failure_reason_uses_the_provider_error() {
@@ -3599,6 +3669,7 @@ fn is_parent(body: &str) -> bool {
 struct Reply {
     status: &'static str,
     body: String,
+    hold_tail: Option<Gate>,
 }
 
 impl Reply {
@@ -3617,6 +3688,7 @@ impl Reply {
         Self {
             status: "200 OK",
             body,
+            hold_tail: None,
         }
     }
 
@@ -3684,6 +3756,7 @@ impl Reply {
     fn failed(status: &'static str, message: &str) -> Self {
         Self {
             status,
+            hold_tail: None,
             body: json!({"type": "error", "error": {"type": "invalid_request_error", "message": message}}).to_string(),
         }
     }
@@ -3714,13 +3787,23 @@ impl Mock {
                         bodies.len() - 1
                     };
                     let reply = script(&body, n);
+                    let (head, tail) = if reply.hold_tail.is_some() {
+                        reply
+                            .body
+                            .split_at(reply.body.find("event: message_delta").unwrap())
+                    } else {
+                        (reply.body.as_str(), "")
+                    };
                     let _ = write!(
                         stream,
-                        "HTTP/1.1 {}\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        "HTTP/1.1 {}\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{head}",
                         reply.status,
                         reply.body.len(),
-                        reply.body
                     );
+                    if let Some(gate) = reply.hold_tail {
+                        gate.wait();
+                        let _ = stream.write_all(tail.as_bytes());
+                    }
                 });
             }
         });

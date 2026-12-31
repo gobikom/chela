@@ -15,8 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chela_context::compaction::before_truncation_notice;
 use chela_context::{
     context_window_for, pricing_for, AcStatus, AcceptanceCriterion, ArchivedTaskRecord,
-    ContentBlock, ConversationMessage, DelegationInfo, Session, SessionStore, Spend, TaskPhase,
-    TaskState, TokenBudget, TokenUsage, UsageTracker, CONTEXT_OVERFLOW_PHRASES,
+    ContentBlock, ConversationMessage, DelegationInfo, MessageRole, Session, SessionStore, Spend,
+    TaskPhase, TaskState, TokenBudget, TokenUsage, UsageTracker, CONTEXT_OVERFLOW_PHRASES,
 };
 
 use chela_hooks::{CompactHookPayload, HookEngine, PostCompactRun, PreCompactOutcome};
@@ -7233,21 +7233,10 @@ where
             this.recall_section_index = None;
         };
 
-        loop {
-            let result = self.run_turn_inner(&input_str);
-            match result {
-                Ok(summary) => {
-                    self.plan_notes_taken.clear();
-                    cleanup_prompts(self, turn_base_len);
-                    // chela#651 P1a (L2 I1): an INTERRUPTED turn, like a failed
-                    // one below, never delivered the input's effect — evict its
-                    // hash so the user's re-send runs instead of DuplicateSkipped.
-                    if summary.ended == TurnEnd::Interrupted {
-                        forget_input(self);
-                    }
-                    self.perform_learn(&summary);
-                    return Ok(summary);
-                }
+        let summary = loop {
+            let first_attempt_id = self.session.next_id;
+            match self.run_turn_inner(&input_str) {
+                Ok(summary) => break summary,
                 Err(error) => {
                     let retryable = error.is_context_overflow() || error.is_transient();
                     let within_budget = retry_count < max_retries;
@@ -7308,6 +7297,19 @@ where
                     }
 
                     retry_count += 1;
+                    // Overflow compacts the pre-attempt history. If interrupted there,
+                    // retain completed work, but leave mail/steers to the usual rollback.
+                    let completed = error.is_context_overflow().then(|| {
+                        self.session
+                            .messages
+                            .iter()
+                            .filter(|m| {
+                                m.id >= first_attempt_id
+                                    && matches!(m.role, MessageRole::Assistant | MessageRole::Tool)
+                            })
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    });
                     self.rollback_to_snapshot(&snapshot);
                     // chela#839 (review R1): re-offer steers the rollback
                     // truncated, so the retried attempt injects them again.
@@ -7367,15 +7369,25 @@ where
                         }
                         // An interrupt during this compaction is not a decline.
                         if self.interrupt_ends_turn(false) {
-                            self.keep_plan_notes();
-                            cleanup_prompts(self, turn_base_len);
-                            forget_input(self);
+                            // The failed attempt was rolled back before compaction. Restore
+                            // the prompt and completed work, not expanded attachments or mail.
+                            self.set_turn_number(snapshot.turn_number + 1);
+                            let mut prompt = input_str.clone();
+                            if !self.turn_attachment_block.is_empty() {
+                                prompt.push_str(&attachment_placeholder(
+                                    self.turn_attachment_block.len(),
+                                ));
+                            }
+                            self.session.push(ConversationMessage::user_text(prompt));
+                            for message in completed.into_iter().flatten() {
+                                self.session.push(message);
+                            }
                             let _ = writeln!(
                                 std::io::stderr(),
                                 "[chela] turn interrupted during overflow compaction; the {} error is dropped",
                                 error.kind()
                             );
-                            return Ok(self.interrupted_turn());
+                            break self.interrupted_turn();
                         }
                         // chela#570: compact declined (local estimate under
                         // target) but the provider still rejects. After 2
@@ -7436,7 +7448,21 @@ where
                     snapshot = self.turn_snapshot();
                 }
             }
+        };
+        self.plan_notes_taken.clear();
+        cleanup_prompts(self, turn_base_len);
+        if summary.ended == TurnEnd::Interrupted {
+            // An interrupted prompt can be sent again inside the dedup window.
+            forget_input(self);
+            if self.turn_number != snapshot.turn_number {
+                self.session.push(ConversationMessage::injected_text(
+                    "[chela: The preceding turn was interrupted before it finished.]",
+                ));
+                self.persist_session();
+            }
         }
+        self.perform_learn(&summary);
+        Ok(summary)
     }
 
     /// chela#518: mutable access to the boxed API client so the `/model`
@@ -7741,6 +7767,9 @@ where
                 ended: TurnEnd::ContextExhausted,
             });
         }
+        if !self.turn_attachment_block.is_empty() && self.interrupt_ends_turn(false) {
+            return Ok(self.interrupted_turn());
+        }
         self.verify_attempt_count = 0;
         self.ensure_task_bookmark();
         self.turn_number += 1;
@@ -7818,17 +7847,6 @@ where
             self.session
                 .push(ConversationMessage::user_text(user_input));
         } else {
-            // chela#77: a turn interrupted before anything was sent leaves no trace.
-            if self.interrupt_ends_turn(false) {
-                return Ok(TurnSummary {
-                    assistant_messages: Vec::new(),
-                    tool_results: Vec::new(),
-                    iterations: 0,
-                    usage: self.usage_tracker.cumulative_usage(),
-                    context_exhausted: false,
-                    ended: TurnEnd::Interrupted,
-                });
-            }
             let note = attachment_placeholder(self.turn_attachment_block.len());
             let placeholder = format!("{user_input}{note}");
             let index = self.session.messages.len();
@@ -11781,6 +11799,7 @@ mod tests {
 
         let token = crate::interrupt::CancellationToken::new();
         let ran = Rc::new(RefCell::new(Vec::new()));
+        let (_dir, store, _) = cut_turn_store();
         let mut runtime = ConversationRuntime::new(
             Session::new(),
             TwoToolsThenCheck { calls: 0 },
@@ -11790,7 +11809,8 @@ mod tests {
             },
             PermissionPolicy::allow_all(),
             vec!["system".to_string()],
-        );
+        )
+        .with_session_store(store);
         runtime.with_interrupt_token(token.clone());
 
         let first = runtime.run_turn("go").expect("interrupted turn is Ok");
@@ -11806,10 +11826,30 @@ mod tests {
             });
         assert!(skipped, "the skipped tool gets an error tool_result");
 
-        // The supervisor re-arms the token before the next turn; it then runs.
+        let saved = runtime
+            .session_store()
+            .unwrap()
+            .load_runtime_state()
+            .unwrap();
+        assert_eq!(saved.turn_number, 1);
+        assert_eq!(saved.spend, Some(runtime.spend()));
+        assert!(runtime.spend().calls > 0);
+        let messages = &saved.session.messages;
+        assert_eq!(messages[0].plain_text(), "go");
+        let tail = &messages[messages.len() - 4..];
+        assert_eq!(tail[0].role, MessageRole::Assistant);
+        assert_eq!(tail[1].role, MessageRole::Tool);
+        assert_eq!(tail[2].role, MessageRole::Tool);
+        assert_eq!(tail[3].origin, chela_context::MessageOrigin::Injected);
+        assert!(tail[3].plain_text().contains("interrupted"));
+
+        // Run the next provider call with the session reloaded from SQLite.
+        runtime.session = saved.session;
+        runtime.set_turn_number(saved.turn_number);
         token.reset();
         let second = runtime.run_turn("again").expect("next turn runs");
         assert_ne!(second.ended, TurnEnd::Interrupted);
+        assert_eq!(runtime.turn_number, 2);
     }
 
     /// chela#651 P1a (L2 I1): an interrupted turn releases its dedup slot —
@@ -11891,6 +11931,80 @@ mod tests {
         assert_eq!(*calls.borrow(), 2);
     }
 
+    fn cut_turn_store() -> (tempfile::TempDir, chela_context::SessionStore, i64) {
+        use chela_context::ledger::{CanonCwd, SystemClock};
+        use chela_context::mailbox::{send, NewMail};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        let cwd = CanonCwd::resolve(dir.path()).unwrap();
+        let store = chela_context::SessionStore::open_or_create(&path, "m", cwd.as_str()).unwrap();
+        let mail = send(
+            &mut rusqlite::Connection::open(path).unwrap(),
+            &SystemClock,
+            &NewMail {
+                addressed_session_id: store.session_id().to_string(),
+                sender: "test sender".to_string(),
+                cwd,
+                cross_cwd: false,
+                dedupe_key: None,
+                body: "pending test mail".to_string(),
+                dispatch: None,
+            },
+        )
+        .unwrap();
+        (dir, store, mail.id)
+    }
+
+    #[test]
+    fn cut_at_loop_top_is_saved_without_acknowledging_unread_mail() {
+        let (_dir, store, mail_id) = cut_turn_store();
+        let token = crate::interrupt::CancellationToken::new();
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            RecordingClient(requests.clone()),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec![],
+        )
+        .with_session_store(store);
+        runtime.with_interrupt_token(token.clone());
+        token.cancel();
+        for number in 1..=2 {
+            assert_eq!(
+                runtime.run_turn("same prompt").unwrap().ended,
+                TurnEnd::Interrupted
+            );
+            let saved = runtime
+                .session_store()
+                .unwrap()
+                .load_runtime_state()
+                .unwrap();
+            let pending = runtime
+                .session_store()
+                .unwrap()
+                .mail_pull(&Default::default())
+                .unwrap();
+            assert_eq!(
+                pending.iter().map(|row| row.id).collect::<Vec<_>>(),
+                [mail_id]
+            );
+            assert_eq!(saved.turn_number, number);
+            assert_eq!(saved.session.messages.len(), number as usize * 2);
+            let tail = &saved.session.messages[saved.session.messages.len() - 2..];
+            assert_eq!(tail[0].plain_text(), "same prompt");
+            assert_eq!(tail[1].origin, chela_context::MessageOrigin::Injected);
+            assert!(tail[1].plain_text().contains("interrupted"));
+        }
+        assert!(requests.borrow().is_empty());
+        token.reset();
+        assert_eq!(
+            runtime.run_turn("same prompt").unwrap().ended,
+            TurnEnd::AssistantStopped
+        );
+        assert_eq!(runtime.turn_number, 3);
+    }
+
     /// chela#651 P1a-int: a provider request that the interrupt DROPPED comes
     /// back as an error; with the token cancelled that error is the interrupt,
     /// so the turn ends `Interrupted` — not a failed turn, not a retry.
@@ -11910,6 +12024,7 @@ mod tests {
             }
         }
         let token = crate::interrupt::CancellationToken::new();
+        let (_dir, store, mail_id) = cut_turn_store();
         let mut runtime = ConversationRuntime::new(
             Session::new(),
             DroppedByInterrupt {
@@ -11918,10 +12033,30 @@ mod tests {
             StaticToolExecutor::new(),
             PermissionPolicy::allow_all(),
             vec!["system".to_string()],
-        );
+        )
+        .with_session_store(store);
         runtime.with_interrupt_token(token.clone());
+        runtime.set_attachment_block(ATTACHMENT_BLOCK.to_string());
         let summary = runtime.run_turn("go").expect("interrupted turn is Ok");
         assert_eq!(summary.ended, TurnEnd::Interrupted);
+        let store = runtime.session_store().unwrap();
+        let saved = store.load_runtime_state().unwrap();
+        assert_eq!(saved.turn_number, 1);
+        assert_eq!(saved.spend, Some(runtime.spend()));
+        assert_eq!(
+            saved.session.messages[0].plain_text(),
+            format!(
+                "go{}",
+                super::attachment_placeholder(ATTACHMENT_BLOCK.len())
+            )
+        );
+        assert_eq!(saved.session.messages[1].mail_ids, [mail_id]);
+        assert!(store.mail_pull(&Default::default()).unwrap().is_empty());
+        assert_eq!(runtime.mail_status().lock().unwrap().acks_total, 1);
+        assert_eq!(
+            saved.session.messages[2].origin,
+            chela_context::MessageOrigin::Injected
+        );
 
         // Control: the same error with no interrupt is still a failed turn.
         token.reset();
@@ -14830,16 +14965,27 @@ mod tests {
 
     /// chela#651 P1a-int: on the context-overflow retry path, an interrupt that
     /// lands during the compaction ends the turn `Interrupted` THERE — no retry
-    /// is scheduled (no `turn_retry`, no backoff), the session is untouched and
-    /// the input's dedup slot is released. Red without the post-`compact_now`
-    /// check: the turn then goes through one retry before the loop-top poll.
+    /// is scheduled (no `turn_retry`, no backoff). The old history survives,
+    /// and the cut prompt is saved and can be sent again.
     #[test]
     fn an_interrupt_during_overflow_compaction_ends_the_turn_without_a_retry() {
         struct OverflowWhileSummaryInterrupted {
             token: crate::interrupt::CancellationToken,
+            calls: usize,
         }
         impl ApiClient for OverflowWhileSummaryInterrupted {
             fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    return Ok(finished(vec![
+                        AssistantEvent::ToolUse {
+                            id: "completed".into(),
+                            name: "noop".into(),
+                            input: "{}".into(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ]));
+                }
                 if request.messages[0]
                     .plain_text()
                     .starts_with("Summarise this conversation:")
@@ -14866,15 +15012,18 @@ mod tests {
         }
         let token = crate::interrupt::CancellationToken::new();
         let retries = Rc::new(RefCell::new(0));
+        let (_dir, store, mail_id) = cut_turn_store();
         let mut runtime = ConversationRuntime::new(
             session,
             OverflowWhileSummaryInterrupted {
                 token: token.clone(),
+                calls: 0,
             },
-            StaticToolExecutor::new(),
+            StaticToolExecutor::new().register("noop", |_| Ok("completed output".into())),
             PermissionPolicy::allow_all(),
             vec!["system".to_string()],
         )
+        .with_session_store(store)
         .with_context_window(1_000)
         .with_observer(Box::new(CountRetries(Rc::clone(&retries))));
         runtime.with_interrupt_token(token.clone());
@@ -14886,14 +15035,17 @@ mod tests {
             0,
             "a retry was scheduled after the interrupt"
         );
-        let messages = &runtime.session().messages;
-        assert_eq!(
-            messages.len(),
-            20,
-            "the session changed: {}",
-            messages.len()
-        );
+        let store = runtime.session_store().unwrap();
+        let saved = store.load_runtime_state().unwrap();
+        assert_eq!(saved.turn_number, 1);
+        let messages = &saved.session.messages;
+        assert_eq!(messages.len(), 24);
         assert_eq!(messages[0].plain_text(), "x".repeat(4_000));
+        assert_eq!(messages[20].plain_text(), "go");
+        assert_eq!(messages[21].role, MessageRole::Assistant);
+        assert!(messages[22].plain_text().contains("completed output"));
+        assert!(messages[23].plain_text().contains("interrupted"));
+        assert_eq!(store.mail_pull(&Default::default()).unwrap()[0].id, mail_id);
         // The dedup slot was released: the same prompt runs again (not skipped).
         token.reset();
         let again = runtime.run_turn("go");
@@ -19707,13 +19859,15 @@ for line in sys.stdin:
     fn an_interrupt_before_the_first_call_does_not_leave_the_attachment_behind() {
         let token = crate::interrupt::CancellationToken::new();
         let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (_dir, store, _) = cut_turn_store();
         let mut runtime = ConversationRuntime::new(
             Session::new(),
             RecordingClient(requests.clone()),
             StaticToolExecutor::new(),
             PermissionPolicy::allow_all(),
             vec!["sys".to_string()],
-        );
+        )
+        .with_session_store(store);
         runtime.with_interrupt_token(token.clone());
         runtime.set_attachment_block(ATTACHMENT_BLOCK.to_string());
         token.cancel();
@@ -19728,8 +19882,24 @@ for line in sys.stdin:
             runtime.session.messages.is_empty(),
             "the canceled prompt left no message at all"
         );
+        let saved = runtime
+            .session_store()
+            .unwrap()
+            .load_runtime_state()
+            .unwrap();
+        assert_eq!(saved.turn_number, 0);
+        assert!(saved.session.messages.is_empty());
         token.reset();
         runtime.run_turn("next question").expect("next turn");
+        assert_eq!(
+            runtime
+                .session_store()
+                .unwrap()
+                .load_runtime_state()
+                .unwrap()
+                .turn_number,
+            1
+        );
         let seen = requests.borrow();
         assert_eq!(seen.len(), 1);
         assert!(
