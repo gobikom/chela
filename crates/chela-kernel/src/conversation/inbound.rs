@@ -267,8 +267,12 @@ impl Inbound {
 
     /// A rollback truncated this turn's messages: their entries go (the retry pulls the rows
     /// again) and each is charged once. Older entries are never charged here (B39).
-    pub(crate) fn rollback(&mut self, session: &Session, mut store: Option<&mut SessionStore>) {
-        let present = |e: &MailEntry| session.messages.iter().any(|m| m.id == e.message_id);
+    pub(crate) fn rollback(
+        &mut self,
+        messages: &[ConversationMessage],
+        mut store: Option<&mut SessionStore>,
+    ) {
+        let present = |e: &MailEntry| messages.iter().any(|m| m.id == e.message_id);
         let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unacked)
             .into_iter()
             .partition(present);
@@ -847,29 +851,48 @@ mod tests {
         assert_eq!(h.shown(m2), 0);
     }
 
-    /// B24/B25: an interrupted turn, or one whose save failed, then the task archive: the
-    /// archive acks the row once. Mutation (h) reds this.
+    /// An interrupted turn acks mail at its save. A failed save leaves mail pending until
+    /// the task archive retries the save. Either way the archive must not acknowledge twice.
     #[test]
-    fn b24_b25_interrupted_or_busy_then_archive_delivers() {
+    fn interrupted_save_or_archive_delivers_mail_once() {
         for busy in [false, true] {
             let mut h = h();
             let m = h.put("hello");
             let token = crate::interrupt::CancellationToken::new();
             h.rt.with_interrupt_token(token.clone());
-            let first = if busy {
-                h.sql(FAIL_SAVES);
-                Step::Text
-            } else {
-                Step::Do(Box::new(move || token.cancel()))
-            };
-            h.turn(vec![first, Step::Tool]).unwrap();
-            assert_eq!(h.row(m).state, MailState::Pending);
             if busy {
+                h.sql(FAIL_SAVES);
+            }
+            let summary = h
+                .turn(vec![Step::Do(Box::new(move || token.cancel())), Step::Tool])
+                .unwrap();
+            assert_eq!(summary.ended, crate::TurnEnd::Interrupted);
+            assert_eq!(h.degraded(), busy);
+            if busy {
+                assert_eq!(h.row(m).state, MailState::Pending);
                 h.sql(SAVES_OK);
+            } else {
+                h.delivered(m);
             }
             h.rt.archive_completed_task(TaskOutcome::Done);
             assert_eq!(h.delivered(m), h.carrying(m).first().copied());
+            assert_eq!(h.status().acks_total, 1);
         }
+    }
+
+    #[test]
+    fn ordinary_busy_save_then_archive_delivers_mail_once() {
+        let mut h = h();
+        let m = h.put("hello");
+        h.sql(FAIL_SAVES);
+        let summary = h.turn(vec![Step::Text]).unwrap();
+        assert_eq!(summary.ended, crate::TurnEnd::AssistantStopped);
+        assert!(h.degraded());
+        assert_eq!(h.row(m).state, MailState::Pending);
+        h.sql(SAVES_OK);
+        h.rt.archive_completed_task(TaskOutcome::Done);
+        assert_eq!(h.delivered(m), h.carrying(m).first().copied());
+        assert_eq!(h.status().acks_total, 1);
     }
 
     /// B26 + B36: after a reset (message ids restart) the row is eligible, re-injected and

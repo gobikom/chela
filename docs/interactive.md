@@ -113,6 +113,11 @@ Likewise chela exits (policy block) instead of starting a fresh session when `--
 fresh session replaces the named one only when there is no such session or it has no goal. A goal-bearing
 session still owned by a live process counts: retry after up to 120 s, or start without
 `--resume`/`--continue`.
+When an interrupted turn has opened a history entry, chela attempts to save the history as it
+stands, with an interruption note but no unfinished streamed text. Compaction can fold the
+prompt and earlier work into a summary. `--continue <id>` restores the last saved history.
+If the kernel stops an attachment turn at its initial interrupt check, it adds no message.
+Attachment contents are not stored in the prompt; the saved prompt uses a placeholder.
 Resuming a session that recorded a handoff commit (`--continue <id> --result`, or `--continue` /
 `--resume`, which resume the directory's latest session) also checks the git HEAD of the
 working directory: if HEAD cannot be read there (not a repository, git fails) or names another
