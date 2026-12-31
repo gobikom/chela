@@ -1185,13 +1185,24 @@ fn resize_terminal<B: FreshBackend>(
     terminal: &mut Terminal<B>,
     app: &mut App,
 ) -> Result<u16, B::Error> {
-    let size = terminal.size()?;
-    if let Some(area) = resize_area(terminal, app, size)? {
-        relocate(terminal, area)?;
-        app.frame_rows.clear();
-        app.frame_cursor = Position::ORIGIN;
+    let mut size = terminal.size()?;
+    for _ in 0..3 {
+        if size == app.screen_size || size.width == 0 || size.height == 0 {
+            break;
+        }
+        let cursor = terminal.backend_mut().get_cursor_position()?;
+        let current = terminal.size()?;
+        if size == current {
+            let area = resize_area(terminal, app, size, cursor)?;
+            relocate(terminal, area)?;
+            app.frame_rows.clear();
+            app.frame_cursor = Position::ORIGIN;
+            app.screen_size = size;
+            break;
+        }
+        size = current;
     }
-    app.screen_size = size;
+    // Keep the old placement while the screen cannot be written to.
     Ok(size.width)
 }
 
@@ -1201,17 +1212,15 @@ fn resize_area<B: Backend>(
     terminal: &mut Terminal<B>,
     app: &App,
     size: Size,
-) -> Result<Option<Rect>, B::Error> {
-    if size == app.screen_size {
-        return Ok(None);
-    }
+    cursor: Position,
+) -> Result<Rect, B::Error> {
     let old_area = terminal.get_frame().area();
-    if size.width == 0 || size.height == 0 {
-        return Ok(Some(Rect::ZERO));
-    }
-    let cursor = terminal.backend_mut().get_cursor_position()?;
-    let top =
-        resized_top(cursor, app.frame_cursor, &app.frame_rows, size, old_area).min(size.height);
+    let top = if app.frame_cursor.y == u16::MAX {
+        // A resize interrupted a transcript write. The cursor no longer marks the frame.
+        size.height
+    } else {
+        resized_top(cursor, app.frame_cursor, &app.frame_rows, size, old_area).min(size.height)
+    };
     let height = size.height.min(VIEWPORT_ROWS);
     let scroll = top.saturating_sub(size.height - height);
     let screen = terminal.backend_mut();
@@ -1223,53 +1232,54 @@ fn resize_area<B: Backend>(
         screen.set_cursor_position((0, size.height - 1))?;
         screen.append_lines(scroll)?;
     }
-    Ok(Some(Rect::new(0, top - scroll, size.width, height)))
+    Ok(Rect::new(0, top - scroll, size.width, height))
 }
 
 fn resized_top(cursor: Position, old: Position, rows: &[Vec<u16>], size: Size, area: Rect) -> u16 {
-    // The column distinguishes clipping from wrapping when the cursor itself
-    // wrapped. If both models give the same column, prefer the later row.
-    let clipped_x = old.x.min(size.width.saturating_sub(1));
-    // A clipped cursor can be pinned to the last row without the frame moving.
-    // Do not infer a higher frame boundary from that reply.
-    let clipped_top = if cursor.y == size.height.saturating_sub(1) {
+    let clipped_x = old.x.min(size.width - 1);
+    // Height clipping can pin the cursor without moving any of the visible frame.
+    let clipped_top = if cursor.y == size.height - 1 {
         cursor.y.saturating_sub(old.y).max(area.y.min(size.height))
     } else {
         cursor.y.saturating_sub(old.y)
     };
-    if cursor.x == clipped_x || size.width >= area.width || size.width < 2 {
+    // Widening can join rows, so the old vertical offset is not a safe bound.
+    if size.width > area.width && !rows.is_empty() {
+        return cursor.y;
+    }
+    if size.width >= area.width || size.width < 2 {
         return clipped_top;
     }
-    let mut extra = 0u16;
-    let mut cursor_col = 0;
+    // Only a wrap on the cursor's own row is supported by its column.
     let width = u32::from(size.width);
-    for (i, row) in rows.iter().take(usize::from(old.y) + 1).enumerate() {
-        let mut col = 0;
-        let mut x = 0;
-        for &w in row {
-            let w = u32::from(w);
-            if i == usize::from(old.y) && x + w > u32::from(old.x) {
-                break;
-            }
-            if col + w > width {
-                extra = extra.saturating_add(1);
-                col = 0;
-            }
-            col += w.min(width);
-            x += w;
+    let mut cursor_col = 0;
+    let mut cursor_wraps = 0u16;
+    let mut x = 0;
+    for &w in rows.get(usize::from(old.y)).into_iter().flatten() {
+        let w = u32::from(w);
+        if x + w > u32::from(old.x) {
+            break;
         }
-        cursor_col = col;
+        if cursor_col + w > width {
+            cursor_wraps += 1;
+            cursor_col = 0;
+        }
+        cursor_col += w.min(width);
+        x += w;
+    }
+    let mut top = None;
+    if cursor.x == clipped_x {
+        top = Some(clipped_top);
     }
     if u32::from(cursor.x) == cursor_col % width {
-        cursor
+        let wrapped = cursor
             .y
             .saturating_sub(old.y)
-            .saturating_sub(extra.saturating_add(u16::from(cursor_col == width)))
-    } else {
-        // The reply does not match our reflow model. Don't clear above the
-        // cursor row on the strength of a guessed frame offset.
-        cursor.y
+            .saturating_sub(cursor_wraps + u16::from(cursor_col == width));
+        top = Some(top.map_or(wrapped, |clipped| clipped.max(wrapped)));
     }
+    // An unexplained reply is not evidence for erasing above the cursor.
+    top.unwrap_or(cursor.y)
 }
 
 fn event_loop(
@@ -1302,8 +1312,10 @@ fn event_loop(
             }
             check_start_wait(app, Instant::now());
         }
-        draw_frame(terminal, app)?;
-        after_frame(terminal, app)?;
+        if placed(terminal, app)? {
+            draw_frame(terminal, app)?;
+            after_frame(terminal, app)?;
+        }
         let ready = event_input(event::poll(Duration::from_millis(15)));
         if signals::pending().is_some() {
             quit(app);
@@ -1319,7 +1331,13 @@ fn event_loop(
             }
         }
     }
-    finish(terminal, app, rx)
+    if finish(terminal, app, rx)? {
+        return Ok(());
+    }
+    // The terminal is restored before the error path prints these rows.
+    Err(std::io::Error::other(
+        "terminal resized before transcript could be drawn",
+    ))
 }
 
 fn event_input<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
@@ -1387,11 +1405,36 @@ fn finish<B: FreshBackend>(
     terminal: &mut Terminal<B>,
     app: &mut App,
     rx: &Receiver<Msg>,
-) -> Result<(), B::Error> {
+) -> Result<bool, B::Error> {
     let width = resize_terminal(terminal, app)?;
     exit_drain(app, rx, width);
-    flush(terminal, app)?;
-    last_frame(terminal, app)
+    for _ in 0..3 {
+        if !placed(terminal, app)? {
+            resize_terminal(terminal, app)?;
+        }
+        flush(terminal, app)?;
+        if placed(terminal, app)? && app.pending.is_empty() {
+            last_frame(terminal, app)?;
+            break;
+        }
+    }
+    Ok(app.pending.is_empty())
+}
+
+fn placed<B: Backend>(terminal: &mut Terminal<B>, app: &App) -> Result<bool, B::Error> {
+    let size = terminal.size()?;
+    Ok(placement_matches(
+        terminal.get_frame().area(),
+        app.screen_size,
+        size,
+    ))
+}
+
+fn placement_matches(area: Rect, placed: Size, current: Size) -> bool {
+    area.width == current.width
+        && area.bottom() <= current.height
+        && !area.is_empty()
+        && (placed == Size::ZERO || placed == current)
 }
 
 /// #467, #468: the last frame keeps no list or panel rows on screen, and shows the draft as it
@@ -1758,8 +1801,7 @@ fn flush<B: FreshBackend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(
     }
     let size = terminal.size()?;
     let mut area = terminal.get_frame().area();
-    if area.width != size.width || area.bottom() > size.height || area.is_empty() {
-        // No trustworthy viewport (for example, an unanswered resize). Keep the rows owed.
+    if !placement_matches(area, app.screen_size, size) {
         return Ok(());
     }
     let old_top = area.y;
@@ -1808,8 +1850,15 @@ fn flush<B: FreshBackend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(
     if area.y != old_top {
         relocate(terminal, area)?;
     }
-    if redraw || area.y != old_top {
+    if !placed(terminal, app)? {
+        app.frame_cursor.y = u16::MAX;
+    } else if redraw || area.y != old_top {
         repaint(terminal, app)?;
+    } else if app.frame_cursor.y != u16::MAX {
+        // Resize queries must not mistake the last transcript cell for the live cursor.
+        terminal
+            .backend_mut()
+            .set_cursor_position((app.frame_cursor.x, area.y + app.frame_cursor.y))?;
     }
     Ok(())
 }
@@ -10093,6 +10142,7 @@ mod panel_tests {
         clears: usize,
         queries: std::cell::Cell<usize>,
         height: Option<u16>,
+        width_after_query: Option<u16>,
         off: Vec<String>,
     }
 
@@ -10107,6 +10157,7 @@ mod panel_tests {
                 clears: 0,
                 queries: std::cell::Cell::new(0),
                 height: None,
+                width_after_query: None,
                 off: Vec::new(),
             }
         }
@@ -10184,7 +10235,14 @@ mod panel_tests {
             self.queries.set(self.queries.get() + 1);
             match self.fail_query {
                 true => Err(std::io::Error::other("the terminal gave no answer")),
-                false => Ok(Position::new(self.at.0, self.at.1)),
+                false => {
+                    if let Some(width) = self.width_after_query.take() {
+                        for row in &mut self.grid {
+                            row.truncate(usize::from(width));
+                        }
+                    }
+                    Ok(Position::new(self.at.0, self.at.1))
+                }
             }
         }
         fn set_cursor_position<P: Into<Position>>(&mut self, p: P) -> std::io::Result<()> {
@@ -10336,11 +10394,11 @@ mod panel_tests {
         app.screen_size = terminal.size().unwrap();
         repaint(&mut terminal, &mut app).unwrap();
         let screen = terminal.backend_mut();
-        for row in &mut screen.grid {
-            row.push(" ".into());
+        for _ in 0..2 {
+            screen.grid.push(vec![" ".into(); 60]);
         }
         // The terminal has moved the frame and cursor down into the spare rows.
-        screen.scroll(0..17, 2, false);
+        screen.scroll(0..19, 2, false);
         screen.at.1 += 2;
         ctrl(&mut app, 'c', &mut Vec::new());
         assert!(app.quit);
@@ -10348,8 +10406,7 @@ mod panel_tests {
         tx.send(Msg::Note("last transcript row".into())).unwrap();
         finish(&mut terminal, &mut app, &rx).unwrap();
         let rows = screen_of(&terminal);
-        // The shell line scrolls the final viewport up by one.
-        let top = usize::from(terminal.get_frame().area().y - 1);
+        let top = usize::from(terminal.get_frame().area().y);
         let transcript = &rows[..top];
         assert_eq!(
             transcript
@@ -10380,7 +10437,7 @@ mod panel_tests {
         ];
         for top in [1, 12] {
             let area = Rect::new(0, top, 10, 10);
-            // The wide cells force the first line into three rows, not two.
+            // The cursor row wraps twice; earlier rows need not have wrapped.
             assert_eq!(
                 resized_top(
                     Position::new(0, top + 8),
@@ -10389,7 +10446,7 @@ mod panel_tests {
                     Size::new(4, 30),
                     area
                 ),
-                top
+                top + 3
             );
             // In the clipped model the same resize never erases the preceding row.
             assert_eq!(
@@ -10444,16 +10501,110 @@ mod panel_tests {
     }
 
     #[test]
+    fn display_715_widening_does_not_assume_the_old_vertical_offset() {
+        let area = Rect::new(0, 6, 40, VIEWPORT_ROWS);
+        let rows = vec![Vec::new(); usize::from(VIEWPORT_ROWS)];
+        assert_eq!(
+            resized_top(
+                Position::new(1, 13),
+                Position::new(1, 7),
+                &rows,
+                Size::new(120, 20),
+                area
+            ),
+            13
+        );
+    }
+
+    #[test]
+    fn display_715_a_partly_wrapped_prefix_does_not_erase_transcript() {
+        let mut app = app_with(START);
+        let mut terminal = inline(Probe::new(80, 30, 11));
+        app.screen_size = terminal.size().unwrap();
+        app.frame_cursor = Position::new(5, 1);
+        app.frame_rows = vec![vec![1; 9], vec![1, 1, 1, 2]];
+        let screen = terminal.backend_mut();
+        for row in &mut screen.grid {
+            row.truncate(4);
+        }
+        screen.grid[9][0] = "one".into();
+        screen.grid[10][0] = "two".into();
+        screen.at = (2, 13);
+        resize_terminal(&mut terminal, &mut app).unwrap();
+        assert!(screen_of(&terminal)[9].starts_with("one"));
+        assert!(screen_of(&terminal)[10].starts_with("two"));
+    }
+
+    #[test]
+    fn display_715_exit_retries_a_resize_during_the_cursor_query() {
+        let mut app = app_with(START);
+        app.pending.clear();
+        let mut terminal = inline(Probe::new(70, 24, 12));
+        app.screen_size = terminal.size().unwrap();
+        repaint(&mut terminal, &mut app).unwrap();
+        let screen = terminal.backend_mut();
+        for row in &mut screen.grid {
+            row.truncate(40);
+        }
+        screen.width_after_query = Some(39);
+        let (tx, rx) = mpsc::channel();
+        tx.send(Msg::Note("last transcript row".into())).unwrap();
+        finish(&mut terminal, &mut app, &rx).unwrap();
+        assert!(app.pending.is_empty());
+        assert!(screen_of(&terminal)
+            .iter()
+            .any(|r| r.contains("last transcript row")));
+    }
+
+    #[test]
+    fn display_715_flush_leaves_the_cursor_in_the_frame() {
+        let mut app = app_with(START);
+        let mut terminal = inline(Probe::new(70, 24, 14));
+        app.screen_size = terminal.size().unwrap();
+        repaint(&mut terminal, &mut app).unwrap();
+        let before = terminal.backend().at;
+        app.push_row(vec![Span::raw("transcript before a resize")]);
+        flush(&mut terminal, &mut app).unwrap();
+        assert_eq!(terminal.backend().at, before);
+    }
+
+    #[test]
+    fn display_715_exit_keeps_owed_rows_for_stderr_without_a_screen() {
+        let mut app = app_with(START);
+        let mut terminal = inline(Probe::new(40, VIEWPORT_ROWS, 0));
+        app.screen_size = terminal.size().unwrap();
+        terminal.backend_mut().height = Some(0);
+        let (tx, rx) = mpsc::channel();
+        tx.send(Msg::Note("owed at exit".into())).unwrap();
+        assert!(!finish(&mut terminal, &mut app, &rx).unwrap());
+        assert!(error_exit_rows(&mut app, &rx)
+            .iter()
+            .any(|r| r == "owed at exit"));
+        assert_eq!(terminal.backend().clears, 0);
+    }
+
+    #[test]
     fn display_715_flush_does_not_underflow_at_zero_height() {
         let mut app = app_with(START);
         let mut terminal = inline(Probe::new(40, VIEWPORT_ROWS, 0));
+        app.screen_size = terminal.size().unwrap();
         terminal.backend_mut().height = Some(0);
+        resize_terminal(&mut terminal, &mut app).unwrap();
         app.push_row(vec![Span::raw("row to flush")]);
         flush(&mut terminal, &mut app).unwrap();
         assert!(
             !app.pending.is_empty(),
             "a zero-height screen cannot show the row"
         );
+        terminal.backend_mut().height = None;
+        resize_terminal(&mut terminal, &mut app).unwrap();
+        flush(&mut terminal, &mut app).unwrap();
+        assert!(app.pending.is_empty());
+        assert!(terminal
+            .backend()
+            .off
+            .iter()
+            .any(|r| r.contains("row to flush")));
     }
 
     /// 514-1, 514-2, 514-5: on an inline viewport with a cell above it, `repaint` leaves that
