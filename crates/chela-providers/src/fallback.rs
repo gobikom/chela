@@ -1196,6 +1196,12 @@ impl ApiClient for FallbackApiClient {
             .take_task_state_update()
     }
 
+    fn bridge_replaced_task(&self) -> bool {
+        self.groups[self.active_group].models[self.active_model]
+            .client
+            .bridge_replaced_task()
+    }
+
     fn set_budget_spent(&mut self, spent: u64) {
         self.current_budget_spent = spent;
     }

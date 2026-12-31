@@ -805,6 +805,8 @@ pub enum Event {
         cost_usd: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         child_log: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// Emitted once per chela process, just before exit (chela#280).
     ProcessEnd {
@@ -5416,10 +5418,12 @@ mod subagent_event_tests {
             duration_secs: 1.5,
             cost_usd: None,
             child_log: None,
+            reason: Some("the child timed out".into()),
         };
         let v = json_of(&end);
         assert_eq!(v["type"], "subagent_end");
         assert_eq!(v["status"], "timeout");
+        assert_eq!(v["reason"], "the child timed out");
         assert!(v.get("cost_usd").is_none());
         // chela#65 item 8b: the wire shape of `subagent_progress` is fixed.
         let progress = Event::SubagentProgress {

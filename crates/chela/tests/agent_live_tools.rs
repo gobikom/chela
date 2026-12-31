@@ -125,6 +125,85 @@ async fn dispatch_results_arrive_before_sdk_result_without_replaying() {
     }
 }
 
+#[tokio::test]
+async fn a_second_failed_run_of_the_same_bridge_goal_can_be_retried() {
+    const SCRIPT: &str = r##"#!/bin/bash
+set -e
+IFS= read -r -t 30 init
+printf '%s\n' '{"type":"control_response","success":true}'
+while IFS= read -r -t 30 user; do
+    user=${user##*</prior_conversation>}
+    case "$user" in
+        *'start run'*)
+            printf '%s\n' '{"type":"control_request","request_id":"goal","request":{"subtype":"mcp_message","message":{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"set_task_goal","arguments":{"goal":"same goal"}}}}}'
+            IFS= read -r -t 30 reply
+            [[ "$reply" == *'"isError":false'* ]]
+            text='goal set'
+            ;;
+        *'[RETRY] Resume previous task (failed: failed). Goal: same goal.'*)
+            text='retry reached provider'
+            ;;
+        *'fail run'*)
+            printf '%s\n' '{"type":"result","is_error":true,"result":"bad request"}'
+            exit 0
+            ;;
+        *) exit 1 ;;
+    esac
+    printf '%s\n' '{"type":"assistant","message":{"model":"claude-sonnet-5-5","content":[{"type":"text","text":"'"$text"'"}]}}' \
+        '{"type":"result","session_id":"retry","subtype":"success","usage":{"input_tokens":3,"output_tokens":2}}'
+done
+"##;
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let fake = root.path().join("claude");
+    exec_support::write_executable(&fake, SCRIPT);
+    let mut child = chela_cmd(root.path(), &fake)
+        .env("HOME", home)
+        .arg("--interactive")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        use tokio::io::AsyncWriteExt;
+
+        for run in 1..=2 {
+            for (prompt, expected) in [
+                (format!("start run {run}"), "goal set"),
+                (format!("fail run {run}"), "error"),
+                ("/retry".into(), "retry reached provider"),
+            ] {
+                input
+                    .write_all(format!("{prompt}\n").as_bytes())
+                    .await
+                    .unwrap();
+                let mut answered = false;
+                loop {
+                    let line = lines.next_line().await.unwrap().expect("turn output");
+                    let event: Value = serde_json::from_str(&line).unwrap();
+                    if event["type"] == "message" && event["text"] == expected {
+                        answered = true;
+                    }
+                    if event["type"] == "turn_end" {
+                        if expected == "error" {
+                            assert_eq!(event["stop_reason"], "error", "run {run}");
+                        } else {
+                            assert!(answered, "run {run}, {prompt}: {event}");
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        drop(input);
+        assert!(child.wait().await.unwrap().success());
+    })
+    .await
+    .expect("session did not finish");
+}
+
 const SECRET: &str = "orchid-build-sentinel";
 const CASES: &str = r##"#!/bin/bash
 set -e
