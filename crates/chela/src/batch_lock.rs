@@ -62,6 +62,7 @@ pub(crate) struct BatchLock {
 
 /// Most bytes a level record may hold: it only ever gets stricter, so three short lines.
 const RECORD_MAX: u64 = 256;
+const TOO_LONG: &str = "the batch's sandbox record is too long; use a new batch_id";
 
 /// chela#652: the stricter of two sandbox levels; `None` asks for nothing. The one place that
 /// orders the presets, for the flag, the batch's record and the config alike.
@@ -82,23 +83,37 @@ pub(crate) fn strictest(
     }
 }
 
-/// The strictest level in a record of one preset per line; empty means none was recorded.
-/// Anything else is an error, so a damaged record never reads as a looser level.
-fn parse_record(bytes: &[u8]) -> Result<Option<SandboxPreset>, &'static str> {
+/// Return the strictest level and the suffix needed to finish a cut append.
+fn parse_record(
+    bytes: &[u8],
+) -> Result<(Option<SandboxPreset>, Option<&'static str>), &'static str> {
     const BAD: &str = "the batch's sandbox record is not readable; use a new batch_id";
-    if bytes.is_empty() {
-        return Ok(None);
-    }
     let text = std::str::from_utf8(bytes).map_err(|_| BAD)?;
-    let lines = text.strip_suffix('\n').ok_or(BAD)?;
-    lines.split('\n').try_fold(None, |level, line| {
-        let next = line.parse::<SandboxPreset>().map_err(|_| BAD)?;
-        Ok(strictest(level, Some(next)))
-    })
+    let (lines, tail) = text
+        .rfind('\n')
+        .map_or(("", text), |i| text.split_at(i + 1));
+    let mut level = None;
+    for line in lines.split_terminator('\n') {
+        level = strictest(level, Some(line.parse().map_err(|_| BAD)?));
+    }
+    if tail.is_empty() {
+        return Ok((level, None));
+    }
+    // A cut append leaves a prefix. Keep the strongest level it could have written.
+    for preset in [
+        SandboxPreset::ReadOnly,
+        SandboxPreset::WorkspaceWrite,
+        SandboxPreset::DangerFullAccess,
+    ] {
+        if let Some(suffix) = preset.as_str().strip_prefix(tail) {
+            return Ok((strictest(level, Some(preset)), Some(suffix)));
+        }
+    }
+    Err(BAD)
 }
 
-/// The level recorded in an open lock file; leaves the position at the end of the record.
-fn read_level(file: &mut File) -> Result<Option<SandboxPreset>, String> {
+/// Read an open record and leave the position at its end.
+fn read_record(file: &mut File) -> Result<(Option<SandboxPreset>, Option<&'static str>), String> {
     file.rewind()
         .map_err(|e| format!("seek the batch's sandbox record: {e}"))?;
     let mut bytes = Vec::new();
@@ -106,9 +121,20 @@ fn read_level(file: &mut File) -> Result<Option<SandboxPreset>, String> {
     let read = file.take(RECORD_MAX + 1).read_to_end(&mut bytes);
     read.map_err(|e| format!("read the batch's sandbox record: {e}"))?;
     if bytes.len() as u64 > RECORD_MAX {
-        return Err("the batch's sandbox record is too long; use a new batch_id".into());
+        return Err(TOO_LONG.into());
     }
-    parse_record(&bytes).map_err(Into::into)
+    let record = parse_record(&bytes)?;
+    if record
+        .1
+        .is_some_and(|suffix| bytes.len() + suffix.len() + 1 > RECORD_MAX as usize)
+    {
+        return Err(TOO_LONG.into());
+    }
+    Ok(record)
+}
+
+fn read_level(file: &mut File) -> Result<Option<SandboxPreset>, String> {
+    read_record(file).map(|(level, _)| level)
 }
 
 fn open_existing(path: &Path) -> io::Result<Option<File>> {
@@ -150,30 +176,51 @@ impl BatchLock {
         ))
     }
 
-    /// Add a stricter level to the current record only. Return the old length if a line was
-    /// appended, so it can be removed without rewriting the older levels.
+    /// Repair and sync the current record, adding a stricter level if requested.
+    /// Return the offset of a new level, after any repair, so undo keeps the old line.
     pub(crate) fn record_level(
         &mut self,
         level: Option<SandboxPreset>,
     ) -> Result<Option<u64>, String> {
-        let recorded = read_level(&mut self.current)?;
-        if strictest(recorded, level) == recorded {
-            return Ok(None);
-        }
-        let len = (self.current)
+        let (recorded, suffix) = read_record(&mut self.current)?;
+        let new_level = level.filter(|_| strictest(recorded, level) != recorded);
+        let len = self
+            .current
             .stream_position()
             .map_err(|e| format!("locate the batch's sandbox record: {e}"))?;
-        let line = format!("{}\n", level.map_or("", SandboxPreset::as_str));
-        (self
-            .current
-            .write_all(line.as_bytes())
-            .and_then(|()| self.current.sync_all()))
-        .map_err(|e| format!("write the batch's sandbox record: {e}"))?;
-        Ok(Some(len))
+        let repaired = len + suffix.map_or(0, |s| s.len() as u64 + 1);
+        if repaired + new_level.map_or(0, |p| p.as_str().len() as u64 + 1) > RECORD_MAX {
+            return Err(TOO_LONG.into());
+        }
+        if let Some(suffix) = suffix {
+            self.append_level(suffix)?;
+        } else if recorded.is_some() && new_level.is_none() {
+            self.current
+                .sync_all()
+                .map_err(|e| format!("sync the batch's sandbox record: {e}"))?;
+        }
+        if let Some(level) = new_level {
+            self.append_level(level.as_str())?;
+        }
+        Ok(new_level.map(|_| repaired))
     }
 
-    pub(crate) fn restore_record(&self, len: u64) -> io::Result<()> {
-        (self.current.set_len(len)).and_then(|()| self.current.sync_all())
+    fn append_level(&mut self, text: &str) -> Result<(), String> {
+        self.current
+            .write_all(format!("{text}\n").as_bytes())
+            .map_err(|e| format!("write the batch's sandbox record: {e}"))?;
+        self.current
+            .sync_all()
+            .map_err(|e| format!("sync the batch's sandbox record: {e}"))
+    }
+
+    pub(crate) fn restore_record(&self, len: u64) -> Result<(), String> {
+        self.current
+            .set_len(len)
+            .map_err(|e| format!("could not restore the batch's sandbox record: {e}"))?;
+        self.current
+            .sync_all()
+            .map_err(|e| format!("could not sync the restored batch's sandbox record: {e}"))
     }
 }
 
@@ -218,6 +265,18 @@ pub(crate) fn acquire(
     };
     let current = open(&path, true).map_err(|e| io_err("open the lock file", &e))?;
     try_lock(&current, &path)?;
+    #[cfg(unix)]
+    {
+        // Sync even on reopen: an earlier driver may not have finished syncing a new entry.
+        for (parent, step) in [
+            (dir, "sync the lock directory"),
+            (home, "sync the lock directory's parent"),
+        ] {
+            File::open(parent)
+                .and_then(|file| file.sync_all())
+                .map_err(|e| io_err(step, &e))?;
+        }
+    }
     Ok((BatchLock { current, legacy }, path))
 }
 
@@ -259,6 +318,30 @@ mod tests {
         assert!(matches!(acquire(home.path(), "/w", "rel"), Err(LockError::Busy(p)) if p == path));
         drop(first);
         assert!(acquire(home.path(), "/w", "rel").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acquire_refuses_if_the_lock_file_parent_cannot_be_synced() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let path = lock_path(home.path(), "/w", "rel");
+        let dir = path.parent().unwrap();
+        std::fs::create_dir(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let result = acquire(home.path(), "/w", "rel");
+        let can_open = File::open(dir).is_ok();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if !can_open {
+            assert!(
+                matches!(result, Err(LockError::Io(e)) if e.contains("sync the lock directory"))
+            );
+            assert!(
+                path.is_file(),
+                "the lock was created before the sync failed"
+            );
+        }
     }
 
     #[test]
@@ -376,12 +459,72 @@ mod tests {
     }
 
     #[test]
+    fn cut_level_writes_reopen_at_the_strictest_possible_level() {
+        for (older, level) in [(None, FULL), (FULL, WW), (WW, RO), (RO, WW)] {
+            let level = level.unwrap();
+            let name = level.as_str();
+            for cut in 1..=name.len() {
+                let home = tempfile::tempdir().unwrap();
+                let (mut lock, path) = acquire(home.path(), "/w", "rel").unwrap();
+                lock.record_level(older).unwrap();
+                lock.current.write_all(&name.as_bytes()[..cut]).unwrap();
+                drop(lock);
+                let expected = strictest(older, Some(level));
+                assert_eq!(peek_level(home.path(), "/w", "rel"), Ok(expected));
+                let (mut lock, _) = acquire(home.path(), "/w", "rel").unwrap();
+                assert_eq!(lock.read_level(), Ok(expected));
+                lock.record_level(RO).unwrap();
+                assert_eq!(std::fs::read(&path).unwrap().last(), Some(&b'\n'));
+                assert_eq!(peek_level(home.path(), "/w", "rel"), Ok(RO));
+            }
+        }
+    }
+
+    #[test]
+    fn record_writes_fit_the_limit_or_leave_the_file_untouched() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut lock, path) = acquire(home.path(), "/w", "rel").unwrap();
+        let full = "danger-full-access\n";
+        let ww = "workspace-write\n";
+        let ro = "read-only\n";
+        for (prefix, tail, append) in [
+            (full.repeat(2) + &ww.repeat(13), "", ro),
+            (full.repeat(13), "", ro),
+            (ww.repeat(15), ww, ""),
+            (full.repeat(11) + &ww.repeat(2), ww, ""),
+            (full.repeat(2) + &ww.repeat(12), ww, ro),
+            (full.repeat(12), full, ro),
+        ] {
+            let original = format!("{prefix}{}", &tail[..tail.len().saturating_sub(4)]);
+            let complete = format!("{prefix}{tail}{append}");
+            std::fs::write(&path, &original).unwrap();
+            let level = if append.is_empty() { None } else { RO };
+            let result = lock.record_level(level);
+            if complete.len() == RECORD_MAX as usize {
+                assert_eq!(
+                    result.unwrap(),
+                    (!append.is_empty()).then_some((prefix.len() + tail.len()) as u64)
+                );
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), complete);
+                assert!(lock.read_level().unwrap().is_some());
+            } else {
+                assert_eq!(complete.len(), RECORD_MAX as usize + 1);
+                assert_eq!(
+                    result.unwrap_err(),
+                    "the batch's sandbox record is too long; use a new batch_id"
+                );
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            }
+        }
+    }
+
+    #[test]
     fn a_damaged_record_is_refused() {
         for bytes in [
-            "read-only".as_bytes(),
-            b"\n",
+            b"\n".as_slice(),
             b"read-only\n\n",
-            b"read-only\nworkspace",
+            b"read-only\nunknown",
+            b"read\nworkspace-write\n",
             b"Read-Only\n",
             b"read-only\r\n",
             b"\xff\n",

@@ -13,5 +13,5 @@ chela-policy = { workspace = true }
 # chela#512: `scrub::final_mask` at this crate's stderr writes (a workspace edge, no new package).
 chela-transport = { workspace = true }
 
-[dev-dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

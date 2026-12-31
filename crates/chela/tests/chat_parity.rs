@@ -619,7 +619,7 @@ fn framed_proactive_commands_follow_the_start_flags() {
                 if !enabled {
                     "needs --"
                 } else if name == "proactive" {
-                    "not armed"
+                    "wakes held"
                 } else {
                     "usage:"
                 },
@@ -631,10 +631,12 @@ fn framed_proactive_commands_follow_the_start_flags() {
                 .unwrap();
             assert_eq!(
                 reply["code"],
-                if proposals && name == "proposals" {
-                    "failed"
-                } else {
+                if !enabled {
                     "unavailable"
+                } else if name == "proactive" {
+                    "ok"
+                } else {
+                    "failed"
                 }
             );
         }
@@ -649,8 +651,13 @@ fn framed_proactive_commands_follow_the_start_flags() {
         if proactive {
             chat.frame(command_frame("proactive", "resume"));
             chat.wait_evidence(Evidence::Reply("proactive", "still says `hard`"));
-            assert_eq!(codes(&chat, "proactive"), ["unavailable", "refused"]);
-            assert!(!chat.has(Evidence::Event("killed_by_switch", "")));
+            assert_eq!(codes(&chat, "proactive"), ["ok", "refused"]);
+            let stop = sandbox.path("chela-home/proactive/STOP");
+            std::fs::remove_file(stop).unwrap();
+            chat.frame(command_frame("proactive", "resume"));
+            chat.wait_evidence(Evidence::Reply("proactive", "hard STOP released"));
+            chat.frame(command_frame("proactive", "status"));
+            chat.wait_evidence(Evidence::Reply("proactive", "[proactive] armed ·"));
         }
         assert!(mock.bodies().is_empty());
         chat.finish();
@@ -720,6 +727,177 @@ fn framed_proactive_status_reports_the_effective_stop() {
         chat.finish();
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn plain_unarmed_chat_reports_a_hard_stop_while_idle() {
+    let sandbox = Sandbox::new();
+    let path = sandbox.path("chela-home/proactive/STOP");
+    std::fs::create_dir(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "soft").unwrap();
+    let mock = Mock::start(|_, _| Reply::text("ok"));
+    let mut chat = Chat::start(Loop::Plain, &sandbox, &mock, &["--proactive"]);
+    chat.say("/proactive status");
+    chat.wait_evidence(Evidence::Stderr("not armed"));
+    std::fs::write(&path, "hard").unwrap();
+    chat.wait_event("killed_by_switch", "\"hard\":true");
+    std::fs::remove_file(path).unwrap();
+    chat.say("/proactive resume");
+    chat.wait_evidence(Evidence::Stderr("hard STOP released"));
+    let events = chat.events.clone();
+    chat.finish();
+    assert_eq!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e["type"] == "killed_by_switch" && e["hard"] == true)
+            .count(),
+        1
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn plain_armed_chat_reports_a_hard_stop_at_turn_end() {
+    let sandbox = Sandbox::new();
+    let (mock, gate) = held_mock(0, |_| Reply::text("ok"));
+    let mut chat = Chat::start(Loop::Plain, &sandbox, &mock, &["--proactive"]);
+    chat.say("run it");
+    chat.wait("the request", |c| c.mock.bodies().len() == 1);
+    let path = sandbox.path("chela-home/proactive/STOP");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "hard").unwrap();
+    chat.wait_event("turn_end", "interrupted");
+    std::fs::remove_file(&path).unwrap();
+    gate.open();
+    let events = chat.events();
+    let hard = events.iter().position(|e| {
+        e["type"] == "killed_by_switch" && e["hard"] == true && e["path"] == path.to_str().unwrap()
+    });
+    let ended = events.iter().position(|e| e["type"] == "turn_end").unwrap();
+    assert!(hard.is_some_and(|i| i < ended), "{}", chat.report());
+    chat.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn hard_stop_interrupts_a_held_reply_with_a_full_stderr_pipe() {
+    use std::os::fd::AsRawFd;
+
+    let sandbox = Sandbox::new();
+    let (request, socket) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let mock = Mock::start_with_stream(move |_, _, stream| {
+        request.send(stream.try_clone().unwrap()).unwrap();
+        let _ = held.lock().unwrap().recv_timeout(WAIT * 2);
+        Reply::text("ok")
+    });
+    let (mut read, mut write) = std::io::pipe().unwrap();
+    let mut chat = Chat::start_with_stderr(
+        Loop::Framed,
+        &sandbox,
+        &mock,
+        &["--approval-channel", "--proactive"],
+        None,
+        None,
+        Some(write.try_clone().unwrap().into()),
+    );
+    chat.say("run it");
+    let mut socket = socket.recv_timeout(WAIT).expect("the held request");
+    let fd = write.as_raw_fd();
+    // SAFETY: fd is the live write end of our pipe.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert!(flags >= 0);
+    // SAFETY: only this test changes the flags and restores them before the STOP appears.
+    assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0
+    );
+    while write.write(&[b'x'; 4096]).is_ok() {}
+    let full = loop {
+        if let Err(e) = write.write(b"x") {
+            break e;
+        }
+    };
+    assert_eq!(full.kind(), std::io::ErrorKind::WouldBlock);
+    // SAFETY: same live descriptor.
+    assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) }, 0);
+
+    let next = sandbox.path("chela-home/next-stop");
+    std::fs::create_dir(&next).unwrap();
+    std::fs::write(next.join("STOP"), "hard").unwrap();
+    std::fs::create_dir(next.join("STOP-chela")).unwrap();
+    std::fs::rename(next, sandbox.path("chela-home/proactive")).unwrap();
+
+    // The kernel logs its own interruption before turn_end. Observe the dropped
+    // request first, while neither the reply nor stderr can make progress.
+    // Give up before the provider client's own 60 s read timeout can close the connection.
+    socket
+        .set_read_timeout(Some(Duration::from_secs(45)))
+        .unwrap();
+    let closed = socket.read(&mut [0]);
+    assert!(
+        matches!(closed, Ok(0)),
+        "provider request stayed open: {closed:?}"
+    );
+    drop(release);
+    drop(write);
+    chat.readers.push(std::thread::spawn(move || {
+        std::io::copy(&mut read, &mut std::io::sink()).unwrap();
+    }));
+    chat.wait_event("turn_end", "interrupted");
+    chat.finish();
+}
+
+#[test]
+fn framed_hard_stop_reports_each_latch_after_a_soft_start() {
+    let sandbox = Sandbox::new();
+    let path = sandbox.path("chela-home/proactive/STOP");
+    std::fs::create_dir(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "soft").unwrap();
+    let mock = Mock::start(|_, _| Reply::text("ok"));
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &["--proactive"]);
+    let hard_events = |c: &Chat<'_>| {
+        c.events()
+            .iter()
+            .filter(|e| e["type"] == "killed_by_switch" && e["hard"] == true)
+            .count()
+    };
+    chat.frame(command_frame("proactive", "status"));
+    chat.wait_evidence(Evidence::Reply("proactive", "not armed"));
+    for (latch, replies) in [(1, 3), (2, 4)] {
+        std::fs::write(&path, "hard").unwrap();
+        // No input is sent and the file stays hard until the idle report arrives.
+        chat.wait("the idle hard STOP report", |c| hard_events(c) >= latch);
+        std::fs::remove_file(&path).unwrap();
+        if latch == 1 {
+            chat.frame(command_frame("proactive", "status"));
+            chat.wait_evidence(Evidence::Reply("proactive", "hard STOP still in force"));
+        }
+        chat.frame(command_frame("proactive", "resume"));
+        chat.wait("resume reply", |c| codes(c, "proactive").len() == replies);
+        let reply = chat
+            .events()
+            .into_iter()
+            .rfind(|e| e["type"] == "command_reply")
+            .unwrap();
+        assert!(
+            reply["lines"].to_string().contains("hard STOP released"),
+            "{reply}"
+        );
+        assert_eq!(hard_events(&chat), latch);
+    }
+    chat.frame(command_frame("proactive", "status"));
+    chat.wait("final status", |c| codes(c, "proactive").len() == 5);
+    assert_eq!(
+        codes(&chat, "proactive"),
+        ["unavailable", "unavailable", "ok", "ok", "unavailable"]
+    );
+    assert_eq!(hard_events(&chat), 2);
+    chat.finish();
 }
 
 #[test]
@@ -1188,6 +1366,45 @@ fn framed_reports_budget_closed_after_wake_turn() {
 }
 
 #[test]
+fn identical_timer_firings_each_run_and_charge_once() {
+    let sandbox = Sandbox::new();
+    let timer = || {
+        Reply::tool(
+            "wake_after",
+            &json!({"seconds": 10, "label": "check again"}),
+        )
+    };
+    let mock = Mock::start(move |body, n| match n {
+        0 | 3 => timer(),
+        2 | 5 => {
+            assert!(is_wake(body));
+            Reply::tool("goal_status", &json!({"status": "continue"}))
+        }
+        _ => Reply::text("ok"),
+    });
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &["--proactive"]);
+    chat.frame(command_frame("goal", "ship it"));
+    chat.wait_evidence(Evidence::Reply("goal", "goal set"));
+    chat.say("set the repeating check");
+    chat.wait_turns(3);
+    let events = chat.events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["type"] == "task_start" && e["wake_source"] == "timer")
+            .count(),
+        2
+    );
+    let charges: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "budget_charge" && e["kind"] == "wake")
+        .map(|e| e["spent"].clone())
+        .collect();
+    assert_eq!(charges, [json!(1), json!(2)]);
+    chat.finish();
+}
+
+#[test]
 fn both_chat_loops_replay_workspace_files_and_notify_the_model() {
     for kind in BOTH {
         let sandbox = Sandbox::new();
@@ -1282,6 +1499,71 @@ fn command_text(kind: Loop, name: &'static str, text: &'static str) -> Evidence 
 }
 
 #[test]
+fn failed_proposal_reports_why_and_is_used_up() {
+    for kind in BOTH {
+        let sandbox = Sandbox::new();
+        let mock = Mock {
+            url: "http://127.0.0.1:1".into(),
+            bodies: Arc::default(),
+        };
+        let mut chat = Chat::start(
+            kind,
+            &sandbox,
+            &mock,
+            &["--policy", "allow-all", "--proactive", "--unattended"],
+        );
+        send_command(&mut chat, kind, "proposals", "list");
+        chat.wait_evidence(command_text(kind, "proposals", "none in this session"));
+        let db = rusqlite::Connection::open(sandbox.path("chela-home/sessions.db")).unwrap();
+        let wait_reply = |chat: &mut Chat<'_>, text: &str| {
+            chat.wait(text, |c| match kind {
+                Loop::Plain => c.stderr.lock().unwrap().contains(text),
+                Loop::Framed => c.events().iter().any(|e| {
+                    e["type"] == "command_reply"
+                        && e["command"] == "proposals"
+                        && e["lines"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|line| line.as_str().is_some_and(|line| line.contains(text)))
+                }),
+            });
+        };
+        for (command, reason) in [
+            ("exit 7", "exit 7"),
+            ("kill -TERM $$", "signal 15"),
+            ("yes x | head -c 11534336", "output limit"),
+        ] {
+            let input = json!({"command": command}).to_string();
+            assert_eq!(db.execute(
+                "INSERT INTO proposals (session_id, tool, input, reason, risk, status, created_at)
+                 SELECT id, 'bash', ?1, 'test', 'test', 'open', 'test' FROM sessions",
+                [&input],
+            ).unwrap(), 1);
+            let id = db.last_insert_rowid();
+            send_command(&mut chat, kind, "proposals", &format!("show {id}"));
+            chat.wait_evidence(command_text(kind, "proposals", command));
+            send_command(&mut chat, kind, "proposals", &format!("approve {id}"));
+            if kind == Loop::Framed {
+                chat.wait("this proposal's failed reply", |c| {
+                    c.events().iter().any(|e| {
+                        e["type"] == "command_reply"
+                            && e["command"] == "proposals"
+                            && e["code"] == "failed"
+                            && e["lines"].to_string().contains(&format!("#{id} failed"))
+                    })
+                });
+            }
+            wait_reply(&mut chat, &format!("#{id} failed"));
+            wait_reply(&mut chat, &format!("command failed: {reason}"));
+            send_command(&mut chat, kind, "proposals", &format!("approve {id}"));
+            wait_reply(&mut chat, &format!("#{id} is failed"));
+        }
+        chat.finish();
+    }
+}
+
+#[test]
 fn a_proposal_approval_runs_once_and_can_be_interrupted() {
     for kind in BOTH {
         proposal_approval_runs_once(kind);
@@ -1328,9 +1610,13 @@ fn proposal_approval_runs_once(kind: Loop) {
     } else {
         chat.stop();
     }
-    chat.wait_evidence(command_text(kind, "proposals", "\"interrupted\": true"));
+    chat.wait_evidence(command_text(
+        kind,
+        "proposals",
+        "command failed: interrupted",
+    ));
     send_command(&mut chat, kind, "proposals", &format!("approve {id}"));
-    chat.wait_evidence(command_text(kind, "proposals", "is executed"));
+    chat.wait_evidence(command_text(kind, "proposals", "is failed"));
     assert_eq!(std::fs::read_to_string(marker).unwrap(), "ran\n");
     assert!(mock.bodies().is_empty());
     chat.finish();
@@ -3729,6 +4015,18 @@ impl<'a> Chat<'a> {
         input_events: Option<&str>,
         terminal_chat: Option<&str>,
     ) -> Self {
+        Self::start_with_stderr(kind, sandbox, mock, args, input_events, terminal_chat, None)
+    }
+
+    fn start_with_stderr(
+        kind: Loop,
+        sandbox: &Sandbox,
+        mock: &'a Mock,
+        args: &[&str],
+        input_events: Option<&str>,
+        terminal_chat: Option<&str>,
+        stderr: Option<Stdio>,
+    ) -> Self {
         let mut cmd = Command::new(common::chela_bin(kind == Loop::Framed));
         cmd.arg("--interactive");
         cmd.args(match kind {
@@ -3753,7 +4051,7 @@ impl<'a> Chat<'a> {
             .env("ANTHROPIC_BASE_URL", &mock.url)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(stderr.unwrap_or_else(Stdio::piped))
             .spawn()
             .expect("spawn chela");
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -3767,15 +4065,17 @@ impl<'a> Chat<'a> {
                 }
             }
         });
-        let mut pipe = child.stderr.take().expect("stderr");
-        let sink = stderr.clone();
-        let err_reader = std::thread::spawn(move || {
-            let mut chunk = [0u8; 4096];
-            while let Ok(n @ 1..) = pipe.read(&mut chunk) {
-                let text = String::from_utf8_lossy(&chunk[..n]);
-                sink.lock().expect("stderr").push_str(&text);
-            }
-        });
+        let mut readers = vec![out_reader];
+        if let Some(mut pipe) = child.stderr.take() {
+            let sink = stderr.clone();
+            readers.push(std::thread::spawn(move || {
+                let mut chunk = [0u8; 4096];
+                while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+                    let text = String::from_utf8_lossy(&chunk[..n]);
+                    sink.lock().expect("stderr").push_str(&text);
+                }
+            }));
+        }
         let auth = json!({"type": "auth_init", "key": KEY_B64}).to_string();
         let mut chat = Self {
             kind,
@@ -3783,7 +4083,7 @@ impl<'a> Chat<'a> {
             child,
             events,
             stderr,
-            readers: vec![out_reader, err_reader],
+            readers,
             mock,
             key: parse_auth_init_line(&auth).expect("key"),
             n: 0,
@@ -4147,6 +4447,12 @@ struct Mock {
 
 impl Mock {
     fn start(script: impl Fn(&str, usize) -> Reply + Send + Sync + 'static) -> Self {
+        Self::start_with_stream(move |body, n, _| script(body, n))
+    }
+
+    fn start_with_stream(
+        script: impl Fn(&str, usize, &TcpStream) -> Reply + Send + Sync + 'static,
+    ) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let url = format!("http://{}", listener.local_addr().expect("addr"));
         let bodies: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -4163,7 +4469,7 @@ impl Mock {
                         bodies.push(body.clone());
                         bodies.len() - 1
                     };
-                    let reply = script(&body, n);
+                    let reply = script(&body, n, &stream);
                     let (head, tail) = if reply.hold_tail.is_some() {
                         reply
                             .body

@@ -272,22 +272,49 @@ impl PlainSession {
     /// exec, mimicking a parent (e.g. agent-runner) that launched chela that
     /// way (AC-A5 / test A4).
     fn start(tag: &str, url: &str, ignore_terminal_signals: bool) -> Self {
-        Self::launch(tag, url, ignore_terminal_signals, None, false, false)
+        Self::launch(
+            Sandbox::new(tag),
+            url,
+            ignore_terminal_signals,
+            None,
+            false,
+            false,
+        )
     }
 
     /// chela#843: stderr on a PTY, so chela's tty-only acks (`steering: …`,
     /// `no turn running; …`) are emitted — they name which branch ran.
     fn start_stderr_tty(tag: &str, url: &str) -> Self {
-        Self::launch(tag, url, false, None, true, false)
+        Self::launch(Sandbox::new(tag), url, false, None, true, false)
     }
 
     fn launch(
-        tag: &str,
+        sandbox: Sandbox,
         url: &str,
         ignore_terminal_signals: bool,
         slave: Option<std::os::fd::OwnedFd>,
         stderr_tty: bool,
         controlling_tty: bool,
+    ) -> Self {
+        Self::launch_with(
+            sandbox,
+            url,
+            ignore_terminal_signals,
+            slave,
+            stderr_tty,
+            controlling_tty,
+            &[],
+        )
+    }
+
+    fn launch_with(
+        sandbox: Sandbox,
+        url: &str,
+        ignore_terminal_signals: bool,
+        slave: Option<std::os::fd::OwnedFd>,
+        stderr_tty: bool,
+        controlling_tty: bool,
+        extra: &[&str],
     ) -> Self {
         let (stderr_source, stderr_master) = if stderr_tty {
             let (master, slave) = open_pty();
@@ -295,7 +322,12 @@ impl PlainSession {
         } else {
             (Stdio::piped(), None)
         };
-        let sandbox = Sandbox::new(tag);
+        let framed = !extra.is_empty();
+        let ctty_fd = if framed {
+            slave.as_ref().map_or(0, AsRawFd::as_raw_fd)
+        } else {
+            0
+        };
         let root = sandbox.0.clone();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela"));
         cmd.args([
@@ -305,6 +337,7 @@ impl PlainSession {
             "--policy",
             "allow-all",
         ])
+        .args(extra)
         .current_dir(&root)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -318,7 +351,13 @@ impl PlainSession {
         .env("CHELA_LOG_PROMPTS", "1")
         .env("ANTHROPIC_API_KEY", "sk-ant-mock")
         .env("ANTHROPIC_BASE_URL", url)
-        .stdin(slave.map_or_else(Stdio::piped, Stdio::from))
+        .stdin(if framed {
+            Stdio::piped()
+        } else {
+            slave
+                .as_ref()
+                .map_or_else(Stdio::piped, |fd| Stdio::from(fd.try_clone().unwrap()))
+        })
         .stdout(Stdio::piped())
         .stderr(stderr_source);
         if controlling_tty {
@@ -331,24 +370,28 @@ impl PlainSession {
             // SAFETY: setsid + TIOCSCTTY in the child between fork and exec make
             // the PTY its controlling terminal (Ctrl-C then raises SIGINT).
             unsafe {
-                cmd.pre_exec(|| {
-                    if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                cmd.pre_exec(move || {
+                    if libc::setsid() < 0 || libc::ioctl(ctty_fd, libc::TIOCSCTTY as _, 0) < 0 {
                         return Err(std::io::Error::last_os_error());
                     }
                     Ok(())
                 });
             }
         }
-        if ignore_terminal_signals {
-            // SAFETY: only signal dispositions are touched, in the child after
-            // fork and before exec.
-            unsafe {
-                cmd.pre_exec(|| {
-                    libc::signal(libc::SIGHUP, libc::SIG_IGN);
-                    libc::signal(libc::SIGINT, libc::SIG_IGN);
-                    Ok(())
-                });
-            }
+        // The shell that runs the tests may itself ignore SIGHUP; do not inherit that.
+        let disposition = if ignore_terminal_signals {
+            libc::SIG_IGN
+        } else {
+            libc::SIG_DFL
+        };
+        // SAFETY: only signal dispositions are touched, in the child after
+        // fork and before exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::signal(libc::SIGHUP, disposition);
+                libc::signal(libc::SIGINT, disposition);
+                Ok(())
+            });
         }
         let mut child = cmd.spawn().expect("spawn chela");
         drop(cmd); // closes the parent copy of a PTY slave
@@ -565,7 +608,7 @@ fn q3_a_spawn_timeout_message_carries_the_bound_the_request_count_and_the_stderr
 impl Drop for PlainSession {
     fn drop(&mut self) {
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.wait_exit(EXIT_BOUND);
     }
 }
 
@@ -795,6 +838,320 @@ fn a3_two_sigints_within_the_window_force_exit_130() {
         wait_marker_gone(&marker, Duration::from_secs(2)),
         "a tracked process group survived the forced exit"
     );
+}
+
+// A first Ctrl-C cancels the turn and also reaches a hook in its own group.
+#[test]
+fn first_terminal_ctrl_c_reaches_an_isolated_pre_tool_hook() {
+    let (url, _) = mock(vec![(
+        Duration::ZERO,
+        tool_call_sse("hook", "bash", &json!({"command": ":"})),
+    )]);
+    let sandbox = Sandbox::new("hook-ctrl-c");
+    let root = &sandbox.0;
+    let ready = root.join("hook-ready");
+    let interrupted = root.join("hook-interrupted");
+    std::fs::write(
+        root.join("chela-home/config.json"),
+        json!({"hooks": {"PreToolUse": [{
+            "tool": "bash", "timeout_secs": 30,
+            "command": ["/bin/sh", "-c", concat!(
+                "sleep 300 </dev/null >/dev/null 2>&1 & child=$!; ",
+                "trap 'kill \"$child\"; wait \"$child\"; echo interrupted > \"$2\"; exit 1' INT; ",
+                "echo ready > \"$1\"; wait"
+            ), "hook", &ready, &interrupted]
+        }]}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut session = PlainSession::launch_pty(sandbox, &url, true, false);
+    session.wait_ready();
+    session.type_bytes(b"run it\r");
+    let limit = Duration::from_secs(30);
+    let start = Instant::now();
+    loop {
+        if ready.exists() {
+            break;
+        }
+        assert!(
+            start.elapsed() < limit,
+            "pre-tool hook did not start: {:?}",
+            session.stderr
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    session.type_bytes(b"\x03");
+    let ended = session.turn_end_with(limit, "interrupted");
+    assert!(interrupted.exists(), "first Ctrl-C did not reach the hook");
+    assert!(ended.is_some(), "the turn was not interrupted");
+    assert!(session.is_alive(), "first Ctrl-C exited the REPL");
+}
+
+// The hook allows the tool if it finishes normally, even after trapping INT.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct FramedHook {
+    session: PlainSession,
+    pids: Vec<u32>,
+    key: chela_transport::session_spool::input::SessionKey,
+    n: u64,
+    tty_slave: Option<std::os::fd::OwnedFd>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl FramedHook {
+    fn start(tag: &str, tty: bool, int_trap: &str) -> Self {
+        let (url, _) = mock(vec![(
+            Duration::ZERO,
+            tool_call_sse("hook", "bash", &json!({"command": "touch tool-ran"})),
+        )]);
+        let sandbox = Sandbox::new(tag);
+        std::fs::write(
+            sandbox.0.join("chela-home/config.json"),
+            json!({"hooks": {"PreToolUse": [{
+                "tool": "bash", "timeout_secs": 15, "fail_mode": "open",
+                "command": ["/bin/sh", "-c", format!(
+                    "trap '' TERM; sleep 300 & child=$!; {int_trap}; \
+                     printf '%s %s\\n' $$ \"$child\" > hook.tmp; mv hook.tmp hook-ready; wait"
+                )]
+            }]}})
+            .to_string(),
+        )
+        .unwrap();
+        let (master, slave, tty_guard) = if tty {
+            let (master, slave) = open_pty();
+            let initial = termios_of(&master);
+            let tty_guard = slave.try_clone().unwrap();
+            (Some((master, initial)), Some(slave), Some(tty_guard))
+        } else {
+            (None, None, None)
+        };
+        let mut session = PlainSession::launch_with(
+            sandbox,
+            &url,
+            false,
+            slave,
+            false,
+            tty,
+            &["--input-format", "stream-json"],
+        );
+        session.tty = master;
+        let auth = r#"{"type":"auth_init","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#;
+        let key = chela_transport::session_spool::input::parse_auth_init_line(auth).unwrap();
+        let mut hook = Self {
+            session,
+            pids: Vec::new(),
+            key,
+            n: 0,
+            tty_slave: tty_guard,
+        };
+        hook.session.send_line(auth);
+        assert!(
+            hook.session
+                .wait_for(SPAWN_BOUND, |e| e["type"] == "process_start")
+                .is_some(),
+            "{:?}",
+            hook.session.stderr
+        );
+        hook
+    }
+
+    fn frame(&mut self, mut frame: Value) {
+        self.n += 1;
+        frame["epoch"] = json!(0);
+        frame["n"] = json!(self.n);
+        self.session
+            .send_line(&chela_transport::session_spool::input::sign_frame(
+                &self.key, &frame,
+            ));
+    }
+
+    fn prompt(&mut self) {
+        let ready = self.session._sandbox.0.join("hook-ready");
+        self.frame(json!({"type": "prompt", "id": format!("p{}", self.n), "text": format!("run it {}", self.n)}));
+        let start = Instant::now();
+        loop {
+            if let Ok(pids) = std::fs::read_to_string(&ready) {
+                self.pids = pids
+                    .split_whitespace()
+                    .map(|pid| pid.parse().unwrap())
+                    .collect();
+                assert_eq!(self.pids.len(), 2);
+                break;
+            }
+            assert!(
+                start.elapsed() < SPAWN_BOUND,
+                "hook did not start: {:?}",
+                self.session.stderr
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn file(&self, name: &str) -> bool {
+        self.session._sandbox.0.join(name).exists()
+    }
+
+    fn assert_gone(&self) {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while self.pids.iter().any(|pid| hook_member_running(*pid)) {
+            assert!(
+                Instant::now() < deadline,
+                "hook or sleep still alive: {:?}; {:?}",
+                self.pids,
+                self.session.stderr
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for FramedHook {
+    fn drop(&mut self) {
+        for &pid in &self.pids {
+            if hook_member_running(pid) {
+                // SAFETY: only the exact PIDs this hook reported.
+                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn hook_member_running(pid: u32) -> bool {
+    let out = Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let state = String::from_utf8_lossy(&out.stdout);
+    let state = state.trim();
+    !state.is_empty() && !state.starts_with('Z')
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const TRAP_INT_OK: &str =
+    "trap 'kill -KILL \"$child\" 2>/dev/null; wait \"$child\"; touch got-int; exit 0' INT";
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn framed_hook_interrupt_frame_cancels_without_running_the_tool() {
+    let mut hook = FramedHook::start("hook-frame", false, TRAP_INT_OK);
+    hook.frame(json!({"type": "interrupt", "id": "idle"}));
+    let ack = hook
+        .session
+        .wait_for(SPAWN_BOUND, |e| e["input_id"] == "idle")
+        .unwrap();
+    assert_eq!(ack["reason"], "no_turn_running");
+    hook.prompt();
+    assert!(!hook.file("got-int"));
+    hook.frame(json!({"type": "interrupt", "id": "running"}));
+    assert!(hook
+        .session
+        .turn_end_with(TURN_BOUND, "interrupted")
+        .is_some());
+    assert!(hook.file("got-int"));
+    assert!(!hook.file("tool-ran"));
+    hook.assert_gone();
+    assert!(hook.session.is_alive());
+
+    hook.frame(json!({"type": "interrupt", "id": "between"}));
+    let ack = hook
+        .session
+        .wait_for(SPAWN_BOUND, |e| e["input_id"] == "between")
+        .unwrap();
+    assert_eq!(ack["reason"], "no_turn_running");
+    for name in ["got-int", "hook-ready"] {
+        std::fs::remove_file(hook.session._sandbox.0.join(name)).unwrap();
+    }
+    hook.prompt();
+    assert!(!hook.file("got-int"));
+    hook.frame(json!({"type": "interrupt", "id": "running-again"}));
+    let ack = hook
+        .session
+        .wait_for(SPAWN_BOUND, |e| e["input_id"] == "running-again")
+        .unwrap();
+    assert_eq!(ack["status"], "accepted");
+    hook.assert_gone();
+    assert!(hook.file("got-int"));
+    assert!(!hook.file("tool-ran"));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn framed_hook_first_signal_ends_the_session_cooperatively() {
+    for (tag, signal) in [
+        ("term", libc::SIGTERM),
+        ("hup", libc::SIGHUP),
+        ("int", libc::SIGINT),
+    ] {
+        let mut hook = FramedHook::start(tag, false, TRAP_INT_OK);
+        hook.prompt();
+        send_signal(hook.session.pid(), signal);
+        assert!(hook
+            .session
+            .wait_for(TURN_BOUND, |e| e["type"] == "process_end"
+                && e["reason"] == "signal")
+            .is_some());
+        assert!(hook.file("got-int"));
+        assert!(!hook.file("tool-ran"));
+        hook.assert_gone();
+        assert!(hook.session.wait_exit(EXIT_BOUND).is_some());
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn framed_hook_first_terminal_ctrl_c_allows_process_end() {
+    let mut hook = FramedHook::start("hook-framed-ctrl-c", true, TRAP_INT_OK);
+    hook.prompt();
+    hook.session.type_bytes(b"\x03");
+    std::thread::sleep(Duration::from_millis(300));
+    if hook.session.is_alive() {
+        hook.session.type_bytes(b"\x03");
+    }
+    assert!(hook
+        .session
+        .wait_for(TURN_BOUND, |e| e["type"] == "process_end"
+            && e["reason"] == "signal")
+        .is_some());
+    assert!(hook.file("got-int"));
+    assert!(!hook.file("tool-ran"));
+    hook.assert_gone();
+    hook.session.close_stdin();
+    drop(hook.session.tty.take());
+    drop(hook.tty_slave.take());
+    assert!(hook.session.wait_exit(EXIT_BOUND).is_some());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn framed_hook_ignoring_int_is_killed_before_its_timeout() {
+    let mut hook = FramedHook::start("hook-ignore-int", false, "trap '' INT");
+    hook.prompt();
+    hook.frame(json!({"type": "interrupt", "id": "running"}));
+    assert!(hook
+        .session
+        .turn_end_with(TURN_BOUND, "interrupted")
+        .is_some());
+    assert!(!hook.file("tool-ran"));
+    hook.assert_gone();
+}
+
+// Keep the second TERM inside the hook deadline, just as chela-tui does.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn framed_hook_is_gone_after_tui_term_escalation() {
+    let mut hook = FramedHook::start("hook-tui-terms", false, "trap '' INT");
+    hook.prompt();
+    for signal in [libc::SIGTERM, libc::SIGTERM, libc::SIGKILL] {
+        if !hook.session.is_alive() {
+            break;
+        }
+        send_signal(hook.session.pid(), signal);
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    hook.assert_gone();
+    assert!(hook.session.wait_exit(EXIT_BOUND).is_some());
 }
 
 /// Test A4 / AC-A5: launched with HUP and INT inherited as `SIG_IGN`, chela
@@ -2533,6 +2890,10 @@ impl PlainSession {
     /// `drain` off leaves the echo unread (back-pressure); `read_only` hands
     /// the child a read-only handle on the slave as stdin.
     fn start_pty(tag: &str, url: &str, drain: bool, read_only: bool) -> Self {
+        Self::launch_pty(Sandbox::new(tag), url, drain, read_only)
+    }
+
+    fn launch_pty(sandbox: Sandbox, url: &str, drain: bool, read_only: bool) -> Self {
         use std::os::fd::{FromRawFd, OwnedFd};
         let (mut m, mut s) = (0, 0);
         // SAFETY: openpty fills two fresh fds; no termios/winsize/name requested.
@@ -2571,7 +2932,7 @@ impl PlainSession {
         } else {
             slave
         };
-        let mut session = Self::launch(tag, url, false, Some(slave), false, true);
+        let mut session = Self::launch(sandbox, url, false, Some(slave), false, true);
         if drain {
             // Drain the tty echo so the master never back-pressures the child.
             let mut drain = master.try_clone().expect("clone master");
@@ -3187,7 +3548,7 @@ fn r1_termios_is_restored_after_eof_and_after_forced_exit() {
             // macOS revokes controlling-terminal slave fds when the session
             // leader exits. Keep this PTY non-controlling to inspect its slave.
             let mut session = PlainSession::launch(
-                tag,
+                Sandbox::new(tag),
                 &url,
                 false,
                 Some(slave.try_clone().unwrap()),

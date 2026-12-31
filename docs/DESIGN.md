@@ -1295,13 +1295,16 @@ resume(session_id) -> session                           # reattach from SQLite s
     and there is no retry target, `retry_failed` says the wake cannot be retried.
     A signed `proposals approve` runs with interrupts enabled.
     While a hard STOP is in force, each approval is refused before its action starts.
+    Each hard STOP hold can interrupt one running turn and emits one `killed_by_switch`.
+    A resume reports an unseen hold before releasing it.
     A `tasks` command holds the next turn for up to about 34 s, while the
     reader goes on. A client sends the frame only when `commands` lists the name.
     `goal`, `compact`, `proactive` and `proposals` answer with one `command_reply` each, which has a
     `code`: `ok`, `refused` (the goal was not changed, the approval was refused, or a STOP file holds
-    `resume`), `failed` (also a goal that cannot be stored, or wrong usage), `unavailable` (the session
-    was not started with the flag), `nothing_to_compact`, `interrupted` or `blocked` (a PreCompact
-    hook or an unreadable goal); no other reply has one. A turn counts as running while `compact`
+    `resume`), `failed` (an approved command failed, the goal could not be stored, or wrong usage),
+    `unavailable` (the session was not started with the flag, or a startup STOP left proactive
+    wakes unarmed), `nothing_to_compact`, `interrupted` or `blocked` (a PreCompact hook or an
+    unreadable goal). A turn counts as running while `compact`
     works, so an `interrupt` cancels it and leaves the history; one that comes later is refused
     `no_turn_running`. A billing error is the plain REPL's `credits_exhausted` `error` event, then
     the reply with `failed` and no lines; after another provider error the oldest messages are
