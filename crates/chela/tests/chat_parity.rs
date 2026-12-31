@@ -3919,7 +3919,7 @@ fn unknown_slash_prompt_retries_like_an_ordinary_one() {
                 .stderr
                 .lock()
                 .unwrap()
-                .contains("duplicate message skipped"),
+                .contains("prompt not sent"),
             "{prompt:?}: {}",
             chat.report()
         );
