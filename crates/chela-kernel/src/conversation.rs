@@ -3615,7 +3615,7 @@ pub struct ConversationRuntime<C, T> {
     plan_notes_held: Vec<crate::approval::PlanNote>,
     /// chela#705: background results this turn put into the session, by message id; and the
     /// ones a rollback took out of it again, which the next request carries.
-    taken_notices: Vec<(u64, String)>,
+    taken_notices: Vec<(u64, Vec<String>)>,
     pending_notices: Vec<String>,
     /// chela#517 A2: first-100-char prefixes of the last few assistant text
     /// outputs, for repeated-output detection. Reset on user input.
@@ -7850,9 +7850,9 @@ where
         self.session
             .messages
             .retain(|message| kept_by_rollback(snapshot.first_id, added, message.id));
-        for (id, notice) in self.taken_notices.drain(..) {
+        for (id, notices) in self.taken_notices.drain(..) {
             if !kept_by_rollback(snapshot.first_id, added, id) {
-                self.pending_notices.push(notice);
+                self.pending_notices.extend(notices);
             }
         }
         self.last_request_estimate = None;
@@ -8106,10 +8106,9 @@ where
             let mut notices = std::mem::take(&mut self.pending_notices);
             notices.extend(self.tool_executor.take_notices());
             if !notices.is_empty() {
-                let text = notices.join("\n\n");
-                let message = ConversationMessage::injected_text(text.clone());
+                let message = ConversationMessage::injected_text(notices.join("\n\n"));
                 let id = self.session.push(message);
-                self.taken_notices.push((id, text));
+                self.taken_notices.push((id, notices));
             }
             // chela#43 P2-b: pending mail lands after notices and before steers.
             self.mail
@@ -25712,13 +25711,22 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 "anthropic returned 400 Bad Request: prompt is too long",
                 "deepseek returned 400 Bad Request: input is too long",
             ] {
-                assert!(RuntimeError::new(text).is_context_overflow(), "{text}");
+                let error = || RuntimeError::new(text);
+                assert!(error().is_context_overflow(), "{text}");
+                for wrapped in [
+                    RuntimeError::exhausted_retries(error()),
+                    RuntimeError::context_exhausted_after_compaction(error()),
+                ] {
+                    assert!(wrapped.is_context_overflow(), "{wrapped}");
+                }
             }
             for text in [
                 "zai returned 429: too many tokens per minute",
                 "anthropic returned 429 Too Many Requests: input is too long",
                 "openai returned 413 Payload Too Large: {\"error\":{\"message\":\"Image exceeds the size limit\"}}",
                 "anthropic returned 413 Payload Too Large (request_too_large): Image exceeds",
+                "anthropic returned 413 Payload Too Large (rate_limit_error): slow down",
+                "openai returned 413 Payload Too Large: {\"error\":{\"message\":\"Rate limit reached\"}}",
                 "anthropic returned 400 Bad Request: tools[0].description: input is too long",
                 "provider_budget_exhausted: last error: anthropic returned 413 Payload Too Large: x",
                 "anthropic returned 400 Bad Request: max_tokens: 64000 > 8192, which is the maximum allowed number of output tokens",
@@ -29981,8 +29989,11 @@ mod subagent_batch_tests {
     fn a_result_that_waits_is_counted_and_ends_with_a_reset() {
         let (runtime, _) = notice_runtime(vec![Step::Fatal]);
         let mut runtime = runtime.with_max_retries(0);
+        let more = "Background agent a2 (rev) finished: ok".to_string();
+        let background = Arc::clone(&runtime.tool_executor.background);
+        background.lock().expect("lock").push(more);
         runtime.run_turn("go").expect_err("fails");
-        assert_eq!(runtime.unused_notices(), 1);
+        assert_eq!(runtime.unused_notices(), 2);
         runtime.reset().expect("reset");
         assert_eq!(runtime.unused_notices(), 0);
     }

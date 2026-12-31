@@ -483,20 +483,26 @@ pub const CONTEXT_OVERFLOW_PHRASES: &[&str] = &[
 ];
 
 /// Whether an error text says that the conversation is too large: one of the phrases, or a
-/// provider's own 413 (not about an image) or 400 that opens with "prompt/input is too long".
+/// provider's own 413 (not about an image or a rate limit) or 400 that opens with
+/// "prompt/input is too long", also as the last error of an exhausted retry or compaction.
 #[must_use]
 pub fn is_context_overflow_text(text: &str) -> bool {
     let text = text.to_lowercase();
     if CONTEXT_OVERFLOW_PHRASES.iter().any(|p| text.contains(p)) {
         return true;
     }
-    let Some((provider, answer)) = text.split_once(" returned ") else {
+    let own = text.trim_start_matches("retries exhausted: ");
+    let own = own.trim_start_matches("context too large even after compaction: ");
+    let Some((provider, answer)) = own.split_once(" returned ") else {
         return false;
     };
     let detail = answer.split_once(": ").map_or("", |(_, detail)| detail);
     let opens = |p: &str| detail.starts_with(p) || detail.contains(&format!("\"{p}"));
     !provider.contains(':')
-        && (answer.starts_with("413") && !detail.contains("image")
+        && (answer.starts_with("413")
+            && !["image", "rate limit", "rate_limit"]
+                .iter()
+                .any(|p| answer.contains(p))
             || answer.starts_with("400")
                 && (opens("prompt is too long") || opens("input is too long")))
 }
