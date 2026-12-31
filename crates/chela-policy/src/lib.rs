@@ -265,6 +265,9 @@ pub mod process_registry {
         /// Whether the group is gone; reap the leader only when no member lives.
         /// If the owner lock is busy, return false without waiting.
         fn sweep_gone(&self, stop_budget: &Cell<Duration>) -> bool;
+        /// Forward a first terminal interrupt to an active hook, if this owner is one.
+        #[cfg(unix)]
+        fn interrupt_hook(&self) {}
         /// Ask a Chela child to sweep its own groups now, without waiting for its lock.
         #[cfg(unix)]
         fn request_fast_exit(&self) -> FastExitRequest {
@@ -323,6 +326,11 @@ pub mod process_registry {
 
     #[cfg(unix)]
     impl Registry {
+        fn track_group(&mut self, pgid: i32, owner: Option<Weak<dyn SweepTarget>>) -> TrackedGroup {
+            self.groups.push((pgid, owner));
+            TrackedGroup { pgid }
+        }
+
         fn refuse_group(&mut self, pgid: i32, killed: Result<(), i32>) -> (io::Error, bool) {
             let failure = killed.err().and_then(|errno| kill_failure(false, errno));
             let stopped = failure.is_none();
@@ -458,8 +466,8 @@ pub mod process_registry {
     /// before spawn: the provider `claude` spawns, the bash, monitor, subagent and sandbox
     /// probe spawns, the agent tmux helpers, the kernel verify command and callback tmux,
     /// the rpc MCP server, the orchestrate workers and the continue-session git call. Not
-    /// gated here: the other fixed-argv host helpers (git, browser opener), operator hooks,
-    /// and user_read (it refuses on its own); `register` stays a backstop.
+    /// gated here: the other fixed-argv host helpers (git, browser opener) and user_read
+    /// (it refuses on its own). Hooks use the gate but allow deadline-only shutdown runs.
     #[must_use]
     pub const fn process_tree_supervision_supported() -> bool {
         cfg!(unix)
@@ -559,8 +567,7 @@ pub mod process_registry {
                 // The just-spawned leader still pins the group number.
                 return Err(registry.refuse_group(pgid, signal_group(pgid, libc::SIGKILL)));
             }
-            registry.groups.push((pgid, owner));
-            Ok(Self { pgid })
+            Ok(registry.track_group(pgid, owner))
         }
 
         /// Windows: the child was created `CREATE_SUSPENDED`; it is put in a kill-on-close job
@@ -652,6 +659,40 @@ pub mod process_registry {
         Some(format!(
             "SIGKILL of the group failed (errno {errno}); it may still be running"
         ))
+    }
+
+    /// Hooks whose spawn was admitted before the sweep join it. A hook requested
+    /// later (no gate) still runs on its own deadline, without registration.
+    ///
+    /// # Errors
+    /// A sweep that no longer waits for the gate refused the in-flight spawn.
+    #[cfg(unix)]
+    pub fn track_hook_group(
+        pid: u32,
+        gate: Option<MutexGuard<'static, ()>>,
+        owner: Weak<dyn SweepTarget>,
+    ) -> io::Result<Option<TrackedGroup>> {
+        let Some(_gate) = gate else { return Ok(None) };
+        let mut registry = live();
+        let pgid = pid as i32;
+        if pgid <= 1 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if fast_sweep_requested() || (registry.shutting_down && !registry.sweep_pending) {
+            let killed = signal_group(pgid, libc::SIGKILL);
+            return Err(registry.refuse_group(pgid, killed).0);
+        }
+        Ok(Some(registry.track_group(pgid, Some(owner))))
+    }
+
+    /// Forward the first terminal Ctrl-C to hooks without interrupting other tracked groups.
+    #[cfg(unix)]
+    pub fn interrupt_hooks() {
+        for (_, owner) in &live().groups {
+            if let Some(owner) = owner.as_ref().and_then(Weak::upgrade) {
+                owner.interrupt_hook();
+            }
+        }
     }
 
     /// Registers a `std` child that leads its own group (`process_group(0)`). Refused once

@@ -298,6 +298,7 @@ fn real_checks(
         detach: false,
         approval_channel: false,
         allow_set_model: false,
+        allow_chat_commands: false,
         approval_commands_auto: false,
         intent_nudge: false,
         approval_parent_tools: None,

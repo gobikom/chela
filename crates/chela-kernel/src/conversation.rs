@@ -2074,28 +2074,10 @@ impl RuntimeError {
         }
     }
 
-    /// Reserved for PR-B: once the retry loop lands, this will mean its own
-    /// rate-limit retry budget ran out against the SAME model — distinct
-    /// from [`Self::exhausted_retries`] (the L3 transient-retry budget) so
-    /// the two give-up reasons are never confused in logs or `kind()`.
-    /// `is_transient()` is false: the turn loop will not retry this itself
-    /// (AC5) and rolls the turn back exactly as it does for any other
-    /// non-retryable error — the conversation is kept, not reset. PR-A ships
-    /// no production caller; this constructor exists only for the
-    /// forward-looking unit test below.
+    /// The rate-limit retry budget ran out on the same model. This is not transient.
     #[must_use]
-    pub fn rate_limit_retries_exhausted(provider: &str, model: &str, attempts: u32) -> Self {
-        Self {
-            message: format!(
-                "rate-limit retries exhausted after {attempts} attempt(s) on {provider}/{model}"
-            ),
-            policy_id: None,
-            auth_failure: false,
-            known_kind: Some("rate_limit_retries_exhausted"),
-            transient: false,
-            rate_limited: false,
-            retry_after: None,
-        }
+    pub fn rate_limit_retries_exhausted(message: impl Into<String>) -> Self {
+        Self::of_known_kind(message, "rate_limit_retries_exhausted")
     }
 
     /// agent-devops#1476 F3: one provider call spent its wait budget (backoff and
@@ -2234,7 +2216,10 @@ impl RuntimeError {
     /// to compact and retry once instead of failing the task.
     #[must_use]
     pub fn is_context_overflow(&self) -> bool {
-        if self.policy_id().is_some() || self.is_credits_exhausted() {
+        if self.policy_id().is_some()
+            || self.is_credits_exhausted()
+            || self.is_rate_limit_retries_exhausted()
+        {
             return false;
         }
         let lower = self.message.to_lowercase();
@@ -2268,11 +2253,7 @@ impl RuntimeError {
         self.retry_after
     }
 
-    /// Reserved for PR-B: once the retry loop lands, this will report
-    /// whether its own rate-limit retry budget ran out against the same
-    /// model. PR-A ships no production caller of
-    /// [`Self::rate_limit_retries_exhausted`] outside its own
-    /// forward-looking unit test. See [`Self::rate_limit_retries_exhausted`].
+    /// Whether the same model's rate-limit retry budget ran out.
     #[must_use]
     pub fn is_rate_limit_retries_exhausted(&self) -> bool {
         self.known_kind == Some("rate_limit_retries_exhausted")
@@ -3603,6 +3584,7 @@ pub struct ConversationRuntime<C, T> {
     /// chela#517 A3: time-windowed seen-set for user-input content hashes.
     /// Bounded ring (100) — see `INPUT_DEDUP_WINDOW_SECS` for the window.
     seen_user_inputs: std::collections::VecDeque<(u64, Arc<Instant>, Option<String>)>,
+    task_goal_set_this_turn: bool,
     pending_retry: Option<(Option<TaskState>, bool)>,
     pending_framed_send: bool,
     /// chela#651 P1d-2: notes taken this turn; notes a failed attempt took (taken again).
@@ -3870,6 +3852,7 @@ where
             max_retries: 2,
             retry_backoff_base_secs: 2.0,
             seen_user_inputs: std::collections::VecDeque::new(),
+            task_goal_set_this_turn: false,
             pending_retry: None,
             pending_framed_send: false,
             plan_notes_taken: Vec::new(),
@@ -5354,6 +5337,11 @@ where
         self.task_state.as_ref()
     }
 
+    /// Whether the last turn set a goal, rather than just restoring one for a retry.
+    pub fn task_goal_set_this_turn(&self) -> bool {
+        self.task_goal_set_this_turn
+    }
+
     /// A restored task has no known wake origin. Origin is not saved to disk.
     pub fn task_created_by_wake(&self) -> bool {
         self.task_created_by_wake
@@ -5406,6 +5394,7 @@ where
     }
 
     fn task_goal_set(&mut self) {
+        self.task_goal_set_this_turn = true;
         self.task_created_by_wake = self.wake_check.is_some();
         self.last_report_step = None;
         // A new run of the same goal can be retried independently.
@@ -7072,6 +7061,7 @@ where
     }
 
     pub fn run_turn(&mut self, user_input: impl Into<String>) -> Result<TurnSummary, RuntimeError> {
+        self.task_goal_set_this_turn = false;
         let framed_send = std::mem::take(&mut self.pending_framed_send);
         let retry = self.pending_retry.take();
         // Taken first: a refused or skipped turn must not leave it for the next one.
@@ -7117,6 +7107,7 @@ where
     ) -> Result<TurnSummary, RuntimeError> {
         self.refuse_turn_if_goal_unloaded()?;
         let input_str = user_input;
+        let resending = matches!(&retry, Some((None, _)));
         // chela#517 A3: user-input dedup — content-hash + time-window, ONCE
         // per logical input (here, not in run_turn_inner, so the transient
         // retry loop below never mistakes a retry for a duplicate). The
@@ -7143,6 +7134,7 @@ where
                 }
             }
             if !framed_send
+                && !resending
                 && self
                     .seen_user_inputs
                     .iter()
@@ -7234,7 +7226,7 @@ where
         };
 
         loop {
-            let result = self.run_turn_inner(&input_str);
+            let result = self.run_turn_inner(&input_str, &mut snapshot);
             match result {
                 Ok(summary) => {
                     self.plan_notes_taken.clear();
@@ -7500,6 +7492,7 @@ where
         let refusal = error.to_string();
         if shown
             || error.policy_id().is_some()
+            || error.is_rate_limit_retries_exhausted()
             || !is_image_refusal(&refusal)
             || self.interrupt_ends_turn(false)
         {
@@ -7722,6 +7715,7 @@ where
     fn run_turn_inner(
         &mut self,
         user_input: impl Into<String>,
+        snapshot: &mut TurnSnapshot,
     ) -> Result<TurnSummary, RuntimeError> {
         #[cfg(feature = "test-hooks")]
         match std::env::var("CHELA_TEST_PANIC_TURN").as_deref() {
@@ -7977,7 +7971,20 @@ where
                         ended: TurnEnd::Interrupted,
                     });
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    if self.api_client.bridge_replaced_task() {
+                        if let Some(state) = self.api_client.take_task_state_update() {
+                            self.task_state = Some(state);
+                            self.task_goal_set();
+                            // Keep the accepted goal when the failed request is rolled back.
+                            snapshot.task_state = self.task_state.clone();
+                            snapshot.task_created_by_wake = self.task_created_by_wake;
+                            self.sync_task_state_to_session();
+                            self.notify_task_state();
+                        }
+                    }
+                    return Err(error);
+                }
             };
             let iter_model_ms = iter_model_t0.elapsed().as_millis();
             for event in &outcome.events {
@@ -10652,11 +10659,6 @@ mod tests {
         }
         assert_eq!(runtime.delegation_info(), Some(&delegation));
         runtime.delegation_info = None;
-        runtime.retry_with(None, true);
-        assert_eq!(
-            runtime.run_turn("resume").unwrap().ended,
-            TurnEnd::DuplicateSkipped
-        );
         assert_eq!(runtime.api_client.0, 42);
         runtime.run_turn("unrelated").unwrap();
         assert_eq!((runtime.task_state(), runtime.api_client.0), (None, 42));
@@ -21698,6 +21700,59 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn failed_bridge_goal_reaches_the_session_and_allows_a_new_retry() {
+        struct Bridge {
+            calls: usize,
+            update: Option<TaskState>,
+        }
+        impl ApiClient for Bridge {
+            fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.calls += 1;
+                if self.calls == 2 {
+                    self.update = Some(TaskState::new("new goal"));
+                    return Err(RuntimeError::new("bridge request failed"));
+                }
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("ok".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+
+            fn take_task_state_update(&mut self) -> Option<TaskState> {
+                self.update.take()
+            }
+
+            fn bridge_replaced_task(&self) -> bool {
+                self.calls == 2
+            }
+        }
+
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            Bridge {
+                calls: 0,
+                update: None,
+            },
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec![],
+        );
+        let state = TaskState::new("new goal");
+        runtime.retry_with(Some(state.clone()), false);
+        runtime.run_turn("retry the new goal").unwrap();
+        runtime.restore_task_state(TaskState::new("previous goal"));
+        runtime.run_turn("set a new goal").unwrap_err();
+        assert_eq!(runtime.task_state().unwrap().goal, "new goal");
+        assert_eq!(runtime.session.task_state, runtime.task_state);
+        runtime.retry_with(Some(state), false);
+        assert_eq!(
+            runtime.run_turn("retry the new goal").unwrap().ended,
+            TurnEnd::AssistantStopped
+        );
+        assert_eq!(runtime.api_client.calls, 3);
+    }
+
+    #[test]
     fn task_state_tools_mutate_state_and_sync_to_session() {
         let observed = Rc::new(RefCell::new(Vec::new()));
         let mut runtime = ConversationRuntime::new(
@@ -24008,7 +24063,9 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             let client = FlakyClient {
                 fail_on: 2,
                 call: 0,
-                error: RuntimeError::rate_limit_retries_exhausted("z.ai", "glm-5.3", 7),
+                error: RuntimeError::rate_limit_retries_exhausted(
+                    "rate-limit retries exhausted after 7 attempts: 429: context_length_exceeded",
+                ),
                 seen_message_counts: seen,
                 rollbacks: rollbacks.clone(),
             };
