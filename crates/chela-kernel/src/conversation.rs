@@ -14,9 +14,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chela_context::compaction::before_truncation_notice;
 use chela_context::{
-    context_window_for, pricing_for, AcStatus, AcceptanceCriterion, ArchivedTaskRecord,
-    ContentBlock, ConversationMessage, DelegationInfo, Session, SessionStore, Spend, TaskPhase,
-    TaskState, TokenBudget, TokenUsage, UsageTracker, CONTEXT_OVERFLOW_PHRASES,
+    context_window_for, is_context_overflow_text, pricing_for, AcStatus, AcceptanceCriterion,
+    ArchivedTaskRecord, ContentBlock, ConversationMessage, DelegationInfo, Session, SessionStore,
+    Spend, TaskPhase, TaskState, TokenBudget, TokenUsage, UsageTracker,
 };
 
 use chela_hooks::{CompactHookPayload, HookEngine, PostCompactRun, PreCompactOutcome};
@@ -1936,8 +1936,6 @@ impl std::error::Error for ToolError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeError {
     message: String,
-    /// Display-only cleaned text; classifiers keep `message`.
-    shown: Option<String>,
     /// `Some` only for a terminal L1 policy-capability denial. See [`Self::policy_blocked`].
     policy_id: Option<String>,
     /// Mid-run authentication/authorization failure (chela#116 item 1).
@@ -1985,21 +1983,7 @@ impl RuntimeError {
             transient: false,
             rate_limited: false,
             retry_after: None,
-            shown: None,
         }
-    }
-
-    /// The original message, which text classifiers read.
-    #[must_use]
-    pub fn classification_text(&self) -> &str {
-        &self.message
-    }
-
-    /// Show `detail` instead of the message in Display, keeping flags and classifiers' text.
-    #[must_use]
-    pub fn with_shown_detail(mut self, detail: String) -> Self {
-        self.shown = Some(detail);
-        self
     }
 
     /// A runtime error whose kind is known at construction — e.g. the
@@ -2015,7 +1999,6 @@ impl RuntimeError {
             transient: false,
             rate_limited: false,
             retry_after: None,
-            shown: None,
         }
     }
 
@@ -2030,7 +2013,6 @@ impl RuntimeError {
             transient: false,
             rate_limited: false,
             retry_after: None,
-            shown: None,
         }
     }
 
@@ -2068,7 +2050,6 @@ impl RuntimeError {
             transient: true,
             rate_limited: false,
             retry_after: None,
-            shown: None,
         }
     }
 
@@ -2076,10 +2057,6 @@ impl RuntimeError {
     /// `is_transient()` returns false so the caller archives the task.
     #[must_use]
     pub fn exhausted_retries(inner: RuntimeError) -> Self {
-        let shown = inner
-            .shown
-            .as_deref()
-            .map(|detail| format!("retries exhausted: {detail}"));
         Self {
             message: format!("retries exhausted: {}", inner.message),
             policy_id: None,
@@ -2088,7 +2065,6 @@ impl RuntimeError {
             transient: false,
             rate_limited: false,
             retry_after: None,
-            shown,
         }
     }
 
@@ -2113,7 +2089,6 @@ impl RuntimeError {
             transient: false,
             rate_limited: true,
             retry_after,
-            shown: None,
         }
     }
 
@@ -2183,10 +2158,6 @@ impl RuntimeError {
     /// wrapper's retry classification and any future one keep working.
     #[must_use]
     pub fn context_exhausted_after_compaction(inner: RuntimeError) -> Self {
-        let shown = inner
-            .shown
-            .as_deref()
-            .map(|detail| format!("context too large even after compaction: {detail}"));
         Self {
             message: format!("context too large even after compaction: {}", inner.message),
             policy_id: None,
@@ -2195,7 +2166,6 @@ impl RuntimeError {
             transient: false,
             rate_limited: false,
             retry_after: None,
-            shown,
         }
     }
 
@@ -2216,7 +2186,6 @@ impl RuntimeError {
             transient: false,
             rate_limited: false,
             retry_after: None,
-            shown: None,
         }
     }
 
@@ -2238,7 +2207,6 @@ impl RuntimeError {
             transient: false,
             rate_limited: false,
             retry_after: None,
-            shown: None,
         }
     }
 
@@ -2272,8 +2240,7 @@ impl RuntimeError {
         {
             return false;
         }
-        let lower = self.message.to_lowercase();
-        CONTEXT_OVERFLOW_PHRASES.iter().any(|p| lower.contains(p))
+        is_context_overflow_text(&self.message)
     }
 
     /// chela#512: whether this error is a context overflow that already went
@@ -2337,7 +2304,7 @@ impl RuntimeError {
 
 impl Display for RuntimeError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.shown.as_deref().unwrap_or(&self.message))
+        write!(f, "{}", self.message)
     }
 }
 
@@ -6260,6 +6227,7 @@ where
         self.api_client.reset_conversation()?;
         let context_window = self.usage_tracker.context_window_size();
         self.session = Session::new();
+        self.pending_notices.clear();
         self.mail.reset(self.session_store.as_mut());
         self.turn_number = 0;
         self.task_state = None;
@@ -7658,11 +7626,10 @@ where
             return streamed;
         };
         let refusal = error.to_string();
-        let classified = error.classification_text();
         if shown
             || error.policy_id().is_some()
             || error.is_rate_limit_retries_exhausted()
-            || !is_image_refusal(classified)
+            || !is_image_refusal(&refusal)
             || self.interrupt_ends_turn(false)
         {
             return streamed;
@@ -7802,6 +7769,12 @@ where
         self.current_ping.clone_from(&snapshot.current_ping);
         NUDGE_SENT_THIS_TURN.with(|c| c.set(snapshot.nudge_sent));
         WRITE_WARNED_THIS_TASK.with(|c| c.set(snapshot.write_warned));
+    }
+
+    /// Background results that a rollback took back and that wait for a next request.
+    #[must_use]
+    pub fn unused_notices(&self) -> usize {
+        self.pending_notices.len()
     }
 
     fn rollback_to_snapshot(&mut self, snapshot: &TurnSnapshot) {
@@ -25260,6 +25233,11 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             }
             for text in [
                 "zai returned 429: too many tokens per minute",
+                "anthropic returned 429 Too Many Requests: input is too long",
+                "openai returned 413 Payload Too Large: {\"error\":{\"message\":\"Image exceeds the size limit\"}}",
+                "anthropic returned 413 Payload Too Large (request_too_large): Image exceeds",
+                "anthropic returned 400 Bad Request: tools[0].description: input is too long",
+                "provider_budget_exhausted: last error: anthropic returned 413 Payload Too Large: x",
                 "anthropic returned 400 Bad Request: max_tokens: 64000 > 8192, which is the maximum allowed number of output tokens",
             ] {
                 assert!(!RuntimeError::new(text).is_context_overflow(), "{text}");
@@ -25268,25 +25246,6 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
                 !RuntimeError::rate_limited("429 too many tokens per minute", None)
                     .is_context_overflow()
             );
-        }
-
-        #[test]
-        fn a_shown_detail_keeps_the_classification_text() {
-            let original = RuntimeError::new(
-                "anthropic returned 502 Bad Gateway: context_\x1b[31mlength_exceeded",
-            );
-            let cleaned = original.clone().with_shown_detail(
-                "anthropic returned 502 Bad Gateway: context_length_exceeded".into(),
-            );
-            assert!(cleaned.to_string().contains("context_length_exceeded"));
-            assert_eq!(
-                cleaned.classification_text(),
-                original.classification_text()
-            );
-            assert!(!cleaned.is_context_overflow());
-            let wrapped = RuntimeError::exhausted_retries(cleaned);
-            assert!(wrapped.to_string().ends_with("context_length_exceeded"));
-            assert!(wrapped.classification_text().contains("\x1b[31m"));
         }
 
         /// chela#489: exhausted_retries strips the transient flag.
@@ -29478,6 +29437,16 @@ mod subagent_batch_tests {
         assert_eq!((count(0), count(1), count(2)), (1, 1, 1));
         runtime.run_turn("third").expect("third turn");
         assert_eq!(count(3), 1, "still once in the history");
+    }
+
+    #[test]
+    fn a_result_that_waits_is_counted_and_ends_with_a_reset() {
+        let (runtime, _) = notice_runtime(vec![Step::Fatal]);
+        let mut runtime = runtime.with_max_retries(0);
+        runtime.run_turn("go").expect_err("fails");
+        assert_eq!(runtime.unused_notices(), 1);
+        runtime.reset().expect("reset");
+        assert_eq!(runtime.unused_notices(), 0);
     }
 
     #[test]

@@ -105,9 +105,7 @@ old text, with the JSON-escaped spellings masked on it (the whole text masked as
 did before (for example in invisible characters, or in what is masked next to one). The early
 stderr line (before the terminal is set up) shows the same text as the terminal line, and a
 credit refusal shows a fixed sentence of chela's own, with no text of the provider. The text that retry and compaction
-decisions read is the whole body in every case; the final error line removes whole terminal
-sequences and masks registered values, as do the `provider_budget_exhausted` and permit-wait
-texts, without changing the text those decisions read. A line longer than 4,000 characters (a very
+decisions read is the whole body in every case. A line longer than 4,000 characters (a very
 large body) is cut after redaction to its first 3,500 characters, a count of what was left out
 and its last 500 characters, and a provider status with no name (`529`) or an empty body reads
 `... returned 529 (provider overloaded) — the provider sent no message`; a 403 on the final

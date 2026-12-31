@@ -137,29 +137,6 @@ fn error_detail(redact: &Option<DisplayRedactor>, error: &impl std::fmt::Display
     shown
 }
 
-/// A final error with its display cleaned; classification keeps the original text.
-fn clean_error(redact: &Option<DisplayRedactor>, error: RuntimeError) -> RuntimeError {
-    let text = error.classification_text();
-    let shown = error_detail(redact, &text);
-    if shown == text {
-        error
-    } else {
-        error.with_shown_detail(shown)
-    }
-}
-
-/// Replace the last error's shown text while keeping the classified original.
-fn shown_last_error(err: RuntimeError, old: &str, clean: &str) -> RuntimeError {
-    let text = err.classification_text();
-    let base = text.strip_suffix(old).unwrap_or(text);
-    let shown = format!("{base}{clean}");
-    if shown == text {
-        err
-    } else {
-        err.with_shown_detail(shown)
-    }
-}
-
 /// Total attempts per model per `stream()` call: 3 attempts = 2 sleeps.
 const DEFAULT_MAX_ATTEMPTS: usize = 3;
 /// First backoff between attempts of one model; doubles per attempt.
@@ -853,7 +830,6 @@ impl FallbackApiClient {
         let (mut spent, mut calls) = (Duration::ZERO, 0u32);
         // chela#1263 item 2: the last failed attempt, named if a permit wait then runs out.
         let mut last_error: Option<String> = None;
-        let mut last_clean: Option<String> = None;
         // chela#1192 K1: whether an attempt of THIS call handed text to the sink. Local to the
         // call, so no other call can see or change it.
         let mut live_handed_out = false;
@@ -866,17 +842,14 @@ impl FallbackApiClient {
             ($wait:expr, $error:expr) => {{
                 let wait: Duration = $wait;
                 if spent + wait > budget {
-                    let old = one_line($error);
-                    let clean = error_detail(&redact, $error);
-                    let err = RuntimeError::provider_budget_exhausted(
+                    return Err(RuntimeError::provider_budget_exhausted(
                         provider_name_for_model(&name),
                         &name,
                         calls,
                         spent.as_secs(),
                         budget.as_secs(),
-                        &old,
-                    );
-                    return Err(shown_last_error(err, &old, &clean));
+                        &one_line($error),
+                    ));
                 }
                 self.sleeper.sleep(wait.as_millis() as u64);
                 spent += wait;
@@ -920,23 +893,17 @@ impl FallbackApiClient {
                             let waited =
                                 self.clock.now().saturating_duration_since(attempt_started);
                             spent += waited.max(remaining);
-                            let old = match &last_error {
-                                Some(last) => format!("{last}; then {PERMIT_HELD}"),
-                                None => PERMIT_HELD.to_string(),
-                            };
-                            let clean = match &last_clean {
-                                Some(clean) => format!("{clean}; then {PERMIT_HELD}"),
-                                None => old.clone(),
-                            };
-                            let err = RuntimeError::provider_budget_exhausted(
+                            return Err(RuntimeError::provider_budget_exhausted(
                                 provider_name_for_model(&name),
                                 &name,
                                 calls,
                                 spent.as_secs(),
                                 budget.as_secs(),
-                                &old,
-                            );
-                            return Err(shown_last_error(err, &old, &clean));
+                                &match &last_error {
+                                    Some(last) => format!("{last}; then {PERMIT_HELD}"),
+                                    None => PERMIT_HELD.to_string(),
+                                },
+                            ));
                         }
                     }
                 }
@@ -962,7 +929,6 @@ impl FallbackApiClient {
             };
             spent += self.clock.now().saturating_duration_since(attempt_started);
             last_error = Some(one_line(&error));
-            last_clean = Some(error_detail(&redact, &error));
             if matches!(
                 error.kind(),
                 "paid_budget_exhausted"
@@ -974,7 +940,7 @@ impl FallbackApiClient {
             }
             if error.is_auth_failure() {
                 let Some(&secs) = self.auth_backoff_secs.get(auth_retry) else {
-                    return Err(clean_error(&redact, error));
+                    return Err(error);
                 };
                 // Invariant: an auth failure keeps its error class. The budget only shortens the
                 // auth ladder: a wait that does not fit ends the call with the ORIGINAL error.
@@ -988,7 +954,7 @@ impl FallbackApiClient {
                             ),
                         ),
                     );
-                    return Err(clean_error(&redact, error));
+                    return Err(error);
                 }
                 auth_retry += 1;
                 push_note(
@@ -1037,13 +1003,10 @@ impl FallbackApiClient {
                             "anthropic" => "run `chela login` (or set a fresh ANTHROPIC_API_KEY)",
                             _ => "refresh the provider credential",
                         };
-                        return Err(clean_error(
-                            &redact,
-                            RuntimeError::auth_token_expired(format!(
-                                "{error} — the reloaded credential is unchanged, so retrying \
-                                 cannot help; {login}"
-                            )),
-                        ));
+                        return Err(RuntimeError::auth_token_expired(format!(
+                            "{error} — the reloaded credential is unchanged, so retrying \
+                             cannot help; {login}"
+                        )));
                     }
                     Ok(()) => {}
                 }
@@ -1111,7 +1074,7 @@ impl FallbackApiClient {
                 || is_provider_error(&error)
                 || attempt >= self.max_attempts
             {
-                return Err(clean_error(&redact, error));
+                return Err(error);
             }
             let wait = Duration::from_millis(BASE_BACKOFF_MILLIS * (1 << (attempt - 1)));
             retract_live!(
@@ -1464,7 +1427,7 @@ fn classify(error: &RuntimeError) -> Class {
     // PROVIDER_PHRASES: the Responses API wraps it in a 502 "bad gateway"
     // that triggers the transient flag via is_server_error(), and "bad gateway"
     // matches PROVIDER_PHRASES. Both would mask a permanent request condition.
-    let lower = error.classification_text().to_lowercase();
+    let lower = error.to_string().to_lowercase();
     if REQUEST_ERROR_PHRASES.iter().any(|p| lower.contains(p)) {
         return Class::NonRetryable;
     }
@@ -3035,119 +2998,6 @@ mod tests {
         assert_eq!(
             error_detail(&redact, &format!("bad key {KEY}")),
             "bad key [REDACTED:MY_KEY]"
-        );
-    }
-
-    #[test]
-    fn final_errors_strip_colour_sequences_and_mask_secrets() {
-        const SECRET: &str = "QaSyntheticBlueCedar7174";
-        let redactor = chela_context::redactor::SecretRedactor::new(
-            &std::collections::HashMap::from([("MY_KEY".to_string(), SECRET.to_string())]),
-        );
-        let redact: DisplayRedactor = Arc::new(move |text: &str| redactor.redact_for_display(text));
-        for (head, auth) in [
-            ("anthropic returned 401 Unauthorized", true),
-            ("anthropic returned 403 Forbidden", true),
-            ("anthropic returned 500 Internal Server Error", false),
-            ("anthropic returned 502 Bad Gateway", false),
-            ("anthropic returned 529 overloaded", false),
-        ] {
-            let message = format!("{head}: \x1b[31mdenied\x1b[0m QaSynthetic\x1b[32mBlueCedar7174");
-            let error = if auth {
-                RuntimeError::auth(message.clone())
-            } else {
-                RuntimeError::new(message.clone())
-            };
-            let client = ScriptedClient::new("m", vec![Err(error)]);
-            let mut fb = wrapper(vec![client], vec![1], RecordingSleeper::default())
-                .with_auth_backoff(Vec::new())
-                .with_display_redactor(Arc::clone(&redact));
-            let out = fb.stream(request()).expect_err("fails");
-            let text = out.to_string();
-            assert!(
-                !text.contains("31m") && !text.contains("[0m") && !text.contains('\x1b'),
-                "{head}: {text:?}"
-            );
-            assert!(text.contains("[REDACTED:MY_KEY]"), "{head}: {text:?}");
-            assert!(!text.contains("BlueCedar"), "{head}: {text:?}");
-            assert_eq!(out.classification_text(), message, "{head}");
-            if auth {
-                assert!(out.is_auth_failure(), "{head}");
-            }
-        }
-    }
-
-    #[test]
-    fn budget_and_permit_texts_strip_colour_sequences_and_mask_secrets() {
-        const SECRET: &str = "QaSyntheticBlueCedar7174";
-        let redactor = chela_context::redactor::SecretRedactor::new(
-            &std::collections::HashMap::from([("MY_KEY".to_string(), SECRET.to_string())]),
-        );
-        let redact: DisplayRedactor = Arc::new(move |text: &str| redactor.redact_for_display(text));
-        let colored =
-            "\x1b[31m429 context_\x1b[31mlength_exceeded\x1b[0m QaSynthetic\x1b[32mBlueCedar7174";
-        let (fb, _client, _sleeper) = budget_client(
-            1,
-            vec![Err(rate_limited_err(colored, Some(Duration::from_secs(5))))],
-        );
-        let mut fb = fb.with_display_redactor(Arc::clone(&redact));
-        let error = fb.stream(request()).expect_err("fails");
-        assert!(error.is_provider_budget_exhausted(), "{error:?}");
-        let text = error.to_string();
-        assert!(
-            !text.contains("31m") && !text.contains("[0m") && !text.contains('\x1b'),
-            "{text:?}"
-        );
-        assert!(text.contains("context_length_exceeded"), "{text:?}");
-        assert!(text.contains("[REDACTED:MY_KEY]"), "{text:?}");
-        assert!(!text.contains("BlueCedar"), "{text:?}");
-        assert!(
-            !error.is_context_overflow(),
-            "classifier saw the original text"
-        );
-
-        struct GrabSleeper {
-            registry: Arc<ConcurrencyRegistry>,
-            held: Mutex<Option<ConcurrencyPermit>>,
-        }
-        impl Sleeper for GrabSleeper {
-            fn sleep(&self, _millis: u64) {
-                let mut held = self.held.lock().unwrap();
-                if held.is_none() {
-                    *held = Some(self.registry.acquire("k", 1, None).expect("permit"));
-                }
-            }
-        }
-        let registry = Arc::new(ConcurrencyRegistry::new());
-        let client = ScriptedClient::new(
-            "glm-5.3",
-            vec![
-                Err(rate_limited_err(colored, Some(Duration::from_secs(1)))),
-                Ok(ok_outcome()),
-            ],
-        )
-        .with_concurrency_key("k");
-        let (fb, _sleeper) = timed(2, FakeClock::new(), client.clone());
-        let mut fb = fb
-            .with_sleeper(Box::new(GrabSleeper {
-                registry: Arc::clone(&registry),
-                held: Mutex::new(None),
-            }))
-            .with_display_redactor(Arc::clone(&redact))
-            .with_provider_concurrency(1)
-            .with_concurrency_registry(registry);
-        let error = fb.stream(request()).expect_err("must fail");
-        let text = error.to_string();
-        assert!(error.is_provider_budget_exhausted(), "{text:?}");
-        assert!(
-            !text.contains("31m") && !text.contains("[0m") && !text.contains('\x1b'),
-            "{text:?}"
-        );
-        assert!(text.contains("[REDACTED:MY_KEY]"), "{text:?}");
-        assert!(!text.contains("BlueCedar"), "{text:?}");
-        assert!(
-            text.contains("concurrency permit was still held"),
-            "{text:?}"
         );
     }
 

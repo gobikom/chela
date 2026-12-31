@@ -480,11 +480,26 @@ pub const CONTEXT_OVERFLOW_PHRASES: &[&str] = &[
     "maximum context length",
     "failed to buffer the request body",
     "body: length limit exceeded",
-    "request_too_large",
-    "413 payload too large",
-    "prompt is too long",
-    "input is too long",
 ];
+
+/// Whether an error text says that the conversation is too large: one of the phrases, or a
+/// provider's own 413 (not about an image) or 400 that opens with "prompt/input is too long".
+#[must_use]
+pub fn is_context_overflow_text(text: &str) -> bool {
+    let text = text.to_lowercase();
+    if CONTEXT_OVERFLOW_PHRASES.iter().any(|p| text.contains(p)) {
+        return true;
+    }
+    let Some((provider, answer)) = text.split_once(" returned ") else {
+        return false;
+    };
+    let detail = answer.split_once(": ").map_or("", |(_, detail)| detail);
+    let opens = |p: &str| detail.starts_with(p) || detail.contains(&format!("\"{p}"));
+    !provider.contains(':')
+        && (answer.starts_with("413") && !detail.contains("image")
+            || answer.starts_with("400")
+                && (opens("prompt is too long") || opens("input is too long")))
+}
 
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
@@ -1725,9 +1740,6 @@ mod tests {
             "This request would exceed the maximum context length of 200000 tokens.",
             "anthropic api returned 413 Payload Too Large: Failed to buffer the request body: length limit exceeded",
             "glm returned 400: input exceeds the context window for glm-5.2",
-            "anthropic returned 413 Payload Too Large (request_too_large): Request exceeds the maximum size",
-            "anthropic returned 400 Bad Request: prompt is too long",
-            "deepseek returned 400: input is too long",
         ];
         for msg in &real_errors {
             let lower = msg.to_lowercase();
@@ -1745,9 +1757,6 @@ mod tests {
             "rate limit exceeded, retry after 30s",
             "header length limit exceeded",
             "URI length limit exceeded by proxy",
-            "zai returned 429: too many tokens per minute",
-            "openai returned 429: Request too large for the model on tokens per min (TPM): Limit 10000, Requested 12000",
-            "anthropic returned 400 Bad Request: max_tokens: 64000 > 8192, which is the maximum allowed number of output tokens",
         ];
         for msg in &unrelated {
             let lower = msg.to_lowercase();

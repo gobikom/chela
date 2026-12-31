@@ -9168,6 +9168,7 @@ fn write_session_id_file(session_id: &str) {
 fn report_unused_background(
     background: Option<&chela_tools::subagent::Background>,
     monitors: &chela_tools::monitor::MonitorSnapshot,
+    returned: usize,
 ) {
     let (monitor_running, monitor_unread) = monitors.status();
     let agents_running = background.is_some_and(|b| !b.snapshot().is_empty());
@@ -9176,7 +9177,7 @@ fn report_unused_background(
             "[chela] WARNING: background work was still running and is stopped: a one-shot run does not wait for it"
         );
     }
-    let count = background.map_or(0, |b| b.take().len()) + monitor_unread;
+    let count = background.map_or(0, |b| b.take().len()) + monitor_unread + returned;
     if count == 0 {
         return;
     }
@@ -9649,7 +9650,11 @@ fn run_one_shot_with_lifetime(
             reason: None,
             usage,
         };
-        report_unused_background(background.as_deref(), &monitor_snapshot);
+        report_unused_background(
+            background.as_deref(),
+            &monitor_snapshot,
+            runtime.unused_notices(),
+        );
         return published_exit(life.finish(
             &emitter,
             code,
@@ -9680,7 +9685,11 @@ fn run_one_shot_with_lifetime(
             },
         )
     };
-    report_unused_background(background.as_deref(), &monitor_snapshot);
+    report_unused_background(
+        background.as_deref(),
+        &monitor_snapshot,
+        runtime.unused_notices(),
+    );
 
     // chela#347 (AC3): delegation callback safety net — runs for BOTH the Ok
     // and Err endings (R3 fix), in BOTH one-shot and interactive modes
@@ -11447,9 +11456,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 // policy-first precedence lives in exit_outcome_for_turn_error.
                 if code == ExitCode::ProviderAuth {
                     auth_unresolved = true;
-                    let text = error.classification_text();
                     let [hint, line] =
-                        auth_failure_hint(&error, text, &model_for_pricing, &secret_redactor);
+                        auth_failure_hint(&error, &model_for_pricing, &secret_redactor);
                     if output_format == OutputFormat::Text {
                         if let Some(renderer) = text_renderer.as_ref() {
                             lock_renderer(renderer).render_error_line(&line);
@@ -13580,12 +13588,11 @@ fn error_wording(text: &str) -> String {
 /// stream-json `Event::Error`). The model-facing turn result is unchanged.
 fn auth_failure_hint(
     error: &impl std::fmt::Display,
-    classified: &str,
     model: &str,
     redactor: &Redactor,
 ) -> [String; 2] {
     // chela#541 (13): a 403 is a refusal, not always a credential problem.
-    let what = if classified.contains(" returned 403") {
+    let what = if error.to_string().contains(" returned 403") {
         "access was refused (the credential, its permissions or your region may be the cause)"
     } else {
         "authentication failed"
@@ -29529,7 +29536,6 @@ mod t1202_tests {
             )]));
         let hint = super::auth_failure_hint(
             &"401 echo: QaSyntheticBlueCedar7174",
-            "",
             "claude-opus-5",
             &redactor,
         )[0]
@@ -29538,7 +29544,6 @@ mod t1202_tests {
         assert!(!hint.contains("QaSyntheticBlueCedar7174"), "{hint}");
         let plain = super::auth_failure_hint(
             &"401 echo: QaOrdinaryBlueMaple7174",
-            "",
             "claude-opus-5",
             &redactor,
         )[0]
@@ -31848,7 +31853,7 @@ mod k8_superset_tests {
                      credential expired, run `chela login` in another terminal."
                 );
                 let transient = super::transient_turn_error_message(&error, &redactor);
-                let auth = super::auth_failure_hint(&error, "", "m", &redactor);
+                let auth = super::auth_failure_hint(&error, "m", &redactor);
                 let fatal_line = super::error_texts(&display, "turn_failed", Some(&redactor));
                 let fatal = |redactor: Option<&SecretRedactor>| {
                     wire_message(|emitter| {
@@ -32302,7 +32307,7 @@ mod k8_superset_tests {
                     ]
                 }
                 _ => {
-                    let [message, line] = auth_failure_hint(&error, &error, "m", &r);
+                    let [message, line] = auth_failure_hint(&error, "m", &r);
                     let (event, line) = capture(&r, |emitter, renderer| {
                         renderer.lock().expect("lock").render_error_line(&line);
                         emitter.emit_lossy(&chela_transport::Event::Error {
@@ -32512,7 +32517,7 @@ mod k8_superset_tests {
         let error = format!(r#"{HEAD_400}{{"message":"QaSyntheticBlueCedar7174 was refused"}}"#);
         for [event, line] in [
             super::transient_turn_error_message(&error, &redactor),
-            super::auth_failure_hint(&error, &error, "m", &redactor),
+            super::auth_failure_hint(&error, "m", &redactor),
         ] {
             assert!(event.contains("[REDACTED:P11_KEY] was refused"), "{event}");
             assert!(!event.contains("QaSynthetic"), "{event}");
@@ -33024,13 +33029,12 @@ mod p42_tests {
             shown(&r, "tool returned 5 items: a"),
             "tool returned 5 items: a"
         );
-        // The shown text may hide the status; the choice follows the classified text.
-        let [hint, ..] = auth_failure_hint(&"hidden", "api returned 403 Forbidden: nope", "m", &r);
+        let [hint, ..] = auth_failure_hint(&"api returned 403 Forbidden: nope", "m", &r);
         assert!(
             hint.contains("access was refused") && !hint.contains("authentication failed"),
             "{hint}"
         );
-        let [hint, ..] = auth_failure_hint(&"hidden", "api returned 401 Unauthorized: x", "m", &r);
+        let [hint, ..] = auth_failure_hint(&"api returned 401 Unauthorized: nope", "m", &r);
         assert!(hint.contains("authentication failed"), "{hint}");
     }
 

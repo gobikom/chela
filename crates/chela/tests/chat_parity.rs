@@ -1192,9 +1192,17 @@ fn failed_wake(kind: Loop, status: Option<&'static str>, human_failed: bool) {
         });
         if human_failed {
             chat.wait_turns(turns + 1);
-            let replay = last_prompt(mock.bodies().last().unwrap());
+            let body = mock.bodies().last().unwrap().clone();
+            let request: Value = serde_json::from_str(&body).unwrap();
+            let replay = request["messages"].to_string();
             assert!(
                 replay.contains("keep this prompt") && !replay.contains("[chela wake]"),
+                "{kind:?}: {replay}"
+            );
+            // The failed wake gave its background result back, so the retry carries it once.
+            assert_eq!(
+                replay.matches("child report").count(),
+                1,
                 "{kind:?}: {replay}"
             );
         } else {
@@ -3945,8 +3953,23 @@ fn unknown_slash_prompt_retries_like_an_ordinary_one() {
 
 #[test]
 fn one_shot_warns_about_a_background_result_it_did_not_use() {
+    unused_background_result(false);
+}
+
+/// The request that carried the result succeeded, a later one failed: the rollback took it back.
+#[test]
+fn one_shot_warns_about_a_result_that_a_failed_turn_gave_back() {
+    unused_background_result(true);
+}
+
+fn unused_background_result(fails: bool) {
     let sandbox = Sandbox::new();
     write_agent(&sandbox);
+    std::fs::write(
+        sandbox.path("chela-home/config.json"),
+        r#"{"max_retries":0,"rate_limit_max_retries":0}"#,
+    )
+    .unwrap();
     let logs = sandbox.path("chela-home/logs");
     let mock = Mock::start_with_stream(move |body, _, _| {
         if !is_parent(body) {
@@ -3954,6 +3977,7 @@ fn one_shot_warns_about_a_background_result_it_did_not_use() {
         }
         match body.matches(r#""type":"tool_result""#).count() {
             0 => start_reviewer(),
+            2 => Reply::error("mock provider failure"),
             _ => {
                 // Let the child finish and its completion notice reach the queue
                 // before the model ends the one-shot turn with `done`.
@@ -3977,6 +4001,9 @@ fn one_shot_warns_about_a_background_result_it_did_not_use() {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 std::thread::sleep(Duration::from_millis(500));
+                if fails {
+                    return Reply::tool("bash", &json!({"command": "true"}));
+                }
                 Reply::tool("done", &json!({"summary": "started it"}))
             }
         }
@@ -4010,8 +4037,8 @@ fn one_shot_warns_about_a_background_result_it_did_not_use() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
-        out.status.code(),
-        Some(0),
+        out.status.code() == Some(0),
+        !fails,
         "stdout: {stdout}\nstderr: {stderr}"
     );
     assert!(

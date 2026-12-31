@@ -640,17 +640,12 @@ impl MonitorSnapshot {
         entries
     }
 
-    /// (running monitors, finished results not yet read by a check or stop)
+    /// (monitors that run or are being ended, finished results not yet read by a check or stop)
     #[must_use]
     pub fn status(&self) -> (usize, usize) {
         let inner = self.shared.inner.lock().unwrap_or_else(poisoned);
-        let running = inner
-            .active
-            .values()
-            .filter(|h| matches!(h.state, MonitorState::Running))
-            .count();
         let unread = inner.finished.iter().filter(|f| !f.delivered).count();
-        (running, unread)
+        (inner.active.len(), unread)
     }
 }
 
