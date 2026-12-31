@@ -3,6 +3,27 @@ use chela_context::redactor::{SecretRedactor, StreamingRedactor};
 use chela_transport::scrub::{scrub_one_line, whole_text};
 
 #[test]
+fn ordinary_display_masks_split_values() {
+    let r = SecretRedactor::new(&[("K".into(), "Qa7SyntheticBlueCedar7174".into())].into());
+    for hidden in ["\u{fe0f}", r"\u2060", "\x1b]0;title\x07", "\u{9b}31m"] {
+        let input = format!("before Qa7Synthetic{hidden}BlueCedar7174 after");
+        for sink in [
+            SecretRedactor::redact_for_display,
+            SecretRedactor::redact_for_display_json,
+            SecretRedactor::display_safe,
+            SecretRedactor::one_line_safe,
+            SecretRedactor::redact_separated,
+        ] {
+            assert_eq!(sink(&r, &input), "before [REDACTED:K] after", "{hidden:?}");
+        }
+        let mut stream = StreamingRedactor::new(r.clone());
+        let mut shown = stream.push(&input).unwrap_or_default();
+        shown.extend(stream.finish());
+        assert_eq!(shown, "before [REDACTED:K] after");
+    }
+}
+
+#[test]
 fn display_sinks_only_withhold_in_scope() {
     let r = SecretRedactor::new(&Default::default());
     let sinks: [&dyn Fn(&str) -> String; 6] = [

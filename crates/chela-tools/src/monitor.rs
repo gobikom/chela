@@ -524,7 +524,11 @@ impl RedactionPipeline {
         };
         // chela#404: mask credential shapes on the WHOLE segment, before the queue is paged
         // by byte budget, so a page boundary can never split an unmasked token.
-        chela_transport::scrub::credential_scrub_carry(&redacted, pem_open).into_bytes()
+        let redacted = chela_transport::scrub::credential_scrub_carry(&redacted, pem_open);
+        if let Some(r) = redactor.as_ref().filter(|r| !incomplete && !r.is_empty()) {
+            return r.redact_monitor_splits(&redacted).into_bytes();
+        }
+        redacted.into_bytes()
     }
 
     /// Drain up to `budget` redacted bytes. Step A of the per-check loop.
@@ -1497,6 +1501,10 @@ fn build_finished_result(
         };
         let redacted =
             chela_transport::scrub::credential_scrub_carry(&redacted, &mut pipe.pem_open);
+        let redacted = match &redactor {
+            Some(r) if !r.is_empty() => r.redact_monitor_splits(&redacted),
+            _ => redacted,
+        };
         combined.extend_from_slice(redacted.as_bytes());
         // chela#404: the stream ended inside a PEM block: say so, the rest was withheld.
         if pipe.pem_open == chela_transport::scrub::PemCarry::Inside {
@@ -2538,6 +2546,49 @@ mod tests_pipeline {
             "timeoutSecs": timeout_secs,
         }))
         .expect("valid input")
+    }
+
+    #[test]
+    fn monitor_masks_split_registered_values() {
+        let redactor = Some(SecretRedactor::new(
+            &[("SYNTHETIC".into(), "Qa7BlueCedar7174".into())].into(),
+        ));
+        for gap in ["\u{2060}", "\x1b[32m"] {
+            let line = format!("before Qa7Blue{gap}Cedar7174 after\n");
+            assert_eq!(
+                RedactionPipeline::redact_segment(&redactor, line.as_bytes()),
+                b"before [REDACTED:SYNTHETIC] after\n"
+            );
+        }
+    }
+
+    /// A command that ends before any check delivers all its output through this path.
+    #[test]
+    fn a_finished_monitor_masks_split_registered_values() {
+        for gap in ["\u{2060}", "\x1b[32m"] {
+            let mut out = BoundedBuffer::new();
+            out.push(format!("before Qa7Blue{gap}Cedar7174 after\nlast line\n").as_bytes());
+            let result = build_finished_result(
+                "m".into(),
+                "d".into(),
+                &Arc::new(Mutex::new(out)),
+                &Arc::new(Mutex::new(BoundedBuffer::new())),
+                RedactionPipeline::new(),
+                RedactionPipeline::new(),
+                Some(SecretRedactor::new(
+                    &[("SYNTHETIC".into(), "Qa7BlueCedar7174".into())].into(),
+                )),
+                None,
+                false,
+            );
+            assert!(
+                result
+                    .output
+                    .contains("before [REDACTED:SYNTHETIC] after\nlast line"),
+                "{:?}",
+                result.output
+            );
+        }
     }
 
     /// AC38: 100 × 445-byte lines (44 500 bytes) are each delivered at most once across

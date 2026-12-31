@@ -17163,11 +17163,11 @@ mod tests {
     }
 
     #[test]
-    fn final_message_and_tool_result_withhold_whole_but_deltas_do_not() {
+    fn message_and_tool_result_mask_hidden_splits_including_deltas() {
         use chela_kernel::TurnObserver;
         let (mut stream, recorder) = redacting_stream_observer(&[], None);
-        let split = format!("sample ghp_{}[1;31m{}", "K7".repeat(4), "q9".repeat(14));
-        let mark = "[REDACTED:unaligned]";
+        let split = format!("sample ghp_{}\u{2060}{}", "K7".repeat(4), "q9".repeat(14));
+        let mark = "sample [REDACTED:github-token]";
         stream.partial = Some(chela_context::redactor::StreamingRedactor::new(
             stream.redactor.clone(),
         ));
@@ -17182,11 +17182,13 @@ mod tests {
         let events: Vec<_> = recorder.events().collect();
         assert_eq!(events.len(), 3);
         assert_eq!(events[0]["type"], "message_delta");
-        assert_eq!(events[0]["text"], split);
+        assert_eq!(events[0]["text"], mark);
         assert_eq!(events[1]["type"], "message");
         assert_eq!(events[1]["text"], mark);
         assert_eq!(events[2]["type"], "tool_result");
-        assert_eq!(events[2]["output"], mark);
+        let output: serde_json::Value =
+            serde_json::from_str(events[2]["output"].as_str().unwrap()).unwrap();
+        assert_eq!(output["stdout"], mark);
     }
 
     fn assert_all_secret_splits(hidden_forms: &[&str]) {
@@ -32502,10 +32504,10 @@ mod k8_superset_tests {
                 assert!(shown.contains("[REDACTED:"), "{shown}");
                 assert!(!shown.contains(part), "{shown}");
             }
-            // The same input on main's path shows it.
-            let old =
+            // One text alone reads hidden splits; the other two spellings need both texts.
+            let single =
                 super::error_message_shown(redactor.redact_for_display(&raw), Some(&redactor));
-            assert!(old.contains(part), "{old}");
+            assert_eq!(single.contains(part), part != "xTabcdQQ", "{single}");
         }
     }
 
