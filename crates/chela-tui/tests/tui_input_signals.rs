@@ -4,7 +4,6 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -40,16 +39,12 @@ impl Tui {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
         let fake = dir.join("chela");
-        let lines = dir.join("lines");
-        let pid = dir.join("pid");
         let script = format!(
             "#!/bin/sh\necho $$ > '{}/pid'\nwhile IFS= read -r line; do printf '%s\\n' \"$line\" >> '{}/lines'; done\n",
             dir.display(),
             dir.display()
         );
-        std::fs::write(&fake, script).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let _ = (lines, pid);
+        exec_support::write_executable(&fake, script);
         let (master, slave) = pty();
         let child = {
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_chela-tui"));
@@ -296,4 +291,10 @@ fn tstp_restores_the_terminal_really_stops_and_cont_resumes_and_redraws() {
     tui.send(b"\x03");
     tui.exit();
     tui.stop_reading();
+}
+
+/// The shared fake-script writer (one source file, see `test-support/`).
+#[allow(dead_code)]
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
 }

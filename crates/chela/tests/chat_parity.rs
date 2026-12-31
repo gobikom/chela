@@ -3915,11 +3915,7 @@ fn unknown_slash_prompt_retries_like_an_ordinary_one() {
             chat.report()
         );
         assert!(
-            !chat
-                .stderr
-                .lock()
-                .unwrap()
-                .contains("prompt not sent"),
+            !chat.stderr.lock().unwrap().contains("prompt not sent"),
             "{prompt:?}: {}",
             chat.report()
         );
