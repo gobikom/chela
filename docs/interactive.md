@@ -51,8 +51,9 @@ mail adds no such row in the terminal UI.
 
 `/retry` can resend the newest typed prompt if it failed at the provider (including
 sign-in and credit errors) and had no task of its own. A prompt that was too large is
-not resent unchanged. Framed clients can send file attachments and skills, which
-are kept on a resend. The terminal UI does not send file attachments.
+not resent unchanged: shorten it, run `/compact`, or switch to a
+larger-context model with `/model <name>`, then send it again. Framed clients can send file attachments
+and skills, which are kept on a resend. The terminal UI does not send file attachments.
 `/retry` can resume a failed task again after an unsuccessful retry, even when the generated
 prompt is identical. A new run of the same goal can be retried independently.
 In a framed chat, two separately sent idle steers with the same text each run as a

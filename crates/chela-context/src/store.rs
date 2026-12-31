@@ -673,9 +673,10 @@ impl SessionStore {
     }
 
     pub fn load_session(&self) -> Result<Session> {
-        let mut stmt = self
-            .db
-            .prepare("SELECT message_json FROM messages WHERE session_id=?1 ORDER BY message_id")?;
+        let order = message_order(&self.db)?;
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT message_json FROM messages WHERE session_id=?1 ORDER BY {order}"
+        ))?;
         let messages = stmt
             .query_map([&self.session_id], |r| r.get::<_, String>(0))?
             .map(|s| -> Result<ConversationMessage> {
@@ -1940,15 +1941,16 @@ fn list_matching(
          WHERE ?1 IS NULL OR id=?1 ORDER BY updated_at DESC, rowid DESC",
     )?;
     // A damaged `message_json` is no prompt; the CASE keeps the JSON functions off it.
-    let mut prompt = db.prepare(
+    let order = message_order(db)?;
+    let mut prompt = db.prepare(&format!(
         "SELECT plain_text FROM messages \
          WHERE session_id=(SELECT id FROM sessions WHERE rowid=?1) \
          AND CASE WHEN json_valid(message_json) THEN \
            json_extract(message_json, '$.role')='user' \
            AND json_extract(message_json, '$.origin') IS NULL ELSE 0 END \
          AND instr(plain_text, ?2)<>1 AND instr(plain_text, ?3)<>1 \
-         AND trim(plain_text, char(9, 10, 13, 32))<>'' ORDER BY message_id LIMIT 1",
-    )?;
+         AND trim(plain_text, char(9, 10, 13, 32))<>'' ORDER BY {order} LIMIT 1"
+    ))?;
     // A display field that is not UTF-8 is shown with replacement characters, never fatal.
     let lossy = |row: &rusqlite::Row<'_>, index: usize| -> rusqlite::Result<String> {
         use rusqlite::types::ValueRef::{Blob, Text};
@@ -2125,11 +2127,12 @@ pub fn session_messages(
         (None, Some(stored)) => dir_missing(&stored),
         (None, None) => false,
     };
+    let order = message_order(db).map_err(SessionMessagesError::Store)?;
     let mut stmt = db
-        .prepare(
+        .prepare(&format!(
             "SELECT message_id, turn_number, plain_text, created_at, message_json FROM messages \
-             WHERE session_id=?1 ORDER BY message_id",
-        )
+             WHERE session_id=?1 ORDER BY {order}"
+        ))
         .map_err(|error| SessionMessagesError::Store(error.into()))?;
     let rows = stmt
         .query_map([session_id], |row| {
@@ -2631,17 +2634,33 @@ fn ensure_private_parent(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether `table` has `column`, without migrating anything: a read-only reader can meet a
+/// database from an older version and must not fail on a column that is not there yet.
+fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(db
+        .prepare(&format!("PRAGMA table_info({table})"))?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .any(|name| name.as_deref() == Ok(column)))
+}
+
+/// The `ORDER BY` clause for a session's messages, in conversation order: rows with a stored
+/// position first, by position; then rows an older writer left without one; then by
+/// `message_id`. A database without the column keeps the old `message_id` order.
+fn message_order(db: &Connection) -> Result<&'static str> {
+    Ok(if has_column(db, "messages", "position")? {
+        "position IS NULL, position, message_id"
+    } else {
+        "message_id"
+    })
+}
+
 fn ensure_column(
     db: &Connection,
     table: &'static str,
     column: &'static str,
     decl: &'static str,
 ) -> Result<()> {
-    let has_column = db
-        .prepare(&format!("PRAGMA table_info({table})"))?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .any(|name| name.as_deref() == Ok(column));
-    if !has_column {
+    if !has_column(db, table, column)? {
         let ddl = format!("ALTER TABLE {table} ADD COLUMN {column} {decl}");
         match db.execute_batch(&ddl) {
             Ok(()) => {}
@@ -2699,6 +2718,10 @@ CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN INSERT I
 CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN INSERT INTO messages_fts(messages_fts, rowid, plain_text) VALUES ('delete', old.rowid, old.plain_text); INSERT INTO messages_fts(rowid, plain_text) VALUES (new.rowid, new.plain_text); END;
 CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id), task_number INTEGER NOT NULL, started_at TEXT NOT NULL, ended_at TEXT, start_turn INTEGER, end_turn INTEGER, start_cost_usd REAL, end_cost_usd REAL, turns INTEGER, cost_usd REAL, outcome TEXT, task_state_json TEXT, delegation_json TEXT);
 "#)?;
+    // chela#768: the index of each message in its session, so a reload keeps the order the
+    // live session had (a compaction summary stands first with a newer id). An existing
+    // database gains the column at its next writer open.
+    ensure_column(db, "messages", "position", "INTEGER")?;
     ensure_column(db, "tasks", "result_json", "TEXT")?;
     ensure_column(
         db,
@@ -2844,14 +2867,15 @@ fn sync_messages_in_tx(
     let ids_json = serde_json::to_string(&ids.into_iter().collect::<Vec<_>>())
         .map_err(|e| StoreError::Io(std::io::Error::other(e)))?;
     tx.execute("DELETE FROM messages WHERE session_id=?1 AND message_id NOT IN (SELECT value FROM json_each(?2))", params![session_id, ids_json])?;
-    let mut stmt = tx.prepare("INSERT INTO messages (session_id, message_id, message_json, plain_text, turn_number, created_at) VALUES (?1, ?2, ?3, ?4, ?5, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) ON CONFLICT(session_id, message_id) DO UPDATE SET message_json=excluded.message_json, plain_text=excluded.plain_text")?;
-    for msg in &session.messages {
+    let mut stmt = tx.prepare("INSERT INTO messages (session_id, message_id, message_json, plain_text, turn_number, position, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) ON CONFLICT(session_id, message_id) DO UPDATE SET message_json=excluded.message_json, plain_text=excluded.plain_text, position=excluded.position")?;
+    for (position, msg) in session.messages.iter().enumerate() {
         stmt.execute(params![
             session_id,
             msg.id,
             msg.to_json().render(),
             msg.plain_text(),
-            turn
+            turn,
+            position as i64,
         ])?;
     }
     Ok(())
@@ -3576,6 +3600,300 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("chela-store-{name}-{}", make_token()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("sessions.db")
+    }
+
+    fn message_ids(session: &Session) -> Vec<u64> {
+        session.messages.iter().map(|m| m.id).collect()
+    }
+
+    /// An older store: the `messages` table as chela wrote it before `position`, with one
+    /// session and one row per text, ids 1..=len.
+    fn old_store_with_messages(path: &Path, session_id: &str, cwd: &str, texts: &[&str]) {
+        let db = Connection::open(path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, \
+             updated_at TEXT NOT NULL, model TEXT NOT NULL, cwd TEXT NOT NULL, \
+             status TEXT DEFAULT 'active', task_count INTEGER DEFAULT 0, owner_token TEXT, \
+             heartbeat_at TEXT, subprocess_session_id TEXT); \
+             CREATE TABLE messages (rowid INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id), message_id INTEGER NOT NULL, message_json TEXT NOT NULL, plain_text TEXT NOT NULL, turn_number INTEGER, created_at TEXT NOT NULL, UNIQUE(session_id, message_id)); \
+             CREATE VIRTUAL TABLE messages_fts USING fts5(plain_text, content=messages, content_rowid=rowid); \
+             CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN INSERT INTO messages_fts(rowid, plain_text) VALUES (new.rowid, new.plain_text); END; \
+             CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN INSERT INTO messages_fts(messages_fts, rowid, plain_text) VALUES ('delete', old.rowid, old.plain_text); END; \
+             CREATE TRIGGER messages_au AFTER UPDATE ON messages BEGIN INSERT INTO messages_fts(messages_fts, rowid, plain_text) VALUES ('delete', old.rowid, old.plain_text); INSERT INTO messages_fts(rowid, plain_text) VALUES (new.rowid, new.plain_text); END;",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO sessions (id, created_at, updated_at, model, cwd) \
+             VALUES (?1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'm', ?2)",
+            params![session_id, cwd],
+        )
+        .unwrap();
+        for (index, text) in texts.iter().enumerate() {
+            let mut msg = ConversationMessage::user_text(*text);
+            msg.id = (index + 1) as u64;
+            db.execute(
+                "INSERT INTO messages (session_id, message_id, message_json, plain_text, turn_number, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, 1, '2026-01-01T00:00:00Z')",
+                params![session_id, msg.id, msg.to_json().render(), msg.plain_text()],
+            )
+            .unwrap();
+        }
+    }
+
+    /// Refs #768: compaction puts a summary with a newer id in front of the messages it
+    /// kept; a reload must keep that in-memory order and keep allocating fresh ids.
+    #[test]
+    fn reloaded_session_keeps_the_order_it_had_after_compaction() {
+        use crate::compaction::{rebuild_session, SUMMARY_PREFIX};
+        let path = temp_db("order-after-compaction");
+        let cwd = "/tmp/chela-store-order";
+        let mut store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("one"));
+        session.push(ConversationMessage::assistant(vec![
+            crate::session::ContentBlock::Text {
+                text: "two".to_string(),
+            },
+        ]));
+        session.push(ConversationMessage::user_text("three"));
+        let kept = session.messages[2].clone();
+        let summary = ConversationMessage::user_text(format!("{SUMMARY_PREFIX}\n\ntwo kept"));
+        let compacted = rebuild_session(&session, vec![summary, kept]);
+        assert_eq!(
+            message_ids(&compacted),
+            vec![4, 3],
+            "the summary stands in front with a higher id"
+        );
+        store.save_turn(&compacted, 1, &Spend::default()).unwrap();
+        drop(store);
+
+        let store = SessionStore::resume_latest(&path, cwd).unwrap().unwrap();
+        let loaded = store.load_session().unwrap();
+        assert_eq!(message_ids(&loaded), message_ids(&compacted));
+        assert_eq!(loaded.messages, compacted.messages);
+        let mut next = loaded;
+        assert_eq!(
+            next.push(ConversationMessage::user_text("four")),
+            5,
+            "the next message takes the id after the highest one in use"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Refs #768: the order survives further messages and a second compaction.
+    #[test]
+    fn order_survives_more_messages_and_a_second_compaction() {
+        use crate::compaction::{rebuild_session, SUMMARY_PREFIX};
+        let path = temp_db("order-second-compaction");
+        let cwd = "/tmp/chela-store-order-second";
+        let mut store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("one"));
+        session.push(ConversationMessage::user_text("two"));
+        session.push(ConversationMessage::user_text("three"));
+        let kept: Vec<_> = session.messages[1..].to_vec();
+        let summary = ConversationMessage::user_text(format!("{SUMMARY_PREFIX}\n\nfirst"));
+        let first = rebuild_session(&session, vec![summary, kept[0].clone(), kept[1].clone()]);
+        store.save_turn(&first, 1, &Spend::default()).unwrap();
+        drop(store);
+
+        let mut store = SessionStore::resume_latest(&path, cwd).unwrap().unwrap();
+        let mut session = store.load_session().unwrap();
+        assert_eq!(message_ids(&session), message_ids(&first));
+        session.push(ConversationMessage::user_text("four"));
+        session.push(ConversationMessage::user_text("five"));
+        store.save_turn(&session, 2, &Spend::default()).unwrap();
+
+        let kept: Vec<_> = session.messages[session.messages.len() - 2..].to_vec();
+        let summary = ConversationMessage::user_text(format!("{SUMMARY_PREFIX}\n\nsecond"));
+        let second = rebuild_session(&session, vec![summary, kept[0].clone(), kept[1].clone()]);
+        assert!(second.messages[0].id > kept[1].id);
+        store.save_turn(&second, 3, &Spend::default()).unwrap();
+        drop(store);
+
+        let store = SessionStore::resume_latest(&path, cwd).unwrap().unwrap();
+        let loaded = store.load_session().unwrap();
+        assert_eq!(message_ids(&loaded), message_ids(&second));
+        assert_eq!(loaded.messages, second.messages);
+        drop(store);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Refs #768: a database from before the column gains it on the next writer open, loads
+    /// its rows in id order, and a save then fills every position.
+    #[test]
+    fn writer_open_adds_position_and_a_save_fills_it() {
+        let path = temp_db("old-store-writer");
+        let cwd = "/tmp/chela-store-old-writer";
+        old_store_with_messages(&path, "old-session", cwd, &["first", "second"]);
+        let Selected::Resumed(mut store) =
+            SessionStore::select_named(&path, cwd, "old-session").unwrap()
+        else {
+            panic!("the old session resumes");
+        };
+        let column: Vec<String> = store
+            .db
+            .prepare("PRAGMA table_info(messages)")
+            .unwrap()
+            .query_map([], |r| r.get(1))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(column.iter().any(|name| name == "position"), "{column:?}");
+        let mut session = store.load_session().unwrap();
+        assert_eq!(message_ids(&session), vec![1, 2], "rows load in id order");
+        let positions: Vec<Option<i64>> = store
+            .db
+            .prepare("SELECT position FROM messages ORDER BY message_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            positions,
+            vec![None, None],
+            "old rows start without a position"
+        );
+
+        session.push(ConversationMessage::user_text("third"));
+        store.save_turn(&session, 2, &Spend::default()).unwrap();
+        let rows: Vec<(i64, Option<i64>)> = store
+            .db
+            .prepare("SELECT message_id, position FROM messages ORDER BY message_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(rows, vec![(1, Some(0)), (2, Some(1)), (3, Some(2))]);
+        drop(store);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Refs #768: read-only readers never migrate, so on a store without `position` the
+    /// list and transcript still work in the old order and the file is untouched.
+    #[test]
+    fn read_only_on_old_store_works_and_changes_nothing() {
+        let path = temp_db("old-store-read-only");
+        let dir = path.parent().unwrap().to_path_buf();
+        let cwd = "/tmp/chela-store-old-ro";
+        old_store_with_messages(
+            &path,
+            "old-session",
+            cwd,
+            &["first prompt", "second prompt"],
+        );
+        let before = std::fs::read(&path).unwrap();
+        let names_before = dir_names(&dir);
+        let db = super::open_read_only(&path).unwrap();
+        let listed = super::list_sessions(&db, None).unwrap().0;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].first_prompt.as_deref(), Some("first prompt"));
+        let transcript = super::session_messages(&db, "old-session", None).unwrap();
+        let texts: Vec<&str> = transcript
+            .messages
+            .iter()
+            .map(|m| m.plain_text.as_str())
+            .collect();
+        assert_eq!(texts, vec!["first prompt", "second prompt"]);
+        drop(db);
+        assert_eq!(std::fs::read(&path).unwrap(), before, "the file changed");
+        assert_eq!(dir_names(&dir), names_before, "a file was created");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Refs #768: an older chela's INSERT leaves the position NULL; that row loads after
+    /// the positioned ones instead of sorting ahead of them.
+    #[test]
+    fn old_writer_row_without_position_loads_last() {
+        let path = temp_db("old-writer-row");
+        let cwd = "/tmp/chela-store-old-row";
+        let mut store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        let id = store.session_id().to_string();
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("one"));
+        session.push(ConversationMessage::user_text("two"));
+        store.save_turn(&session, 1, &Spend::default()).unwrap();
+        let mut late = ConversationMessage::user_text("from an older writer");
+        late.id = 3;
+        store
+            .db
+            .execute(
+                "INSERT INTO messages (session_id, message_id, message_json, plain_text, turn_number, created_at) \
+                 VALUES (?1, 3, ?2, ?3, 2, '2026-01-01T00:00:00Z')",
+                params![id, late.to_json().render(), late.plain_text()],
+            )
+            .unwrap();
+        let loaded = store.load_session().unwrap();
+        let texts: Vec<String> = loaded
+            .messages
+            .iter()
+            .map(ConversationMessage::plain_text)
+            .collect();
+        assert_eq!(texts, vec!["one", "two", "from an older writer"]);
+        let position: Option<i64> = store
+            .db
+            .query_row(
+                "SELECT position FROM messages WHERE session_id=?1 AND message_id=3",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(position, None);
+        // A save from the new writer gives it a position and keeps it last.
+        store.save_turn(&loaded, 2, &Spend::default()).unwrap();
+        let loaded = store.load_session().unwrap();
+        let texts: Vec<String> = loaded
+            .messages
+            .iter()
+            .map(ConversationMessage::plain_text)
+            .collect();
+        assert_eq!(texts, vec!["one", "two", "from an older writer"]);
+        drop(store);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Refs #768: a save that moves positions still updates and deletes the full-text index.
+    #[test]
+    fn fts_finds_and_deletes_messages_when_positions_change() {
+        use crate::session::ContentBlock;
+        let path = temp_db("fts-position");
+        let cwd = "/tmp/chela-store-fts-position";
+        let mut store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        let mut session = Session::new();
+        session.push(ConversationMessage::user_text("alpha marker"));
+        session.push(ConversationMessage::user_text("beta marker"));
+        store.save_turn(&session, 1, &Spend::default()).unwrap();
+        assert_eq!(store.search_messages("alpha").unwrap().len(), 1);
+
+        // Swap the two messages (positions change) and edit one's text.
+        let mut first = session.messages[0].clone();
+        first.blocks = vec![ContentBlock::Text {
+            text: "gamma marker".to_string(),
+        }];
+        session.messages = vec![session.messages[1].clone(), first];
+        store.save_turn(&session, 2, &Spend::default()).unwrap();
+        let positions: Vec<(i64, Option<i64>)> = store
+            .db
+            .prepare("SELECT message_id, position FROM messages ORDER BY message_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(positions, vec![(1, Some(1)), (2, Some(0))]);
+        assert_eq!(store.search_messages("alpha").unwrap().len(), 0);
+        assert_eq!(store.search_messages("gamma").unwrap().len(), 1);
+        assert_eq!(store.search_messages("beta").unwrap().len(), 1);
+
+        session.messages.remove(1);
+        store.save_turn(&session, 3, &Spend::default()).unwrap();
+        assert_eq!(store.search_messages("gamma").unwrap().len(), 0);
+        assert_eq!(store.search_messages("beta").unwrap().len(), 1);
+        drop(store);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
