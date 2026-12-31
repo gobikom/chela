@@ -1,0 +1,10 @@
+# Refs chela#772: a framed goal command answers with the goal as data, not only as text.
+# chela emits the event before the reply; chela-kernel says whether the goal is in the
+# session store; chela-transport gets the event and its three states.
+# Measured production LOC against 4177e5e8 (scripts/loc-count.py, tests excluded):
+# chela 32925 before, 32943 after; chela-kernel 23947 before, 23957 after;
+# chela-transport 13207 before, 13231 after.
+[budgets]
+chela = 18
+chela-kernel = 10
+chela-transport = 24

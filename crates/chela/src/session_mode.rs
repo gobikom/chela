@@ -38,7 +38,8 @@ use chela_transport::session_spool::session::{
 };
 use chela_transport::session_spool::INPUT_SPOOL_MAX_BYTES;
 use chela_transport::{
-    AckStatus, EndReason, Event, ExitCode, InputDisposition, InputKind, StreamEmitter,
+    AckStatus, EndReason, Event, ExitCode, GoalStateKind, InputDisposition, InputKind,
+    StreamEmitter,
 };
 
 use crate::conversation_commands::{compact_reply, goal_code, Retry};
@@ -1412,6 +1413,23 @@ fn run_framed_loop(
                                 let head = proactive::head_for_goal(Some(&bundle.start_cwd));
                                 proactive::sync_goal_base(runtime, head.as_deref());
                             }
+                            let (state, state_text, saved) = match runtime.goal() {
+                                Some(goal) => (
+                                    GoalStateKind::Set,
+                                    Some(bundle.secret_redactor.display_safe(goal)),
+                                    Some(runtime.goal_saved()),
+                                ),
+                                None if runtime.goal_load_error().is_some() => {
+                                    (GoalStateKind::Unreadable, None, None)
+                                }
+                                None => (GoalStateKind::None, None, None),
+                            };
+                            emitter.emit_lossy(&Event::GoalState {
+                                input_id: id.to_string(),
+                                state,
+                                text: state_text,
+                                saved,
+                            });
                             reply(goal_code(&text, runtime), &text);
                         } else if name == "model" {
                             crate::handle_model_command(

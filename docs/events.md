@@ -70,6 +70,14 @@ if it cannot enter the current reply, or with `not_delivered` if it was accepted
 applied when that reply ended. An applied reply-only steer gets no later rejection.
 See the framed input protocol in [DESIGN.md](DESIGN.md) for signing and legacy fallback.
 
+`goal_state {input_id, state, text?, saved?}` follows a framed `/goal` command (show, set or
+clear) and precedes its `command_reply`. `input_id` is the command frame's id, as in
+`steer_applied`. `state` is `set`, `none`, or `unreadable` when the stored goal could not be
+loaded. `text` (the goal, redacted as in the reply) and `saved` (whether the goal is in the
+session store) are present only for `set`. It reports the state after the command, so a
+refused or failed change still tells what the goal is now. It is never emitted for a plain
+Terminal `/goal`.
+
 An `/undo` or `/redo` emits one `turn_files` event with `turn` (the selected turn number,
 or `null` if none could be selected), `action` (`undo` or `redo`), and `files` (a list of
 `{path, result}` objects). It never includes file contents. Framed file commands also send
