@@ -118,26 +118,19 @@ fn one_line(text: &impl std::fmt::Display) -> String {
     }
 }
 
-/// One provider error as one masked line, without terminal sequences. Taking a sequence out
-/// can join or cut a secret, so a text that holds both is not shown at all.
+/// One provider error as one masked line. Taking a control character out can join or cut a
+/// secret, so a text that holds one is not shown. Line breaks and tabs are masked in both
+/// readings, as sent and as one line; when both hide something and they differ, neither is shown.
 fn error_detail(redact: &Option<DisplayRedactor>, error: &impl std::fmt::Display) -> String {
     let raw = error.to_string();
-    let plain = one_line(&raw);
-    let masked = apply_redact(redact, plain.clone());
-    let once = apply_redact(redact, raw.clone());
-    let bare = one_line(&chela_context::redactor::strip_terminal_sequences(&raw));
-    if bare == plain {
-        return masked;
+    if raw.contains(|c: char| c.is_control() && !"\r\n\t".contains(c)) {
+        return "error text hidden: it holds terminal control characters".to_string();
     }
-    let shown = apply_redact(
-        redact,
-        one_line(&chela_context::redactor::strip_terminal_sequences(&once)),
-    );
-    if [&masked, &once, &shown]
-        .iter()
-        .any(|text| text.contains("[REDACTED"))
-    {
-        return "error text hidden: it mixes a secret with terminal sequences".to_string();
+    let folded = one_line(&raw);
+    let plain = apply_redact(redact, folded.clone());
+    let shown = apply_redact(redact, one_line(&apply_redact(redact, raw)));
+    if shown != plain && (plain != folded || plain.contains("[REDACTED")) {
+        return "error text hidden: a secret in it cannot be masked safely".to_string();
     }
     shown
 }
@@ -642,7 +635,7 @@ impl FallbackApiClient {
                         stderr(),
                         "[chela] WARNING: fallback credential warmup failed for {}: {}",
                         model.model_name,
-                        one_line(&error)
+                        error_detail(&self.redact, &error)
                     );
                 }
             }
@@ -1179,14 +1172,14 @@ impl ApiClient for FallbackApiClient {
                                 stderr(),
                                 "[chela] WARNING: credential reload failed for ACTIVE model {}: {}",
                                 model.model_name,
-                                one_line(&error)
+                                error_detail(&self.redact, &error)
                             );
                         } else {
                             let _ = writeln!(
                                 stderr(),
                                 "[chela] WARNING: credential reload failed for {}: {}",
                                 model.model_name,
-                                one_line(&error)
+                                error_detail(&self.redact, &error)
                             );
                         }
                         last_error = Some(error);
@@ -1310,7 +1303,7 @@ impl ApiClient for FallbackApiClient {
             let _ = writeln!(
                 stderr(),
                 "[chela] WARNING: credential refresh on switch to {name} failed: {}",
-                one_line(&error)
+                error_detail(&self.redact, &error)
             );
         }
         Ok(name)
@@ -2959,28 +2952,31 @@ mod tests {
             ]));
         let redact: Option<DisplayRedactor> =
             Some(Arc::new(move |text| redactor.redact_for_display(text)));
-        // An escape byte takes the next byte with it.
-        let shown = error_detail(&redact, &"429 Qa\x1bSyntheticBlueCedar7174");
-        assert!(!shown.contains("BlueCedar"), "{shown:?}");
-        let shown = error_detail(&redact, &"401 QaSynthetic\x1b[32mBlueCedar7174");
-        assert!(!shown.contains("BlueCedar"), "{shown:?}");
-        // Two values, each readable in one form only.
-        let shown = error_detail(
-            &redact,
-            &"Qa\x1bSyntheticBlueCedar7174 Invented \x1b[1mSpaced Value 5521",
-        );
-        assert!(
-            !shown.contains("BlueCedar") && !shown.contains("Spaced"),
-            "{shown:?}"
-        );
+        // Any other control character can cut a secret or join its parts: nothing is shown.
+        for sent in [
+            "429 Qa\x1bSyntheticBlueCedar7174",
+            "429 Qa\x1b[SyntheticBlueCedar7174",
+            "401 QaSynthetic\x1b[32mBlueCedar7174",
+            "401 QaSynthetic\u{9b}32mBlueCedar7174",
+            "Qa\x08SyntheticBlueCedar7174 Invented \x1b[1mSpaced Value 5521",
+            "\x1b[31mretry later\x1b[0m",
+        ] {
+            assert_eq!(
+                error_detail(&redact, &sent),
+                "error text hidden: it holds terminal control characters",
+                "{sent:?}"
+            );
+        }
+        let token = format!("ghp_{}", "F".repeat(36));
         for gap in ["\n", "\r", "\t"] {
             let shown = error_detail(&redact, &SPACED.replacen(' ', gap, 1));
             assert_eq!(shown, "[REDACTED:SPACED]", "{gap:?}");
+            let shown = error_detail(&redact, &format!("QaSynthetic{gap}BlueCedar7174"));
+            assert_eq!(shown, "[REDACTED:MY_KEY]", "{gap:?}");
+            let shown = error_detail(&redact, &format!("{}{gap}{}", &token[..10], &token[10..]));
+            assert_eq!(shown, "[REDACTED:github-token]", "{gap:?}");
         }
-        assert_eq!(
-            error_detail(&redact, &"\x1b[31mretry later\x1b[0m"),
-            "retry later"
-        );
+        assert_eq!(error_detail(&redact, &"429 slow\ndown"), "429 slow down");
         assert_eq!(
             error_detail(&redact, &format!("bad key {KEY}")),
             "bad key [REDACTED:MY_KEY]"
