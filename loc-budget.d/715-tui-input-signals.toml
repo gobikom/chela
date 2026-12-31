@@ -1,0 +1,5 @@
+# Refs chela#715: early typed input survives startup, SIGTSTP restores and stops and SIGCONT redraws, refusal rows wrap by word, approved proposals are interruptible, duplicate prompts show a row.
+# Measured production LOC with scripts/loc-count.py, tests excluded: chela-tui 9701 before, 9967 after, delta 266; chela-kernel 24068 before, 24069 after, delta 1.
+[budgets]
+chela-kernel = 1
+chela-tui = 266

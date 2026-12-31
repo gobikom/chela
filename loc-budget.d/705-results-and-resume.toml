@@ -1,5 +1,5 @@
 # Refs chela#705: background results survive a rollback, more too-large-prompt wordings, and a one-shot monitor warning.
-# Measured production LOC from scripts/loc-count.py: kernel 24068 to 24091, context 14759 to 14784, tools 30426 to 30435, chela 32978 to 32995.
+# Measured production LOC from scripts/loc-count.py: kernel 24069 to 24092, context 14759 to 14784, tools 30426 to 30435, chela 32978 to 32995.
 [budgets]
 chela-kernel = 23
 chela-context = 25

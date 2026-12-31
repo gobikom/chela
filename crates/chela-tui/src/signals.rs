@@ -8,7 +8,8 @@ pub use unix::*;
 
 #[cfg(unix)]
 mod unix {
-    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering::SeqCst};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering::SeqCst};
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     /// How long the way out of a quit has before the watchdog takes it over.
@@ -16,6 +17,11 @@ mod unix {
     const TICK: Duration = Duration::from_millis(20);
 
     static SIGNAL: AtomicI32 = AtomicI32::new(0);
+    static SUSPEND: AtomicBool = AtomicBool::new(false);
+    /// A CONT that came after the last TSTP, perhaps before the stop it is meant to end.
+    static CONTINUED: AtomicBool = AtomicBool::new(false);
+    /// Direct children other than the session, for suspend/continue.
+    static CHILD_PIDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
     /// The session's child until one side claims it to kill and reap it: its pid, then 0.
     static SESSION: AtomicI32 = AtomicI32::new(0);
     /// The children a thread has yet to reap: the panel's, and the session's once `run` has it.
@@ -23,6 +29,16 @@ mod unix {
 
     extern "C" fn keep(signal: libc::c_int) {
         SIGNAL.store(signal, SeqCst); // an atomic store is all a handler may do here
+    }
+
+    extern "C" fn keep_suspend(_: libc::c_int) {
+        CONTINUED.store(false, SeqCst);
+        SUSPEND.store(true, SeqCst);
+    }
+
+    extern "C" fn keep_continue(_: libc::c_int) {
+        SUSPEND.store(false, SeqCst);
+        CONTINUED.store(true, SeqCst);
     }
 
     #[cfg(test)]
@@ -85,25 +101,82 @@ mod unix {
         unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) >= 0 }
     }
 
-    /// Catches TERM and HUP; one that was ignored at start (`nohup`) stays ignored.
+    /// Catches TERM, HUP, TSTP and CONT; one ignored at start (`nohup`) stays ignored, but not
+    /// CONT: it resumes the process even then, so `stop_self` must see it.
     pub fn install(had_controlling_tty: bool) {
-        for signal in [libc::SIGTERM, libc::SIGHUP] {
-            // SAFETY: zeroed is a valid `sigaction`; `keep` is async-signal-safe.
+        for (signal, handler) in [
+            (libc::SIGTERM, keep as extern "C" fn(libc::c_int)),
+            (libc::SIGHUP, keep),
+            (libc::SIGTSTP, keep_suspend),
+            (libc::SIGCONT, keep_continue),
+        ] {
+            // SAFETY: zeroed is a valid `sigaction`; the handlers are async-signal-safe.
             unsafe {
                 let mut old: libc::sigaction = std::mem::zeroed();
                 if libc::sigaction(signal, std::ptr::null(), &mut old) != 0
-                    || old.sa_sigaction == libc::SIG_IGN
+                    || old.sa_sigaction == libc::SIG_IGN && signal != libc::SIGCONT
                 {
                     continue;
                 }
                 let mut new: libc::sigaction = std::mem::zeroed();
-                new.sa_sigaction = keep as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                new.sa_sigaction = handler as libc::sighandler_t;
                 new.sa_flags = libc::SA_RESTART;
                 libc::sigemptyset(&mut new.sa_mask);
                 libc::sigaction(signal, &new, std::ptr::null_mut());
             }
         }
         let _ = std::thread::Builder::new().spawn(move || watch(had_controlling_tty));
+    }
+
+    /// A TSTP was caught; the event loop restores the terminal and really stops.
+    pub fn take_suspend() -> bool {
+        SUSPEND.swap(false, SeqCst)
+    }
+
+    /// Really stop, unless a CONT came already: SIGSTOP cannot be ignored in an orphaned
+    /// process group. While another job has the terminal (`bg`) this one stops again, as a
+    /// terminal call would make it.
+    pub fn stop_self() {
+        loop {
+            if !CONTINUED.swap(false, SeqCst) {
+                // SAFETY: stop our own process.
+                unsafe { libc::raise(libc::SIGSTOP) };
+                std::thread::sleep(TICK); // a TERM sent meanwhile arrives with the CONT
+            }
+            // SAFETY: both only ask for a process group.
+            let (front, own) = unsafe { (libc::tcgetpgrp(libc::STDIN_FILENO), libc::getpgrp()) };
+            if front <= 0 || front == own {
+                return;
+            }
+            if pending().is_some() {
+                // The way out must not stop on a terminal call.
+                for signal in [libc::SIGTTOU, libc::SIGTTIN] {
+                    // SAFETY: a plain call.
+                    unsafe { libc::signal(signal, libc::SIG_IGN) };
+                }
+                return;
+            }
+        }
+    }
+
+    fn signal_children(signal: i32) {
+        let me = std::process::id() as i32;
+        let session = SESSION.load(SeqCst);
+        let pids = CHILD_PIDS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for pid in [session].into_iter().chain(pids) {
+            if pid > 0 && pid != me {
+                // SAFETY: our own children; a gone pid only returns ESRCH.
+                unsafe { libc::kill(pid, signal) };
+            }
+        }
+    }
+
+    pub fn stop_children() {
+        signal_children(libc::SIGSTOP);
+    }
+
+    pub fn continue_children() {
+        signal_children(libc::SIGCONT);
     }
 
     pub fn pending() -> Option<i32> {
@@ -126,18 +199,40 @@ mod unix {
     }
 
     /// Counts such a child, from its start or its claim, until it was reaped and this is dropped.
-    pub struct PanelChild;
+    pub struct PanelChild {
+        pid: i32,
+    }
 
     impl PanelChild {
         pub fn new() -> Self {
             PANEL.fetch_add(1, SeqCst);
-            PanelChild
+            PanelChild { pid: 0 }
+        }
+
+        pub fn with_pid(pid: u32) -> Self {
+            let mut child = Self::new();
+            child.track(pid);
+            child
+        }
+
+        pub fn track(&mut self, pid: u32) {
+            self.pid = pid as i32;
+            CHILD_PIDS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(self.pid);
         }
     }
 
     impl Drop for PanelChild {
         fn drop(&mut self) {
             PANEL.fetch_sub(1, SeqCst);
+            if self.pid != 0 {
+                CHILD_PIDS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|pid| *pid != self.pid);
+            }
         }
     }
 
@@ -235,11 +330,21 @@ mod other {
         Some(0)
     }
     pub fn end(_: i32, _: impl FnMut() -> bool) {}
+    pub fn take_suspend() -> bool {
+        false
+    }
+    pub fn stop_self() {}
+    pub fn stop_children() {}
+    pub fn continue_children() {}
     pub struct PanelChild;
     impl PanelChild {
         pub fn new() -> Self {
             PanelChild
         }
+        pub fn with_pid(_: u32) -> Self {
+            PanelChild
+        }
+        pub fn track(&mut self, _: u32) {}
     }
     pub fn die(signal: i32) -> ! {
         std::process::exit(128 + signal)
