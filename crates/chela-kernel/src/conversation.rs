@@ -7428,13 +7428,14 @@ where
                             this.requeue_steers();
                             this.keep_plan_notes();
                             cleanup_prompts(this, turn_base_len);
+                            // The advice for each of these failures is to send the prompt again.
+                            forget_input(this);
                         };
                         let summary = match self.compact_with(&CompactTrigger::Auto, false, true) {
                             Ok(summary) => summary,
                             Err(error) => {
                                 abandon_retry(self);
                                 self.persist_session();
-                                forget_input(self);
                                 return Err(error);
                             }
                         };
@@ -7522,9 +7523,14 @@ where
             }
         };
         cleanup_prompts(self, turn_base_len);
-        if summary.ended == TurnEnd::Interrupted {
-            // An interrupted prompt can be sent again inside the dedup window.
+        if matches!(
+            summary.ended,
+            TurnEnd::Interrupted | TurnEnd::ContextExhausted
+        ) {
+            // The prompt can be sent again inside the dedup window.
             forget_input(self);
+        }
+        if summary.ended == TurnEnd::Interrupted {
             if self.turn_number != snapshot.turn_number {
                 self.session.push(ConversationMessage::injected_text(
                     "[chela: The preceding turn was interrupted before it finished.]",
@@ -14872,6 +14878,7 @@ mod tests {
             m.plain_text().starts_with(&"p".repeat(1024))
                 && m.plain_text().contains("truncated by chela")
         }));
+        assert!(runtime.seen_user_inputs.is_empty(), "it can be sent again");
     }
 
     #[test]
@@ -15102,6 +15109,9 @@ mod tests {
             let text = m.plain_text();
             text.starts_with("old text ") && text.contains("truncated by chela")
         }));
+        // chela#715: the advice is to send the prompt again, so it is not a duplicate.
+        let resend = runtime.run_turn(&prompt);
+        assert!(!matches!(&resend, Ok(turn) if turn.ended == TurnEnd::DuplicateSkipped));
     }
 
     // chela#844 W3-1 — calibration at the runtime-loop level (B1, B5, B6, B7, B9).
@@ -15961,6 +15971,10 @@ mod tests {
             .run_turn("go")
             .expect_err("an unrecoverable overflow stays an error under an interrupt");
         assert!(error.is_context_exhausted_after_compaction(), "{error}");
+        assert!(
+            runtime.seen_user_inputs.is_empty(),
+            "a re-send must not be skipped as a duplicate"
+        );
     }
 
     /// Tool-error arm: a tool that fails while the interrupt lands is data, as
@@ -16832,6 +16846,10 @@ mod tests {
             .expect_err("a hook-blocked auto compaction must fail the turn");
 
         assert_eq!(error.kind(), "compaction_blocked_by_hook");
+        assert!(
+            runtime.seen_user_inputs.is_empty(),
+            "a re-send must not be skipped as a duplicate"
+        );
         assert!(error.to_string().contains("handoff stale"));
         assert!(
             !error.to_string().to_lowercase().contains("clear"),
@@ -29084,6 +29102,77 @@ mod subagent_batch_tests {
             0,
             "an explicit done does not wait"
         );
+    }
+
+    /// chela#715: a background result that arrives while the `done` response is in
+    /// flight is kept, and delivered with the next turn (plain or framed).
+    #[test]
+    fn background_result_waiting_at_done_reaches_the_next_turn() {
+        struct DoneThenQueue {
+            background: Arc<Mutex<Vec<String>>>,
+            requests: Arc<Mutex<Vec<ApiRequest>>>,
+            calls: usize,
+        }
+        impl ApiClient for DoneThenQueue {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    self.background
+                        .lock()
+                        .expect("lock")
+                        .push("Background agent a1 (rev) finished: ok\nreport".to_string());
+                    return Ok(finished(vec![
+                        AssistantEvent::ToolUse {
+                            id: "d1".to_string(),
+                            name: DONE_TOOL.to_string(),
+                            input: r#"{"summary":"finished"}"#.to_string(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ]));
+                }
+                self.requests.lock().expect("lock").push(request);
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("next".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+        for framed in [false, true] {
+            let executor = Batcher::default();
+            let background = Arc::clone(&executor.background);
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                DoneThenQueue {
+                    background,
+                    requests: Arc::clone(&requests),
+                    calls: 0,
+                },
+                executor,
+                Box::new(AllowAllPolicy) as Box<dyn PolicyEngine>,
+                vec!["system".to_string()],
+            );
+            let first = runtime.run_turn("go").expect("done turn");
+            assert_eq!(first.ended, TurnEnd::Done);
+            if framed {
+                runtime.set_framed_prompt("next");
+            }
+            runtime.run_turn("next").expect("next turn");
+            let requests = requests.lock().expect("lock");
+            let texts = request_user_texts(&requests[0]);
+            let prompt = texts
+                .iter()
+                .position(|text| text == "next")
+                .expect("next prompt");
+            let notice = texts
+                .iter()
+                .position(|text| text.contains("Background agent a1 (rev) finished: ok"))
+                .expect("background result");
+            assert!(
+                prompt < notice,
+                "framed={framed}: the result follows the next prompt: {texts:?}"
+            );
+        }
     }
 
     /// chela#1378: the skill-prepare stderr line masks a registered secret value the
