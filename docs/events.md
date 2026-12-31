@@ -85,7 +85,10 @@ including unfinished tails, with ESC written literally or as `\u001b`, `\x1b`, `
 and C1 introducers written literally or as JSON Unicode escapes. This pass keeps real breaks
 and does not read other C0 controls, bare bracket tails, HTML entities, or other escaped
 controls; the separate whole-text check covers more forms. A word glued to a vendor token
-across a colour sequence can be masked with the token.
+across a colour sequence can be masked with the token. Three cases keep the second half
+readable here: a token that is already complete before an invisible character, a terminal
+sequence that never ends inside the credential, and a terminal title that holds a backslash
+followed by `u`, `x`, `0`, `e` or `a`.
 
 Whole-text withholding is off when `CHELA_SUBAGENT` is set. Otherwise, if ordinary redaction
 may still show a registered value or vendor-prefix token split by hidden characters, it can

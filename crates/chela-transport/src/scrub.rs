@@ -3768,19 +3768,31 @@ fn joiner_split_spans(text: &str) -> Vec<Span> {
 
 /// Terminal forms shared with whole-text withholding. String bodies stop at another opener.
 macro_rules! terminal_forms {
-    ($tail:literal, $csi:literal, $strings:literal, $body:literal, $end:literal) => {
+    ($tail:literal, $csi:literal, $strings:literal, $intro:literal, $escaped:literal, $c1:literal, $end:literal) => {
         concat!(
-            r"(?P<terminal>\x1b(?i:[\]PX^_])[^\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c}",
+            r"(?P<terminal>\x1b",
+            $intro,
+            r"[^\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c}",
             $tail,
-            r")|(?i:\\+(?:u001b|x1b|033|e)[\]PX^_])[^\\\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c}|(?i:\\+(?:u0007|x07|007|a|(?:u001b|x1b|033|e)\\+))",
+            r")|(?i:\\+(?:u001b|x1b|033|e))",
+            $intro,
+            $escaped,
+            r"(?:\x07|\x1b\\|\x{9c}|(?i:\\+(?:u0007|x07|007|a|(?:u001b|x1b|033|e)\\+))",
+            $end,
             $tail,
             r")|(?:\x1b|(?i:\\+(?:u001b|x1b|033|e)))(?:\[[0-?]*[ -/]*(?:[@-~]",
             $tail,
             r")|[ -/]*(?:[0-~]",
             $tail,
-            r"))|(?:\x{9b}", $csi, r")[0-?]*[ -/]*(?:[@-~]",
+            r"))|(?:\x{9b}",
+            $csi,
+            r")[0-?]*[ -/]*(?:[@-~]",
             $tail,
-            r")|(?:[\x{90}\x{98}\x{9d}-\x{9f}]", $strings, r")[^\x07\x1b\x{90}\x{98}\x{9c}-\x{9f}", $body, r"]*(?:\x07|\x1b\\|\x{9c}",
+            r")|(?:[\x{90}\x{98}\x{9d}-\x{9f}]",
+            $strings,
+            r")",
+            $c1,
+            r"(?:\x07|\x1b\\|\x{9c}",
             $end,
             $tail,
             r"))"
@@ -3789,7 +3801,15 @@ macro_rules! terminal_forms {
 }
 
 const HIDDEN: &str = concat!(
-    terminal_forms!("", "", "", "", ""),
+    terminal_forms!(
+        "",
+        "",
+        "",
+        r"(?i:[\]PX^_])",
+        r"[^\\\x07\x1b\x{9c}]*",
+        r"[^\x07\x1b\x{90}\x{98}\x{9c}-\x{9f}]*",
+        ""
+    ),
     r"|\[(?:[0-9;?]+[A-Za-z]|[mK])|(?i:\\+(?:u00|x)(?:0[0-8bcef]|1[0-9a-f]|7f|ad)|\\+u(?:00[89][0-9a-f]|200[b-f]|202[013-5789a-f]|206[0-9a-f]|03[0-6][0-9a-f]|180[b-f]|115f|1160|3164|ffa0|fe0[0-9a-f]|feff)|&(?:zwn?j|shy);|\\+(?-i:[abfv])|\\+(?:(?-i:r)|x0d|u000d)(?:\\+(?:n|x0a|u000a))?)"
 );
 
@@ -3799,7 +3819,10 @@ const DISPLAY_HIDDEN: &str = concat!(
         r"|\z",
         r"|(?i:\\+u009b)",
         r"|(?i:\\+u00(?:90|98|9[d-f]))",
-        r"\\",
+        r"[\]PX^_]",
+        // A backslash that starts no escape of a control character is part of the title.
+        r"(?:[^\\\x07\x1b\x{9c}]|\\+[^\\\x07\x1b\x{9c}uUxX0eEaA])*",
+        r"(?:[^\\\x07\x1b\x{90}\x{98}\x{9c}-\x{9f}]|\\+[^\\\x07\x1b\x{90}\x{98}\x{9c}-\x{9f}uUxX0eEaA])*",
         r"|(?i:\\+u00(?:07|9c))"
     ),
     r"|(?P<escaped>(?i:\\+u[d][89ab][0-9a-f]{2}\\+u[d][c-f][0-9a-f]{2}|\\+u[0-9a-f]{4}))"
@@ -4682,6 +4705,11 @@ mod tests {
             (9, "\u{9d}title\u{9c}"),
             (9, r"\u001b[31m"),
             (9, r"\u009b31m"),
+            (9, r"\u001b]title\u009c"),
+            (9, r"\u001b]C:\work\u0007"),
+            (9, "\u{9d}C:\\work\x07"),
+            (9, r"\u009dC:\work\u009c"),
+            (9, "\x1bp"),
         ] {
             let input = format!(
                 "before ghp_{}{hidden}{} after",
@@ -4789,7 +4817,14 @@ mod tests {
     #[test]
     fn hidden_splits_scan_in_linear_time() {
         use std::time::Instant;
-        for unit in ["c\u{2060}", "c\x1b[31m", "c\\u001b]title", "c\x1b]title"] {
+        for unit in [
+            "c\u{2060}",
+            "c\x1b[31m",
+            "c\\u001b]title",
+            "c\x1b]title",
+            "c\u{9d}\\t",
+            "\\u001b]\\t",
+        ] {
             let time = |n| {
                 let text = unit.repeat(n);
                 let start = Instant::now();

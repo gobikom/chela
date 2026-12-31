@@ -1,6 +1,6 @@
 # Refs chela#601: match hidden splits in the shared display scrub before text is shown.
 # Production LOC from scripts/loc-count.py: chela-context 14701 to 14728,
-# chela-transport 12939 to 13087. These masks are part of the local display path.
+# chela-transport 12939 to 13110. These masks are part of the local display path.
 [budgets]
 chela-context = 27
-chela-transport = 148
+chela-transport = 171

@@ -32389,10 +32389,10 @@ mod k8_superset_tests {
                 assert!(shown.contains("[REDACTED:"), "{shown}");
                 assert!(!shown.contains(part), "{shown}");
             }
-            // The same input on main's path shows it.
-            let old =
+            // One text alone reads hidden splits; the other two spellings need both texts.
+            let single =
                 super::error_message_shown(redactor.redact_for_display(&raw), Some(&redactor));
-            assert!(old.contains(part), "{old}");
+            assert_eq!(single.contains(part), part != "xTabcdQQ", "{single}");
         }
     }
 
