@@ -788,7 +788,7 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
 
 /// Mask registered values before cutting to the output budget. Text without a
 /// credential takes the old path byte for byte; with one, the redacted size is
-/// checked again and a cut never lands inside `[REDACTED:...]`.
+/// checked again. A cut never lands inside `[REDACTED:...]`, whoever wrote it.
 fn redact_and_truncate(
     redactor: Option<&chela_context::redactor::SecretRedactor>,
     text: String,
@@ -797,8 +797,13 @@ fn redact_and_truncate(
     let Some(redactor) = redactor.filter(|r| !r.is_empty()) else {
         return truncate_output(text, max_chars);
     };
-    let (masked, marks) = redactor.redact_marked(&text);
-    if masked == text {
+    let (masked, mut marks) = redactor.redact_marked(&text);
+    // A tool that masks before a cut of its own (`read_files`) leaves markers too.
+    marks.extend(masked.match_indices("[REDACTED:").filter_map(|(at, _)| {
+        let end = masked[at..].find(']').filter(|len| *len < 256)?;
+        Some(at..at + end + 1)
+    }));
+    if marks.is_empty() {
         return truncate_output(text, max_chars);
     }
     chela_context::truncate_output_masked(text, masked, &marks, max_chars)
@@ -17721,6 +17726,22 @@ mod mask_before_cut_tests {
         }
         let plain = "é ".repeat(CAP);
         assert_eq!(read(&plain, Some(&r)), read(&plain, None));
+        // The marker of that first cut also stays whole at the budget cut after it.
+        for lead in 0..120 {
+            let text = format!("{}{secret}{}", "x".repeat(lead), "y".repeat(CAP));
+            std::fs::write(&path, text).expect("write");
+            let input = serde_json::from_value(json!({ "files": [{ "path": path }] }));
+            let out = read_files::run_read_files(input.expect("input"), &ctx, Some(&r), None);
+            for budget in [100, 260, 400] {
+                let cut = redact_and_truncate(Some(&r), out.clone().expect("read"), budget);
+                markers_whole(&cut.text);
+                assert_eq!(
+                    windows(secret, &cut.text),
+                    0,
+                    "lead {lead}, budget {budget}"
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
