@@ -1095,6 +1095,41 @@ mod tests {
         let _ = fs::remove_dir_all(&seeded.home);
     }
 
+    /// Refs #768: `show` prints a compacted session in conversation order, summary first.
+    #[test]
+    fn t_show_replays_a_compacted_session_in_conversation_order() {
+        use chela_context::compaction::{rebuild_session, SUMMARY_PREFIX};
+        let seeded = seed("t-order", &[("/cwd-a", &["one", "two", "three"])]);
+        let (cwd_a, id_a, _) = &seeded.sessions[0];
+        let mut store = SessionStore::resume_latest(&seeded.db, cwd_a)
+            .unwrap()
+            .expect("the seeded session resumes");
+        let session = store.load_session().unwrap();
+        let kept = session.messages[2].clone();
+        let summary = ConversationMessage::user_text(format!("{SUMMARY_PREFIX}\n\ncompacted"));
+        let compacted = rebuild_session(&session, vec![summary, kept]);
+        let (summary_id, kept_id) = (compacted.messages[0].id, compacted.messages[1].id);
+        assert!(summary_id > kept_id, "the summary has the higher id");
+        store.save_turn(&compacted, 1, &Spend::default()).unwrap();
+        drop(store);
+        let (code, out, err) = run_args(
+            &seeded.db,
+            cwd_a,
+            &["show", id_a.as_str()],
+            &empty_redactor(),
+        );
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert_eq!(err, "");
+        assert_eq!(
+            out,
+            format!(
+                "--- msg {summary_id} (turn 1) ---\n{SUMMARY_PREFIX}\n\ncompacted\n\
+                 --- msg {kept_id} (turn 1) ---\nthree\n"
+            )
+        );
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
     /// chela#1412: the resume hint names a per-session file, never `result.json`.
     #[test]
     fn t1b_resume_hint_never_names_result_json() {
