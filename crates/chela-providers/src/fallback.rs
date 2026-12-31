@@ -1196,6 +1196,12 @@ impl ApiClient for FallbackApiClient {
             .take_task_state_update()
     }
 
+    fn take_awaited_replies(&mut self) -> Vec<String> {
+        self.groups[self.active_group].models[self.active_model]
+            .client
+            .take_awaited_replies()
+    }
+
     fn bridge_replaced_task(&self) -> bool {
         self.groups[self.active_group].models[self.active_model]
             .client
@@ -4114,6 +4120,29 @@ mod tests {
         assert_eq!(update.goal, "mutated in bridge");
         // Take is destructive — a second take must not resurrect it.
         assert!(fb.take_task_state_update().is_none());
+    }
+
+    #[test]
+    fn fallback_forwards_bridge_replies_once_even_on_error() {
+        struct Bridge(Vec<String>);
+        impl ApiClient for Bridge {
+            fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.0.extend(["first".to_string(), "second".to_string()]);
+                Err(RuntimeError::new("provider failed after reading mail"))
+            }
+
+            fn take_awaited_replies(&mut self) -> Vec<String> {
+                std::mem::take(&mut self.0)
+            }
+        }
+        let mut fallback = FallbackApiClient::new(
+            "agent".into(),
+            Box::new(Bridge(Vec::new())),
+            "agent/test".into(),
+        );
+        assert!(fallback.stream(request()).is_err());
+        assert_eq!(fallback.take_awaited_replies(), ["first", "second"]);
+        assert!(fallback.take_awaited_replies().is_empty());
     }
 
     #[test]

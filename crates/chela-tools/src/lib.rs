@@ -3719,6 +3719,7 @@ pub struct PolicyAwareBridge {
     task_state_context: Option<TaskState>,
     task_state_update: Option<TaskState>,
     task_goal_replaced: bool,
+    awaited_replies: Vec<String>,
     /// chela#346: the delegation this run was launched by, forwarded from the
     /// runtime (same source as the direct path's `delegation_info`). Lets a
     /// successful bridge-mode `ping_reply` credit the system-managed callback
@@ -3783,6 +3784,7 @@ impl PolicyAwareBridge {
             task_state_context: None,
             task_state_update: None,
             task_goal_replaced: false,
+            awaited_replies: Vec::new(),
             delegation_info: None,
             budget_spent: 0,
             name_map,
@@ -3813,6 +3815,10 @@ impl PolicyAwareBridge {
 
     pub fn take_task_state_update(&mut self) -> Option<TaskState> {
         self.task_state_update.take()
+    }
+
+    fn take_awaited_replies(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.awaited_replies)
     }
 
     pub fn set_budget_spent(&mut self, spent: u64) {
@@ -4153,6 +4159,16 @@ impl PolicyAwareBridge {
                 };
                 match executed {
                     Ok(output) => {
+                        if internal_name == "await_reply" {
+                            let source = self.executor.take_await_reply_source();
+                            if let Ok(reply) =
+                                serde_json::from_str::<Value>(source.as_deref().unwrap_or(&output))
+                            {
+                                if let Some(body) = reply.get("content").and_then(Value::as_str) {
+                                    self.awaited_replies.push(body.to_owned());
+                                }
+                            }
+                        }
                         // chela#346: a successful bridge-mode ping_reply that
                         // answers THIS run's delegation is the callback AC
                         // being satisfied — credit it in task_state_update so
@@ -5240,6 +5256,12 @@ impl ApiClient for AnthropicRuntimeClient {
         self.bridge
             .as_mut()
             .and_then(|bridge| bridge.take_task_state_update())
+    }
+
+    fn take_awaited_replies(&mut self) -> Vec<String> {
+        self.bridge
+            .as_mut()
+            .map_or_else(Vec::new, PolicyAwareBridge::take_awaited_replies)
     }
 
     fn bridge_replaced_task(&self) -> bool {
@@ -12566,6 +12588,46 @@ mod tests {
         }
 
         // ---- chela#131 v3: one ping-reply mailbox root for every consumer ----
+
+        #[test]
+        fn bridge_await_reply_reports_full_successful_bodies_only() {
+            use chela_kernel::{BridgeCallResult, BridgeToolHandler};
+
+            let _lock = super::super::test_env_lock();
+            let _agent = super::super::TestEnvVar::set("CHELA_AGENT_ID", "bridge-agent");
+            let root = tempfile::tempdir().expect("scratch mailbox");
+            let mailbox = root.path().canonicalize().unwrap().join("ping-reply");
+            let mut confinement = super::super::ConfinementContext::workspace_only().unwrap();
+            confinement.mailbox_root = Some(mailbox.clone());
+            let executor = ChelaToolExecutor::new()
+                .with_confinement(confinement)
+                .with_budgets(
+                    chela_context::ToolOutputBudgets::default().with_budget("await_reply", 120),
+                );
+            let mut bridge = super::super::PolicyAwareBridge::new(
+                executor,
+                Box::new(chela_policy::AllowAllPolicy),
+                None,
+            );
+            let replies =
+                ["a", "b"].map(|letter| format!("[Reply from peer] {} tail", letter.repeat(200)));
+            for (leaf, body) in ["one", "two"].into_iter().zip(&replies) {
+                let dir = mailbox.join("bridge-agent").join(leaf);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("reply.md"), body).unwrap();
+                let result = bridge.call_tool(
+                    "await_reply",
+                    &json!({"reply_dir": leaf, "timeout_secs": 0}).to_string(),
+                );
+                assert!(matches!(result, BridgeCallResult::Ok(text) if !text.contains("tail")));
+            }
+            assert!(matches!(
+                bridge.call_tool("await_reply", r#"{"reply_dir":"missing","timeout_secs":0}"#),
+                BridgeCallResult::ToolError(_)
+            ));
+            assert_eq!(bridge.take_awaited_replies(), replies);
+            assert!(bridge.take_awaited_replies().is_empty());
+        }
 
         /// A canonical scratch base (macOS temp dirs are `/private/var` aliases).
         fn real_base(label: &str) -> PathBuf {

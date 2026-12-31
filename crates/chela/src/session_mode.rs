@@ -1555,6 +1555,7 @@ fn run_framed_loop(
                     not_delivered(&*sink, [&frame]);
                     continue 'session;
                 }
+                runtime.set_original_input(field("text"));
                 // The kernel prepends the plan notes queued since the last turn.
                 let (input, skill) = match skill_turn {
                     Some((name, (user_msg, skill_context))) => {

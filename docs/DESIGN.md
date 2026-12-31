@@ -1107,7 +1107,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     as calls that need approval, calls made while the session is unattended, and calls after the
     expiry date of an override file entry. Other layers (tiers, hooks, profiles) can still
     refuse `bash` without it; no decision or exit code changes. Body dedup uses the whole
-    text after any routing prefix, within a 300 s window. A body replay in framed input
+    original input after any routing prefix, before chat adds notes, within a 300 s window.
+    Attachments and skills still distinguish requests. A body replay in framed input
     (for example, pasted `[Ping from …]` or `[Reply from …]` mail) makes no provider call:
     its accepted `input_ack` is followed directly by `turn_end {stop_reason: "duplicate_skipped"}`,
     with no `turn_start` or `message`. A host's non-mail `prompt` with a fresh frame ID runs
@@ -1306,10 +1307,10 @@ resume(session_id) -> session                           # reattach from SQLite s
     `no_turn_running`. A billing error is the plain REPL's `credits_exhausted` `error` event, then
     the reply with `failed` and no lines; after another provider error the oldest messages are
     dropped without a summary and the code is `ok`. `retry` becomes a prompt before any check of a
-    prompt runs, so it skips none. A retry that runs restores any saved task state and, in the
-    framed loop, resets the task budget (the plain REPL resets it at task end). A skipped
-    duplicate leaves the task state and budget alone in both loops. Setting a task goal again
-    lets a new failed run be retried even when its generated retry prompt matches an earlier one.
+    prompt runs, including skill and attachment checks. A retry of a stored goal runs even if
+    the generated prompt repeats; a replayed command ID is still rejected by the reader. A retry
+    that runs restores any saved task state and, in the framed loop, resets the task budget
+    (the plain REPL resets it at task end). A skipped duplicate leaves task state and budget alone.
     Otherwise a task ends where the plain REPL ends it and the same rule picks
     the task to resume, but this loop never archives one: the session keeps the state, marked as
     ended, and the model still sees it. Three things differ from the plain REPL. A prompt that

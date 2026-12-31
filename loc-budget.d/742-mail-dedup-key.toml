@@ -1,0 +1,9 @@
+# Refs #742: capture original prompt text and carry successful bridge reply reads to dedup.
+# Kernel turn decisions, bridge result capture and chat handoff cannot move to an MCP server.
+[budgets]
+# Original-input key, stored-goal retry and reply seeding: 23813 to 23836.
+chela-kernel = 23
+# Preserve and take the full successful replies: 30393 to 30413.
+chela-tools = 20
+# Hand off the original text at each chat call site: 32751 to 32755.
+chela = 4

@@ -54,6 +54,10 @@ Reply files are written through a temp file and renamed into place, never partia
 file that is refused or fails is never silent: the inject to the sender ends with
 `reply-file: refused (<kind>)`, `failed (<kind>)` or `not written (<kind>)`. A written reply
 is injected unchanged (no suffix), so a chela sender's duplicate-reply check still matches it.
+For five minutes, chela skips matching agent mail by its original body, before adding chat notes
+or shared shell output. Changing the routing header does not make it new mail; attachments and
+skills still distinguish requests. A successful `await_reply` also seeds this check, including
+when an agent bridge reads the reply and the provider later fails or is interrupted.
 `await_reply` treats a zero-length `reply.md` as not there yet. No writer in chela ever replaces
 a `reply.md`: the delegation callback and `ping_reply` publish through a temp file with a
 no-replace link, so any `reply.md` already there, empty or not, is refused (`refused (exists)`,

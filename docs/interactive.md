@@ -41,8 +41,8 @@ framed chat.
 
 ## Commands
 
-`/retry` can resume a failed task even if an earlier run of the same task goal was already
-retried. In a framed chat, two separately sent idle steers with the same text each run as a
+`/retry` can resume a failed task again after an unsuccessful retry, even when the generated
+prompt is identical. In a framed chat, two separately sent idle steers with the same text each run as a
 prompt (agent mail still uses body deduplication). Delivering the same frame ID again does
 not run it again.
 

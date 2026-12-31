@@ -11043,6 +11043,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                                 } else {
                                     None
                                 };
+                                runtime.set_original_input(trimmed);
                                 runtime.run_turn_with_skill(
                                     file_notes.prompt_with_shared(&user_msg),
                                     &skill_context,
@@ -11147,6 +11148,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         } else {
                             None
                         };
+                        runtime.set_original_input(&prompt);
                         runtime.run_turn(file_notes.prompt_with_shared(&prompt))
                     },
                 )
@@ -11173,6 +11175,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     if let Some(state) = retry_state {
                         runtime.retry_with(Some(state), false);
                     }
+                    runtime.set_original_input(&prompt);
                     runtime.run_turn(file_notes.prompt_with_shared(&prompt))
                 },
             )
