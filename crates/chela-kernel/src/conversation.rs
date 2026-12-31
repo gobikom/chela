@@ -14,9 +14,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chela_context::compaction::before_truncation_notice;
 use chela_context::{
-    context_window_for, pricing_for, AcStatus, AcceptanceCriterion, ArchivedTaskRecord,
-    ContentBlock, ConversationMessage, DelegationInfo, Session, SessionStore, Spend, TaskPhase,
-    TaskState, TokenBudget, TokenUsage, UsageTracker, CONTEXT_OVERFLOW_PHRASES,
+    context_window_for, is_context_overflow_text, pricing_for, AcStatus, AcceptanceCriterion,
+    ArchivedTaskRecord, ContentBlock, ConversationMessage, DelegationInfo, Session, SessionStore,
+    Spend, TaskPhase, TaskState, TokenBudget, TokenUsage, UsageTracker,
 };
 
 use chela_hooks::{CompactHookPayload, HookEngine, PostCompactRun, PreCompactOutcome};
@@ -2240,8 +2240,7 @@ impl RuntimeError {
         {
             return false;
         }
-        let lower = self.message.to_lowercase();
-        CONTEXT_OVERFLOW_PHRASES.iter().any(|p| lower.contains(p))
+        is_context_overflow_text(&self.message)
     }
 
     /// chela#512: whether this error is a context overflow that already went
@@ -3614,6 +3613,10 @@ pub struct ConversationRuntime<C, T> {
     /// chela#651 P1d-2: notes taken this turn; notes a failed attempt took (taken again).
     plan_notes_taken: Vec<crate::approval::PlanNote>,
     plan_notes_held: Vec<crate::approval::PlanNote>,
+    /// chela#705: background results this turn put into the session, by message id; and the
+    /// ones a rollback took out of it again, which the next request carries.
+    taken_notices: Vec<(u64, Vec<String>)>,
+    pending_notices: Vec<String>,
     /// chela#517 A2: first-100-char prefixes of the last few assistant text
     /// outputs, for repeated-output detection. Reset on user input.
     recent_assistant_prefixes: std::collections::VecDeque<String>,
@@ -3783,6 +3786,8 @@ struct FailedAttempt {
     state: TurnSnapshot,
     estimate: Option<(usize, usize)>,
     postponed_cut: bool,
+    /// Returned results that were still waiting: all others are in `session`.
+    pending_notices: Vec<String>,
     /// Message ids of `session` the rollback keeps, for the mail rollback.
     kept_mail_ids: Vec<u64>,
     overflow: bool,
@@ -3900,6 +3905,8 @@ where
             user_shell_ledger: UserShellLedger::default(),
             plan_notes_taken: Vec::new(),
             plan_notes_held: Vec::new(),
+            taken_notices: Vec::new(),
+            pending_notices: Vec::new(),
             recent_assistant_prefixes: std::collections::VecDeque::new(),
             last_report_step: None,
             recall_section_index: None,
@@ -6247,6 +6254,7 @@ where
         self.api_client.reset_conversation()?;
         let context_window = self.usage_tracker.context_window_size();
         self.session = Session::new();
+        self.pending_notices.clear();
         self.mail.reset(self.session_store.as_mut());
         self.turn_number = 0;
         self.task_state = None;
@@ -7329,6 +7337,7 @@ where
         // chela#839: fresh attempt set — steers drained by a previous turn
         // were delivered (or re-offered on its rollback), not this turn's.
         self.steers_taken_this_turn.clear();
+        self.taken_notices.clear();
         let mut snapshot = self.turn_snapshot();
         let mut failed_attempt: Option<FailedAttempt> = None;
         // retry_count lives outside the snapshot — survives rollback.
@@ -7424,6 +7433,7 @@ where
                         state: self.position_snapshot(),
                         estimate: self.last_request_estimate,
                         postponed_cut: self.postponed_text_cut,
+                        pending_notices: self.pending_notices.clone(),
                         kept_mail_ids: Vec::new(),
                         overflow,
                     };
@@ -7620,6 +7630,7 @@ where
         self.restore_attempt_state(failed.state);
         self.last_request_estimate = failed.estimate;
         self.postponed_text_cut = failed.postponed_cut;
+        self.pending_notices = failed.pending_notices;
         self.interrupted_turn()
     }
 
@@ -7828,12 +7839,23 @@ where
         WRITE_WARNED_THIS_TASK.with(|c| c.set(snapshot.write_warned));
     }
 
+    /// Background results that a rollback took back and that wait for a next request.
+    #[must_use]
+    pub fn unused_notices(&self) -> usize {
+        self.pending_notices.len()
+    }
+
     fn rollback_to_snapshot(&mut self, snapshot: &TurnSnapshot) {
         self.postponed_text_cut = false;
         let added = &self.compaction_added;
         self.session
             .messages
             .retain(|message| kept_by_rollback(snapshot.first_id, added, message.id));
+        for (id, notices) in self.taken_notices.drain(..) {
+            if !kept_by_rollback(snapshot.first_id, added, id) {
+                self.pending_notices.extend(notices);
+            }
+        }
         self.last_request_estimate = None;
         self.restore_turn_position(snapshot);
         // Preserve newly-armed task_state/delegation_info: if the snapshot
@@ -8081,11 +8103,13 @@ where
             }
             // chela#750: finished background agents reach the model here, which is turn
             // start and every batch boundary, as ONE user message (never inside a tool
-            // result, which OpenAI drops).
-            let notices = self.tool_executor.take_notices();
+            // result, which OpenAI drops). chela#705: a rollback puts them back.
+            let mut notices = std::mem::take(&mut self.pending_notices);
+            notices.extend(self.tool_executor.take_notices());
             if !notices.is_empty() {
-                self.session
-                    .push(ConversationMessage::injected_text(notices.join("\n\n")));
+                let message = ConversationMessage::injected_text(notices.join("\n\n"));
+                let id = self.session.push(message);
+                self.taken_notices.push((id, notices));
             }
             // chela#43 P2-b: pending mail lands after notices and before steers.
             self.mail
@@ -16262,6 +16286,7 @@ mod tests {
             state: runtime.position_snapshot(),
             estimate: None,
             postponed_cut: false,
+            pending_notices: Vec::new(),
             kept_mail_ids: Vec::new(),
             overflow: false,
         };
@@ -25680,6 +25705,41 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             );
         }
 
+        #[test]
+        fn oversized_prompt_wordings_are_context_overflow_but_limits_are_not() {
+            for text in [
+                "anthropic returned 413 Payload Too Large (request_too_large): Request exceeds the maximum size",
+                "anthropic returned 400 Bad Request: prompt is too long",
+                "deepseek returned 400 Bad Request: input is too long",
+            ] {
+                let error = || RuntimeError::new(text);
+                assert!(error().is_context_overflow(), "{text}");
+                for wrapped in [
+                    RuntimeError::exhausted_retries(error()),
+                    RuntimeError::context_exhausted_after_compaction(error()),
+                ] {
+                    assert!(wrapped.is_context_overflow(), "{wrapped}");
+                }
+            }
+            for text in [
+                "zai returned 429: too many tokens per minute",
+                "anthropic returned 429 Too Many Requests: input is too long",
+                "openai returned 413 Payload Too Large: {\"error\":{\"message\":\"Image exceeds the size limit\"}}",
+                "anthropic returned 413 Payload Too Large (request_too_large): Image exceeds",
+                "anthropic returned 413 Payload Too Large (rate_limit_error): slow down",
+                "openai returned 413 Payload Too Large: {\"error\":{\"message\":\"Rate limit reached\"}}",
+                "anthropic returned 400 Bad Request: tools[0].description: input is too long",
+                "provider_budget_exhausted: last error: anthropic returned 413 Payload Too Large: x",
+                "anthropic returned 400 Bad Request: max_tokens: 64000 > 8192, which is the maximum allowed number of output tokens",
+            ] {
+                assert!(!RuntimeError::new(text).is_context_overflow(), "{text}");
+            }
+            assert!(
+                !RuntimeError::rate_limited("429 too many tokens per minute", None)
+                    .is_context_overflow()
+            );
+        }
+
         /// chela#489: exhausted_retries strips the transient flag.
         #[test]
         fn exhausted_retries_strips_transient_flag() {
@@ -29771,6 +29831,214 @@ mod subagent_batch_tests {
         let line = super::skill_prepare_failed_line(&WithRedactor, split);
         assert!(line.contains("[REDACTED:MY_KEY]"), "{line:?}");
         assert!(!line.contains("BlueCedar"), "{line:?}");
+    }
+
+    const NOTICE: &str = "Background agent a1 (rev) finished: ok\nreport";
+
+    enum Step {
+        Transient,
+        Fatal,
+        Text,
+        Tool,
+    }
+
+    type RequestLog = Arc<Mutex<Vec<Vec<String>>>>;
+
+    struct NoticeClient {
+        steps: Vec<Step>,
+        calls: usize,
+        requests: RequestLog,
+    }
+
+    impl ApiClient for NoticeClient {
+        fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            self.requests
+                .lock()
+                .expect("lock")
+                .push(request_user_texts(&request));
+            let step = self.steps.get(self.calls);
+            self.calls += 1;
+            match step {
+                Some(Step::Transient) => Err(RuntimeError::transient("server blip")),
+                Some(Step::Fatal) => Err(RuntimeError::new("fatal server error")),
+                Some(Step::Tool) => Ok(finished(vec![
+                    call("t1", "bash"),
+                    AssistantEvent::MessageStop,
+                ])),
+                _ => Ok(finished(vec![
+                    AssistantEvent::TextDelta("ok".to_string()),
+                    AssistantEvent::MessageStop,
+                ])),
+            }
+        }
+    }
+
+    fn notice_runtime(
+        steps: Vec<Step>,
+    ) -> (ConversationRuntime<NoticeClient, Batcher>, RequestLog) {
+        let executor = Batcher::default();
+        executor
+            .background
+            .lock()
+            .expect("lock")
+            .push(NOTICE.to_string());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let runtime = ConversationRuntime::new(
+            Session::new(),
+            NoticeClient {
+                steps,
+                calls: 0,
+                requests: Arc::clone(&requests),
+            },
+            executor,
+            Box::new(AllowAllPolicy) as Box<dyn PolicyEngine>,
+            vec!["system".to_string()],
+        )
+        .with_retry_backoff_base(0.0);
+        (runtime, requests)
+    }
+
+    fn notice_count(texts: &[String]) -> usize {
+        texts.iter().filter(|text| text.contains(NOTICE)).count()
+    }
+
+    #[test]
+    fn a_taken_background_result_survives_a_transient_retry() {
+        let (mut runtime, requests) = notice_runtime(vec![Step::Transient, Step::Text]);
+        runtime = runtime.with_max_retries(1);
+        runtime.run_turn("go").expect("retried");
+        let requests = requests.lock().expect("lock");
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(notice_count(&requests[1]), 1, "{requests:?}");
+    }
+
+    #[test]
+    fn a_failed_turn_keeps_its_taken_background_result_for_the_next_turn() {
+        for framed in [false, true] {
+            let (mut runtime, requests) = notice_runtime(vec![Step::Fatal, Step::Text]);
+            runtime = runtime.with_max_retries(0);
+            runtime.run_turn("go").expect_err("the turn fails");
+            assert!(
+                runtime
+                    .session()
+                    .messages
+                    .iter()
+                    .all(|m| !m.plain_text().contains(NOTICE)),
+                "rolled back"
+            );
+            if framed {
+                runtime.set_framed_prompt("next");
+            }
+            runtime.run_turn("next").expect("next turn");
+            let requests = requests.lock().expect("lock");
+            assert_eq!(requests.len(), 2, "framed={framed}: {requests:?}");
+            assert_eq!(
+                notice_count(&requests[1]),
+                1,
+                "framed={framed}: {requests:?}"
+            );
+            drop(requests);
+            assert_eq!(
+                runtime
+                    .session()
+                    .messages
+                    .iter()
+                    .filter(|m| m.plain_text().contains(NOTICE))
+                    .count(),
+                1,
+                "framed={framed}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rollback_after_a_successful_request_returns_the_background_result() {
+        let (mut runtime, requests) = notice_runtime(vec![Step::Tool, Step::Fatal, Step::Text]);
+        runtime = runtime.with_max_retries(0);
+        runtime.run_turn("go").expect_err("fails");
+        runtime.run_turn("next").expect("next turn");
+        // The rollback took the result and what the model did with it out of the history.
+        let count = |n: usize| notice_count(&requests.lock().expect("lock")[n]);
+        assert_eq!((count(0), count(1), count(2)), (1, 1, 1));
+        runtime.run_turn("third").expect("third turn");
+        assert_eq!(count(3), 1, "still once in the history");
+    }
+
+    /// chela#771: the interrupted retry saves the failed attempt, which holds the result already.
+    #[test]
+    fn an_interrupt_before_the_retry_keeps_the_background_result_once() {
+        struct CancelOnRetry(crate::interrupt::CancellationToken);
+        impl TurnObserver for CancelOnRetry {
+            fn on_turn_retry(&mut self, _: u32, _: u32, _: &str, _: f64) {
+                self.0.cancel();
+            }
+        }
+        let token = crate::interrupt::CancellationToken::new();
+        let (runtime, requests) = notice_runtime(vec![Step::Tool, Step::Transient, Step::Text]);
+        let mut runtime = runtime.with_observer(Box::new(CancelOnRetry(token.clone())));
+        runtime.with_interrupt_token(token.clone());
+        let summary = runtime.run_turn("go").expect("interrupted");
+        assert_eq!(summary.ended, TurnEnd::Interrupted);
+        assert_eq!(runtime.unused_notices(), 0);
+        token.reset();
+        runtime.run_turn("next").expect("next turn");
+        let requests = requests.lock().expect("lock");
+        assert_eq!(notice_count(&requests[2]), 1, "{requests:?}");
+    }
+
+    #[test]
+    fn a_result_that_waits_is_counted_and_ends_with_a_reset() {
+        let (runtime, _) = notice_runtime(vec![Step::Fatal]);
+        let mut runtime = runtime.with_max_retries(0);
+        let more = "Background agent a2 (rev) finished: ok".to_string();
+        let background = Arc::clone(&runtime.tool_executor.background);
+        background.lock().expect("lock").push(more);
+        runtime.run_turn("go").expect_err("fails");
+        assert_eq!(runtime.unused_notices(), 2);
+        runtime.reset().expect("reset");
+        assert_eq!(runtime.unused_notices(), 0);
+    }
+
+    #[test]
+    fn a_resumed_session_has_the_background_result_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        let cwd = "/tmp/chela-notice-resume";
+        let store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        let executor = Batcher::default();
+        executor
+            .background
+            .lock()
+            .expect("lock")
+            .push(NOTICE.to_string());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            NoticeClient {
+                steps: vec![Step::Fatal, Step::Text],
+                calls: 0,
+                requests,
+            },
+            executor,
+            Box::new(AllowAllPolicy) as Box<dyn PolicyEngine>,
+            vec!["system".to_string()],
+        )
+        .with_max_retries(0)
+        .with_session_store(store);
+        runtime.run_turn("go").expect_err("fails");
+        runtime.run_turn("next").expect("next turn");
+        let notice_messages = |session: &chela_context::Session| {
+            session
+                .messages
+                .iter()
+                .filter(|m| m.plain_text().contains(NOTICE))
+                .count()
+        };
+        assert_eq!(notice_messages(runtime.session()), 1);
+        drop(runtime);
+        let store = SessionStore::resume_latest(&path, cwd).unwrap().unwrap();
+        let loaded = store.load_session().unwrap();
+        assert_eq!(notice_messages(&loaded), 1);
     }
 }
 
