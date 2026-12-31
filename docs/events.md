@@ -54,6 +54,21 @@ about command tools and framed chat input:
   status `rejected` and reason `no_human_channel`, with no `command_reply`. Without either flag, `commands` is left out.
 - `steer: true` (chela#761): the framed session accepts signed `steer` frames, with
   `--approval-channel` or `--allow-chat-commands`. Otherwise it is left out.
+- `steer_outcomes: true` (chela#763), advertised alongside `steer: true`: steers support
+  `only_this_reply: true` and `steer_applied` receipts.
+
+`steer_applied {input_ids}` lists newly applied framed steers, by their
+`input_ack.input_id`, in the order they enter the conversation of the running reply. It is
+written just before the request that first includes them. It does not imply that the request
+was sent or answered (the turn's error tells that) or that the model acted on the steer.
+An applied steer stays wherever the reply's history is kept; rolling a failed request back
+drops it. Give every steer a new id: receipts and rejections name steers by id only.
+It needs no input-events opt-in and is never emitted for a plain Terminal steer. After
+rollback a retry can include the same steer without repeating its receipt. A steer with
+`only_this_reply: true` never becomes a prompt: it is rejected with `steer_unavailable`
+if it cannot enter the current reply, or with `not_delivered` if it was accepted but not
+applied when that reply ended. An applied reply-only steer gets no later rejection.
+See the framed input protocol in [DESIGN.md](DESIGN.md) for signing and legacy fallback.
 
 An `/undo` or `/redo` emits one `turn_files` event with `turn` (the selected turn number,
 or `null` if none could be selected), `action` (`undo` or `redo`), and `files` (a list of

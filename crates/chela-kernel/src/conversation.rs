@@ -3459,6 +3459,8 @@ impl TaskOutcome {
     }
 }
 
+type SteerAppliedSink = Box<dyn Fn(&[usize]) + Send + Sync>;
+
 pub struct ConversationRuntime<C, T> {
     session: Session,
     api_client: C,
@@ -3642,15 +3644,11 @@ pub struct ConversationRuntime<C, T> {
     /// REPL, one-shot, pool — which is the byte-for-byte-unchanged guarantee.
     interrupt_token: Option<crate::interrupt::CancellationToken>,
     input_ending: Option<Box<dyn Fn() -> bool + Send + Sync>>,
-    /// chela#839: the mid-turn steering mailbox (plain `--interactive` only;
-    /// the REPL opens/closes it around each turn). `None` (the default)
-    /// keeps today's behaviour byte-for-byte for one-shot, framed, pool and
-    /// tests — no steering surface at all.
+    /// The mid-turn steering mailbox, opened and closed by the caller around each turn.
     steering: Option<std::sync::Arc<crate::steering::SteeringInbox>>,
-    /// chela#839 (review R1): raw steers drained into this attempt's session,
-    /// so the retry loop's rollback can re-offer them — the rollback truncates
-    /// the injected message too.
-    steers_taken_this_turn: Vec<String>,
+    /// Raw steers drained into this attempt's session, so rollback can re-offer them.
+    steers_taken_this_turn: Vec<crate::steering::Steer>,
+    steer_applied: Option<SteerAppliedSink>,
     /// chela#43 P2-b: mail pulled into this session and not yet acked (`inbound`).
     mail: inbound::Inbound,
 }
@@ -3890,6 +3888,7 @@ where
             input_ending: None,
             steering: None,
             steers_taken_this_turn: Vec::new(),
+            steer_applied: None,
             mail: inbound::Inbound::default(),
         }
     }
@@ -4284,6 +4283,11 @@ where
     ) -> &mut Self {
         self.steering = Some(inbox);
         self
+    }
+
+    /// Observe framed steers at the outgoing request boundary.
+    pub fn set_steer_applied(&mut self, report: impl Fn(&[usize]) + Send + Sync + 'static) {
+        self.steer_applied = Some(Box::new(report));
     }
 
     /// chela#651 P1a-int: THE precedence rule for an interrupt observed on a
@@ -7517,8 +7521,9 @@ where
 
     fn requeue_steers(&mut self) {
         if let Some(inbox) = &self.steering {
-            for text in self.steers_taken_this_turn.drain(..) {
-                if let Err(text) = inbox.offer(text) {
+            for item in self.steers_taken_this_turn.drain(..) {
+                if let Err(item) = inbox.offer_item(item) {
+                    let text = item.text;
                     let _ = writeln!(
                         std::io::stderr(),
                         "[chela] steering dropped: inbox closed during rollback ({text:?})"
@@ -7970,12 +7975,13 @@ where
             // and every batch boundary, as ONE user message — after the
             // interrupt check, so STOP in the same step wins and the inbox
             // keeps the item for the REPL's post-turn close.
+            let steer_start = self.steers_taken_this_turn.len();
             if let Some(inbox) = &self.steering {
                 let items = inbox.take();
-                self.steers_taken_this_turn.extend(items.iter().cloned());
                 if let Some(text) = crate::steering::render(&items) {
                     self.session.push(ConversationMessage::injected_text(text));
                 }
+                self.steers_taken_this_turn.extend(items);
             }
             iterations += 1;
             // chela#350: SAFETY BACKSTOP only — the operational terminators
@@ -8028,6 +8034,15 @@ where
             // A background child may finish while we build the request; check at send time.
             if let Some(stop) = self.tool_executor.take_credit_stop() {
                 return Err(stop);
+            }
+            if let Some(report) = &self.steer_applied {
+                let slots: Vec<_> = self.steers_taken_this_turn[steer_start..]
+                    .iter()
+                    .filter_map(|item| item.slot)
+                    .collect();
+                if !slots.is_empty() {
+                    report(&slots);
+                }
             }
             let mut announced = HashSet::new();
             let streamed =
@@ -15677,6 +15692,58 @@ mod tests {
             .iter()
             .all(|row| row.id != mail_id));
         assert_eq!(runtime.mail.status().lock().unwrap().acks_total, 1);
+    }
+
+    /// chela#763: only the steer the model received stays in an interrupted turn.
+    #[test]
+    fn interrupt_during_backoff_saves_the_applied_framed_steer_and_not_the_unread_one() {
+        struct OfferThenUnavailable(std::sync::Arc<crate::steering::SteeringInbox>);
+        impl ApiClient for OfferThenUnavailable {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                assert!(request
+                    .messages
+                    .iter()
+                    .any(|m| m.plain_text().contains("received steer")));
+                assert!(self.0.offer_framed("unread steer".into(), 8));
+                Err(RuntimeError::transient("503 overloaded"))
+            }
+        }
+        let token = crate::interrupt::CancellationToken::new();
+        let inbox = std::sync::Arc::new(crate::steering::SteeringInbox::default());
+        let (_dir, store, _) = cut_turn_store();
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            OfferThenUnavailable(inbox.clone()),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec!["system".into()],
+        )
+        .with_session_store(store)
+        .with_observer(Box::new(CancelOnRetry(token.clone())));
+        runtime.with_interrupt_token(token);
+        runtime.with_steering_inbox(inbox.clone());
+        let applied = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = applied.clone();
+        runtime.set_steer_applied(move |slots| seen.lock().unwrap().extend_from_slice(slots));
+        inbox.open();
+        assert!(inbox.offer_framed("received steer".into(), 7));
+        assert_eq!(runtime.run_turn("go").unwrap().ended, TurnEnd::Interrupted);
+        assert_eq!(*applied.lock().unwrap(), [7]);
+        assert_eq!(
+            inbox.close_framed(),
+            [8],
+            "the unread steer goes back to the sender"
+        );
+        let store = runtime.session_store().unwrap();
+        let saved = store.load_runtime_state().unwrap().session;
+        let count = |text: &str| {
+            saved
+                .messages
+                .iter()
+                .filter(|m| m.plain_text().contains(text))
+                .count()
+        };
+        assert_eq!((count("received steer"), count("unread steer")), (1, 0));
     }
 
     // ---- chela#651 P1a-int: error-path precedence boundary tests -------------
