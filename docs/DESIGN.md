@@ -1612,7 +1612,8 @@ resume(session_id) -> session                           # reattach from SQLite s
   retry. A failed attempt is rolled back by message id: the messages that existed before
   the attempt and the ones a compaction added during it (its summary or fallback notice,
   and a `PostCompact` note) stay; the attempt's own messages go and that compaction is not
-  undone or repeated. `--continue <id>` restores the last saved history and uses the next
+  undone or repeated. A finished background result that the rollback takes out of the history
+  comes again with the next request. `--continue <id>` restores the last saved history and uses the next
   turn number.
   Framed stdin EOF alone drains queued work.
 - **One-shot signals:** TERM, INT, HUP and QUIT sweep tracked groups before exiting by the signal.
