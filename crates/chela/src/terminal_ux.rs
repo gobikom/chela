@@ -357,7 +357,9 @@ sign-in state of each provider, and the next step. It only reads: no file is wri
 network is used, no key or token is shown.
 Exit 0: ready. Exit 1: not ready. Exit 2: bad arguments.
 `--json` prints version, ready, whether --approval-channel is available (and why not), and
+these supported start flags:
 allow_set_model: whether this binary takes --allow-set-model.
+allow_chat_commands: whether this binary takes --allow-chat-commands.
 ";
 
 /// Where the config file lives, by name: never the path, so no home directory or user name

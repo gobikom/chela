@@ -45,6 +45,10 @@ This holds in both plain and framed chat.
 
 ## Commands
 
+`/retry` can resend the newest typed prompt if it failed at the provider (including
+sign-in and credit errors) and had no task of its own. A prompt that was too large is
+not resent unchanged. Framed clients can send file attachments and skills, which
+are kept on a resend. The terminal UI does not send file attachments.
 `/retry` can resume a failed task even if an earlier run of the same task goal was already
 retried. In a framed chat, two separately sent idle steers with the same text each run as a
 prompt (agent mail still uses body deduplication). Delivering the same frame ID again does
@@ -64,8 +68,13 @@ A failed turn shares its number with the next prompt, and `/changes` lists both 
 for the newest turn with a recorded file, and omit paths for all that turn's files. It uses
 the same path quoting as `/undo` and only shows diffs for files that still match the recorded
 result. Undone, missing, or changed files are reported without their contents; binary files
-show only byte counts. Counts and hunks describe redacted text. Long lines and large replies
-are clipped. `/diff` is read-only and does not tell the model what it showed.
+show only byte counts. Added and removed line counts and hunks describe redacted text.
+The file header also notes lines changed only in masked values when it can identify them,
+there is room, and the note does not change how the header is redacted. In a diff with
+visible edits, a masked row is only counted if its redacted text (ignoring the line ending)
+appears once in each version. The note may be unnumbered or omitted when changes cannot
+be counted reliably. Long lines and large replies are clipped.
+`/diff` is read-only and does not tell the model what it showed.
 
 Only `write_file` and `edit_file` in the work folder are recorded, not shell or monitor
 commands, MCP tools, outside trusted paths, or network effects. Files written by agents

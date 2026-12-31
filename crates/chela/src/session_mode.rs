@@ -28,8 +28,8 @@ use chela_transport::session_spool::input::{
 };
 use chela_transport::session_spool::plans::{self, Cause, Plans, Resolution};
 use chela_transport::session_spool::reader::{
-    not_delivered, spawn_reader, Demux, InputSource, InterruptSink, ReaderContext, ReaderEventSink,
-    ReaderMessage, SteerInbox, COMMAND_NAMES,
+    human_frame_permitted, not_delivered, spawn_reader, Demux, InputSource, InterruptSink,
+    ReaderContext, ReaderEventSink, ReaderMessage, SteerInbox, CHAT_COMMAND_NAMES, COMMAND_NAMES,
 };
 use chela_transport::session_spool::session::{
     create_private_file, open_session_file, pid_alive, validate_private_session_dir,
@@ -934,6 +934,7 @@ fn run_framed_loop(
         std::env::var("CHELA_TERMINAL_CHAT").as_deref().ok(),
     );
     let allow_set_model = options.allow_set_model;
+    let allow_chat_commands = options.allow_chat_commands;
     let orchestrate_restricted = crate::orchestrate_restricted(&options);
     let emitter = match &session_dir {
         None => StreamEmitter::stdout(&agent_id),
@@ -1024,7 +1025,11 @@ fn run_framed_loop(
                 _ => true,
             })
             .collect();
+    } else if allow_chat_commands {
+        bundle.start_facts.commands = CHAT_COMMAND_NAMES.to_vec();
     }
+    bundle.start_facts.steer =
+        human_frame_permitted(human_channel, allow_chat_commands, FrameKind::Steer, None);
     // Emitted through the BUNDLE's emitter — the one the runtime observer
     // holds — so a spool whose first line is this process_start proves the
     // kernel's turn events share the session spool (ci/test-session-dir.sh).
@@ -1155,6 +1160,7 @@ fn run_framed_loop(
                 .map(|u| -> Box<dyn Fn() + Send> { Box::new(move || u.on_line(false)) }),
             input_events,
             allow_set_model,
+            allow_chat_commands,
             approvals: approvals.clone(),
             plans: plans.clone(),
         },
@@ -1485,7 +1491,9 @@ fn run_framed_loop(
                         },
                     };
                     if let Some((code, message)) = refusal {
-                        last_failed.refused |= !retry;
+                        if !retry {
+                            last_failed.refuse_prompt();
+                        }
                         demux.set_turn_running(false);
                         emitter.emit_lossy(&Event::Error {
                             code: code.to_string(),
@@ -1533,7 +1541,9 @@ fn run_framed_loop(
                             runtime.set_attachment_block(block.text);
                         }
                         Err(refusal) => {
-                            last_failed.refused |= !retry;
+                            if !retry {
+                                last_failed.refuse_prompt();
+                            }
                             demux.set_turn_running(false);
                             emitter.emit_lossy(&Event::Error {
                                 code: "attachment_refused".to_string(),
@@ -1582,10 +1592,11 @@ fn run_framed_loop(
                 ));
                 let goal = goal_check.then(|| TurnGoal::begin(runtime, &bundle.start_cwd, false));
                 demux.open_steering();
+                let retried_goal = retry_state.as_ref().map(|state| state.goal.clone());
                 if retry {
                     runtime.retry_with(retry_state, true);
                 }
-                // The reader fenced the ID. A billing resend keeps its original wire type.
+                // The reader fenced the ID.
                 if field("type") == "steer"
                     || (!terminal_chat && field("type") == "prompt" && frame.id().is_some())
                 {
@@ -1608,7 +1619,12 @@ fn run_framed_loop(
                 if terminal_chat {
                     auth_unresolved = unresolved_auth_after_turn(auth_unresolved, &result);
                 }
-                last_failed.turn_ended(Some(&frame.payload), &result, runtime);
+                last_failed.turn_ended(
+                    Some(&frame.payload),
+                    &result,
+                    runtime,
+                    retried_goal.as_deref(),
+                );
                 tasks_completed += finish_turn(&emitter, &result, usage_ledger.end_turn());
                 report_budget_close(proactive.as_ref(), &emitter);
                 if let Some(end) = terminal_condition(&emitter, signals, &session_dir, last_work) {
@@ -1653,7 +1669,7 @@ fn run_framed_loop(
                     last_work,
                 ) {
                     last_work = Instant::now();
-                    last_failed.turn_ended(None, &result, runtime);
+                    last_failed.turn_ended(None, &result, runtime, None);
                     if terminal_chat {
                         auth_unresolved = unresolved_auth_after_turn(auth_unresolved, &result);
                     }
