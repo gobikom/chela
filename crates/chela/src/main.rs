@@ -10169,7 +10169,6 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             elog!("{}", intent_nudge::unrecognised_warning(&value));
         }
     }
-    let mut file_notes = chela_kernel::UserShellLedger::default();
     let orchestrate_restricted = orchestrate_restricted(&options);
     let bundle = match build_runtime(options, true) {
         Ok(b) => b,
@@ -10483,7 +10482,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // chela#1013: the `input_seq` of the first steer in `pending_prompt`.
     let mut pending_seq: u64 = 0;
     let mut retry_prompt = conversation_commands::PromptRetry::<String>::default();
-    let mut resolved_retry = 0;
+    let mut resolved_retries = HashMap::new();
     let mut last_failure_was_wake = false;
     let mut final_code = ExitCode::Clean;
     // chela#827 PR-A review (round 3): structured counterpart to the
@@ -10765,8 +10764,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 // archive with task_state None (set_task_goal never ran) and
                 // .last() found only the husk, blocking the recovery flow.
                 // Clone needed data up front to avoid borrow conflict.
-                let completed = runtime.completed_tasks();
-                match select_retry_task(completed.get(resolved_retry..).unwrap_or(completed)) {
+                match select_unresolved_retry_task(runtime.completed_tasks(), &resolved_retries) {
                     Some((outcome, state)) => {
                         let prompt = conversation_commands::resume_prompt(outcome, &state);
                         retry_state = Some(state);
@@ -10825,7 +10823,6 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     &name,
                     &args,
                     &mut runtime,
-                    &mut file_notes,
                     &secret_redactor,
                     &emitter,
                     reply_json,
@@ -11087,13 +11084,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                                 } else {
                                     None
                                 };
+                                runtime.set_original_skill_input(skill_args, skill_name);
                                 if retry {
                                     runtime.retry_with(retry_state.clone(), false);
                                 }
-                                runtime.run_turn_with_skill(
-                                    file_notes.prompt_with_shared(&user_msg),
-                                    &skill_context,
-                                )
+                                runtime.run_turn_with_skill(user_msg, &skill_context)
                             },
                         )
                     }
@@ -11194,7 +11189,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                         } else {
                             None
                         };
-                        runtime.run_turn(file_notes.prompt_with_shared(&prompt))
+                        if retry {
+                            runtime.retry_with(retry_state.clone(), false);
+                        }
+                        runtime.run_turn(&prompt)
                     },
                 )
             }
@@ -11220,7 +11218,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     if retry {
                         runtime.retry_with(retry_state.clone(), false);
                     }
-                    runtime.run_turn(file_notes.prompt_with_shared(&prompt))
+                    runtime.run_turn(&prompt)
                 },
             )
         };
@@ -11278,12 +11276,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         if !wake {
             retry_prompt.record(&outcome, &runtime, || prompt);
         }
-        if conversation_commands::retry_goal_succeeded(
-            retry_state.as_ref().map(|state| state.goal.as_str()),
-            &outcome,
-            &runtime,
-        ) {
-            resolved_retry = runtime.completed_tasks().len();
+        if let Some(state) = retry_state.filter(|state| {
+            conversation_commands::retry_goal_succeeded(&state.goal, &outcome, &runtime)
+        }) {
+            resolved_retries.insert(state.goal, runtime.completed_tasks().len());
         }
         match outcome {
             Ok(summary) => {
@@ -11708,13 +11704,29 @@ fn is_retryable_outcome(outcome: TaskOutcome) -> bool {
     !matches!(outcome, TaskOutcome::Done | TaskOutcome::PolicyDenied)
 }
 
+#[cfg(test)]
 fn select_retry_task(
     completed: &[chela_kernel::conversation::CompletedTask],
 ) -> Option<(TaskOutcome, TaskState)> {
+    select_unresolved_retry_task(completed, &HashMap::new())
+}
+
+fn select_unresolved_retry_task(
+    completed: &[chela_kernel::conversation::CompletedTask],
+    resolved: &HashMap<String, usize>,
+) -> Option<(TaskOutcome, TaskState)> {
     let ended = completed
         .iter()
-        .filter(|t| !t.task_created_by_wake)
-        .map(|t| (t.outcome, t.task_state.as_ref()));
+        .enumerate()
+        .filter(|(_, t)| !t.task_created_by_wake)
+        .map(|(i, t)| {
+            (
+                t.outcome,
+                t.task_state
+                    .as_ref()
+                    .filter(|s| resolved.get(&s.goal).is_none_or(|cutoff| i >= *cutoff)),
+            )
+        });
     conversation_commands::last_retryable(ended)
 }
 
