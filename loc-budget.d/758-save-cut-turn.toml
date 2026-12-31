@@ -1,0 +1,4 @@
+# Refs #758: save interrupted turns at the retry boundary, including after overflow rollback.
+# Production LOC: chela-kernel 23813 to 23831.
+[budgets]
+chela-kernel = 18
