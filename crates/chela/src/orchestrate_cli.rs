@@ -1483,43 +1483,29 @@ fn list_only(path: &Path, r: &SecretRedactor, err: &mut dyn Write) -> Result<Bat
     if !ledger::tables_present(&txn).map_err(|e| e.to_string())? {
         return Ok(list);
     }
-    let read = || -> rusqlite::Result<Vec<Vec<u8>>> {
+    let read = || -> rusqlite::Result<Vec<Option<String>>> {
         let mut stmt = txn.prepare(
             "SELECT batch_id FROM ledger_tasks WHERE cwd=?1 AND batch_id IS NOT NULL \
              GROUP BY batch_id ORDER BY MIN(created_ms) DESC, batch_id LIMIT ?2",
         )?;
         let rows = stmt.query_map((cwd.as_str(), BATCH_LIST_LIMIT + 1), |row| {
-            Ok(match row.get_ref(0)? {
-                rusqlite::types::ValueRef::Text(bytes) | rusqlite::types::ValueRef::Blob(bytes) => {
-                    bytes.to_vec()
-                }
-                rusqlite::types::ValueRef::Integer(value) => value.to_string().into_bytes(),
-                rusqlite::types::ValueRef::Real(value) => value.to_string().into_bytes(),
-                rusqlite::types::ValueRef::Null => Vec::new(),
-            })
+            // Tasks are looked up by a text id, so an id of another type would match none.
+            Ok(row.get_ref(0)?.as_str().ok().map(str::to_owned))
         })?;
         rows.collect()
     };
     let raw_ids = read().map_err(|e| e.to_string())?;
     list.truncated = raw_ids.len() > BATCH_LIST_LIMIT;
-    let mut ids = Vec::new();
-    let mut unreadable = 0usize;
-    for bytes in raw_ids {
-        match String::from_utf8(bytes) {
-            Ok(id) => ids.push(id),
-            Err(_) => unreadable += 1,
-        }
-    }
+    let unreadable = raw_ids.iter().filter(|id| id.is_none()).count();
     if unreadable != 0 {
-        let plural = if unreadable == 1 { "" } else { "es" };
-        let _ = writeln!(
-            err,
-            "chela orchestrate: {} batch{plural} with an unreadable id {} left out",
-            unreadable,
-            if unreadable == 1 { "was" } else { "were" }
-        );
+        let what = if unreadable == 1 {
+            "batch with an unreadable id was"
+        } else {
+            "batches with unreadable ids were"
+        };
+        let _ = writeln!(err, "chela orchestrate: {unreadable} {what} left out");
     }
-    for id in ids.into_iter().take(BATCH_LIST_LIMIT) {
+    for id in raw_ids.into_iter().flatten().take(BATCH_LIST_LIMIT) {
         let read_batch = || {
             let filter = ListFilter {
                 cwd: Some(cwd.as_str().into()),
@@ -1694,13 +1680,15 @@ mod tests {
                 "test",
             )
             .unwrap();
-        let bad = vec![b'b', b'a', b'd', 0xff];
-        db.execute(
-            "INSERT INTO ledger_tasks (cwd, queue, batch_id, dedupe_key, spec_json, status, attempt, max_attempts, created_ms, updated_ms) \
-             VALUES (?1, ?2, ?3, ?4, '{}', 'queued', 0, 1, 1, 1)",
-            params![cwd, "orchestrate:bad", bad, "kbad"],
-        )
-        .unwrap();
+        // The second id is valid text, but it is stored as a blob.
+        for (key, bad) in [("k1", b"bad\xff".to_vec()), ("k2", b"badblob".to_vec())] {
+            db.execute(
+                "INSERT INTO ledger_tasks (cwd, queue, batch_id, dedupe_key, spec_json, status, attempt, max_attempts, created_ms, updated_ms) \
+                 VALUES (?1, ?2, ?3, ?4, '{}', 'queued', 0, 1, 1, 1)",
+                params![cwd, "orchestrate:bad", bad, key],
+            )
+            .unwrap();
+        }
         drop(db);
         let r = SecretRedactor::new(&HashMap::new());
         let mut err = Vec::new();
@@ -1712,7 +1700,7 @@ mod tests {
         assert!(out.contains("good: 1 tasks"), "{out}");
         assert!(!out.contains("bad"), "{out}");
         assert!(
-            err.contains("unreadable id") && err.contains("left out"),
+            err.contains("2 batches with unreadable ids were left out"),
             "{err}"
         );
         assert!(

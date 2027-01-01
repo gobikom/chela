@@ -184,11 +184,8 @@ impl History {
             .collect();
         undone.sort_unstable_by_key(|(order, _)| *order);
         for (_, file) in undone {
-            let freed = file.release("undone, can no longer be redone (memory limit)");
-            self.held -= freed;
-            if freed != 0 {
-                redo_lost += 1;
-            }
+            self.held -= file.release("undone, can no longer be redone (memory limit)");
+            redo_lost += 1;
             if self.held <= limit {
                 return redo_lost;
             }
@@ -1234,7 +1231,7 @@ mod tests {
     }
 
     #[test]
-    fn trim_does_not_count_redo_that_freed_nothing() {
+    fn trim_counts_the_lost_redo_of_an_empty_file() {
         let dir = tempfile::tempdir().unwrap();
         let session = Session::new(test_context(&dir));
         recorded_write(&session, 1, "empty", b"", b"");
@@ -1248,7 +1245,7 @@ mod tests {
             )
             .unwrap();
         let lost = session.history.lock().unwrap().trim(4);
-        assert_eq!(lost, 1, "only the redo that freed bytes counts as lost");
+        assert_eq!(lost, 2, "an empty file loses its redo too");
     }
 
     #[test]
