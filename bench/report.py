@@ -545,6 +545,7 @@ def load(paths, notes=None):
     file lacks it or it shows fewer runs attempted than planned, a line is added to notes."""
     recs = []
     for p in paths:
+        first = len(recs)
         trailers, last_is_trailer, seg = [], False, dict.fromkeys(TRAILER_COUNTS[1:], 0)
         paid_segment = False
         for n, line in enumerate(Path(p).read_text().splitlines(), 1):
@@ -586,6 +587,8 @@ def load(paths, notes=None):
         elif not last_is_trailer:  # a campaign appended after a complete one, then killed
             notes.append(f"{p}: records after the last campaign_end trailer, so the last "
                          "campaign may have been interrupted")
+        if any("cost_reserve_charged_usd" in rec for rec in recs[first:]):
+            notes.append(f"{p}: a run's cost is not fully known, so spent_usd is only a lower bound")
         for t in trailers:
             if not t["complete"]:
                 notes.append(f"{p}: campaign incomplete: {t.get('attempted')} of "

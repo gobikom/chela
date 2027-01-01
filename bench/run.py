@@ -919,7 +919,8 @@ def codex_usage(turns, *, partial=False):
     metered = 0
     for u in turns:
         if (not isinstance(u, dict) or any(_int(u.get(k)) is None for k in CODEX_USAGE_KEYS)
-                or u["cached_input_tokens"] > u["input_tokens"]):
+                or u["cached_input_tokens"] > u["input_tokens"]
+                or (partial and not u["input_tokens"])):  # a paid turn always has input
             if partial:
                 continue
             return None
@@ -1544,6 +1545,7 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
                            and bool(USAGE_RE.search(raw_both.decode("utf-8", errors="replace")))
                            and "infra_signature" not in rec)
         event_counts = {}
+        turn_kinds = {"turn.started": 0, "turn.failed": 0}  # not bounded as event_counts is
         heartbeat_ts = []
         metric_events = []  # only the few event types extract_metrics reads
         stream_parse_errors = 0
@@ -1560,6 +1562,8 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
                 kind = ev.get("type")
                 parsed_events += 1
                 if kind and isinstance(kind, str):
+                    if kind in turn_kinds:
+                        turn_kinds[kind] += 1
                     kind = redact_then_clip(kind, 64, secrets)  # cap key length; prevent SUT-controlled key explosion
                     if kind in event_counts or len(event_counts) < 100:  # allow existing keys past cap
                         event_counts[kind] = event_counts.get(kind, 0) + 1
@@ -1621,9 +1625,9 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
             estimate = codex_cost_estimate(usage)
             if (estimate is None or rec.get("stream_data_complete") is False or stream_parse_errors
                     or rec.get("stream_drain_error") or rec["harness_exit_code"] != 0
-                    or event_counts.get("turn.failed") or rec.get("codex_usage_unparsed")
+                    or turn_kinds["turn.failed"] or rec.get("codex_usage_unparsed")
                     or any(ev.get("type") == "error" for ev in metric_events)
-                    or event_counts.get("turn.started", 0) > usage["turns"]):
+                    or turn_kinds["turn.started"] > usage["turns"]):
                 rec["metrics_missing"] = True
             else:
                 rec["cost_estimated_usd"] = estimate
@@ -1803,13 +1807,17 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
         e.bench_partial_rec = dict(rec)
         raise
     finally:
-        if proc is not None and not group_reaped:
-            _kill_group(proc.pid)
-            proc.wait()
-            reap_group(proc.pid)
-        _rmtree_unlocked(workdir)  # disposable, always cleaned
-        if staged:  # the stage never outlives the run; the real login is rewritten only if valid
-            rec["auth_writeback"] = finish_auth(harness, *staged, secrets=ctx.get("secrets"))
+        try:
+            if proc is not None and not group_reaped:
+                _kill_group(proc.pid)
+                proc.wait()
+                reap_group(proc.pid)
+            _rmtree_unlocked(workdir)  # disposable, always cleaned
+            if staged:  # the stage never outlives the run; the real login is rewritten only if valid
+                rec["auth_writeback"] = finish_auth(harness, *staged, secrets=ctx.get("secrets"))
+        except BaseException as e:
+            e.bench_partial_rec = dict(rec)  # a failed cleanup must not hide a paid run from the cap
+            raise
     return rec
 
 REDACTED = "<redacted>"

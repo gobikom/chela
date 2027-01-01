@@ -362,8 +362,11 @@ def test_host_helpers_do_not_receive_paid_keys(tmp_path, monkeypatch, ctx):
 
 @pytest.mark.parametrize("extra", [
     [{"type": "turn.started"}, {"type": "turn.completed"}],
+    [{"type": "turn.started"}, {"type": "turn.completed", "usage": {
+        "input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}}],
     [{"type": "error", "message": "reconnecting"}],
-], ids=["missing-usage", "error-event"])
+    [*({"type": f"made-up.{n}"} for n in range(98)), {"type": "turn.failed"}],
+], ids=["missing-usage", "zero-usage", "error-event", "failed-turn-after-many-kinds"])
 def test_codex_incomplete_stream_charges_reported_usage(campaign, monkeypatch, extra):
     drive, out = campaign
     usage = {"input_tokens": 1_000_000, "cached_input_tokens": 0, "output_tokens": 300_000}
@@ -378,7 +381,9 @@ def test_codex_incomplete_stream_charges_reported_usage(campaign, monkeypatch, e
         record.get("cost_reserve_charged_usd"), trailer["spent_usd"])
     assert record["metrics_missing"] is True and "cost_estimated_usd" not in record
     assert record["codex_usage"] == {**usage, "turns": 1}
-    assert (report._codex_usage(record) is None) is bool(record.get("codex_usage_unparsed"))
+    unparsed = extra[-1]["type"] == "turn.completed"
+    assert record.get("codex_usage_unparsed", False) is unparsed
+    assert (report._codex_usage(record) is None) is unparsed
 
 
 @pytest.mark.parametrize("arm,events", [
@@ -400,6 +405,27 @@ def test_no_run_starts_after_spend_the_driver_could_not_count(campaign, monkeypa
     assert e.value.code == 5
     trailer = json.loads(out.read_text().splitlines()[-1])
     assert (trailer["attempted"], trailer["stopped"]) == (1, "unknown_cost"), trailer
+
+
+def test_failed_cleanup_charges_the_run_and_stops(campaign, monkeypatch):
+    drive, out = campaign
+    events = [{"type": "turn.started"}, {"type": "turn.completed", "usage": {
+        "input_tokens": 1_000_000, "cached_input_tokens": 0, "output_tokens": 300_000}}]
+    shell = "printf '%s\\n' " + " ".join(f"'{json.dumps(ev)}'" for ev in events)
+    remove = run._rmtree_unlocked
+
+    def fail(path):
+        remove(path)
+        raise RuntimeError("cleanup failed")
+
+    monkeypatch.setitem(run.HARNESSES, ARMS[1], lambda *_: ["sh", "-c", shell])
+    monkeypatch.setattr(run, "sandbox_cmd", lambda argv, *_a, **_kw: argv)
+    monkeypatch.setattr(run, "_rmtree_unlocked", fail)
+    monkeypatch.setattr(run, "run_one", REAL_RUN_ONE)
+    with pytest.raises(SystemExit):
+        drive("--max-cost-usd", "5", arms=ARMS[1], reps=2)
+    trailer = json.loads(out.read_text().splitlines()[-1])
+    assert (trailer["attempted"], trailer["spent_usd"], trailer.get("stopped")) == (1, 4.75, "unknown_cost")
 
 
 def test_interrupted_run_charges_reported_cost(campaign, monkeypatch):
@@ -445,6 +471,19 @@ def test_paid_segment_requires_spend_in_its_own_trailer(tmp_path):
     write(paid, dict(trailer, spent_usd=.1), older, trailer, paid, trailer)
     with pytest.raises(SystemExit, match=r":6: .*spent_usd"):
         report.load([p])
+
+
+def test_report_warns_about_a_last_run_of_unknown_cost(tmp_path):
+    p, older = tmp_path / "runs.jsonl", tmp_path / "older.jsonl"
+    trailer = dict(campaign_end=True, complete=True, planned=2, attempted=2, counted=1, skipped=0, errored=1,
+                   spent_usd=.7)
+    good = rec_for_report(ARMS[0], 1, True)
+    lost = rec_for_report(ARMS[0], 2, False, error="infra_error:auth", cost_reserve_charged_usd=.6)
+    p.write_text("\n".join(map(json.dumps, [good, lost, trailer])))
+    older.write_text("\n".join(map(json.dumps, [good, dict(trailer, planned=1, attempted=1, errored=0)])))
+    notes = []
+    report.load([p, older], notes)
+    assert len(notes) == 1 and "runs.jsonl" in notes[0] and "lower bound" in notes[0], notes
 
 
 def test_host_key_redacted_from_invalid_harness_list(campaign):

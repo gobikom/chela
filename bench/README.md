@@ -45,7 +45,9 @@ chela's builtin OpenAI pricing. `codex-openai` uses the `codex-sol` sandbox flag
 with an empty, writable `CODEX_HOME` in the sandbox's tmpfs. No login file or operator `~/.codex`
 is mounted. Codex 0.180.0's local-exec auth diagnostic names `CODEX_API_KEY`; only its child
 receives the renamed copy of the same `OPENAI_API_KEY`. The driver redacts both names' values.
-Another process running as your user on the host can read the key from the harness's environment.
+Another process running as your user on the host can read the key from the harness's environment,
+and so can a command that the model runs inside the sandbox. Use a key made for this campaign, with
+its own budget limit at the provider, and delete it afterwards.
 Run these arms only on a machine or VM you use alone. A system-wide Codex config under
 `/etc/codex` is visible in the sandbox, so use a machine without one.
 Run this pair separately from the OAuth and fair arms. The reporter selects the API-key pair
