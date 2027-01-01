@@ -1283,15 +1283,13 @@ fn apply_msg(app: &mut App, msg: Msg, width: u16) {
         Msg::Line(l) => on_line(app, &l, width),
         Msg::Note(n) => app.push_row(vec![Span::styled(n, events::notice_style(events::dim()))]),
         Msg::Stderr(line) => {
-            // With the approval channel these replies arrive as `command_reply` events, and
-            // those of `/proposals` do from a current chela; an older one answers only here.
+            // With the approval channel these replies arrive as `command_reply` events. Only
+            // that event ends an approval: chela also logs `[proposals]` lines of its own.
             // Other stderr text stays in the log.
             let text = line.strip_prefix("chela: ").unwrap_or(&line);
-            let proposals = text.starts_with("[proposals] ");
-            if app.wire.is_none() && (proposals || text.starts_with("[proactive] ")) {
-                if proposals {
-                    app.live.proposals_answered_on_stderr();
-                }
+            if app.wire.is_none()
+                && (text.starts_with("[proposals] ") || text.starts_with("[proactive] "))
+            {
                 let line = scrub::scrub(&events::sanitize(line));
                 if !line.trim().is_empty() {
                     app.push_row(queue::note(line));
@@ -3134,7 +3132,7 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
         if sent {
             app.live.busy = true;
         } else if writable {
-            app.live.busy = false;
+            app.live.settle();
         }
         app.pending.push(vec![]);
     } else if !sent && !app.closed {
@@ -17051,13 +17049,18 @@ mod wire_tests {
         let end = json!({"type": "turn_end", "stop_reason": "end_turn"});
         feed(&mut app, end);
         assert!(app.live.busy, "the approval is still to run");
-        // An older chela answers on stderr only; a list there has no marker of its own.
-        app.live.proposals.push_front((String::new(), false));
+        // A line chela logs on stderr is shown, but it is not the reply.
         app.pending.clear();
-        let reply = "[proposals] #8 executed";
-        apply_msg(&mut app, Msg::Stderr(reply.into()), 200);
+        let logged = "[proposals] #8 executed, but its status was not saved";
+        apply_msg(&mut app, Msg::Stderr(logged.into()), 200);
+        assert!(app.live.busy, "only the reply ends the run");
+        assert!(text(&app).contains(logged), "{}", text(&app));
+        feed(
+            &mut app,
+            json!({"type": "command_reply", "command": "proposals",
+                "code": "ok", "lines": ["[proposals] #8 executed"]}),
+        );
         assert!(!app.live.busy && app.live.proposals.is_empty());
-        assert!(text(&app).contains(reply), "{}", text(&app));
     }
 
     /// A refused steer gets one notice: the `steer dropped` row, not also `not run`.

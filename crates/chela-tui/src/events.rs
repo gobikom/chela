@@ -126,14 +126,6 @@ impl Live {
             || !self.promoted_steers.is_empty();
     }
 
-    /// An older chela answered `/proposals` on stderr only. A list there can be without a
-    /// marker, so the answer also stands for the commands before the approval it ends.
-    pub fn proposals_answered_on_stderr(&mut self) {
-        let runs = self.proposals.iter().position(|(_, runs)| *runs);
-        self.proposals.drain(..runs.map_or(0, |at| at + 1));
-        self.settle();
-    }
-
     pub fn input_turn_taken(&mut self) {
         (self.busy, self.input_turn) = (true, true);
     }
