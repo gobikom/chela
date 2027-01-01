@@ -964,7 +964,7 @@ async fn run_capped_if(
     // servers too, including this agent's own. The own-server refusal only fires when
     // `$TMUX` was set at startup or launch and the grant matched it. So the #1307 invariant ("the
     // model cannot type into its own pane") does NOT hold while this opt-in, default-off
-    // grant is active; the operator accepts that risk (see README).
+    // grant is active; the operator accepts that risk (see docs/sandbox.md).
     // chela#41: the last check before the spawn. Accepted residual TOCTOU, sandboxed runs
     // only (the unsandboxed child enters the root by handle): the launcher still uses the
     // path after this check. Linux: the `mount --bind "$workspace"` after the launcher

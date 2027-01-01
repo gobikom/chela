@@ -52,10 +52,11 @@ A malformed or oversized record refuses the run and asks for a new `batch_id`; a
 names the operation that failed.
 A chela without this feature ignores the kept level.
 If the sandbox cannot start, the batch exits `1` with the reason in fixed words before recording
-any tasks, though `--issues` fetches the issues first. This sandbox option needs the
-in-process worker: `exec-claude` and named workers are refused, also for a batch that already
-has a confining level. Without the flag and without a recorded level nothing changes. A client asks
-`chela doctor --json` and reads `orchestrate_sandbox`.
+any tasks, though a fresh `--issues` batch fetches the issues first (a resumed one does not
+fetch). This sandbox option needs the in-process worker: `exec-claude` and named workers are
+refused, also for a batch that already has a confining level. Without the flag and without a
+recorded level nothing changes. A client asks `chela doctor --json` and reads
+`orchestrate_sandbox`.
 
 Rerun the same file with the same worker to resume a batch. Changing membership,
 attempt limits or even whitespace inside a recorded spec requires a new batch ID.
@@ -230,7 +231,9 @@ A batch follows the hooks that `config.json` holds when the batch starts, not th
 The workers of a batch that `/orchestrate` starts run their commands **without asking through the
 approvals of this session**, also when the session itself asks before every command. The one
 exception is an irreversible command such as `git push`: it is refused, and the job waits for
-`chela tasks approve ID` or `chela tasks deny ID`. A `--batch` path must be a regular file. A wake turn or a pasted text with any line break is never read as this command.
+`chela tasks approve ID` or `chela tasks deny ID` only under the conditions of the gate paragraph
+above (its worker ends with `done` or text; otherwise the job fails). A `--batch` path must be a
+regular file. A wake turn or a pasted text with any line break is never read as this command.
 
 Replies go to stderr in the plain REPL. In `--output-format stream-json` (how `chela-tui` runs
 the session) each reply is one `command_reply` event (`command`, redacted `lines`), which

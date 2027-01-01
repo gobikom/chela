@@ -444,7 +444,9 @@ pub fn run(args: Args) -> u8 {
     if args.json {
         json_out = claim_stdout();
         if json_out.is_none() {
-            eprintln!("self-test: FAIL startup: cannot keep stdout clean for --json");
+            chela_transport::feprintln!(
+                "self-test: FAIL startup: cannot keep stdout clean for --json"
+            );
             return 1;
         }
     }

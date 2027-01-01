@@ -76,9 +76,12 @@ expect() {
 }
 GD=ci/test-gate-dependencies.sh
 expect product-only NONE crates/chela/src/lib.rs crates/chela-kernel/src/turn.rs crates/chela/tests/x.rs
-expect docs-only NONE docs/SELF-TEST.md docs/PAID-BUDGET.md
-expect docs-and-product NONE docs/EVAL-STANDARDS.md crates/chela-tools/src/read.rs bench/run.py
-expect lookalike-under-docs NONE docs/scripts/loc-gate.sh crates/a/ci/x.sh
+expect docs-only "ci/test-claim-drift.sh" docs/SELF-TEST.md docs/PAID-BUDGET.md
+expect docs-and-product "ci/test-claim-drift.sh" docs/EVAL-STANDARDS.md crates/chela-tools/src/read.rs bench/run.py
+expect lookalike-under-docs "ci/test-claim-drift.sh" docs/scripts/loc-gate.sh crates/a/ci/x.sh
+expect claim-drift-docs-page "ci/test-claim-drift.sh" docs/sandbox.md
+expect claim-drift-clippy-config "ci/test-claim-drift.sh ci/test-gate-dependencies.sh" clippy.toml
+expect claim-drift-test-support "ci/test-claim-drift.sh" test-support/x.sh
 expect gate-script-loc "$GD ci/test-loc-gate.sh ci/test-local-gates.sh ci/test-prepush-fast.sh" scripts/loc-gate.sh
 expect gate-script-injection "$GD ci/test-workflow-injection.sh" scripts/workflow-injection-gate.sh
 expect gate-script-vendor-audit "$GD ci/test-vendor-audit.sh ci/test-vendor-ordering-redproof.sh ci/test-prepush-fast.sh ci/test-claim-drift.sh" scripts/vendor-audit.sh

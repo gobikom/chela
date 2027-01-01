@@ -1199,6 +1199,12 @@ pub trait ToolExecutor {
         Vec::new()
     }
 
+    /// chela#705: finished work that can be saved at the end of a run without waiting —
+    /// the executor's already-finished notices and monitor results. Not used during a turn.
+    fn take_end_notices(&mut self) -> Vec<String> {
+        self.take_notices()
+    }
+
     /// chela#1142: the display of the call `execute`/`execute_call` just ran (drained once).
     fn take_display(&mut self) -> Option<chela_context::ToolDisplay> {
         None
@@ -3617,6 +3623,8 @@ pub struct ConversationRuntime<C, T> {
     /// ones a rollback took out of it again, which the next request carries.
     taken_notices: Vec<(u64, Vec<String>)>,
     pending_notices: Vec<String>,
+    /// How many results [`Self::flush_pending_notices`] put into the session.
+    flushed_notices: usize,
     /// chela#517 A2: first-100-char prefixes of the last few assistant text
     /// outputs, for repeated-output detection. Reset on user input.
     recent_assistant_prefixes: std::collections::VecDeque<String>,
@@ -3907,6 +3915,7 @@ where
             plan_notes_held: Vec::new(),
             taken_notices: Vec::new(),
             pending_notices: Vec::new(),
+            flushed_notices: 0,
             recent_assistant_prefixes: std::collections::VecDeque::new(),
             last_report_step: None,
             recall_section_index: None,
@@ -6130,9 +6139,41 @@ where
         }
     }
 
+    /// chela#705: results that wait for the next request join the session before a save, so a
+    /// resumed session carries them once. Only with a store: memory-only sessions keep the
+    /// rolled-back history and the pending list unchanged.
+    fn flush_pending_notices(&mut self) {
+        if self.session_store.is_none() || self.pending_notices.is_empty() {
+            return;
+        }
+        let notices = std::mem::take(&mut self.pending_notices);
+        self.flushed_notices += notices.len();
+        self.session
+            .push(ConversationMessage::injected_text(notices.join("\n\n")));
+    }
+
+    /// chela#705: take finished background work that is ready now (without waiting) and save
+    /// it with the session for a later resume. Returns how many results no request carried
+    /// and the stored session holds; 0 when the session could not be saved.
+    pub fn save_ready_notices(&mut self) -> usize {
+        if self.session_store.is_none() {
+            return 0;
+        }
+        self.pending_notices
+            .extend(self.tool_executor.take_end_notices());
+        if !self.pending_notices.is_empty() {
+            self.persist_session();
+        }
+        if self.session_store_degraded() {
+            return 0; // `unused_notices` counts them
+        }
+        std::mem::take(&mut self.flushed_notices)
+    }
+
     /// Saves the session and its spend (chela#870) to the store, if any; a failure degrades
     /// persistence instead of failing the caller.
     fn persist_session(&mut self) {
+        self.flush_pending_notices();
         if let Some(store) = &mut self.session_store {
             let (turn, spend) = (self.turn_number, self.spend);
             let saved = self
@@ -6207,6 +6248,7 @@ where
         if own_turn {
             self.mail.turn_start();
         }
+        self.flush_pending_notices();
         if let Some(store) = &mut self.session_store {
             let source = self.api_client.active_model().map_or("builtin", |m| {
                 pricing_for(m, self.model_table.as_deref())
@@ -7845,10 +7887,15 @@ where
         WRITE_WARNED_THIS_TASK.with(|c| c.set(snapshot.write_warned));
     }
 
-    /// Background results that a rollback took back and that wait for a next request.
+    /// Background results that no request carried and no stored session holds.
     #[must_use]
     pub fn unused_notices(&self) -> usize {
-        self.pending_notices.len()
+        let unsaved = if self.session_store_degraded() {
+            self.flushed_notices
+        } else {
+            0
+        };
+        self.pending_notices.len() + unsaved
     }
 
     fn rollback_to_snapshot(&mut self, snapshot: &TurnSnapshot) {
@@ -7859,7 +7906,19 @@ where
             .retain(|message| kept_by_rollback(snapshot.first_id, added, message.id));
         for (id, notices) in self.taken_notices.drain(..) {
             if !kept_by_rollback(snapshot.first_id, added, id) {
-                self.pending_notices.extend(notices);
+                for notice in notices {
+                    // chela#705: a compaction of this attempt may have folded the result into its
+                    // summary; it is in the history then and must not come twice.
+                    let present = self
+                        .session
+                        .messages
+                        .iter()
+                        .filter(|message| message.id >= snapshot.first_id)
+                        .any(|message| message.plain_text().contains(&notice));
+                    if !present {
+                        self.pending_notices.push(notice);
+                    }
+                }
             }
         }
         self.last_request_estimate = None;
@@ -30155,6 +30214,276 @@ mod subagent_batch_tests {
         runtime.run_turn("next").expect("next turn");
         let requests = requests.lock().expect("lock");
         assert_eq!(monitor_count(&requests[2]), 1, "{requests:?}");
+    }
+
+    /// chela#705: a result finished but never taken by the kernel is saved at the end
+    /// once, without waiting.
+    #[test]
+    fn a_finished_notice_never_taken_is_saved_at_end_once() {
+        struct DoneThenNotice {
+            background: Arc<Mutex<Vec<String>>>,
+            calls: usize,
+        }
+        impl ApiClient for DoneThenNotice {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    self.background
+                        .lock()
+                        .expect("lock")
+                        .push(NOTICE.to_string());
+                    return Ok(finished(vec![
+                        AssistantEvent::ToolUse {
+                            id: "d1".to_string(),
+                            name: DONE_TOOL.to_string(),
+                            input: r#"{"summary":"finished"}"#.to_string(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ]));
+                }
+                Ok(finished(vec![
+                    AssistantEvent::TextDelta("ok".to_string()),
+                    AssistantEvent::MessageStop,
+                ]))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        let cwd = "/tmp/chela-notice-finished-resume";
+        let store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        let executor = Batcher::default();
+        let background = Arc::clone(&executor.background);
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            DoneThenNotice {
+                background,
+                calls: 0,
+            },
+            executor,
+            Box::new(AllowAllPolicy) as Box<dyn PolicyEngine>,
+            vec!["system".to_string()],
+        )
+        .with_session_store(store);
+        let summary = runtime.run_turn("go").expect("done turn");
+        assert_eq!(summary.ended, TurnEnd::Done);
+        assert_eq!(runtime.save_ready_notices(), 1);
+        assert_eq!(runtime.save_ready_notices(), 0);
+        let count = |session: &Session| {
+            session
+                .messages
+                .iter()
+                .filter(|m| m.plain_text().contains(NOTICE))
+                .count()
+        };
+        assert_eq!(count(runtime.session()), 1);
+        drop(runtime);
+        let store = SessionStore::resume_latest(&path, cwd)
+            .unwrap()
+            .expect("resumed");
+        let state = store.load_runtime_state().unwrap();
+        assert_eq!(count(&state.session), 1, "{:#?}", state.session.messages);
+    }
+
+    /// chela#705: at the end a result that still waits is saved without a new one beside it;
+    /// when the session could not be saved it counts as lost, not as saved.
+    #[test]
+    fn a_waiting_result_is_saved_at_the_end_or_counted_as_lost() {
+        for degraded in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("s.db");
+            let store = SessionStore::open_or_create(&path, "m", "/tmp/chela-notice-end").unwrap();
+            let (runtime, _) = notice_runtime(vec![]);
+            let mut runtime = runtime.with_session_store(store);
+            runtime
+                .tool_executor
+                .background
+                .lock()
+                .expect("lock")
+                .clear();
+            runtime.pending_notices.push(NOTICE.to_string());
+            if degraded {
+                let db = rusqlite::Connection::open(&path).unwrap();
+                db.execute_batch("DROP TABLE messages").unwrap();
+            }
+            let counts = (runtime.save_ready_notices(), runtime.unused_notices());
+            assert_eq!(counts, if degraded { (0, 1) } else { (1, 0) });
+        }
+    }
+
+    /// chela#705: only a summary of this attempt can hold a result already; the same text in
+    /// older history is another result.
+    #[test]
+    fn the_same_text_in_older_history_does_not_hide_a_returned_result() {
+        let (mut runtime, requests) = notice_runtime(vec![Step::Fatal, Step::Text]);
+        runtime = runtime.with_max_retries(0);
+        runtime
+            .session
+            .push(ConversationMessage::user_text(NOTICE.to_string()));
+        runtime.run_turn("go").expect_err("fails");
+        runtime.run_turn("next").expect("next turn");
+        let requests = requests.lock().expect("lock");
+        assert_eq!(notice_count(&requests[1]), 2, "{requests:?}");
+    }
+
+    /// chela#705: a result waiting for the next request is saved with the session and
+    /// the resumed session's next request carries it exactly once.
+    #[test]
+    fn a_pending_background_result_is_saved_and_carried_once_after_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        let cwd = "/tmp/chela-notice-saved-resume";
+        let store = SessionStore::open_or_create(&path, "m", cwd).unwrap();
+        let (mut runtime, _) = notice_runtime(vec![Step::Fatal]);
+        runtime = runtime.with_max_retries(0).with_session_store(store);
+        runtime.run_turn("go").expect_err("fails");
+        assert_eq!(runtime.unused_notices(), 0, "saved with the session");
+        assert_eq!(runtime.save_ready_notices(), 1, "counted for the person");
+        drop(runtime);
+        let store = SessionStore::resume_latest(&path, cwd)
+            .unwrap()
+            .expect("resumed");
+        let state = store.load_runtime_state().unwrap();
+        let saved_notices = state
+            .session
+            .messages
+            .iter()
+            .filter(|m| m.plain_text().contains(NOTICE))
+            .count();
+        assert_eq!(
+            saved_notices, 1,
+            "saved once: {:#?}",
+            state.session.messages
+        );
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut resumed = ConversationRuntime::new(
+            state.session,
+            NoticeClient {
+                steps: vec![Step::Text],
+                calls: 0,
+                requests: Arc::clone(&requests),
+            },
+            Batcher::default(),
+            Box::new(AllowAllPolicy) as Box<dyn PolicyEngine>,
+            vec!["system".to_string()],
+        )
+        .with_session_store(store);
+        resumed.run_turn("next").expect("next turn");
+        {
+            let seen = requests.lock().expect("lock");
+            assert_eq!(notice_count(&seen[0]), 1, "{seen:?}");
+        }
+        resumed.run_turn("third").expect("third turn");
+        let seen = requests.lock().expect("lock");
+        assert_eq!(notice_count(&seen[1]), 1, "{seen:?}");
+    }
+
+    struct CompactNoticeClient {
+        summary_includes: bool,
+        calls: usize,
+        requests: RequestLog,
+    }
+
+    impl ApiClient for CompactNoticeClient {
+        fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            if request.messages.first().is_some_and(|message| {
+                message
+                    .plain_text()
+                    .starts_with("Summarise this conversation:")
+            }) {
+                let text = if self.summary_includes {
+                    format!("earlier work including {NOTICE}")
+                } else {
+                    "earlier work without the result".to_string()
+                };
+                return Ok(finished(vec![
+                    AssistantEvent::TextDelta(text),
+                    AssistantEvent::Usage(chela_context::TokenUsage {
+                        input_tokens: 5,
+                        output_tokens: 3,
+                        ..chela_context::TokenUsage::default()
+                    }),
+                    AssistantEvent::MessageStop,
+                ]));
+            }
+            self.calls += 1;
+            self.requests
+                .lock()
+                .expect("lock")
+                .push(request_all_texts(&request));
+            match self.calls {
+                1 => Ok(finished(vec![
+                    AssistantEvent::ToolUse {
+                        id: "t1".to_string(),
+                        name: "noop".to_string(),
+                        input: "{}".to_string(),
+                    },
+                    AssistantEvent::Usage(chela_context::TokenUsage {
+                        input_tokens: 850,
+                        ..chela_context::TokenUsage::default()
+                    }),
+                    AssistantEvent::MessageStop,
+                ])),
+                2 => Err(RuntimeError::new("fatal provider error")),
+                _ => Ok(finished(vec![
+                    AssistantEvent::TextDelta("ok".to_string()),
+                    AssistantEvent::MessageStop,
+                ])),
+            }
+        }
+    }
+
+    fn compacted_notice_runtime(
+        summary_includes: bool,
+    ) -> (
+        ConversationRuntime<CompactNoticeClient, Batcher>,
+        RequestLog,
+    ) {
+        let mut session = Session::new();
+        for i in 0..4 {
+            session.push(ConversationMessage::user_text(format!(
+                "old {i} {}",
+                "o".repeat(500)
+            )));
+        }
+        let executor = Batcher::default();
+        executor
+            .background
+            .lock()
+            .expect("lock")
+            .push(NOTICE.to_string());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let runtime = ConversationRuntime::new(
+            session,
+            CompactNoticeClient {
+                summary_includes,
+                calls: 0,
+                requests: Arc::clone(&requests),
+            },
+            executor,
+            Box::new(AllowAllPolicy) as Box<dyn PolicyEngine>,
+            vec!["system".to_string()],
+        )
+        .with_context_window(1_000)
+        .with_compaction_config(crate::compact::CompactionConfig {
+            preserve_recent_messages: 2,
+            ..crate::compact::CompactionConfig::default()
+        })
+        .with_max_retries(0);
+        (runtime, requests)
+    }
+
+    /// chela#705: compaction may fold a taken result into the summary; a later rollback
+    /// must not give it back again. A result in neither the summary nor kept messages does.
+    #[test]
+    fn a_compacted_background_result_is_not_repeated_after_a_rollback() {
+        for summary_includes in [true, false] {
+            let (mut runtime, requests) = compacted_notice_runtime(summary_includes);
+            runtime.run_turn("go").expect_err("the turn fails");
+            runtime.run_turn("next").expect("next turn");
+            let requests = requests.lock().expect("lock");
+            let last = notice_count(requests.last().expect("next request"));
+            assert_eq!(last, 1, "summary_includes={summary_includes}: {requests:?}");
+        }
     }
 }
 

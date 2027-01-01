@@ -221,14 +221,19 @@ impl Outcome {
             },
             "DONE is only an Admit candidate"
         );
-        let prior = self.0.fetch_update(AcqRel, Acquire, |word| {
+        let mut prior = self.0.load(Acquire);
+        loop {
             #[cfg(test)]
             if let Some(contending) = CONTENDING_WORD.with(std::cell::Cell::take) {
                 self.0.store(contending, Release);
             }
-            Some(step(word, op).0)
-        });
-        step(prior.unwrap_or_else(|word| word), op).1
+            let next = step(prior, op).0;
+            match self.0.compare_exchange(prior, next, AcqRel, Acquire) {
+                Ok(_) => break,
+                Err(word) => prior = word,
+            }
+        }
+        step(prior, op).1
     }
 }
 

@@ -1767,6 +1767,8 @@ fn run_framed_loop(
     }
     not_delivered(&*sink, &undelivered);
     show_batches(orchestrate_runs.exit_notice());
+    // chela#705: as the plain loop does, before the exit sweep ends what still runs.
+    runtime.save_ready_notices();
     if demux.stdin_closed() && reason == Some(EndReason::ReaderDead) {
         _exit_guard.finish(bundle.background.as_deref());
     }
