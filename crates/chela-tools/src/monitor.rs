@@ -4572,6 +4572,7 @@ mod snapshot_tests {
             exit_code: Some(0),
             signal: None,
             timed_out: false,
+            stopped_by_user: false,
             dropped_final_bytes: 0,
             delivered,
             remainder: Vec::new(),
@@ -4647,6 +4648,8 @@ mod snapshot_tests {
             stderr_pipe: RedactionPipeline::new(),
             deadline: Instant::now() + Duration::from_secs(60),
             started: Instant::now(),
+            started_unix_ms: 0,
+            stop_requested: false,
             description: "done".into(),
             redactor: None,
         };
