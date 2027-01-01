@@ -786,6 +786,39 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
     ]
 }
 
+/// Mask registered values before cutting to the output budget. Text without a
+/// credential takes the old path byte for byte; with one, the redacted size is
+/// checked again. A cut never lands inside a marker, also one that was there before.
+fn redact_and_truncate(
+    redactor: Option<&chela_context::redactor::SecretRedactor>,
+    text: String,
+    max_chars: usize,
+) -> RenderedOutput {
+    let Some(redactor) = redactor.filter(|r| !r.is_empty()) else {
+        return truncate_output(text, max_chars);
+    };
+    // The marks include those a tool left when it masked before a cut of its own (`read_files`).
+    let (masked, marks) = redactor.redact_marked(&text);
+    if marks.is_empty() {
+        return truncate_output(text, max_chars);
+    }
+    chela_context::truncate_output_masked(text, masked, &marks, max_chars)
+}
+
+/// [`redact_and_truncate`] over a tool's already rendered output: the complete
+/// pre-budget source is recovered when it was cut, so masking still happens first.
+fn redact_rendered(
+    redactor: Option<&chela_context::redactor::SecretRedactor>,
+    rendered: RenderedOutput,
+    max_chars: usize,
+) -> RenderedOutput {
+    redact_and_truncate(
+        redactor,
+        rendered.source.unwrap_or(rendered.text),
+        max_chars,
+    )
+}
+
 /// Dispatch a tool call by name.
 ///
 /// # Errors
@@ -795,10 +828,12 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
 /// `budgets` is already tightened for this turn's occupancy; the ceiling is
 /// resolved here because this is the last point at which the tool's NAME and its
 /// output are both in scope. `render` itself sees only a number.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_tool(
     name: &str,
     input: &Value,
     budgets: &ToolOutputBudgets,
+    redactor: Option<&chela_context::redactor::SecretRedactor>,
     allow_private_fetch: bool,
     confinement: Option<&ConfinementContext>,
     background: Option<&subagent::Background>,
@@ -807,7 +842,7 @@ pub(crate) fn execute_tool(
     let max_chars = budgets.for_tool(name);
     // chela#934: every file tool resolves against this one context (bash never sees it).
     let ctx = || confinement_or_workspace(confinement);
-    match name {
+    let outcome = match name {
         "bash" => from_value::<BashCommandInput>(input)
             .and_then(|i| {
                 run_bash(
@@ -825,7 +860,7 @@ pub(crate) fn execute_tool(
             from_value::<ReadFileInput>(input).and_then(|i| run_read_file(i, max_chars, &ctx()?))
         }
         "read_files" => from_value::<read_files::ReadFilesInput>(input)
-            .and_then(|i| read_files::run_read_files(i, &ctx()?, background))
+            .and_then(|i| read_files::run_read_files(i, &ctx()?, redactor, background))
             .map(|text| {
                 (
                     truncate_output(text, max_chars),
@@ -863,7 +898,8 @@ pub(crate) fn execute_tool(
             .and_then(|i| run_done(i, max_chars))
             .map(not_file_scoped),
         _ => Err(format!("unsupported tool: {name}")),
-    }
+    };
+    outcome.map(|(rendered, witness)| (redact_rendered(redactor, rendered, max_chars), witness))
 }
 
 /// [`ChelaToolExecutor::build_display`] without the executor, so a read-batch worker can
@@ -2495,7 +2531,10 @@ impl ChelaToolExecutor {
             .map_err(|e| format!("content_store: {e}"))?;
 
         let output = format!("{manifest}");
-        Ok((truncate_output(output, 2000), ContentWitness::NotFileScoped))
+        Ok((
+            redact_and_truncate(self.redactor.as_ref(), output, 2000),
+            ContentWitness::NotFileScoped,
+        ))
     }
 
     fn run_content_peek_tool(
@@ -2513,7 +2552,10 @@ impl ChelaToolExecutor {
             .map_err(|e| format!("content_peek: {e}"))?;
 
         let output = format!("{manifest}");
-        Ok((truncate_output(output, 2000), ContentWitness::NotFileScoped))
+        Ok((
+            redact_and_truncate(self.redactor.as_ref(), output, 2000),
+            ContentWitness::NotFileScoped,
+        ))
     }
 
     fn run_content_load_tool(
@@ -2543,7 +2585,10 @@ impl ChelaToolExecutor {
         } else {
             format!("[binary content: {} bytes]", data.len())
         };
-        Ok((truncate_output(output, 0), ContentWitness::NotFileScoped))
+        Ok((
+            redact_and_truncate(self.redactor.as_ref(), output, 0),
+            ContentWitness::NotFileScoped,
+        ))
     }
 }
 
@@ -2694,9 +2739,8 @@ impl ChelaToolExecutor {
     /// (review R1: an unbounded skill body could dwarf any tool budget).
     fn execute_skill(&self, input: &str) -> Result<String, ToolError> {
         let prepared = self.prepare_skill(input)?;
-        let content = self.redact_if_needed(prepared.raw_content);
         let max_chars = self.budgets.for_tool("skill");
-        Ok(truncate_output(content, max_chars).text)
+        Ok(redact_and_truncate(self.redactor.as_ref(), prepared.raw_content, max_chars).text)
     }
 }
 
@@ -2865,6 +2909,7 @@ impl ChelaToolExecutor {
                 name,
                 value,
                 &budgets,
+                redactor,
                 allow_private_fetch,
                 confinement,
                 background,
@@ -3083,7 +3128,8 @@ impl ToolExecutor for ChelaToolExecutor {
                 )
                 .map_err(ToolError::new)?;
             let max_chars = self.budgets.for_tool(tool_name);
-            let rendered = truncate_output(
+            let rendered = redact_and_truncate(
+                self.redactor.as_ref(),
                 monitor::render_start(&id, effective_ttl(&parsed)),
                 max_chars,
             );
@@ -3100,7 +3146,11 @@ impl ToolExecutor for ChelaToolExecutor {
                     .monitor_supervisor
                     .check(&parsed.monitor_id)
                     .map_err(ToolError::new)?;
-                let rendered = truncate_output(monitor::render_check(&result), max_chars);
+                let rendered = redact_and_truncate(
+                    self.redactor.as_ref(),
+                    monitor::render_check(&result),
+                    max_chars,
+                );
                 return Ok(rendered.text);
             }
             let parsed: monitor::MonitorStopInput =
@@ -3111,7 +3161,11 @@ impl ToolExecutor for ChelaToolExecutor {
                 .map_err(ToolError::new);
             return match outcome {
                 Ok(finished) => {
-                    let rendered = truncate_output(monitor::render_finished(&finished), max_chars);
+                    let rendered = redact_and_truncate(
+                        self.redactor.as_ref(),
+                        monitor::render_finished(&finished),
+                        max_chars,
+                    );
                     Ok(rendered.text)
                 }
                 Err(e) => Err(e),
@@ -3131,11 +3185,11 @@ impl ToolExecutor for ChelaToolExecutor {
                 .map_err(|e| ToolError::new(e.to_string()))?;
                 // chela#10: the text (placeholders included) is redacted; the bytes are not.
                 self.last_images = mcp_tool_images(output.images);
-                let raw = self.redact_if_needed(output.text);
+                let raw = output.text;
                 // chela#1142: the preview comes from the complete text, before the cut.
                 self.last_display = self.build_display(tool_name, &raw, "");
                 let max_chars = self.budgets.for_tool(tool_name);
-                let rendered = chela_context::truncate_output(raw, max_chars);
+                let rendered = redact_and_truncate(self.redactor.as_ref(), raw, max_chars);
                 return Ok(rendered.text);
             }
             return Err(ToolError::new(format!(
@@ -3164,7 +3218,7 @@ impl ToolExecutor for ChelaToolExecutor {
                 self.confinement.as_ref(),
                 self.ping_context.as_ref(),
             )
-            .map(|rendered| rendered.text)
+            .map(|rendered| redact_rendered(self.redactor.as_ref(), rendered, max_chars).text)
             .map_err(ToolError::new);
         }
 
@@ -3224,7 +3278,8 @@ impl ToolExecutor for ChelaToolExecutor {
             let rendered =
                 await_reply::run_await_reply(&input_value, max_chars, Some(&mailbox_root))
                     .map_err(ToolError::new)?;
-            self.await_reply_source = rendered.source;
+            let rendered = redact_rendered(self.redactor.as_ref(), rendered, max_chars);
+            self.await_reply_source = rendered.source.clone();
             return Ok(rendered.text);
         }
 
@@ -3256,7 +3311,7 @@ impl ToolExecutor for ChelaToolExecutor {
                 run_agent_list(&input_value, max_chars, self.agents_dir.as_deref())
             };
             return outcome
-                .map(|rendered| rendered.text)
+                .map(|rendered| redact_rendered(self.redactor.as_ref(), rendered, max_chars).text)
                 .map_err(ToolError::new);
         }
 
@@ -3274,11 +3329,11 @@ impl ToolExecutor for ChelaToolExecutor {
             let ctx =
                 confinement_or_workspace(self.confinement.as_ref()).map_err(ToolError::new)?;
             let background = self.subagents.as_ref().map(|c| c.background.as_ref());
-            let result =
-                read_files::run_read_files(parsed, &ctx, background).map_err(ToolError::new)?;
-            let result = self.redact_if_needed(result);
+            let redactor = self.redactor.as_ref();
+            let result = read_files::run_read_files(parsed, &ctx, redactor, background)
+                .map_err(ToolError::new)?;
             let max_chars = self.budgets.for_tool(tool_name);
-            let rendered = truncate_output(result, max_chars);
+            let rendered = redact_and_truncate(redactor, result, max_chars);
             self.cache
                 .remember(tool_name, &input_value, rendered.text.len(), witness);
             return Ok(rendered.text);
@@ -3303,11 +3358,12 @@ impl ToolExecutor for ChelaToolExecutor {
 
         let background = self.subagents.as_ref().map(|c| c.background.as_ref());
         let outcome = if tool_name == "bash" && self.sandbox_preset.is_some() {
+            let max_chars = self.budgets.tightened(self.context_pct).for_tool(tool_name);
             from_value::<BashCommandInput>(&value)
                 .and_then(|i| {
                     run_bash(
                         i,
-                        self.budgets.tightened(self.context_pct).for_tool(tool_name),
+                        max_chars,
                         self.sandbox_preset,
                         &self.sandbox_gh,
                         &self.sandbox_tmux,
@@ -3315,6 +3371,7 @@ impl ToolExecutor for ChelaToolExecutor {
                         self.git_author.as_ref(),
                     )
                 })
+                .map(|rendered| redact_rendered(self.redactor.as_ref(), rendered, max_chars))
                 .map(not_file_scoped)
         } else if let Some(result) = self.try_content_tool(tool_name, &value) {
             result
@@ -3323,6 +3380,7 @@ impl ToolExecutor for ChelaToolExecutor {
                 tool_name,
                 &value,
                 &self.budgets.tightened(self.context_pct),
+                self.redactor.as_ref(),
                 self.allow_private_fetch,
                 self.confinement.as_ref(),
                 background,
@@ -9827,6 +9885,7 @@ mod tests {
                 dropped,
                 &json!({}),
                 &ToolOutputBudgets::default(),
+                None,
                 false,
                 None,
                 None,
@@ -9843,6 +9902,7 @@ mod tests {
             DONE_TOOL,
             &json!({ "summary": "fixed the parser" }),
             &ToolOutputBudgets::default(),
+            None,
             false,
             None,
             None,
@@ -9860,6 +9920,7 @@ mod tests {
             "read_file",
             &json!({ "wrong_field": 1 }),
             &ToolOutputBudgets::default(),
+            None,
             false,
             None,
             None,
@@ -9875,6 +9936,7 @@ mod tests {
             "read_file",
             &json!({ "path": "/tmp/x", "bogus": true }),
             &ToolOutputBudgets::default(),
+            None,
             false,
             None,
             None,
@@ -9890,6 +9952,7 @@ mod tests {
             "edit_file",
             &json!({ "path": "/tmp/x", "old_string": "a", "new_string": "b", "bogus": 1 }),
             &ToolOutputBudgets::default(),
+            None,
             false,
             None,
             None,
@@ -9905,6 +9968,7 @@ mod tests {
             "grep_search",
             &json!({ "pattern": "x", "bogus": 1 }),
             &ToolOutputBudgets::default(),
+            None,
             false,
             None,
             None,
@@ -17524,5 +17588,402 @@ mod bridge_history_tests {
             assert!(estimate >= actual, "{estimate} < {actual}");
             assert!(estimate <= actual + 4 * kept.len(), "{estimate} > {actual}");
         }
+    }
+}
+
+/// Rule B: registered values are masked before the tool-result cut, the size is checked
+/// again after masking, and a cut never lands inside a marker.
+#[cfg(test)]
+mod mask_before_cut_tests {
+    use super::*;
+    use chela_context::redactor::SecretRedactor;
+    use chela_context::truncate_output;
+
+    const SECRETS: &[(&str, &str)] = &[
+        ("KEY_A", "Qa7SyNtHeTiCbLuEcEdAr9817"),
+        ("KEY_B", "XyZ9InVeNtEdMaRkErVaLuEAbCdEfGh"),
+        ("KEY_C", "ZzInVeNtEdMiXeDcAsEaBcDeFgHiJkLm"),
+    ];
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn chars(&mut self, alphabet: &[u8], len: usize) -> String {
+            (0..len)
+                .map(|_| alphabet[self.below(alphabet.len())] as char)
+                .collect()
+        }
+        fn piece(&mut self, alphabet: &[u8], max: usize) -> String {
+            let len = self.below(max.max(1));
+            self.chars(alphabet, len)
+        }
+    }
+
+    fn redactor() -> SecretRedactor {
+        let map: std::collections::HashMap<String, String> = SECRETS
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        SecretRedactor::new(&map)
+    }
+
+    fn windows(value: &str, out: &str) -> usize {
+        (0..value.len().saturating_sub(4))
+            .filter(|&i| out.contains(&value[i..i + 5]))
+            .count()
+    }
+
+    fn markers_whole(out: &str) -> usize {
+        let mut n = 0;
+        let mut rest = out;
+        while let Some(at) = rest.find("[REDACTED:") {
+            n += 1;
+            let tail = &rest[at + "[REDACTED:".len()..];
+            let close = tail.find(']').expect("marker cut open");
+            let label = &tail[..close];
+            assert!(
+                !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                "bad label {label:?} in {out:?}"
+            );
+            rest = &tail[close + 1..];
+        }
+        n
+    }
+
+    fn old_pipe(redactor: &SecretRedactor, text: &str, budget: usize) -> String {
+        redactor.redact(&truncate_output(text.to_string(), budget).text)
+    }
+
+    /// A registered value over either cut, at every offset, leaves no fragment and no
+    /// open marker. Old code (cut then redact) fails this.
+    #[test]
+    fn a_registered_value_over_the_cut_is_masked_at_every_offset() {
+        let r = redactor();
+        let secret = SECRETS[0].1;
+        let (total, budget) = (1200usize, 500usize);
+        let probe = truncate_output("x".repeat(total), budget).text;
+        let notice_start = probe.find("\n\n[chela:").expect("notice");
+        let notice_end = probe.rfind("\n\n").expect("notice end") + 2;
+        let head = notice_start;
+        let tail = total - probe[notice_end..].chars().count();
+        for offset in 0..=secret.chars().count() {
+            for start in [
+                head.saturating_sub(offset),
+                total.saturating_sub(tail).saturating_sub(offset),
+            ] {
+                let end = start + secret.chars().count();
+                if end > total {
+                    continue;
+                }
+                let text = format!("{}{}{}", "x".repeat(start), secret, "x".repeat(total - end));
+                let out = redact_and_truncate(Some(&r), text.clone(), budget).text;
+                assert_eq!(
+                    windows(secret, &out),
+                    0,
+                    "offset {offset} start {start}: {out}"
+                );
+                markers_whole(&out);
+            }
+        }
+    }
+
+    /// Masking can grow a result over its budget; the size is checked again after masking.
+    #[test]
+    fn masking_that_grows_past_the_budget_is_cut_again() {
+        let value = "s3cr3t";
+        let r = SecretRedactor::new(&[("SHORT_KEY".to_string(), value.to_string())].into());
+        let budget = 500;
+        let text = format!("{}{}{}", "a".repeat(100), value.repeat(30), "b".repeat(100));
+        assert!(text.chars().count() <= budget, "{}", text.chars().count());
+        let out = redact_and_truncate(Some(&r), text, budget).text;
+        assert!(
+            out.chars().count() <= budget,
+            "{} > {budget}",
+            out.chars().count()
+        );
+        assert_eq!(windows(value, &out), 0, "{out}");
+        markers_whole(&out);
+    }
+
+    /// `read_files` cuts a file to its own total cap before the result budget: a value
+    /// across that cut is masked at every offset, and ordinary text is cut as before.
+    #[test]
+    fn read_files_masks_a_value_across_its_own_cut() {
+        const CAP: usize = 24_000;
+        let dir = std::env::temp_dir().join(format!("chela-601-rf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("long.txt");
+        let ctx = ConfinementContext::with_trusted(vec![dir.clone()]).expect("ctx");
+        let secret = SECRETS[0].1;
+        let read = |text: &str, r: Option<&SecretRedactor>| -> Value {
+            std::fs::write(&path, text).expect("write");
+            let input = serde_json::from_value(json!({ "files": [{ "path": path }] }));
+            let out = read_files::run_read_files(input.expect("input"), &ctx, r, None);
+            let out: Value = serde_json::from_str(&out.expect("read")).expect("json");
+            out["results"][0].clone()
+        };
+        let r = redactor();
+        for offset in 0..=secret.len() {
+            let start = CAP - offset;
+            let text = format!("{}{secret}{}", "x".repeat(start), "y".repeat(100));
+            let got = read(&text, Some(&r));
+            let content = got["content"].as_str().expect("content");
+            assert_eq!(windows(secret, content), 0, "offset {offset}");
+            assert_eq!(got["truncated"], true, "offset {offset}");
+            assert!(content.len() <= CAP, "offset {offset}: {}", content.len());
+            markers_whole(content);
+        }
+        let plain = "é ".repeat(CAP);
+        assert_eq!(read(&plain, Some(&r)), read(&plain, None));
+        // The marker of that first cut also stays whole at the budget cut after it.
+        for lead in 0..120 {
+            let text = format!("{}{secret}{}", "x".repeat(lead), "y".repeat(CAP));
+            std::fs::write(&path, text).expect("write");
+            let input = serde_json::from_value(json!({ "files": [{ "path": path }] }));
+            let out = read_files::run_read_files(input.expect("input"), &ctx, Some(&r), None);
+            for budget in [100, 260, 400] {
+                let cut = redact_and_truncate(Some(&r), out.clone().expect("read"), budget);
+                markers_whole(&cut.text);
+                assert_eq!(
+                    windows(secret, &cut.text),
+                    0,
+                    "lead {lead}, budget {budget}"
+                );
+            }
+        }
+        // The same with a name longer than any fixed window.
+        let long = "K".repeat(300);
+        let r = SecretRedactor::new(&[(long.clone(), secret.to_string())].into());
+        let text = format!("{secret}{}", "y".repeat(CAP));
+        std::fs::write(&path, text).expect("write");
+        let input = serde_json::from_value(json!({ "files": [{ "path": path }] }));
+        let out = read_files::run_read_files(input.expect("input"), &ctx, Some(&r), None);
+        let out = out.expect("read");
+        for budget in [100, 200, 400, 2000] {
+            markers_whole(&redact_and_truncate(Some(&r), out.clone(), budget).text);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Text that only looks like a marker is cut as before, open or closed.
+    #[test]
+    fn marker_lookalikes_do_not_move_the_cut() {
+        let r = redactor();
+        for text in [
+            "[REDACTED:".repeat(3_000),
+            format!("{}[REDACTED:not a name]{}", "a".repeat(38), "b".repeat(100)),
+        ] {
+            for budget in [50, 60, 1000] {
+                assert_eq!(
+                    redact_and_truncate(Some(&r), text.clone(), budget).text,
+                    truncate_output(text.clone(), budget).text
+                );
+            }
+        }
+    }
+
+    /// A long value that shrinks to its marker lets more text in: a later value with
+    /// characters JSON escapes is masked there too, in one result and in a later file.
+    #[test]
+    fn a_value_json_escapes_is_masked_after_a_long_one_shrinks() {
+        let long = "K".repeat(20_000);
+        for value in [
+            "Qa7\"SyNtHeTiCbLuE",
+            "Qa7\nSyNtHeTiCbLuE",
+            "Qa7\\SyNtHeTiCbLuE",
+        ] {
+            let r = SecretRedactor::new(
+                &[("LONG".into(), long.clone()), ("ESC".into(), value.into())].into(),
+            );
+            let stdout = format!("{long}{value}{}", "z".repeat(100));
+            let text = serde_json::to_string_pretty(&json!({ "stdout": stdout })).expect("json");
+            for budget in [100, 230, 500, 4000] {
+                let out = redact_and_truncate(Some(&r), text.clone(), budget).text;
+                assert_eq!(windows("SyNtHeTiCbLuE", &out), 0, "budget {budget}: {out}");
+            }
+            let dir = std::env::temp_dir().join(format!("chela-601-esc-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("dir");
+            let (one, two) = (dir.join("one.txt"), dir.join("two.txt"));
+            std::fs::write(&one, format!("{}{long}", "a".repeat(10_000))).expect("write");
+            std::fs::write(&two, format!("before {value} after")).expect("write");
+            let ctx = ConfinementContext::with_trusted(vec![dir.clone()]).expect("ctx");
+            let input = json!({ "files": [{ "path": one }, { "path": two }] });
+            let input = serde_json::from_value(input).expect("input");
+            let out = read_files::run_read_files(input, &ctx, Some(&r), None).expect("read");
+            let out = redact_and_truncate(Some(&r), out, 60_000).text;
+            assert!(out.contains("before [REDACTED:ESC] after"), "{value:?}");
+            assert_eq!(windows("SyNtHeTiCbLuE", &out), 0, "{value:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Seeded old-vs-new comparison over 20,000 texts: ordinary texts byte-identical,
+    /// no secret window the old path masked becomes readable, no marker cut open.
+    #[test]
+    fn random_old_new_comparison_keeps_masks_and_ordinary_text() {
+        let r = redactor();
+        let mut rng = Rng(0x0B0B_0601_5EED_2026);
+        let (mut ordinary, mut ordinary_same) = (0usize, 0usize);
+        let (mut secured, mut hidden_more, mut old_leak, mut new_leak) =
+            (0usize, 0usize, 0usize, 0usize);
+        let mut markers_checked = 0usize;
+        for n in 0..20_000usize {
+            // Families: 0 ordinary; 1 registered literal; 2 registered with escapes;
+            // 3 vendor-shaped token; 4 mixed registered values; 5 a value placed across
+            // the result budget cut.
+            let budget = [0, 30, 80, 200, 350, 500, 900, 2000][rng.below(8)];
+            let family = rng.below(6);
+            let (text, has_secret) = match family {
+                0 => (
+                    format!(
+                        "{}{}",
+                        rng.chars(b"abcdefgh 0123456789.,:;[]()\n\t", 120),
+                        rng.chars(b"abc 01\\u", 40)
+                    ),
+                    false,
+                ),
+                1 => {
+                    let (_, s) = SECRETS[rng.below(SECRETS.len())];
+                    (
+                        format!(
+                            "{}{}{}",
+                            rng.piece(b"abcdef 012", 200),
+                            s,
+                            rng.piece(b"xyz 789", 200)
+                        ),
+                        true,
+                    )
+                }
+                2 => {
+                    let (_, s) = SECRETS[rng.below(SECRETS.len())];
+                    let cut = rng.below(s.len());
+                    let spelled = format!(
+                        "{}\\u{:04x}{}",
+                        &s[..cut],
+                        s.as_bytes()[cut] as u32,
+                        &s[cut + 1..]
+                    );
+                    (
+                        format!(
+                            "{} {} {}",
+                            rng.piece(b"abcdef 012", 120),
+                            spelled,
+                            rng.piece(b"xyz 789", 120)
+                        ),
+                        false,
+                    )
+                }
+                3 => {
+                    let tok = format!(
+                        "{}{}",
+                        ["ghp_", "sk-ant-api03-", "xoxb-"][rng.below(3)],
+                        rng.chars(b"ABCDEFGHJKLMNPQRSTUVWXYZ", 30)
+                    );
+                    (
+                        format!(
+                            "{} {} {}",
+                            rng.piece(b"abc 012", 150),
+                            tok,
+                            rng.piece(b"xyz 789", 150)
+                        ),
+                        false,
+                    )
+                }
+                4 => {
+                    let (_, a) = SECRETS[rng.below(SECRETS.len())];
+                    let (_, b) = SECRETS[rng.below(SECRETS.len())];
+                    (
+                        format!(
+                            "{}{} {} {}",
+                            rng.piece(b"abc 012", 250),
+                            a,
+                            b,
+                            rng.piece(b"xyz 789", 250)
+                        ),
+                        true,
+                    )
+                }
+                _ => {
+                    let (_, s) = SECRETS[rng.below(SECRETS.len())];
+                    let len = rng.below(700);
+                    let at = rng.below(len.max(1));
+                    (
+                        format!(
+                            "{}{}{}",
+                            rng.chars(b"abcdefgh 0123456789", at),
+                            s,
+                            rng.chars(b"ijklmnop 9876543210", len.saturating_sub(at))
+                        ),
+                        true,
+                    )
+                }
+            };
+            let old = old_pipe(&r, &text, budget);
+            let new = redact_and_truncate(Some(&r), text.clone(), budget).text;
+            markers_checked += markers_whole(&new);
+            if !has_secret && r.redact(&text) == text {
+                ordinary += 1;
+                if old == new {
+                    ordinary_same += 1;
+                } else {
+                    panic!("ordinary text changed at #{n}: {text:?}\nold: {old:?}\nnew: {new:?}");
+                }
+            }
+            if has_secret {
+                secured += 1;
+                let mut leaked_old = 0usize;
+                let mut leaked_new = 0usize;
+                let mut grew = false;
+                for (_, s) in SECRETS {
+                    if !text.contains(s) {
+                        continue;
+                    }
+                    let once_old = windows(s, &old);
+                    let once_new = windows(s, &new);
+                    leaked_old += once_old;
+                    leaked_new += once_new;
+                    if once_old > once_new {
+                        grew = true;
+                    }
+                    assert!(
+                        once_new <= once_old,
+                        "text #{n} old {old:?} new {new:?} secret {s:?}"
+                    );
+                    if once_new > 0 {
+                        panic!(
+                            "new leak family {family} #{n} old_leak {once_old} new_leak {once_new} \
+                             secret {s:?} budget {budget}\ntext: {text:?}\nold: {old:?}\nnew: {new:?}"
+                        );
+                    }
+                }
+                old_leak += leaked_old;
+                new_leak += leaked_new;
+                hidden_more += usize::from(grew);
+            }
+            if budget >= 400 && budget != chela_context::NO_TRUNCATION {
+                // Ordinary middle-cut output fits its budget after the size check.
+                assert!(
+                    new.chars().count() <= budget + 16,
+                    "text #{n} new len {} budget {budget}",
+                    new.chars().count()
+                );
+            }
+        }
+        eprintln!(
+            "B random: 20000 texts, ordinary {ordinary} unchanged {ordinary_same}, secured \
+             {secured}, masked_more {hidden_more}, old_secret_windows {old_leak}, \
+             new_secret_windows {new_leak}, markers_checked {markers_checked}"
+        );
+        assert_eq!(ordinary, ordinary_same);
+        assert!(ordinary > 0 && hidden_more > 0);
+        assert_eq!(new_leak, 0, "new path leaves secret fragments");
     }
 }

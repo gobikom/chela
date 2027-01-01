@@ -107,6 +107,7 @@ impl Tui {
                  case \"$*\" in *resize-rows*) while [ ! -e ../row ]; do sleep 0.02; done; cat ../row;; esac\n\
                  case \"$*\" in *batch-*) . ../batch.sh;; esac\n\
                  case \"$*\" in *polite) while read -r _; do :; done; sleep 0.1; echo > '{at}'/freed; exit 0;; esac\n\
+                 case \"$*\" in *stderr-reply*) echo '{{\"type\":\"process_start\",\"input_events\":true}}'; printf '[proactive] armed ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\\n' >&2; while read -r _; do :; done; echo '{{\"type\":\"process_end\",\"exit_code\":0}}'; exit 0;; esac\n\
                  case \"$*\" in *stubborn) while :; do sleep 0.05; done;; esac\n\
                  exec sleep 60\n"
             ),
@@ -599,6 +600,20 @@ fn an_ignored_hang_up_stays_ignored() {
     assert_gone(&[session]);
 }
 
+/// A `/proactive` reply of the plain chat is on stderr: shown as one masked notice row.
+#[test]
+fn a_proactive_stderr_reply_is_shown_as_a_notice_row_once() {
+    let mut tui = Tui::start_with("stderr-reply", false, &["--model", "stderr-reply"]);
+    until("the stderr notice", || {
+        tui.wrote("[proactive] armed [REDACTED:github-token]")
+    });
+    let seen = String::from_utf8_lossy(&tui.seen.lock().unwrap().0).into_owned();
+    assert_eq!(seen.matches("[proactive] armed").count(), 1, "{seen}");
+    assert!(!seen.contains("ghp_"), "the secret reached the screen");
+    tui.send(b"\x03");
+    assert!(tui.exit().success());
+}
+
 /// chela#715: the terminal goes and no HUP arrives. The read then returns at once for ever, so
 /// chela-tui has to see the loss itself.
 #[test]
@@ -608,6 +623,13 @@ fn a_terminal_that_goes_without_a_hang_up_signal_ends_it() {
     tui.hang_up();
     assert_eq!(tui.exit().signal(), Some(libc::SIGHUP));
     assert_gone(&[session]);
+    // Only a clean end removes the empty log; the watchdog leaves it.
+    let left: Vec<_> = std::fs::read_dir(tui.dir.join("home"))
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with("tui-stderr-"))
+        .collect();
+    assert!(left.is_empty(), "the watchdog ended it: {left:?}");
 }
 
 /// chela#632: a SIGKILL alone would leave the command chela runs without chela. A quit, and the

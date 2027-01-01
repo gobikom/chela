@@ -7008,7 +7008,7 @@ fn text_renderer_for(
     }
     let error_secrets = redactor.clone();
     renderer.set_display_redactor(Arc::new(move |text: &str| {
-        error_secrets.redact_for_display(text)
+        error_secrets.redact_for_display_json(text)
     }));
     Some(Arc::new(Mutex::new(renderer)))
 }
@@ -10021,7 +10021,7 @@ fn run_one_shot_with_lifetime(
             };
             if let Some(ref rp) = validated_result_path {
                 use chela_context::worker_result::{truncate_at_char_boundary, SUMMARY_MAX};
-                let es = error.to_string();
+                let es = secret_redactor.redact_for_display_json(&error.to_string());
                 let (t, _) = truncate_at_char_boundary(&es, SUMMARY_MAX);
                 if let Some(c) = error_result(
                     rp,
@@ -32974,6 +32974,53 @@ mod k8_superset_tests {
         }
     }
 
+    /// The three reported JSON-escape families, at each error line builder. A value
+    /// spelled as JSON escapes must be masked on the message path (`error_texts`) and the text renderer's own line.
+    const ESCAPED_CASES: [(&str, &str); 3] = [
+        (
+            r"sk\u002dant-api03-Zq7vK9mP2xTabcdQQhJ8wRtY5nBc",
+            "Zq7vK9mP2xT",
+        ),
+        (
+            r"sk-ant-api03-Zq7vK9mP2\u200bxTabcdQQhJ8wRtY5nBc",
+            "xTabcdQQ",
+        ),
+        (
+            r"\u0051\u0061\u0053\u0079\u006e\u0074\u0068\u0065\u0074\u0069\u0063\u0042\u006c\u0075\u0065\u0043\u0065\u0064\u0061\u0072\u0037\u0031\u0037\u0034",
+            r"\u0051\u0061",
+        ),
+    ];
+    const ESCAPED_REGISTERED: &str = "QaSyntheticBlueCedar7174";
+
+    #[test]
+    fn a_error_texts_masks_all_three_json_escaped_cases() {
+        let redactor = keyed(ESCAPED_REGISTERED);
+        for (spelled, part) in ESCAPED_CASES {
+            let raw = format!(r#"{HEAD_400}{{"error":{{"message":"bad {spelled} here"}}}}"#);
+            for shown in super::error_texts(&raw, "turn_error", Some(&redactor)) {
+                assert!(!shown.contains(part), "leaked {part}: {shown}");
+                assert!(shown.contains("[REDACTED:"), "no mask: {shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_renderer_masks_all_three_json_escaped_cases() {
+        let redactor = keyed(ESCAPED_REGISTERED);
+        for (spelled, part) in ESCAPED_CASES {
+            let raw = format!(r#"{HEAD_400}{{"error":{{"message":"bad {spelled} here"}}}}"#);
+            let renderer = super::text_renderer_for(super::OutputFormat::Text, None, &redactor)
+                .expect("text mode builds a renderer");
+            let mut r = renderer.lock().expect("lock");
+            r.pin_display_for_tests(400);
+            r.record_lines();
+            r.render_error("turn_error", &raw, true);
+            let line = r.recorded_lines().last().cloned().unwrap_or_default();
+            assert!(!line.contains(part), "leaked {part}: {line}");
+            assert!(line.contains("[REDACTED:"), "no mask: {line}");
+        }
+    }
+
     /// chela#601: a credential spelled with JSON escapes (`\u002d` in a key, a key split by
     /// an escaped zero-width space, a registered value written as `\uXXXX`) is masked on
     /// the event and the text line; main showed all three.
@@ -32999,9 +33046,9 @@ mod k8_superset_tests {
                 assert!(shown.contains("[REDACTED:"), "{shown}");
                 assert!(!shown.contains(part), "{shown}");
             }
-            // One text alone reads hidden splits; the other two spellings need both texts.
             let single =
                 super::error_message_shown(redactor.redact_for_display(&raw), Some(&redactor));
+            // One text alone reads hidden splits; the other two spellings need both texts.
             assert_eq!(single.contains(part), part != "xTabcdQQ", "{single}");
         }
     }

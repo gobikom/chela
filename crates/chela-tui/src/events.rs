@@ -785,6 +785,43 @@ fn json_doc(field: Option<&Value>) -> Value {
     }
 }
 
+/// The row for a steer that chela refused with the `input_ack` `ack`.
+pub fn steer_dropped(ack: &Value, text: &str) -> String {
+    let mut why = row_of(ack, "reason");
+    if why == "malformed" {
+        why += "; an older chela has no /steer";
+    } else if why == "not_delivered" {
+        why += "; a turn that read it may have acted on it";
+    }
+    let text = crate::scrub::scrub(&sanitize(text.to_string()));
+    format!("steer dropped ({why}): {text}")
+}
+
+/// One row per file of a `read_files` result, so ctrl+o can name them all, with the error of
+/// a file that was not read. `None` for one file or when the document is not that shape.
+fn read_files_rows(doc: &Value) -> Option<Vec<String>> {
+    let files = doc["results"].as_array()?;
+    if files.len() < 2
+        || files
+            .iter()
+            .any(|file| file.get("path").and_then(Value::as_str).is_none())
+    {
+        return None;
+    }
+    Some(
+        files
+            .iter()
+            .map(|file| {
+                let mut row = row_of(file, "path");
+                if file["error"].is_string() {
+                    row += &format!(": {}", row_of(file, "error"));
+                }
+                bound(&row)
+            })
+            .collect(),
+    )
+}
+
 /// One-line summary of the input of the tool `name` (chela sends it as a JSON *string*,
 /// spike F7).
 fn tool_summary(name: &str, parsed: &Value) -> String {
@@ -1384,12 +1421,13 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
                     Some((lines, tail, code)) => (lines, tail, code, style),
                     None => {
                         let text_style = if is_error { notice_style(style) } else { style };
-                        (
-                            out.lines().map(bound).collect(),
-                            0,
-                            String::new(),
-                            text_style,
-                        )
+                        let lines = if tool == "read_files" {
+                            read_files_rows(&doc)
+                        } else {
+                            None
+                        }
+                        .unwrap_or_else(|| out.lines().map(bound).collect());
+                        (lines, 0, String::new(), text_style)
                     }
                 };
                 if let Some(n) = quiet {
@@ -1545,14 +1583,7 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
                     .position(|(_, id, _)| v["input_id"] == *id)
                 {
                     let (_, _, text) = live.steers.remove(i).unwrap();
-                    let mut why = row_of(&v, "reason");
-                    if why == "malformed" {
-                        why += "; an older chela has no /steer";
-                    } else if why == "not_delivered" {
-                        why += "; a turn that read it may have acted on it";
-                    }
-                    let text = crate::scrub::scrub(&sanitize(text));
-                    return vec![crate::queue::note(format!("steer dropped ({why}): {text}"))];
+                    return vec![crate::queue::note(steer_dropped(&v, &text))];
                 }
                 live.compacts.retain(|id| v["input_id"] != id.as_str());
                 live.proposals

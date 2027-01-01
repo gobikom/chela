@@ -165,7 +165,8 @@ fn scrub_body(body: &str, secrets: &[&str]) -> String {
         .enumerate()
         .map(|(i, value)| (format!("codex-secret-{i}"), (*value).to_string()))
         .collect();
-    let redacted = chela_context::redactor::SecretRedactor::new(&named).redact_for_display(body);
+    let redacted =
+        chela_context::redactor::SecretRedactor::new(&named).redact_for_display_json(body);
     redacted.chars().take(MAX_ERROR_BODY_CHARS).collect()
 }
 
@@ -342,6 +343,37 @@ mod tests {
             ..soon
         };
         assert!(past.is_expired(0));
+    }
+
+    /// The three JSON-escape families on the Codex/Grok login error body path.
+    #[test]
+    fn provider_auth_error_body_masks_json_escaped_cases() {
+        const SECRET: &str = "QaSyntheticBlueCedar7174";
+        let esc: String = SECRET
+            .encode_utf16()
+            .map(|u| format!("\\u{u:04x}"))
+            .collect();
+        let cases = [
+            r"sk\u002dant-api03-Zq7vK9mP2xTabcdQQhJ8wRtY5nBc".to_string(),
+            r"sk-ant-api03-Zq7vK9mP2\u200bxTabcdQQhJ8wRtY5nBc".to_string(),
+            esc,
+        ];
+        for body in cases {
+            let raw =
+                format!(r#"{{"error":"invalid_request","error_description":"bad {body} here"}}"#);
+            let error = super::status_error_from_body(
+                reqwest::StatusCode::BAD_REQUEST,
+                None,
+                &raw,
+                &[SECRET],
+                "codex",
+            );
+            let shown = error.to_string();
+            assert!(shown.contains("[REDACTED:"), "{shown}");
+            for part in ["Zq7vK9mP2xT", "xTabcdQQ", "\\u0051\\u0061"] {
+                assert!(!shown.contains(part), "leaked {part}: {shown}");
+            }
+        }
     }
 
     #[test]

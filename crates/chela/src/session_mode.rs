@@ -1699,7 +1699,12 @@ fn run_framed_loop(
                     runtime,
                     retried_goal.as_deref(),
                 );
-                tasks_completed += finish_turn(&emitter, &result, usage_ledger.end_turn());
+                tasks_completed += finish_turn(
+                    &emitter,
+                    &result,
+                    usage_ledger.end_turn(),
+                    &bundle.secret_redactor,
+                );
                 report_budget_close(proactive.as_ref(), &emitter);
                 if let Some(end) = terminal_condition(&emitter, signals, &session_dir, last_work) {
                     break 'session end;
@@ -1747,7 +1752,12 @@ fn run_framed_loop(
                     if terminal_chat {
                         auth_unresolved = unresolved_auth_after_turn(auth_unresolved, &result);
                     }
-                    tasks_completed += finish_turn(&emitter, &result, usage_ledger.end_turn());
+                    tasks_completed += finish_turn(
+                        &emitter,
+                        &result,
+                        usage_ledger.end_turn(),
+                        &bundle.secret_redactor,
+                    );
                     if let Some(halt) = &halt_control {
                         halt.report_hard(&mut report_stop);
                     }
@@ -2260,6 +2270,7 @@ fn finish_turn(
     emitter: &StreamEmitter,
     result: &Result<chela_kernel::TurnSummary, chela_kernel::RuntimeError>,
     (usage, cost_usd): crate::TurnSpend,
+    redactor: &chela_context::redactor::SecretRedactor,
 ) -> u32 {
     match result {
         Ok(summary) => emitter.emit_lossy(&Event::TurnEnd {
@@ -2274,7 +2285,7 @@ fn finish_turn(
             emitter.emit_lossy(&Event::Error {
                 code: "turn_error".to_string(),
                 fatal: false,
-                message: error.to_string(),
+                message: redactor.redact_for_display_json(&error.to_string()),
                 class: Some(crate::turn_error_class(error)),
             });
             emitter.emit_lossy(&Event::TurnEnd {
@@ -3403,9 +3414,18 @@ mod tests {
             assert_eq!(event["status"], "rejected");
             assert_eq!(event["reason"], "not_delivered");
         }
-        assert_eq!(finish_turn(&sink.emitter, &skipped, (None, None)), 0);
+        let secrets = empty_secrets();
         assert_eq!(
-            finish_turn(&sink.emitter, &ok(TurnEnd::AssistantStopped), (None, None)),
+            finish_turn(&sink.emitter, &skipped, (None, None), &secrets),
+            0
+        );
+        assert_eq!(
+            finish_turn(
+                &sink.emitter,
+                &ok(TurnEnd::AssistantStopped),
+                (None, None),
+                &secrets
+            ),
             1
         );
     }
@@ -3426,8 +3446,19 @@ mod tests {
         assert_eq!(events[1]["stop_reason"], "error");
     }
 
+    fn empty_secrets() -> chela_context::redactor::SecretRedactor {
+        chela_context::redactor::SecretRedactor::new(&Default::default())
+    }
+
     /// What `finish_turn` writes for a failed turn, one JSON value per line.
     fn framed_turn_failure(error: chela_kernel::RuntimeError) -> Vec<serde_json::Value> {
+        framed_turn_failure_with(error, &empty_secrets())
+    }
+
+    fn framed_turn_failure_with(
+        error: chela_kernel::RuntimeError,
+        redactor: &chela_context::redactor::SecretRedactor,
+    ) -> Vec<serde_json::Value> {
         #[derive(Clone, Default)]
         struct Capture(Arc<Mutex<Vec<u8>>>);
         impl std::io::Write for Capture {
@@ -3441,7 +3472,7 @@ mod tests {
         }
         let sink = Capture::default();
         let emitter = StreamEmitter::new(Box::new(sink.clone()), "t");
-        finish_turn(&emitter, &Err(error), (None, None));
+        finish_turn(&emitter, &Err(error), (None, None), redactor);
         assert!(!emitter.delivery_failed());
         let out = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
         out.lines()
@@ -3478,6 +3509,34 @@ mod tests {
         assert_eq!(events[0]["message"], "401 [REDACTED:api-key]");
     }
 
+    /// The three JSON-escape families on the framed turn error event.
+    #[test]
+    fn a_framed_turn_error_masks_json_escaped_cases() {
+        const SECRET: &str = "QaSyntheticBlueCedar7174";
+        let redactor = chela_context::redactor::SecretRedactor::new(
+            &[("MY_KEY".to_string(), SECRET.to_string())].into(),
+        );
+        let esc: String = SECRET
+            .encode_utf16()
+            .map(|u| format!("\\u{u:04x}"))
+            .collect();
+        for body in [
+            r"sk\u002dant-api03-Zq7vK9mP2xTabcdQQhJ8wRtY5nBc".to_string(),
+            r"sk-ant-api03-Zq7vK9mP2\u200bxTabcdQQhJ8wRtY5nBc".to_string(),
+            esc,
+        ] {
+            let error = chela_kernel::RuntimeError::new(format!(
+                r#"codex returned 400 Bad Request: {{"error":{{"message":"bad {body} here"}}}}"#
+            ));
+            let events = framed_turn_failure_with(error, &redactor);
+            let message = events[0]["message"].as_str().expect("message");
+            for part in ["Zq7vK9mP2xT", "xTabcdQQ", "\\u0051\\u0061"] {
+                assert!(!message.contains(part), "leaked {part}: {message}");
+            }
+            assert!(message.contains("[REDACTED:"), "{message}");
+        }
+    }
+
     /// The post-turn path in framed stdout mode: a `turn_end` that cannot be
     /// delivered (ENOSPC, not EPIPE) ends the session (terminal_condition)
     /// and forces exit 10 (final_exit_code) — never exit 0.
@@ -3500,6 +3559,7 @@ mod tests {
             &emitter,
             &Err(chela_kernel::RuntimeError::new("provider failed")),
             (None, None),
+            &empty_secrets(),
         );
         let signals = quiet_signals();
         assert_eq!(
@@ -3540,6 +3600,7 @@ mod tests {
             &gone,
             &Err(chela_kernel::RuntimeError::new("x")),
             (None, None),
+            &empty_secrets(),
         );
         assert_eq!(
             final_exit_code(&gone, &None, ExitCode::Clean, None),

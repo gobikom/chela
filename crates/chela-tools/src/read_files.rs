@@ -42,6 +42,7 @@ fn floor_char_boundary(s: &str, index: usize) -> usize {
 pub(crate) fn run_read_files(
     input: ReadFilesInput,
     ctx: &ConfinementContext,
+    redactor: Option<&chela_context::redactor::SecretRedactor>,
     background: Option<&crate::subagent::Background>,
 ) -> Result<String, String> {
     if input.files.is_empty() {
@@ -68,13 +69,20 @@ pub(crate) fn run_read_files(
 
         match read_file_fingerprinted_with_ctx(&entry.path, entry.offset, entry.limit, ctx) {
             Ok((output, _witness)) => {
-                let content = &output.file.content;
                 let lines = output.file.num_lines;
                 let remaining = MAX_TOTAL_CHARS.saturating_sub(total_chars);
+                let mut content = output.file.content;
+                let mut marks = Vec::new();
+                // chela#601: this cut comes before the one the caller masks for, so a
+                // registered value across it is masked here, while it is still whole.
+                if let Some(redactor) = redactor.filter(|_| content.len() > remaining) {
+                    (content, marks) = redactor.redact_marked(&content);
+                }
                 let truncated = content.len() > remaining;
                 let content_slice = if truncated {
-                    let end = floor_char_boundary(content, remaining);
-                    &content[..end]
+                    let end = floor_char_boundary(&content, remaining);
+                    let inside = marks.iter().find(|m| m.start < end && end < m.end);
+                    &content[..inside.map_or(end, |m| m.start)]
                 } else {
                     content.as_str()
                 };

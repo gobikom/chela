@@ -2507,6 +2507,13 @@ pub fn replace_spans(text: &str, spans: Vec<Span>) -> String {
     replace_mapped(text, spans).0
 }
 
+/// [`replace_spans`], plus the byte ranges of the markers it emitted in the result.
+#[must_use]
+pub fn replace_spans_marked(text: &str, spans: Vec<Span>) -> (String, Vec<Range<usize>>) {
+    let (out, map) = replace_mapped(text, spans);
+    (out, map.into_iter().map(|(marker, _)| marker).collect())
+}
+
 /// Each marker's output range and the source range it replaced.
 type MarkerMap = Vec<(Range<usize>, Range<usize>)>;
 
