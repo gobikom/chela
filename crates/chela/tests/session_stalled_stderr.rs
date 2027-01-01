@@ -114,6 +114,7 @@ struct Session {
     child: Child,
     sandbox: PathBuf,
     received: Arc<AtomicUsize>,
+    events: std::sync::mpsc::Receiver<Vec<Value>>,
 }
 
 impl Drop for Session {
@@ -164,12 +165,17 @@ fn start_in_flight(tag: &str, make_stderr: impl FnOnce(&Path) -> Stdio) -> Sessi
     // Drain stdout (an unread pipe would stall event delivery) and wait for process_start.
     let stdout = child.stdout.take().expect("stdout");
     let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (done, events) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        let mut events = Vec::new();
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if serde_json::from_str::<Value>(&line).is_ok_and(|v| v["type"] == "process_start") {
+            let event = serde_json::from_str::<Value>(&line).expect("valid event");
+            if event["type"] == "process_start" {
                 let _ = started_tx.send(());
             }
+            events.push(event);
         }
+        let _ = done.send(events);
     });
     started_rx.recv_timeout(SPAWN_BOUND).expect("process_start");
     let frame = json!({"type": "prompt", "id": "p1", "text": "go", "epoch": 0, "n": 1});
@@ -188,6 +194,7 @@ fn start_in_flight(tag: &str, make_stderr: impl FnOnce(&Path) -> Stdio) -> Sessi
         child,
         sandbox,
         received,
+        events,
     }
 }
 
@@ -251,6 +258,35 @@ fn one_sigterm_with_a_stalled_stderr_exits_within_the_bound() {
 #[test]
 fn one_sigint_with_a_stalled_stderr_exits_within_the_bound() {
     stalled_case("int-stalled", libc::SIGINT);
+}
+
+#[test]
+fn double_sigint_with_stalled_stderr_still_writes_one_last_process_end() {
+    let mut stalled = None;
+    let mut session = start_in_flight("double-int", |dir| {
+        let s = StalledStderr::new(dir);
+        let end = s.child_end();
+        stalled = Some(s);
+        end
+    });
+    let mut stalled = stalled.unwrap();
+    stalled.stall();
+    signal(&session.child, libc::SIGINT);
+    std::thread::sleep(Duration::from_millis(250));
+    signal(&session.child, libc::SIGINT);
+    assert_eq!(
+        wait_exit(&mut session.child, EXIT_BOUND).and_then(|s| s.code()),
+        Some(130)
+    );
+    let events = session.events.recv_timeout(EXIT_BOUND).expect("stdout EOF");
+    let ends: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "process_end")
+        .collect();
+    assert_eq!(ends.len(), 1, "{events:?}");
+    assert_eq!(events.last(), ends.first().copied());
+    assert_eq!(ends[0]["reason"], "signal");
+    assert_eq!(ends[0]["exit_code"], 130);
 }
 
 /// Control: with a healthy (drained) stderr the same case still ends the session by itself.

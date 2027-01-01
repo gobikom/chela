@@ -2943,6 +2943,7 @@ fn send_line(app: &mut App, stdin: Option<&mut dyn Write>, line: &str) -> bool {
 }
 
 fn send_input(app: &mut App, stdin: Option<&mut dyn Write>, line: &str, typed: bool) -> bool {
+    let plain = app.wire.is_none().then(|| line.replace('\n', " "));
     let why = match stdin {
         Some(_) if app.closed || app.live.process_ended() => {
             "chela is not running; prompt not sent".to_string()
@@ -3007,7 +3008,7 @@ fn send_input(app: &mut App, stdin: Option<&mut dyn Write>, line: &str, typed: b
                 })
             }
             None => w
-                .write_all(format!("{}\n", line.replace('\n', " ")).as_bytes())
+                .write_all(format!("{}\n", plain.as_deref().expect("plain input")).as_bytes())
                 .and_then(|()| w.flush()),
         } {
             Ok(()) => {
@@ -3017,9 +3018,8 @@ fn send_input(app: &mut App, stdin: Option<&mut dyn Write>, line: &str, typed: b
                 {
                     app.live.batches.push(events::ASKED.into());
                 }
-                if app.wire.is_none() {
-                    // Without `--unattended` chela reads the line as a prompt.
-                    if let Some(approves) = proposals_command(line).filter(|_| app.unattended) {
+                if let Some(plain) = plain.as_deref() {
+                    if let Some(approves) = proposals_command(plain).filter(|_| app.unattended) {
                         app.live.proposals.push_back((String::new(), approves));
                         if approves {
                             app.live.busy = true;
@@ -17004,6 +17004,27 @@ mod wire_tests {
         feed(&mut app, reply());
         assert!(app.live.busy, "the list was answered, not the approval");
         feed(&mut app, reply());
+        assert!(!app.live.busy);
+    }
+
+    #[test]
+    fn multiline_plain_proposals_reply_does_not_end_the_next_approval() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = wired();
+        app.wire = None;
+        app.unattended = true;
+        out.clear();
+        assert!(send_line(&mut app, Some(&mut out), "/proposals\nlist"));
+        assert!(send_line(&mut app, Some(&mut out), "/proposals approve 7"));
+        assert_eq!(out, b"/proposals list\n/proposals approve 7\n");
+        let reply = json!({"type": "command_reply", "command": "proposals", "code": "ok",
+            "lines": ["[proposals] one line"]});
+        feed(&mut app, reply.clone());
+        assert!(
+            app.live.busy,
+            "the reply belongs to the list, not the approval"
+        );
+        feed(&mut app, reply);
         assert!(!app.live.busy);
     }
 

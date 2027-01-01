@@ -531,7 +531,7 @@ impl HaltLatch {
         read
     }
 
-    /// Only the polls cancel turns; these readers can report without taking the turn token.
+    /// Reporting is independent of cancellation and happens only once per hold.
     fn report_hard(&self, report: &mut dyn FnMut(&Event)) {
         let mut hold = self.lock();
         if !hold.hard() || hold.reported {
@@ -547,18 +547,12 @@ impl HaltLatch {
         report(&event);
     }
 
-    /// Both polls cancel at most one running turn per hold, before writing diagnostics.
-    fn poll(
-        &self,
-        turn_running: &AtomicBool,
-        token: &CancellationToken,
-        seen: &mut StopSeen,
-    ) -> (Stop, Stop) {
+    /// Both polls cancel a running turn whenever hard STOP holds, before diagnostics.
+    fn poll(&self, turn_running: &AtomicBool, token: &CancellationToken) -> (Stop, Stop) {
         let mut hold = self.lock();
         let read = self.observe(&mut hold);
         let hard = hold.hard();
-        if hard && turn_running.load(Ordering::SeqCst) && seen.cancelled != hold.number {
-            seen.cancelled = hold.number;
+        if hard && turn_running.load(Ordering::SeqCst) {
             token.cancel();
         }
         drop(hold);
@@ -632,6 +626,19 @@ impl HaltControl {
     }
 
     #[cfg(unix)]
+    pub(crate) fn is_latched(&self) -> bool {
+        self.halt.hard()
+    }
+
+    /// Read the hold at turn entry so a short turn cannot finish between polls.
+    #[cfg(unix)]
+    pub(crate) fn cancel_if_held(control: Option<&Self>, token: &CancellationToken) {
+        if control.is_some_and(Self::held) {
+            token.cancel();
+        }
+    }
+
+    #[cfg(unix)]
     pub(crate) fn report_hard_after_recv(&self, report: &mut dyn FnMut(&Event)) {
         self.halt.read();
         self.report_hard(report);
@@ -689,8 +696,6 @@ impl Setup {
 /// What the wake thread last saw of the STOP files.
 struct StopSeen {
     level: Stop,
-    /// Last hold that cancelled a running turn; zero means none.
-    cancelled: u64,
     /// What the guarded tick last logged about a panic (#166 round 2).
     panics: PanicLog,
 }
@@ -714,7 +719,7 @@ struct PanicLog {
 /// to `Background::set_halted` on every poll, whatever the REPL is doing, so
 /// background children stop and no new call is accepted while `hard` holds.
 /// Idle, each change of STOP level is one nudge (the REPL reports it).
-/// Mid-turn, `hard` also cancels the session token, once per Hard period.
+/// Mid-turn, `hard` cancels the session token for as long as the hold lasts.
 fn wake_tick(
     proactive: &Proactive,
     turn_running: &AtomicBool,
@@ -723,7 +728,7 @@ fn wake_tick(
     seen: &mut StopSeen,
     now: Instant,
 ) -> Result<(), ()> {
-    let (stop, level) = proactive.halt.poll(turn_running, token, seen);
+    let (stop, level) = proactive.halt.poll(turn_running, token);
     // B2: a completion mid-turn goes through the existing notices path.
     if turn_running.load(Ordering::SeqCst) {
         return Ok(());
@@ -845,7 +850,6 @@ pub(crate) fn spawn_wake_thread(
         .spawn(move || {
             let mut seen = StopSeen {
                 level: Stop::None,
-                cancelled: 0,
                 panics: PanicLog::default(),
             };
             loop {
@@ -1157,14 +1161,9 @@ pub(crate) fn spawn_halt_thread(
     std::thread::Builder::new()
         .name("chela-halt".to_string())
         .spawn(move || {
-            let mut seen = StopSeen {
-                level: Stop::None,
-                cancelled: 0,
-                panics: PanicLog::default(),
-            };
             let mut nudged = None;
             loop {
-                halt_tick(&unarmed, &turn_running, &token, &mut seen);
+                halt_tick(&unarmed, &turn_running, &token);
                 if let Some(number) = unarmed.halt.pending_report() {
                     if nudged != Some(number) {
                         nudged = Some(number);
@@ -1180,13 +1179,8 @@ pub(crate) fn spawn_halt_thread(
         .map_err(|error| format!("spawn halt thread: {error}"))
 }
 
-fn halt_tick(
-    unarmed: &Unarmed,
-    turn_running: &AtomicBool,
-    token: &CancellationToken,
-    seen: &mut StopSeen,
-) {
-    unarmed.halt.poll(turn_running, token, seen);
+fn halt_tick(unarmed: &Unarmed, turn_running: &AtomicBool, token: &CancellationToken) {
+    unarmed.halt.poll(turn_running, token);
 }
 
 #[cfg(unix)]
@@ -1984,7 +1978,6 @@ mod tests {
     fn idle_seen() -> StopSeen {
         StopSeen {
             level: Stop::None,
-            cancelled: 0,
             panics: PanicLog::default(),
         }
     }
@@ -3010,10 +3003,10 @@ mod tests {
         assert!(!token.is_cancelled(), "no running turn to cancel");
     }
 
-    /// T8 (B8): mid-turn a `hard` STOP cancels the token at once, once per
-    /// Hard period, and sends no nudge (B2).
+    /// T8 (B8): mid-turn a `hard` STOP cancels the token at once
+    /// and sends no nudge (B2).
     #[test]
-    fn hard_stop_mid_turn_cancels_once() {
+    fn hard_stop_mid_turn_cancels_without_nudging() {
         let home = tempfile::tempdir().expect("tmp");
         let p = proactive(home.path(), None);
         let (tx, rx) = mpsc::channel();
@@ -3024,10 +3017,8 @@ mod tests {
         let stop = write_stop(home.path(), "STOP", "hard");
         wake_tick(&p, &running, &tx, &token, &mut seen, now).expect("tick");
         assert!(token.is_cancelled(), "hard cancels the running turn");
-        token.reset();
-        wake_tick(&p, &running, &tx, &token, &mut seen, now).expect("tick");
-        assert!(!token.is_cancelled(), "once per Hard period");
         assert!(rx.try_recv().is_err(), "no nudge mid-turn");
+        token.reset();
         std::fs::remove_file(stop).expect("rm");
         // chela#1041: only `/proactive resume` ends the Hard period.
         assert_eq!(
@@ -3067,8 +3058,8 @@ mod tests {
         );
     }
 
-    /// T-H3 + T-H4 (B3, B4): mid-turn `hard` halts and cancels the turn once;
-    /// a token reset (a new turn) does not lift the halt.
+    /// T-H3 + T-H4 (B3, B4): a token reset for a new turn does not lift
+    /// the hard STOP or prevent it from cancelling that turn.
     #[test]
     fn hard_stop_mid_turn_halts_and_survives_a_token_reset() {
         let home = tempfile::tempdir().expect("tmp");
@@ -3084,8 +3075,8 @@ mod tests {
         token.reset();
         wake_tick(&p, &running, &tx, &token, &mut seen, now).expect("tick");
         assert!(
-            !token.is_cancelled(),
-            "the turn is cancelled once per period"
+            token.is_cancelled(),
+            "a new turn is cancelled while hard STOP holds"
         );
         assert!(bg.halted(), "T-H4: halted after the reset");
         // T-H4: something else clears the halt; the next poll restores it.
@@ -3661,13 +3652,11 @@ mod tests {
         };
         let token = CancellationToken::new();
         let running = AtomicBool::new(true);
-        let mut seen = idle_seen();
-        halt_tick(&unarmed, &running, &token, &mut seen);
+        halt_tick(&unarmed, &running, &token);
         assert!(!bg.halted() && !token.is_cancelled());
         write_stop(home.path(), "STOP-a", "hard");
-        halt_tick(&unarmed, &running, &token, &mut seen);
+        halt_tick(&unarmed, &running, &token);
         assert!(bg.halted() && token.is_cancelled());
-        assert_ne!(seen.cancelled, 0);
     }
 
     /// A hard STOP added to a startup-soft session survives file removal.
@@ -3693,17 +3682,16 @@ mod tests {
         assert!(control.held());
         std::fs::remove_file(&path).expect("rm");
         let (token, running) = (CancellationToken::new(), AtomicBool::new(false));
-        let mut seen = idle_seen();
         for _ in 0..3 {
-            halt_tick(&unarmed, &running, &token, &mut seen);
+            halt_tick(&unarmed, &running, &token);
             assert!(bg.halted(), "removal never lifts a hard STOP");
         }
         assert_eq!(
             control.resume(),
             "[proactive] hard STOP released by /proactive resume"
         );
-        halt_tick(&unarmed, &running, &token, &mut seen);
-        assert!(!bg.halted() && seen.cancelled == 0);
+        halt_tick(&unarmed, &running, &token);
+        assert!(!bg.halted() && !token.is_cancelled());
         assert!(!hub.armed());
     }
 

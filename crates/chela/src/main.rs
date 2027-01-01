@@ -3612,10 +3612,22 @@ impl UsageLedger {
     }
 
     fn process(&self) -> TurnSpend {
-        let state = self.state();
+        self.state().process_spend()
+    }
+
+    #[cfg(unix)]
+    fn try_process(&self) -> TurnSpend {
+        self.0
+            .try_lock()
+            .map_or((None, None), |state| state.process_spend())
+    }
+}
+
+impl LedgerState {
+    fn process_spend(&self) -> TurnSpend {
         (
-            state.process.nonempty(),
-            state.process.known_cost(state.process_cost),
+            self.process.nonempty(),
+            self.process.known_cost(self.process_cost),
         )
     }
 }
@@ -10910,8 +10922,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 // TurnGuard mirror a turn's so STOP/Ctrl-C cancels the
                 // summariser (B6) instead of printing the idle hint; the
                 // guard drops before the prompt returns.
-                interrupt_token.reset();
-                let turn_guard = interactive_signals::TurnGuard::begin(&turn_running);
+                let turn_guard =
+                    interactive_signals::TurnGuard::begin(&turn_running, &interrupt_token);
+                proactive::HaltControl::cancel_if_held(halt_control.as_ref(), &interrupt_token);
                 // chela#876 PR-A: no kernel echo while the summariser runs —
                 // typed lines surface as `chela: queued` acks instead.
                 let busy_echo = plain_input::BusyEcho::begin();
@@ -10984,8 +10997,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         if let (Some(u), Some(arg)) = (&unattended, proposals::proposals_arg(trimmed)) {
             // As `/compact`: an earlier stop does not end the approved action, a new one does,
             // and a dead signal thread ends the chat before a proposal is used up.
-            interrupt_token.reset();
-            let turn_guard = interactive_signals::TurnGuard::begin(&turn_running);
+            let turn_guard = interactive_signals::TurnGuard::begin(&turn_running, &interrupt_token);
             let busy_echo = plain_input::BusyEcho::begin();
             if signal_thread.is_dead() {
                 drop(busy_echo);
@@ -11056,8 +11068,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // chela#827 PR-A (AC-A1): re-arm the token before every turn, mirroring
         // session mode's begin_turn; mark the turn running so a SIGINT cancels
         // it instead of just hinting (interactive_signals::plain_signal_loop).
-        interrupt_token.reset();
-        let turn_guard = interactive_signals::TurnGuard::begin(&turn_running);
+        let turn_guard = interactive_signals::TurnGuard::begin(&turn_running, &interrupt_token);
+        proactive::HaltControl::cancel_if_held(halt_control.as_ref(), &interrupt_token);
         // chela#876 PR-A: no kernel echo while the turn runs — typed or
         // pasted lines surface as `chela: queued` acks instead of raw bytes
         // interleaved with the turn's output.
@@ -11070,8 +11082,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // chela#836: known race, shared with Ctrl-C and deliberately not
         // "fixed" — any STOP read by the reader thread before
         // `TurnGuard::begin` above sees `turn_running == false` and prints
-        // the idle hint instead of cancelling. The window is not just the
-        // gap between `reset()` above and `begin`: it covers every moment
+        // the idle hint instead of cancelling. The window covers every moment
         // the preceding line is still queued in the channel or being
         // dispatched (classify_line, /status, /skills). That is exactly
         // today's Ctrl-C behaviour (the plan documents it; do not close the
@@ -11079,7 +11090,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // chela#827 PR-A review (round 4, security-reviewer): a death during
         // the blocking stdin read, or any point up to here (classify_line,
         // /status, /skills), would otherwise have its PlainSignalGuard::drop
-        // cancel wiped out by the reset() above, with no live collector left
+        // cancel wiped out by the reset in `begin` above, with no live collector left
         // to catch the next one. Re-check right after re-arming instead of
         // before it — this is the single point every LineAction::Send
         // reaches before a turn runs; every other LineAction continues back
@@ -11351,6 +11362,13 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     note_above_block(text_renderer.as_deref(), &line);
                 }
                 if let Some(ref renderer) = text_renderer {
+                    if summary.ended == TurnEnd::Interrupted
+                        && halt_control
+                            .as_ref()
+                            .is_some_and(proactive::HaltControl::is_latched)
+                    {
+                        note_above_block(Some(renderer), proposals::HARD_STOP_REFUSAL);
+                    }
                     lock_renderer(renderer).render_turn_end(
                         stop_reason,
                         cost,

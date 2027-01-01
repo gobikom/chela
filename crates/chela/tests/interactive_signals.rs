@@ -1125,6 +1125,30 @@ fn framed_hook_first_terminal_ctrl_c_allows_process_end() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
+fn framed_double_ctrl_c_writes_one_last_process_end() {
+    let mut hook = FramedHook::start("framed-double-int", true, "trap '' INT");
+    hook.prompt();
+    send_signal(hook.session.pid(), libc::SIGINT);
+    std::thread::sleep(Duration::from_millis(250));
+    if hook.session.is_alive() {
+        send_signal(hook.session.pid(), libc::SIGINT);
+    }
+    let status = hook.session.wait_exit(EXIT_BOUND).and_then(|s| s.code());
+    while hook.session.events.recv_timeout(EXIT_BOUND).is_ok() {}
+    let events = hook.session.log.lock().unwrap();
+    let ends: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "process_end")
+        .collect();
+    assert_eq!(ends.len(), 1, "{events:?}");
+    assert_eq!(events.last(), ends.first().copied());
+    assert_eq!(ends[0]["reason"], "signal");
+    assert_eq!(ends[0]["exit_code"], 130);
+    assert_eq!(status, Some(130));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
 fn framed_hook_ignoring_int_is_killed_before_its_timeout() {
     let mut hook = FramedHook::start("hook-ignore-int", false, "trap '' INT");
     hook.prompt();
