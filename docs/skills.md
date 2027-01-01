@@ -47,35 +47,22 @@ the same name in this folder is `exists`; a built-in name is `reserved`. There i
 Create does not change the global switch for a starter. `--json` prints exactly one line with
 `name`, `location` (`"cwd"`), and `enabled` (true or false).
 
-### Draft from the last task
+### Tools of the last task
 
-`chela skills create NAME --from-last-task [--json]` uses the newest stored session of this exact
-folder that has a prompt typed by a person. Messages delivered by other agents (pings, replies, mail)
-and wake-ups do not count. If there is none, it exits 1 with `no_task` and writes
-nothing. The draft includes only that session's first typed prompt and the tool names and counts.
-“First” means earliest still stored; after compaction this can be a later prompt. Headless runs and
-helper runs in this folder count too if they saved a session, so read the draft before using it.
-It does not include answers, later prompts, tool inputs or outputs, paths from tool calls, or the
-session ID. Chela masks secrets and cleans control and invisible characters as in a session preview,
-then cuts the prompt to 2,000 characters, with `…` to mark a cut, without splitting a mask marker.
-If Chela cannot load all configured secret sources, or a dotenv line in one is not a plain
-`NAME=value` (a comment behind the value, an open quote or an escape is not plain), it exits 3 with
-`secrets_unavailable`, writes no draft, and leaves the switch unchanged. The earlier request is
-quoted in a code fence, not offered as instructions. Rewrite it into steps.
+`chela skills create NAME --from-last-task [--json]` writes the same starter and adds a list of the
+tools, each with the number of calls, from the newest stored session of this exact folder that used a
+tool. It looks at the newest 50 sessions of the folder; headless and helper runs count too if they
+saved a session. If none of them used a tool it exits 1 with `no_task` and writes nothing. Calls that
+compaction removed from the stored session are not counted.
 
-The draft starts disabled. Chela switches the name off before putting the file in place. If the
-config change fails there is no file. If writing the file fails, Chela rolls back a new disabled
-entry but leaves an existing one alone. If Chela stops between switching off the name and putting
-the file in place, the name can stay off; `chela skills enable NAME` turns it on. A Chela session
-starting at the same moment can still list the draft until it restarts. The switch is global: a skill
-with the same name in another folder is switched off too. Read and edit the new file, check the earlier
-request for anything you should not commit, then run `chela skills enable NAME`. JSON adds
-`"from_last_task":true` and sets `"enabled":false`.
+Only tool names and counts are copied: no prompt, answer, tool input or output, path or session ID.
+Write what the task was in your own words. A tool name is shown only if it is 1 to 64 letters, digits,
+`_` or `-`, and it is masked like other session text. JSON adds `"from_last_task":true`.
 
 | Exit | Codes |
 | --- | --- |
-| 1 | `not_found` (disable of a name not found here; enable of a name neither found nor listed; an import source that does not exist), `not_toggleable`, `too_many` (the list already holds 256 names), `no_task` (no local typed task to draft from), `exists`, `reserved`, `invalid_skill`, `symlink` (import or create), `too_large`, `hardlink` (import). |
+| 1 | `not_found` (disable of a name not found here; enable of a name neither found nor listed; an import source that does not exist), `not_toggleable`, `too_many` (the list already holds 256 names), `no_task` (no stored session of this folder used a tool), `exists`, `reserved`, `invalid_skill`, `symlink` (import or create), `too_large`, `hardlink` (import). |
 | 2 | `usage`, `invalid_name`. |
-| 3 | `invalid_config`, `config_locked`, `config_changed`, `io_error`, `home_unresolved`, `cwd_unresolved`, `secrets_unavailable`. |
+| 3 | `invalid_config`, `config_locked`, `config_changed`, `io_error`, `home_unresolved`, `cwd_unresolved`. |
 
 A refused `enable` takes no lock and creates nothing (no `CHELA_HOME`, no lock file).

@@ -6,7 +6,6 @@ use std::process::Command;
 
 use chela_context::store::SessionStore;
 use chela_context::{ContentBlock, ConversationMessage as Msg, Session, Spend};
-use chela_kernel::{SkillRegistry, ToolExecutor as _};
 use serde_json::{json, Value};
 
 const SECRET: &str = "fictionalZuluValueForDraftOnly123";
@@ -83,41 +82,41 @@ impl Fixture {
         self.draft(
             name,
             0,
-            json!({"name": name, "location": "cwd", "enabled": false, "from_last_task": true}),
+            json!({"name": name, "location": "cwd", "enabled": true, "from_last_task": true}),
         );
         fs::read_to_string(self.cwd.join(".claude/skills").join(name).join("SKILL.md")).unwrap()
     }
+}
 
-    fn config(&self) -> Value {
-        serde_json::from_slice(&fs::read(self.home.join("config.json")).unwrap()).unwrap()
+fn tool(name: &str) -> ContentBlock {
+    ContentBlock::ToolUse {
+        id: "a".into(),
+        name: name.into(),
+        input: json!({"path": "/tmp/TOOL-ARGUMENT"}).to_string(),
     }
 }
 
+const TOOLS: &str = "\n## Tools the last task used\n\n";
+
 #[test]
-fn draft_uses_the_newest_local_typed_task_and_only_its_first_prompt_and_tool_counts() {
+fn draft_is_the_starter_plus_tool_counts_of_the_newest_local_task_and_no_text() {
     let f = Fixture::new();
-    let tool = |id: &str, name: &str| ContentBlock::ToolUse {
-        id: id.into(),
-        name: name.into(),
-        input: json!({"path": "/tmp/TOOL-ARGUMENT"}).to_string(),
-    };
-    f.seed(&f.cwd, vec![Msg::user_text("OLDER-LOCAL-PROMPT")]);
+    f.seed(&f.cwd, vec![Msg::assistant(vec![tool("glob_search")])]);
     let mut bridge = Msg::assistant(vec![ContentBlock::Text {
         text: "ASSISTANT-ANSWER".into(),
     }]);
     Msg::push_bridge_tool(&mut bridge.bridge_tools, "write_file");
-    let id = f.seed(
+    f.seed(
         &f.cwd,
         vec![
             Msg::injected_text("INJECTED-NOTE"),
-            Msg::user_text("[continuation]"),
-            Msg::user_text(format!(
-                "Earlier\nrequest \u{1b}[31mplain\u{200b} with ``````` and {SECRET}"
-            )),
+            Msg::user_text(format!("FIRST-PROMPT {SECRET}")),
             Msg::assistant(vec![
-                tool("a", "read_file"),
-                tool("b", "read_file"),
-                tool("c", "bash"),
+                tool("read_file"),
+                tool("read_file"),
+                tool("bash"),
+                tool("a name\nwith text"),
+                tool(SECRET),
             ]),
             Msg::tool_result("a", "read_file", "PRIVATE-TOOL-OUTPUT", false),
             Msg::user_text("LATER-PROMPT"),
@@ -126,252 +125,53 @@ fn draft_uses_the_newest_local_typed_task_and_only_its_first_prompt_and_tool_cou
     );
     let other = f.cwd.join("other");
     fs::create_dir(&other).unwrap();
-    f.seed(&other, vec![Msg::user_text("OTHER-FOLDER-PROMPT")]);
-    f.seed(&f.cwd, vec![Msg::user_text("[continuation]")]);
+    f.seed(&other, vec![Msg::assistant(vec![tool("web_fetch")])]);
+    f.seed(&f.cwd, vec![Msg::user_text("no tool was used here")]);
+
+    f.run(&["create", "plain"], 0);
+    let starter = fs::read_to_string(f.cwd.join(".claude/skills/plain/SKILL.md")).unwrap();
     let text = f.create("recap");
-    assert!(text.starts_with("---\nname: \"recap\"\ndescription: Replace"));
-    assert!(
-        text.contains("earlier request") && text.contains("rewrite"),
-        "{text}"
-    );
-    assert!(
-        text.contains("\n````````\nEarlier request [31mplain with ``````` and [REDACTED:"),
-        "{text}"
-    );
-    let fenced: Vec<_> = text
-        .lines()
-        .skip_while(|line| *line != "````````")
-        .take(3)
-        .collect();
-    assert_eq!(fenced.len(), 3, "{text}");
-    assert_eq!(fenced[2], fenced[0], "{text}");
-    for row in ["- read_file: 2", "- bash: 1", "- write_file: 1"] {
-        assert!(text.lines().any(|line| line == row), "{text}");
-    }
-    for forbidden in [
-        SECRET,
-        "\u{1b}",
-        "\u{200b}",
-        "OLDER-LOCAL-PROMPT",
-        "INJECTED-NOTE",
-        "[continuation]",
-        "/tmp/TOOL-ARGUMENT",
-        "PRIVATE-TOOL-OUTPUT",
-        "ASSISTANT-ANSWER",
-        "LATER-PROMPT",
-        "OTHER-FOLDER-PROMPT",
-        &id,
-    ] {
-        assert!(
-            !text.contains(forbidden),
-            "unexpected {forbidden:?} in {text}"
-        );
-    }
+    let (head, tools) = text.split_once(TOOLS).unwrap();
+    assert_eq!(head, starter.replace("\"plain\"", "\"recap\""));
+    let mut rows: Vec<_> = tools.lines().collect();
+    rows.retain(|row| !row.starts_with("- [REDACTED"));
+    assert_eq!(rows, ["- bash: 1", "- read_file: 2", "- write_file: 1"]);
+    assert_eq!(tools.lines().count(), 4, "{tools}");
+    assert!(!text.contains(SECRET), "{text}");
+
     let (stdout, _) = f.run(&["create", "another", "--from-last-task"], 0);
-    for phrase in [
-        ".claude/skills/another/SKILL.md",
-        "edit",
-        "chela skills enable another",
-        "earlier request",
-        "before committing",
-    ] {
-        assert!(stdout.contains(phrase), "{stdout}");
-    }
+    assert_eq!(stdout, "created another\n");
 }
 
-fn assert_draft_skips_non_typed_prompt(non_typed: Msg) {
+#[test]
+fn draft_keeps_the_switch_as_it_is() {
     let f = Fixture::new();
-    f.seed(&f.cwd, vec![Msg::user_text("Older typed prompt")]);
-    f.seed(
-        &f.cwd,
-        vec![
-            non_typed.clone(),
-            Msg::user_text("Typed after the non-typed row"),
-        ],
-    );
-    let same_session = f.create("same-session");
-    f.seed(&f.cwd, vec![non_typed]);
-    let older_session = f.create("older-session");
-    for text in [&same_session, &older_session] {
-        assert!(text.contains("Typed after the non-typed row"), "{text}");
-    }
-}
-
-#[test]
-fn draft_skips_injected_steers() {
-    use chela_kernel::steering::STEERING_PREFIX;
-    assert_draft_skips_non_typed_prompt(Msg::injected_text(format!(
-        "{STEERING_PREFIX}\nSteer, not a task prompt"
-    )));
-}
-
-#[test]
-fn draft_skips_wake_prompts() {
-    use chela_kernel::wake::{render, WakeEvent, WakeSource};
-    assert_draft_skips_non_typed_prompt(Msg::user_text(render(&WakeEvent {
-        sources: vec![WakeSource::Mail],
-        dropped: 0,
-    })));
-}
-
-#[test]
-fn draft_skips_messages_from_other_agents() {
-    for head in [
-        "[Ping from peer | tmux:peer | reply:/made-up/mail]",
-        " [Reply from peer | re: a question]",
-        "[chela mail #1 from peer nonce=0]\n",
-    ] {
-        assert_draft_skips_non_typed_prompt(Msg::user_text(format!("{head} not typed here")));
-    }
-}
-
-#[test]
-fn draft_refuses_an_incomplete_secret_list_without_writing() {
-    for second in [
-        None,
-        Some("SECOND_NAME a-made-up-value\n"),
-        Some("SECOND_NAME=a-made-up-value # note\n"),
-    ] {
-        assert_draft_refuses_incomplete_secrets(second);
-    }
-}
-
-/// `second` is the text of the second source; `None` leaves that file out.
-fn assert_draft_refuses_incomplete_secrets(second: Option<&str>) {
-    let f = Fixture::new();
-    let secret = "fictionalRegisteredValueForDraftOnly456";
-    let good_source = f.home.join("good.env");
-    fs::write(&good_source, format!("DRAFT_TEST_SECRET={secret}\n")).unwrap();
-    if let Some(text) = second {
-        fs::write(f.home.join("second.env"), text).unwrap();
-    }
-    let secrets_dir = f.home.join("xdg/chela");
-    fs::create_dir_all(&secrets_dir).unwrap();
-    fs::write(
-        secrets_dir.join("secrets.json"),
-        json!({"sources": [{"path": good_source}, {"path": f.home.join("second.env")}]})
-            .to_string(),
-    )
-    .unwrap();
-    f.seed(&f.cwd, vec![Msg::user_text(format!("Look at {secret}"))]);
+    f.seed(&f.cwd, vec![Msg::assistant(vec![tool("bash")])]);
     let config = f.home.join("config.json");
-    let start = b"{\"disabled_skills\":[\"already-off\"],\"keep\":1}\n";
-    fs::write(&config, start).unwrap();
-    let (stdout, stderr) = f.run(&["create", "recap", "--from-last-task", "--json"], 3);
-    assert!(!stdout.contains(secret) && !stderr.contains(secret));
-    assert_eq!(stdout.lines().count(), 1);
-    assert_eq!(
-        serde_json::from_str::<Value>(&stdout).unwrap(),
-        json!({"ok": false, "error": "secrets_unavailable"})
+    let before = json!({"disabled_skills": ["recap"]}).to_string();
+    fs::write(&config, &before).unwrap();
+    f.draft(
+        "recap",
+        0,
+        json!({"name": "recap", "location": "cwd", "enabled": false, "from_last_task": true}),
     );
-    assert_eq!(stderr, "chela skills: secrets_unavailable\n");
-    assert_eq!(fs::read(config).unwrap(), start);
-    assert!(!f.cwd.join(".claude").exists());
-    assert!(!f.home.join(".config.json.lock").exists());
+    assert_eq!(fs::read_to_string(&config).unwrap(), before);
 }
 
 #[test]
-fn draft_searches_past_the_session_list_display_cap() {
-    let f = Fixture::new();
-    f.seed(&f.cwd, vec![Msg::user_text("Use this older typed prompt")]);
-    let db = rusqlite::Connection::open(f.home.join("sessions.db")).unwrap();
-    db.execute(
-        "WITH RECURSIVE series(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM series WHERE n<51)
-         INSERT INTO sessions (id, created_at, updated_at, model, cwd)
-         SELECT 'empty-' || n, '2099-01-01', '2099-01-01', 'mock', ?1 FROM series",
-        [f.cwd.to_str().unwrap()],
-    )
-    .unwrap();
-    assert!(f.create("recap").contains("Use this older typed prompt"));
-}
-
-#[test]
-fn draft_masks_before_cutting_at_2000_characters_and_keeps_markers_whole() {
-    let f = Fixture::new();
-    let lead = format!("{} ", "é".repeat(1994));
-    f.seed(
-        &f.cwd,
-        vec![Msg::user_text(format!("{lead}{SECRET} after cut"))],
-    );
-    let text = f.create("recap");
-    assert!(text.contains(&format!("\n```\n{lead}…\n```\n")), "{text}");
-    for forbidden in ["fict", "[REDACTED", "after cut"] {
-        assert!(!text.contains(forbidden));
-    }
-}
-
-#[test]
-fn draft_without_a_local_typed_task_writes_nothing() {
+fn draft_without_a_local_task_that_used_tools_writes_nothing() {
     let f = Fixture::new();
     let no_task = || {
         f.draft("recap", 1, json!({"ok": false, "error": "no_task"}));
         assert!(!f.cwd.join(".claude").exists());
         assert!(!f.home.join("config.json").exists());
-        assert!(!f.home.join(".config.json.lock").exists());
     };
     no_task();
     assert!(!f.home.join("sessions.db").exists());
     let other = f.cwd.join("other");
     fs::create_dir(&other).unwrap();
-    f.seed(&other, vec![Msg::user_text("a prompt elsewhere")]);
+    f.seed(&other, vec![Msg::assistant(vec![tool("bash")])]);
     no_task();
-    f.seed(&f.cwd, vec![Msg::user_text("[continuation]")]);
+    f.seed(&f.cwd, vec![Msg::user_text("only text")]);
     no_task();
-}
-
-#[test]
-fn draft_is_refused_by_the_skill_tool_until_enabled() {
-    let f = Fixture::new();
-    f.seed(&f.cwd, vec![Msg::user_text("Inspect the draft fixture")]);
-    f.create("recap");
-    let call = || {
-        let disabled =
-            serde_json::from_value(f.config()["disabled_skills"].clone()).unwrap_or_default();
-        let registry = SkillRegistry::discover(&f.cwd).without(&disabled);
-        chela_tools::ChelaToolExecutor::new()
-            .with_skill_registry(registry)
-            .execute_call("call", "skill", r#"{"skill":"recap"}"#)
-    };
-    let Err(error) = call() else {
-        panic!("the skill tool served the draft");
-    };
-    assert!(
-        error.to_string().contains("skill disabled: recap"),
-        "{error}"
-    );
-    f.run(&["enable", "recap"], 0);
-    assert!(call().is_ok());
-}
-
-#[test]
-fn draft_config_write_failure_does_not_publish_the_file() {
-    let f = Fixture::new();
-    f.seed(&f.cwd, vec![Msg::user_text("a prompt")]);
-    fs::create_dir(f.home.join(".config.json.lock")).unwrap();
-    f.draft("recap", 3, json!({"ok": false, "error": "io_error"}));
-    assert!(!f.cwd.join(".claude").exists());
-    assert!(!f.home.join("config.json").exists());
-}
-
-#[test]
-fn draft_file_failure_rolls_back_only_a_new_disabled_name() {
-    use std::os::unix::fs::PermissionsExt;
-    let f = Fixture::new();
-    f.seed(&f.cwd, vec![Msg::user_text("a prompt")]);
-    let skills = f.cwd.join(".claude/skills");
-    fs::create_dir_all(&skills).unwrap();
-    // exec-ok: directory mode only; test a real staging failure as a non-root user.
-    fs::set_permissions(&skills, fs::Permissions::from_mode(0o555)).unwrap();
-    if fs::File::create(skills.join("probe")).is_ok() {
-        return; // A privileged process can write anyway; the unit test covers injected failure.
-    }
-    let start = json!({"disabled_skills": ["already-off"], "keep": 1});
-    fs::write(f.home.join("config.json"), start.to_string()).unwrap();
-    for name in ["new", "already-off"] {
-        f.draft(name, 3, json!({"ok": false, "error": "io_error"}));
-        assert_eq!(f.config(), start);
-        assert_eq!(fs::read_dir(&skills).unwrap().count(), 0);
-    }
-    // exec-ok: restore the directory for TempDir cleanup.
-    fs::set_permissions(&skills, fs::Permissions::from_mode(0o755)).unwrap();
 }

@@ -162,26 +162,21 @@ fn create(name: &str, from_last_task: bool, as_json: bool) -> Result<(), Failure
     let home = default_home().map_err(|_| (3, "home_unresolved"))?;
     let cwd = std::env::current_dir().map_err(|_| (3, "cwd_unresolved"))?;
     let target = import::Target::check(&cwd, name, false)?;
-    let enabled = if from_last_task {
-        draft::write(&home, &cwd, name, target)?;
-        false
-    } else {
-        let enabled = !read_config(&home)
-            .map_err(classify)?
-            .disabled_skills()
-            .contains(name);
-        let text = starter(name);
-        target.write(|dir| import::write_file(&dir.join("SKILL.md"), text.as_bytes()))?;
-        enabled
-    };
+    let enabled = !read_config(&home)
+        .map_err(classify)?
+        .disabled_skills()
+        .contains(name);
+    let mut text = starter(name);
+    if from_last_task {
+        text.push_str(&draft::tools_used(&cwd)?);
+    }
+    target.write(|dir| import::write_file(&dir.join("SKILL.md"), text.as_bytes()))?;
     if as_json {
         let mut result = json!({"name": name, "location": "cwd", "enabled": enabled});
         if from_last_task {
             result["from_last_task"] = json!(true);
         }
         println!("{result}");
-    } else if from_last_task {
-        println!("Created a disabled draft. Read and edit .claude/skills/{name}/SKILL.md, then run `chela skills enable {name}`.\nIt contains text from the earlier request; check it before committing.");
     } else {
         println!("created {name}");
         if !enabled {
@@ -244,13 +239,33 @@ fn toggle(name: &str, enable: bool, as_json: bool) -> Result<(), Failure> {
         ));
     }
     let changed = edit_config(&home, |object| {
-        let changed = set_disabled(object, name, !enable)?;
-        if enable && !changed {
-            return match (builtin, found) {
-                (true, _) => Err((1, "not_toggleable".into())),
-                (_, true) => Ok(false),
-                _ => Err((1, String::new())),
-            };
+        let mut names: BTreeSet<String> = match object.get("disabled_skills") {
+            None | Some(Value::Null) => BTreeSet::new(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|item| item.as_str().map(str::to_owned))
+                .collect::<Option<_>>()
+                .ok_or_else(|| (2, String::new()))?,
+            Some(_) => return Err((2, String::new())),
+        };
+        let changed = if enable {
+            if !names.remove(name) {
+                return match (builtin, found) {
+                    (true, _) => Err((1, "not_toggleable".into())),
+                    (_, true) => Ok(false),
+                    _ => Err((1, String::new())),
+                };
+            }
+            true
+        } else if names.len() >= 256 && !names.contains(name) {
+            return Err((1, "too_many".into()));
+        } else {
+            names.insert(name.to_owned())
+        };
+        if changed && names.is_empty() {
+            object.remove("disabled_skills");
+        } else if changed {
+            object.insert("disabled_skills".into(), json!(names));
         }
         Ok(changed)
     })
@@ -264,35 +279,6 @@ fn toggle(name: &str, enable: bool, as_json: bool) -> Result<(), Failure> {
         println!("{} {name}", if enable { "enabled" } else { "disabled" });
     }
     Ok(())
-}
-
-fn set_disabled(
-    object: &mut serde_json::Map<String, Value>,
-    name: &str,
-    disabled: bool,
-) -> Result<bool, (u8, String)> {
-    let mut names: BTreeSet<String> = match object.get("disabled_skills") {
-        None | Some(Value::Null) => BTreeSet::new(),
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|item| item.as_str().map(str::to_owned))
-            .collect::<Option<_>>()
-            .ok_or_else(|| (2, String::new()))?,
-        Some(_) => return Err((2, String::new())),
-    };
-    let changed = if !disabled {
-        names.remove(name)
-    } else if names.len() >= 256 && !names.contains(name) {
-        return Err((1, "too_many".into()));
-    } else {
-        names.insert(name.to_owned())
-    };
-    if changed && names.is_empty() {
-        object.remove("disabled_skills");
-    } else if changed {
-        object.insert("disabled_skills".into(), json!(names));
-    }
-    Ok(changed)
 }
 
 #[cfg(test)]

@@ -1927,31 +1927,20 @@ pub fn list_sessions(
     db: &Connection,
     cwd: Option<&CanonicalCwd>,
 ) -> Result<(Vec<ListedSession>, SkippedHits)> {
-    list_sessions_with_limit(db, cwd, SESSION_LIST_LIMIT)
-}
-
-/// The same scoped, newest-first view with a caller-supplied limit. When looking for
-/// a typed task, empty and machine-written sessions must not use up the display cap.
-pub fn list_sessions_with_limit(
-    db: &Connection,
-    cwd: Option<&CanonicalCwd>,
-    limit: usize,
-) -> Result<(Vec<ListedSession>, SkippedHits)> {
-    list_matching(db, cwd, None, limit)
+    list_matching(db, cwd, None)
 }
 
 /// The [`list_sessions`] row of one session in any directory, however old. It checks no scope:
 /// the caller has, through [`session_messages`]. `None` for an unknown id and for a stored cwd
 /// that is not text.
 pub fn listed_session(db: &Connection, id: &str) -> Result<Option<ListedSession>> {
-    Ok(list_matching(db, None, Some(id), 1)?.0.pop())
+    Ok(list_matching(db, None, Some(id))?.0.pop())
 }
 
 fn list_matching(
     db: &Connection,
     cwd: Option<&CanonicalCwd>,
     only: Option<&str>,
-    limit: usize,
 ) -> Result<(Vec<ListedSession>, SkippedHits)> {
     let mut stmt = db.prepare(
         "SELECT rowid, id, updated_at, model, cwd, status, task_count FROM sessions \
@@ -1997,7 +1986,7 @@ fn list_matching(
                 continue;
             }
         };
-        if listed.len() == limit {
+        if listed.len() == SESSION_LIST_LIMIT {
             skipped.limit_reached = true;
             break;
         }
