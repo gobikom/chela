@@ -220,6 +220,40 @@ fn raw_mode(fd: i32) -> bool {
     now.c_lflag & libc::ICANON == 0
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn replay_draws_and_accepts_ctrl_c_with_unusual_stdin() {
+    for input in ["/dev/null", "/dev/tty"] {
+        let program = env!("CARGO_BIN_EXE_chela-tui");
+        let start = "printf '\\n' > replay.jsonl; exec \"$1\" --replay replay.jsonl < \"$2\"";
+        let mut tui = Tui::spawn_program(
+            input.rsplit('/').next().unwrap(),
+            "/bin/sh",
+            &["-c", start, "sh", program, input],
+        );
+        until(input, || tui.wrote("replay finished"));
+        let cpu = || {
+            let out = Command::new("/bin/ps")
+                .args(["-o", "time=", "-p", &tui.child.id().to_string()])
+                .output()
+                .unwrap();
+            let text = std::str::from_utf8(&out.stdout).unwrap().trim();
+            let (minutes, seconds) = text.split_once(':').unwrap();
+            minutes.parse::<f64>().unwrap() * 60.0 + seconds.parse::<f64>().unwrap()
+        };
+        let before = cpu();
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(cpu() - before < 1.0, "{input}: replay spun while idle");
+        tui.send(b"\x03");
+        until("ctrl+c exits replay", || {
+            tui.child.try_wait().unwrap().is_some_and(|s| {
+                assert!(s.success(), "{input}: {s}");
+                true
+            })
+        });
+    }
+}
+
 #[test]
 fn early_typed_line_with_enter_is_sent_once_and_not_left_as_a_draft() {
     let tui = Tui::spawn("early", &["--no-answer-approvals"]);

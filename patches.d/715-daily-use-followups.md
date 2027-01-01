@@ -1,0 +1,1 @@
+| 2027-01-02 | crates/chela-tools/src/lib.rs,crates/chela-tools/src/bash.rs | Stop advertising the bash background flag and point to monitor_start | chela#715: bash already refuses the old flag, and old callers still get the refusal hint |

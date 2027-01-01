@@ -40,16 +40,26 @@ fn value_read(bytes: usize) {
 
 /// chela#512: a Square access token or OAuth secret, or a Docker personal access token. The
 /// formats are fixed-length (22, 43 and 27 bytes after the prefix); the minimums are 22, 22
-/// and 20. A match is at most that long, so a run that holds several costs one pass.
-const FINAL_SHAPES: &str =
-    r"sq0atp-[0-9A-Za-z_\-]{22}|sq0csp-[0-9A-Za-z_\-]{22,43}|dckr_pat_[0-9A-Za-z_\-]{20,27}";
+/// and 20. Stripe secret and restricted keys have 24 to 247 alphanumeric bytes after the
+/// prefix. Each shape has a bounded match, so a run that holds several costs one pass.
+const FINAL_SHAPES: &str = concat!(
+    r"sq0atp-[0-9A-Za-z_\-]{22}|sq0csp-[0-9A-Za-z_\-]{22,43}|dckr_pat_[0-9A-Za-z_\-]{20,27}",
+    r"|(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{24,247}",
+);
+
+fn stripe_prefix(at: &[u8]) -> bool {
+    matches!(
+        at.get(..8),
+        Some(b"sk_live_" | b"sk_test_" | b"rk_live_" | b"rk_test_")
+    )
+}
 
 fn final_shapes() -> &'static regex::bytes::Regex {
     static RE: OnceLock<regex::bytes::Regex> = OnceLock::new();
     RE.get_or_init(|| regex::bytes::Regex::new(FINAL_SHAPES).expect("final shapes compile"))
 }
 
-/// chela#512: `bytes` with each Square/Docker token in it replaced by its marker. It reads
+/// chela#512: `bytes` with each Square, Docker or Stripe key replaced by its marker. It reads
 /// only finished output, at the write where text leaves the process (the stream-json and
 /// JSONL line, a terminal write, a stderr line), after every scrub and redactor stage ran;
 /// nothing in this process reads its result and scrubs it again. It only adds spans: a
@@ -60,7 +70,7 @@ fn final_shapes() -> &'static regex::bytes::Regex {
 /// own scrub) still reads the text around a token as main wrote it.
 fn final_mask_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
-    if !(has(b"sq0") || has(b"dckr_pat_")) {
+    if !(has(b"sq0") || has(b"dckr_pat_") || bytes.windows(8).any(stripe_prefix)) {
         return std::borrow::Cow::Borrowed(bytes);
     }
     let token = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-');
@@ -72,8 +82,10 @@ fn final_mask_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
         if !(word_starts(bytes, m.start()) || any && m.start() == from) {
             continue;
         }
-        let (label, prefix, min) = match bytes[m.start()] {
-            b's' => ("square-token", 7, 7 + 22),
+        let stripe = stripe_prefix(&bytes[m.start()..]);
+        let (label, prefix, min) = match (stripe, bytes[m.start()]) {
+            (true, _) => ("stripe-key", 8, 8 + 24),
+            (false, b's') => ("square-token", 7, 7 + 22),
             _ => ("docker-token", 9, 9 + 20),
         };
         // r592b2 M1: another credential's prefix inside the match ends it there, so a reader
@@ -91,7 +103,14 @@ fn final_mask_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
         // A next token's prefix inside the match starts that token (written back to back).
         let next = (min..m.len()).find(|&k| {
             let at = &bytes[m.start() + k..];
-            at.starts_with(b"sq0atp-") || at.starts_with(b"sq0csp-") || at.starts_with(b"dckr_pat_")
+            at.starts_with(b"sq0atp-")
+                || at.starts_with(b"sq0csp-")
+                || at.starts_with(b"dckr_pat_")
+                || stripe_prefix(at)
+                    && at
+                        .get(8..32)
+                        .is_some_and(|body| body.iter().all(u8::is_ascii_alphanumeric))
+                    && !(8..32).any(|k| credential_prefix(&at[k..]))
         });
         let end = next.unwrap_or(m.len()).min(other.unwrap_or(m.len()));
         from = m.start() + glued_key_cut(window, run, min).min(end);
@@ -170,7 +189,11 @@ pub fn final_mask(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// The markers [`final_mask`] writes.
-const FINAL_MARKERS: [&str; 2] = ["[REDACTED:square-token]", "[REDACTED:docker-token]"];
+const FINAL_MARKERS: [&str; 3] = [
+    "[REDACTED:square-token]",
+    "[REDACTED:docker-token]",
+    "[REDACTED:stripe-key]",
+];
 
 /// chela#512: whether `text` holds a marker [`final_mask`] writes. A reader of a final
 /// output can then tell it is not the text main's own stages produced.
@@ -10549,7 +10572,15 @@ mod p51_final_mask_tests {
             (square("csp", 43), "square-token"),
             (docker(20), "docker-token"),
             (docker(27), "docker-token"),
-        ] {
+        ]
+        .into_iter()
+        .chain(["sk", "rk"].into_iter().flat_map(|kind| {
+            ["live", "test"].into_iter().flat_map(move |env| {
+                [24, 53, 247]
+                    .into_iter()
+                    .map(move |len| (format!("{kind}_{env}_{}", "A".repeat(len)), "stripe-key"))
+            })
+        })) {
             let m = format!("[REDACTED:{label}]");
             assert_eq!(final_mask(&format!("a {token}.b")), format!("a {m}.b"));
             // After a JSON escape too; glued to a word on the left it is part of that word.
@@ -10579,6 +10610,53 @@ mod p51_final_mask_tests {
         );
         for short in [square("atp", 21), square("csp", 21), docker(19)] {
             assert_eq!(final_mask(&short), short);
+        }
+        for kind in ["sk", "rk"] {
+            for env in ["test", "live"] {
+                let short = format!("{kind}_{env}_{}", "A".repeat(23));
+                assert_eq!(final_mask(&short), short);
+            }
+        }
+        let long = format!("{}_live_{}tail", "sk", "Z".repeat(247));
+        assert_eq!(final_mask(&long), "[REDACTED:stripe-key]tail");
+        let name = ["sk", "_test_helper_name"].concat();
+        assert_eq!(final_mask(&name), name);
+        let glued = format!("{}_test_{}{}", "rk", "Z".repeat(24), docker(20));
+        assert_eq!(
+            final_mask(&glued),
+            "[REDACTED:stripe-key][REDACTED:docker-token]"
+        );
+        let glued = format!("{}_test_{}AIzaSyAbCd", "rk", "Z".repeat(24));
+        assert_eq!(final_mask(&glued), "[REDACTED:stripe-key]AIzaSyAbCd");
+        let glued = format!("{}{}_test_{}", docker(20), "rk", "Z".repeat(24));
+        assert_eq!(
+            final_mask(&glued),
+            "[REDACTED:docker-token][REDACTED:stripe-key]"
+        );
+    }
+
+    #[test]
+    fn p51_final_mask_preserves_seeded_non_stripe_text() {
+        for seed in [11_u32, 83, 1439] {
+            let mut state = seed;
+            let (mut text, mut expected) = (String::new(), String::new());
+            for _ in 0..512 {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let (part, shown) = match (state >> 16) % 6 {
+                    0 => (square("atp", 22), "[REDACTED:square-token]".into()),
+                    1 => (docker(27), "[REDACTED:docker-token]".into()),
+                    n => {
+                        let part = format!("{}_test_x_{state:x}", ["rk", "sk"][n as usize % 2]);
+                        (part.clone(), part)
+                    }
+                };
+                let gap = [" ", "\\n", "\\u200b", ";", "\n", " ไทย "][state as usize % 6];
+                text.push_str(gap);
+                text.push_str(&part);
+                expected.push_str(gap);
+                expected.push_str(&shown);
+            }
+            assert_eq!(final_mask(&text), expected);
         }
     }
 
@@ -10626,7 +10704,10 @@ mod p51_final_mask_tests {
         let hit = format!("{} ", square("atp", 30)).repeat(1 << 15);
         let run = format!("x{}", docker(27).repeat(1 << 15));
         let glued = docker(27).repeat(1 << 15);
-        for text in [miss, hit, run, glued] {
+        let names = ["sk", "_test_helper_name rk", "_test_other_name "]
+            .concat()
+            .repeat(1 << 15);
+        for text in [miss, hit, run, glued, names] {
             let t0 = std::time::Instant::now();
             std::hint::black_box(final_mask(&text));
             assert!(

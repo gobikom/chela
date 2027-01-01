@@ -174,14 +174,14 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
             description: "Execute a shell command in the current workspace. Commands are \
                           killed after 120000 ms unless `timeout` is given; `timeout` is \
                           capped at 600000 ms. Output beyond 10 MiB is truncated and the \
-                          command killed.".to_string(),
+                          command killed. Use `monitor_start` for work that should run \
+                          in the background.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "command": { "type": "string" },
                     "timeout": { "type": "integer", "minimum": 1, "maximum": 600000 },
                     "description": { "type": "string" },
-                    "run_in_background": { "type": "boolean" },
                     "dangerouslyDisableSandbox": { "type": "boolean", "description": "Does not enable confinement. Ignored with no preset or danger-full-access; true is refused with workspace-write or read-only." }
                 },
                 "required": ["command"],
@@ -2747,8 +2747,8 @@ impl ChelaToolExecutor {
 /// Whether this call spawns a detached job whose effects land after it returns.
 ///
 /// Read from the parsed input rather than the typed `BashCommandInput`, because
-/// the decision is made before dispatch — and because the field name is the
-/// contract either way (`bash`'s spec declares `run_in_background`).
+/// the decision is made before dispatch — and because old callers can still send
+/// `run_in_background` even though the `bash` schema no longer lists it.
 /// chela#610: the TTL actually applied to a monitor_start (clamped identically to
 /// `monitor.rs`, so the rendered text cannot disagree with the supervisor).
 fn effective_ttl(input: &monitor::MonitorStartInput) -> u64 {
@@ -10184,6 +10184,21 @@ mod tests {
             "the spec still names a removed feature: {:?}",
             bash.description
         );
+        assert!(bash.input_schema["properties"]
+            .get("run_in_background")
+            .is_none());
+        assert!(bash.description.contains("monitor_start"));
+    }
+
+    #[test]
+    fn hidden_bash_background_field_still_gets_a_helpful_refusal() {
+        let error = ChelaToolExecutor::new()
+            .execute(
+                "bash",
+                r#"{"command":"echo foreground", "run_in_background":true}"#,
+            )
+            .expect_err("a legacy caller must not run in the foreground");
+        assert!(error.to_string().contains("monitor_start"), "{error}");
     }
 
     #[test]

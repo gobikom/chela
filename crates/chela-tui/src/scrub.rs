@@ -187,7 +187,11 @@ impl<F: Fn(u8) -> bool> Memo<F> {
     }
 }
 
-const FINAL_MARKERS: [&[u8]; 2] = [b"[REDACTED:square-token]", b"[REDACTED:docker-token]"];
+const FINAL_MARKERS: [&[u8]; 3] = [
+    b"[REDACTED:square-token]",
+    b"[REDACTED:docker-token]",
+    b"[REDACTED:stripe-key]",
+];
 
 /// `text` with credential shapes replaced by `[REDACTED:<label>]`, and how many were.
 #[cfg(test)]
@@ -447,6 +451,7 @@ mod tests {
             ("sq0atp-", 22, "square-token"),
             ("sq0csp-", 43, "square-token"),
             ("dckr_pat_", 27, "docker-token"),
+            (&["rk", "_test_"].concat(), 35, "stripe-key"),
         ] {
             let text = format!("before {prefix}{} after", &"Ab3".repeat(15)[..size]);
             let masked = format!("before [REDACTED:{label}] after");

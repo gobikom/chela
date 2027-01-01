@@ -165,8 +165,9 @@ macro_rules! harden_env {
 /// any extra key silently.
 ///
 /// It does **not** make the advertised schema exactly true, and saying so would be the kind
-/// of claim this repo treats as a defect: the spec in `lib.rs` advertises five properties
-/// while this struct accepts nine. The four extra ones (`namespaceRestrictions`,
+/// of claim this repo treats as a defect: the spec in `lib.rs` advertises four properties
+/// while this struct accepts nine. `run_in_background` is read for compatibility but
+/// rejected when true. The other four extra ones (`namespaceRestrictions`,
 /// `isolateNetwork`, `filesystemMode`, `allowedMounts`) are chela additions that predate
 /// this change and are still honoured for the sandbox-narrowing directions. The one that
 /// could WIDEN the sandbox — `allowedMounts` — is ignored at
