@@ -2214,6 +2214,25 @@ mod tests {
         ));
     }
 
+    /// chela#782: a session that has ended refuses `bg` and sends no list.
+    #[test]
+    fn a_halted_session_refuses_bg() {
+        let mut f = fixture();
+        f.reader.context.background = Some(Arc::new(PanicQuery));
+        f.demux.halt();
+        f.reader.handle(command("b1", 1, "bg", ""));
+        assert_eq!(
+            acks(&f),
+            vec![(
+                "b1".to_string(),
+                AckStatus::Rejected,
+                Some(RejectReason::NotDelivered)
+            )]
+        );
+        assert!(f.sink.bgs.lock().unwrap().is_empty());
+        assert!(f.demux.lock().queue.is_empty());
+    }
+
     /// chela#782: a session that has ended stops nothing and queues nothing.
     #[test]
     fn a_halted_session_refuses_bg_stop() {

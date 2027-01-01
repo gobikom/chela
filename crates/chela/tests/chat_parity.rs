@@ -2813,6 +2813,18 @@ fn framed_bg_state_counts_a_queued_helper() {
         "agents have no target: {state}"
     );
     assert_eq!(state["queued"], 1, "{state}");
+    // The words of the reply name the queued helper as well.
+    let events = chat.events();
+    let reply = events
+        .iter()
+        .rfind(|e| e["type"] == "command_reply" && e["command"] == "bg")
+        .expect("the bg reply");
+    assert!(
+        reply["lines"]
+            .to_string()
+            .contains("1 more waiting or starting"),
+        "{reply}"
+    );
     gate.open();
     chat.wait("both helpers to finish", |c| {
         c.events()
