@@ -184,8 +184,11 @@ impl History {
             .collect();
         undone.sort_unstable_by_key(|(order, _)| *order);
         for (_, file) in undone {
-            self.held -= file.release("undone, can no longer be redone (memory limit)");
-            redo_lost += 1;
+            let freed = file.release("undone, can no longer be redone (memory limit)");
+            self.held -= freed;
+            if freed != 0 {
+                redo_lost += 1;
+            }
             if self.held <= limit {
                 return redo_lost;
             }
@@ -223,6 +226,9 @@ pub(crate) fn note_read(path: &Path, witness: ContentWitness) {
 
 impl Session {
     fn note_read(&self, path: &Path, witness: ContentWitness) {
+        let Ok(_exclusion) = self.exclusion.read() else {
+            return;
+        };
         if let (Ok(path), Ok(mut history)) =
             (path.strip_prefix(&self.ctx.root), self.history.lock())
         {
@@ -1188,6 +1194,86 @@ mod tests {
     #[test]
     fn quotes_paths_without_escaping_thai_marks() {
         assert_eq!(quote_path("บันทึก\"\\\n\u{1b}"), r#""บันทึก\"\\\n\u{1b}""#);
+    }
+
+    #[test]
+    fn note_read_takes_the_exclusion_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::new(test_context(&dir));
+        let path = session.ctx.root.join("seen");
+        session.history.lock().unwrap().reread.insert(
+            Path::new("seen").to_path_buf(),
+            ContentWitness::NotFileScoped,
+        );
+        let guard = session.exclusion.write().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let session = &session;
+            let path = &path;
+            let done_tx = done_tx.clone();
+            scope.spawn(move || {
+                session.note_read(path, ContentWitness::Unavailable);
+                let _ = done_tx.send(());
+            });
+            assert!(
+                matches!(
+                    done_rx.recv_timeout(std::time::Duration::from_millis(200)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ),
+                "note_read ran while the exclusion write lock was held"
+            );
+            drop(guard);
+            done_rx
+                .recv_timeout(WAIT)
+                .expect("note_read ran after the lock was released");
+        });
+        assert_eq!(
+            session.history.lock().unwrap().reread[Path::new("seen")],
+            ContentWitness::Unavailable
+        );
+    }
+
+    #[test]
+    fn trim_does_not_count_redo_that_freed_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::new(test_context(&dir));
+        recorded_write(&session, 1, "empty", b"", b"");
+        recorded_write(&session, 1, "data", b"ABCD", b"edit");
+        session
+            .replay(
+                false,
+                Some(1),
+                &["empty".into(), "data".into()],
+                TOTAL_LIMIT,
+            )
+            .unwrap();
+        let lost = session.history.lock().unwrap().trim(4);
+        assert_eq!(lost, 1, "only the redo that freed bytes counts as lost");
+    }
+
+    #[test]
+    fn diff_redacts_a_secret_in_a_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::new(test_context(&dir));
+        let secret = "madeup-secret-value";
+        let redactor = SecretRedactor::new(&std::collections::HashMap::from([(
+            "TEST".to_string(),
+            secret.to_string(),
+        )]));
+        recorded_write(
+            &session,
+            1,
+            "note-madeup-secret-value.txt",
+            b"before",
+            b"after",
+        );
+        let (code, text) = session.diff(None, &[], &redactor).unwrap();
+        assert_eq!(code, "ok");
+        assert!(text.contains("[REDACTED:TEST]"), "{text}");
+        assert!(
+            !text.contains(secret),
+            "a secret filename was shown: {text}"
+        );
     }
 
     fn interrupted_writes(ctx: &ConfinementContext) {

@@ -470,14 +470,6 @@ mod tests {
                 panic!("diff reached the model")
             }
         }
-        impl ToolExecutor for Untouched {
-            fn execute(&mut self, _: &str, _: &str) -> Result<String, chela_kernel::ToolError> {
-                panic!("diff called a model tool")
-            }
-            fn invalidate_tool_cache(&mut self) {
-                panic!("diff invalidated the runtime's cached reads")
-            }
-        }
         impl SkillPreparer for Untouched {
             fn prepare_skill(
                 &self,
@@ -499,10 +491,19 @@ mod tests {
         chela_tools::turn_files::start_turn(1);
         chela_tools::file_ops::write_file_with_ctx("note", "text\n", &ctx).unwrap();
         chela_tools::turn_files::end_turn();
+        let mut executor = chela_tools::ChelaToolExecutor::new().with_confinement(ctx.clone());
+        let read_input = r#"{"path":"note"}"#;
+        let first = executor.execute("read_file", read_input).unwrap();
+        assert!(first.contains("text"));
+        let seeded = executor.execute("read_file", read_input).unwrap();
+        assert!(
+            seeded.contains("identical to an earlier"),
+            "the read cache was not seeded: {seeded}"
+        );
         let mut runtime = ConversationRuntime::new(
             chela_context::Session::new(),
             Untouched,
-            Untouched,
+            executor,
             chela_kernel::PermissionPolicy::allow_all(),
             vec!["system".into()],
         );
@@ -512,6 +513,14 @@ mod tests {
         assert_eq!(patch.0, "ok");
         assert!(patch.1.contains("+text\n"));
         run_file_command("diff", "", &mut runtime, &r, &emitter, true);
+        let after = runtime
+            .tool_executor_mut()
+            .execute("read_file", read_input)
+            .unwrap();
+        assert!(
+            after.contains("identical to an earlier"),
+            "/diff invalidated the seeded cached read: {after}"
+        );
         assert_eq!(
             runtime.user_shell_ledger().prompt_with_shared("next"),
             "next"

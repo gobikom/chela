@@ -1,0 +1,9 @@
+# Refs #545: small undo, store, mail and orchestrate rows add production lines in these crates.
+# Measured production LOC against e1ba68fa (scripts/loc-gate.sh, tests excluded):
+# chela-context 14789 before, 14795 after; chela-kernel 24146 before, 24172 after;
+# chela-tools 30494 before, 30541 after; chela 32996 before, 33022 after.
+[budgets]
+chela-context = 6
+chela-kernel = 26
+chela-tools = 47
+chela = 26
