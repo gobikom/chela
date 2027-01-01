@@ -777,10 +777,9 @@ async fn refresh_with(
     }
 
     let json: serde_json::Value = response.json().await.map_err(|error| {
-        // chela#649: fixed words only. A serde error can quote the response, and
-        // this response holds tokens.
+        // chela#649: fixed words only, because this response holds tokens.
         let cause = crate::error::body_cause(&error).unwrap_or("the response could not be read");
-        ApiError::Auth(format!("refresh response was not valid JSON: {cause}"))
+        ApiError::Auth(format!("refresh response could not be read: {cause}"))
     })?;
     let access_token = json
         .get("access_token")
@@ -948,7 +947,7 @@ mod tests {
         let error = refresh_against(&issuer, "throwaway-profile", &fake_auth()).unwrap_err();
         let message = error.to_string();
         assert!(
-            message.contains("refresh response was not valid JSON: the body is not valid JSON"),
+            message.contains("refresh response could not be read: the body is not valid JSON"),
             "{message}"
         );
         assert!(!message.contains(TOKEN), "{message}");
