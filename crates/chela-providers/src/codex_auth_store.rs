@@ -777,10 +777,10 @@ async fn refresh_with(
     }
 
     let json: serde_json::Value = response.json().await.map_err(|error| {
-        ApiError::Auth(format!(
-            "refresh response was not valid JSON: {}",
-            error.without_url()
-        ))
+        // chela#649: fixed words only. A serde error can quote the response, and
+        // this response holds tokens.
+        let cause = crate::error::body_cause(&error).unwrap_or("the response could not be read");
+        ApiError::Auth(format!("refresh response was not valid JSON: {cause}"))
     })?;
     let access_token = json
         .get("access_token")
@@ -935,6 +935,24 @@ mod tests {
         // fake-at is not a JWT: account id falls back to the stored one.
         assert_eq!(refreshed.account_id, "fake-acct");
         drop(serve);
+    }
+
+    /// chela#649: a broken body with a token in it must not leak into the error.
+    #[test]
+    fn refresh_invalid_json_names_a_fixed_cause_without_the_body() {
+        const TOKEN: &str = "rt-NEVER-PRINT-TOKEN-123";
+        let issuer = serve_once(
+            "200 OK",
+            r#"{"access_token":"rt-NEVER-PRINT-TOKEN-123", this is not json"#,
+        );
+        let error = refresh_against(&issuer, "throwaway-profile", &fake_auth()).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("refresh response was not valid JSON: the body is not valid JSON"),
+            "{message}"
+        );
+        assert!(!message.contains(TOKEN), "{message}");
+        assert!(!message.contains("access_token"), "{message}");
     }
 
     /// Serves ONE canned response on a local port and returns the base URL.

@@ -1,0 +1,8 @@
+# Refs #545: compaction coverage is judged by the text the summariser would be sent (an
+# image is never sent), the rescue line distinguishes dropped images from cut text, and
+# the group_liveness module comment names the hidepid 2 and macOS sweep limits.
+# Measured production LOC before and after (scripts/loc-gate.sh, tests excluded):
+# chela-kernel 24120 before, 24179 after; chela-policy 13997 before, 14000 after.
+[budgets]
+chela-kernel = 59
+chela-policy = 3

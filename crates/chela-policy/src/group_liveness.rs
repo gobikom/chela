@@ -17,13 +17,16 @@
 //! Known limit: a chain that forks and exits inside both passes still reads as gone; on Linux,
 //! where the walk is in pid order, each miss also needs a child pid below the walk (pid wrap).
 //!
-//! Known limit: a list that hides only some members (Linux `hidepid=2`: a visible zombie of
-//! this user plus a running member of another uid) reads as all exited.
+//! Known limit: a list that hides only some members reads as all exited. Linux `hidepid=2`
+//! names only another uid's process as hidden; it likely also covers a same-user process
+//! that may not be inspected (not tested).
 //!
 //! Stated limit: where the member list is unreadable (no `/proc`, a denied list, a scan past its
 //! bound, or a unix other than Linux and macOS), a zombie-only group stays live. A sweep then waits its
-//! grace and its SIGKILL lands on the zombies (delivered, so no failure line): the cost is the
-//! wait, never a hidden survivor.
+//! grace and its SIGKILL lands on the zombies. On Linux that is delivered and prints no failure
+//! line, but on macOS a denied member list makes the SIGKILL answer EPERM, so the sweep prints a
+//! false "may still be running" line for the zombies. The cost is the wait and that line, never a
+//! hidden survivor.
 
 use std::io;
 
