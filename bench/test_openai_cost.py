@@ -228,6 +228,19 @@ def test_incomplete_run_charges_reported_spend(campaign, monkeypatch, arm, repor
     assert trailer["spent_usd"] == charge and trailer["stopped"] == "unknown_cost"
 
 
+def test_helper_cost_counts_when_a_key_matches_an_event_name(campaign, monkeypatch):
+    drive, out = campaign
+    monkeypatch.setenv("CODEX_API_KEY", "made-up-host-key-subage")  # its end is the start of the type
+    events = [{"type": "subagent_start", "call_id": "a"},
+              {"type": "subagent_end", "call_id": "a", "cost_usd": .5}, CHELA_END]
+    shell = "printf '%s\\n' " + " ".join(f"'{json.dumps(ev)}'" for ev in events)
+    monkeypatch.setitem(run.HARNESSES, ARMS[0], lambda *_: ["sh", "-c", shell])
+    monkeypatch.setattr(run, "sandbox_cmd", lambda argv, *_a, **_kw: argv)
+    monkeypatch.setattr(run, "run_one", REAL_RUN_ONE)
+    drive("--max-cost-usd", "1", arms=ARMS[0])
+    assert json.loads(out.read_text().splitlines()[-1])["spent_usd"] == .59
+
+
 @pytest.mark.parametrize("matched,counters", [(False, {}), (True, {}), (True, {"usage_missing_calls": "1"}),
                                               (True, {"unpriced_calls": None}), (True, None)])
 def test_chela_matches_helper_cost_by_call_id(campaign, monkeypatch, matched, counters):

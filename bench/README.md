@@ -393,7 +393,7 @@ so even `!canUseKv() && x` (open only when `x` holds) is wrong.
 reported all three counts for every turn. It is never `tokens`; only `codex-openai` uses it for an estimate. The `codex exec --json`
 usage shape (`input_tokens`, `cached_input_tokens`, `output_tokens`, codex-cli 0.172.0) is not confirmed
 against a live run in this repo (no recorded stream): an absent or odd value leaves the run unpriced and
-unchanged, as before.
+unchanged, as before. For `codex-openai` it makes the cost unknown, which stops the campaign.
 
 **`task_sha256` changed in B31 for `verify_ast:` tasks (s3, b4).** The digest now covers every file
 under `verify_ast/` (by relative path, so the PyYAML pin and any data file count) instead of the `*.py`

@@ -1572,9 +1572,10 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
                 if kind and isinstance(kind, str):
                     if kind in turn_kinds:
                         turn_kinds[kind] += 1
-                    kind = redact_then_clip(kind, 64, secrets)  # cap key length; prevent SUT-controlled key explosion
-                    if kind in event_counts or len(event_counts) < 100:  # allow existing keys past cap
-                        event_counts[kind] = event_counts.get(kind, 0) + 1
+                    # The label only: redacting `kind` itself could hide an event from the cost below.
+                    label = redact_then_clip(kind, 64, secrets)  # cap key length; prevent SUT-controlled key explosion
+                    if label in event_counts or len(event_counts) < 100:  # allow existing keys past cap
+                        event_counts[label] = event_counts.get(label, 0) + 1
                 if kind in METRIC_EVENTS:
                     metric_events.append(ev)
                 if stream_kind == "jsonl" and kind == "turn.completed":
