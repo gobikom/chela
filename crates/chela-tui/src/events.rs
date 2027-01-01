@@ -1519,7 +1519,7 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
                 .map(|l| vec![s(crate::scrub::scrub(&sanitize(l.to_string())), dim())])
                 .collect()
         }
-        "steer_applied" | "goal_state" | "bg_state" => vec![],
+        "steer_applied" | "goal_state" | "bg_state" | "bg_stopped" => vec![],
         "input_received" | "input_taken" => {
             let fact = input.expect("input events were parsed above");
             if live.input_events && live.steers.is_empty() {
@@ -4545,10 +4545,11 @@ mod tests {
     /// until someone decides how it is shown.
     #[test]
     fn every_kernel_event_is_drawn_or_silent_by_choice() {
-        const SILENT: [&str; 19] = [
+        const SILENT: [&str; 20] = [
             "steer_applied",
             "goal_state",
             "bg_state",
+            "bg_stopped",
             // State only: the strip, the panel, the cost or the input queue shows it.
             "turn_start",
             "task_start",

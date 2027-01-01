@@ -2743,15 +2743,24 @@ pub(crate) mod tests {
         let clock = TestClock::new(1_000);
         let cwd = cwd_for(&dir);
         let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let next = submit(&mut db, &clock, &cwd, "q", "{}", 3);
         let ceiling = ceiling();
         let cadence = FakeCadence::new(0);
-        let worker = FakeWorker::new("fake").script(
-            FakeDispatch::result(
-                &[ALIVE, ALIVE, ALIVE, ALIVE],
-                result(WorkerStatus::Completed, "done", "never"),
+        let worker = FakeWorker::new("fake")
+            .script(
+                FakeDispatch::result(
+                    &[ALIVE, ALIVE, ALIVE],
+                    result(WorkerStatus::Completed, "done", "first"),
+                )
+                .cancel_fails(),
             )
-            .cancel_fails(),
-        );
+            .script(
+                FakeDispatch::result(
+                    &[ALIVE, ALIVE],
+                    result(WorkerStatus::Completed, "done", "second"),
+                )
+                .cancel_fails(),
+            );
         let mut sup = Supervisor::new(
             Ledger::new(&mut db, &clock),
             &ceiling,
@@ -2774,6 +2783,20 @@ pub(crate) mod tests {
             "the failure is printed once per task: {text:?}"
         );
         assert!(text.contains("fake cancel send failed"), "{text:?}");
+        // The first task finishes, then the next task reports its own cancel error again.
+        assert_eq!(
+            sup.tick_with_stop(true).unwrap(),
+            TickOutcome::Completed(id)
+        );
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(next));
+        let _ = sup.tick_with_stop(true).unwrap();
+        let text = String::from_utf8(sink.bytes.borrow().clone()).unwrap();
+        assert_eq!(
+            text.matches("worker stop request failed").count(),
+            2,
+            "the next task must report its cancel error again: {text:?}"
+        );
+        assert_eq!(cancels(&sup.worker), 4);
     }
 
     // ---- L6 ----

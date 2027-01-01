@@ -174,6 +174,24 @@ pub struct BgStateItem {
     /// Time since the last progress, absent when it does not differ from the age.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idle_secs: Option<u64>,
+    /// chela#782: a monitor's opaque `bg_stop` target; agents have none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+/// chela#782: `bg_stopped.outcome` — what a framed `bg_stop` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BgStopOutcome {
+    /// The stop request was taken, or this monitor was already being stopped by one.
+    Stopping,
+    /// The program ended, its time limit has passed, its end is being handled for another
+    /// reason, or it is finished.
+    AlreadyFinished,
+    /// No such id, or the start time does not match a live monitor.
+    NotFound,
+    /// The supervisor is closed.
+    Unavailable,
 }
 
 /// chela#651 P1a / chela#827 PR-A: `process_end.reason` — why a session
@@ -231,8 +249,8 @@ struct StrictDelivery {
     sealed: bool,
     /// A stdout write failed, maybe mid-line: a signal adds no terminal event after it.
     partial_line: bool,
-    /// A `process_end` was written or claimed; a signal adds no second one.
-    process_end_written: bool,
+    /// The code of a delivered `process_end`; a signal adds no second one.
+    process_end_written: Option<i32>,
     /// A signal path owns the stream; later producer events are dropped.
     signal_closed: bool,
 }
@@ -604,6 +622,13 @@ pub enum Event {
         /// Items left out over the 50-item limit.
         #[serde(skip_serializing_if = "Option::is_none")]
         omitted: Option<usize>,
+    },
+    /// chela#782: the answer to a framed `bg_stop`, before its `command_reply`. `target`
+    /// is the trimmed request target and `outcome` is what happened to it.
+    BgStopped {
+        input_id: String,
+        target: String,
+        outcome: BgStopOutcome,
     },
     /// chela#651 P1b: a tool call needs the human's approval (`--approval-channel`
     /// only). Answer with an `approval_answer` frame echoing `id` as `request_id`
@@ -1187,6 +1212,7 @@ impl Event {
             Self::SteerApplied { .. } => "steer_applied",
             Self::GoalState { .. } => "goal_state",
             Self::BgState { .. } => "bg_state",
+            Self::BgStopped { .. } => "bg_stopped",
             Self::InterruptPending { .. } => "interrupt_pending",
             Self::AttachChanged { .. } => "attach_changed",
             Self::InputRejected { .. } => "input_rejected",
@@ -1229,6 +1255,8 @@ pub enum ExitCode {
     /// chela#166 (155.1): the work finished and the AC passed, but the delegation callback's
     /// reply was NOT delivered (reply file refused or not written). Replaces a clean 0 only.
     ReplyUndelivered = 11,
+    /// Ended by Ctrl-C (128 + SIGINT).
+    Interrupted = 130,
 }
 
 impl ExitCode {
@@ -1743,17 +1771,17 @@ impl StreamEmitter {
                 return Ok(());
             }
             {
-                let mut strict = self.lock_strict();
+                let strict = self.lock_strict();
                 if strict.signal_closed {
                     return Ok(());
                 }
-                strict.process_end_written |= matches!(event, Event::ProcessEnd { .. });
             }
             let written = (|| {
                 let line = self
                     .encode(&mut inner, event)
                     .map_err(|e| (DeliveryFailure::Write, e))?;
                 Self::strict_write(&mut inner.stdout, line.as_bytes())?;
+                self.remember_process_end(event);
                 let log = self.tee(&mut inner, &line, event);
                 if required {
                     log.map_err(|e| (DeliveryFailure::Write, e))?;
@@ -1855,7 +1883,6 @@ impl StreamEmitter {
         if self.lock_strict().signal_closed {
             return Ok(());
         }
-        self.lock_strict().process_end_written |= matches!(event, Event::ProcessEnd { .. });
         let line = self.encode(inner, event)?;
 
         // chela#651 P1a: session-dir mode — the spool is the AUTHORITATIVE
@@ -1877,6 +1904,7 @@ impl StreamEmitter {
                 );
                 return Err(error);
             }
+            self.remember_process_end(event);
             return Ok(());
         }
 
@@ -1887,8 +1915,16 @@ impl StreamEmitter {
             .stdout
             .write_all(line.as_bytes())
             .and_then(|()| inner.stdout.flush());
-        if stdout_result.is_err() {
+        if let Err(error) = &stdout_result {
+            // Publish a failed end before releasing the writer or attempting the log tee.
+            if matches!(event, Event::ProcessEnd { .. })
+                && error.kind() != io::ErrorKind::BrokenPipe
+            {
+                self.delivery_failed.store(true, Ordering::Relaxed);
+            }
             self.lock_strict().partial_line = true;
+        } else {
+            self.remember_process_end(event);
         }
 
         let log = self.tee(inner, &line, event);
@@ -1925,7 +1961,26 @@ impl StreamEmitter {
         out.flush().map_err(|e| (DeliveryFailure::Flush, e))
     }
 
-    /// chela#705: write `process_end` as the last event after a one-shot signal, waiting at
+    // Called with the writer lock held, before another path can claim the stream.
+    fn remember_process_end(&self, event: &Event) {
+        if let Event::ProcessEnd { exit_code, .. } = event {
+            self.lock_strict().process_end_written = Some(*exit_code);
+        }
+    }
+
+    /// The delivered end code. It can wait for a thread that holds the lock.
+    #[must_use]
+    pub fn process_end_code(&self) -> Option<i32> {
+        self.lock_strict().process_end_written
+    }
+
+    /// The delivered end code, if available without waiting on another thread.
+    #[must_use]
+    pub fn try_process_end_code(&self) -> Option<i32> {
+        self.strict.try_lock().ok()?.process_end_written
+    }
+
+    /// chela#705: write `process_end` as the last event after a signal, waiting at
     /// most `wait` for the writer lock or the sink. A partly written line, or a terminal
     /// already written, skips it. Returns whether it was written.
     pub fn emit_signal_terminal(&self, event: &Event, wait: Duration) -> bool {
@@ -1976,18 +2031,24 @@ impl StreamEmitter {
         }
         {
             let mut strict = self.lock_strict();
+            let skip = strict.signal_closed
+                || strict.process_end_written.is_some()
+                || strict.partial_line
+                || self.spool_failed();
             strict.signal_closed = true;
-            if strict.process_end_written || strict.partial_line {
+            if skip {
                 return false;
             }
-            strict.process_end_written = true;
         }
         let line = match self.encode(&mut inner, event) {
             Ok(line) => line,
             Err(_) => return false,
         };
         if let Some(spool) = inner.spool.as_mut() {
-            return spool.append_event(&line).is_ok();
+            return spool
+                .append_event(&line)
+                .map(|()| self.remember_process_end(event))
+                .is_ok();
         }
         let written = inner
             .stdout
@@ -1997,6 +2058,7 @@ impl StreamEmitter {
             self.lock_strict().partial_line = true;
             return false;
         }
+        self.remember_process_end(event);
         let _ = self.tee(&mut inner, &line, event);
         true
     }
@@ -2014,11 +2076,7 @@ impl StreamEmitter {
         // Any poison first recovered here is counted locally: the terminal is
         // already admitted, so do not submit a producer Observe at this stage.
         let mut inner = self.lock_strict_inner(None);
-        let skip = {
-            let mut strict = self.lock_strict();
-            strict.process_end_written |= matches!(end, Event::ProcessEnd { .. });
-            strict.signal_closed
-        };
+        let skip = self.lock_strict().signal_closed;
         let (task, end) = (task.map(wire_safe), wire_safe(end)); // chela#1295
         let events = task.as_deref().into_iter().chain([&*end]);
         let lines: Vec<_> = if skip {
@@ -2045,6 +2103,9 @@ impl StreamEmitter {
                     self.lock_strict().partial_line = true;
                 }
                 written?;
+            }
+            for event in events.clone() {
+                self.remember_process_end(event);
             }
         }
         drop(inner);
@@ -5328,6 +5389,7 @@ mod tests {
         emitter.emit(&Event::TurnStart { turn: 1 }).expect("emit");
         let end = process_end_event();
         assert!(emitter.emit_signal_terminal(&end, std::time::Duration::from_secs(2)));
+        assert_eq!(emitter.try_process_end_code(), Some(143));
         assert!(!emitter.emit_signal_terminal(&end, std::time::Duration::from_secs(2)));
         emitter.emit_lossy(&Event::Message {
             text: "after".to_string(),
@@ -5352,6 +5414,44 @@ mod tests {
         emitter.emit(&end).expect("emit");
         assert!(!emitter.emit_signal_terminal(&end, std::time::Duration::from_secs(2)));
         assert_eq!(recorder.text().lines().count(), 1);
+    }
+
+    #[test]
+    fn strict_writers_remember_the_delivered_end_code() {
+        let end = process_end_event();
+        for finisher in [false, true] {
+            let (emitter, recorder) = emitter();
+            let emitter = emitter
+                .with_strict_delivery(Arc::new(FailureSpy::default()))
+                .unwrap();
+            if finisher {
+                emitter.seal();
+                emitter
+                    .emit_terminal(None, &end, None, || CommitDecision::NoTee)
+                    .unwrap();
+            } else {
+                emitter.emit(&end).unwrap();
+            }
+            assert_eq!(emitter.try_process_end_code(), Some(143));
+            assert_eq!(recorder.text().lines().count(), 1);
+        }
+    }
+
+    #[test]
+    fn failed_end_is_not_remembered_as_delivered() {
+        struct BadEnd;
+        impl Write for BadEnd {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("end delivery failed"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let emitter = StreamEmitter::new(Box::new(BadEnd), "test-agent");
+        emitter.emit_lossy(&process_end_event());
+        assert!(emitter.delivery_failed());
+        assert_eq!(emitter.try_process_end_code(), None);
     }
 
     /// chela#705: an incomplete line on stdout is never followed by a process_end.
@@ -5699,6 +5799,7 @@ mod subagent_event_tests {
                     label: "reviewer".into(),
                     age_secs: 12,
                     idle_secs: Some(3),
+                    target: None,
                 },
                 BgStateItem {
                     kind: BgStateItemKind::Monitor,
@@ -5707,6 +5808,7 @@ mod subagent_event_tests {
                     label: "watch tests".into(),
                     age_secs: 34,
                     idle_secs: None,
+                    target: Some("monitor:session:0000000a:1767225600000".into()),
                 },
                 BgStateItem {
                     kind: BgStateItemKind::Monitor,
@@ -5715,6 +5817,7 @@ mod subagent_event_tests {
                     label: "bridge watch".into(),
                     age_secs: 5,
                     idle_secs: Some(5),
+                    target: Some("monitor:bridge:0000000b:1767225605000".into()),
                 },
             ]),
             queued: Some(0),
@@ -5722,7 +5825,7 @@ mod subagent_event_tests {
         };
         assert_eq!(
             serde_json::to_string(&ok).unwrap(),
-            r#"{"type":"bg_state","input_id":"b1","state":"ok","items":[{"kind":"agent","id":"call_1","label":"reviewer","age_secs":12,"idle_secs":3},{"kind":"monitor","source":"session","id":"0000000a","label":"watch tests","age_secs":34},{"kind":"monitor","source":"bridge","id":"0000000b","label":"bridge watch","age_secs":5,"idle_secs":5}],"queued":0,"omitted":0}"#
+            r#"{"type":"bg_state","input_id":"b1","state":"ok","items":[{"kind":"agent","id":"call_1","label":"reviewer","age_secs":12,"idle_secs":3},{"kind":"monitor","source":"session","id":"0000000a","label":"watch tests","age_secs":34,"target":"monitor:session:0000000a:1767225600000"},{"kind":"monitor","source":"bridge","id":"0000000b","label":"bridge watch","age_secs":5,"idle_secs":5,"target":"monitor:bridge:0000000b:1767225605000"}],"queued":0,"omitted":0}"#
         );
         assert_eq!(ok.type_name(), "bg_state");
         let unavailable = Event::BgState {
@@ -5737,6 +5840,29 @@ mod subagent_event_tests {
             r#"{"type":"bg_state","input_id":"b2","state":"unavailable"}"#
         );
         assert_eq!(unavailable.type_name(), "bg_state");
+    }
+
+    #[test]
+    fn bg_stopped_serializes_every_outcome() {
+        for (outcome, name) in [
+            (BgStopOutcome::Stopping, "stopping"),
+            (BgStopOutcome::AlreadyFinished, "already_finished"),
+            (BgStopOutcome::NotFound, "not_found"),
+            (BgStopOutcome::Unavailable, "unavailable"),
+        ] {
+            let event = Event::BgStopped {
+                input_id: "s1".into(),
+                target: "monitor:session:0000000a:1767225600000".into(),
+                outcome,
+            };
+            assert_eq!(
+                serde_json::to_string(&event).unwrap(),
+                format!(
+                    r#"{{"type":"bg_stopped","input_id":"s1","target":"monitor:session:0000000a:1767225600000","outcome":"{name}"}}"#
+                )
+            );
+            assert_eq!(event.type_name(), "bg_stopped");
+        }
     }
 
     /// chela#1013 AC-A6: each input event serializes with its snake_case names and no

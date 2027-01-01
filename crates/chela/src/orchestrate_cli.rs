@@ -1,7 +1,7 @@
 //! Cwd-scoped batch intake and a ledger-only read model over the supervisor.
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 use chela_context::ledger::{
@@ -12,7 +12,7 @@ use chela_context::redactor::SecretRedactor;
 use chela_context::worker_result::CostSummary;
 use chela_context::{open_read_only, SessionStore};
 use chela_kernel::config::SandboxPreset;
-use chela_kernel::gate::sanitize_reason;
+use chela_kernel::gate::sanitize_text;
 use chela_kernel::supervisor::TickOutcome;
 use chela_transport::ExitCode;
 use rusqlite::Connection;
@@ -81,6 +81,7 @@ pub(crate) enum OrchestrateOptions {
         id: String,
         json: bool,
     },
+    Help,
     List {
         json: bool,
     },
@@ -94,6 +95,18 @@ const EXTERNAL_SANDBOX: &str =
 
 impl OrchestrateOptions {
     pub(crate) fn parse(args: &[String]) -> Result<Self, String> {
+        // The top-level CLI handles ordinary help before parsing this command.
+        // In the paths that reach us first, --report consumes even a flag-shaped ID.
+        let mut words = args.iter().map(String::as_str);
+        while let Some(word) = words.next() {
+            match word {
+                "--report" => {
+                    words.next();
+                }
+                "-h" | "--help" => return Ok(Self::Help),
+                _ => {}
+            }
+        }
         let mut flags = HashMap::new();
         let mut args = args.iter().map(String::as_str);
         while let Some(flag) = args.next() {
@@ -1008,7 +1021,20 @@ impl LoopHooks for Observer {
 }
 
 fn safe_reason(r: &SecretRedactor, s: &str) -> String {
-    sanitize_reason(&r.one_line_safe(s))
+    let safe = report_safe_text(r, s);
+    safe[..safe.floor_char_boundary(chela_kernel::REASON_MAX_BYTES)].to_owned()
+}
+
+fn report_safe_text(r: &SecretRedactor, text: &str) -> String {
+    let safe = sanitize_text(&r.one_line_safe(text), usize::MAX).replace(['\n', '\t'], " ");
+    // Gate cleaning can turn a joiner into the space inside a configured value.
+    chela_transport::scrub::final_mask(&r.one_line_safe(&safe)).into_owned()
+}
+
+fn report_preview(r: &SecretRedactor, text: &str) -> Option<String> {
+    let safe = report_safe_text(r, text);
+    (!safe.trim().is_empty())
+        .then(|| crate::sessions::cap_at(&safe, chela_kernel::REASON_MAX_BYTES))
 }
 
 fn report_title(r: &SecretRedactor, spec_json: &str) -> Option<String> {
@@ -1018,21 +1044,22 @@ fn report_title(r: &SecretRedactor, spec_json: &str) -> Option<String> {
     let prompt = spec["prompt"]
         .as_str()
         .or_else(|| agent["prompt"].as_str())
-        .map(|s| r.redact_for_display_json(s));
-    let description;
-    let source = if let Some(title) = prompt.as_deref().and_then(orchestrate_issues::prompt_title) {
-        title
-    } else if let Some(s) = agent["description"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-    {
-        description = r.redact_for_display_json(s);
-        &description
-    } else {
-        prompt.as_deref()?.lines().find(|s| !s.trim().is_empty())?
-    };
-    let title = safe_reason(r, source);
-    (!title.trim().is_empty()).then_some(title)
+        .map(|s| r.display_safe(s));
+    prompt
+        .as_deref()
+        .and_then(orchestrate_issues::prompt_title)
+        .and_then(|s| report_preview(r, s))
+        .or_else(|| {
+            agent["description"]
+                .as_str()
+                .and_then(|s| report_preview(r, s))
+        })
+        .or_else(|| {
+            prompt
+                .as_deref()?
+                .lines()
+                .find_map(|s| report_preview(r, s))
+        })
 }
 
 fn diagnostic(
@@ -1167,13 +1194,17 @@ impl BatchReport {
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<Value>(s).ok());
             // chela#478: only a holder's failed completion writes the reason and the result in
-            // one step. `cancel`, `block` and the lease sweep set a reason and leave an earlier
-            // result in place, and the sweep is the other writer of `failed`.
+            // one step. `cancel`, `block`, lease exhaustion and gate denial set a reason
+            // without necessarily replacing an earlier result.
             let together = task.status == TaskStatus::Failed
-                && task.reason.as_deref() != Some("lease_exhausted");
+                && !task.reason.as_deref().is_some_and(|reason| {
+                    reason == "lease_exhausted" || reason.starts_with("gate_denied:")
+                });
             let title = report_title(r, &task.spec_json);
             let summary = stored.as_ref().and_then(|v| v["summary"].as_str());
-            let answer = summary.filter(|_| task.status == TaskStatus::Done);
+            let answer = summary
+                .filter(|_| task.status == TaskStatus::Done)
+                .and_then(|s| report_preview(r, s));
             let detail = summary.filter(|s| together && !s.trim().is_empty());
             let cost = stored.as_ref().and_then(|v| {
                 CostSummary::deserialize(v.get("cost").filter(|c| c.is_object())?).ok()
@@ -1204,7 +1235,7 @@ impl BatchReport {
             });
             report.tasks.push(json!({"id": task.id, "key": r.one_line_safe(task.dedupe_key.as_deref().unwrap_or("unknown")), "status": status,
                 "attempt": task.attempt, "max_attempts": task.max_attempts, "dispatches": dispatches, "approval": approval,
-                "title": title, "answer": answer.map(|s| safe_reason(r, s)),
+                "title": title, "answer": answer,
                 "created_ms": task.created_ms, "started_ms": started_ms, "ended_ms": task.terminal_ms,
                 "latest_reason": task.current_reason().map(|s| safe_reason(r, s)), "latest_detail": detail.map(|s| safe_reason(r, s)), "latest_reported_cost": cost, "cost_partial": partial}));
         }
@@ -1309,6 +1340,17 @@ fn usd(n: Option<f64>) -> String {
 }
 
 pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
+    if let OrchestrateOptions::Help = options {
+        if std::io::stdout().is_terminal() {
+            chela_transport::fprint!("{}", crate::terminal_ux::short_help());
+        } else {
+            chela_transport::fprint!(
+                "{}",
+                crate::terminal_ux::full_help(crate::USAGE, crate::LOGIN_JSON_HELP)
+            );
+        }
+        return SupervisorExit::Code(ExitCode::Clean);
+    }
     let mut err = chela_transport::scrub::FinalMaskWriter::new(std::io::stderr());
     let mut out = chela_transport::scrub::FinalMaskWriter::new(std::io::stdout().lock());
     let pattern = chela_kernel::secrets::redactor_with_env(&HashMap::new(), std::env::vars_os());
@@ -1414,6 +1456,7 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
                 Err(e) => diagnostic(&mut err, &r, ExitCode::Internal, &e.to_string()),
             };
         }
+        OrchestrateOptions::Help => unreachable!(),
         OrchestrateOptions::Report { id, json } => {
             let r = chela_kernel::secrets::load_secrets(None).map_or(pattern, |s| s.redactor);
             match report_only(&SessionStore::default_path(), &id, &r, &mut err) {
@@ -1461,7 +1504,7 @@ impl BatchList {
                 batch["tasks"], counts["done"], counts["failed"], counts["cancelled"], counts["waiting"], counts["stuck"], counts["active"], counts["queued"], batch["created_ms"], batch["updated_ms"])?;
         }
         if self.truncated {
-            writeln!(out, "list truncated to {BATCH_LIST_LIMIT} batches")?;
+            writeln!(out, "list truncated to {} batches", self.batches.len())?;
         }
         writeln!(out, "{} batches", self.batches.len())
     }
@@ -1503,7 +1546,11 @@ fn list_only(path: &Path, r: &SecretRedactor, err: &mut dyn Write) -> Result<Bat
         } else {
             "batches with unreadable ids were"
         };
-        let _ = writeln!(err, "chela orchestrate: {unreadable} {what} left out");
+        let at_least = if list.truncated { "at least " } else { "" };
+        let _ = writeln!(
+            err,
+            "chela orchestrate: {at_least}{unreadable} {what} left out"
+        );
     }
     for id in raw_ids.into_iter().flatten().take(BATCH_LIST_LIMIT) {
         let read_batch = || {
@@ -1603,6 +1650,116 @@ mod tests {
         sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn orchestrate_help_wins_without_consuming_a_report_id() {
+        use crate::Cli;
+        let parse_cli = |args: &[&str]| {
+            let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+            Cli::parse_with_arm(&args, &mut None, |_, _| Ok(()))
+        };
+        for args in [
+            ["orchestrate", "--report", "--list", "--help"],
+            ["orchestrate", "-h", "--report", "--list"],
+        ] {
+            let parsed = parse_cli(&args);
+            assert!(
+                matches!(
+                    parsed,
+                    Ok(Cli::Help | Cli::OrchestrateBatch(OrchestrateOptions::Help))
+                ),
+                "{parsed:?}"
+            );
+        }
+        assert!(
+            matches!(parse("--report --help"), Ok(OrchestrateOptions::Report { id, .. }) if id == "--help")
+        );
+        assert!(parse_cli(&["orchestrate", "--report", "--help", "--list"]).is_err());
+        assert!(matches!(
+            parse_cli(&["orchestrate", "--report", "--help"]),
+            Ok(Cli::Help)
+        ));
+    }
+
+    #[test]
+    fn report_title_skips_invisible_lines_and_marks_a_mask_safe_cut() {
+        let secret = "fictional-secret-value-for-tests";
+        let r = SecretRedactor::new(&HashMap::from([("TEST_KEY".into(), secret.into())]));
+        let head = "é".repeat(96);
+        let spec = json!({"prompt": format!("\u{200b}\n{head} {secret} tail")});
+        assert_eq!(
+            report_title(&r, &spec.to_string()),
+            Some(format!("{head} …"))
+        );
+    }
+
+    #[test]
+    fn report_answer_omits_blanks_and_marks_a_mask_safe_cut() {
+        let f = Fixture::new();
+        assert_eq!(f.drive("done").0, SupervisorExit::Code(ExitCode::Clean));
+        let db = f.db();
+        let mut snapshot = Snapshot::read(f.scope().rows(&db).unwrap(), &db).unwrap();
+        let secret = "fictional-secret-value-for-tests";
+        let r = SecretRedactor::new(&HashMap::from([("TEST_KEY".into(), secret.into())]));
+        let head = "é".repeat(96);
+        for (summary, expected) in [
+            (" \t\u{200b}".into(), Value::Null),
+            (format!("{head} {secret} tail"), json!(format!("{head} …"))),
+        ] {
+            snapshot.tasks[0].0.result_json = Some(json!({"summary": summary}).to_string());
+            let report = BatchReport::read(&db, "batch", &snapshot, &r).unwrap();
+            assert_eq!(report.tasks[0]["answer"], expected);
+        }
+    }
+
+    fn cleaned_value_fixture() -> SecretRedactor {
+        SecretRedactor::new(&HashMap::from([(
+            "TEST_KEY".into(),
+            "fictional-value for-tests".into(),
+        )]))
+    }
+
+    #[test]
+    fn report_title_masks_a_value_formed_by_gate_cleaning() {
+        let r = cleaned_value_fixture();
+        let spec = json!({"prompt": "Title: fictional-value\u{200d}for-tests"});
+        assert_eq!(
+            report_title(&r, &spec.to_string()).as_deref(),
+            Some("Title: [REDACTED:TEST_KEY]")
+        );
+    }
+
+    #[test]
+    fn report_answer_masks_a_value_formed_by_gate_cleaning() {
+        let f = Fixture::new();
+        assert_eq!(f.drive("done").0, SupervisorExit::Code(ExitCode::Clean));
+        let db = f.db();
+        let mut snapshot = Snapshot::read(f.scope().rows(&db).unwrap(), &db).unwrap();
+        snapshot.tasks[0].0.result_json =
+            Some(json!({"summary": "Answer: fictional-value\u{200d}for-tests"}).to_string());
+        let report = BatchReport::read(&db, "batch", &snapshot, &cleaned_value_fixture()).unwrap();
+        assert_eq!(report.tasks[0]["answer"], "Answer: [REDACTED:TEST_KEY]");
+    }
+
+    #[test]
+    fn safe_reason_masks_a_value_formed_by_gate_cleaning() {
+        assert_eq!(
+            safe_reason(
+                &cleaned_value_fixture(),
+                "Reason: fictional-value\u{200d}for-tests"
+            ),
+            "Reason: [REDACTED:TEST_KEY]"
+        );
+    }
+
+    #[test]
+    fn report_preview_masks_an_unregistered_docker_token_before_the_cut() {
+        let r = SecretRedactor::new(&HashMap::new());
+        let head = format!("{} ", "x".repeat(179));
+        let text = format!("{head}dckr_pat_Fake0123456789abcDEFghiJK tail");
+        assert_eq!(r.one_line_safe(&text), text);
+        assert_eq!(report_preview(&r, &text), Some(format!("{head}…")));
+    }
 
     #[test]
     fn report_title_ignores_later_title_lines_in_handwritten_prompts() {
@@ -1706,6 +1863,179 @@ mod tests {
         assert!(
             !err.as_bytes().contains(&0xff),
             "raw id bytes leaked: {err:?}"
+        );
+    }
+
+    fn list_cwd() -> String {
+        ledger::canonical_cwd(&std::env::current_dir().unwrap())
+            .unwrap()
+            .as_str()
+            .to_owned()
+    }
+
+    fn insert_readable_batch(db: &Connection, cwd: &str, id: &str, created_ms: i64) {
+        db.execute(
+            "INSERT INTO ledger_tasks (cwd, queue, batch_id, spec_json, status, attempt, max_attempts, created_ms, updated_ms) \
+             VALUES (?1, 'orchestrate:list', ?2, '{}', 'queued', 0, 1, ?3, ?3)",
+            rusqlite::params![cwd, id, created_ms],
+        )
+        .unwrap();
+    }
+
+    fn insert_unreadable_batch(db: &Connection, cwd: &str, id: &[u8], key: &str, created_ms: i64) {
+        db.execute(
+            "INSERT INTO ledger_tasks (cwd, queue, batch_id, dedupe_key, spec_json, status, attempt, max_attempts, created_ms, updated_ms) \
+             VALUES (?1, 'orchestrate:list', ?2, ?3, '{}', 'queued', 0, 1, ?4, ?4)",
+            rusqlite::params![cwd, id, key, created_ms],
+        )
+        .unwrap();
+    }
+
+    fn render_list(list: &BatchList, err: &[u8]) -> (String, String) {
+        let mut out = Vec::new();
+        list.render(false, &mut out).unwrap();
+        (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err.to_vec()).unwrap(),
+        )
+    }
+
+    #[test]
+    fn list_truncation_counts_only_the_rows_it_read_and_names_the_shown_count() {
+        let _lock = crate::tests::test_env_lock();
+        let cwd = list_cwd();
+        let fx = Fixture::new();
+        let db = fx.db();
+        for i in 1..=199 {
+            insert_readable_batch(&db, &cwd, &format!("b{i:03}"), i);
+        }
+        insert_unreadable_batch(&db, &cwd, b"bad\x01", "k1", 1_001);
+        insert_unreadable_batch(&db, &cwd, b"bad\x02", "k2", 1_002);
+        // Older than every row above: outside the 201-row read, so the read count is
+        // incomplete and the report must say "at least".
+        insert_unreadable_batch(&db, &cwd, b"bad\x03", "k3", 0);
+        drop(db);
+        let r = SecretRedactor::new(&HashMap::new());
+        let mut err = Vec::new();
+        let list = list_only(&fx.path(), &r, &mut err).unwrap();
+        let (out, err) = render_list(&list, &err);
+        assert_eq!(list.batches.len(), 199);
+        assert_eq!(out.lines().last(), Some("199 batches"), "{out}");
+        assert!(
+            out.contains("list truncated to 199 batches"),
+            "the truncated line must name the batches shown: {out}"
+        );
+        assert!(
+            err.contains("chela orchestrate: at least 2 batches with unreadable ids were left out"),
+            "the count covers only the rows read: {err}"
+        );
+        assert!(
+            !err.as_bytes().contains(&0x01),
+            "raw id bytes leaked: {err:?}"
+        );
+    }
+
+    #[test]
+    fn list_treats_a_text_batch_id_with_broken_utf8_as_unreadable() {
+        let _lock = crate::tests::test_env_lock();
+        let cwd = list_cwd();
+        let fx = Fixture::new();
+        let db = fx.db();
+        insert_readable_batch(&db, &cwd, "good", 0);
+        db.execute(
+            "INSERT INTO ledger_tasks (cwd, queue, batch_id, dedupe_key, spec_json, status, attempt, max_attempts, created_ms, updated_ms) \
+             VALUES (?1, 'orchestrate:list', CAST(x'626164ff' AS TEXT), 'k1', '{}', 'queued', 0, 1, 1, 1)",
+            rusqlite::params![cwd],
+        )
+        .unwrap();
+        drop(db);
+        let r = SecretRedactor::new(&HashMap::new());
+        let mut err = Vec::new();
+        let list = list_only(&fx.path(), &r, &mut err).unwrap();
+        let (out, err) = render_list(&list, &err);
+        assert!(out.contains("good: 1 tasks"), "{out}");
+        assert!(!out.contains("bad"), "{out}");
+        assert_eq!(
+            err,
+            "chela orchestrate: 1 batch with an unreadable id was left out\n"
+        );
+        assert!(
+            !err.as_bytes().contains(&0xff),
+            "raw id bytes leaked: {err:?}"
+        );
+    }
+
+    #[test]
+    fn list_reports_one_unreadable_batch_id_in_the_singular() {
+        let _lock = crate::tests::test_env_lock();
+        let cwd = list_cwd();
+        let fx = Fixture::new();
+        let db = fx.db();
+        insert_unreadable_batch(&db, &cwd, b"badblob", "k1", 1);
+        drop(db);
+        let r = SecretRedactor::new(&HashMap::new());
+        let mut err = Vec::new();
+        let list = list_only(&fx.path(), &r, &mut err).unwrap();
+        let (out, err) = render_list(&list, &err);
+        assert_eq!(out, "0 batches\n");
+        assert_eq!(
+            err,
+            "chela orchestrate: 1 batch with an unreadable id was left out\n"
+        );
+    }
+
+    #[test]
+    fn list_limit_holds_with_and_without_unreadable_ids() {
+        let _lock = crate::tests::test_env_lock();
+        let cwd = list_cwd();
+        let r = SecretRedactor::new(&HashMap::new());
+
+        let at_limit = Fixture::new();
+        let db = at_limit.db();
+        for i in 0..200 {
+            insert_readable_batch(&db, &cwd, &format!("b{i:03}"), i);
+        }
+        drop(db);
+        let mut err = Vec::new();
+        let list = list_only(&at_limit.path(), &r, &mut err).unwrap();
+        let (out, err) = render_list(&list, &err);
+        assert!(!list.truncated);
+        assert_eq!(list.batches.len(), 200);
+        assert!(!out.contains("truncated"), "{out}");
+        assert!(err.is_empty(), "{err}");
+
+        let over_limit = Fixture::new();
+        let db = over_limit.db();
+        for i in 0..201 {
+            insert_readable_batch(&db, &cwd, &format!("b{i:03}"), i);
+        }
+        drop(db);
+        let mut err = Vec::new();
+        let list = list_only(&over_limit.path(), &r, &mut err).unwrap();
+        let (out, err) = render_list(&list, &err);
+        assert!(list.truncated);
+        assert_eq!(list.batches.len(), 200);
+        assert!(out.contains("list truncated to 200 batches"), "{out}");
+        assert_eq!(out.lines().last(), Some("200 batches"), "{out}");
+        assert!(err.is_empty(), "{err}");
+
+        let with_unreadable = Fixture::new();
+        let db = with_unreadable.db();
+        for i in 0..200 {
+            insert_readable_batch(&db, &cwd, &format!("b{i:03}"), i);
+        }
+        insert_unreadable_batch(&db, &cwd, b"bad\xff", "k1", 1_000);
+        drop(db);
+        let mut err = Vec::new();
+        let list = list_only(&with_unreadable.path(), &r, &mut err).unwrap();
+        let (out, err) = render_list(&list, &err);
+        assert!(list.truncated);
+        // 201 rows read: one unreadable and 200 readable, and the readable cap is 200.
+        assert_eq!(list.batches.len(), 200);
+        assert!(out.contains("list truncated to 200 batches"), "{out}");
+        assert!(
+            err.contains("chela orchestrate: at least 1 batch with an unreadable id was left out"),
+            "{err}"
         );
     }
 
@@ -2619,10 +2949,13 @@ mod tests {
             .find(|e| e.kind.as_deref() == Some("dispatch_started"))
             .unwrap();
         f.verdict(false);
-        assert_eq!(
-            f.drive("gate").0,
-            SupervisorExit::Code(ExitCode::TaskFailed)
-        );
+        let (exit, text, _) = f.drive("gate");
+        assert_eq!(exit, SupervisorExit::Code(ExitCode::TaskFailed));
+        let reason = text
+            .lines()
+            .find(|line| line.contains("latest reason:"))
+            .unwrap();
+        assert_eq!(reason.trim(), "latest reason: gate_denied:human:no");
         assert_eq!(f.dispatches.load(SeqCst), 1);
         let row = ledger::get(&f.db(), 1).unwrap().unwrap();
         assert!(row.reason.unwrap().starts_with("gate_denied:"));

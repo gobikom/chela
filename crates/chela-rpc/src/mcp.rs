@@ -1474,12 +1474,14 @@ impl Drop for McpClient {
                         // group called gone has had its leader reaped.
                         // A failed reap is said once, not on every 20 ms poll.
                         &mut |p| {
+                            chela_policy::process_registry::seam("mcp-drop-before-probe");
                             let state = group_state(p);
                             if let Err(error) = child.try_wait() {
                                 if !std::mem::replace(&mut wait_failed, true) {
                                     note(format!("try_wait during the drop sweep: {error}"));
                                 }
                             }
+                            chela_policy::process_registry::seam("mcp-drop-after-reap");
                             state == GroupState::Gone
                         },
                         &mut std::time::Instant::now,
@@ -2465,6 +2467,118 @@ for line in sys.stdin:
             !chela_policy::process_registry::is_tracked_for_tests(pgid),
             "and unregistered on drop"
         );
+    }
+
+    /// chela#372: the drop probes the group before reaping its leader, so a group
+    /// that became zombie since the last wait is still reaped when the probe calls it
+    /// gone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drop_probes_the_group_before_reaping_the_leader() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let script = mock_server_script(
+            r#"
+import signal
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get('method', '')
+    rid = req.get('id')
+    if method == 'initialize':
+        respond({'jsonrpc': '2.0', 'id': rid, 'result': {
+            'protocolVersion': '2025-03-26', 'capabilities': {},
+            'serverInfo': {'name': 'mock', 'version': '0.1'}
+        }})
+    elif method == 'notifications/initialized':
+        pass
+    elif method == 'tools/list':
+        respond({'jsonrpc': '2.0', 'id': rid, 'result': {'tools': []}})
+"#,
+        );
+        let path = write_script(&script);
+        let client = McpClient::connect("drop-order", &mock_config(&path, Some(5)))
+            .await
+            .unwrap();
+        let Transport::Stdio(io) = &client.transport else {
+            unreachable!()
+        };
+        let pid = io.child.id().expect("pid") as i32;
+        let thread = std::thread::current().id();
+        let once = Arc::new(AtomicBool::new(false));
+        let fired = Arc::clone(&once);
+        let reaped_in_call = Arc::new(AtomicBool::new(false));
+        let reaped_flag = Arc::clone(&reaped_in_call);
+        struct SeamReset;
+        impl Drop for SeamReset {
+            fn drop(&mut self) {
+                chela_policy::process_registry::set_seam_for_tests(None);
+            }
+        }
+        let _seam = SeamReset;
+        chela_policy::process_registry::set_seam_for_tests(Some(Box::new(move |point| {
+            if std::thread::current().id() != thread {
+                return;
+            }
+            match point {
+                "mcp-drop-before-probe" => {
+                    if fired.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
+                    // The leader ignores SIGTERM and is still running here. Kill only it
+                    // and leave it an unreaped zombie, so the probe that follows must call
+                    // the group gone and the reap must then collect this leader.
+                    // SAFETY: a signal to this test's own child.
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                    // SAFETY: WNOWAIT waits for the exit without consuming its status.
+                    unsafe {
+                        let mut info: libc::siginfo_t = std::mem::zeroed();
+                        libc::waitid(
+                            libc::P_PID,
+                            pid as libc::id_t,
+                            &mut info,
+                            libc::WEXITED | libc::WNOWAIT,
+                        );
+                    }
+                }
+                "mcp-drop-after-reap" if fired.load(Ordering::SeqCst) => {
+                    // SAFETY: WNOWAIT on our own child; ECHILD means it was reaped.
+                    let reaped = unsafe {
+                        let mut info: libc::siginfo_t = std::mem::zeroed();
+                        let rc = libc::waitid(
+                            libc::P_PID,
+                            pid as libc::id_t,
+                            &mut info,
+                            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                        );
+                        rc == -1
+                            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
+                    };
+                    if reaped {
+                        reaped_flag.store(true, Ordering::SeqCst);
+                    }
+                }
+                _ => {}
+            }
+        })));
+        let _ = take_test_diagnostics();
+        drop(client);
+        assert!(
+            once.load(Ordering::SeqCst),
+            "the drop never probed the group"
+        );
+        assert!(
+            reaped_in_call.load(Ordering::SeqCst),
+            "a group called gone had not had its leader reaped by the drop poll"
+        );
+        let diags = take_test_diagnostics();
+        assert!(
+            !diags
+                .iter()
+                .any(|l| l.contains("may still be running") || l.contains("failed")),
+            "{diags:?}"
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     /// Spawn `bash -c <script>` (bash, not sh: dash clears the mask itself) through the MCP stdio path on a thread whose mask blocks

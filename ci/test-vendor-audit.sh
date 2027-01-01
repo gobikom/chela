@@ -1084,12 +1084,13 @@ for opener in 'See <!--' 'Notes on `<!--` in a line.' '<!-- a --> <!--'; do
   pt_usage_reset; p13_append "$opener"; p13_append "| 2026-01-02 | $UF | maybe hidden | w |"; p13_append '-->'
   pt_expect_fail "a comment opened inside a line: $opener" "an HTML comment opens inside the line"
 done
-# Text that only mentions a closed comment or a fence marker opens neither, so the row below counts.
-for mention in 'Notes on `<!-- x -->` in a line.' '```x``` in a line.'; do
-  pt_usage_reset; p13_append "$mention"; p13_append "| 2026-01-02 | $UF | after a mention | w |"
-  if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: a dated row below '$mention' must count"; pt_run | tail -5; exit 1; fi
-done
-echo "SELF-TEST ok:   a dated row below a line that mentions a comment or fence marker counts"
+# A closed inline comment does not turn its dated row into a comment; a fence mention hides no row.
+pt_usage_reset
+p13_append "| 2026-01-02 | $UF | Notes on \`<!-- x -->\` in a line. | w |"
+if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: a dated row with a closed inline comment must count"; pt_run | tail -5; exit 1; fi
+pt_usage_reset; p13_append '```x``` in a line.'; p13_append "| 2026-01-02 | $UF | after a mention | w |"
+if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: a dated row below a fence marker mention must count"; pt_run | tail -5; exit 1; fi
+echo "SELF-TEST ok:   a dated row with an inline comment or below a fence marker mention counts"
 
 # chela#545 w10-15: a file cell or token holding only a tab, or only a space, is not read as
 # empty; the row is refused instead of vanishing with no trace.

@@ -1,0 +1,9 @@
+# Refs #545: small undo, orchestrate, ledger and compaction rows add production lines in these crates.
+# Measured production LOC against d27dc791 (scripts/loc-count.py, tests excluded):
+# chela-context 14860 before, 14864 after; chela-policy 14000 before, 14002 after;
+# chela-tools 30618 before, 30677 after; chela 33200 before, 33204 after.
+[budgets]
+chela-context = 4
+chela-policy = 2
+chela-tools = 59
+chela = 4

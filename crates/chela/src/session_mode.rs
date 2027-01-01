@@ -11,7 +11,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -62,6 +62,8 @@ macro_rules! elog {
 /// Exit 10, the fail-closed terminal path: a spool write error, the reader or
 /// signal thread dying, input-spool overflow, a failed bootstrap.
 const FAIL_CLOSED: ExitCode = ExitCode::Internal;
+/// One framed session per process; the forced exit needs the same count without waiting.
+pub(crate) static TASKS_COMPLETED: AtomicU32 = AtomicU32::new(0);
 /// The `auth_init` handshake and the detach readiness wait (plan: 10 s each).
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The session directory expires after this long with no work frame.
@@ -123,6 +125,22 @@ impl ReaderEventSink for EmitterSink {
             answer.reply.as_str()
         });
         say_coded(&self.redactor, Some(&self.emitter), "bg", None, reply);
+    }
+    fn bg_stopped(&self, input_id: &str, target: &str, outcome: chela_transport::BgStopOutcome) {
+        self.emitter.emit_lossy(&Event::BgStopped {
+            input_id: input_id.to_string(),
+            target: target.to_string(),
+            outcome,
+        });
+        let reply = match outcome {
+            chela_transport::BgStopOutcome::Stopping => "Stopping the monitor.",
+            chela_transport::BgStopOutcome::AlreadyFinished => "The monitor has already finished.",
+            chela_transport::BgStopOutcome::NotFound => "No such monitor is running.",
+            chela_transport::BgStopOutcome::Unavailable => {
+                "The monitor cannot be stopped right now."
+            }
+        };
+        say_coded(&self.redactor, Some(&self.emitter), "bg_stop", None, reply);
     }
 }
 
@@ -999,6 +1017,13 @@ fn run_framed_loop(
                 input_events,
                 ..Default::default()
             }));
+            if session_dir.is_none() {
+                crate::interactive_signals::install_session_terminal(
+                    emitter.clone(),
+                    started,
+                    Default::default(),
+                );
+            }
             // The build's fail() only QUEUED its error during the hold, so it
             // could not see a delivery failure; the writes happened just now.
             // Delivery and the spool outrank the startup code, as on every
@@ -1047,11 +1072,15 @@ fn run_framed_loop(
             .filter(|name| match *name {
                 "proactive" => goal_check,
                 "proposals" => unattended.is_some(),
+                "bg_stop" => !input_events,
                 _ => true,
             })
             .collect();
     } else if allow_chat_commands {
-        bundle.start_facts.commands = CHAT_COMMAND_NAMES.to_vec();
+        bundle.start_facts.commands = CHAT_COMMAND_NAMES
+            .into_iter()
+            .filter(|name| *name != "bg_stop" || !input_events)
+            .collect();
     }
     bundle.start_facts.steer =
         human_frame_permitted(human_channel, allow_chat_commands, FrameKind::Steer, None);
@@ -1073,6 +1102,13 @@ fn run_framed_loop(
         facts: std::mem::take(&mut bundle.start_facts),
         input_events,
     }));
+    if session_dir.is_none() {
+        crate::interactive_signals::install_session_terminal(
+            emitter.clone(),
+            started,
+            bundle.usage_ledger.clone(),
+        );
+    }
     // chela#758: the observer fills it per response; each turn_end and process_end drains it.
     let usage_ledger = bundle.usage_ledger.clone();
     let mut last_failed = Retry::default();
@@ -1226,9 +1262,8 @@ fn run_framed_loop(
         }));
     }
 
-    let mut tasks_completed: u32 = 0;
     let mut last_work = Instant::now();
-    let (code, reason) = match &reader {
+    let (mut code, mut reason) = match &reader {
         Err(error) => {
             elog!("chela: input reader failed to start: {error}");
             (FAIL_CLOSED, Some(EndReason::ReaderDead))
@@ -1347,6 +1382,7 @@ fn run_framed_loop(
                             });
                     let compact = (frame.kind == FrameKind::Command && field("name") == "compact")
                         .then(|| {
+                            proactive::HaltControl::cancel_if_held(halt_control.as_ref(), &token);
                             let text = Some(field("args").trim()).filter(|a| !a.is_empty());
                             runtime.compact_manual(text.map(str::to_string))
                         });
@@ -1626,6 +1662,7 @@ fn run_framed_loop(
                     not_delivered(&*sink, [&frame]);
                     continue 'session;
                 }
+                proactive::HaltControl::cancel_if_held(halt_control.as_ref(), &token);
                 let (input, skill) = match skill_turn {
                     Some((name, (user_msg, skill_context))) => {
                         runtime.set_original_skill_input(field("text"), &name);
@@ -1679,11 +1716,14 @@ fn run_framed_loop(
                     runtime,
                     retried_goal.as_deref(),
                 );
-                tasks_completed += finish_turn(
-                    &emitter,
-                    &result,
-                    usage_ledger.end_turn(),
-                    &bundle.secret_redactor,
+                TASKS_COMPLETED.fetch_add(
+                    finish_turn(
+                        &emitter,
+                        &result,
+                        usage_ledger.end_turn(),
+                        &bundle.secret_redactor,
+                    ),
+                    Ordering::Relaxed,
                 );
                 report_budget_close(proactive.as_ref(), &emitter);
                 if let Some(end) = terminal_condition(&emitter, signals, &session_dir, last_work) {
@@ -1721,6 +1761,7 @@ fn run_framed_loop(
                     &bundle.start_cwd,
                     &*sink,
                     &token,
+                    halt_control.as_ref(),
                     &demux,
                     &emitter,
                     signals,
@@ -1732,11 +1773,14 @@ fn run_framed_loop(
                     if terminal_chat {
                         auth_unresolved = unresolved_auth_after_turn(auth_unresolved, &result);
                     }
-                    tasks_completed += finish_turn(
-                        &emitter,
-                        &result,
-                        usage_ledger.end_turn(),
-                        &bundle.secret_redactor,
+                    TASKS_COMPLETED.fetch_add(
+                        finish_turn(
+                            &emitter,
+                            &result,
+                            usage_ledger.end_turn(),
+                            &bundle.secret_redactor,
+                        ),
+                        Ordering::Relaxed,
                     );
                     if let Some(halt) = &halt_control {
                         halt.report_hard(&mut report_stop);
@@ -1772,10 +1816,14 @@ fn run_framed_loop(
     if demux.stdin_closed() && reason == Some(EndReason::ReaderDead) {
         _exit_guard.finish(bundle.background.as_deref());
     }
+    // Catch SIGINT during orderly teardown without overriding a fail-closed outcome.
+    if code != FAIL_CLOSED && matches!(signals.outcome(), Some((ExitCode::Interrupted, _))) {
+        (code, reason) = (ExitCode::Interrupted, Some(EndReason::Signal));
+    }
     let code = end_session(
         &emitter,
         &session_dir,
-        tasks_completed,
+        TASKS_COMPLETED.load(Ordering::Relaxed),
         started,
         framed_exit_code(code, reason, auth_unresolved),
         reason,
@@ -2164,6 +2212,7 @@ fn run_wake_turn<
     cwd: &Path,
     sink: &dyn ReaderEventSink,
     token: &CancellationToken,
+    halt: Option<&proactive::HaltControl>,
     demux: &Demux,
     emitter: &StreamEmitter,
     signals: &SignalThread,
@@ -2173,6 +2222,7 @@ fn run_wake_turn<
     if !begin_turn(token, demux, emitter, signals, session_dir, last_work) {
         return None;
     }
+    proactive::HaltControl::cancel_if_held(halt, token);
     let goal = TurnGoal::begin(runtime, cwd, true);
     emitter.defer_task_start(task_start);
     demux.open_steering();
@@ -2298,6 +2348,9 @@ fn failed_closed(emitter: &StreamEmitter, session_dir: &Option<PathBuf>) -> bool
     emitter.spool_failed() || (session_dir.is_none() && emitter.delivery_failed())
 }
 
+/// The longest wait for a forced exit that already told how the session ended.
+const FORCED_EXIT_WAIT: Duration = Duration::from_secs(10);
+
 /// chela#651 P1d: emit `process_end` with the code the process exits with, so a
 /// session that failed closed (an event lost at close included) says so on the
 /// wire; a `process_end` that is itself lost still fails the exit status.
@@ -2316,6 +2369,16 @@ fn end_session(
         code
     };
     emitter.emit_lossy(&process_end(tasks, started, code, reason, spend));
+    // A forced exit that wrote its own end first also ends the process, after its sweep.
+    // Leave that to it: returning here could exit with a code the event did not name.
+    let waited = Instant::now();
+    while emitter
+        .process_end_code()
+        .is_some_and(|told| told != code.code())
+        && waited.elapsed() < FORCED_EXIT_WAIT
+    {
+        std::thread::sleep(Duration::from_millis(25));
+    }
     final_exit_code(emitter, session_dir, code, reason)
 }
 
@@ -2657,6 +2720,7 @@ mod tests {
                 label: "watch".into(),
                 age_secs: 4,
                 idle_secs: None,
+                target: Some("monitor:session:0000000a:1767225600000".into()),
             }],
             queued: 2,
             omitted: 1,
@@ -2685,6 +2749,21 @@ mod tests {
         assert!(all[2].get("omitted").is_none(), "{}", all[2]);
         assert_eq!(all[3]["type"], "command_reply");
         assert_eq!(all[3]["lines"][0], "Background: state unavailable");
+
+        sink.bg_stopped(
+            "s1",
+            "monitor:session:0000000a:1767225600000",
+            chela_transport::BgStopOutcome::Stopping,
+        );
+        let all = events();
+        assert_eq!(all.len(), 6);
+        assert_eq!(all[4]["type"], "bg_stopped");
+        assert_eq!(all[4]["input_id"], "s1");
+        assert_eq!(all[4]["target"], "monitor:session:0000000a:1767225600000");
+        assert_eq!(all[4]["outcome"], "stopping");
+        assert_eq!(all[5]["type"], "command_reply");
+        assert_eq!(all[5]["command"], "bg_stop");
+        assert_eq!(all[5]["lines"].as_array().map(Vec::len), Some(1));
     }
 
     /// chela#417: the `task_start` a framed prompt emits gives the plan its task number
@@ -3047,7 +3126,7 @@ mod tests {
     fn quiet_signals() -> SignalThread {
         SignalThread {
             exited: Arc::new(AtomicBool::new(false)),
-            collected: Arc::new(AtomicBool::new(false)),
+            collected: Arc::new(std::sync::atomic::AtomicI32::new(0)),
         }
     }
 
@@ -3138,6 +3217,37 @@ mod tests {
         }
     }
 
+    /// The forced exit told 143; the orderly end must not end the process with 0 before it.
+    #[test]
+    fn an_orderly_end_leaves_the_exit_to_a_forced_exit_that_told_its_code() {
+        let capture = approval_gate::Shared::default();
+        let emitter = StreamEmitter::new(Box::new(capture.clone()), "t");
+        let forced = Event::ProcessEnd {
+            tasks_completed: 0,
+            total_cost_usd: None,
+            duration_secs: 0.0,
+            exit_code: 143,
+            reason: Some(EndReason::Signal),
+            usage: None,
+        };
+        assert!(emitter.emit_signal_terminal(&forced, Duration::from_secs(30)));
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let code = end_session(
+                &emitter,
+                &None,
+                0,
+                Instant::now(),
+                ExitCode::Clean,
+                None,
+                (None, None),
+            );
+            let _ = done.send(code);
+        });
+        assert!(ended.recv_timeout(Duration::from_millis(500)).is_err());
+        assert_eq!(capture.events().len(), 1, "one process_end");
+    }
+
     #[test]
     fn unresolved_framed_auth_only_changes_a_clean_exit() {
         let auth = Err(RuntimeError::auth("expired"));
@@ -3219,7 +3329,7 @@ mod tests {
             Instant::now()
         ));
         signals.exited.store(true, Ordering::SeqCst);
-        signals.collected.store(true, Ordering::SeqCst);
+        signals.collected.store(libc::SIGTERM, Ordering::SeqCst);
         assert!(!turn_may_start(
             &demux,
             &emitter,
@@ -3299,7 +3409,7 @@ mod tests {
                 move || token.cancel()
             },
         };
-        let seen = AtomicBool::new(false);
+        let seen = std::sync::atomic::AtomicI32::new(0);
         let mut signals = vec![Ok(libc::SIGTERM), Ok(libc::SIGINT)].into_iter();
         let forced = std::cell::Cell::new(None);
         collect_signals(
@@ -3317,11 +3427,14 @@ mod tests {
             },
             |code| forced.set(Some(code)),
         );
-        assert!(seen.load(Ordering::SeqCst));
+        assert!(seen.load(Ordering::SeqCst) != 0);
         assert_eq!(forced.get(), Some(128 + libc::SIGINT));
 
         // One signal only: the session ends normally and nothing is forced.
-        let (exited, seen) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false));
+        let (exited, seen) = (
+            Arc::new(AtomicBool::new(false)),
+            std::sync::atomic::AtomicI32::new(0),
+        );
         let guard = TerminalGuard {
             flag: exited.clone(),
             cancel: || {},
@@ -3334,7 +3447,7 @@ mod tests {
             || signals.next().unwrap(),
             |c| forced.set(Some(c)),
         );
-        assert!(exited.load(Ordering::SeqCst) && seen.load(Ordering::SeqCst));
+        assert!(exited.load(Ordering::SeqCst) && seen.load(Ordering::SeqCst) == libc::SIGTERM);
         assert_eq!(forced.get(), None);
     }
 
@@ -4035,6 +4148,7 @@ mod tests {
                 dir.path(),
                 &sink,
                 &token,
+                None,
                 demux,
                 &emitter,
                 signals,
@@ -4046,7 +4160,7 @@ mod tests {
         ended.halt();
         assert!(run(&ended, &quiet_signals(), "/proactive off").is_none());
         let signals = quiet_signals();
-        signals.collected.store(true, Ordering::SeqCst);
+        signals.collected.store(libc::SIGTERM, Ordering::SeqCst);
         signals.exited.store(true, Ordering::SeqCst);
         assert!(run(&Demux::default(), &signals, "/proactive off").is_none());
         assert!(requests.lock().unwrap().is_empty());
@@ -4086,7 +4200,7 @@ mod tests {
         assert!(!token.is_cancelled(), "a stale interrupt is re-armed away");
         demux.set_turn_running(false);
         // The signal thread published then cancelled; the re-arm erases the cancel.
-        signals.collected.store(true, Ordering::SeqCst);
+        signals.collected.store(libc::SIGTERM, Ordering::SeqCst);
         signals.exited.store(true, Ordering::SeqCst);
         token.cancel();
         assert!(!begin_turn(

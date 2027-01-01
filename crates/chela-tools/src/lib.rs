@@ -5065,8 +5065,7 @@ impl ApiClient for AnthropicRuntimeClient {
             // a turn frame: it neither takes the notice nor disarms it. The flag changes
             // before `send_turn`, which is safe because every error path drops the session
             // and the next spawn clears it.
-            let is_summariser =
-                request.system_prompt == [chela_kernel::COMPACT_SUMMARY_SYSTEM.to_string()];
+            let is_summariser = is_compaction_summary(&request);
             let end_notice =
                 request.turn_skill.is_none() && !is_summariser && self.skill_in_history;
             if end_notice || skill.is_some() {
@@ -5743,10 +5742,16 @@ fn agent_turn_preamble(
     }
 }
 
-/// chela#174: the per-request tail text every per-request provider sends:
+fn is_compaction_summary(request: &ApiRequest) -> bool {
+    request.task_state.is_none()
+        && request.ledger_block.is_none()
+        && request.turn_skill.is_none()
+        && request.system_prompt == [chela_kernel::COMPACT_SUMMARY_SYSTEM]
+}
+
+/// chela#174: the tail payload shared by the three per-request providers:
 /// `task_state`, then the cached `ledger_block`, joined by a blank line (either
-/// may be absent). One helper so all three providers emit the same bytes the
-/// single `task_state` tail carried before the ledger block became its own field.
+/// may be absent). Each provider wraps and sends that payload in its own format.
 fn request_tail_text(request: &ApiRequest) -> Option<String> {
     match (
         request.task_state.as_deref(),
@@ -8680,6 +8685,39 @@ mod tests {
         let mut frames = super::TurnContextFrames::default();
         assert!(frames.next(&["r".to_string()], true, false).is_some());
         assert_eq!(frames.next(&[], true, false), None);
+    }
+
+    #[test]
+    fn summary_bypass_requires_no_state_or_skill() {
+        use chela_kernel::ApiRequest;
+
+        let summary = ApiRequest {
+            system_prompt: vec![chela_kernel::COMPACT_SUMMARY_SYSTEM.into()],
+            task_state: None,
+            ledger_block: None,
+            turn_skill: None,
+            messages: vec![],
+        };
+        assert!(super::is_compaction_summary(&summary));
+        for request in [
+            ApiRequest {
+                task_state: Some("state".into()),
+                ..summary.clone()
+            },
+            ApiRequest {
+                ledger_block: Some("ledger".into()),
+                ..summary.clone()
+            },
+            ApiRequest {
+                turn_skill: Some(chela_kernel::conversation::TurnSkill {
+                    text: "skill".into(),
+                    first_request: true,
+                }),
+                ..summary
+            },
+        ] {
+            assert!(!super::is_compaction_summary(&request), "{request:?}");
+        }
     }
 
     /// chela#553: a compaction summariser request gets no frame and neither retires nor arms

@@ -734,7 +734,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     a hook, a tier or an approval prompt can still
     refuse or ask. `commands` (chela#609, omitted when empty) lists the names a `command` frame
     may carry in this session. Without the channel, `--allow-chat-commands` lists only
-    `compact`, `goal` and `bg`. `steer: true` is present when the framed session accepts signed
+    `compact`, `goal`, `bg` and `bg_stop`. `steer: true` is present when the framed session accepts signed
     steers (with `--approval-channel` or `--allow-chat-commands`), and omitted otherwise.
     `steer_outcomes: true` accompanies it and advertises reply-only steering and receipts.
     `bash_override: true` (omitted when false) says a policy override, the
@@ -1285,15 +1285,16 @@ resume(session_id) -> session                           # reattach from SQLite s
     **typed command** (chela#609): `command {name, args}` is a work frame, acked at once and run
     between turns in arrival order with prompts. The signature, envelope and fencing are checked
     first, then permission, then the payload's shape. Without `--approval-channel`, only the exact
-    names `compact`, `goal` and `bg` are admitted, and only with `--allow-chat-commands`. With that flag
+    names `compact`, `goal`, `bg` and `bg_stop` are admitted, and only with `--allow-chat-commands`. With that flag
     alone, every other name, including `proactive` and `proposals`, gets `input_ack` with status
     `rejected` and reason `no_human_channel`, with no `command_reply`. A missing or non-string
     name is refused the same way. `--allow-set-model` does not admit commands. With the channel,
-    `name` is normally one of `process_start.commands` (`status`, `bg`, `skills`, `model`, `tasks`,
+    `name` is normally one of `process_start.commands` (`status`, `bg`, `bg_stop`, `skills`, `model`, `tasks`,
     `orchestrate`, `goal`, `compact`, `retry`, `changes`, `diff`, `undo`, `redo`, plus `proactive`
     with `--proactive` and `proposals` with `--unattended`). For any admitted frame, `args` is
     a string of at most 4096 bytes in one line (no line
-    break and no control character but a tab); for `model` it is empty or `--list` (a name goes through `set_model`), for `retry` empty. Unknown names or invalid
+    break and no control character but a tab); for `model` it is empty or `--list` (a name goes through `set_model`), for `retry` empty, for `bg_stop` one
+    monitor target of at most 80 bytes. Unknown names or invalid
     `args` are `malformed`. With the channel, a framed `proactive` or `proposals` command
     without its flag gets `command_reply` with code `unavailable`. Other extra keys are ignored.
     Both loops call the same functions, so the refusals are the same
@@ -1310,7 +1311,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     and there is no retry target, `retry_failed` says the wake cannot be retried.
     A signed `proposals approve` runs with interrupts enabled.
     While a hard STOP is in force, each approval is refused before its action starts.
-    Each hard STOP hold can interrupt one running turn and emits one `killed_by_switch`.
+    A hard STOP keeps cancelling running turns and emits one `killed_by_switch` per hold.
     A resume reports an unseen hold before releasing it.
     A `tasks` command holds the next turn for up to about 34 s, while the
     reader goes on. A client sends the frame only when `commands` lists the name.
@@ -1325,6 +1326,16 @@ resume(session_id) -> session                           # reattach from SQLite s
     receipts on (`--approval-channel` and `CHELA_INPUT_EVENTS=1`): then `bg` keeps the
     ordinary queued path (`input_received`, `input_taken`, then its `command_reply`, with
     no `bg_state`), since a client may take a mid-turn `user` take as a turn boundary.
+    A `bg_stop` takes one monitor `target` from `bg_state` (`monitor:session:…` or
+    `monitor:bridge:…`) and is answered by the reader directly, during a turn too, without a
+    model request or the work queue: `input_ack` accepted, then `bg_stopped {input_id, target,
+    outcome}` with `stopping`, `already_finished`, `not_found` or `unavailable`, then its reply.
+    It only asks the reaper to end that monitor now, through the same SIGTERM, grace and SIGKILL
+    path as its time limit, so the reader never signals or waits; a program that ignores SIGTERM
+    is killed after the grace time. `stopping` means the request was taken; a client reads `bg`
+    again to see it gone. A malformed target stops nothing. The finished result stays readable
+    by `monitor_check` and is marked `stopped_by_user` instead of `timed_out` when the user's
+    stop ended the program.
     A turn counts as running while `compact`
     works, so an `interrupt` cancels it and leaves the history; one that comes later is refused
     `no_turn_running`. A billing error is the plain REPL's `credits_exhausted` `error` event, then
@@ -1359,7 +1370,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     prompts (a merged prompt counts once), but not steers in the running turn's inbox.
     Dropped queued work gets `input_ack` with `not_delivered`, not an `input_taken`.
     `bg` with empty `args` is queued and taken like other commands when receipts are on,
-    and produces no `bg_state`.
+    and produces no `bg_state`. A well-formed `bg_stop` is refused `unsupported_in_this_phase`, never
+    enters the queue, and is not listed in `process_start.commands`.
     Without either opt-in, ordinary work has no queue receipts and
     `process_start.input_events` is absent. The environment flag is not passed to children.
     **steer** (chela#609, `--approval-channel` or `--allow-chat-commands`, refused
@@ -1416,7 +1428,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     replayed. `chela doctor --json` reports `allow_set_model`; a chela without that key refuses
     the flag as an unknown argument.
     **`--allow-chat-commands`** (chela#761, framed interactive input only): without the approval
-    channel, admits signed `steer` and the `compact`, `goal` and `bg` commands, and nothing else.
+    channel, admits signed `steer` and the `compact`, `goal`, `bg` and `bg_stop` commands, and nothing else.
     The client can already send a signed `prompt`; these frames do not grant new tool, file,
     or approval authority. The process is not hardened, so the frame MAC is the only
     authenticity check. Use a fresh key per session. The flag does not enable attachments,
