@@ -1,0 +1,11 @@
+# Refs chela#545 batch J: mask MCP endpoint text at the error and diagnostic sinks,
+# surface incomplete Responses reasons, restore queued notes on unsent turns,
+# and mask reports and session text before selecting or bounding what is shown.
+# Measured production LOC against 468f6050 using scripts/loc-count.py:
+# chela 33415 before, 33428 after; chela-kernel 24304 before, 24329 after;
+# chela-providers 13759 before, 13766 after; chela-rpc 1736 before, 1811 after.
+[budgets]
+chela = 13
+chela-kernel = 25
+chela-providers = 6
+chela-rpc = 64

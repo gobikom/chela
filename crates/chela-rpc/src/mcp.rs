@@ -560,6 +560,20 @@ pub enum McpError {
     ToolName(String),
 }
 
+impl McpError {
+    fn mask_endpoint(self, url: &str) -> Self {
+        match self {
+            Self::Protocol(text) => Self::Protocol(mask_mcp_http_url(url, &text)),
+            Self::ToolCall(text) => Self::ToolCall(mask_mcp_http_url(url, &text)),
+            Self::Io(error) => Self::Io(std::io::Error::new(
+                error.kind(),
+                mask_mcp_http_url(url, &error.to_string()),
+            )),
+            error => error,
+        }
+    }
+}
+
 impl std::fmt::Display for McpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1042,7 +1056,11 @@ impl McpClient {
         let result = resp
             .result
             .ok_or_else(|| McpError::ToolCall("no result returned".into()))?;
-        parse_tool_result(result)
+        let parsed = parse_tool_result(result);
+        match &self.transport {
+            Transport::Http(io) => parsed.map_err(|e| e.mask_endpoint(&io.url)),
+            Transport::Stdio(_) => parsed,
+        }
     }
 
     /// Discovered tool definitions.
@@ -1087,12 +1105,19 @@ impl McpClient {
         };
 
         match outcome {
-            Ok(Ok(resp)) => Ok(resp),
+            Ok(Ok(mut resp)) => {
+                if let (Transport::Http(io), Some(error)) = (&self.transport, &mut resp.error) {
+                    error.message = mask_mcp_http_url(&io.url, &error.message);
+                }
+                Ok(resp)
+            }
             Ok(Err(e)) => {
                 self.broken = true;
                 // chela#517 B5: failure path — surface whatever the server
                 // said on stderr before failing (quiet mode held it back).
-                if diagnostics.enabled() && matches!(&self.transport, Transport::Stdio(_)) {
+                if let Transport::Http(io) = &self.transport {
+                    Err(e.mask_endpoint(&io.url))
+                } else if diagnostics.enabled() {
                     Err(annotate_with_stderr_tail(&self.name, e))
                 } else {
                     Err(e)
@@ -1136,7 +1161,10 @@ impl McpClient {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => {
                 self.broken = true;
-                Err(e)
+                Err(match &self.transport {
+                    Transport::Http(io) => e.mask_endpoint(&io.url),
+                    Transport::Stdio(_) => e,
+                })
             }
             Err(_) => {
                 self.broken = true;
@@ -1218,6 +1246,7 @@ async fn read_stdio_response(
 impl HttpIo {
     fn new(url: String, auth_token: Option<String>) -> Result<Self, McpError> {
         let client = crate::tls::client_builder()
+            .referer(false)
             .build()
             .map_err(|e| McpError::Spawn(format!("failed to build HTTP client: {e}")))?;
         Ok(Self {
@@ -1278,7 +1307,14 @@ impl HttpIo {
             .to_ascii_lowercase();
 
         if content_type.contains("text/event-stream") {
-            read_sse_response(server_name, response.bytes_stream(), req.id, diagnostics).await
+            read_sse_response(
+                server_name,
+                &self.url,
+                response.bytes_stream(),
+                req.id,
+                diagnostics,
+            )
+            .await
         } else {
             let body = response.text().await.map_err(|e| {
                 McpError::Protocol(format!(
@@ -1332,19 +1368,58 @@ impl HttpIo {
     }
 }
 
+fn mcp_http_origin(url: &reqwest::Url) -> String {
+    url.origin().ascii_serialization()
+}
+
+/// Replace only the configured and URL-serialized endpoint spellings in diagnostics.
+fn mask_mcp_http_url(configured: &str, text: &str) -> String {
+    let Ok(url) = reqwest::Url::parse(configured) else {
+        return if configured.is_empty() {
+            text.to_owned()
+        } else {
+            text.replace(configured, "<invalid MCP URL>")
+        };
+    };
+    let origin = mcp_http_origin(&url);
+    let raw = configured.split('#').next().unwrap_or(configured);
+    let raw_tail = raw.split_once("://").and_then(|(_, rest)| {
+        let start = rest.find(['/', '?'])?;
+        rest[start..].starts_with('/').then_some(&rest[start..])
+    });
+    let serialized = url.as_str().split('#').next().unwrap_or(url.as_str());
+    let tail_len = url.path().len() + url.query().map_or(0, |q| q.len() + 1);
+    let tail = &serialized[serialized.len() - tail_len..];
+    let mut hits = [configured, raw, url.as_str(), serialized]
+        .into_iter()
+        .chain(raw_tail.into_iter().chain([tail]).filter(|s| s.len() > 1))
+        .flat_map(|s| text.match_indices(s))
+        .collect::<Vec<_>>();
+    hits.sort_unstable_by_key(|&(start, s)| (start, std::cmp::Reverse(s.len())));
+    let (mut out, mut cursor) = (String::new(), 0);
+    for (start, value) in hits {
+        if start >= cursor {
+            out.push_str(&text[cursor..start]);
+            out.push_str(&origin);
+            cursor = start + value.len();
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
 fn http_post_error(url: &str, error: reqwest::Error) -> McpError {
     if error.is_timeout() {
-        McpError::Timeout
-    } else if error.is_connect() {
+        return McpError::Timeout;
+    }
+    let text = format!("POST {url} failed: {}", crate::tls::render_cause(&error));
+    if error.is_connect() {
         McpError::Io(std::io::Error::new(
             std::io::ErrorKind::ConnectionRefused,
-            format!("POST {url} failed: {}", crate::tls::render_cause(&error)),
+            text,
         ))
     } else {
-        McpError::Protocol(format!(
-            "POST {url} failed: {}",
-            crate::tls::render_cause(&error)
-        ))
+        McpError::Protocol(text)
     }
 }
 
@@ -1365,6 +1440,7 @@ fn http_status_error(status: reqwest::StatusCode, url: &str) -> McpError {
 /// keepalive comments are skipped, mirroring the stdio id-matching loop.
 async fn read_sse_response(
     server_name: &str,
+    url: &str,
     stream: impl futures_util::Stream<Item = Result<impl AsRef<[u8]>, reqwest::Error>>,
     expected_id: u64,
     diagnostics: McpDiagnostics,
@@ -1410,7 +1486,8 @@ async fn read_sse_response(
                                 Ok(resp) if resp.id == Some(expected_id) => return Ok(resp),
                                 Ok(resp) if resp.is_notification() => {
                                     diagnostics.log(format_args!(
-                                        "[mcp:{server_name}:notification] {data}"
+                                        "[mcp:{server_name}:notification] {}",
+                                        mask_mcp_http_url(url, &data)
                                     ));
                                 }
                                 Ok(resp) => {
@@ -1421,7 +1498,8 @@ async fn read_sse_response(
                                 }
                                 Err(e) => {
                                     diagnostics.log(format_args!(
-                                        "[mcp:{server_name}:parse-error] {e}: {data}"
+                                        "[mcp:{server_name}:parse-error] {}",
+                                        mask_mcp_http_url(url, &format!("{e}: {data}"))
                                     ));
                                 }
                             }
@@ -1547,9 +1625,15 @@ def respond(obj):
         let chunks = futures_util::stream::iter([Ok(
             &b"data: CANARY-SSE\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n"[..],
         )]);
-        let response = read_sse_response("sse", chunks, 1, McpDiagnostics::Silent)
-            .await
-            .unwrap();
+        let response = read_sse_response(
+            "sse",
+            "http://127.0.0.1/",
+            chunks,
+            1,
+            McpDiagnostics::Silent,
+        )
+        .await
+        .unwrap();
         assert_eq!(response.id, Some(1));
         assert!(take_test_diagnostics().is_empty());
     }
@@ -2155,6 +2239,97 @@ for line in sys.stdin:
         }
     }
 
+    async fn read_request_head(socket: &mut tokio::net::TcpStream) -> String {
+        let mut reader = BufReader::new(socket);
+        let mut head = String::new();
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                return head;
+            }
+            head.push_str(&line);
+        }
+    }
+
+    #[tokio::test]
+    async fn http_redirect_does_not_send_a_referer() {
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp?key=made-up", upstream.local_addr().unwrap());
+        let location = format!("http://{}/target", target.local_addr().unwrap());
+        let redirect = tokio::spawn(async move {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            assert!(read_request_head(&mut socket)
+                .await
+                .starts_with("POST /mcp?key=made-up "));
+            let response = format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n");
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let destination = tokio::spawn(async move {
+            let (mut socket, _) = target.accept().await.unwrap();
+            let head = read_request_head(&mut socket).await;
+            socket
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .await
+                .unwrap();
+            head
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            HttpIo::new(url, None)
+                .unwrap()
+                .send_notification("test", &jsonrpc::Notification::new("test", None)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        redirect.await.unwrap();
+        let head = destination.await.unwrap();
+        assert!(head.starts_with("POST /target "));
+        assert!(
+            !head
+                .lines()
+                .any(|line| line.to_ascii_lowercase().starts_with("referer:")),
+            "redirect must not send Referer"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_masks_endpoint_spellings_in_rpc_errors_and_sse_diagnostics() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let raw = format!("{origin}/mock path?test=made-up");
+        let normalized = raw.replace(' ', "%20");
+        let (raw_path, normalized_path) = ("/mock path?test=made-up", "/mock%20path?test=made-up");
+        let echoed = format!("{raw} {normalized} {raw_path} {normalized_path}");
+        let note = json!({"jsonrpc": "2.0", "method": "notifications/message", "params": echoed});
+        let error = json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": echoed}});
+        let body = format!("data: {note}\n\ndata: invalid {echoed}\n\ndata: {error}\n\n");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request_head(&mut socket).await;
+            let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let failure = McpClient::connect("test", &http_config(raw)).await;
+        server.await.unwrap();
+        let Err(error) = failure else {
+            panic!("initialize should fail")
+        };
+        let expected = [origin.as_str(); 4].join(" ");
+        assert_eq!(
+            error.to_string(),
+            format!("mcp protocol: initialize failed: JSON-RPC error -1: {expected}")
+        );
+        let logs = take_test_diagnostics();
+        assert_eq!(logs.len(), 2);
+        for line in logs {
+            assert!(line.contains(&expected));
+            assert!(!line.contains("made-up"));
+        }
+    }
+
     /// chela#452: answers one request with headers promising 64 body bytes and a 5-byte body, then closes, so the client's body read fails mid-stream.
     async fn serve_cut_body(listener: tokio::net::TcpListener, content_type: &'static str) {
         let (mut socket, _) = listener.accept().await.unwrap();
@@ -2308,9 +2483,10 @@ for line in sys.stdin:
         let msg = err.to_string();
         assert!(msg.contains("HTTP 500"), "status in error: {msg}");
         assert!(
-            msg.contains(&format!("http://{addr}/mcp")),
-            "url in error: {msg}"
+            msg.ends_with(&format!(" from http://{addr}")),
+            "origin in error: {msg}"
         );
+        assert!(!msg.contains("/mcp"), "only the origin is shown: {msg}");
     }
 
     #[tokio::test]
@@ -2356,7 +2532,9 @@ for line in sys.stdin:
             panic!("expected I/O error, got {err:?}");
         };
         assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
-        assert!(err.to_string().starts_with(&format!("POST {url} failed: ")));
+        assert!(err
+            .to_string()
+            .starts_with(&format!("POST http://{addr} failed: ")));
     }
 
     /// chela#452: the refusal names its cause, not only "error sending request".

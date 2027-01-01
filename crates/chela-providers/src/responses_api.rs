@@ -1072,13 +1072,16 @@ fn parse_sse_frame_with_warnings_for(
             // events) MUST NOT vanish into `_ => {}`: the user would see only
             // a generic "may be truncated" warning with the cause discarded
             // (multi-agent review R2). Extract and surface the reason.
-            let reason = value
-                .pointer("/response/error/message")
-                .or_else(|| value.pointer("/error/message"))
-                .or_else(|| value.pointer("/error"))
-                .or_else(|| value.get("message"))
-                .and_then(Value::as_str)
-                .unwrap_or("no message in error event");
+            let reason = [
+                "/response/error/message",
+                "/error/message",
+                "/error",
+                "/message",
+                "/response/incomplete_details/reason",
+            ]
+            .into_iter()
+            .find_map(|path| value.pointer(path).and_then(Value::as_str))
+            .unwrap_or("no message in error event");
             let code = value
                 .pointer("/response/error/code")
                 .or_else(|| value.pointer("/error/code"))
@@ -1101,7 +1104,11 @@ fn parse_sse_frame_with_warnings_for(
                 one_line(reason)
             );
             if stream_error.is_none() {
-                *stream_error = Some(format!("{event_type} ({label}): {reason}"));
+                *stream_error = Some(format!(
+                    "{event_type} ({}): {}",
+                    one_line(label),
+                    one_line(reason)
+                ));
             }
         }
         "response.completed" => {
@@ -2483,6 +2490,17 @@ mod tests {
             &mut err,
         );
         assert!(tools.iter().all(|(_, _, _, input, _)| input.is_empty()));
+    }
+
+    #[test]
+    fn incomplete_event_reports_the_reason_without_an_error_message() {
+        let (_, completed, error) = replay_frames(concat!(
+            "event: response.incomplete\n",
+            "data: {\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n",
+        ));
+        assert!(!completed);
+        let error = error.expect("incomplete response must remain an error");
+        assert!(error.contains("max_output_tokens"), "{error}");
     }
 
     #[test]
