@@ -7134,7 +7134,7 @@ mod unfinished_warning_tests {
         // serde reads an array as a struct by position; neither level may be one.
         const USAGE_AN_ARRAY: &str = concat!(
             "event: response.completed\ndata: {\"response\":{\"model\":\"gpt-6.1-terra\",",
-            "\"usage\":[1,1,null]}}\n\n",
+            "\"usage\":[1,1,2,null]}}\n\n",
         );
         const DETAILS_AN_ARRAY: &str = concat!(
             "event: response.completed\ndata: {\"response\":{\"model\":\"gpt-6.1-terra\",",

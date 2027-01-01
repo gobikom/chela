@@ -93,7 +93,7 @@ turn cap, no env_pass and no stream parser. Both authenticate with subscription 
 - `report.py` refuses a report mixing paired and fair arms unless `--allow-mixed` is given, and
   pair deltas are labelled order-insensitively.
 - Turn cap: `CHELA_MAX_ITERATIONS` for chela-codex; `codex exec` has no cap flag.
-- The model id is `gpt-6.2-sol`, chosen by the owner. chela passes the id through after the `chatgpt-codex/` prefix, but its price table does not list it, so chela-codex cost is expected to be unpriced: the record sets `cost_unpriced_expected` and the report shows `unpriced` in the cost cell (it is not a missing or weakened cost, and `$ per pass` leaves it out).
+- The model id is `gpt-6.2-sol`, chosen by the owner. chela passes the id through after the `chatgpt-codex/` prefix, but its price table prices only the bare API-key id, not a subscription one, so chela-codex cost is expected to be unpriced: the record sets `cost_unpriced_expected` and the report shows `unpriced` in the cost cell (it is not a missing or weakened cost, and `$ per pass` leaves it out).
 - `--no-sandbox` is refused for both, and for plain `codex` too, as defense in depth.
 
 - **Empty config.** The sandbox HOME is an empty tmpfs. No arm binds `~/.claude.json`, a
