@@ -1,0 +1,11 @@
+# Refs chela#601: raw provider error bodies are read with their JSON escapes on every display
+# path, and registered values (also as JSON spells them) are masked on the complete tool result before it is cut.
+# Measured production LOC against main 61922473 (scripts/loc-count.py, tests excluded):
+# chela 32996 before, 33007 after; chela-context 14784 before, 14844 after;
+# chela-transport 13229 before, 13235 after; chela-tools 30494 before, 30560 after;
+# chela-providers 13759 before, 13760 after (at its cap).
+[budgets]
+chela = 11
+chela-context = 60
+chela-transport = 6
+chela-tools = 66

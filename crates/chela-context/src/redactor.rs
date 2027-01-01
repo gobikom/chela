@@ -837,6 +837,13 @@ impl SecretRedactor {
             .filter(|(_, v)| !v.is_empty())
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        // chela#601: a tool result is JSON text, where such a value stands as JSON writes it.
+        let written = entries.iter().filter_map(|(k, v)| {
+            let json = serde_json::to_string(v).ok()?;
+            let inner = &json[1..json.len() - 1];
+            (inner != v).then(|| (k.clone(), inner.to_string()))
+        });
+        entries.extend(written.collect::<Vec<_>>());
         entries.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
         Self {
             entries: Arc::new(entries),
@@ -873,6 +880,17 @@ impl SecretRedactor {
     /// Replace every known secret value in `text` with `[REDACTED:<key>]`, all matches joined (#541).
     pub fn redact(&self, text: &str) -> String {
         replace_spans(text, self.known_spans(text, false))
+    }
+
+    /// [`Self::redact`], plus the byte ranges of the markers in the result: those it
+    /// inserted and those an earlier masking left there.
+    pub fn redact_marked(&self, text: &str) -> (String, Vec<std::ops::Range<usize>>) {
+        let (out, mut marks) =
+            chela_transport::scrub::replace_spans_marked(text, self.known_spans(text, false));
+        marks.extend(marker_ranges(&out, self.marker_label_window(), |label| {
+            is_pattern_label(label) || self.entries.iter().any(|(k, _)| k == label)
+        }));
+        (out, marks)
     }
 
     /// The one way a display sink runs (chela#66 round 2). `Sink` lists every sink; each match
@@ -2141,6 +2159,28 @@ mod tests {
         serde_json::from_str::<serde_json::Value>(&s).expect("valid JSON after redaction");
     }
 
+    /// chela#601: a value with characters JSON escapes is masked in JSON text too, and the
+    /// text stays valid JSON; a value without them adds no second spelling.
+    #[test]
+    fn a_value_json_escapes_is_masked_in_json_text() {
+        for value in [
+            "qu\"ote-value",
+            "back\\slash-value",
+            "line\nbreak-value",
+            "ta\tb-\u{1}",
+        ] {
+            let r = SecretRedactor::new(&secrets(&[("V", value)]));
+            let text = serde_json::json!({"out": format!("pre {value} post")}).to_string();
+            assert_eq!(r.redact(&text), r#"{"out":"pre [REDACTED:V] post"}"#);
+            assert_eq!(
+                r.redact(&format!("pre {value} post")),
+                "pre [REDACTED:V] post"
+            );
+        }
+        let plain = SecretRedactor::new(&secrets(&[("V", "plain-value-\u{e01}")]));
+        assert_eq!(plain.entries.len(), 1);
+    }
+
     #[test]
     fn secret_containing_backslash_preserves_json() {
         let r = SecretRedactor::new(&secrets(&[("BS", "back\\slash")]));
@@ -3062,7 +3102,9 @@ mod tests {
             );
             assert!(out.starts_with(r#"{"stdout": "x "#), "{out}");
             assert!(out.ends_with(r#" y"}"#), "{out}");
-            assert_ne!(r.redact_for_display(raw), out, "fails on main: {raw}");
+            // The spelling JSON itself writes is known to every sink; the others only here.
+            let written = ["BUX_Q", "BUX_BS", "BUX_TAB", "BUX_NL"].contains(&name);
+            assert_eq!(r.redact_for_display(raw) == out, written, "{raw}");
         }
         for benign in [r"C:\new\path", r"tail \", r"\uD83D lone", r"\u12 short"] {
             assert_eq!(r.redact_for_display_json(benign), benign);
@@ -6771,5 +6813,219 @@ mod p51_opener_tests {
                 }
             }
         }
+    }
+}
+
+/// Rule A: the JSON reading is a superset of the display reading on raw bodies; ordinary
+/// text is unchanged and nothing masked before becomes readable.
+#[cfg(test)]
+mod json_reading_rule_tests {
+    use super::SecretRedactor;
+    use std::collections::HashMap;
+
+    const SECRET_VALUES: &[(&str, &str)] = &[
+        ("P_KEY_A", "Qa7SyNtHeTiCbLuEcEdAr9817"),
+        ("P_KEY_B", "XyZ9InVeNtEdMaRkErVaLuEAbCdEfGh"),
+        ("P_KEY_C", "ZzInVeNtEdMiXeDcAsEaBcDeFgHiJkLm"),
+    ];
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn chars(&mut self, alphabet: &[u8], len: usize) -> String {
+            (0..len)
+                .map(|_| alphabet[self.below(alphabet.len())] as char)
+                .collect()
+        }
+        fn piece(&mut self, alphabet: &[u8], max: usize) -> String {
+            let len = self.below(max.max(1));
+            self.chars(alphabet, len)
+        }
+    }
+
+    fn redactor() -> SecretRedactor {
+        let map: HashMap<String, String> = SECRET_VALUES
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        SecretRedactor::new(&map)
+    }
+
+    fn escaped_all(s: &str) -> String {
+        s.encode_utf16().map(|u| format!("\\u{u:04x}")).collect()
+    }
+
+    fn escaped_some(rng: &mut Rng, s: &str) -> String {
+        let mut out = String::new();
+        for (i, c) in s.chars().enumerate() {
+            if rng.below(3) == 0 || (i == 0 && rng.below(2) == 0) {
+                for u in c.encode_utf16(&mut [0; 2]).iter() {
+                    out.push_str(&format!("\\u{u:04x}"));
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    fn shown(out: &str, value: &str) -> bool {
+        value.len() >= 5 && (0..value.len() - 4).any(|i| out.contains(&value[i..i + 5]))
+    }
+
+    fn shape(rng: &mut Rng) -> String {
+        let body = rng.chars(b"ABCDEFGHJKLMNPQRSTUVWXYZ", 32);
+        match rng.below(4) {
+            0 => format!("ghp_{body}"),
+            1 => format!("sk-ant-api03-{body}"),
+            2 => format!("xoxb-{body}"),
+            _ => format!("AKIA{}", rng.chars(b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789", 16)),
+        }
+    }
+
+    #[test]
+    fn random_old_new_comparison_masks_superset_and_keeps_ordinary_text() {
+        let r = redactor();
+        let mut rng = Rng(0x0A0A_0601_5EED_2026);
+        let (mut ordinary, mut ordinary_same) = (0usize, 0usize);
+        let (mut masked, mut old_leaks, mut new_leaks, mut masked_more) =
+            (0usize, 0usize, 0usize, 0usize);
+        let mut families = std::collections::BTreeMap::<usize, (usize, usize, usize)>::new();
+        for n in 0..20_000usize {
+            // Families: 0 ordinary; 1 registered literal; 2 registered fully escaped;
+            // 3 registered partly escaped; 4 vendor-shaped literal/escaped; 5 registered
+            // split by an escaped invisible character; 6 vendor-shaped split by an escaped
+            // invisible/control character; 7 text cut through a value before redaction.
+            // Family 7 keeps a fragment in both old and new (the outer cut hid it from the
+            // redactor); it is not a spelling the new reading opens.
+            let family = rng.below(8);
+            let mut watch: Vec<String> = Vec::new();
+            let mut text = match family {
+                0 => rng.chars(b"abcdefghijklmnopqrstuvwxyz 0123456789.,:;[](){}\n\t", 160),
+                1 => {
+                    let (_, s) = SECRET_VALUES[rng.below(SECRET_VALUES.len())];
+                    watch.push(s.to_string());
+                    format!(
+                        "{}{}{}",
+                        rng.piece(b"abcdef 012", 160),
+                        s,
+                        rng.piece(b"xyz 789", 160)
+                    )
+                }
+                2 => {
+                    let (_, s) = SECRET_VALUES[rng.below(SECRET_VALUES.len())];
+                    let spelled = escaped_all(s);
+                    watch.extend([s.to_string(), spelled.clone()]);
+                    format!(
+                        "{{\"message\":\"bad {spelled} here\"}} {}",
+                        rng.piece(b"abc 123", 60)
+                    )
+                }
+                3 => {
+                    let (_, s) = SECRET_VALUES[rng.below(SECRET_VALUES.len())];
+                    let spelled = escaped_some(&mut rng, s);
+                    watch.extend([s.to_string(), spelled.clone()]);
+                    format!("url x={} {}", spelled, rng.piece(b"abc 123", 80))
+                }
+                4 => {
+                    let s = shape(&mut rng);
+                    let spelled = match rng.below(3) {
+                        0 => s.clone(),
+                        1 => escaped_all(&s),
+                        _ => escaped_some(&mut rng, &s),
+                    };
+                    watch.extend([s.clone(), spelled.clone()]);
+                    format!("{{\"error\":{{\"message\":\"bad {spelled} here\"}}}}",)
+                }
+                5 => {
+                    let (_, s) = SECRET_VALUES[rng.below(SECRET_VALUES.len())];
+                    let at = 4 + rng.below(s.len().saturating_sub(6));
+                    let hidden = ["\\u200b", "\\u200d", "\\u2060"][rng.below(3)];
+                    let spelled = format!("{}{}{}", &s[..at], hidden, &s[at..]);
+                    watch.extend([s.to_string(), spelled.clone()]);
+                    format!("bad {spelled} key {spelled}",)
+                }
+                6 => {
+                    let s = shape(&mut rng);
+                    let at = 5 + rng.below(s.len().saturating_sub(8));
+                    let hidden = ["\\u200b", "\\u200d", "\\u001b"][rng.below(3)];
+                    let spelled = format!("{}{}{}", &s[..at], hidden, &s[at..]);
+                    watch.extend([s.clone(), spelled.clone()]);
+                    format!("bad {spelled} end",)
+                }
+                _ => {
+                    let (_, s) = SECRET_VALUES[rng.below(SECRET_VALUES.len())];
+                    let spelled = if rng.below(2) == 0 {
+                        s.to_string()
+                    } else {
+                        escaped_all(s)
+                    };
+                    watch.extend([s.to_string(), spelled.clone()]);
+                    let mut whole = format!(
+                        "{}{}{}",
+                        rng.piece(b"abcdef 012", 200),
+                        spelled,
+                        rng.piece(b"xyz 789", 200)
+                    );
+                    let cut = whole
+                        .char_indices()
+                        .nth(rng.below(whole.chars().count().max(1)))
+                        .map_or(whole.len(), |(i, _)| i);
+                    whole.truncate(cut);
+                    whole
+                }
+            };
+            text.truncate(text.floor_char_boundary(text.len()));
+            let old = r.redact_for_display(&text);
+            let new = r.redact_for_display_json(&text);
+            if family == 0 {
+                ordinary += 1;
+                if old == new {
+                    ordinary_same += 1;
+                } else {
+                    panic!("ordinary changed at #{n}: {text:?}\nold {old:?}\nnew {new:?}");
+                }
+            }
+            let mut any_old = false;
+            let mut any_new = false;
+            let mut grew = false;
+            for w in &watch {
+                let (a, b) = (shown(&old, w), shown(&new, w));
+                any_old |= a;
+                any_new |= b;
+                assert!(
+                    !b || a,
+                    "new shows {w:?} old hid it at #{n}: {text:?}\nold {old:?}\nnew {new:?}"
+                );
+                if a && !b {
+                    grew = true;
+                }
+            }
+            if !watch.is_empty() {
+                masked += 1;
+                old_leaks += usize::from(any_old);
+                new_leaks += usize::from(any_new);
+                masked_more += usize::from(grew);
+                let entry = families.entry(family).or_default();
+                entry.0 += 1;
+                entry.1 += usize::from(any_old);
+                entry.2 += usize::from(any_new);
+            }
+        }
+        eprintln!(
+            "A random: 20000 texts, ordinary {ordinary} unchanged {ordinary_same}, masked \
+             {masked}, old_leaks {old_leaks}, new_leaks {new_leaks}, masked_more {masked_more}, \
+             families {families:?}"
+        );
+        assert_eq!(ordinary, ordinary_same);
+        assert!(masked_more > 0);
     }
 }

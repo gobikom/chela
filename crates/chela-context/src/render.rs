@@ -161,6 +161,28 @@ pub fn render_tool_output_with_limit<T: Serialize>(
 /// three orders of magnitude above it.
 #[must_use]
 pub fn truncate_output(text: String, max_chars: usize) -> RenderedOutput {
+    cut_output(text, max_chars, &[], None)
+}
+
+/// [`truncate_output`] for text a redactor has already masked: `marks` are the byte ranges
+/// of those markers in `masked`, `source` is the complete pre-mask text kept for display.
+/// The size is checked on `masked`, and a cut never lands inside a marker.
+#[must_use]
+pub fn truncate_output_masked(
+    source: String,
+    masked: String,
+    marks: &[std::ops::Range<usize>],
+    max_chars: usize,
+) -> RenderedOutput {
+    cut_output(masked, max_chars, marks, Some(source))
+}
+
+fn cut_output(
+    text: String,
+    max_chars: usize,
+    marks: &[std::ops::Range<usize>],
+    source: Option<String>,
+) -> RenderedOutput {
     if max_chars == NO_TRUNCATION {
         return RenderedOutput {
             text,
@@ -205,20 +227,41 @@ pub fn truncate_output(text: String, max_chars: usize) -> RenderedOutput {
         // overrun is bounded and stated rather than enforced away. Unreachable with
         // the shipped budgets: the smallest, `grep_search` quartered, is 5_000
         // against a threshold near 142.
-        let truncated_chars = total_chars - max_chars;
-        let kept = text.chars().take(max_chars).collect::<String>();
+        let mut cut = text
+            .char_indices()
+            .nth(max_chars)
+            .map_or(text.len(), |(i, _)| i);
+        if let Some(mark) = marks.iter().find(|m| m.start < cut && cut < m.end) {
+            cut = mark.start;
+        }
+        let kept = text[..cut].to_string();
+        let truncated_chars = total_chars - kept.chars().count();
         return RenderedOutput {
             text: format!("{kept}{}", end_notice(truncated_chars, total_chars)),
             truncated_chars,
-            source: Some(text),
+            source: Some(source.unwrap_or(text)),
         };
     }
 
     // head + tail can never overlap: their sum is `available`, which is strictly
     // below `total_chars` (it is below `max_chars`, which is below `total_chars`).
     let head_budget = available * HEAD_PERCENT / 100;
-    let head = head_slice(&text, head_budget);
-    let tail = tail_slice(&text, available - head_budget);
+    let mut head = head_slice(&text, head_budget);
+    let head_end = head.len();
+    if let Some(mark) = marks
+        .iter()
+        .find(|m| m.start < head_end && head_end < m.end)
+    {
+        head.truncate(mark.start);
+    }
+    let mut tail = tail_slice(&text, available - head_budget);
+    let tail_start = text.len() - tail.len();
+    if let Some(mark) = marks
+        .iter()
+        .find(|m| m.start < tail_start && tail_start < m.end)
+    {
+        tail = text[mark.end..].to_string();
+    }
     let truncated_chars = total_chars - head.chars().count() - tail.chars().count();
 
     let cut = format!(
@@ -228,7 +271,7 @@ pub fn truncate_output(text: String, max_chars: usize) -> RenderedOutput {
     RenderedOutput {
         text: cut,
         truncated_chars,
-        source: Some(text),
+        source: Some(source.unwrap_or(text)),
     }
 }
 

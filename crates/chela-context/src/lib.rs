@@ -42,9 +42,9 @@ pub use compaction::{
 pub use delegation::{extract_prefix_field, parse_delegation, DelegationInfo};
 pub use json::{JsonError, JsonValue};
 pub use render::{
-    render_tool_output, render_tool_output_with_limit, truncate_output, RenderedOutput,
-    ToolOutputBudgets, DEFAULT_MAX_OUTPUT_CHARS, HALVE_AT_PCT, HEAD_PERCENT, NO_TRUNCATION,
-    QUARTER_ABOVE_PCT,
+    render_tool_output, render_tool_output_with_limit, truncate_output, truncate_output_masked,
+    RenderedOutput, ToolOutputBudgets, DEFAULT_MAX_OUTPUT_CHARS, HALVE_AT_PCT, HEAD_PERCENT,
+    NO_TRUNCATION, QUARTER_ABOVE_PCT,
 };
 pub use session::{
     task_state_from_json, AcStatus, AcceptanceCriterion, ContentBlock, ConversationMessage,
