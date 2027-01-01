@@ -2550,6 +2550,33 @@ pub(crate) enum ReplayAction<'a> {
     Restore(&'a crate::turn_files::Image),
 }
 
+/// Remove the file replay just created when its post-create verification failed,
+/// but only while the leaf still names that same device and inode.
+#[cfg(unix)]
+fn remove_created_if_same(parent: &File, leaf: &std::ffi::CStr, created: &fs::Metadata) {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd as _;
+
+    // SAFETY: an all-zero `stat` is a valid value for fstatat to overwrite.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: a live directory fd, a NUL-terminated name and a valid out-pointer.
+    let rc = unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            leaf.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 || st.st_dev as u64 != created.dev() || st.st_ino as u64 != created.ino() {
+        return;
+    }
+    // SAFETY: the verified parent fd and a NUL-terminated leaf naming the created file.
+    unsafe {
+        libc::unlinkat(parent.as_raw_fd(), leaf.as_ptr(), 0);
+    }
+}
+
 /// Replay uses the ordinary write policy, but unlike model writes it never follows
 /// a link at the stored leaf, accepts aliases, or creates parent directories.
 #[cfg(unix)]
@@ -2618,7 +2645,12 @@ pub(crate) fn replay_file(
         verify_parent()?;
         let mut file = open(libc::O_RDWR | libc::O_CREAT | libc::O_EXCL)
             .map_err(|_| "could not create file without replacing another entry")?;
-        verify(&file)?;
+        if let Err(reason) = verify(&file) {
+            if let Ok(created) = file.metadata() {
+                remove_created_if_same(&parent, &leaf, &created);
+            }
+            return Err(reason);
+        }
         crate::user_read_gate::forget_written(&file);
         file.write_all(&image.bytes)
             .and_then(|()| file.set_permissions(fs::Permissions::from_mode(image.mode)))
@@ -4114,6 +4146,61 @@ mod tests {
                 std::fs::read_to_string(&target).expect("read back") == "hello",
                 "file must exist with the written bytes"
             );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replay_restore_cleans_up_a_new_file_when_verification_fails() {
+        in_workspace("replay-cleanup", |root| {
+            let budget = tempfile::tempdir().expect("budget dir");
+            std::os::unix::fs::symlink("config.toml", budget.path().join("config.toml"))
+                .expect("symlink loop");
+            let ctx = ConfinementContext {
+                root: root.to_path_buf(),
+                trusted_paths: vec![],
+                paid_budget_dir: Some(budget.path().to_path_buf()),
+                mailbox_root: None,
+                mailbox_off: None,
+            };
+            let image = crate::turn_files::Image {
+                bytes: Vec::new().into(),
+                mode: 0o644,
+            };
+            let err = super::replay_file(
+                &ctx,
+                Path::new("restored"),
+                super::ReplayAction::Restore(&image),
+                |_| Ok(()),
+            )
+            .err()
+            .expect("verification must fail");
+            assert_eq!(
+                err,
+                "path is no longer a writable regular file in the work folder"
+            );
+            assert!(
+                !root.join("restored").exists(),
+                "the newly created file was left behind"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn created_file_cleanup_never_removes_another_file() {
+        use std::ffi::CString;
+        in_workspace("replay-cleanup-other", |root| {
+            let created = seed(root, "created", "one");
+            let other = seed(root, "other", "two");
+            let meta = std::fs::metadata(&created).unwrap();
+            let parent = std::fs::File::open(root).unwrap();
+            let other_leaf = CString::new("other").unwrap();
+            super::remove_created_if_same(&parent, &other_leaf, &meta);
+            assert!(other.exists(), "another file was removed");
+            let created_leaf = CString::new("created").unwrap();
+            super::remove_created_if_same(&parent, &created_leaf, &meta);
+            assert!(!created.exists(), "the created file was not removed");
         });
     }
 

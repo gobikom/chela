@@ -2643,10 +2643,14 @@ fn ensure_private_parent(path: &Path) -> Result<()> {
 /// Whether `table` has `column`, without migrating anything: a read-only reader can meet a
 /// database from an older version and must not fail on a column that is not there yet.
 fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
-    Ok(db
-        .prepare(&format!("PRAGMA table_info({table})"))?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .any(|name| name.as_deref() == Ok(column)))
+    let mut stmt = db.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for name in names {
+        if name? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The `ORDER BY` clause for a session's messages, in conversation order: rows with a stored
@@ -3889,7 +3893,39 @@ mod tests {
             .map(ConversationMessage::plain_text)
             .collect();
         assert_eq!(texts, vec!["one", "two", "from an older writer"]);
+        let stored: Vec<(i64, Option<i64>)> = store
+            .db
+            .prepare("SELECT message_id, position FROM messages ORDER BY message_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(stored, vec![(1, Some(0)), (2, Some(1)), (3, Some(2))]);
         drop(store);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn has_column_propagates_a_failed_column_name_read() {
+        let path = temp_db("has-column-read-error");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE t (\"a\" TEXT); PRAGMA writable_schema=ON;")
+            .unwrap();
+        let sql = b"CREATE TABLE t (\"a\xff\" TEXT)";
+        db.execute(
+            "UPDATE sqlite_master SET sql=CAST(?1 AS TEXT) WHERE type='table' AND name='t'",
+            params![sql.as_slice()],
+        )
+        .unwrap();
+        db.execute_batch("PRAGMA schema_version=2;").unwrap();
+        drop(db);
+        let db = Connection::open(&path).unwrap();
+        assert!(
+            has_column(&db, "t", "a").is_err(),
+            "a failed column name read was reported as absence"
+        );
+        drop(db);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

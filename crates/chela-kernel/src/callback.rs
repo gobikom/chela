@@ -313,6 +313,16 @@ pub(crate) fn fenced_line(text: &str) -> String {
     chela_context::mailbox::escape_forged_openers(&one_line(text))
 }
 
+/// chela#166: a callback task id is peer text like the caller and target; cap it at
+/// `SENDER_MAX_CHARS`, marking the cut, so one long id cannot fill the status line.
+fn shown_task_id(task_id: &str) -> String {
+    use chela_context::mailbox::SENDER_MAX_CHARS;
+    match task_id.char_indices().nth(SENDER_MAX_CHARS) {
+        Some((cut, _)) => format!("{}...", &task_id[..cut]),
+        None => task_id.to_string(),
+    }
+}
+
 /// chela#166: a refused tmux target as shown: escaped, and cut before it is escaped.
 fn shown_target(target: &str) -> String {
     match target.char_indices().nth(TMUX_SHOWN_MAX) {
@@ -637,7 +647,7 @@ fn send_delegation_callback_if(
     // chela#166 (155.SL1): one line, in the file and the inject alike (A2 inject-compat).
     let msg = one_line(&format!(
         "[DELEGATE-{outcome}] task={} {detail}",
-        delegation.task_id.as_deref().unwrap_or("unknown"),
+        shown_task_id(delegation.task_id.as_deref().unwrap_or("unknown")),
     ))
     .into_owned();
     if delegation.reply_path.is_none() && delegation.caller_tmux.is_none() {
@@ -1388,6 +1398,34 @@ mod tests {
         assert!(written.contains("[DELEGATE-DONE]"));
         assert!(written.contains("task=tmux-test"));
         assert!(written.contains("pr=https://example/pr/1"));
+    }
+
+    /// The callback status line caps the peer task id like the caller and target fields,
+    /// marks the cut, and leaves a normal id byte for byte as before.
+    #[test]
+    fn callback_task_id_is_capped_with_a_mark() {
+        let _env = crate::test_env_lock();
+        let home = TempHome::new("task-id-cap");
+        let root = home.root();
+        let normal = delegation_with_reply(&under(&root, "ping-reply/psak/normal"));
+        assert_eq!(
+            send_delegation_callback(&normal, Ok(&root), "DONE", "x"),
+            Ok(CallbackWriteOutcome::Wrote)
+        );
+        let written =
+            std::fs::read_to_string(root.join("ping-reply/psak/normal/reply.md")).unwrap();
+        assert_eq!(written, "[DELEGATE-DONE] task=tmux-test x");
+        let mut long = delegation_with_reply(&under(&root, "ping-reply/psak/long"));
+        long.task_id = Some("t".repeat(200));
+        assert_eq!(
+            send_delegation_callback(&long, Ok(&root), "DONE", "x"),
+            Ok(CallbackWriteOutcome::Wrote)
+        );
+        let written = std::fs::read_to_string(root.join("ping-reply/psak/long/reply.md")).unwrap();
+        assert_eq!(
+            written,
+            format!("[DELEGATE-DONE] task={}... x", "t".repeat(80))
+        );
     }
 
     /// A fake tmux that accepts every step and records the injected text in `capture`.
