@@ -3124,7 +3124,7 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
     let legacy = !app.live.input_events && !waiting;
     if legacy {
         // An older chela (B7): echo at submit, as before chela#1013.
-        app.push_row(queue::echo_row(&text));
+        app.push_row(queue::echo_row(&queue::shown(&text)));
     }
     let writable = stdin.is_some() && !app.closed;
     let sent = send_line(app, stdin, &text);
@@ -3138,8 +3138,10 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
     } else if !sent && !app.closed {
         app.input.insert(&text); // nothing echoed it: keep the draft (B16)
     } else if waiting {
-        app.deferred
-            .extend([(false, queue::echo_row(&text)), (false, vec![])]);
+        app.deferred.extend([
+            (false, queue::echo_row(&queue::shown(&text))),
+            (false, vec![]),
+        ]);
     }
     if sent {
         app.history.record(text);

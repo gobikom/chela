@@ -441,7 +441,15 @@ mod tests {
                 state ^= state << 5;
                 separators[state as usize % separators.len()]
             };
-            let text = format!("before{}{prefix}{}{secret}{}after", gap(), gap(), gap());
+            // Half of the texts also have a gap inside the prefix, which cleaning can join.
+            let (head, tail) = prefix.split_at(3);
+            let inner = if i % 8 < 4 { "" } else { gap() };
+            let text = format!(
+                "before{}{head}{inner}{tail}{}{secret}{}after",
+                gap(),
+                gap(),
+                gap()
+            );
             let old = scrub(&crate::events::sanitize(text.clone()));
             if !old.contains(&secret) {
                 assert!(
