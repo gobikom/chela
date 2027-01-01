@@ -6881,12 +6881,10 @@ where
                 bookmark.start_spend = spend_before;
             }
         }
-        // chela#651 P1a-int (interrupt.rs, "Error-path precedence"): only a
-        // FAILED summariser under an interrupt skips the drop-oldest fallback —
-        // that failure is the interrupt's doing, so history stays as it was and
-        // the turn ends `interrupted` at the next poll. A compaction that
-        // completed (summary, decline, nothing to summarise) is applied as
-        // usual, including its exhaustion verdict.
+        // chela#651 P1a-int: a completed outcome stands, so the auto callers can
+        // still honor context exhaustion before acting on cancellation. Only an
+        // interrupted, failed summariser skips the drop-oldest fallback. Manual
+        // compaction reports that discard here; auto observes the cancel in its loop.
         if self.interrupt_ends_turn(result.outcome != CompactionOutcome::SummariserFailed) {
             eprintln!(
                 "[compact] interrupted: the summariser outcome is discarded (no \
@@ -7608,7 +7606,7 @@ where
         if summary.ended == TurnEnd::Interrupted {
             if self.turn_number != snapshot.turn_number {
                 self.session.push(ConversationMessage::injected_text(
-                    "[chela: The preceding turn was interrupted before it finished.]",
+                    chela_context::session::INTERRUPTED_TURN_NOTE,
                 ));
                 self.persist_session();
             } else {
@@ -7870,6 +7868,7 @@ where
     fn restore_attempt_state(&mut self, attempt: TurnSnapshot) {
         self.restore_turn_position(&attempt);
         self.task_state = attempt.task_state;
+        self.sync_task_state_to_session();
         self.task_created_by_wake = attempt.task_created_by_wake;
         self.delegation_info = attempt.delegation_info;
         self.api_client
@@ -8151,6 +8150,10 @@ where
             // not pre-empt an in-flight provider call or tool: it lands on
             // this check (or the between-tools one) when it returns.
             if self.interrupt_ends_turn(false) {
+                if iterations == 0 && self.turn_attachment_slot.is_some() {
+                    // Setup raced the interrupt; no request carried the attachment.
+                    self.rollback_to_snapshot(snapshot);
+                }
                 return Ok(TurnSummary {
                     assistant_messages,
                     tool_results,
@@ -10848,6 +10851,15 @@ mod tests {
         runtime
             .run_turn_with_skill("arguments", "instructions")
             .unwrap();
+        runtime.set_original_skill_input(mail, "other-skill");
+        assert_eq!(
+            runtime
+                .run_turn_with_skill("arguments", "instructions")
+                .unwrap()
+                .ended,
+            TurnEnd::AssistantStopped,
+            "the skill name is part of the dedup key"
+        );
         runtime.goal_load_error = Some("unreadable".into());
         runtime.set_original_skill_input(mail, "review");
         assert!(runtime
@@ -15770,6 +15782,32 @@ mod tests {
     }
 
     #[test]
+    fn attachment_interrupted_during_setup_does_not_count_as_a_turn() {
+        struct CancelOnSetup(crate::interrupt::CancellationToken);
+        impl ApiClient for CancelOnSetup {
+            fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                panic!("interrupted attachment must not be sent");
+            }
+            fn clear_ping_context(&mut self) {
+                self.0.cancel();
+            }
+        }
+        let token = crate::interrupt::CancellationToken::new();
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            CancelOnSetup(token.clone()),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec![],
+        );
+        runtime.with_interrupt_token(token);
+        runtime.set_attachment_block(ATTACHMENT_BLOCK.into());
+        assert_eq!(runtime.run_turn("go").unwrap().ended, TurnEnd::Interrupted);
+        assert_eq!(runtime.turn_number, 0, "the attachment was never sent");
+        assert!(runtime.session.messages.is_empty());
+    }
+
+    #[test]
     fn interrupt_before_an_attachment_turn_keeps_its_plan_notes_for_the_next_turn() {
         let token = crate::interrupt::CancellationToken::new();
         let requests = Rc::new(RefCell::new(Vec::new()));
@@ -15800,6 +15838,37 @@ mod tests {
         fn on_turn_retry(&mut self, _attempt: u32, _max: u32, _reason: &str, _backoff: f64) {
             self.0.cancel();
         }
+    }
+
+    #[test]
+    fn interrupted_retry_saves_the_restored_task_state() {
+        struct Unavailable;
+        impl ApiClient for Unavailable {
+            fn stream(&mut self, _: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                Err(RuntimeError::transient("503 overloaded"))
+            }
+        }
+        let token = crate::interrupt::CancellationToken::new();
+        let mut session = Session::new();
+        session.task_state = Some(TaskState::new("previous task"));
+        let mut runtime = ConversationRuntime::new(
+            session,
+            Unavailable,
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec![],
+        )
+        .with_observer(Box::new(CancelOnRetry(token.clone())));
+        runtime.with_interrupt_token(token);
+        let retried = TaskState::new("retried task");
+        runtime.retry_with(Some(retried.clone()), false);
+        assert_eq!(
+            runtime.run_turn("retry").unwrap().ended,
+            TurnEnd::Interrupted
+        );
+        assert_eq!(runtime.task_state(), Some(&retried));
+        let saved = Session::from_json(&runtime.session().to_json()).unwrap();
+        assert_eq!(saved.task_state, Some(retried));
     }
 
     #[test]
@@ -17364,6 +17433,10 @@ mod tests {
         );
         runtime.compaction_config = fixture.compaction_config;
         runtime.compact_manual(None).unwrap();
+        assert!(
+            runtime.api_client.0.is_empty(),
+            "compaction must drain the reply itself"
+        );
         assert_eq!(
             runtime
                 .run_turn("[Reply from other] read during compaction")

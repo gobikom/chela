@@ -1,0 +1,1 @@
+| 2027-01-01 | crates/chela-kernel/src/conversation.rs,crates/chela-context/src/session.rs,crates/chela-tools/src/lib.rs | Sync restored task state, roll back unsent attachment prompts interrupted during setup, share the interruption note, and narrow the summary bypass | Refs #545: keep the saved session consistent and reserve summary handling for state-free requests |

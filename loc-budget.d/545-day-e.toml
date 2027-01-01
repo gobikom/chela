@@ -1,0 +1,11 @@
+# Refs chela#545: filter the exact injected note before the search limit, keep retry
+# snapshots and unsent attachment turns consistent, narrow the summary bypass, and
+# show bounded report previews, help and denial reasons at the CLI boundary. Reuse
+# the session display cap and keep the existing compaction decision.
+# Measured production LOC against 5f6f7bb9: chela-context 14860 to 14867;
+# chela-kernel 24287 to 24290; chela-tools 30650 to 30654; chela 33298 to 33347.
+[budgets]
+chela-context = 7
+chela-kernel = 3
+chela-tools = 4
+chela = 49

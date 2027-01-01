@@ -1,7 +1,7 @@
 //! Cwd-scoped batch intake and a ledger-only read model over the supervisor.
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 use chela_context::ledger::{
@@ -81,6 +81,7 @@ pub(crate) enum OrchestrateOptions {
         id: String,
         json: bool,
     },
+    Help,
     List {
         json: bool,
     },
@@ -94,6 +95,18 @@ const EXTERNAL_SANDBOX: &str =
 
 impl OrchestrateOptions {
     pub(crate) fn parse(args: &[String]) -> Result<Self, String> {
+        // The top-level CLI handles ordinary help before parsing this command.
+        // In the paths that reach us first, --report consumes even a flag-shaped ID.
+        let mut words = args.iter().map(String::as_str);
+        while let Some(word) = words.next() {
+            match word {
+                "--report" => {
+                    words.next();
+                }
+                "-h" | "--help" => return Ok(Self::Help),
+                _ => {}
+            }
+        }
         let mut flags = HashMap::new();
         let mut args = args.iter().map(String::as_str);
         while let Some(flag) = args.next() {
@@ -1011,6 +1024,13 @@ fn safe_reason(r: &SecretRedactor, s: &str) -> String {
     sanitize_reason(&r.one_line_safe(s))
 }
 
+fn report_preview(r: &SecretRedactor, text: &str) -> Option<String> {
+    let safe = chela_kernel::gate::sanitize_text(&r.one_line_safe(text), usize::MAX);
+    let safe = chela_transport::scrub::final_mask(&safe);
+    (!safe.trim().is_empty())
+        .then(|| crate::sessions::cap_at(&safe, chela_kernel::REASON_MAX_BYTES))
+}
+
 fn report_title(r: &SecretRedactor, spec_json: &str) -> Option<String> {
     let spec: Value = serde_json::from_str(spec_json).ok()?;
     let agent = &spec["agent"];
@@ -1018,21 +1038,22 @@ fn report_title(r: &SecretRedactor, spec_json: &str) -> Option<String> {
     let prompt = spec["prompt"]
         .as_str()
         .or_else(|| agent["prompt"].as_str())
-        .map(|s| r.redact_for_display_json(s));
-    let description;
-    let source = if let Some(title) = prompt.as_deref().and_then(orchestrate_issues::prompt_title) {
-        title
-    } else if let Some(s) = agent["description"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-    {
-        description = r.redact_for_display_json(s);
-        &description
-    } else {
-        prompt.as_deref()?.lines().find(|s| !s.trim().is_empty())?
-    };
-    let title = safe_reason(r, source);
-    (!title.trim().is_empty()).then_some(title)
+        .map(|s| r.display_safe(s));
+    prompt
+        .as_deref()
+        .and_then(orchestrate_issues::prompt_title)
+        .and_then(|s| report_preview(r, s))
+        .or_else(|| {
+            agent["description"]
+                .as_str()
+                .and_then(|s| report_preview(r, s))
+        })
+        .or_else(|| {
+            prompt
+                .as_deref()?
+                .lines()
+                .find_map(|s| report_preview(r, s))
+        })
 }
 
 fn diagnostic(
@@ -1167,13 +1188,17 @@ impl BatchReport {
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<Value>(s).ok());
             // chela#478: only a holder's failed completion writes the reason and the result in
-            // one step. `cancel`, `block` and the lease sweep set a reason and leave an earlier
-            // result in place, and the sweep is the other writer of `failed`.
+            // one step. `cancel`, `block`, lease exhaustion and gate denial set a reason
+            // without necessarily replacing an earlier result.
             let together = task.status == TaskStatus::Failed
-                && task.reason.as_deref() != Some("lease_exhausted");
+                && !task.reason.as_deref().is_some_and(|reason| {
+                    reason == "lease_exhausted" || reason.starts_with("gate_denied:")
+                });
             let title = report_title(r, &task.spec_json);
             let summary = stored.as_ref().and_then(|v| v["summary"].as_str());
-            let answer = summary.filter(|_| task.status == TaskStatus::Done);
+            let answer = summary
+                .filter(|_| task.status == TaskStatus::Done)
+                .and_then(|s| report_preview(r, s));
             let detail = summary.filter(|s| together && !s.trim().is_empty());
             let cost = stored.as_ref().and_then(|v| {
                 CostSummary::deserialize(v.get("cost").filter(|c| c.is_object())?).ok()
@@ -1204,7 +1229,7 @@ impl BatchReport {
             });
             report.tasks.push(json!({"id": task.id, "key": r.one_line_safe(task.dedupe_key.as_deref().unwrap_or("unknown")), "status": status,
                 "attempt": task.attempt, "max_attempts": task.max_attempts, "dispatches": dispatches, "approval": approval,
-                "title": title, "answer": answer.map(|s| safe_reason(r, s)),
+                "title": title, "answer": answer,
                 "created_ms": task.created_ms, "started_ms": started_ms, "ended_ms": task.terminal_ms,
                 "latest_reason": task.current_reason().map(|s| safe_reason(r, s)), "latest_detail": detail.map(|s| safe_reason(r, s)), "latest_reported_cost": cost, "cost_partial": partial}));
         }
@@ -1309,6 +1334,17 @@ fn usd(n: Option<f64>) -> String {
 }
 
 pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
+    if let OrchestrateOptions::Help = options {
+        if std::io::stdout().is_terminal() {
+            chela_transport::fprint!("{}", crate::terminal_ux::short_help());
+        } else {
+            chela_transport::fprint!(
+                "{}",
+                crate::terminal_ux::full_help(crate::USAGE, crate::LOGIN_JSON_HELP)
+            );
+        }
+        return SupervisorExit::Code(ExitCode::Clean);
+    }
     let mut err = chela_transport::scrub::FinalMaskWriter::new(std::io::stderr());
     let mut out = chela_transport::scrub::FinalMaskWriter::new(std::io::stdout().lock());
     let pattern = chela_kernel::secrets::redactor_with_env(&HashMap::new(), std::env::vars_os());
@@ -1414,6 +1450,7 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
                 Err(e) => diagnostic(&mut err, &r, ExitCode::Internal, &e.to_string()),
             };
         }
+        OrchestrateOptions::Help => unreachable!(),
         OrchestrateOptions::Report { id, json } => {
             let r = chela_kernel::secrets::load_secrets(None).map_or(pattern, |s| s.redactor);
             match report_only(&SessionStore::default_path(), &id, &r, &mut err) {
@@ -1603,6 +1640,67 @@ mod tests {
         sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn orchestrate_help_wins_without_consuming_a_report_id() {
+        use crate::Cli;
+        let parse_cli = |args: &[&str]| {
+            let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+            Cli::parse_with_arm(&args, &mut None, |_, _| Ok(()))
+        };
+        for args in [
+            ["orchestrate", "--report", "--list", "--help"],
+            ["orchestrate", "-h", "--report", "--list"],
+        ] {
+            let parsed = parse_cli(&args);
+            assert!(
+                matches!(
+                    parsed,
+                    Ok(Cli::Help | Cli::OrchestrateBatch(OrchestrateOptions::Help))
+                ),
+                "{parsed:?}"
+            );
+        }
+        assert!(
+            matches!(parse("--report --help"), Ok(OrchestrateOptions::Report { id, .. }) if id == "--help")
+        );
+        assert!(parse_cli(&["orchestrate", "--report", "--help", "--list"]).is_err());
+        assert!(matches!(
+            parse_cli(&["orchestrate", "--report", "--help"]),
+            Ok(Cli::Help)
+        ));
+    }
+
+    #[test]
+    fn report_title_skips_invisible_lines_and_marks_a_mask_safe_cut() {
+        let secret = "fictional-secret-value-for-tests";
+        let r = SecretRedactor::new(&HashMap::from([("TEST_KEY".into(), secret.into())]));
+        let head = "é".repeat(96);
+        let spec = json!({"prompt": format!("\u{200b}\n{head} {secret} tail")});
+        assert_eq!(
+            report_title(&r, &spec.to_string()),
+            Some(format!("{head} …"))
+        );
+    }
+
+    #[test]
+    fn report_answer_omits_blanks_and_marks_a_mask_safe_cut() {
+        let f = Fixture::new();
+        assert_eq!(f.drive("done").0, SupervisorExit::Code(ExitCode::Clean));
+        let db = f.db();
+        let mut snapshot = Snapshot::read(f.scope().rows(&db).unwrap(), &db).unwrap();
+        let secret = "fictional-secret-value-for-tests";
+        let r = SecretRedactor::new(&HashMap::from([("TEST_KEY".into(), secret.into())]));
+        let head = "é".repeat(96);
+        for (summary, expected) in [
+            (" \t\u{200b}".into(), Value::Null),
+            (format!("{head} {secret} tail"), json!(format!("{head} …"))),
+        ] {
+            snapshot.tasks[0].0.result_json = Some(json!({"summary": summary}).to_string());
+            let report = BatchReport::read(&db, "batch", &snapshot, &r).unwrap();
+            assert_eq!(report.tasks[0]["answer"], expected);
+        }
+    }
 
     #[test]
     fn report_title_ignores_later_title_lines_in_handwritten_prompts() {
@@ -2619,10 +2717,13 @@ mod tests {
             .find(|e| e.kind.as_deref() == Some("dispatch_started"))
             .unwrap();
         f.verdict(false);
-        assert_eq!(
-            f.drive("gate").0,
-            SupervisorExit::Code(ExitCode::TaskFailed)
-        );
+        let (exit, text, _) = f.drive("gate");
+        assert_eq!(exit, SupervisorExit::Code(ExitCode::TaskFailed));
+        let reason = text
+            .lines()
+            .find(|line| line.contains("latest reason:"))
+            .unwrap();
+        assert_eq!(reason.trim(), "latest reason: gate_denied:human:no");
         assert_eq!(f.dispatches.load(SeqCst), 1);
         let row = ledger::get(&f.db(), 1).unwrap().unwrap();
         assert!(row.reason.unwrap().starts_with("gate_denied:"));
