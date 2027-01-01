@@ -1,16 +1,5 @@
-# Refs chela#45: create starter and disabled last-task skills, sharing import's staged write.
-# Measured production LOC against 5f6f7bb9 (scripts/loc-count.py, tests excluded):
-# chela 33298 before, 33564 after; chela-context 14860 before, 14870 after.
-# Review: require the full secret list and skip non-typed prompts (chela 33545 -> 33564);
-# share the wake prompt prefix (chela-kernel 24287 -> 24289); a broken secrets config link is an
-# error and replaced secret values stay masked (chela-kernel 24289 -> 24303).
-# a dotenv line without a name and value counts as an incomplete list (chela 33564 -> 33567,
-# chela-kernel 24303 -> 24315).
-# a dotenv value that can be read in two ways, and a dangling link above the config, are refused
-# (chela 33567 -> 33568, chela-kernel 24315 -> 24332).
-# Messages delivered by other agents are not typed prompts, and a lone quote in the YAML config does
-# not panic (chela 33568 -> 33576, chela-kernel 24332 -> 24333).
+# Refs chela#45: skills create writes a starter, optionally with the tools of the last task, through
+# the staged write that import uses. Production LOC on main at af8b8598 and here
+# (scripts/loc-count.py, tests excluded): chela 33503 before, 33646 after.
 [budgets]
-chela = 278
-chela-context = 10
-chela-kernel = 46
+chela = 143
