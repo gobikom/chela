@@ -768,6 +768,8 @@ USAGE_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens")
 def _codex_usage(r):
     """The run's codex_usage when it holds all three counts as plain non-negative ints, else None: a
     partial or odd usage is never summed (information only, it is not `tokens`)."""
+    if r.get("codex_usage_unparsed"):
+        return None  # a completed turn had no usable counts, so the sum covers only part of the run
     u = r.get("codex_usage")
     return u if isinstance(u, dict) and all(_int(u.get(k)) and 0 <= u[k] <= NUM_MAX for k in USAGE_KEYS) else None
 

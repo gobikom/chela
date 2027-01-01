@@ -159,8 +159,9 @@ is escaped, so Markdown in it (pipes, links, code, emphasis, HTML) renders liter
 other arms. It and `--run-reserve-usd` (default $0.60) must be finite and positive. The next
 run starts only if the charged total plus the reserve fits. Measured chela cost includes helpers.
 Missing or incomplete usage, a timeout or a crash charges the larger of the reserve and the cost
-reported so far (`cost_reserve_charged_usd`); two consecutive unknown costs stop the campaign.
-Load skips and runs that never start the harness cost nothing and do not affect that streak.
+reported so far (`cost_reserve_charged_usd`) and stops the campaign: the real cost may be higher,
+so `spent_usd` is then only a lower bound. Check the provider's usage page before you start the
+rest as a new campaign. Load skips and runs that never start the harness cost nothing and stop nothing.
 A known run above the reserve raises it to that run's cost. The trailer includes `spent_usd`
 and, if cut short by the budget, `stopped: "cost_cap"` or `"unknown_cost"` and exit 5.
 
@@ -385,7 +386,7 @@ so even `!canUseKv() && x` (open only when `x` holds) is wrong.
 `report.py` also prints "Auth write-back and codex usage (information only)" when a counted run has
 `auth_writeback` or `codex_usage`: per arm, how many runs wrote the refreshed login back
 (`written` / `unchanged` / `rejected` / none) and the sum of the `turn.completed` usage of the runs that
-reported all three counts. It is never `tokens`; only `codex-openai` uses it for an estimate. The `codex exec --json`
+reported all three counts for every turn. It is never `tokens`; only `codex-openai` uses it for an estimate. The `codex exec --json`
 usage shape (`input_tokens`, `cached_input_tokens`, `output_tokens`, codex-cli 0.172.0) is not confirmed
 against a live run in this repo (no recorded stream): an absent or odd value leaves the run unpriced and
 unchanged, as before.

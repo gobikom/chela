@@ -2087,7 +2087,7 @@ def main():
         if amount is not None and (not math.isfinite(amount) or amount <= 0):
             _die(f"{flag} must be finite and > 0")
     budget = Decimal(str(a.max_cost_usd)) if a.max_cost_usd is not None else None
-    reserve, spent, unknown_streak, stopped = Decimal(str(a.run_reserve_usd)), Decimal(0), 0, None
+    reserve, spent, unknown_cost, stopped = Decimal(str(a.run_reserve_usd)), Decimal(0), False, None
     # plain codex is refused --no-sandbox too, as defense in depth: its sandbox is codex's own,
     # nested in bwrap (B25)
     sandbox_required = sorted((FAIR_ARMS | PAIRED_ARMS | OPENAI_ARMS | {"codex"}) & selected)
@@ -2189,11 +2189,10 @@ def main():
                         charge = max(reserve, cost)
                         spent += charge
                         rec["cost_reserve_charged_usd"] = float(charge)
-                        unknown_streak += 1
+                        unknown_cost = True
                     else:
                         spent += cost
                         reserve = max(reserve, cost)
-                        unknown_streak = 0
                 line = serialize_record(rec, SECRETS)
                 out.write(line + "\n")
                 out.flush()
@@ -2228,7 +2227,8 @@ def main():
                       f"wall={rec.get('wall_secs', '-')}s cost={cost_text} "
                       f"skipped={rec.get('skipped', '')} error={rec.get('error', '')}")
                 at = None  # cleared last: a failure in anything above still names this run
-                if unknown_streak >= 2 and counts["attempted"] < len(plan):
+                # the real cost may be above the charge, so no run may start after such a run
+                if unknown_cost and counts["attempted"] < len(plan):
                     stopped = "unknown_cost"
                     break
         finally:  # an interrupted campaign is told apart from a complete one by this line
@@ -2257,7 +2257,7 @@ def main():
         sys.exit(EXIT_CAMPAIGN_INCOMPLETE)
     if budget is not None and trailer["complete"]:
         warnings = (["cost_cap (spend exceeded the cap)"] if spent > budget else []) + (
-            ["unknown_cost (last two costs were unknown)"] if unknown_streak >= 2 else [])
+            ["unknown_cost (the charge may be too low)"] if unknown_cost else [])
         if warnings:
             _say(f"WARNING: final run: {'; '.join(warnings)}, charged ${spent}", file=sys.stderr)
     if counts["counted"] == 0:

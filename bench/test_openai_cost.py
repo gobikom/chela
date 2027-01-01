@@ -85,9 +85,11 @@ def test_key_campaign_must_be_separate(campaign, other):
     ([{"cost_usd": .1, "subagent_cost_usd": .1}] * 4, "0.8", "0.6", 2, .4, "cost_cap", []),
     ([{"cost_usd": .7}] * 4, "1.35", "0.6", 1, .7, "cost_cap", []),
     ([{"cost_usd": .8}] * 4, "0.6", "0.6", 1, .8, "cost_cap", []),
-    ([{}, {"cost_usd": .1}, {"harness_exit_code": 1, "cost_usd": .01}], "2", "0.4", 3, .9, None, [.4, .4]),
-    ([{"timed_out": True, "cost_usd": .01}, {}, {"cost_usd": .1}], "5", "0.6", 2, 1.2, "unknown_cost", [.6, .6]),
-], ids=["mid-with-helpers-and-equality", "raised-reserve", "can-overshoot", "unknown-reset", "two-unknowns"])
+    ([{"cost_usd": .1}, {}, {"cost_usd": .1}], "2", "0.4", 2, .5, "unknown_cost", [.4]),
+    ([{"timed_out": True, "cost_usd": .01}, {"cost_usd": .1}], "5", "0.6", 1, .6, "unknown_cost", [.6]),
+    ([{"cost_usd": .1}, {"harness_exit_code": 1, "cost_usd": .01}], "2", "0.4", 2, .5, None, [.4]),
+], ids=["mid-with-helpers-and-equality", "raised-reserve", "can-overshoot", "unknown-mid", "timeout-first",
+        "unknown-last"])
 def test_cost_schedule(campaign, monkeypatch, costs, cap, reserve, attempted, spent, stop, charges):
     drive, out = campaign
     called = []
@@ -214,17 +216,16 @@ def test_incomplete_run_charges_reported_spend(campaign, monkeypatch, arm, repor
     def fake(task, harness, root, context):
         return {"task_id": task["id"], "harness": harness, "rep": context["rep"], "passed": False,
                 "harness_started": True, "harness_exit_code": 1,
-                **(reported if context["rep"] == 1 else {})}
+                **reported}
 
     monkeypatch.setattr(run, "run_one", fake)
     with pytest.raises(SystemExit) as e:
         drive("--max-cost-usd", "6", arms=arm, reps=3)
     assert e.value.code == 5
-    first, second, trailer = map(json.loads, out.read_text().splitlines())
+    first, trailer = map(json.loads, out.read_text().splitlines())
     assert first["cost_reserve_charged_usd"] == charge, first["cost_reserve_charged_usd"]
     assert "cost_estimated_usd" not in first  # failed Codex usage is priced only for the charge
-    assert second["cost_reserve_charged_usd"] == .6
-    assert trailer["spent_usd"] == pytest.approx(charge + .6) and trailer["stopped"] == "unknown_cost"
+    assert trailer["spent_usd"] == charge and trailer["stopped"] == "unknown_cost"
 
 
 @pytest.mark.parametrize("matched", [False, True])
@@ -274,12 +275,12 @@ def test_post_spawn_exception_reaps_and_charges(campaign, monkeypatch, error):
         assert trailer["attempted"] == 0 and trailer["error"] == error.__name__
 
 
-def test_pre_spawn_failure_neither_charged_nor_in_streak(campaign, monkeypatch):
+def test_pre_spawn_failure_neither_charged_nor_stops(campaign, monkeypatch):
     drive, out = campaign
     monkeypatch.delenv("OPENAI_API_KEY")
 
     def fake(task, harness, root, context):
-        if context["rep"] == 2:
+        if context["rep"] == 1:
             return REAL_RUN_ONE(task, harness, root, context)  # env_missing before spawning
         return {"task_id": task["id"], "harness": harness, "rep": context["rep"], "passed": False,
                 "harness_started": True, "harness_exit_code": 1}
@@ -289,16 +290,16 @@ def test_pre_spawn_failure_neither_charged_nor_in_streak(campaign, monkeypatch):
         drive("--max-cost-usd", "5", arms=ARMS[1], reps=4)
     assert e.value.code == 5
     rows = list(map(json.loads, out.read_text().splitlines()))
-    assert rows[1]["error"] == "env_missing:OPENAI_API_KEY"
-    assert "cost_reserve_charged_usd" not in rows[1], rows[1].get("cost_reserve_charged_usd")
-    assert rows[-1]["attempted"] == 3 and rows[-1]["spent_usd"] == 1.2
+    assert rows[0]["error"] == "env_missing:OPENAI_API_KEY"
+    assert "cost_reserve_charged_usd" not in rows[0], rows[0].get("cost_reserve_charged_usd")
+    assert rows[-1]["attempted"] == 2 and rows[-1]["spent_usd"] == .6
     assert rows[-1]["stopped"] == "unknown_cost"
 
 
 @pytest.mark.parametrize("costs,cap,spent,warning", [
     ([.8], "0.6", .8, "cost_cap"),
-    ([None, None], "5", 1.2, "unknown_cost"),
-    ([None, None], "0.6", .6, None),  # a between-run stop is not a final-run warning
+    ([.1, None], "5", .7, "unknown_cost"),
+    ([.6, .1], "0.6", .6, None),  # a between-run stop is not a final-run warning
     ([.6], "0.6", .6, ""),
 ])
 def test_last_run_cost_warning(campaign, monkeypatch, capsys, costs, cap, spent, warning):
@@ -377,6 +378,28 @@ def test_codex_incomplete_stream_charges_reported_usage(campaign, monkeypatch, e
         record.get("cost_reserve_charged_usd"), trailer["spent_usd"])
     assert record["metrics_missing"] is True and "cost_estimated_usd" not in record
     assert record["codex_usage"] == {**usage, "turns": 1}
+    assert (report._codex_usage(record) is None) is bool(record.get("codex_usage_unparsed"))
+
+
+@pytest.mark.parametrize("arm,events", [
+    (ARMS[0], [{"type": "turn_end", "cost_usd": 4.75}]),
+    (ARMS[1], [{"type": "turn.started"},
+               {"type": "turn.completed", "usage": {"input_tokens": 1_000_000, "output_tokens": 620_000}},
+               {"type": "turn.started"},
+               {"type": "turn.completed",
+                "usage": {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 1}}]),
+], ids=["chela-killed-before-its-end-event", "codex-turn-without-a-cached-count"])
+def test_no_run_starts_after_spend_the_driver_could_not_count(campaign, monkeypatch, arm, events):
+    drive, out = campaign
+    shell = "printf '%s\\n' " + " ".join(f"'{json.dumps(ev)}'" for ev in events)
+    monkeypatch.setitem(run.HARNESSES, arm, lambda *_: ["sh", "-c", shell])
+    monkeypatch.setattr(run, "sandbox_cmd", lambda argv, *_a, **_kw: argv)
+    monkeypatch.setattr(run, "run_one", REAL_RUN_ONE)
+    with pytest.raises(SystemExit) as e:
+        drive("--max-cost-usd", "5", arms=arm, reps=2)
+    assert e.value.code == 5
+    trailer = json.loads(out.read_text().splitlines()[-1])
+    assert (trailer["attempted"], trailer["stopped"]) == (1, "unknown_cost"), trailer
 
 
 def test_interrupted_run_charges_reported_cost(campaign, monkeypatch):
