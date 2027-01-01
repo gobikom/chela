@@ -7584,6 +7584,12 @@ where
         &mut self.api_client
     }
 
+    /// chela#705: mutable access to the tool executor, so a model switch can update
+    /// what sub-agents inherit.
+    pub fn tool_executor_mut(&mut self) -> &mut T {
+        &mut self.tool_executor
+    }
+
     /// chela#512: read access for tests asserting on how many conversation
     /// requests the retry loop actually issued.
     pub fn api_client_ref(&self) -> &C {
@@ -9152,7 +9158,23 @@ where
                 };
                 drop(self.tool_executor.take_images());
                 result_message.attach_tool_images(images);
-                self.session.push(result_message.clone());
+                // chela#705: a monitor result is read once; if this turn is rolled back, the
+                // message goes, so queue its text as a notice for the next request.
+                let monitor_result = (matches!(
+                    tool_name_for_annotation.as_str(),
+                    "monitor_check" | "monitor_stop"
+                ) && !result_is_error(&result_message))
+                .then(|| match result_message.blocks.first() {
+                    Some(ContentBlock::ToolResult { output, .. }) if !output.is_empty() => {
+                        Some(output.clone())
+                    }
+                    _ => None,
+                })
+                .flatten();
+                let result_id = self.session.push(result_message.clone());
+                if let Some(text) = monitor_result {
+                    self.taken_notices.push((result_id, vec![text]));
+                }
                 tool_results.push(result_message);
             }
             let iter_tool_ms = iter_tool_start.elapsed().as_millis();
@@ -29330,6 +29352,19 @@ mod subagent_batch_tests {
             .collect()
     }
 
+    fn request_all_texts(request: &ApiRequest) -> Vec<String> {
+        request
+            .messages
+            .iter()
+            .flat_map(|m| m.blocks.iter())
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.clone()),
+                ContentBlock::ToolResult { output, .. } => Some(output.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// chela#839: like [`Script`], but a steer is offered mid-turn (while
     /// iteration 1's tool call is out) and every request's user texts are
     /// recorded.
@@ -29840,6 +29875,7 @@ mod subagent_batch_tests {
         Fatal,
         Text,
         Tool,
+        MonitorTool,
     }
 
     type RequestLog = Arc<Mutex<Vec<Vec<String>>>>;
@@ -29855,7 +29891,7 @@ mod subagent_batch_tests {
             self.requests
                 .lock()
                 .expect("lock")
-                .push(request_user_texts(&request));
+                .push(request_all_texts(&request));
             let step = self.steps.get(self.calls);
             self.calls += 1;
             match step {
@@ -29863,6 +29899,10 @@ mod subagent_batch_tests {
                 Some(Step::Fatal) => Err(RuntimeError::new("fatal server error")),
                 Some(Step::Tool) => Ok(finished(vec![
                     call("t1", "bash"),
+                    AssistantEvent::MessageStop,
+                ])),
+                Some(Step::MonitorTool) => Ok(finished(vec![
+                    call("t1", "monitor_check"),
                     AssistantEvent::MessageStop,
                 ])),
                 _ => Ok(finished(vec![
@@ -30039,6 +30079,82 @@ mod subagent_batch_tests {
         let store = SessionStore::resume_latest(&path, cwd).unwrap().unwrap();
         let loaded = store.load_session().unwrap();
         assert_eq!(notice_messages(&loaded), 1);
+    }
+
+    const MONITOR_RESULT: &str = "ran monitor_check";
+
+    fn monitor_count(texts: &[String]) -> usize {
+        texts
+            .iter()
+            .map(|text| text.matches(MONITOR_RESULT).count())
+            .sum()
+    }
+
+    /// chela#705: a monitor result read in a failed attempt comes again once after a retry.
+    #[test]
+    fn a_monitor_result_survives_a_transient_retry() {
+        let (mut runtime, requests) =
+            notice_runtime(vec![Step::MonitorTool, Step::Transient, Step::Text]);
+        runtime = runtime.with_max_retries(1);
+        runtime.run_turn("go").expect("retried");
+        let requests = requests.lock().expect("lock");
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert_eq!(monitor_count(&requests[1]), 1, "{requests:?}");
+        assert_eq!(monitor_count(&requests[2]), 1, "{requests:?}");
+    }
+
+    /// chela#705: a failed turn's monitor result waits for the next one.
+    #[test]
+    fn a_failed_turn_keeps_its_monitor_result_for_the_next_turn() {
+        let (mut runtime, requests) =
+            notice_runtime(vec![Step::MonitorTool, Step::Fatal, Step::Text]);
+        runtime = runtime.with_max_retries(0);
+        runtime.run_turn("go").expect_err("the turn fails");
+        assert!(
+            runtime
+                .session()
+                .messages
+                .iter()
+                .all(|m| !m.plain_text().contains(MONITOR_RESULT)),
+            "rolled back"
+        );
+        runtime.run_turn("next").expect("next turn");
+        let requests = requests.lock().expect("lock");
+        assert_eq!(monitor_count(&requests[2]), 1, "{requests:?}");
+    }
+
+    /// chela#705: an interrupt before the retry keeps the result in the saved attempt, once.
+    #[test]
+    fn an_interrupt_before_the_retry_keeps_the_monitor_result_once() {
+        struct CancelOnRetry(crate::interrupt::CancellationToken);
+        impl TurnObserver for CancelOnRetry {
+            fn on_turn_retry(&mut self, _: u32, _: u32, _: &str, _: f64) {
+                self.0.cancel();
+            }
+        }
+        let token = crate::interrupt::CancellationToken::new();
+        let (runtime, requests) =
+            notice_runtime(vec![Step::MonitorTool, Step::Transient, Step::Text]);
+        let mut runtime = runtime.with_observer(Box::new(CancelOnRetry(token.clone())));
+        runtime.with_interrupt_token(token.clone());
+        let summary = runtime.run_turn("go").expect("interrupted");
+        assert_eq!(summary.ended, TurnEnd::Interrupted);
+        assert_eq!(runtime.unused_notices(), 0);
+        token.reset();
+        runtime.run_turn("next").expect("next turn");
+        let requests = requests.lock().expect("lock");
+        assert_eq!(monitor_count(&requests[2]), 1, "{requests:?}");
+    }
+
+    /// chela#705: a successful turn keeps the result in its tool result, not as a notice.
+    #[test]
+    fn a_successful_turn_does_not_repeat_the_monitor_result() {
+        let (mut runtime, requests) =
+            notice_runtime(vec![Step::MonitorTool, Step::Text, Step::Text]);
+        runtime.run_turn("go").expect("turn");
+        runtime.run_turn("next").expect("next turn");
+        let requests = requests.lock().expect("lock");
+        assert_eq!(monitor_count(&requests[2]), 1, "{requests:?}");
     }
 }
 

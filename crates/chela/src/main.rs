@@ -10820,7 +10820,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                                 true,
                             );
                         } else {
-                            eprintln!("[retry] {message}");
+                            chela_transport::feprintln!("[retry] {message}");
                         }
                         continue;
                     }
@@ -12580,6 +12580,7 @@ fn switch_model_with_guidance(
             // `Model:` line and the spawn policy match a fresh session on `to`
             // (a direct→direct switch used to skip this and keep the old id).
             runtime.rebuild_model_guidance(&to, to_agent);
+            runtime.tool_executor_mut().set_subagent_parent_model(&to);
             ModelSwitch::Switched { from, to, in_chain }
         }
         Err(message) => ModelSwitch::Failed(message),
@@ -24997,6 +24998,67 @@ truncated-stream gap"
             back_prompt,
             fresh_prompt(false),
             "matches a fresh direct session"
+        );
+    }
+
+    /// chela#705: a model switch updates the model a sub-agent without `model:` inherits.
+    #[test]
+    fn a_model_switch_updates_the_model_subagents_inherit() {
+        use chela_kernel::capability::{Capabilities, Ceiling, PolicyLevel};
+        use chela_tools::subagent::SubagentContext;
+        let caps = Capabilities {
+            tools: Default::default(),
+            policy: PolicyLevel::AllowAll,
+            policy_explicit: false,
+            profile: None,
+            trusted_paths: Vec::new(),
+            task_state_root: None,
+            ping_reply_root: None,
+            sandbox: None,
+            gh_flags: Vec::new(),
+            tmux_flags: Vec::new(),
+            approval_tools: Default::default(),
+            attended: false,
+            subscription_auth: false,
+            session_id: None,
+        };
+        let ctx = SubagentContext {
+            chela_bin: "/bin/true".into(),
+            parent_model: "glm-5.2".to_string(),
+            parent_agent_id: "parent".to_string(),
+            ceiling: Ceiling::new(caps, chela_tools::agent_defs::chela_tool_name),
+            registry: Default::default(),
+            stall: std::time::Duration::from_secs(1),
+            caller_timeout_floor: std::time::Duration::ZERO,
+            logs_dir: None,
+            cancel: None,
+            on_note: None,
+            background: Default::default(),
+            budget: None,
+            attendance: None,
+        };
+        let client: Box<dyn chela_kernel::ApiClient> = Box::new(ChainModelClient {
+            active: "glm-5.2".to_string(),
+            candidates: vec!["glm-5.2".to_string(), "glm-5.3".to_string()],
+            seen: std::rc::Rc::default(),
+        });
+        let mut runtime = super::ConversationRuntime::new(
+            chela_kernel::Session::new(),
+            client,
+            super::ChelaToolExecutor::new().with_subagents(ctx),
+            chela_kernel::PermissionPolicy::allow_all(),
+            fresh_prompt(false),
+        );
+        let mut build = |_: &str| -> Result<Box<dyn chela_kernel::ApiClient>, String> {
+            Err("in chain".to_string())
+        };
+        match super::switch_model_with_guidance(&mut runtime, &mut build, "glm-5.3", "glm-5.2") {
+            super::ModelSwitch::Switched { to, .. } => assert_eq!(to, "glm-5.3"),
+            _ => panic!("expected a switch"),
+        }
+        assert_eq!(
+            runtime.tool_executor_mut().subagent_parent_model(),
+            Some("glm-5.3")
         );
     }
 

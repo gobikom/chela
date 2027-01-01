@@ -59,7 +59,7 @@ impl AgentDef {
 
 const BUILTIN_PATH: &str = "<built-in>";
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct AgentRegistry {
     defs: BTreeMap<String, AgentDef>,
     /// Files that did not parse. They do not resolve; the error names the file.

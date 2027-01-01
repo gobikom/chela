@@ -1,0 +1,4 @@
+# Refs chela#545: the session heartbeat opens the database without the create flag, in its own function, so a deleted database is not put back as an empty file.
+# Measured production LOC from scripts/loc-gate.sh: chela-context 14784 to 14789.
+[budgets]
+chela-context = 5

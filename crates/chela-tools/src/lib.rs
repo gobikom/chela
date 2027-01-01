@@ -2198,6 +2198,21 @@ impl ChelaToolExecutor {
         self
     }
 
+    /// chela#705: a model switch updates the model sub-agents without `model:` inherit.
+    pub fn set_subagent_parent_model(&mut self, model: &str) {
+        if let Some(ctx) = self.subagents.as_mut() {
+            Arc::make_mut(ctx).parent_model = model.to_string();
+        }
+    }
+
+    /// The model sub-agents without `model:` inherit, when sub-agents are wired.
+    #[must_use]
+    pub fn subagent_parent_model(&self) -> Option<&str> {
+        self.subagents
+            .as_deref()
+            .map(|ctx| ctx.parent_model.as_str())
+    }
+
     /// chela#157 item 136.3: record why the `agent` tool is unavailable. The reason is
     /// shown to the model, so the caller passes only a fixed phrase, never error text.
     #[must_use]
