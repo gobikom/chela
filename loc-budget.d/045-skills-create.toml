@@ -1,0 +1,5 @@
+# Refs chela#45: skills create writes a starter, optionally with the tools of the last task, through
+# the staged write that import uses. Production LOC on main at af8b8598 and here
+# (scripts/loc-count.py, tests excluded): chela 33503 before, 33647 after.
+[budgets]
+chela = 144

@@ -1,5 +1,5 @@
-//! `chela skills list|enable|disable` (chela#45): the per-name switch kept in the
-//! `disabled_skills` key of config.json. Skill files are never edited. Every failure is one
+//! `chela skills` (chela#45): manage project skills and the per-name switch kept in the
+//! `disabled_skills` key of config.json. Every failure is one
 //! fixed stderr line (and `{"ok":false,"error":CODE}` with `--json`): never a path, a
 //! description or skill text.
 use crate::mcp_cli::{edit_config, read_config, CHANGED, LOCKED};
@@ -9,9 +9,11 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
 #[cfg(unix)]
+mod draft;
+#[cfg(unix)]
 mod import;
 
-const USAGE: &str = "Usage: chela skills list [--json] | enable NAME [--json] | disable NAME [--json] | import <dir|file.md> [--name NAME] [--replace] [--json]";
+const USAGE: &str = "Usage: chela skills list [--json] | enable NAME [--json] | disable NAME [--json] | import <dir|file.md> [--name NAME] [--replace] [--json] | create NAME [--from-last-task] [--json]";
 type Failure = (u8, &'static str);
 
 pub(super) fn run(args: &[String]) -> u8 {
@@ -40,6 +42,15 @@ fn command(args: &[&str]) -> Result<(), Failure> {
         [verb @ ("enable" | "disable"), name, "--json"] => toggle(name, *verb == "enable", true)?,
         #[cfg(unix)]
         ["import", rest @ ..] => import::run(rest)?,
+        #[cfg(unix)]
+        ["create", name] => create(name, false, false)?,
+        #[cfg(unix)]
+        ["create", name, "--json"] => create(name, false, true)?,
+        #[cfg(unix)]
+        ["create", name, "--from-last-task"] => create(name, true, false)?,
+        #[cfg(unix)]
+        ["create", name, "--from-last-task", "--json"]
+        | ["create", name, "--json", "--from-last-task"] => create(name, true, true)?,
         _ => return Err((2, "usage")),
     }
     Ok(())
@@ -140,6 +151,49 @@ fn list(as_json: bool) -> Result<(), Failure> {
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn create(name: &str, from_last_task: bool, as_json: bool) -> Result<(), Failure> {
+    if name.starts_with('-') {
+        return Err((2, "usage"));
+    }
+    import::validate_name(name)?;
+    let home = default_home().map_err(|_| (3, "home_unresolved"))?;
+    let cwd = std::env::current_dir().map_err(|_| (3, "cwd_unresolved"))?;
+    let target = import::Target::check(&cwd, name, false)?;
+    let enabled = !read_config(&home)
+        .map_err(classify)?
+        .disabled_skills()
+        .contains(name);
+    let mut text = starter(name);
+    if from_last_task {
+        text.push_str(&draft::tools_used(&cwd)?);
+    }
+    target.write(|dir| import::write_file(&dir.join("SKILL.md"), text.as_bytes()))?;
+    if as_json {
+        let mut result = json!({"name": name, "location": "cwd", "enabled": enabled});
+        if from_last_task {
+            result["from_last_task"] = json!(true);
+        }
+        println!("{result}");
+    } else {
+        println!("created {name}");
+        if !enabled {
+            println!("{name} is disabled; chela skills enable {name} turns it on");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn starter(name: &str) -> String {
+    format!(
+        "---\nname: \"{name}\"\ndescription: Replace this with a short description of the skill.\n---\n\n\
+         ## When to use\n\nDescribe when this skill helps.\n\n\
+         ## Steps\n\n1. Write the first step here.\n\n\
+         ## Checks\n\nDescribe how to tell the work is done.\n"
+    )
 }
 
 fn redactor() -> chela_context::redactor::SecretRedactor {
