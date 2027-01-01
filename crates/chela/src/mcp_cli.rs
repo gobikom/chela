@@ -715,7 +715,7 @@ fn test_server(name: &str, as_json: bool) -> u8 {
     let result = match sweep_on_signal() {
         // Without a working shutdown path the connector is not started.
         Err(why) => {
-            eprintln!("mcp test: {why}; the server was not started");
+            chela_transport::feprintln!("mcp test: {why}; the server was not started");
             Err("signal_setup_failed")
         }
         Ok(()) => probe(name),

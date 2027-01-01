@@ -2581,7 +2581,7 @@ fn run_store(cmd: StoreSubcommand) -> ExitCode {
     let data_dir = store_dir.parent().unwrap_or(std::path::Path::new("."));
     let mut store = chela_store::ContentStore::open(data_dir);
     if store.is_degraded() {
-        eprintln!("chela store: store is degraded — cannot proceed");
+        chela_transport::feprintln!("chela store: store is degraded — cannot proceed");
         return ExitCode::Internal;
     }
     match cmd {
@@ -2795,7 +2795,7 @@ fn run_login_grok_command() -> Result<(), ExitCode> {
         .map_err(failed)?;
     // chela#396: the server-supplied URL must be on x.ai, as in `login --json`.
     let Some(uri) = login_cli::grok_verification_uri(&info.verification_uri) else {
-        eprintln!(
+        chela_transport::feprintln!(
             "chela: login grok failed: the verification URL is not on x.ai; nothing was stored"
         );
         return Err(ExitCode::ProviderAuth);
@@ -2869,7 +2869,7 @@ fn write_status_json(value: &serde_json::Value) -> i32 {
         || writeln!(out).is_err()
         || out.flush().is_err()
     {
-        eprintln!("chela: could not write status JSON");
+        chela_transport::feprintln!("chela: could not write status JSON");
         return 1;
     }
     0
@@ -2878,7 +2878,7 @@ fn write_status_json(value: &serde_json::Value) -> i32 {
 fn run_models_status(json: bool, model: Option<String>, fallbacks: Vec<String>) -> i32 {
     use chela_providers::{provider_name_for_model, ProviderKind};
     let Ok(config) = ChelaConfig::load() else {
-        eprintln!("chela: could not load model configuration");
+        chela_transport::feprintln!("chela: could not load model configuration");
         return 10;
     };
     let (registry, registry_status) =
@@ -3205,7 +3205,7 @@ fn run_usage_budget_command() -> Result<(), ExitCode> {
         .ok()
         .and_then(|d| i64::try_from(d.as_secs()).ok())
         .ok_or_else(|| {
-            eprintln!("chela: invalid system clock for paid budget usage");
+            chela_transport::feprintln!("chela: invalid system clock for paid budget usage");
             ExitCode::TaskFailed
         })?;
     let snapshot = ledger.snapshot(now).map_err(|error| {
@@ -4336,7 +4336,7 @@ impl TurnObserver for VerboseObserver {
 
     fn on_assistant_text(&mut self, text: &str) {
         if let Some((prefix, body)) = self.text_line(text) {
-            eprintln!(
+            chela_transport::feprintln!(
                 "{}{}",
                 self.dim(prefix),
                 chela_transport::scrub::final_mask(&body)
@@ -4346,7 +4346,7 @@ impl TurnObserver for VerboseObserver {
 
     fn on_tool_call(&mut self, _id: &str, name: &str, input: &str) {
         let (prefix, body) = self.tool_line(name, input);
-        eprintln!(
+        chela_transport::feprintln!(
             "{}{}",
             self.dim(&prefix),
             chela_transport::scrub::final_mask(&body)
@@ -4369,7 +4369,7 @@ impl TurnObserver for VerboseObserver {
 
     fn on_policy_block(&mut self, policy_id: &str, reason: &str) {
         let (prefix, body) = self.blocked_line(policy_id, reason);
-        eprintln!(
+        chela_transport::feprintln!(
             "{}{}",
             self.dim(&prefix),
             chela_transport::scrub::final_mask(&body)
@@ -4420,7 +4420,7 @@ impl TurnObserver for VerboseObserver {
     }
     fn on_verify_command(&mut self, command: &str) {
         let (prefix, display) = self.verify_command_line(command);
-        eprintln!(
+        chela_transport::feprintln!(
             "{}{}",
             self.dim(prefix),
             chela_transport::scrub::final_mask(&display)
@@ -4467,7 +4467,7 @@ fn lock_renderer(mutex: &Mutex<TextRenderer>) -> RendererGuard<'_> {
         use std::sync::atomic::{AtomicBool, Ordering};
         static WARNED: AtomicBool = AtomicBool::new(false);
         if !WARNED.swap(true, Ordering::Relaxed) {
-            eprintln!(
+            chela_transport::feprintln!(
                 "chela: renderer mutex poisoned — recovering (display state may be inconsistent)"
             );
         }
@@ -4716,13 +4716,13 @@ impl TurnObserver for TextObserver {
     }
     fn on_verify_result(&mut self, passed: bool, failures: &[String]) {
         if passed {
-            eprintln!("[verify] all checks passed");
+            chela_transport::feprintln!("[verify] all checks passed");
         } else {
             chela_transport::feprintln!("[verify] {} check(s) failed", failures.len());
         }
     }
     fn on_verify_skip(&mut self, reason: &str) {
-        eprintln!(
+        chela_transport::feprintln!(
             "[verify] skipped: {}",
             chela_transport::scrub::final_mask(reason)
         );
@@ -4733,7 +4733,7 @@ impl TurnObserver for TextObserver {
         );
     }
     fn on_verify_command(&mut self, command: &str) {
-        eprintln!(
+        chela_transport::feprintln!(
             "[verify] running: {}",
             chela_transport::scrub::final_mask(command)
         );
@@ -4919,7 +4919,7 @@ fn subagent_ceiling(
             let (ceiling, share) =
                 ceiling.with_budget(guard.clone(), config.subagent_budget_share());
             if share.adjusted {
-                eprintln!(
+                chela_transport::feprintln!(
                     "[agents] WARNING: subagent budget share {} adjusted to {} (allowed range (0, 1])",
                     share.requested, share.effective
                 );
@@ -5154,7 +5154,7 @@ struct ResolvedConfinement {
 }
 
 fn startup_warning(redactor: &chela_context::redactor::SecretRedactor, warning: &str) {
-    eprintln!(
+    chela_transport::feprintln!(
         "{}",
         chela_transport::scrub::final_mask(&redactor.one_line_safe(warning))
     );
@@ -5281,7 +5281,7 @@ fn supervisor_subagent_context(
         options.sandbox_preset = Some(level);
         supervisor_sandbox_ready(cwd, &config, startup, level)?;
         let why = if asked == Some(level) { "" } else { " (from the config, stricter than the level asked)" };
-        eprintln!("[chela] orchestrate: every job runs with --sandbox {}{why}", level.as_str());
+        chela_transport::feprintln!("[chela] orchestrate: every job runs with --sandbox {}{why}", level.as_str());
     }
     let ResolvedSandbox { gh: sandbox_gh, tmux: sandbox_tmux } = resolve_sandbox(&options, &config).map_err(|(code, error)| format!("{code}: {error}"))?;
     let legacy = LegacyRoots::Exclude;
@@ -7222,7 +7222,7 @@ fn build_runtime_with_emitter(
         match chela_providers::resolve_saved_oauth_token(&oauth_config) {
             Ok(Some(tokens)) => {
                 if chela_providers::oauth_token_is_expired(&tokens) {
-                    eprintln!(
+                    chela_transport::feprintln!(
                         "[auth] stored OAuth token is expired — run `chela login` to refresh"
                     );
                     return Err(fail(
@@ -7342,7 +7342,9 @@ fn build_runtime_with_emitter(
         .map(std::path::Path::to_path_buf)
         .map_err(str::to_owned);
     if STORED_MAILBOX_ROOT.set(stored).is_err() {
-        eprintln!("[mailbox] WARNING: the callback's mailbox root was already recorded; kept");
+        chela_transport::feprintln!(
+            "[mailbox] WARNING: the callback's mailbox root was already recorded; kept"
+        );
     }
     let hermetic = options.hermetic.is_some(); // chela#629: --self-test never looks above its scratch dir
     let scope = instruction_scope(hermetic, options.no_user_instructions);
@@ -8490,7 +8492,7 @@ fn build_runtime_with_emitter(
         }
         if admitted_names.is_empty() {
             if options.recall_server.is_some() {
-                eprintln!("[chela] recall=skipped: no mcp_servers configured");
+                chela_transport::feprintln!("[chela] recall=skipped: no mcp_servers configured");
             }
         } else {
             for name in &admitted_names {
@@ -9005,10 +9007,15 @@ fn run_one_shot_bounded(options: OneShotOptions, recovery: &Recovery) -> ExitCod
 /// event-log config, so the terminal goes to stdout (stream-json) or nowhere but stderr.
 fn fallback_one_shot_emitter(format: OutputFormat) -> StreamEmitter {
     let (agent_id, _) = chela_kernel::agent_config();
-    match format {
+    let emitter = match format {
         OutputFormat::Text => StreamEmitter::log_only(None, &agent_id),
         OutputFormat::StreamJson => StreamEmitter::stdout(&agent_id),
+    };
+    #[cfg(unix)]
+    if format == OutputFormat::StreamJson {
+        interactive_signals::install_one_shot_terminal(emitter.clone());
     }
+    emitter
 }
 
 /// chela#43 P6-b: the ledger digest mode a run uses. A hermetic run reads no ledger, so it
@@ -9174,6 +9181,8 @@ fn report_unused_background(
     background: Option<&chela_tools::subagent::Background>,
     monitors: &chela_tools::monitor::MonitorSnapshot,
     returned: usize,
+    saved: usize,
+    kept: bool,
 ) {
     let (monitor_running, monitor_unread) = monitors.status();
     let agents_running = background.is_some_and(|b| !b.snapshot().is_empty());
@@ -9183,17 +9192,26 @@ fn report_unused_background(
         );
     }
     let count = background.map_or(0, |b| b.take().len()) + monitor_unread + returned;
-    if count == 0 {
-        return;
-    }
-    let (result, verb) = if count == 1 {
-        ("result", "was")
+    let lost = if kept {
+        "it could not be saved with the session"
     } else {
-        ("results", "were")
+        "a one-shot run has no next turn"
     };
-    chela_transport::feprintln!(
-        "[chela] WARNING: {count} background {result} {verb} not used: a one-shot run has no next turn"
-    );
+    for (count, why) in [
+        (count, lost),
+        (saved, "saved with the session for when it is resumed"),
+    ] {
+        if count > 0 {
+            let (result, verb) = if count == 1 {
+                ("result", "was")
+            } else {
+                ("results", "were")
+            };
+            chela_transport::feprintln!(
+                "[chela] WARNING: {count} background {result} {verb} not used: {why}"
+            );
+        }
+    }
 }
 
 fn run_one_shot_with_lifetime(
@@ -9325,6 +9343,8 @@ fn run_one_shot_with_lifetime(
         ledger_watch: _,
         start_cwd,
     } = bundle;
+    #[cfg(unix)]
+    interactive_signals::install_one_shot_spend(usage_ledger.clone());
     if let Some(life) = lifetime {
         if let Some(end) = life.checkpoint() {
             return finish_one_shot(life, &emitter, end, output_format, None, move || {
@@ -9656,10 +9676,13 @@ fn run_one_shot_with_lifetime(
             reason: None,
             usage,
         };
+        let saved_notices = runtime.save_ready_notices();
         report_unused_background(
             background.as_deref(),
             &monitor_snapshot,
             runtime.unused_notices(),
+            saved_notices,
+            runtime.session_store().is_some(),
         );
         return published_exit(life.finish(
             &emitter,
@@ -9691,10 +9714,13 @@ fn run_one_shot_with_lifetime(
             },
         )
     };
+    let saved_notices = runtime.save_ready_notices();
     report_unused_background(
         background.as_deref(),
         &monitor_snapshot,
         runtime.unused_notices(),
+        saved_notices,
+        runtime.session_store().is_some(),
     );
 
     // chela#347 (AC3): delegation callback safety net — runs for BOTH the Ok
@@ -9782,7 +9808,7 @@ fn run_one_shot_with_lifetime(
                                 );
                             }
                         } else {
-                            eprintln!("[chela] WARNING: migration decided but no session store — continuation will fail downstream");
+                            chela_transport::feprintln!("[chela] WARNING: migration decided but no session store — continuation will fail downstream");
                         }
                         if !chela_policy::process_registry::process_tree_supervision_supported() {
                             if let Some(e) = &wip.error {
@@ -9971,7 +9997,7 @@ fn run_one_shot_with_lifetime(
                 if let Err(e) = &save {
                     chela_transport::feprintln!("[chela] WARNING: result not saved: {e}");
                 } else if matches!(save, Ok(false)) && runtime.session_store_id().is_some() {
-                    eprintln!("[chela] WARNING: no task row for result");
+                    chela_transport::feprintln!("[chela] WARNING: no task row for result");
                 }
                 result.persisted = matches!(save, Ok(true)) && !runtime.session_store_degraded();
                 if let Some(c) = write_result_or_fail(&result, rp) {
@@ -10204,7 +10230,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             let code = chela_transport::startup_failed(code, text);
             // chela#459: a person at a terminal gets the one command that shows what to do.
             if text && code == ExitCode::ProviderAuth && std::io::stderr().is_terminal() {
-                eprintln!("   next: chela doctor");
+                chela_transport::feprintln!("   next: chela doctor");
             }
             return code;
         }
@@ -11642,6 +11668,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         &Err(chela_kernel::RuntimeError::new("session ended")),
         false,
     );
+    runtime.save_ready_notices();
     if input_queue.input_ending() {
         _exit_guard.finish(background.as_deref());
     }
@@ -13929,7 +13956,7 @@ fn select_session_store(
     match SessionStore::select_for_resume(path, cwd, model, proactive) {
         Ok(Selected::Resumed(store)) => Ok((Some(store), true)),
         Ok(Selected::Fresh(store)) => {
-            eprintln!("[chela] WARNING: no resumable session available (none found, or the latest is in use by another live chela process and holds no goal) — starting fresh");
+            chela_transport::feprintln!("[chela] WARNING: no resumable session available (none found, or the latest is in use by another live chela process and holds no goal) — starting fresh");
             Ok((Some(store), false))
         }
         Ok(Selected::Refused(reason)) => Err(format!("{site}: {reason}")),
@@ -14096,6 +14123,10 @@ fn build_emitter(format: OutputFormat) -> EmitterConfig {
         OutputFormat::Text => StreamEmitter::log_only(path, &agent_id),
         OutputFormat::StreamJson => StreamEmitter::stdout_or_logged(path, &agent_id),
     };
+    #[cfg(unix)]
+    if format == OutputFormat::StreamJson {
+        interactive_signals::install_one_shot_terminal(emitter.clone());
+    }
     EmitterConfig {
         emitter,
         agent_id,
