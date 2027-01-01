@@ -3,6 +3,8 @@ import json
 import os
 import signal
 import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -115,15 +117,37 @@ def test_cost_schedule(campaign, monkeypatch, costs, cap, reserve, attempted, sp
     assert [r["cost_reserve_charged_usd"] for r in records if "cost_reserve_charged_usd" in r] == charges
 
 
-@pytest.mark.parametrize("extra,cell", [
-    ({"usage_missing_calls": 1, "cost_reserve_charged_usd": .6}, "0.2500*"), ({}, "0.2500")])
-def test_partial_cost_of_an_excluded_run_is_marked(extra, cell):
-    late = rec_for_report(ARMS[0], 1, False, cost_usd=.25, error="infra_error:auth",
-                          infra_signature="auth", **extra)
+@pytest.mark.parametrize("cost,cell", [
+    ({"cost_usd": .25, "usage_missing_calls": 1, "cost_reserve_charged_usd": .6}, "0.2500*"),
+    ({"cost_usd": None, "subagent_cost_usd": .25, "cost_reserve_charged_usd": .6}, "0.2500*"),
+    ({"cost_usd": .25}, "0.2500")])
+def test_partial_cost_of_an_excluded_run_is_marked(cost, cell):
+    late = rec_for_report(ARMS[0], 1, False, error="infra_error:auth", infra_signature="auth", **cost)
     full = rec_for_report(ARMS[0], 2, True, cost_usd=.2)
     text = report.render([late, full], [ARMS[0]], allow_mixed=True)
     row = next(ln for ln in text.splitlines() if ln.startswith(f"| {ARMS[0]} | 1/1"))
     assert row.endswith(f"| {cell} |"), row
+
+
+def test_stderr_still_open_at_the_join_limit_is_incomplete_even_if_the_reader_then_ends(monkeypatch):
+    monkeypatch.setattr(run, "STDERR_JOIN_SECS", .05)
+
+    class Late(run._StderrReader):
+        def _read(self):  # the line comes only after the reader was told to stop, and is dropped
+            while not self._stop_now:
+                time.sleep(.005)
+            return b"provider warning: cut"
+
+        def is_alive(self):  # asked after the stop, the thread is already gone
+            if self._stop_now:
+                threading.Thread.join(self)
+            return super().is_alive()
+
+    r, w = os.pipe()
+    os.close(w)
+    reader = Late(os.fdopen(r, "rb"), 100)
+    reader.start()
+    assert reader.collect() == (b"", False, True)
 
 
 @pytest.mark.parametrize("inp,cached,output,dollars", [
@@ -263,8 +287,9 @@ def test_helper_cost_counts_when_a_key_matches_an_event_name(campaign, monkeypat
     "printf '%s\n' '" + json.dumps({"type": "subagent_start", "call_id": "a"}) + "'; ",
     "printf '%s\n' '" + json.dumps({"type": "subagent_end", "call_id": "a", "cost_usd": .02}) + "'; ",
     "echo '[compact] trigger=auto' >&2; ", "echo '[x] provider warning: cut' >&2; ",
+    "echo 'WARNING: provider cached_tokens Some(2) > prompt_tokens 1; clamped' >&2; ",
     "head -c 40000000 /dev/zero >&2; ", "", "echo '[chela] a plain note' >&2; ",
-], ids=["helper-start", "helper-end", "compaction", "provider-warning", "long-stderr", "clean", "note"])
+], ids=["helper-start", "helper-end", "compaction", "provider-warning", "usage-warning", "long-stderr", "clean", "note"])
 def test_each_sign_of_unseen_chela_spend_stops_alone(campaign, monkeypatch, extra):
     drive, out = campaign
     shell = extra + "printf '%s\n' '" + json.dumps(CHELA_END) + "'"

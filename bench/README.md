@@ -163,7 +163,7 @@ run starts only if the charged total plus the reserve fits. Measured chela cost
 includes helpers.
 Missing or incomplete usage, a timeout or a crash charges the larger of the reserve and the cost
 reported so far (`cost_reserve_charged_usd`) and stops the campaign. So do a chela error event
-(for example a cut-off stream), a chela compaction or provider warning on stderr, a stderr that was
+(for example a cut-off stream), a chela compaction or any warning line on stderr, a stderr that was
 not read in full, a helper agent in either arm, and any Codex event or item that
 tokens alone do not price.
 `spent_usd` is then what was charged to the cap: the real bill may be lower or higher. Check the

@@ -722,6 +722,8 @@ def _excluded_partial(r):
     """The excluded cost is a lower bound: the full cost is not known, or it comes only from
     subagent_cost_usd and a subagent cost is missing. Marked with the same `*` as the
     counted-cost column."""
+    if "cost_reserve_charged_usd" in r:
+        return True
     if _cost(r) is not None:
         return not _cost_complete(r)
     s = r.get("subagent_cost_usd")
@@ -900,7 +902,9 @@ def render(recs, arms, allow_mixed=False, notes=()):
             "nothing and is counted under \"metrics missing\". `-` means no run reported a value. "
             "`*` means some runs did not report a full cost (parent or subagent): cost $ is a "
             "lower bound, and $ per pass uses only the runs with a full cost. \"excluded cost\" "
-            "is what excluded (errored) runs reported before failing; it is not in \"cost\".", "",
+            "is what excluded (errored) runs reported before failing; it is not in \"cost\"."
+            + (" An estimate is a price for reported tokens, not a bill; its `*` means some runs have "
+               "no full price, and the sum is not a lower bound." if "codex-openai" in arms else ""), "",
             "| " + " | ".join(cols) + " |", "|---" * len(cols) + "|"]
     for a in arms:
         runs = [r for r in counted if r["harness"] == a]

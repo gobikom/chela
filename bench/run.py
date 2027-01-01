@@ -239,9 +239,11 @@ class _StderrReader(threading.Thread):
         holds the pipe open cannot hang the run: the join is bounded, the thread is told to stop, and
         `incomplete` says the stream may have more to come."""
         self.join(STDERR_JOIN_SECS)
+        # Asked before the stop: once told to stop, the thread may drop what it reads and be gone.
+        incomplete = self.is_alive()
         self._stop_now = True
         data = b"".join(self.chunks)
-        return data, self.truncated or len(data) > self.cap, self.is_alive()
+        return data, self.truncated or len(data) > self.cap, incomplete
 
 
 def _safe_sample(line, secrets):
@@ -1621,8 +1623,9 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
             rec["stderr_incomplete"] = True  # a child still held the pipe at the join timeout
         if err_reader.error:
             rec["stderr_read_error"] = err_reader.error
-        # chela reports a compaction call only on stderr, and its stream may have been cut off.
-        if harness == "chela-openai" and (b"[compact]" in raw_err or b"provider warning" in raw_err
+        # chela reports a compaction call only on stderr, and its stream may have been cut off. Any
+        # warning counts: some say that the usage the price is made from was wrong.
+        if harness == "chela-openai" and (b"[compact]" in raw_err or b"warning" in raw_err.lower()
                                           or err_truncated or err_incomplete or err_reader.error):
             cost_doubt = True
         if event_counts:
