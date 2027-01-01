@@ -116,7 +116,7 @@ pub(crate) fn run_logout(target: LogoutTarget, json: bool) -> i32 {
                 other => other,
             };
         }
-        eprintln!(
+        chela_transport::feprintln!(
             "chela: logout supports claude, codex and grok; other providers have no stored login"
         );
         return code;

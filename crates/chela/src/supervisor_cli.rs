@@ -382,7 +382,7 @@ pub(crate) fn run_hooked(mut options: SupervisorCliOptions, hooks: &mut dyn Loop
     let default_model = if let WorkerChoice::Named(name) = &options.worker {
         match chela_kernel::config::load_host_workers().map(|mut workers| workers.remove(name)) {
             Ok(Some(worker)) => { options.claude_bin = Some(worker.bin); options.worker = WorkerChoice::ExecClaude; worker.model }
-            Ok(None) => { eprintln!("chela supervisor: unknown worker"); return SupervisorExit::Code(ExitCode::PolicyBlock); }
+            Ok(None) => { chela_transport::feprintln!("chela supervisor: unknown worker"); return SupervisorExit::Code(ExitCode::PolicyBlock); }
             Err(error) => { chela_transport::feprintln!("chela supervisor: workers: {error}"); return SupervisorExit::Code(ExitCode::TaskFailed); }
         }
     } else { None };
