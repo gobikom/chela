@@ -1336,6 +1336,7 @@ fn list_scope(db: &Connection, cwd: Option<&CanonCwd>) -> Result<Option<String>,
 /// List and count out-of-scope rows whose sender or recipient cwd could not be read. A cwd that
 /// is gone is another directory, as in mail routing, so it is not counted.
 /// The count honors the state filter, not the display limit; an unscoped list hides none.
+/// Starts its own transaction; must not be called inside one.
 pub fn list_with_skipped(
     db: &Connection,
     cwd: Option<&CanonCwd>,

@@ -2551,9 +2551,15 @@ pub(crate) enum ReplayAction<'a> {
 }
 
 /// Remove the file replay just created when its post-create verification failed,
-/// but only while the leaf still names that same device and inode.
+/// but only while the leaf still names that same device and inode as an empty regular
+/// file with the created ctime (seconds and nanoseconds): an inode reused at the same
+/// moment must not be removed.
 #[cfg(unix)]
-fn remove_created_if_same(parent: &File, leaf: &std::ffi::CStr, created: &fs::Metadata) {
+fn remove_created_if_same(
+    parent: &File,
+    leaf: &std::ffi::CStr,
+    created: &fs::Metadata,
+) -> Result<(), ()> {
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::AsRawFd as _;
 
@@ -2568,12 +2574,33 @@ fn remove_created_if_same(parent: &File, leaf: &std::ffi::CStr, created: &fs::Me
             libc::AT_SYMLINK_NOFOLLOW,
         )
     };
-    if rc != 0 || st.st_dev as u64 != created.dev() || st.st_ino as u64 != created.ino() {
-        return;
+    if rc != 0 {
+        return Err(());
+    }
+    let same = st.st_mode & libc::S_IFMT == libc::S_IFREG
+        && st.st_size == 0
+        && created.is_file()
+        && created.len() == 0
+        && st.st_dev as u64 == created.dev()
+        && st.st_ino as u64 == created.ino()
+        && st.st_ctime as i64 == created.ctime()
+        && st.st_ctime_nsec as i64 == created.ctime_nsec();
+    if !same {
+        return Err(());
     }
     // SAFETY: the verified parent fd and a NUL-terminated leaf naming the created file.
-    unsafe {
-        libc::unlinkat(parent.as_raw_fd(), leaf.as_ptr(), 0);
+    if unsafe { libc::unlinkat(parent.as_raw_fd(), leaf.as_ptr(), 0) } != 0 {
+        return Err(());
+    }
+    Ok(())
+}
+
+/// The error for a failed post-create verification, naming an empty file that the
+/// failed cleanup may have left behind.
+fn restore_cleanup_error(reason: &str, cleaned: Result<(), ()>) -> String {
+    match cleaned {
+        Ok(()) => reason.to_owned(),
+        Err(()) => format!("{reason} (an empty file may have been left)"),
     }
 }
 
@@ -2585,7 +2612,7 @@ pub(crate) fn replay_file(
     path: &Path,
     action: ReplayAction<'_>,
     check: impl FnOnce(Option<&crate::turn_files::Image>) -> Result<(), &'static str>,
-) -> Result<Option<crate::turn_files::Image>, &'static str> {
+) -> Result<Option<crate::turn_files::Image>, String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::os::unix::io::AsRawFd as _;
 
@@ -2605,7 +2632,7 @@ pub(crate) fn replay_file(
     refuse_paid_budget_write(&target, ctx).map_err(denied)?;
     let (dir, leaf, relative) = split_in_single_root(name, ctx).map_err(missing)?;
     if dir.join(&leaf) != target {
-        return Err("path was redirected");
+        return Err("path was redirected".into());
     }
     let parent = open_parent_dir(&dir, &relative, ctx).map_err(missing)?;
     let leaf = leaf_cstring(&leaf).map_err(denied)?;
@@ -2640,16 +2667,17 @@ pub(crate) fn replay_file(
     if !exists {
         check(None)?;
         let ReplayAction::Restore(image) = action else {
-            return Err("missing");
+            return Err("missing".into());
         };
         verify_parent()?;
         let mut file = open(libc::O_RDWR | libc::O_CREAT | libc::O_EXCL)
             .map_err(|_| "could not create file without replacing another entry")?;
         if let Err(reason) = verify(&file) {
-            if let Ok(created) = file.metadata() {
-                remove_created_if_same(&parent, &leaf, &created);
-            }
-            return Err(reason);
+            let cleaned = file
+                .metadata()
+                .map_err(|_| ())
+                .and_then(|created| remove_created_if_same(&parent, &leaf, &created));
+            return Err(restore_cleanup_error(reason, cleaned));
         }
         crate::user_read_gate::forget_written(&file);
         file.write_all(&image.bytes)
@@ -2673,7 +2701,7 @@ pub(crate) fn replay_file(
     // before mutation. POSIX does not offer an atomic compare-and-unlink/write.
     let now = verify(&file)?;
     if (before.ctime(), before.ctime_nsec()) != (now.ctime(), now.ctime_nsec()) {
-        return Err("changed while checking the file");
+        return Err("changed while checking the file".into());
     }
     if matches!(action, ReplayAction::Inspect) {
         return Ok(Some(current));
@@ -2688,7 +2716,7 @@ pub(crate) fn replay_file(
         // SAFETY: live verified parent fd and a NUL-terminated leaf. No directory
         // flag and no symlink following. The identity was just checked above.
         if unsafe { libc::unlinkat(parent.as_raw_fd(), leaf.as_ptr(), 0) } != 0 {
-            return Err("could not delete file");
+            return Err("could not delete file".into());
         }
     }
     Ok(Some(current))
@@ -2700,8 +2728,8 @@ pub(crate) fn replay_file(
     _: &Path,
     _: ReplayAction<'_>,
     _: impl FnOnce(Option<&crate::turn_files::Image>) -> Result<(), &'static str>,
-) -> Result<Option<crate::turn_files::Image>, &'static str> {
-    Err("file replay is unavailable on this platform")
+) -> Result<Option<crate::turn_files::Image>, String> {
+    Err("file replay is unavailable on this platform".into())
 }
 
 /// Confirm `file` is the same filesystem object that `expected` names, and that `expected`
@@ -4191,17 +4219,66 @@ mod tests {
     fn created_file_cleanup_never_removes_another_file() {
         use std::ffi::CString;
         in_workspace("replay-cleanup-other", |root| {
-            let created = seed(root, "created", "one");
+            let created = seed(root, "created", "");
             let other = seed(root, "other", "two");
             let meta = std::fs::metadata(&created).unwrap();
             let parent = std::fs::File::open(root).unwrap();
             let other_leaf = CString::new("other").unwrap();
-            super::remove_created_if_same(&parent, &other_leaf, &meta);
+            assert!(super::remove_created_if_same(&parent, &other_leaf, &meta).is_err());
             assert!(other.exists(), "another file was removed");
             let created_leaf = CString::new("created").unwrap();
-            super::remove_created_if_same(&parent, &created_leaf, &meta);
+            assert!(super::remove_created_if_same(&parent, &created_leaf, &meta).is_ok());
             assert!(!created.exists(), "the created file was not removed");
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn created_file_cleanup_requires_a_regular_empty_file_with_the_same_ctime() {
+        use std::ffi::CString;
+        in_workspace("replay-cleanup-identity", |root| {
+            let created = seed(root, "created", "");
+            let meta = std::fs::metadata(&created).unwrap();
+            let parent = std::fs::File::open(root).unwrap();
+            let leaf = CString::new("created").unwrap();
+            // Same inode, made non-empty: must not be removed.
+            std::fs::write(&created, "changed").unwrap();
+            assert!(
+                super::remove_created_if_same(&parent, &leaf, &meta).is_err(),
+                "a non-empty file on the same inode was removed"
+            );
+            assert!(created.exists());
+            // Same inode, size 0 again, but a newer ctime: must not be removed.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::write(&created, "").unwrap();
+            assert!(
+                super::remove_created_if_same(&parent, &leaf, &meta).is_err(),
+                "a replaced file with a different ctime was removed"
+            );
+            assert!(created.exists());
+            // A non-regular leaf is never removed.
+            let link = root.join("link");
+            std::os::unix::fs::symlink(root.join("missing"), &link).unwrap();
+            let link_leaf = CString::new("link").unwrap();
+            let link_meta = std::fs::symlink_metadata(&link).unwrap();
+            assert!(super::remove_created_if_same(&parent, &link_leaf, &link_meta).is_err());
+            assert!(link.symlink_metadata().is_ok(), "a symlink was removed");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_verify_failure_with_failed_cleanup_says_a_file_may_be_left() {
+        let reason = "path was replaced or is linked";
+        assert_eq!(
+            super::restore_cleanup_error(reason, Ok(())),
+            reason,
+            "a clean removal leaves the reason unchanged"
+        );
+        assert_eq!(
+            super::restore_cleanup_error(reason, Err(())),
+            format!("{reason} (an empty file may have been left)")
+        );
     }
 
     #[test]

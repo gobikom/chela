@@ -1461,7 +1461,7 @@ impl BatchList {
                 batch["tasks"], counts["done"], counts["failed"], counts["cancelled"], counts["waiting"], counts["stuck"], counts["active"], counts["queued"], batch["created_ms"], batch["updated_ms"])?;
         }
         if self.truncated {
-            writeln!(out, "list truncated to {BATCH_LIST_LIMIT} batches")?;
+            writeln!(out, "list truncated to {} batches", self.batches.len())?;
         }
         writeln!(out, "{} batches", self.batches.len())
     }
@@ -1503,7 +1503,11 @@ fn list_only(path: &Path, r: &SecretRedactor, err: &mut dyn Write) -> Result<Bat
         } else {
             "batches with unreadable ids were"
         };
-        let _ = writeln!(err, "chela orchestrate: {unreadable} {what} left out");
+        let at_least = if list.truncated { "at least " } else { "" };
+        let _ = writeln!(
+            err,
+            "chela orchestrate: {at_least}{unreadable} {what} left out"
+        );
     }
     for id in raw_ids.into_iter().flatten().take(BATCH_LIST_LIMIT) {
         let read_batch = || {
@@ -1706,6 +1710,179 @@ mod tests {
         assert!(
             !err.as_bytes().contains(&0xff),
             "raw id bytes leaked: {err:?}"
+        );
+    }
+
+    fn list_cwd() -> String {
+        ledger::canonical_cwd(&std::env::current_dir().unwrap())
+            .unwrap()
+            .as_str()
+            .to_owned()
+    }
+
+    fn insert_readable_batch(db: &Connection, cwd: &str, id: &str, created_ms: i64) {
+        db.execute(
+            "INSERT INTO ledger_tasks (cwd, queue, batch_id, spec_json, status, attempt, max_attempts, created_ms, updated_ms) \
+             VALUES (?1, 'orchestrate:list', ?2, '{}', 'queued', 0, 1, ?3, ?3)",
+            rusqlite::params![cwd, id, created_ms],
+        )
+        .unwrap();
+    }
+
+    fn insert_unreadable_batch(db: &Connection, cwd: &str, id: &[u8], key: &str, created_ms: i64) {
+        db.execute(
+            "INSERT INTO ledger_tasks (cwd, queue, batch_id, dedupe_key, spec_json, status, attempt, max_attempts, created_ms, updated_ms) \
+             VALUES (?1, 'orchestrate:list', ?2, ?3, '{}', 'queued', 0, 1, ?4, ?4)",
+            rusqlite::params![cwd, id, key, created_ms],
+        )
+        .unwrap();
+    }
+
+    fn render_list(list: &BatchList, err: &[u8]) -> (String, String) {
+        let mut out = Vec::new();
+        list.render(false, &mut out).unwrap();
+        (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err.to_vec()).unwrap(),
+        )
+    }
+
+    #[test]
+    fn list_truncation_counts_only_the_rows_it_read_and_names_the_shown_count() {
+        let _lock = crate::tests::test_env_lock();
+        let cwd = list_cwd();
+        let fx = Fixture::new();
+        let db = fx.db();
+        for i in 1..=199 {
+            insert_readable_batch(&db, &cwd, &format!("b{i:03}"), i);
+        }
+        insert_unreadable_batch(&db, &cwd, b"bad\x01", "k1", 1_001);
+        insert_unreadable_batch(&db, &cwd, b"bad\x02", "k2", 1_002);
+        // Older than every row above: outside the 201-row read, so the read count is
+        // incomplete and the report must say "at least".
+        insert_unreadable_batch(&db, &cwd, b"bad\x03", "k3", 0);
+        drop(db);
+        let r = SecretRedactor::new(&HashMap::new());
+        let mut err = Vec::new();
+        let list = list_only(&fx.path(), &r, &mut err).unwrap();
+        let (out, err) = render_list(&list, &err);
+        assert_eq!(list.batches.len(), 199);
+        assert_eq!(out.lines().last(), Some("199 batches"), "{out}");
+        assert!(
+            out.contains("list truncated to 199 batches"),
+            "the truncated line must name the batches shown: {out}"
+        );
+        assert!(
+            err.contains("chela orchestrate: at least 2 batches with unreadable ids were left out"),
+            "the count covers only the rows read: {err}"
+        );
+        assert!(
+            !err.as_bytes().contains(&0x01),
+            "raw id bytes leaked: {err:?}"
+        );
+    }
+
+    #[test]
+    fn list_treats_a_text_batch_id_with_broken_utf8_as_unreadable() {
+        let _lock = crate::tests::test_env_lock();
+        let cwd = list_cwd();
+        let fx = Fixture::new();
+        let db = fx.db();
+        insert_readable_batch(&db, &cwd, "good", 0);
+        db.execute(
+            "INSERT INTO ledger_tasks (cwd, queue, batch_id, dedupe_key, spec_json, status, attempt, max_attempts, created_ms, updated_ms) \
+             VALUES (?1, 'orchestrate:list', CAST(x'626164ff' AS TEXT), 'k1', '{}', 'queued', 0, 1, 1, 1)",
+            rusqlite::params![cwd],
+        )
+        .unwrap();
+        drop(db);
+        let r = SecretRedactor::new(&HashMap::new());
+        let mut err = Vec::new();
+        let list = list_only(&fx.path(), &r, &mut err).unwrap();
+        let (out, err) = render_list(&list, &err);
+        assert!(out.contains("good: 1 tasks"), "{out}");
+        assert!(!out.contains("bad"), "{out}");
+        assert_eq!(
+            err,
+            "chela orchestrate: 1 batch with an unreadable id was left out\n"
+        );
+        assert!(
+            !err.as_bytes().contains(&0xff),
+            "raw id bytes leaked: {err:?}"
+        );
+    }
+
+    #[test]
+    fn list_reports_one_unreadable_batch_id_in_the_singular() {
+        let _lock = crate::tests::test_env_lock();
+        let cwd = list_cwd();
+        let fx = Fixture::new();
+        let db = fx.db();
+        insert_unreadable_batch(&db, &cwd, b"badblob", "k1", 1);
+        drop(db);
+        let r = SecretRedactor::new(&HashMap::new());
+        let mut err = Vec::new();
+        let list = list_only(&fx.path(), &r, &mut err).unwrap();
+        let (out, err) = render_list(&list, &err);
+        assert_eq!(out, "0 batches\n");
+        assert_eq!(
+            err,
+            "chela orchestrate: 1 batch with an unreadable id was left out\n"
+        );
+    }
+
+    #[test]
+    fn list_limit_holds_with_and_without_unreadable_ids() {
+        let _lock = crate::tests::test_env_lock();
+        let cwd = list_cwd();
+        let r = SecretRedactor::new(&HashMap::new());
+
+        let at_limit = Fixture::new();
+        let db = at_limit.db();
+        for i in 0..200 {
+            insert_readable_batch(&db, &cwd, &format!("b{i:03}"), i);
+        }
+        drop(db);
+        let mut err = Vec::new();
+        let list = list_only(&at_limit.path(), &r, &mut err).unwrap();
+        let (out, err) = render_list(&list, &err);
+        assert!(!list.truncated);
+        assert_eq!(list.batches.len(), 200);
+        assert!(!out.contains("truncated"), "{out}");
+        assert!(err.is_empty(), "{err}");
+
+        let over_limit = Fixture::new();
+        let db = over_limit.db();
+        for i in 0..201 {
+            insert_readable_batch(&db, &cwd, &format!("b{i:03}"), i);
+        }
+        drop(db);
+        let mut err = Vec::new();
+        let list = list_only(&over_limit.path(), &r, &mut err).unwrap();
+        let (out, err) = render_list(&list, &err);
+        assert!(list.truncated);
+        assert_eq!(list.batches.len(), 200);
+        assert!(out.contains("list truncated to 200 batches"), "{out}");
+        assert_eq!(out.lines().last(), Some("200 batches"), "{out}");
+        assert!(err.is_empty(), "{err}");
+
+        let with_unreadable = Fixture::new();
+        let db = with_unreadable.db();
+        for i in 0..200 {
+            insert_readable_batch(&db, &cwd, &format!("b{i:03}"), i);
+        }
+        insert_unreadable_batch(&db, &cwd, b"bad\xff", "k1", 1_000);
+        drop(db);
+        let mut err = Vec::new();
+        let list = list_only(&with_unreadable.path(), &r, &mut err).unwrap();
+        let (out, err) = render_list(&list, &err);
+        assert!(list.truncated);
+        // 201 rows read: one unreadable and 200 readable, and the readable cap is 200.
+        assert_eq!(list.batches.len(), 200);
+        assert!(out.contains("list truncated to 200 batches"), "{out}");
+        assert!(
+            err.contains("chela orchestrate: at least 1 batch with an unreadable id was left out"),
+            "{err}"
         );
     }
 

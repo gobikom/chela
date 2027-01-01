@@ -1306,4 +1306,45 @@ reference</a>
         assert!(text.starts_with("ddg: error sending request"), "{text}");
         assert!(text.to_lowercase().contains("refused"), "{text}");
     }
+
+    fn closed_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn tavily_send_error_names_its_cause() {
+        let _lock = crate::test_env_lock();
+        let _key = crate::TestEnvVar::set("TAVILY_API_KEY", "made-up-test-key");
+        let port = closed_port();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let endpoint = format!("http://127.0.0.1:{port}/search");
+        let Err(SearchError::Transient(text)) = runtime.block_on(search_tavily("q", 3, &endpoint))
+        else {
+            panic!("a refused connection must be a transient error");
+        };
+        assert!(text.starts_with("tavily: error sending request"), "{text}");
+        assert!(text.to_lowercase().contains("refused"), "{text}");
+    }
+
+    #[test]
+    fn brave_send_error_names_its_cause() {
+        let _lock = crate::test_env_lock();
+        let _key = crate::TestEnvVar::set("BRAVE_SEARCH_API_KEY", "made-up-test-key");
+        let port = closed_port();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let endpoint = format!("http://127.0.0.1:{port}/res/v1/web/search");
+        let Err(SearchError::Transient(text)) = runtime.block_on(search_brave("q", 3, &endpoint))
+        else {
+            panic!("a refused connection must be a transient error");
+        };
+        assert!(text.starts_with("brave: error sending request"), "{text}");
+        assert!(text.to_lowercase().contains("refused"), "{text}");
+    }
 }
