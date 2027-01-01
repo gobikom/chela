@@ -6946,6 +6946,7 @@ mod unfinished_warning_tests {
         assert_eq!(tools[0]["type"], "function");
         assert_eq!(tools[0]["name"], "read_file");
         assert!(tools[0].get("function").is_none());
+        assert!(tools.iter().all(|tool| tool["strict"] == false));
         for body in &bodies {
             assert_eq!(body.as_object().unwrap().len(), 7);
         }
@@ -7070,6 +7071,53 @@ mod unfinished_warning_tests {
         let (correct_bearer, body) = server.join().unwrap().pop().unwrap();
         assert!(correct_bearer);
         assert!(!body.to_string().contains("private goal A"));
+    }
+
+    /// Refs #24: a full usage settles at the real cost, also when the output limit ended the
+    /// turn; a usage without its input count keeps the whole estimate.
+    #[test]
+    fn openai_responses_settles_only_a_full_usage() {
+        use chela_context::paid_budget::BudgetLedger;
+        const CAPPED: &str = concat!(
+            "event: response.output_text.delta\ndata: {\"delta\":\"ok\"}\n\n",
+            "event: response.incomplete\ndata: {\"response\":{\"model\":\"gpt-6.1-terra\",",
+            "\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{",
+            "\"input_tokens\":100,\"output_tokens\":40,\"input_tokens_details\":{",
+            "\"cached_tokens\":30,\"cache_write_tokens\":20}}}}\n\n",
+        );
+        const NO_INPUT: &str = concat!(
+            "event: response.completed\ndata: {\"response\":{\"model\":\"gpt-6.1-terra\",",
+            "\"usage\":{\"output_tokens\":1,\"total_tokens\":280001}}}\n\n",
+        );
+        const TOO_MANY_CACHED: &str = concat!(
+            "event: response.completed\ndata: {\"response\":{\"model\":\"gpt-6.1-terra\",",
+            "\"usage\":{\"input_tokens\":100,\"output_tokens\":1,",
+            "\"input_tokens_details\":{\"cached_tokens\":101}}}}\n\n",
+        );
+        let used = |sse: &'static str| {
+            let (port, server) = serve_sse(sse, 1);
+            let home = tempfile::tempdir().unwrap();
+            let ledger =
+                std::sync::Arc::new(BudgetLedger::new(home.path().join("ledger.db"), 1_000_000));
+            let mut client = openai_fixture(port);
+            client.set_send_guard(Some(ledger.clone()));
+            let result = client.stream(snapshot_request()).unwrap();
+            server.join().unwrap();
+            assert!(result.provider_finished);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            let snapshot = ledger.snapshot(now).unwrap().unwrap();
+            snapshot.settled + snapshot.reserved_live
+        };
+        // 50 fresh x 1 + 20 written x 1.25 + 30 cached x 0.05 + 40 out x 5, rounded up.
+        assert_eq!(used(OPENAI_COMPLETED), 277);
+        assert_eq!(used(CAPPED), 277);
+        for sse in [NO_INPUT, TOO_MANY_CACHED] {
+            let held = used(sse);
+            assert!(held > 277, "{held}");
+        }
     }
 
     #[test]

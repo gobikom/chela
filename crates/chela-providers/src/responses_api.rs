@@ -11,6 +11,7 @@
 //! | SSE framing | `data:` only | `event:` + `data:` |
 //! | completion | `data: [DONE]` | `event: response.completed` |
 //!
+//! The platform endpoint (API key) takes `max_output_tokens` and gets no `session_id` header.
 //! Constraints of the subscription endpoint: `store: false` is REQUIRED
 //! (400 otherwise), and `max_output_tokens` / `previous_response_id` are
 //! REJECTED (400 "Unsupported parameter") — neither is ever sent.
@@ -371,6 +372,11 @@ impl ResponsesApiClient {
         let max_output_tokens = match self.flavor {
             ResponsesFlavor::OpenAI { max_output_tokens } => {
                 body["max_output_tokens"] = json!(max_output_tokens);
+                // The platform makes every property required when `strict` is left out; Chat
+                // Completions does not. Keep optional tool arguments optional.
+                for tool in body["tools"].as_array_mut().into_iter().flatten() {
+                    tool["strict"] = json!(false);
+                }
                 Some(max_output_tokens)
             }
             _ => None,
@@ -1223,6 +1229,9 @@ fn parse_sse_frame_with_warnings_for(
                 let output = u.get("output_tokens")?.as_u64()?;
                 (output <= u64::from(u32::MAX)
                     && readable(u.get("input_tokens"))
+                    // A metered call without its input count keeps its hold: zero would settle
+                    // below the bill. Chat Completions requires `prompt_tokens` the same way.
+                    && (!context.platform || u.get("input_tokens").is_some_and(Value::is_u64))
                     && readable(u.pointer("/input_tokens_details/cached_tokens")))
                 .then_some((u, output))
             }) {
@@ -1243,6 +1252,10 @@ fn parse_sse_frame_with_warnings_for(
                     return;
                 }
                 let writes = write_count.and_then(Value::as_u64).unwrap_or(0);
+                // Cache counts above the input contradict it: the hold stays here too.
+                if context.platform && cached + writes > input_tokens {
+                    return;
+                }
                 // Canonical input excludes both cached reads and writes. Output already
                 // includes reasoning tokens; the detail count is not added again.
                 events.push(AssistantEvent::Usage(TokenUsage {
@@ -1272,6 +1285,7 @@ fn parse_sse_frame_with_warnings_for(
             let code = value
                 .pointer("/response/error/code")
                 .or_else(|| value.pointer("/error/code"))
+                .or_else(|| value.get("code").filter(|_| context.platform))
                 .and_then(Value::as_str)
                 .unwrap_or(event_type);
             // chela#1075: a `code` that is empty or prints as nothing is no label; the event
@@ -1284,12 +1298,16 @@ fn parse_sse_frame_with_warnings_for(
             } else {
                 code
             };
-            let _ = writeln!(
-                warnings,
-                "[{flavor_label}] stream error event ({}): {}",
-                one_line(label),
-                one_line(reason)
-            );
+            // The platform error is shown once, by the caller, which knows the configured
+            // secrets; this writer does not.
+            if !context.platform {
+                let _ = writeln!(
+                    warnings,
+                    "[{flavor_label}] stream error event ({}): {}",
+                    one_line(label),
+                    one_line(reason)
+                );
+            }
             if stream_error.is_none() {
                 *stream_error = Some(format!(
                     "{event_type} ({}): {}",
@@ -1522,6 +1540,38 @@ mod tests {
             "http://127.0.0.1:1/v1"
         ));
         assert!(!use_openai_responses(OpenCode, "gpt-6", official));
+    }
+
+    /// Refs #24: the caller shows a platform error and knows the configured secrets, so the
+    /// parser prints nothing; the code at the top level of an `error` event is kept.
+    #[test]
+    fn openai_responses_stream_error_is_returned_not_printed() {
+        let frame = concat!(
+            "event: error\ndata: {\"type\":\"error\",\"code\":\"context_length_exceeded\",",
+            "\"message\":\"made-up-secret\"}\n\n",
+        );
+        let run = |platform| {
+            let (mut error, mut printed) = (None, Vec::new());
+            let mut context = FrameContext::subscription("openai");
+            context.platform = platform;
+            parse_sse_frame_with_warnings_for(
+                frame,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut false,
+                &mut error,
+                &mut printed,
+                &mut context,
+            );
+            (error.unwrap(), String::from_utf8(printed).unwrap())
+        };
+        let (error, printed) = run(true);
+        assert_eq!(error, "error (context_length_exceeded): made-up-secret");
+        assert_eq!(printed, "");
+        // The subscription flavors keep their line and label.
+        let (error, printed) = run(false);
+        assert_eq!(error, "error (error): made-up-secret");
+        assert!(printed.contains("made-up-secret"), "{printed}");
     }
 
     #[test]
