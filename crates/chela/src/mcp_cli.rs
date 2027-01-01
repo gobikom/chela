@@ -569,8 +569,7 @@ fn list(home: &Path, as_json: bool, show_paths: bool) -> Result<(), Failure> {
                 entry
                     .url
                     .as_deref()
-                    .and_then(http_url)
-                    .map(|url| url.origin().ascii_serialization()),
+                    .and_then(chela_rpc::mcp::mcp_http_origin),
             )
         };
         let mut env_keys: Vec<_> = entry

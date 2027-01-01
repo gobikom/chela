@@ -1,0 +1,8 @@
+# Refs chela#545: record the exact overages after reusing URL origin formatting
+# and the existing incomplete-stream path.
+# Measured from cee2a71f: chela-providers 13759 to 13765,
+# chela-rpc 1736 to 1752. Existing headroom absorbs the rest.
+[budgets]
+chela = 1
+chela-providers = 5
+chela-rpc = 5
