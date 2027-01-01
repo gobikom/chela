@@ -214,8 +214,8 @@ def test_key_redacted_through_real_driver_and_fake_child(campaign, monkeypatch, 
     assert "<redacted>" in str(record["stderr_warning_samples"])
     if arm == ARMS[1]:
         assert "cost_usd" not in record and record["turn_cap"] is None
-        assert record["cost_estimated_usd"] == pytest.approx(.000102)
-        assert trailer["spent_usd"] == record["cost_estimated_usd"]
+        assert "cost_estimated_usd" not in record and record["metrics_missing"] is True  # a warning line
+        assert trailer["spent_usd"] == record["cost_reserve_charged_usd"]
     else:
         assert record["cost_usd"] == .09 and record["turn_cap"] == 80
 
