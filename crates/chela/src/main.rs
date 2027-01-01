@@ -10973,11 +10973,21 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 proposals::Unattended::replay(&mut runtime, id, tool, input, halt_control.as_ref())
             };
             let redact = |t: &str| secret_redactor.redact(t);
-            let reply = proposals::command(arg, u, run, redact);
+            let (code, reply) = proposals::command_reply(arg, u, run, redact);
             drop(busy_echo);
             drop(turn_guard);
             if let Some(halt) = &halt_control {
                 halt.report_hard(&mut report_stop);
+            }
+            if reply_json {
+                let sink = Some(&emitter);
+                orchestrate_repl::say_coded(
+                    &secret_redactor,
+                    sink,
+                    "proposals",
+                    Some(code),
+                    &reply,
+                );
             }
             chela_transport::feprintln!("{reply}");
             if let Some(ref renderer) = text_renderer {

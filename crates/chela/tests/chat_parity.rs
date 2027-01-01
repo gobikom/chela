@@ -699,8 +699,16 @@ fn framed_proactive_status_reports_the_effective_stop() {
             path.display()
         );
         for (state, expected) in [
-            ("soft", Some(file_line.clone())),
-            ("hard", Some(format!("{file_line}; cancelling running agents"))),
+            (
+                "soft",
+                Some(format!("{file_line}; remove the file to end the STOP")),
+            ),
+            (
+                "hard",
+                Some(format!(
+                    "{file_line}; cancelling running agents; remove or change the file first, then /proactive resume"
+                )),
+            ),
             ("latched", Some("[proactive] hard STOP still in force (no STOP file says hard now): wakes held; /proactive resume releases it".into())),
             ("clear", None),
         ] {
@@ -1594,6 +1602,11 @@ fn failed_proposal_reports_why_and_is_used_up() {
         send_command(&mut chat, kind, "proposals", "list");
         chat.wait_evidence(command_text(kind, "proposals", "none in this session"));
         let db = rusqlite::Connection::open(sandbox.path("chela-home/sessions.db")).unwrap();
+        if kind == Loop::Plain {
+            // Answered once: the JSON reply is not a second copy in a text chat.
+            let told = chat.stderr.lock().unwrap().clone();
+            assert_eq!(told.matches("none in this session").count(), 1, "{told}");
+        }
         let wait_reply = |chat: &mut Chat<'_>, text: &str| {
             chat.wait(text, |c| match kind {
                 Loop::Plain => c.stderr.lock().unwrap().contains(text),

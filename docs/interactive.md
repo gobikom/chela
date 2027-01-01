@@ -31,14 +31,19 @@ use `/proactive resume` to release it. If a hard STOP is present at startup, wak
 only after a successful resume, unless you turned them off or the wake budget refuses another wake.
 `/proactive status` shows a hard hold even if wakes are off or never armed. Each hard hold
 can interrupt one running turn and is reported once, including after a soft STOP at startup.
-A soft STOP at startup still leaves wakes unarmed for that session.
+A soft STOP at startup still leaves wakes unarmed for that session. A soft STOP, and an
+unreadable STOP file when no hard STOP is held, end when the file is removed, and status says
+to remove it. Only a held hard STOP names `/proactive resume`. While the hard STOP file is
+still there, status and the STOP row say to remove or change it first, then resume; with the
+file gone, resume releases the hold, and while the file cannot be read, fix or remove it first.
 
 For framed input, this works only over stdin with `--approval-channel`, not with
 `--session-dir`, `--detach` or `--attach`. `chela-tui` keeps answering approvals on by
 default for `--proactive` and the interactive proactive flags beside it; only
 `--no-answer-approvals` turns it off. With `--unattended`, calls that need approval
 are saved as proposals while you are idle. Use `/proposals` to list them and
-`/proposals approve <id>` to run one you have reviewed. While a hard STOP is in force an approval
+`/proposals approve <id>` to run one you have reviewed. In `chela-tui`, an approved proposal
+shows as working from the moment the command is sent until its reply. While a hard STOP is in force an approval
 is refused, nothing runs, and that proposal is used up. An approved command that exits
 with an error or is killed reports why it failed, and the proposal is still used up.
 This holds in both plain and framed chat.
@@ -163,7 +168,10 @@ redirect, not a new task. While idle it runs as an ordinary prompt; a steer
 that arrives after the turn's last step runs as the next prompt, ahead of
 already-queued lines. `STOP`/Ctrl-C still win within one step, and a steer
 dropped that way is warned on stderr. `/steering` and `/steerx` are ordinary
-lines. `/steer` is a routing prefix, not an escape: a payload that is itself a
+lines. A `/steer` line with a control character is refused with a notice that names it (for
+example `U+0007`), in the plain chat and the terminal UI. An invisible character before `/steer`, or a zero-width one right after it, is
+refused the same way when the line is a `/steer` line once the invisible characters are
+taken away. `/steer` is a routing prefix, not an escape: a payload that is itself a
 REPL command (e.g. `/steer /exit`) runs as that command whenever the steer is
 routed as a prompt — while idle, or after the turn's last step. With
 approvals answered on screen, dropped steers are shown in the transcript and

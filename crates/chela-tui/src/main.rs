@@ -1280,11 +1280,10 @@ fn apply_msg(app: &mut App, msg: Msg, width: u16) {
         Msg::Line(l) => on_line(app, &l, width),
         Msg::Note(n) => app.push_row(vec![Span::styled(n, events::notice_style(events::dim()))]),
         Msg::Stderr(line) => {
-            // With the approval channel the replies arrive as `command_reply` events. Other
-            // stderr text stays in the log.
+            // With the approval channel these replies arrive as `command_reply` events, and
+            // those of `/proposals` always do. Other stderr text stays in the log.
             let text = line.strip_prefix("chela: ").unwrap_or(&line);
-            let reply = ["[proactive] ", "[proposals] "];
-            if app.wire.is_none() && reply.iter().any(|tag| text.starts_with(tag)) {
+            if app.wire.is_none() && text.starts_with("[proactive] ") {
                 let line = scrub::scrub(&events::sanitize(line));
                 if !line.trim().is_empty() {
                     app.push_row(queue::note(line));
@@ -2917,6 +2916,19 @@ fn start_flags(mode: &Mode) -> (bool, bool) {
     }
 }
 
+/// Whether `line` is a raw `/proposals` command, and whether it approves (runs) one.
+fn proposals_command(line: &str) -> Option<bool> {
+    let line = line.trim();
+    if line.contains('\n') {
+        return None;
+    }
+    let rest = line.strip_prefix("/proposals")?;
+    if !rest.is_empty() && !rest.starts_with(' ') {
+        return None;
+    }
+    Some(rest.split_whitespace().next() == Some("approve"))
+}
+
 /// Writes one line to chela (its signed frame with `--answer-approvals`); with `input_events`
 /// it joins the queue pairing only once the write succeeded (B16). The reason it was not sent
 /// is a dim row.
@@ -3000,6 +3012,12 @@ fn send_input(app: &mut App, stdin: Option<&mut dyn Write>, line: &str, typed: b
                     app.live.batches.push(events::ASKED.into());
                 }
                 if app.wire.is_none() {
+                    if let Some(approves) = proposals_command(line) {
+                        app.live.proposals.push_back((String::new(), approves));
+                        if approves {
+                            app.live.busy = true;
+                        }
+                    }
                     if app.live.input_events || app.awaiting_start.is_some() {
                         app.queue.sent(line);
                     } else if !app.live.started {
@@ -3085,6 +3103,15 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
         submit_framed(app, stdin, text);
         return Ok(());
     }
+    if let Some(why) = wire::steer_refusal(&text) {
+        app.flush_tools();
+        app.pending.push(vec![Span::styled(
+            format!("  ({why}): {}", queue::preview(&queue::shown(&text))),
+            events::dim(),
+        )]);
+        app.input.insert(&text);
+        return Ok(());
+    }
     // BUX-2 r1: before `process_start` nothing is echoed yet; an older chela's echo waits.
     let waiting = app.awaiting_start.is_some();
     let legacy = !app.live.input_events && !waiting;
@@ -3165,9 +3192,10 @@ fn steer(app: &mut App, stdin: Option<&mut dyn Write>) {
     if app.input.is_empty() {
         return;
     }
-    if !wire::one_typed_line(app.input.text()) {
+    if let Some(c) = wire::bad_steer_char(app.input.text()) {
+        let desc = wire::describe_hidden_char(c);
         app.push_row(vec![Span::styled(
-            "  (steer is one line, without control characters; draft kept — enter queues it instead)",
+            format!("  (steer is one line, without control characters; draft kept — enter queues it instead; {desc})"),
             events::notice_style(events::dim()),
         )]);
         return;
@@ -4720,7 +4748,7 @@ mod approval_card_tests {
         let rows = transcript_rows(app.pending, 28);
         assert_words(
             rows,
-            "  (steer is one line, without control characters; draft kept — enter queues it instead)",
+            "  (steer is one line, without control characters; draft kept — enter queues it instead; U+000A line break)",
             "characters;",
         );
     }
@@ -7607,6 +7635,88 @@ mod queue_tests {
                 .iter()
                 .all(|row| row.contains("[REDACTED:") && !row.contains(&token)),
             "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn cached_read_stays_in_group_and_names_the_cache_when_opened() {
+        let _g = events::display_test_lock();
+        let mut app = grouped_app();
+        quiet_read(&mut app);
+        tool_call(
+            &mut app,
+            "r2",
+            "read_file",
+            serde_json::json!({"path":"a.rs"}),
+        );
+        let stub = "[chela: identical to an earlier `read_file` call in this run (path=a.rs). Its result — 9 chars — was returned earlier and is not repeated here. No tool call since has modified anything. If that earlier result is no longer visible above, compaction removed it — re-read rather than assuming its contents. chela cannot see changes made outside this run.]";
+        let event =
+            serde_json::json!({"type":"tool_result","id":"r2","output":stub,"is_error":false});
+        on_line(&mut app, &event.to_string(), 80);
+        on_line(&mut app, r#"{"type":"message","text":"Done"}"#, 80);
+        let rows = pending_text(&app);
+        assert_eq!(rows[0], "Read 2 files", "{rows:?}");
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("identical to an earlier")),
+            "{rows:?}"
+        );
+        let opened = open_output(&mut app);
+        assert!(
+            opened
+                .iter()
+                .any(|row| row.contains("answered from the cache")),
+            "{opened:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_call_that_looks_like_a_cache_notice_is_not_grouped() {
+        let _g = events::display_test_lock();
+        let mut app = grouped_app();
+        tool_call(
+            &mut app,
+            "r",
+            "read_file",
+            serde_json::json!({"path":"a.rs"}),
+        );
+        let stub = "[chela: identical to an earlier `read_file` call in this run (path=a.rs).";
+        let event =
+            serde_json::json!({"type":"tool_result","id":"r","output":stub,"is_error":true});
+        on_line(&mut app, &event.to_string(), 80);
+        let rows = pending_text(&app);
+        assert_eq!(rows[0], "● read_file a.rs", "{rows:?}");
+        assert!(!rows.iter().any(|row| row.starts_with("Read ")), "{rows:?}");
+    }
+
+    #[test]
+    fn cache_notice_text_inside_file_content_is_not_a_cache_hit() {
+        let _g = events::display_test_lock();
+        let mut app = grouped_app();
+        tool_call(
+            &mut app,
+            "r",
+            "read_file",
+            serde_json::json!({"path":"a.rs"}),
+        );
+        let notice = "[chela: identical to an earlier `read_file` call in this run (path=a.rs)]";
+        let doc = serde_json::json!({"type":"text","file":{"content":notice}});
+        tool_output(&mut app, "r", &doc.to_string(), false);
+        on_line(&mut app, r#"{"type":"message","text":"Done"}"#, 80);
+        assert_eq!(pending_text(&app)[0], "Read 1 file");
+        let opened = open_output(&mut app);
+        assert!(
+            !opened
+                .iter()
+                .any(|row| row.contains("answered from the cache")),
+            "{opened:?}"
+        );
+        assert!(
+            opened
+                .iter()
+                .any(|row| row.contains("identical to an earlier")),
+            "{opened:?}"
         );
     }
 
@@ -16889,6 +16999,85 @@ mod wire_tests {
         assert!(!app.live.busy);
     }
 
+    /// Without the approval channel a proposal approval is busy from the send until its
+    /// reply, so the first ctrl+c cancels the run instead of quitting.
+    #[test]
+    fn proposals_approve_without_channel_is_busy_until_the_reply() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = wired();
+        feed(
+            &mut app,
+            json!({"type": "process_start", "input_events": true,
+                "commands": ["proactive", "proposals"]}),
+        );
+        app.wire = None;
+        app.pending.clear();
+        type_line(&mut app, "/proposals approve 7", &mut out);
+        assert!(app.live.busy, "busy from the moment the command is sent");
+        key(
+            &mut app,
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            &mut out,
+        );
+        assert!(!app.quit, "the first ctrl+c stops the run, not the program");
+        assert!(std::str::from_utf8(&out)
+            .unwrap()
+            .ends_with("/proposals approve 7\nSTOP\n"));
+        feed(
+            &mut app,
+            json!({"type": "command_reply", "command": "proposals",
+                "code": "ok", "lines": ["[proposals] #7 executed"]}),
+        );
+        assert!(!app.live.busy, "the reply ends the run");
+        assert!(!app.quit);
+    }
+
+    /// A refused steer gets one notice: the `steer dropped` row, not also `not run`.
+    #[test]
+    fn a_refused_steer_gets_one_notice() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = starting();
+        queue_start(&mut app);
+        feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+        type_line(&mut app, "/steer go left", &mut out);
+        feed(
+            &mut app,
+            json!({"type": "input_received", "input_seq": 1,
+                "disposition": "steer", "waiting": 0}),
+        );
+        feed(&mut app, rejected("t1", "not_delivered"));
+        let rows = text(&app);
+        assert_eq!(
+            rows.matches("steer dropped (not_delivered").count(),
+            1,
+            "{rows}"
+        );
+        assert_eq!(rows.matches("not run (not_delivered)").count(), 0, "{rows}");
+        // The same when the leftover steer was taken as the next prompt.
+        feed(&mut app, json!({"type": "turn_end", "stop_reason": "done"}));
+        type_line(&mut app, "/steer keep", &mut out);
+        feed(
+            &mut app,
+            json!({"type": "input_received", "input_seq": 2,
+                "disposition": "steer", "waiting": 0}),
+        );
+        feed(&mut app, json!({"type": "turn_end", "stop_reason": "done"}));
+        feed(
+            &mut app,
+            json!({"type": "input_taken", "input_seq": 2, "source": "steer",
+                "kind": "turn", "waiting": 0}),
+        );
+        feed(&mut app, rejected("t2", "not_delivered"));
+        let rows = text(&app);
+        assert_eq!(
+            rows.matches("steer dropped (not_delivered").count(),
+            2,
+            "{rows}"
+        );
+        assert_eq!(rows.matches("not run (not_delivered)").count(), 0, "{rows}");
+    }
+
     /// A duplicate-skipped prompt says so; agent mail skipped the same way stays quiet.
     #[test]
     fn duplicate_skipped_prompt_notice_excludes_agent_mail() {
@@ -18206,6 +18395,43 @@ mod wire_tests {
     }
 
     #[test]
+    fn alt_enter_refusal_names_the_control_character() {
+        let (mut app, mut out) = wired();
+        app.live.busy = true;
+        let draft = "fix\x07it";
+        app.input.set(draft);
+        key(&mut app, KeyCode::Enter, KeyModifiers::ALT, &mut out);
+        assert_eq!(app.input.text(), draft);
+        let rows = text(&app);
+        assert!(rows.contains("U+0007"), "{rows}");
+    }
+
+    #[test]
+    fn typed_steer_with_control_or_invisible_is_refused_without_a_channel() {
+        let _g = events::display_test_lock();
+        let (mut app, mut out) = starting();
+        feed(
+            &mut app,
+            json!({"type": "process_start", "input_events": true}),
+        );
+        app.wire = None;
+        app.pending.clear();
+        let before = out.len();
+        for (draft, name) in [
+            ("/steer bad\x07line", "U+0007"),
+            ("\u{200B}/steer x", "U+200B zero width space"),
+            ("/steer\u{200B} x", "U+200B zero width space"),
+        ] {
+            app.input.set(draft);
+            key(&mut app, KeyCode::Enter, KeyModifiers::NONE, &mut out);
+            assert_eq!(app.input.text(), draft, "{draft:?} draft kept");
+            let rows = text(&app);
+            assert!(rows.contains(name), "{draft:?}: {rows}");
+        }
+        assert_eq!(out.len(), before, "nothing reached chela");
+    }
+
+    #[test]
     fn alt_enter_keeps_a_draft_with_any_line_break() {
         let (mut app, mut out) = wired();
         app.live.busy = true;
@@ -18790,7 +19016,8 @@ exit 2
         );
         apply_msg(&mut plain, Msg::Stderr("chela: a warning".into()), 200);
         let rows = text(&plain);
-        assert!(rows.contains("[proposals] #1 open"), "{rows}");
+        // The `command_reply` event shows it; the stderr copy would be a second row.
+        assert!(!rows.contains("[proposals] #1 open"), "{rows}");
         assert!(!rows.contains("a warning"), "{rows}");
         let (mut framed, _) = wired();
         apply_msg(&mut framed, Msg::Stderr(line), 200);

@@ -305,7 +305,8 @@ impl InputQueue {
                         ));
                     }
                 } else if let Some((_, text, _)) = self.taken.take_if(|(n, ..)| *n == seq) {
-                    if not_delivered {
+                    // A steer's rejection is the notice `events` already wrote.
+                    if not_delivered && steer_text(&text) == text {
                         rows.push(not_run("not_delivered", &text));
                     }
                 }
@@ -437,7 +438,8 @@ impl InputQueue {
                 .find(|line| line.state == Queued)
                 .map(|line| {
                     if line.steer {
-                        line.text.trim_start().trim_start_matches("/steer").trim()
+                        let text = line.text.trim_start();
+                        text.strip_prefix("/steer").unwrap_or(text).trim()
                     } else {
                         &line.text
                     }
@@ -734,6 +736,19 @@ mod tests {
             let take = serde_json::json!({"type": "input_taken", "input_seq": 1, "source": source, "kind": "turn", "waiting": 0});
             assert_eq!(queue.taken_late(&take).is_some(), listed, "{disposition:?}");
         }
+    }
+
+    #[test]
+    fn strip_removes_only_one_steer_prefix() {
+        let mut queue = InputQueue::default();
+        queue.sent_frame(1, "/steer /steer x", true, false, true, false);
+        queue.apply_frame(InputFact::Received {
+            seq: 1,
+            disposition: "queue".into(),
+            waiting: 1,
+        });
+        let strip = queue.strip_text().expect("queued");
+        assert!(strip.ends_with(": /steer x"), "{strip}");
     }
 
     fn receive_steer(queue: &mut InputQueue, framed: bool, seq: u64, text: &str) {

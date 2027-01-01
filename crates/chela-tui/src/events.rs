@@ -1206,6 +1206,8 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
             if !live.turn_open && !std::mem::take(&mut live.took_leftovers) {
                 live.promoted_steers.pop_front();
             }
+            // A raw `/proposals` line that opened a turn was a prompt, not a command.
+            live.proposals.retain(|(id, _)| !id.is_empty());
             (live.busy, live.turn_open) = (true, true);
             live.turn = v
                 .get("turn")
@@ -1330,6 +1332,7 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
             let tool = tool.as_str();
             let doc = json_doc(v.get("output"));
             let out = str_of(&v, "output");
+            let cached = crate::tool_rows::cache_hit_count(tool, &v, &doc).is_some();
             let bash = tool == "bash" && doc["stdout"].is_string();
             let stderr = if bash {
                 str_of(&doc, "stderr")
@@ -1421,7 +1424,9 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
                     Some((lines, tail, code)) => (lines, tail, code, style),
                     None => {
                         let text_style = if is_error { notice_style(style) } else { style };
-                        let lines = if tool == "read_files" {
+                        let lines = if cached {
+                            Some(vec!["answered from the cache".to_string()])
+                        } else if tool == "read_files" {
                             read_files_rows(&doc)
                         } else {
                             None
@@ -2105,8 +2110,10 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
                 path if path.is_empty() && hard => {
                     "still in force: wakes held; /proactive resume releases it".to_string()
                 }
-                path if hard => format!("{path} · wakes held, running agents cancelled"),
-                path => format!("{path} · wakes held"),
+                path if hard => format!(
+                    "{path} · wakes held, running agents cancelled; remove or change it first, then /proactive resume"
+                ),
+                path => format!("{path} · wakes held; remove the file to end the STOP"),
             };
             let label = if hard { "hard STOP" } else { "STOP" };
             notice(glyph("■", "#"), Color::Red, label, rest)
@@ -4188,10 +4195,10 @@ mod tests {
                 },
                 "▲ wakes held goal is blocked",
             ),
-            (stop(false, "/h/STOP"), "■ STOP /h/STOP · wakes held"),
+            (stop(false, "/h/STOP"), "■ STOP /h/STOP · wakes held; remove the file to end the STOP"),
             (
                 stop(true, "/h/STOP"),
-                "■ hard STOP /h/STOP · wakes held, running agents cancelled",
+                "■ hard STOP /h/STOP · wakes held, running agents cancelled; remove or change it first, then /proactive resume",
             ),
             (
                 stop(true, ""),
@@ -4505,9 +4512,21 @@ mod tests {
             let text = row_text(&stop(hard));
             assert!(text.starts_with("■ hard STOP /s"), "{text}");
         }
-        assert_eq!(row_text(&stop(json!(false))), "■ STOP /s · wakes held");
+        assert_eq!(
+            row_text(&stop(json!(false))),
+            "■ STOP /s · wakes held; remove the file to end the STOP"
+        );
         let bare = row_text(&json!({"type":"killed_by_switch","path":"/s"}));
         assert!(bare.starts_with("■ hard STOP"), "{bare}");
+        let soft = row_text(&json!({"type":"killed_by_switch","hard":false,"path":"/s"}));
+        assert!(soft.starts_with("■ STOP /s"), "{soft}");
+        assert!(!soft.contains("/proactive resume"), "{soft}");
+        assert!(soft.contains("remove"), "{soft}");
+        let hard = row_text(&json!({"type":"killed_by_switch","hard":true,"path":"/s"}));
+        assert!(
+            hard.contains("remove") && hard.contains("/proactive resume"),
+            "{hard}"
+        );
     }
 
     /// #609 review: progress is read, never answered, so it takes the transcript's form: every
