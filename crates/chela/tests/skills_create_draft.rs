@@ -151,6 +151,51 @@ fn draft_is_the_starter_plus_tool_names_of_the_newest_local_task_and_no_text() {
 }
 
 #[test]
+fn draft_skips_a_session_with_a_non_utf8_id() {
+    let f = Fixture::new();
+    f.seed(&f.cwd, vec![Msg::assistant(vec![tool("bash")])]);
+    let bad = f.seed(&f.cwd, vec![Msg::assistant(vec![tool("read_file")])]);
+    let db = rusqlite::Connection::open(f.home.join("sessions.db")).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE sessions SET id=CAST(X'FF' AS TEXT), updated_at='9999' WHERE id=?1",
+            [&bad],
+        )
+        .unwrap(),
+        1
+    );
+    assert!(f.create("recap").ends_with("- bash\n"));
+}
+
+#[test]
+fn draft_reports_an_unreadable_store() {
+    let f = Fixture::new();
+    fs::write(f.home.join("sessions.db"), "not a database").unwrap();
+    f.draft("recap", 3, json!({"ok": false, "error": "io_error"}));
+    assert!(!f.cwd.join(".claude").exists());
+}
+
+#[test]
+fn draft_help_names_the_newest_task_that_used_a_tool() {
+    let f = Fixture::new();
+    let output = Command::new(env!("CARGO_BIN_EXE_chela"))
+        .env_clear()
+        .env("HOME", &f.home)
+        .env("CHELA_HOME", &f.home)
+        .env("XDG_CONFIG_HOME", f.home.join("xdg"))
+        .current_dir(&f.cwd)
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.lines().any(|line| line.contains(
+        "--from-last-task adds the tool names from the newest task in this folder that used a tool"
+    )));
+}
+
+#[test]
 fn draft_keeps_the_switch_as_it_is() {
     let f = Fixture::new();
     f.seed(&f.cwd, vec![Msg::assistant(vec![tool("bash")])]);

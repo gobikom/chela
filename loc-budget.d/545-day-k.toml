@@ -1,0 +1,7 @@
+# Refs #545: shorten tasks usage, check skill edits before locking, and repair
+# the session store home before taking the early sandbox driver lock.
+# Measured production LOC: chela 33656 before, 33674 after;
+# chela-context 14874 before, 14879 after.
+[budgets]
+chela = 18
+chela-context = 5

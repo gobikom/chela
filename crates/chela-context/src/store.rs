@@ -298,6 +298,13 @@ impl SessionStore {
             .join("chela/sessions.db")
     }
 
+    /// Create or repair the private store directory without opening the database.
+    pub fn prepare_home(path: &Path) -> Result<()> {
+        #[cfg(unix)]
+        let _umask_guard = UmaskGuard::restrictive();
+        ensure_private_parent(path)
+    }
+
     pub fn open_or_create(path: &Path, model: &str, cwd: &str) -> Result<Self> {
         #[cfg(unix)]
         let _umask_guard = UmaskGuard::restrictive();
@@ -1925,7 +1932,7 @@ pub fn clear_of_cut(text: &str, guard: usize) -> Option<usize> {
 /// chela#32: the sessions of `cwd` (`None`: every directory), newest first, at most
 /// [`SESSION_LIST_LIMIT`], from a read-only handle. The scope and what is left out follow
 /// [`search`]: a gone directory is hidden and counted when scoped and marked when not; a stored
-/// cwd that cannot be read is skipped with its kind. [`SkippedHits::limit_reached`] is set only
+/// cwd or id that is not UTF-8 text is skipped with its kind. [`SkippedHits::limit_reached`] is set only
 /// when a further session of this view exists; the two counts are then lower bounds.
 pub fn list_sessions(
     db: &Connection,
@@ -1972,8 +1979,7 @@ fn list_matching(
     let (mut listed, mut skipped) = (Vec::new(), SkippedHits::default());
     let mut rows = stmt.query([only])?;
     while let Some(row) = rows.next()? {
-        let id = lossy(row, 1)?;
-        let Some(stored) = text_cell(row, 4)? else {
+        let (Some(id), Some(stored)) = (text_cell(row, 1)?, text_cell(row, 4)?) else {
             skipped.kinds.push(std::io::ErrorKind::InvalidData);
             continue;
         };

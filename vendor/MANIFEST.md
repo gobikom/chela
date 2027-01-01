@@ -220,7 +220,7 @@ traceability.
 | crates/chela/src/login_cli.rs | `chela logout` subcommand — clears chela's own stored login per provider (#50). Written fresh. No claw-code counterpart |
 | crates/chela/src/mcp_cli.rs | `chela mcp` CLI subcommand — list, add, remove and offline check (#929). Written fresh. No claw-code counterpart |
 | crates/chela/src/skills_cli.rs | `chela skills` CLI subcommand — list, enable and disable a skill by name through the `disabled_skills` key of config.json (#45). Written fresh. No claw-code counterpart |
-| crates/chela/src/skills_cli/draft.rs | Names of the tools the newest local session used, for `chela skills create --from-last-task` (chela#45). Written fresh. No claw-code counterpart |
+| crates/chela/src/skills_cli/draft.rs | Tool names from the newest local session that used a tool, for `chela skills create --from-last-task` (chela#45). Written fresh. No claw-code counterpart |
 | crates/chela/src/skills_cli/import.rs | `chela skills import` — copy one skill directory or .md file into the project's `.claude/skills/NAME` without following symlinks, with size limits and an atomic replace (#45). Written fresh. No claw-code counterpart |
 | crates/chela/src/self_test.rs | `chela --self-test` post-deploy smoke checks — /model, /status, echo task, 25 s timeout, hermetic scratch dir (#545). No claw-code counterpart |
 | crates/chela-providers/src/secret.rs | `Credential` — the redacted newtype every API key and bearer token is carried in, with `expose_secret` as the one audited exit point (chela#42). No claw-code counterpart: upstream carries credentials as bare `String`, which is the defect this replaces |
