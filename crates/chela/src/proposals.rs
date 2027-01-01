@@ -16,6 +16,9 @@ use chela_context::SessionStore;
 use chela_kernel::ApprovedOutcome;
 use chela_policy::{ApprovalPass, Attendance, PolicyEngine, ProposalSink, ProposePolicy};
 
+pub(crate) const HARD_STOP_REFUSAL: &str =
+    "a hard STOP is in force; remove its file, then `/proactive resume`";
+
 /// The longest outcome kept in the row and printed.
 const OUTCOME_MAX_CHARS: usize = 4000;
 /// The longest input `/proposals list` prints; longer ones need `/proposals show`.
@@ -176,7 +179,7 @@ impl Unattended {
         if halt.is_some_and(crate::proactive::HaltControl::held) {
             return ApprovedOutcome::Refused {
                 policy_id: "proactive.hard_stop".into(),
-                reason: "a hard STOP is in force; remove its file, then `/proactive resume`".into(),
+                reason: HARD_STOP_REFUSAL.into(),
             };
         }
         if tool == chela_tools::agent_defs::AGENT_TOOL {

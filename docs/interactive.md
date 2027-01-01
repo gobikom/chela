@@ -16,9 +16,11 @@ A script or a pipe is unaffected: `chela` with no arguments, or with only those 
 
 An otherwise clean end to a marked approval chat exits 3 if a provider authentication failure
 is still unresolved. Ctrl-C ends a framed session with exit 130. A second Ctrl-C stops
-waiting for the turn. Chela tries to write one final `process_end` with `reason: "signal"`,
-even on a forced exit; it won't wait indefinitely for stdout. Other terminal signals still
-exit 0 if the session shuts down normally (delivery failures fail closed).
+waiting for the turn. On a forced exit, Chela tries to write one final `process_end` with
+`reason: "signal"` only after `process_start` was written and only without `--session-dir`.
+It won't wait indefinitely for stdout. With `--session-dir`, a forced exit leaves the spool
+without a final event. Other terminal signals still exit 0 if the session shuts down
+normally (delivery failures fail closed).
 
 In plain `chela --interactive`, Ctrl-C cancels the current turn or hints when idle. Press
 it twice within two seconds to exit with code 130.

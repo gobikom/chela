@@ -815,6 +815,60 @@ fn plain_unarmed_chat_reports_a_hard_stop_while_idle() {
 
 #[cfg(unix)]
 #[test]
+fn plain_text_explains_every_turn_cancelled_by_a_hard_stop() {
+    let sandbox = Sandbox::new();
+    let path = sandbox.path("chela-home/proactive/STOP");
+    std::fs::create_dir(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "hard").unwrap();
+    let mock = Mock::start(|_, _| Reply::text("unexpected reply"));
+    let output = Command::new(common::chela_bin(false))
+        .args(["--interactive", "--output-format", "text", "--proactive"])
+        .current_dir(sandbox.path("ws"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", sandbox.path("home"))
+        .env("CHELA_HOME", sandbox.path("chela-home"))
+        .env("TMPDIR", sandbox.path("tmp"))
+        .env("CHELA_MODEL", "claude-opus-5")
+        .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+        .env("ANTHROPIC_BASE_URL", &mock.url)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        output.stdin.as_ref().unwrap(),
+        "first prompt\nsecond prompt"
+    )
+    .unwrap();
+    let output = output.wait_with_output().unwrap();
+    assert!(output.status.success(), "{:?}", output.status);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let explanation = "a hard STOP is in force; remove its file, then `/proactive resume`";
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.contains(explanation))
+            .count(),
+        2,
+        "{stderr}"
+    );
+    assert_eq!(
+        stdout
+            .lines()
+            .filter(|line| line.contains(" · interrupted "))
+            .count(),
+        2,
+        "{stdout}"
+    );
+    assert!(!stdout.contains(" · done "), "{stdout}");
+    assert!(mock.bodies().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
 fn plain_armed_chat_reports_a_hard_stop_at_turn_end() {
     let sandbox = Sandbox::new();
     let (mock, gate) = held_mock(0, |_| Reply::text("ok"));
@@ -4690,6 +4744,50 @@ fn framed_terminal_chat_exit_reports_unresolved_provider_auth() {
 }
 
 #[cfg(unix)]
+#[test]
+fn forced_session_end_counts_turns_completed_before_a_stalled_turn() {
+    use std::os::fd::AsRawFd;
+
+    let sandbox = Sandbox::new();
+    let (mock, gate) = held_mock(1, |_| Reply::text("ok"));
+    let (_reader, mut writer) = std::io::pipe().unwrap();
+    let mut chat = Chat::start_with_stderr(
+        Loop::Framed,
+        &sandbox,
+        &mock,
+        &[],
+        None,
+        None,
+        Some(writer.try_clone().unwrap().into()),
+    );
+    chat.say("first prompt");
+    chat.wait_turns(1);
+    chat.say("second prompt");
+    chat.wait("the held request", |c| c.mock.bodies().len() == 2);
+
+    let fd = writer.as_raw_fd();
+    // SAFETY: only this test changes flags on the live pipe; restore them before signalling.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert!(flags >= 0);
+    assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0
+    );
+    while writer.write(&[b'x'; 4096]).is_ok() {}
+    while writer.write(b"x").is_ok() {}
+    assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) }, 0);
+    // SAFETY: signal only the child spawned by this test. The full pipe forces the watchdog path.
+    assert_eq!(
+        unsafe { libc::kill(chat.child.id() as i32, libc::SIGINT) },
+        0
+    );
+    chat.assert_exit(130, Some("signal"));
+    gate.open();
+    let events = chat.events();
+    assert_eq!(events.last().unwrap()["type"], "process_end");
+    assert_eq!(events.last().unwrap()["tasks_completed"], 1, "{events:?}");
+}
+
 #[test]
 fn framed_terminal_chat_sigterm_keeps_exit_zero_after_provider_auth() {
     let sandbox = Sandbox::new();

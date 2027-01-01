@@ -249,8 +249,8 @@ struct StrictDelivery {
     sealed: bool,
     /// A stdout write failed, maybe mid-line: a signal adds no terminal event after it.
     partial_line: bool,
-    /// A `process_end` was written or claimed; a signal adds no second one.
-    process_end_written: bool,
+    /// The code of a delivered `process_end`; a signal adds no second one.
+    process_end_written: Option<i32>,
     /// A signal path owns the stream; later producer events are dropped.
     signal_closed: bool,
 }
@@ -1771,17 +1771,17 @@ impl StreamEmitter {
                 return Ok(());
             }
             {
-                let mut strict = self.lock_strict();
+                let strict = self.lock_strict();
                 if strict.signal_closed {
                     return Ok(());
                 }
-                strict.process_end_written |= matches!(event, Event::ProcessEnd { .. });
             }
             let written = (|| {
                 let line = self
                     .encode(&mut inner, event)
                     .map_err(|e| (DeliveryFailure::Write, e))?;
                 Self::strict_write(&mut inner.stdout, line.as_bytes())?;
+                self.remember_process_end(event);
                 let log = self.tee(&mut inner, &line, event);
                 if required {
                     log.map_err(|e| (DeliveryFailure::Write, e))?;
@@ -1883,7 +1883,6 @@ impl StreamEmitter {
         if self.lock_strict().signal_closed {
             return Ok(());
         }
-        self.lock_strict().process_end_written |= matches!(event, Event::ProcessEnd { .. });
         let line = self.encode(inner, event)?;
 
         // chela#651 P1a: session-dir mode — the spool is the AUTHORITATIVE
@@ -1905,6 +1904,7 @@ impl StreamEmitter {
                 );
                 return Err(error);
             }
+            self.remember_process_end(event);
             return Ok(());
         }
 
@@ -1915,8 +1915,16 @@ impl StreamEmitter {
             .stdout
             .write_all(line.as_bytes())
             .and_then(|()| inner.stdout.flush());
-        if stdout_result.is_err() {
+        if let Err(error) = &stdout_result {
+            // Publish a failed end before releasing the writer or attempting the log tee.
+            if matches!(event, Event::ProcessEnd { .. })
+                && error.kind() != io::ErrorKind::BrokenPipe
+            {
+                self.delivery_failed.store(true, Ordering::Relaxed);
+            }
             self.lock_strict().partial_line = true;
+        } else {
+            self.remember_process_end(event);
         }
 
         let log = self.tee(inner, &line, event);
@@ -1951,6 +1959,19 @@ impl StreamEmitter {
         out.write_all(bytes)
             .map_err(|e| (DeliveryFailure::Write, e))?;
         out.flush().map_err(|e| (DeliveryFailure::Flush, e))
+    }
+
+    // Called with the writer lock held, before another path can claim the stream.
+    fn remember_process_end(&self, event: &Event) {
+        if let Event::ProcessEnd { exit_code, .. } = event {
+            self.lock_strict().process_end_written = Some(*exit_code);
+        }
+    }
+
+    /// The delivered end code, if available without waiting on another thread.
+    #[must_use]
+    pub fn try_process_end_code(&self) -> Option<i32> {
+        self.strict.try_lock().ok()?.process_end_written
     }
 
     /// chela#705: write `process_end` as the last event after a signal, waiting at
@@ -2004,18 +2025,22 @@ impl StreamEmitter {
         }
         {
             let mut strict = self.lock_strict();
+            let skip =
+                strict.signal_closed || strict.process_end_written.is_some() || strict.partial_line;
             strict.signal_closed = true;
-            if strict.process_end_written || strict.partial_line {
+            if skip {
                 return false;
             }
-            strict.process_end_written = true;
         }
         let line = match self.encode(&mut inner, event) {
             Ok(line) => line,
             Err(_) => return false,
         };
         if let Some(spool) = inner.spool.as_mut() {
-            return spool.append_event(&line).is_ok();
+            return spool
+                .append_event(&line)
+                .map(|()| self.remember_process_end(event))
+                .is_ok();
         }
         let written = inner
             .stdout
@@ -2025,6 +2050,7 @@ impl StreamEmitter {
             self.lock_strict().partial_line = true;
             return false;
         }
+        self.remember_process_end(event);
         let _ = self.tee(&mut inner, &line, event);
         true
     }
@@ -2042,11 +2068,7 @@ impl StreamEmitter {
         // Any poison first recovered here is counted locally: the terminal is
         // already admitted, so do not submit a producer Observe at this stage.
         let mut inner = self.lock_strict_inner(None);
-        let skip = {
-            let mut strict = self.lock_strict();
-            strict.process_end_written |= matches!(end, Event::ProcessEnd { .. });
-            strict.signal_closed
-        };
+        let skip = self.lock_strict().signal_closed;
         let (task, end) = (task.map(wire_safe), wire_safe(end)); // chela#1295
         let events = task.as_deref().into_iter().chain([&*end]);
         let lines: Vec<_> = if skip {
@@ -2073,6 +2095,9 @@ impl StreamEmitter {
                     self.lock_strict().partial_line = true;
                 }
                 written?;
+            }
+            for event in events.clone() {
+                self.remember_process_end(event);
             }
         }
         drop(inner);
@@ -5356,6 +5381,7 @@ mod tests {
         emitter.emit(&Event::TurnStart { turn: 1 }).expect("emit");
         let end = process_end_event();
         assert!(emitter.emit_signal_terminal(&end, std::time::Duration::from_secs(2)));
+        assert_eq!(emitter.try_process_end_code(), Some(143));
         assert!(!emitter.emit_signal_terminal(&end, std::time::Duration::from_secs(2)));
         emitter.emit_lossy(&Event::Message {
             text: "after".to_string(),
@@ -5380,6 +5406,44 @@ mod tests {
         emitter.emit(&end).expect("emit");
         assert!(!emitter.emit_signal_terminal(&end, std::time::Duration::from_secs(2)));
         assert_eq!(recorder.text().lines().count(), 1);
+    }
+
+    #[test]
+    fn strict_writers_remember_the_delivered_end_code() {
+        let end = process_end_event();
+        for finisher in [false, true] {
+            let (emitter, recorder) = emitter();
+            let emitter = emitter
+                .with_strict_delivery(Arc::new(FailureSpy::default()))
+                .unwrap();
+            if finisher {
+                emitter.seal();
+                emitter
+                    .emit_terminal(None, &end, None, || CommitDecision::NoTee)
+                    .unwrap();
+            } else {
+                emitter.emit(&end).unwrap();
+            }
+            assert_eq!(emitter.try_process_end_code(), Some(143));
+            assert_eq!(recorder.text().lines().count(), 1);
+        }
+    }
+
+    #[test]
+    fn failed_end_is_not_remembered_as_delivered() {
+        struct BadEnd;
+        impl Write for BadEnd {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("end delivery failed"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let emitter = StreamEmitter::new(Box::new(BadEnd), "test-agent");
+        emitter.emit_lossy(&process_end_event());
+        assert!(emitter.delivery_failed());
+        assert_eq!(emitter.try_process_end_code(), None);
     }
 
     /// chela#705: an incomplete line on stdout is never followed by a process_end.

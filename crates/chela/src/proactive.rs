@@ -625,6 +625,11 @@ impl HaltControl {
         self.halt.read().level == Stop::Hard
     }
 
+    #[cfg(unix)]
+    pub(crate) fn is_latched(&self) -> bool {
+        self.halt.hard()
+    }
+
     /// Read the hold at turn entry so a short turn cannot finish between polls.
     #[cfg(unix)]
     pub(crate) fn cancel_if_held(control: Option<&Self>, token: &CancellationToken) {
