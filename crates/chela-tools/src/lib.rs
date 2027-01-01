@@ -788,7 +788,7 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
 
 /// Mask registered values before cutting to the output budget. Text without a
 /// credential takes the old path byte for byte; with one, the redacted size is
-/// checked again. A cut never lands inside `[REDACTED:...]`, whoever wrote it.
+/// checked again. A cut never lands inside a marker, also one that was there before.
 fn redact_and_truncate(
     redactor: Option<&chela_context::redactor::SecretRedactor>,
     text: String,
@@ -797,12 +797,8 @@ fn redact_and_truncate(
     let Some(redactor) = redactor.filter(|r| !r.is_empty()) else {
         return truncate_output(text, max_chars);
     };
-    let (masked, mut marks) = redactor.redact_marked(&text);
-    // A tool that masks before a cut of its own (`read_files`) leaves markers too.
-    marks.extend(masked.match_indices("[REDACTED:").filter_map(|(at, _)| {
-        let end = masked[at..].find(']').filter(|len| *len < 256)?;
-        Some(at..at + end + 1)
-    }));
+    // The marks include those a tool left when it masked before a cut of its own (`read_files`).
+    let (masked, marks) = redactor.redact_marked(&text);
     if marks.is_empty() {
         return truncate_output(text, max_chars);
     }
@@ -17742,7 +17738,35 @@ mod mask_before_cut_tests {
                 );
             }
         }
+        // The same with a name longer than any fixed window.
+        let long = "K".repeat(300);
+        let r = SecretRedactor::new(&[(long.clone(), secret.to_string())].into());
+        let text = format!("{secret}{}", "y".repeat(CAP));
+        std::fs::write(&path, text).expect("write");
+        let input = serde_json::from_value(json!({ "files": [{ "path": path }] }));
+        let out = read_files::run_read_files(input.expect("input"), &ctx, Some(&r), None);
+        let out = out.expect("read");
+        for budget in [100, 200, 400, 2000] {
+            markers_whole(&redact_and_truncate(Some(&r), out.clone(), budget).text);
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Text that only looks like a marker is cut as before, open or closed.
+    #[test]
+    fn marker_lookalikes_do_not_move_the_cut() {
+        let r = redactor();
+        for text in [
+            "[REDACTED:".repeat(3_000),
+            format!("{}[REDACTED:not a name]{}", "a".repeat(38), "b".repeat(100)),
+        ] {
+            for budget in [50, 60, 1000] {
+                assert_eq!(
+                    redact_and_truncate(Some(&r), text.clone(), budget).text,
+                    truncate_output(text.clone(), budget).text
+                );
+            }
+        }
     }
 
     /// A long value that shrinks to its marker lets more text in: a later value with

@@ -882,9 +882,15 @@ impl SecretRedactor {
         replace_spans(text, self.known_spans(text, false))
     }
 
-    /// [`Self::redact`], plus the byte ranges of the markers it inserted in the result.
+    /// [`Self::redact`], plus the byte ranges of the markers in the result: those it
+    /// inserted and those an earlier masking left there.
     pub fn redact_marked(&self, text: &str) -> (String, Vec<std::ops::Range<usize>>) {
-        chela_transport::scrub::replace_spans_marked(text, self.known_spans(text, false))
+        let (out, mut marks) =
+            chela_transport::scrub::replace_spans_marked(text, self.known_spans(text, false));
+        marks.extend(marker_ranges(&out, self.marker_label_window(), |label| {
+            is_pattern_label(label) || self.entries.iter().any(|(k, _)| k == label)
+        }));
+        (out, marks)
     }
 
     /// The one way a display sink runs (chela#66 round 2). `Sink` lists every sink; each match

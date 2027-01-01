@@ -1222,7 +1222,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     a `tool_result`. When present, `tool_result` stays the authoritative output: registered
     secret values are masked, as they are and as JSON writes them (`\"`, `\\`, `\n`), on the complete
     text before the long-result cut, the size is
-    checked again after masking, and the cut never lands inside a `[REDACTED:…]` marker
+    checked again after masking, and the cut never lands inside a `[REDACTED:…]` marker chela wrote
     (text with no registered value and no such marker is byte-for-byte the old cut). That is the text the tool
     returned: `read_files` masks before its own 24,000-byte cap too, while the other
     limits a tool applies while it reads (the 10 MB of `bash`, the page size of the web tools,
