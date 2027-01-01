@@ -1,0 +1,5 @@
+# Refs chela#45: create a starter skill, sharing import's target checks and staged write.
+# Measured production LOC against 5f6f7bb9 (scripts/loc-count.py, tests excluded):
+# chela 33298 before, 33365 after.
+[budgets]
+chela = 67

@@ -1,5 +1,5 @@
-//! `chela skills list|enable|disable` (chela#45): the per-name switch kept in the
-//! `disabled_skills` key of config.json. Skill files are never edited. Every failure is one
+//! `chela skills` (chela#45): manage project skills and the per-name switch kept in the
+//! `disabled_skills` key of config.json. Every failure is one
 //! fixed stderr line (and `{"ok":false,"error":CODE}` with `--json`): never a path, a
 //! description or skill text.
 use crate::mcp_cli::{edit_config, read_config, CHANGED, LOCKED};
@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 #[cfg(unix)]
 mod import;
 
-const USAGE: &str = "Usage: chela skills list [--json] | enable NAME [--json] | disable NAME [--json] | import <dir|file.md> [--name NAME] [--replace] [--json]";
+const USAGE: &str = "Usage: chela skills list [--json] | enable NAME [--json] | disable NAME [--json] | import <dir|file.md> [--name NAME] [--replace] [--json] | create NAME [--json]";
 type Failure = (u8, &'static str);
 
 pub(super) fn run(args: &[String]) -> u8 {
@@ -40,6 +40,10 @@ fn command(args: &[&str]) -> Result<(), Failure> {
         [verb @ ("enable" | "disable"), name, "--json"] => toggle(name, *verb == "enable", true)?,
         #[cfg(unix)]
         ["import", rest @ ..] => import::run(rest)?,
+        #[cfg(unix)]
+        ["create", name] => create(name, false)?,
+        #[cfg(unix)]
+        ["create", name, "--json"] => create(name, true)?,
         _ => return Err((2, "usage")),
     }
     Ok(())
@@ -137,6 +141,40 @@ fn list(as_json: bool) -> Result<(), Failure> {
         }
         for name in unknown {
             println!("{name} disabled (not found here)");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create(name: &str, as_json: bool) -> Result<(), Failure> {
+    if name.starts_with('-') {
+        return Err((2, "usage"));
+    }
+    import::validate_name(name)?;
+    let home = default_home().map_err(|_| (3, "home_unresolved"))?;
+    let enabled = !read_config(&home)
+        .map_err(classify)?
+        .disabled_skills()
+        .contains(name);
+    let cwd = std::env::current_dir().map_err(|_| (3, "cwd_unresolved"))?;
+    let target = import::Target::check(&cwd, name, false)?;
+    let text = format!(
+        "---\nname: {name}\ndescription: Replace this with a short description of the skill.\n---\n\n\
+         ## When to use\n\nDescribe when this skill helps.\n\n\
+         ## Steps\n\n1. Write the first step here.\n\n\
+         ## Checks\n\nDescribe how to tell the work is done.\n"
+    );
+    target.write(|dir| import::write_file(&dir.join("SKILL.md"), text.as_bytes()))?;
+    if as_json {
+        println!(
+            "{}",
+            json!({"name": name, "location": "cwd", "enabled": enabled})
+        );
+    } else {
+        println!("created {name}");
+        if !enabled {
+            println!("{name} is disabled; chela skills enable {name} turns it on");
         }
     }
     Ok(())

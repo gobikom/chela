@@ -38,6 +38,15 @@ old one removed; where the system can swap two directories in one step it does, 
 name is currently disabled the result says `"enabled":false` (the text output says so too). `--json`
 prints exactly one line, `{"name","location":"cwd","files":N,"replaced":bool,"enabled":bool}`.
 
+## `chela skills create`
+
+`chela skills create NAME [--json]` writes a starter `.claude/skills/NAME/SKILL.md` in the current
+folder. Replace its description and fill in when to use it, the steps, and how to check the result.
+Create uses the same name, link and file mode rules as import. An existing package or a command of
+the same name in this folder is `exists`; a built-in name is `reserved`. There is no `--replace`.
+Create does not change the global switch for a starter. `--json` prints exactly one line with
+`name`, `location` (`"cwd"`), and `enabled` (true or false).
+
 | Exit | Codes |
 | --- | --- |
 | 1 | `not_found` (disable of a name not found here; enable of a name neither found nor listed; an import source that does not exist), `not_toggleable`, `too_many` (the list already holds 256 names), and for `import`: `exists`, `reserved`, `invalid_skill`, `too_large`, `symlink`, `hardlink`. |

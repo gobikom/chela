@@ -372,6 +372,79 @@ fn source(f: &Fixture, name: &str) -> std::path::PathBuf {
 
 const SKILL_MD: &str = "---\ndescription: Imported one\n---\nbody\n";
 
+#[test]
+fn create_starter_in_cwd() {
+    let f = fixture();
+    let sub = f.project.join("sub");
+    assert_eq!(
+        json_out(&f, &sub, &["create", "recap", "--json"], 0),
+        json!({"name": "recap", "location": "cwd", "enabled": true})
+    );
+    let dir = sub.join(".claude/skills/recap");
+    let file = dir.join("SKILL.md");
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.starts_with("---\nname: recap\ndescription: Replace"));
+    for heading in ["## When to use", "## Steps", "## Checks"] {
+        assert!(text.contains(heading), "{text}");
+    }
+    assert_eq!(mode(&dir), 0o755);
+    assert_eq!(mode(&file), 0o644);
+    let list = json_out(&f, &sub, &["list", "--json"], 0);
+    assert_eq!(row(&list, "recap")["location"], "cwd");
+    let before = json!({"disabled_skills": ["off"]}).to_string();
+    fs::write(f.home.join("config.json"), &before).unwrap();
+    assert_eq!(
+        json_out(&f, &sub, &["create", "off", "--json"], 0),
+        json!({"name": "off", "location": "cwd", "enabled": false})
+    );
+    assert_eq!(
+        fs::read_to_string(f.home.join("config.json")).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn create_starter_refuses_taken_reserved_bad_and_replace() {
+    let f = fixture();
+    skill(&f.project, "command", "d");
+    let taken = f.project.join(".claude/skills/package");
+    fs::create_dir_all(&taken).unwrap();
+    fs::write(taken.join("SKILL.md"), SKILL_MD).unwrap();
+    for (name, code, error) in [
+        ("command", 1, "exists"),
+        ("package", 1, "exists"),
+        ("plan", 1, "reserved"),
+        ("Bad Name", 2, "invalid_name"),
+    ] {
+        refused(&f, &["create", name, "--json"], code, error);
+    }
+    refused(
+        &f,
+        &["create", "package", "--replace", "--json"],
+        2,
+        "usage",
+    );
+    assert_eq!(
+        fs::read_to_string(taken.join("SKILL.md")).unwrap(),
+        SKILL_MD
+    );
+    assert_eq!(fs::read_dir(taken.parent().unwrap()).unwrap().count(), 1);
+}
+
+#[test]
+fn create_starter_refuses_target_links() {
+    for link in [".claude", ".claude/skills", ".claude/skills/recap"] {
+        let f = fixture();
+        let outside = source(&f, "outside");
+        fs::create_dir(&outside).unwrap();
+        let link = f.project.join(link);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, link).unwrap();
+        refused(&f, &["create", "recap", "--json"], 1, "symlink");
+        assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+    }
+}
+
 fn mode(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     fs::metadata(path).unwrap().permissions().mode() & 0o777
