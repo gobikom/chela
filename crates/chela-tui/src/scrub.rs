@@ -33,10 +33,20 @@ fn display_shapes(text: &str, extra: Vec<Mask>) -> String {
             producer::replace_spans(text, spans)
         })
     });
-    match producer::final_mask(&masked) {
-        std::borrow::Cow::Owned(final_text) => final_text,
-        std::borrow::Cow::Borrowed(_) => masked,
+    final_mask(masked)
+}
+
+#[cfg(unix)]
+fn final_mask(text: String) -> String {
+    match chela_transport::scrub::final_mask(&text) {
+        std::borrow::Cow::Owned(masked) => masked,
+        std::borrow::Cow::Borrowed(_) => text,
     }
+}
+
+#[cfg(not(unix))]
+fn final_mask(text: String) -> String {
+    text
 }
 
 #[cfg(not(unix))]
@@ -62,7 +72,11 @@ pub fn display(text: &str) -> String {
             label,
         )
     }));
-    crate::events::sanitize(display_shapes(text, masks.collect()))
+    // Cleaning can join a token that a dropped character split: the final mask runs again.
+    final_mask(crate::events::sanitize(display_shapes(
+        text,
+        masks.collect(),
+    )))
 }
 
 fn light_spans(text: &str) -> impl Iterator<Item = (usize, usize, &'static str)> {
@@ -438,6 +452,8 @@ mod tests {
             let masked = format!("before [REDACTED:{label}] after");
             assert_eq!(crate::queue::shown(&text), masked);
             assert_eq!(crate::queue::shown(&masked), masked);
+            let split = text.replacen(&prefix[2..], &format!("\u{1}{}", &prefix[2..]), 1);
+            assert_eq!(crate::queue::shown(&split), masked);
         }
         let ordinary = "let a = 1;\nlet b = a + 2;\nname\tvalue\nfoo\tbar\nภาษาไทย";
         assert_eq!(crate::queue::shown(ordinary), ordinary.replace('\t', " "));

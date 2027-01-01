@@ -304,17 +304,14 @@ impl InputQueue {
 
     /// Snapshot only already-masked, bounded previews; never wait on the reader.
     pub(crate) fn forced_exit_report(&self, draft: &str) -> String {
-        // Whitespace and paste framing alone are not a draft. Keep the original
+        // Whitespace, control characters and paste framing alone are not a draft. Keep the original
         // input for masking when there is a body.
         let body = draft
             .trim_start()
             .trim_start_matches(PASTE_START)
             .trim_end_matches(PASTE_END);
-        let draft = self.preview(if body.trim_start().is_empty() {
-            ""
-        } else {
-            draft
-        });
+        let blank = |c: char| c.is_whitespace() || c.is_control();
+        let draft = self.preview(if body.chars().all(blank) { "" } else { draft });
         let mut rows = Vec::new();
         if !draft.is_empty() {
             rows.push(format!("not sent: {draft}"));
@@ -2187,7 +2184,13 @@ mod tests {
                 &Default::default(),
             )),
         );
-        for draft in [" \t\n", PASTE_START, PASTE_END, "\x1b[200~ \t\x1b[201~"] {
+        for draft in [
+            " \t\n",
+            PASTE_START,
+            PASTE_END,
+            "\x1b[200~ \t\x1b[201~",
+            "\x1b[200~\x01\x02",
+        ] {
             assert!(queue.forced_exit_report(draft).is_empty(), "{draft:?}");
         }
     }
