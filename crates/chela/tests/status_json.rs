@@ -222,6 +222,68 @@ fn models_uses_config_and_groups_the_deduplicated_fallback_chain() {
     );
 }
 
+#[test]
+fn models_pictures_resolves_aliases_and_preserves_query_keys() {
+    let s = Sandbox::new();
+    let registry = s.root.path().join("pictures-registry.yaml");
+    fs::write(
+        &registry,
+        "version: 1\naliases:\n  vision: {provider: openai-codex, model: chatgpt-codex/gpt-6.2-sol, auth: subscription-oauth}\nfallbacks: {}\nplatform_defaults: {}\n",
+    )
+    .unwrap();
+    let mut cmd = s.command(&[
+        "models",
+        "--pictures",
+        "vision",
+        "sonnet",
+        "chatgpt-codex/gpt-6.1-terra",
+        "gpt-6.2-sol",
+        "chatgpt-codex/gpt-6.2-sol-preview",
+        "agent/claude-sonnet-5",
+        "unknown-model",
+        "claude-unknown-model",
+        "claude-sonnet-unknown",
+        "claude-3-5-sonnet-20241022",
+        "--json",
+    ]);
+    cmd.env("CHELA_MODEL_REGISTRY", registry);
+    assert_eq!(
+        object(&run(cmd, 0)),
+        json!({"pictures": {
+            "vision": true,
+            "sonnet": true,
+            "chatgpt-codex/gpt-6.1-terra": true,
+            "gpt-6.2-sol": false,
+            "chatgpt-codex/gpt-6.2-sol-preview": false,
+            "agent/claude-sonnet-5": false,
+            "unknown-model": false,
+            "claude-unknown-model": false,
+            "claude-sonnet-unknown": false,
+            "claude-3-5-sonnet-20241022": true,
+        }})
+    );
+    for args in [
+        &["models", "--pictures", "--json"][..],
+        &["models", "--pictures", "vision"],
+        &["models", "--pictures", "--model", "vision", "--json"],
+    ] {
+        assert!(s.run(args, 2).stdout.is_empty(), "{args:?}");
+    }
+    for count in [600, 601] {
+        let mut cmd = s.command(&["models", "--pictures"]);
+        cmd.args(std::iter::repeat_n("unknown-model", count))
+            .arg("--json");
+        let out = run(cmd, if count == 600 { 0 } else { 2 });
+        if count == 600 {
+            assert_eq!(object(&out), json!({"pictures": {"unknown-model": false}}));
+        } else {
+            assert!(out.stdout.is_empty());
+        }
+    }
+    let help = s.run(&["models", "--help"], 0);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--pictures"));
+}
+
 #[test] // T2b, T2c
 fn models_reports_registry_state_and_keeps_unknown_model_under_anthropic() {
     let s = Sandbox::new();

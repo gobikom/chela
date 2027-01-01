@@ -111,7 +111,8 @@ USAGE:
     chela login codex         # ChatGPT/Codex subscription device-code login
     chela login grok          # xAI Grok subscription device-code login
     chela logout <claude|codex|grok> [--json]  # Clear chela's stored login for one provider
-    chela models [--json]      # Configured models and registry aliases
+    chela models [--model <id>] [--fallback <id[,id]>] [--json]  # Configured models and registry aliases
+    chela models --pictures <model> [<model>...] --json        # Check 1–600 models for image input (offline)
     chela auth status [--json] # Sign-in status incl. Claude Code (asks `claude`); no credential values
     chela usage --json         # Usage status across providers
     chela usage grok [--json]  # Grok subscription credit usage (no account identity)
@@ -209,6 +210,9 @@ OPTIONS:
                           per line, with id + type fields). Default: one plain prompt
                           per line, unchanged. Requires --interactive.
                           A `prompt` frame may carry `attachments` (up to 10 work-folder paths, read like `read_file`; needs --approval-channel).
+                          On Unix it may also carry `files`: 1–10 absolute paths with
+                          lowercase SHA-256 hashes and display names (5 MiB each).
+                          Prompt files need no approval channel; pictures need a vision model.
                           The first stdin line must be {\"type\":\"auth_init\",\"key\":K}
                           (≤256 bytes, within 10 s); every later frame carries an
                           HMAC-SHA256 `mac` under K. An `interrupt` frame stops
@@ -648,6 +652,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
             model,
             fallbacks,
         }) => status_exit(run_models_status(json, model, fallbacks)),
+        Ok(Cli::ModelsPictures(names)) => status_exit(run_models_pictures(&names)),
         Ok(Cli::AuthStatus { json }) => status_exit(run_auth_status(json)),
         Ok(Cli::UsageAll) => status_exit(run_usage_status(true)),
         Ok(Cli::UsageGrok { json: true }) => status_exit(run_usage_status(false)),
@@ -1272,6 +1277,7 @@ enum Cli {
         model: Option<String>,
         fallbacks: Vec<String>,
     },
+    ModelsPictures(Vec<String>),
     AuthStatus {
         json: bool,
     },
@@ -2829,6 +2835,22 @@ fn run_login_grok_command() -> Result<(), ExitCode> {
 
 fn parse_models_status(args: &[String]) -> Result<Cli, String> {
     const USAGE: &str = "supported: `models [--model <id>] [--fallback <id[,id]>] [--json]`";
+    if let Some((_, rest)) = args.split_first().filter(|(flag, _)| *flag == "--pictures") {
+        const PICTURES_USAGE: &str =
+            "supported: `models --pictures <model> [<model>...] --json` (1–600 names)";
+        let Some((last, names)) = rest.split_last() else {
+            return Err(PICTURES_USAGE.into());
+        };
+        if last != "--json"
+            || !(1..=600).contains(&names.len())
+            || names
+                .iter()
+                .any(|name| name.trim().is_empty() || name.starts_with('-'))
+        {
+            return Err(PICTURES_USAGE.into());
+        }
+        return Ok(Cli::ModelsPictures(names.to_vec()));
+    }
     let (json, args) = match args.split_last() {
         Some((last, rest)) if last == "--json" => (true, rest),
         _ => (false, args),
@@ -2877,6 +2899,86 @@ fn write_status_json(value: &serde_json::Value) -> i32 {
         return 1;
     }
     0
+}
+
+fn model_supports_pictures(model: &str) -> bool {
+    use chela_providers::{responses_api, types::supports_vision, ProviderKind};
+    let model = model
+        .strip_prefix(chela_providers::CHELA_MODEL_PREFIX)
+        .unwrap_or(model);
+    if model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
+        return false;
+    }
+    let kind = ProviderKind::detect(model);
+    let wire_model = match kind {
+        ProviderKind::ChatGptCodex | ProviderKind::Grok => responses_api::wire_model(model),
+        _ => kind.wire_model(model),
+    };
+    supports_vision(kind, wire_model)
+}
+
+fn known_claude_picture_model(id: &str) -> bool {
+    let id = id.strip_suffix("[1m]").unwrap_or(id);
+    let base = id
+        .rsplit_once('-')
+        .filter(|(_, date)| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(id, |(base, _)| base);
+    matches!(
+        base.replace('.', "-").as_str(),
+        "claude-3-opus"
+            | "claude-3-sonnet"
+            | "claude-3-haiku"
+            | "claude-3-5-sonnet"
+            | "claude-3-5-haiku"
+            | "claude-3-7-sonnet"
+            | "claude-opus-4"
+            | "claude-opus-4-1"
+            | "claude-opus-4-5"
+            | "claude-opus-4-6"
+            | "claude-opus-4-10"
+            | "claude-opus-5"
+            | "claude-opus-5-5"
+            | "claude-sonnet-4"
+            | "claude-sonnet-4-5"
+            | "claude-sonnet-4-6"
+            | "claude-sonnet-5"
+            | "claude-sonnet-5-5"
+            | "claude-haiku-4-5"
+            | "claude-haiku-5-5"
+    )
+}
+
+fn run_models_pictures(names: &[String]) -> i32 {
+    let registry = match model_registry::locate(None, model_registry_env(), model_registry_home()) {
+        Lookup::Found(path) => model_registry::load(&path).ok(),
+        _ => None,
+    };
+    let pictures: std::collections::BTreeMap<_, _> = names
+        .iter()
+        .map(|name| {
+            let model = registry
+                .as_ref()
+                .map_or_else(|| name.clone(), |r| r.resolve(name));
+            let model = chela_providers::fallback::normalize_model_name(&model);
+            // Provider serialization uses a Claude family rule; offline discovery
+            // requires a registry entry or a known Claude model ID.
+            let id = model
+                .strip_prefix(chela_providers::CHELA_MODEL_PREFIX)
+                .unwrap_or(&model);
+            let table = registry.as_ref().map(|r| &r.models);
+            let known = !id.starts_with("claude-")
+                || registry
+                    .as_ref()
+                    .is_some_and(|r| r.aliases.values().any(|a| a.model == model))
+                || chela_context::pricing_for(&model, table)
+                    .is_some_and(|(_, source)| source == chela_context::PricingSource::Registry)
+                || chela_context::context_window_for(&model, table).1
+                    == chela_context::PricingSource::Registry
+                || known_claude_picture_model(id);
+            (name, known && model_supports_pictures(&model))
+        })
+        .collect();
+    write_status_json(&serde_json::json!({"pictures": pictures}))
 }
 
 fn run_models_status(json: bool, model: Option<String>, fallbacks: Vec<String>) -> i32 {
@@ -3076,6 +3178,7 @@ fn run_doctor(json: bool) -> i32 {
             "approval_channel": {"available": refused.is_none(), "reason": refused},
             "allow_set_model": cfg!(unix),
             "allow_chat_commands": cfg!(unix),
+            "prompt_files": cfg!(unix),
             "orchestrate_no_commands": true,
             "orchestrate_sandbox": true,
             "approval_chat_default_sandbox": true,
@@ -9523,6 +9626,7 @@ fn run_one_shot_with_lifetime(
     emitter.emit_lossy(&Event::ProcessStart {
         provider: Some(chela_providers::provider_name_for_model(&model_for_pricing).into()),
         model: model_for_pricing.clone(),
+        pictures: model_supports_pictures(&model_for_pricing),
         cwd: start_cwd.to_string_lossy().into_owned(),
         version: chela_policy::BUILD_VERSION.to_string(),
         interactive: false,
@@ -10577,6 +10681,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     emitter.emit_lossy(&Event::ProcessStart {
         provider: Some(chela_providers::provider_name_for_model(&model_for_pricing).into()),
         model: model_for_pricing.clone(),
+        pictures: model_supports_pictures(&model_for_pricing),
         cwd: start_cwd.to_string_lossy().into_owned(),
         version: chela_policy::BUILD_VERSION.to_string(),
         interactive: true,

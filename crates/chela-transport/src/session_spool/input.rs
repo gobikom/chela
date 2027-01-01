@@ -334,6 +334,16 @@ pub enum FrameHeader {
     Work { id: String, epoch: u64, n: u64 },
 }
 
+/// A reference to exact bytes handed over by the sender of a framed prompt.
+/// The consumer must still read and verify the file's contents.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptFile {
+    pub path: String,
+    pub sha256: String,
+    pub name: String,
+}
+
 /// An authenticated, in-epoch frame, ready for demux routing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Frame {
@@ -351,6 +361,46 @@ impl Frame {
             FrameHeader::Work { id, .. } => Some(id),
             FrameHeader::Hello { .. } => None,
         }
+    }
+
+    /// Staged file references in an admitted prompt, in client order.
+    #[must_use]
+    pub fn files(&self) -> Vec<PromptFile> {
+        self.parse_files().unwrap_or_default()
+    }
+
+    /// Only prompts take `files`; absence is valid, but a present member must
+    /// be a non-empty array of well-formed file references.
+    pub(crate) fn parse_files(&self) -> Option<Vec<PromptFile>> {
+        let Some(value) = self.payload.get("files") else {
+            return Some(Vec::new());
+        };
+        let items = value.as_array()?;
+        if self.kind != FrameKind::Prompt || !(1..=10).contains(&items.len()) {
+            return None;
+        }
+        items
+            .iter()
+            .map(|item| {
+                // Serde also accepts tuple-shaped input for a struct; the wire requires objects.
+                if !item.is_object() {
+                    return None;
+                }
+                let file = PromptFile::deserialize(item).ok()?;
+                (std::path::Path::new(&file.path).is_absolute()
+                    && file.path.len() <= 4096
+                    && !file.path.contains('\0')
+                    && !file.name.trim().is_empty()
+                    && file.name.len() <= 255
+                    && !file.name.chars().any(char::is_control)
+                    && file.sha256.len() == 64
+                    && file
+                        .sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+                .then_some(file)
+            })
+            .collect()
     }
 
     /// The client's frame number (0 on `attach_hello`).

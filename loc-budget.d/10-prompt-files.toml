@@ -1,0 +1,13 @@
+# Refs #10: signed prompt files and picture discovery require turn and CLI wiring, 33770 -> 33926 LOC.
+# Shared headers and picture placeholders in context, 14879 -> 14921 LOC.
+# Kernel user-picture turn state and deduplication, 24320 -> 24354 LOC.
+# Provider-native user image blocks, 13769 -> 13849 LOC.
+# Bounded file reading and text budget accounting, 30810 -> 30979 LOC.
+# Framed file validation and capability events, 13714 -> 13772 LOC.
+[budgets]
+chela = 156
+chela-context = 42
+chela-kernel = 34
+chela-providers = 80
+chela-tools = 169
+chela-transport = 58

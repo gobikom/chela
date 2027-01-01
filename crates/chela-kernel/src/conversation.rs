@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chela_context::compaction::before_truncation_notice;
+use chela_context::session::ToolImage;
 use chela_context::{
     context_window_for, is_context_overflow_text, pricing_for, AcStatus, AcceptanceCriterion,
     ArchivedTaskRecord, ContentBlock, ConversationMessage, DelegationInfo, Session, SessionStore,
@@ -278,7 +279,7 @@ fn image_key(model: &str, image: &chela_context::session::ToolImage) -> u64 {
     hasher.finish()
 }
 
-/// Leaves out of `messages` every image `refused` picks, saying so in its tool result.
+/// Leaves out of `messages` every image `refused` picks, with a note on its message.
 fn strip_images(
     messages: &mut [ConversationMessage],
     mut refused: impl FnMut(&chela_context::session::ToolImage) -> bool,
@@ -292,6 +293,10 @@ fn strip_images(
             if let Some(ContentBlock::ToolResult { output, .. }) = message.blocks.first_mut() {
                 output.push('\n');
                 output.push_str(IMAGE_REFUSED);
+            } else if message.role == chela_context::MessageRole::User {
+                message.blocks.push(ContentBlock::Text {
+                    text: IMAGE_REFUSED.to_string(),
+                });
             }
         }
     }
@@ -1414,6 +1419,8 @@ pub struct AttachmentDenial {
 pub struct AttachmentBlock {
     pub text: String,
     pub denied: Vec<AttachmentDenial>,
+    /// Unmasked text bytes charged against the shared prompt attachment budget.
+    pub raw_bytes: usize,
 }
 
 /// The attachment refusal ids that are the N2 gate's (not the path rules'): they
@@ -1809,7 +1816,12 @@ fn hash_body(body: &str) -> u64 {
 /// block leaves the key exactly as without attachments. chela#530: the turn's skill, when
 /// there is one, is part of the key too: the same input under another skill (or with
 /// none) is a different request.
-fn hash_input_with_attachments(input: &str, block: &str, skill: Option<&str>) -> u64 {
+fn hash_input_with_attachments(
+    input: &str,
+    block: &str,
+    skill: Option<&str>,
+    pictures: &[ToolImage],
+) -> u64 {
     let routed = strip_routing_prefix(input);
     let body = if routed.len() == input.len() {
         input
@@ -1817,7 +1829,7 @@ fn hash_input_with_attachments(input: &str, block: &str, skill: Option<&str>) ->
         routed.trim_end()
     };
     let mut hash = hash_body(body);
-    if block.is_empty() && skill.is_none() {
+    if block.is_empty() && skill.is_none() && pictures.is_empty() {
         return hash;
     }
     let mut mix = |bytes: &[u8]| {
@@ -1833,6 +1845,10 @@ fn hash_input_with_attachments(input: &str, block: &str, skill: Option<&str>) ->
     if let Some(skill) = skill {
         mix(b"\x00skill\x00");
         mix(skill.as_bytes());
+    }
+    for picture in pictures {
+        mix(b"\x00picture\x00");
+        mix(picture.base64().as_bytes());
     }
     hash
 }
@@ -3645,6 +3661,8 @@ pub struct ConversationRuntime<C, T> {
     /// parsing see the original prompt only; the block reaches the model alone.
     pending_attachment_block: String,
     turn_attachment_block: String,
+    pending_prompt_pictures: Vec<ToolImage>,
+    turn_prompt_pictures: Vec<ToolImage>,
     /// chela#76: where the running turn's user message sits in `session.messages`
     /// and the model-only text it expands to. The session (and so the store) holds
     /// the placeholder; each provider request of this turn carries the expansion.
@@ -3922,6 +3940,8 @@ where
             turn_base_len,
             pending_attachment_block: String::new(),
             turn_attachment_block: String::new(),
+            pending_prompt_pictures: Vec::new(),
+            turn_prompt_pictures: Vec::new(),
             turn_attachment_slot: None,
             interrupt_token: None,
             input_ending: None,
@@ -6369,8 +6389,8 @@ where
             m.id == slot.id
                 && m.role == chela_context::MessageRole::User
                 && matches!(
-                    m.blocks.as_slice(),
-                    [ContentBlock::Text { text }] if *text == slot.placeholder
+                    m.blocks.first(),
+                    Some(ContentBlock::Text { text }) if text == &slot.placeholder
                 )
         };
         match self.session.messages.get(slot.index) {
@@ -7167,9 +7187,9 @@ where
         if let (Some(slot), Some(at)) =
             (&self.turn_attachment_slot, self.attachment_slot_position())
         {
-            messages[at].blocks = vec![ContentBlock::Text {
+            messages[at].blocks[0] = ContentBlock::Text {
                 text: slot.expanded.clone(),
-            }];
+            };
         }
         messages
     }
@@ -7187,6 +7207,11 @@ where
     /// delegation parsing and ping routing never see it.
     pub fn set_attachment_block(&mut self, block: String) {
         self.pending_attachment_block = block;
+    }
+
+    /// Queue user pictures for the next turn, not for recall or prompt logging.
+    pub fn set_prompt_pictures(&mut self, pictures: Vec<ToolImage>) {
+        self.pending_prompt_pictures = pictures;
     }
 
     /// Mark the next turn as an intentional, ID-checked host send unless its original
@@ -7219,6 +7244,7 @@ where
         // Taken first: a refused or skipped turn must not leave metadata for the next one.
         let original_input = self.pending_skill_input.take();
         self.turn_attachment_block = std::mem::take(&mut self.pending_attachment_block);
+        self.turn_prompt_pictures = std::mem::take(&mut self.pending_prompt_pictures);
         // chela#43 P2-b: one mail turn around every exit of the retry loop.
         self.mail.turn_start();
         // chela#43 P6-c: one ledger probe per user turn; compaction refreshes it mid-turn.
@@ -7228,6 +7254,7 @@ where
         // The block is for this turn's requests only, whatever the ending.
         self.turn_attachment_slot = None;
         self.turn_attachment_block.clear();
+        self.turn_prompt_pictures.clear();
         self.mail.turn_end();
         self.postponed_text_cut = false;
         ended
@@ -7290,6 +7317,7 @@ where
             key_input,
             &self.turn_attachment_block,
             skill.or(self.turn_skill.as_deref()),
+            &self.turn_prompt_pictures,
         );
         let now = Arc::new(Instant::now());
         if dedup {
@@ -8128,22 +8156,29 @@ where
         // The attachment block (empty without attachments) is model content only: the
         // session keeps a placeholder (chela#76) and the turn's requests expand it.
         self.turn_attachment_slot = None;
-        if self.turn_attachment_block.is_empty() {
-            self.session
-                .push(ConversationMessage::user_text(user_input));
+        let text = if self.turn_attachment_block.is_empty() {
+            user_input
         } else {
             let note = attachment_placeholder(self.turn_attachment_block.len());
             let placeholder = format!("{user_input}{note}");
-            let index = self.session.messages.len();
-            let id = self
-                .session
-                .push(ConversationMessage::user_text(placeholder.clone()));
             self.turn_attachment_slot = Some(AttachmentSlot {
-                index,
-                id,
-                placeholder,
+                index: self.session.messages.len(),
+                id: 0, // assigned by Session::push below
+                placeholder: placeholder.clone(),
                 expanded: format!("{user_input}{}", self.turn_attachment_block),
             });
+            placeholder
+        };
+        let mut message = ConversationMessage::user_text(text);
+        message.blocks.extend(
+            self.turn_prompt_pictures
+                .iter()
+                .cloned()
+                .map(ContentBlock::Image),
+        );
+        let id = self.session.push(message);
+        if let Some(slot) = &mut self.turn_attachment_slot {
+            slot.id = id;
         }
 
         let mut assistant_messages = Vec::new();
@@ -28237,7 +28272,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             ) -> Result<crate::AttachmentBlock, crate::AttachmentRefusal> {
                 CheckingReader::attach(paths, check).map(|text| crate::AttachmentBlock {
                     text,
-                    denied: Vec::new(),
+                    ..Default::default()
                 })
             }
         }
@@ -30998,6 +31033,16 @@ mod image_refusal_tests {
                            messages.0.content.0.image.source.base64: unusable";
 
     #[test]
+    fn picture_bytes_participate_in_prompt_dedup() {
+        let first = ToolImage::new(ImageMediaType::Png, "AAAA".into(), 3).unwrap();
+        let second = ToolImage::new(ImageMediaType::Png, "AQAA".into(), 3).unwrap();
+        let hash = |pictures: &[ToolImage]| hash_input_with_attachments("look", "", None, pictures);
+        let a = std::slice::from_ref(&first);
+        assert_ne!(hash(a), hash(&[second]));
+        assert_ne!(hash(a), hash(&[]));
+    }
+
+    #[test]
     fn refusal_shapes_of_the_providers() {
         for yes in [
             REFUSAL,
@@ -31252,6 +31297,16 @@ mod image_refusal_tests {
             assert!(replayed.get(), "a stale mark hid the retry's tool intent");
         }
         (ended, calls.get())
+    }
+
+    #[test]
+    fn refused_user_pictures_leave_a_note_on_the_user_message() {
+        let mut message = ConversationMessage::user_text("look");
+        let image = ToolImage::new(ImageMediaType::Png, "AAAA".into(), 3).unwrap();
+        message.blocks.push(ContentBlock::Image(image));
+        strip_images(std::slice::from_mut(&mut message), |_| true);
+        assert_eq!(message.plain_text(), format!("look\n{IMAGE_REFUSED}"));
+        assert_eq!(message.blocks.len(), 2);
     }
 
     #[test]

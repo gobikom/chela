@@ -99,19 +99,22 @@ The image itself goes only to a model that takes image input, named exactly (a d
 snapshot such as `gpt-4o-2024-08-06` counts as its model): Claude models (`claude-*` except
 `claude-1`, `claude-2` and `claude-instant`), OpenAI `gpt-4o`, `gpt-4o-mini`, `gpt-4.1`,
 `gpt-4.1-mini`, `gpt-4.1-nano`, `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `gpt-5.N`, `o3`, `o3-pro`
-and `o4-mini`, and `chatgpt-codex/` `gpt-5`, `gpt-5-codex` and `gpt-5.N`. Every other model
-(text-only ones such as `o3-mini`, and GLM, DeepSeek, OpenCode, Grok) reads `[image not shown: this model does not take images]`
-in its place, never the bytes. Anthropic gets the image inside its tool result; the OpenAI and
-Responses formats get it in one user message after the tool results. One request carries at
-most 20 images and 15 MB of them, newest first; an older image is replaced by a note.
+and `o4-mini`, and `chatgpt-codex/` `gpt-5`, `gpt-5-codex`, `gpt-5.N`, `gpt-6.2-sol` and
+`gpt-6.1-terra`. The two `gpt-6` IDs are Codex-only and exact. Every other model
+(text-only ones such as `o3-mini`, GLM, DeepSeek, OpenCode, Grok, and all `agent/` models)
+reads `[image not shown: this model does not take images]` in place of a tool image. Anthropic
+gets tool images inside their tool result; the OpenAI and Responses formats put them in one
+user message after the tool results. Framed [prompt files](interactive.md#prompt-files), by
+contrast, put pictures after the text in the prompt's own user message. A picture on a new
+prompt is refused before the provider call if the active model does not take images. One
+request or session holds at most 20 images and 15 MiB, newest first.
 
 **Image bytes are not redacted.** The secret redactor runs over the result text, not over the
 image: text drawn inside a screenshot (a token on a page, for example) reaches a vision model as
 it is. Images are kept in memory for the session only: the session file and the session store
 keep the placeholder, so a resumed session has no images. Errored results keep no images.
 
-A session holds at most 15 MB of image bytes. Past that the oldest images are dropped, and their
-result says so.
+Old images are replaced by a note (tool results) or a size-and-format placeholder (prompts).
 
 When a provider refuses a request because of its images, chela sends the request once more
 without them and warns with the provider's text. After the retry succeeds, those images are not

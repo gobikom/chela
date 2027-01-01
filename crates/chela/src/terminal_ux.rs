@@ -27,7 +27,7 @@ pub const fn short_help() -> &'static str {
   chela -p \"<task>\"          run one task and exit
   chela doctor               check sign-in, model and config
   chela login [codex|grok]   sign in to a subscription
-  chela models               list configured models
+  chela models               list configured models (see --pictures in commands help)
   chela auth status          show which providers are signed in
   chela sessions search <q>  find an earlier session
   --model <name>             use this model
@@ -356,10 +356,10 @@ Prints the config in use, the model and its provider, whether chela-tui is insta
 sign-in state of each provider, and the next step. It only reads: no file is written, no
 network is used, no key or token is shown.
 Exit 0: ready. Exit 1: not ready. Exit 2: bad arguments.
-`--json` prints version, ready, whether --approval-channel is available (and why not), and
-these supported start flags:
+`--json` prints version, ready, --approval-channel availability (and why not), and capabilities:
 allow_set_model: whether this binary takes --allow-set-model.
 allow_chat_commands: whether this binary takes --allow-chat-commands.
+prompt_files: whether this binary accepts files on framed prompts.
 ";
 
 /// Where the config file lives, by name: never the path, so no home directory or user name
