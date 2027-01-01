@@ -22,12 +22,12 @@ It won't wait indefinitely for stdout. With `--session-dir`, a forced exit adds 
 event to the spool. Other terminal signals still exit 0 if the session shuts down
 normally (delivery failures fail closed).
 
-In plain `chela --interactive`, Ctrl-C cancels the current turn or hints when idle.
-Press it twice within two seconds to exit with code 130; at the second Ctrl-C, Chela takes a
-best-effort snapshot of up to ten queued lines and any draft, masks credentials and shortens
-long lines; of an input over 4 KiB it tells only the size. The list goes to stderr and is not shown if stderr is blocked; it may miss an
-unfinished paste, a draft if the signal came from outside the terminal, or a message already
-handed to the running turn.
+In plain `chela --interactive`, Ctrl-C cancels the current turn or hints when idle. Press
+it twice within two seconds to exit with code 130. At the second Ctrl-C, Chela lists on
+stderr up to ten queued lines and the unsent draft, with credentials masked and long lines
+shortened; for an input over 4 KiB it tells only the size. This is a best-effort snapshot:
+it can miss an unfinished paste, a draft when the signal came from outside the terminal, or
+a message already handed to the running turn, and nothing is shown when stderr is blocked.
 
 ## Proactive chat
 

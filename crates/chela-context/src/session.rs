@@ -21,6 +21,10 @@ pub enum MessageRole {
     Tool,
 }
 
+/// The exact injected note recording an unfinished turn in persisted history.
+pub const INTERRUPTED_TURN_NOTE: &str =
+    "[chela: The preceding turn was interrupted before it finished.]";
+
 /// chela#1288 F2: who put a user-role message in the session. `Injected` = pushed by the
 /// kernel mid-turn (notices, steers, plan notes, PostCompact output); it never ends a tool loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

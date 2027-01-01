@@ -73,7 +73,7 @@ ci/test-ci-selftest-scope.sh'
 # vendor/ crates/ docs/ file a self-test or the gate script it tests names is covered).
 # Whole-tree copies are not listed: crates/ in ci/test-loc-gate.sh; scripts/ ci/ crates/
 # vendor/ in ci/test-vendor-audit.sh; scripts/ ci/ crates/ .github/ tools/ in
-# ci/test-claim-drift.sh (its docs/ copy IS listed: the gate reads every docs/ page).
+# ci/test-claim-drift.sh (its docs/ and test-support/ copies ARE listed: the gate searches both).
 # ci/test-gate-dependencies.sh runs every gate and self-test against the real checkout, so its
 # result can also depend on files outside GATE_PATH_RE. The gates'
 # real-tree checks run unwrapped on every PR (LOC gate, vendor verify, claim-drift gate and the

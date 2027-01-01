@@ -482,8 +482,8 @@ cc_modes CC10-git-fails 1
 
 # CC16 (#545 668-5): ci/provision-toolchain.sh runs the refusal, so every `paths:` list that
 # names the one must name the other; another list in the same file does not excuse it.
-CASES=$((CASES + 1))
-CC16=$(awk -v sq="'" '
+cc16_paths() {
+  awk -v sq="'" '
   function flush() {
     if (in_list && has_prov) {
       saw_prov = 1
@@ -503,9 +503,24 @@ CC16=$(awk -v sq="'" '
   }
   in_list && !/^[[:space:]]*(#|$)/ { flush() }
   END { flush(); if (bad != "") print "list " bad; else if (!saw_prov) print "no-list-found" }
-' .github/workflows/*.yml)
+' "$@"
+}
+CASES=$((CASES + 1))
+CC16=$(cc16_paths .github/workflows/*.yml)
 if [ -z "$CC16" ]; then pass "CC16-paths: every paths: list with ci/provision-toolchain.sh has ci/refuse-cargo-config.sh"
 else fail "CC16-paths: ci/refuse-cargo-config.sh is not beside ci/provision-toolchain.sh in: $CC16"; fi
+
+CC16_FIXTURE="$SCRATCH/cc16-comment.yml"
+cat > "$CC16_FIXTURE" <<'YAML'
+on:
+  push:
+    paths: # provision trigger
+      - 'ci/provision-toolchain.sh'
+YAML
+CASES=$((CASES + 1))
+CC16=$(cc16_paths "$CC16_FIXTURE")
+if [ "$CC16" = "list $CC16_FIXTURE:3" ]; then pass "CC16-comment: paths: with a comment is checked and the workflow file and line are named"
+else fail "CC16-comment: expected list $CC16_FIXTURE:3, got '$CC16'"; fi
 
 # P9: the pin.
 CASES=$((CASES + 1))

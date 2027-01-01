@@ -1,8 +1,7 @@
 # Refs chela#715, chela#705: TUI rows use chela's display masks on the whole text, and the
 # plain chat tells the unsent lines at a double Ctrl-C.
-# Measured production LOC, tests excluded (scripts/loc-count.py), on top of
-# loc-budget.d/715-late-cancel.toml: chela 33449 before, 33495 after;
-# chela-tui 10383 before, 10421 after.
+# Measured production LOC against af8b8598 (scripts/loc-count.py, tests excluded):
+# chela 33503 before, 33576 after; chela-tui 10383 before, 10428 after.
 [budgets]
-chela = 46
-chela-tui = 38
+chela = 73
+chela-tui = 45
