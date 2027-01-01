@@ -7357,7 +7357,7 @@ where
         // correctness depended on that order).
         // chela#651 P1d-2: queued notes lead the prompt; a skipped duplicate keeps them for the next.
         // Only an attachment can be rolled back before its first request; keep its queued notes.
-        let attachment_notes = (!resending && !self.turn_attachment_block.is_empty()).then(|| {
+        let attachment_notes = (!self.turn_attachment_block.is_empty()).then(|| {
             let ledger = &self.user_shell_ledger;
             (
                 ledger.shared.clone(),
@@ -7620,11 +7620,7 @@ where
                 self.persist_session();
             } else {
                 self.keep_plan_notes();
-                if let (0, true, Some((shared, edited, file_replays))) = (
-                    retry_count,
-                    self.turn_attachment_slot.is_some(),
-                    attachment_notes,
-                ) {
+                if let (0, Some((shared, edited, file_replays))) = (retry_count, attachment_notes) {
                     let ledger = &mut self.user_shell_ledger;
                     (ledger.shared, ledger.edited, ledger.file_replays) =
                         (shared, edited, file_replays);
@@ -15826,7 +15822,7 @@ mod tests {
     }
 
     #[test]
-    fn attachment_interrupted_during_setup_keeps_queued_notes_for_the_next_prompt() {
+    fn attachment_interrupted_before_its_request_keeps_queued_notes_for_the_next_prompt() {
         struct CancelOnSetup(crate::interrupt::CancellationToken, bool, RecordingClient);
         impl ApiClient for CancelOnSetup {
             fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
@@ -15838,47 +15834,59 @@ mod tests {
                 }
             }
         }
-        let token = crate::interrupt::CancellationToken::new();
-        let requests = Rc::new(RefCell::new(Vec::new()));
-        let mut runtime = ConversationRuntime::new(
-            Session::new(),
-            CancelOnSetup(token.clone(), true, RecordingClient(requests.clone())),
-            StaticToolExecutor::new(),
-            PermissionPolicy::allow_all(),
-            vec![],
-        );
-        runtime.with_interrupt_token(token.clone());
-        let ledger = runtime.user_shell_ledger();
-        ledger.record(
-            "shell-1",
-            "echo queued",
-            &super::UserShellRun {
-                exit_code: Some(0),
-                output: "shared-result-marker".into(),
-                truncated: false,
-            },
-        );
-        assert!(ledger.share("shell-1"));
-        ledger.external_edit("externally-edited.md");
-        ledger.file_replay(1, false, 1);
-        runtime.set_attachment_block(ATTACHMENT_BLOCK.into());
-        assert_eq!(runtime.run_turn("go").unwrap().ended, TurnEnd::Interrupted);
-        assert!(requests.borrow().is_empty());
-        token.reset();
-        runtime.run_turn("next").unwrap();
-        runtime.run_turn("later").unwrap();
-        let requests = requests.borrow();
-        for note in [
-            "shared-result-marker",
-            "externally-edited.md",
-            "undid 1 file(s)",
-        ] {
-            assert_eq!(requests[0].matches(note).count(), 1, "next prompt: {note}");
-            assert_eq!(
-                requests[1].matches(note).count(),
-                1,
-                "only in history: {note}"
+        for (early, resend) in [(false, false), (true, false), (false, true), (true, true)] {
+            let token = crate::interrupt::CancellationToken::new();
+            let requests = Rc::new(RefCell::new(Vec::new()));
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                CancelOnSetup(token.clone(), !early, RecordingClient(requests.clone())),
+                StaticToolExecutor::new(),
+                PermissionPolicy::allow_all(),
+                vec![],
             );
+            runtime.with_interrupt_token(token.clone());
+            let ledger = runtime.user_shell_ledger();
+            ledger.record(
+                "shell-1",
+                "echo queued",
+                &super::UserShellRun {
+                    exit_code: Some(0),
+                    output: "shared-result-marker".into(),
+                    truncated: false,
+                },
+            );
+            assert!(ledger.share("shell-1"));
+            ledger.external_edit("externally-edited.md");
+            ledger.file_replay(1, false, 1);
+            runtime.set_attachment_block(ATTACHMENT_BLOCK.into());
+            if resend {
+                runtime.retry_with(None, false);
+            }
+            if early {
+                token.cancel();
+            }
+            assert_eq!(runtime.run_turn("go").unwrap().ended, TurnEnd::Interrupted);
+            assert!(requests.borrow().is_empty());
+            token.reset();
+            runtime.run_turn("next").unwrap();
+            runtime.run_turn("later").unwrap();
+            let requests = requests.borrow();
+            for note in [
+                "shared-result-marker",
+                "externally-edited.md",
+                "undid 1 file(s)",
+            ] {
+                assert_eq!(
+                    requests[0].matches(note).count(),
+                    1,
+                    "next prompt: {note} {early} {resend}"
+                );
+                assert_eq!(
+                    requests[1].matches(note).count(),
+                    1,
+                    "only in history: {note} {early} {resend}"
+                );
+            }
         }
     }
 
