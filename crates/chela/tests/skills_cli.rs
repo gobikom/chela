@@ -834,6 +834,24 @@ fn a_refused_enable_takes_no_lock_and_creates_nothing() {
 }
 
 #[test]
+fn refused_skill_toggles_leave_no_lock_file() {
+    let f = fixture();
+    skill(&f.project, "local", "A local skill");
+    let config = f.home.join("config.json");
+    let lock = f.home.join(".config.json.lock");
+    let full = json!({"disabled_skills": (0..256).map(|i| format!("old-{i}")).collect::<Vec<_>>()});
+    fs::write(&config, full.to_string()).unwrap();
+    refused(&f, &["disable", "local", "--json"], 1, "too_many");
+    assert!(!lock.exists(), "a full disable list left a lock file");
+    for verb in ["enable", "disable"] {
+        fs::write(&config, "{").unwrap();
+        refused(&f, &[verb, "local", "--json"], 3, "invalid_config");
+        assert!(!lock.exists(), "refused {verb} left a lock file");
+        assert_eq!(fs::read_to_string(&config).unwrap(), "{");
+    }
+}
+
+#[test]
 fn a_hard_linked_source_file_is_refused() {
     let f = fixture();
     let file = source(&f, "one.md");

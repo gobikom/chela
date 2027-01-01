@@ -905,8 +905,17 @@ fn edit_in(
 /// anything; an unchanged result is validated and written nowhere. Creates `home` if missing.
 pub(crate) fn edit_config(
     home: &Path,
-    mutate: impl FnOnce(&mut serde_json::Map<String, Value>) -> Result<bool, Failure>,
+    mutate: impl Fn(&mut serde_json::Map<String, Value>) -> Result<bool, Failure>,
 ) -> Result<bool, Failure> {
+    // Refuse edits we can check without creating a directory or lock. Repeat the same
+    // checks under the lock, since another writer may change the config meanwhile.
+    let snapshot = snapshot(&home.join("config.json")).map_err(snapshot_failure)?;
+    let mut value = parse_config(snapshot.as_ref().map_or(&[], |s| s.bytes.as_slice()))?;
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| usage("config.json must be an object"))?;
+    mutate(object)?;
+    validate(home, &value)?;
     edit_config_hooked(home, true, || {}, mutate)
 }
 

@@ -37,6 +37,7 @@ impl Sandbox {
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", self.path("home"))
             .env("CHELA_HOME", self.path("chela-home"))
+            .env("XDG_CONFIG_HOME", self.path("home/xdg"))
             .env("TMPDIR", self.path("tmp"))
             .current_dir(&self.cwd);
         cmd
@@ -86,6 +87,18 @@ impl Sandbox {
     fn events(&self, id: i64) -> usize {
         ledger::events(&self.db(), id).unwrap().len()
     }
+}
+
+#[test]
+fn tasks_usage_error_points_to_help_without_dumping_it() {
+    let sb = Sandbox::new();
+    let (code, out, err) = sb.run(&["tasks", "bogus"]);
+    assert_eq!(code, 10, "{err}");
+    assert!(out.is_empty(), "{out}");
+    let lines: Vec<_> = err.lines().collect();
+    assert!(lines[0].contains("unknown tasks command"), "{err}");
+    assert_eq!(lines.len(), 2, "expected only the error and help hint");
+    assert_eq!(lines[1], "  run `chela --help` for usage");
 }
 
 #[test]

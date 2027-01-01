@@ -859,6 +859,7 @@ mod tests {
 
     #[test]
     fn a_value_that_comes_again_is_kept_once() {
+        let _lock = crate::test_env_lock();
         let dir = temp_dir();
         let load = |times| {
             let text = "KEY=made-up-value-1\nKEY=made-up-value-2\n".repeat(times);
@@ -866,7 +867,10 @@ mod tests {
             let config = serde_json::json!({"sources": [{"path": env}]}).to_string();
             load_secrets(Some(&write_file(dir.path(), "s.json", &config))).unwrap()
         };
-        assert!(load(1).redactor == load(400).redactor);
+        let once = load(1).redactor;
+        let repeated = load(400).redactor;
+        assert!(once == repeated);
+        assert_eq!(repeated.redact("made-up-value-1"), "[REDACTED:KEY]");
     }
 
     #[test]

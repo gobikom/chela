@@ -67,6 +67,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"i
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", self.path("home"))
             .env("CHELA_HOME", self.path("chela-home"))
+            .env("XDG_CONFIG_HOME", self.path("home/xdg"))
             .env("TMPDIR", self.path("tmp"))
             .current_dir(&self.cwd);
     }
@@ -4647,6 +4648,32 @@ fn orchestrate_sandbox_sets_the_level_and_never_loosens_the_config() {
 }
 
 #[test]
+fn orchestrate_repairs_home_mode_before_taking_the_sandbox_driver_lock() {
+    // SAFETY: geteuid has no preconditions. Root can create the lock despite the mode.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let sb = Sandbox::new();
+    agent_task(&sb, "general-purpose");
+    let home = sb.path("chela-home");
+    let original = fs::metadata(&home).unwrap().permissions();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o500)).unwrap();
+    let calls = [(
+        "write_file",
+        serde_json::json!({"path":"tool.txt","content":"x"}),
+    )];
+    let run =
+        std::panic::catch_unwind(|| run_calls(&sb, &calls, &["--sandbox", "danger-full-access"]));
+    let repaired = fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+    fs::set_permissions(&home, original).unwrap();
+    let ((code, out, err), bodies) = run.unwrap();
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(repaired, 0o700);
+    assert!(err.contains("every job runs with --sandbox"), "{err}");
+    assert!(!bodies.is_empty());
+}
+
+#[test]
 fn refused_second_driver_does_not_announce_the_sandbox() {
     let sb = Sandbox::new();
     sb.file(A);
@@ -4657,7 +4684,9 @@ fn refused_second_driver_does_not_announce_the_sandbox() {
         .next()
         .unwrap()
         .unwrap();
-    let lock = File::open(lock_file.path()).unwrap();
+    let lock_file = lock_file.path();
+    let before = fs::read(&lock_file).unwrap();
+    let lock = File::open(&lock_file).unwrap();
     lock.try_lock().unwrap();
     agent_task(&sb, "general-purpose");
 
@@ -4669,6 +4698,7 @@ fn refused_second_driver_does_not_announce_the_sandbox() {
     );
     assert!(!err.contains("every job runs with --sandbox"), "{err}");
     assert!(bodies.is_empty());
+    assert_eq!(fs::read(&lock_file).unwrap(), before);
 }
 
 /// chela#652: every worker of a parallel batch gets the level.

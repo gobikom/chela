@@ -145,7 +145,7 @@ USAGE:
     chela msg list [--pending|--state S] [--limit N] [--all-cwd] [--json]
     chela msg show <id> [--all-cwd] [--json] | chela msg cancel <id> [--all-cwd]
     chela --self-test [--model ID] [--json]  # post-deploy smoke test — exit 0 = pass, 1 = fail (details on stderr; --json adds one JSON line on stdout)
-    chela mcp list|add|remove|check|enable|disable|test\n    chela skills list|enable|disable NAME [--json]  # per-name switch kept in config.json `disabled_skills` (global; older chela ignores it); skill files are never edited; a skill whose name `list` hides cannot be toggled\n    chela skills import <dir|file.md> [--name NAME] [--replace] [--json]  # copy one skill into ./.claude/skills/NAME (no symlinks, max 64 entries / 1 MiB, .DS_Store files skipped); errors: not_found exists reserved invalid_skill too_large symlink hardlink (exit 1), usage invalid_name (2), invalid_config io_error cwd_unresolved home_unresolved (3)\n    chela skills create NAME [--from-last-task] [--json]  # write ./.claude/skills/NAME/SKILL.md; --from-last-task adds the names of the tools the newest task in this folder used; errors: exists reserved symlink no_task (exit 1), usage invalid_name (2), invalid_config io_error cwd_unresolved home_unresolved (3)\n    chela help [topic]        # a short page, or one section: commands options auth tools exit-codes login-json all
+    chela mcp list|add|remove|check|enable|disable|test\n    chela skills list|enable|disable NAME [--json]  # per-name switch kept in config.json `disabled_skills` (global; older chela ignores it); skill files are never edited; a skill whose name `list` hides cannot be toggled\n    chela skills import <dir|file.md> [--name NAME] [--replace] [--json]  # copy one skill into ./.claude/skills/NAME (no symlinks, max 64 entries / 1 MiB, .DS_Store files skipped); errors: not_found exists reserved invalid_skill too_large symlink hardlink (exit 1), usage invalid_name (2), invalid_config io_error cwd_unresolved home_unresolved (3)\n    chela skills create NAME [--from-last-task] [--json]  # write ./.claude/skills/NAME/SKILL.md; --from-last-task adds the tool names from the newest task in this folder that used a tool; errors: exists reserved symlink no_task (exit 1), usage invalid_name (2), invalid_config io_error cwd_unresolved home_unresolved (3)\n    chela help [topic]        # a short page, or one section: commands options auth tools exit-codes login-json all
     chela doctor              # check sign-in, model and config (read-only; exit 0 = ready, 1 = not ready)
     chela --help | --version
 
@@ -837,8 +837,12 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
                 let redactor = sessions::load_session_redactor(user, &mut note);
                 chela_transport::feprint!("{}", String::from_utf8_lossy(&note));
                 let message = redactor.one_line_safe(&message);
-                eprintln!("chela: {}\n", chela_transport::scrub::final_mask(&message));
-                chela_transport::feprint!("{USAGE}");
+                eprintln!("chela: {}", chela_transport::scrub::final_mask(&message));
+                if user == sessions::SecretsUser::Tasks {
+                    eprintln!("  run `chela --help` for usage");
+                } else {
+                    chela_transport::feprint!("\n{USAGE}");
+                }
                 // chela#43 P4-w (plan b8): a bad supervisor flag is a usage error, exit 2.
                 let code = if user == sessions::SecretsUser::Supervisor {
                     ExitCode::PolicyBlock
