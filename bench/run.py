@@ -1351,7 +1351,9 @@ def _group_dead(pgid):
 
 def _kill_group(pid):
     """SIGKILL group `pid` from the poll loop (timeout or stall); a group that is already gone is fine
-    and any other failure is left for reap_group to record."""
+    and any other failure is left for reap_group to record. Never signals our own group or a pid <= 1."""
+    if type(pid) is not int or pid <= 1 or pid == os.getpgrp():
+        return
     try:
         os.killpg(pid, signal.SIGKILL)
     except OSError:
@@ -1578,9 +1580,11 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
                 ev = json.loads(line)
                 kind = ev.get("type")
                 parsed_events += 1
-                # chela's own error event, fatal or not (a cut-off stream): a call may lack its usage
+                # chela's own error event, fatal or not (a cut-off stream): a call may lack its usage.
+                # A helper agent keeps such a warning in its own log, so its cost is never certain.
                 if (harness == "codex-openai" and not codex_tokens_only(ev)
-                        or harness == "chela-openai" and kind == "error"):
+                        or harness == "chela-openai"
+                        and kind in ("error", "subagent_start", "subagent_end")):
                     cost_doubt = True
                 if kind and isinstance(kind, str):
                     turns_started += kind == "turn.started"

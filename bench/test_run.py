@@ -2918,6 +2918,16 @@ def test_r2_clean_control_renders(tmp_path, monkeypatch, capsys):
 
 # --- B10 fix round 1, PR-2 (QA r1 #5, #9, #10, #12) -------------------------------------------
 
+def test_kill_group_never_signals_our_own_group(monkeypatch):
+    sent = []
+    monkeypatch.setattr(run.os, "killpg", lambda *a: sent.append(a))
+    for pid in (0, 1, -1, None, True, os.getpgrp()):
+        run._kill_group(pid)
+    assert sent == []
+    run._kill_group(10 ** 9)
+    assert sent == [(10 ** 9, run.signal.SIGKILL)]
+
+
 def test_failure_after_spawn_before_exit_is_a_counted_fail(tmp_path, monkeypatch, ctx):
     # QA #5: Popen succeeded, then os.set_blocking raised; the partial record had no exit code,
     # so the run was excluded and the report stayed clean
@@ -2929,7 +2939,7 @@ def test_failure_after_spawn_before_exit_is_a_counted_fail(tmp_path, monkeypatch
     def fake_popen(cmd, **kw):
         spawned.append(cmd)
         return types.SimpleNamespace(stdout=types.SimpleNamespace(fileno=lambda: 0), pid=0,
-                                     poll=lambda: 0, returncode=0)
+                                     poll=lambda: 0, wait=lambda: 0, returncode=0)
 
     def boom(fd, flag):
         raise OSError("synthetic post-spawn setup failure")

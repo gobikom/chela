@@ -159,13 +159,16 @@ is escaped, so Markdown in it (pipes, links, code, emphasis, HTML) renders liter
 
 **Cost cap.** `--max-cost-usd X` is required for either OpenAI API-key arm and optional for
 other arms. It and `--run-reserve-usd` (default $0.60) must be finite and positive. The next
-run starts only if the charged total plus the reserve fits. Measured chela cost includes helpers.
+run starts only if the charged total plus the reserve fits. Measured chela cost
+includes helpers.
 Missing or incomplete usage, a timeout or a crash charges the larger of the reserve and the cost
 reported so far (`cost_reserve_charged_usd`) and stops the campaign. So do a chela error event
-(for example a cut-off stream) and any Codex event or item that tokens alone do not price.
+(for example a cut-off stream), a helper agent in either arm, and any Codex event or item that
+tokens alone do not price.
 `spent_usd` is then what was charged to the cap: the real bill may be lower or higher. Check the
-provider's usage page before you start the rest as a new campaign. Load skips and runs that never
-start the harness cost nothing and stop nothing.
+provider's usage page before you start the rest as a new campaign. Load skips and runs that
+fail before the sandbox or harness process starts cost nothing and stop nothing; once that process
+has started, the run is charged even if the harness inside it never ran.
 A known run above the reserve raises it to that run's cost. The trailer includes `spent_usd`
 and, if cut short by the budget, `stopped: "cost_cap"` or `"unknown_cost"` and exit 5.
 
@@ -179,7 +182,8 @@ The OAuth Codex arm stays unpriced.
 **Not a hard billing limit.** The cap is checked between runs; a single run can go past it.
 The task timeout bounds wall time, and chela also has a turn cap. Codex has no turn cap.
 An unknown-cost reserve is an accounting fallback, not a bound on the actual bill.
-A Codex run that starts a helper agent also counts as unknown cost. Reported cost cannot show calls the
+A run that starts a helper agent counts as unknown cost in either arm: a cut-off helper stream is not
+visible in chela's parent stream. Reported cost cannot show calls the
 harness never reported, or cache writes that chela's Chat Completions parser does not see, so the provider's
 own budget limit is the last guard.
 

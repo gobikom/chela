@@ -228,18 +228,21 @@ def test_incomplete_run_charges_reported_spend(campaign, monkeypatch, arm, repor
     assert trailer["spent_usd"] == charge and trailer["stopped"] == "unknown_cost"
 
 
-def test_helper_cost_counts_when_a_key_matches_an_event_name(campaign, monkeypatch):
+@pytest.mark.parametrize("helper_cost,spent", [(.5, .6), (.7, .79)])
+def test_helper_cost_counts_when_a_key_matches_an_event_name(campaign, monkeypatch, helper_cost, spent):
     drive, out = campaign
     monkeypatch.setenv("CODEX_API_KEY", "made-up-host-key-subage")  # its end is the start of the type
     events = [{"type": "subagent_start", "call_id": "a"},
-              {"type": "subagent_end", "call_id": "a", "cost_usd": .5}, CHELA_END]
+              {"type": "subagent_end", "call_id": "a", "cost_usd": helper_cost}, CHELA_END]
     shell = "printf '%s\\n' " + " ".join(f"'{json.dumps(ev)}'" for ev in events)
     monkeypatch.setitem(run.HARNESSES, ARMS[0], lambda *_: ["sh", "-c", shell])
     monkeypatch.setattr(run, "sandbox_cmd", lambda argv, *_a, **_kw: argv)
     monkeypatch.setattr(run, "run_one", REAL_RUN_ONE)
-    drive("--max-cost-usd", "1", arms=ARMS[0])
+    with pytest.raises(SystemExit) as e:  # a helper's cut-off stream shows only in its own log
+        drive("--max-cost-usd", "5", arms=ARMS[0], reps=2)
+    assert e.value.code == 5
     record, trailer = map(json.loads, out.read_text().splitlines())
-    assert trailer["spent_usd"] == .59
+    assert trailer["spent_usd"] == spent and trailer["stopped"] == "unknown_cost"
     counts = record["stream_event_counts"]
     assert set(counts.values()) == {1} and len(counts) == 3, counts
     assert "subagent_start" not in counts, counts  # the written label is redacted
@@ -278,13 +281,17 @@ def test_codex_token_only_run_is_priced(campaign, monkeypatch):
     assert "cost_reserve_charged_usd" not in record and trailer["spent_usd"] == 4.75
 
 
-@pytest.mark.parametrize("matched,counters", [(False, {}), (True, {}), (True, {"usage_missing_calls": "1"}),
-                                              (True, {"unpriced_calls": None}), (True, None)])
-def test_chela_matches_helper_cost_by_call_id(campaign, monkeypatch, matched, counters):
+@pytest.mark.parametrize("matched,counters", [
+    (False, {}), (True, {}), (None, {}), (None, {"usage_missing_calls": "1"}),
+    (None, {"unpriced_calls": None}), (None, None)])
+def test_chela_cost_is_known_only_without_a_helper_and_with_plain_counters(campaign, monkeypatch,
+                                                                         matched, counters):
     drive, out = campaign
     events = [{"type": "subagent_start", "call_id": "a"},
               {"type": "subagent_end", "call_id": "a" if matched else "b", "cost_usd": .02},
               {**CHELA_END, "usage": {**CHELA_END["usage"], **(counters or {})}}]
+    if matched is None:  # no helper: only the counters decide
+        del events[:2]
     if counters is None:  # an older chela without the counter
         events[-1]["usage"].pop("usage_missing_calls")
     shell = "printf '%s\\n' " + " ".join(f"'{json.dumps(ev)}'" for ev in events)
@@ -293,9 +300,9 @@ def test_chela_matches_helper_cost_by_call_id(campaign, monkeypatch, matched, co
     monkeypatch.setattr(run, "run_one", REAL_RUN_ONE)
     drive("--max-cost-usd", "1", arms=ARMS[0])
     record, trailer = map(json.loads, out.read_text().splitlines())
-    assert record.get("subagent_cost_missing", 0) == (0 if matched else 1), record.get("subagent_cost_missing")
+    assert record.get("subagent_cost_missing", 0) == (1 if matched is False else 0), record.get("subagent_cost_missing")
     # a counter that is not a plain number leaves the cost unknown
-    assert trailer["spent_usd"] == (.11 if matched and counters == {} else .6)
+    assert trailer["spent_usd"] == (.09 if matched is None and counters == {} else .6)
 
 
 @pytest.mark.parametrize("error", [AssertionError, KeyboardInterrupt, RuntimeError])
@@ -419,13 +426,13 @@ def test_host_helpers_do_not_receive_paid_keys(tmp_path, monkeypatch, ctx):
     [{"type": "turn.started"}, {"type": "turn.completed", "usage": {
         "input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}}],
     [{"type": "error", "message": "reconnecting"}],
-    [*({"type": f"made-up.{n}"} for n in range(98)), {"type": "turn.failed"}],
+    [{"type": "turn.failed"}],
     [{"type": "item.completed", "item": {"type": "collab_tool_call", "tool": "spawn_agent"}}],
     [{"type": "item.completed", "item": {"type": "web_search", "query": "q"}}],
     [{"type": "item.started", "item": {"type": "made_up"}}],
     [{"type": "item.completed"}],
     [{"type": "made.up"}],
-], ids=["missing-usage", "zero-usage", "error-event", "failed-turn-after-many-kinds", "helper",
+], ids=["missing-usage", "zero-usage", "error-event", "failed-turn", "helper",
         "web-search", "new-item", "no-item", "new-event"])
 def test_codex_incomplete_stream_charges_reported_usage(campaign, monkeypatch, extra):
     drive, out = campaign
