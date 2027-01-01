@@ -1376,7 +1376,7 @@ fn orchestrate_list_is_empty_without_batches_and_refuses_other_flags() {
     assert_eq!(list_batches(&sb), empty);
     drop(sb.db());
     assert_eq!(list_batches(&sb), empty);
-    for extra in ["--quiet", "--version", "--help"] {
+    for extra in ["--quiet", "--version"] {
         let (code, out, err) = sb.run(&["orchestrate", "--list", extra]);
         assert_eq!(code, 2, "{err}");
         assert!(
@@ -1384,6 +1384,13 @@ fn orchestrate_list_is_empty_without_batches_and_refuses_other_flags() {
             "{out}{err}"
         );
     }
+    let (code, out, err) = sb.run(&["orchestrate", "--list", "--help"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("USAGE:") && out.contains("chela orchestrate --list [--json]"),
+        "{out}"
+    );
+    assert!(err.is_empty(), "{err}");
 }
 
 #[test]
@@ -1599,7 +1606,14 @@ fn report_projects_task_titles_answers_and_times() {
     let answer = tasks[0]["answer"].as_str().unwrap();
     let prefix = "Answer: [REDACTED:api-key] ";
     let tail = answer.strip_prefix(prefix).unwrap();
-    assert_eq!(tail, "界".repeat((200 - prefix.len()) / '界'.len_utf8()));
+    let mark = '…';
+    assert_eq!(
+        tail,
+        format!(
+            "{}{mark}",
+            "界".repeat((200 - prefix.len() - mark.len_utf8()) / '界'.len_utf8())
+        )
+    );
     assert_eq!(tasks[0]["latest_detail"], Value::Null);
     assert_eq!(tasks[1]["title"], "Failure");
     assert_eq!(tasks[1]["latest_detail"], "cause");

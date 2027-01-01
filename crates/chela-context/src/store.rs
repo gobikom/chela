@@ -1795,11 +1795,15 @@ pub fn search(
              JOIN messages m ON m.rowid = messages_fts.rowid \
              JOIN sessions s ON s.id = m.session_id \
              WHERE messages_fts MATCH ?1 \
+               AND NOT CASE WHEN m.plain_text = ?2 AND json_valid(m.message_json) \
+                   THEN json_extract(m.message_json, '$.origin') IS 'injected' ELSE 0 END \
              ORDER BY rank, m.rowid",
         )
         .map_err(store)?;
+    // Filter the injected interruption note before ranking is sliced by the hit limit.
+    let params = params![match_expr, crate::session::INTERRUPTED_TURN_NOTE];
     let mut rows = stmt
-        .query_map(params![match_expr], |row| {
+        .query_map(params, |row| {
             let cwd = text_cell(row, 1)?;
             let readable = cwd.is_some();
             let hit = SessionHit {

@@ -915,7 +915,7 @@ fn cap_line(line: &str) -> String {
 }
 
 /// Already-redacted text cut to `cap` bytes, the mark of the cut included.
-fn cap_at(line: &str, cap: usize) -> String {
+pub(crate) fn cap_at(line: &str, cap: usize) -> String {
     if line.len() <= cap {
         return line.to_string();
     }
@@ -925,12 +925,25 @@ fn cap_at(line: &str, cap: usize) -> String {
 }
 
 fn cut_keeping_markers(text: &str, max_bytes: usize) -> &str {
-    let mut end = max_bytes.min(text.len());
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    if let Some(at) = text[..end].rfind('[') {
-        if text[at..].starts_with("[REDACTED") && !text[at..end].contains(']') {
+    for (at, marker) in text
+        .match_indices("[REDACTED")
+        .take_while(|(at, _)| *at < end)
+    {
+        // Use the last possible closing bracket, since a secret label can
+        // contain brackets. An ambiguous cut omits the marker rather than a stub.
+        let tail = &text[at + marker.len()..];
+        let closes = tail.split("[REDACTED").next().unwrap_or(tail);
+        if closes
+            .rfind(']')
+            .is_none_or(|close| at + marker.len() + close >= end)
+        {
             return &text[..at];
         }
     }
@@ -1060,6 +1073,30 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn search_omits_only_the_injected_interruption_note() {
+        let seeded = seed("interruption-search", &[]);
+        let cwd = real_cwd(&seeded.home, "/cwd-a");
+        let mut store = SessionStore::open_or_create(&seeded.db, "m", &cwd).unwrap();
+        let mut session = Session::new();
+        let note = chela_context::session::INTERRUPTED_TURN_NOTE;
+        let injected = session.push(ConversationMessage::injected_text(note));
+        let typed = session.push(ConversationMessage::user_text(note));
+        session.push(ConversationMessage::injected_text(format!("{note} other")));
+        store.save_turn(&session, 1, &Spend::default()).unwrap();
+        let (code, out, err) = run_args(
+            &seeded.db,
+            &cwd,
+            &["search", "preceding"],
+            &empty_redactor(),
+        );
+        assert_eq!(code, ExitCode::Clean, "{err}");
+        assert!(out.ends_with("2 hits\n"), "{out}");
+        assert!(!out.contains(&format!("  msg {injected}  ")), "{out}");
+        assert!(out.contains(&format!("  msg {typed}  ")), "{out}");
+        assert!(out.contains("finished.] other"), "{out}");
     }
 
     /// T1 (B1): hits in this cwd only, and `show` replays that session in order.
