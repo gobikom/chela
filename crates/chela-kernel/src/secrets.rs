@@ -234,15 +234,7 @@ pub fn load_secrets(config_path: Option<&Path>) -> Result<LoadedSecrets, String>
     let secret_dirs: Vec<PathBuf> = config.secret_dirs.iter().map(|d| expand_tilde(d)).collect();
 
     // The last source wins for children, but an earlier value is still a secret to mask.
-    let mut known = env_vars.clone();
-    let mut next = 0..;
-    for (key, value) in replaced {
-        let mut names = next.by_ref().map(|n: usize| format!("{key}:replaced:{n}"));
-        if let Some(name) = names.find(|name| !known.contains_key(name)) {
-            known.insert(name, value);
-        }
-    }
-    let redactor = redactor_with_env(&known, std::env::vars_os());
+    let redactor = redactor_with_env(&env_vars, std::env::vars_os()).with_more(replaced);
 
     Ok(LoadedSecrets {
         env_vars,
@@ -866,6 +858,18 @@ mod tests {
     }
 
     #[test]
+    fn a_value_that_comes_again_is_kept_once() {
+        let dir = temp_dir();
+        let load = |times| {
+            let text = "KEY=made-up-value-1\nKEY=made-up-value-2\n".repeat(times);
+            let env = write_file(dir.path(), &format!("{times}.env"), &text);
+            let config = serde_json::json!({"sources": [{"path": env}]}).to_string();
+            load_secrets(Some(&write_file(dir.path(), "s.json", &config))).unwrap()
+        };
+        assert!(load(1).redactor == load(400).redactor);
+    }
+
+    #[test]
     fn a_replaced_value_never_takes_the_place_of_a_real_name() {
         let dir = temp_dir();
         let text = "KEY=first-made-up-value-1\nKEY=second-made-up-value-2\nKEY:replaced:0=third-made-up-value-3\n";
@@ -877,7 +881,7 @@ mod tests {
     }
 
     #[test]
-    fn many_replaced_values_keep_short_names() {
+    fn many_replaced_values_keep_the_plain_name() {
         let dir = temp_dir();
         let text: String = (0..300)
             .map(|n| format!("KEY=made-up-value-{n:04}\n"))
@@ -887,7 +891,10 @@ mod tests {
         let loaded = load_secrets(Some(&write_file(dir.path(), "s.json", &config))).unwrap();
         let shown = loaded.redactor.redact(&text);
         assert!(!shown.contains("made-up-value"), "{shown}");
-        assert!(shown.lines().all(|line| line.len() < 60), "{shown}");
+        assert!(
+            shown.lines().all(|line| line == "KEY=[REDACTED:KEY]"),
+            "{shown}"
+        );
     }
 
     #[cfg(unix)]
