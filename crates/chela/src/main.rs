@@ -2917,37 +2917,6 @@ fn model_supports_pictures(model: &str) -> bool {
     supports_vision(kind, wire_model)
 }
 
-fn known_claude_picture_model(id: &str) -> bool {
-    let id = id.strip_suffix("[1m]").unwrap_or(id);
-    let base = id
-        .rsplit_once('-')
-        .filter(|(_, date)| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()))
-        .map_or(id, |(base, _)| base);
-    matches!(
-        base.replace('.', "-").as_str(),
-        "claude-3-opus"
-            | "claude-3-sonnet"
-            | "claude-3-haiku"
-            | "claude-3-5-sonnet"
-            | "claude-3-5-haiku"
-            | "claude-3-7-sonnet"
-            | "claude-opus-4"
-            | "claude-opus-4-1"
-            | "claude-opus-4-5"
-            | "claude-opus-4-6"
-            | "claude-opus-4-10"
-            | "claude-opus-5"
-            | "claude-opus-5-5"
-            | "claude-sonnet-4"
-            | "claude-sonnet-4-5"
-            | "claude-sonnet-4-6"
-            | "claude-sonnet-5"
-            | "claude-sonnet-5-5"
-            | "claude-haiku-4-5"
-            | "claude-haiku-5-5"
-    )
-}
-
 fn run_models_pictures(names: &[String]) -> i32 {
     let registry = match model_registry::locate(None, model_registry_env(), model_registry_home()) {
         Lookup::Found(path) => model_registry::load(&path).ok(),
@@ -2959,23 +2928,7 @@ fn run_models_pictures(names: &[String]) -> i32 {
             let model = registry
                 .as_ref()
                 .map_or_else(|| name.clone(), |r| r.resolve(name));
-            let model = chela_providers::fallback::normalize_model_name(&model);
-            // Provider serialization uses a Claude family rule; offline discovery
-            // requires a registry entry or a known Claude model ID.
-            let id = model
-                .strip_prefix(chela_providers::CHELA_MODEL_PREFIX)
-                .unwrap_or(&model);
-            let table = registry.as_ref().map(|r| &r.models);
-            let known = !id.starts_with("claude-")
-                || registry
-                    .as_ref()
-                    .is_some_and(|r| r.aliases.values().any(|a| a.model == model))
-                || chela_context::pricing_for(&model, table)
-                    .is_some_and(|(_, source)| source == chela_context::PricingSource::Registry)
-                || chela_context::context_window_for(&model, table).1
-                    == chela_context::PricingSource::Registry
-                || known_claude_picture_model(id);
-            (name, known && model_supports_pictures(&model))
+            (name, model_supports_pictures(&model))
         })
         .collect();
     write_status_json(&serde_json::json!({"pictures": pictures}))

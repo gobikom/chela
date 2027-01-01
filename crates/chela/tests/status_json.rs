@@ -246,22 +246,47 @@ fn models_pictures_resolves_aliases_and_preserves_query_keys() {
         "claude-3-5-sonnet-20241022",
         "--json",
     ]);
-    cmd.env("CHELA_MODEL_REGISTRY", registry);
+    cmd.env("CHELA_MODEL_REGISTRY", &registry);
+    let offline = object(&run(cmd, 0));
     assert_eq!(
-        object(&run(cmd, 0)),
+        offline,
         json!({"pictures": {
             "vision": true,
-            "sonnet": true,
+            "sonnet": false,
             "chatgpt-codex/gpt-6.1-terra": true,
             "gpt-6.2-sol": false,
             "chatgpt-codex/gpt-6.2-sol-preview": false,
             "agent/claude-sonnet-5": false,
             "unknown-model": false,
-            "claude-unknown-model": false,
-            "claude-sonnet-unknown": false,
+            "claude-unknown-model": true,
+            "claude-sonnet-unknown": true,
             "claude-3-5-sonnet-20241022": true,
         }})
     );
+    s.device_auth("codex", FUTURE);
+    for (name, expected) in offline["pictures"].as_object().unwrap() {
+        let mut live = s.command(&[
+            "--interactive",
+            "--output-format",
+            "stream-json",
+            "--policy",
+            "allow-all",
+            "--model",
+            name,
+        ]);
+        live.env("CHELA_MODEL_REGISTRY", &registry)
+            .env("ANTHROPIC_API_KEY", "synthetic-anthropic-key")
+            .env("OPENAI_API_KEY", "synthetic-openai-key")
+            .stdin(std::process::Stdio::null());
+        let output = run(live, 0);
+        let start = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|event| event["type"] == "process_start")
+            .unwrap_or_else(|| panic!("no process_start for {name}"));
+        assert_eq!(&start["pictures"], expected, "{name}");
+    }
     for args in [
         &["models", "--pictures", "--json"][..],
         &["models", "--pictures", "vision"],

@@ -91,7 +91,13 @@ fn mock_provider(bodies: Arc<Mutex<Vec<String>>>) -> String {
                     return;
                 };
                 let refused = body.contains("test-force-provider-auth-failure");
+                let refuse_image = body.contains("test-force-image-refusal")
+                    && body.contains("\"type\":\"image\"");
                 bodies.lock().expect("bodies").push(body);
+                if refuse_image {
+                    let _ = write!(stream, "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"message\":\"Could not process image\"}}}}");
+                    return;
+                }
                 if refused {
                     let _ = write!(stream, "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{{\"type\":\"error\",\"error\":{{\"type\":\"authentication_error\",\"message\":\"mock unauthorized\"}}}}");
                     return;
@@ -380,6 +386,11 @@ fn prompt_files_without_channel_are_typed_by_bytes_and_bound_to_the_user() {
         .contains("HELLO_FROM_OUTSIDE"));
     assert_eq!(user["content"][1]["type"], "image");
     assert_eq!(user["content"][1]["source"]["media_type"], "image/png");
+    assert_eq!(
+        user["content"][1]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    assert!(user["content"][0].get("cache_control").is_none());
     assert!(!bodies[0].contains("picture-label.txt"));
     let stderr = Arc::clone(&session.stderr);
     let (events, root) = session.finish();
@@ -417,6 +428,45 @@ fn prompt_files_without_channel_are_typed_by_bytes_and_bound_to_the_user() {
         .iter()
         .all(|block| !matches!(block, chela_context::ContentBlock::Image(_))));
     drop(resumed);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_refused_framed_prompt_picture_is_resent_as_a_note_with_the_same_text() {
+    let mut session = Session::start("prompt-image-refusal", false, None);
+    let outside = tempfile::tempdir().unwrap();
+    let path = outside.path().join("picture");
+    let bytes = prompt_png();
+    std::fs::write(&path, &bytes).unwrap();
+    let text = "look here: test-force-image-refusal";
+    session.send(
+        json!({"type": "prompt", "id": "pick", "text": text, "files": [
+            prompt_file(&path, "picture", &bytes),
+        ]}),
+    );
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let bodies = session.bodies();
+    assert_eq!(bodies.len(), 2);
+    let content = |body: &str| {
+        let req: Value = serde_json::from_str(body).unwrap();
+        let user = req["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(user["role"], "user");
+        user["content"].as_array().unwrap().clone()
+    };
+    let first = content(&bodies[0]);
+    let second = content(&bodies[1]);
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0]["text"], text);
+    assert_eq!(first[1]["type"], "image");
+    assert_eq!(second.len(), 2);
+    assert_eq!(second[0]["text"], first[0]["text"]);
+    assert_eq!(second[1]["type"], "text");
+    assert_eq!(
+        second[1]["text"],
+        "[image not shown: the provider refused it]"
+    );
+    assert!(!bodies[1].contains("\"type\":\"image\""));
+    let (_, root) = session.finish();
     let _ = std::fs::remove_dir_all(root);
 }
 

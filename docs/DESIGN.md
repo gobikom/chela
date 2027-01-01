@@ -1484,11 +1484,16 @@ resume(session_id) -> session                           # reattach from SQLite s
     image header checks recognize PNG, JPEG, GIF and WebP regardless of name; otherwise
     NUL-free UTF-8 is text, and other content is `prompt_file.unsupported`. Text uses the
     attachment framing, masking, marker defanging, secret scan and turn-only persistence,
-    spending what's left of the shared 100,000-byte budget after `attachments`. Configured
-    secrets in text or labels yield `prompt_file.secret_content`; an unavailable secret
-    scanner refuses with `prompt_file.secret_scan_unavailable`.
+    spending what's left of the shared 100,000-byte budget. Legacy `attachments` charge
+    the text they inline after masking and marker defanging; `files` charge source bytes
+    before masking. Configured secrets in text or labels yield `prompt_file.secret_content`;
+    an unavailable secret scanner refuses with `prompt_file.secret_scan_unavailable`.
+    On `agent/` models, the prompt text, including text from `files` and legacy
+    `attachments`, stays in the subprocess's own transcript even though chela's history
+    keeps only placeholders for the attached files.
 
-    A picture is on the prompt's own user message after the text, not a tool result. History
+    A picture is on the prompt's own user message after the text, not a tool result.
+    Image bytes, including metadata, are not scanned for secrets. History
     keeps `[image: png, N bytes]`, never the picture's path or label. The request and session
     cap pictures at 20 and 15 MiB, newest first; a prompt that on its own exceeds the cap is
     `prompt_file.too_many_pictures`. A picture on a model without vision (including `agent/`
@@ -1499,8 +1504,9 @@ resume(session_id) -> session                           # reattach from SQLite s
     `process_start` and a successful `model_switch_result` carry `pictures: bool`. To check
     names without signing in or using the network, run
     `chela models --pictures <model> [<model>...] --json` (1–600 names). It resolves registry
-    aliases as `/model` does and returns `{"pictures":{"<model as given>":bool}}`; unknown
-    names are false. `chela doctor --json` advertises `prompt_files: true` on Unix.
+    aliases as `/model` does and returns `{"pictures":{"<model as given>":bool}}`. It uses
+    the same provider rules as the live session: a name no provider rule allows is false.
+    `chela doctor --json` advertises `prompt_files: true` on Unix.
 
     **plan mode** (P1d, `--approval-channel` only; `propose_plan` is not offered otherwise
     and is refused if called): `propose_plan {steps: [{id, title}]}` (1–32 steps, unique ids

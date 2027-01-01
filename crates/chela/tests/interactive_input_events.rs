@@ -661,10 +661,10 @@ const GOLDEN: &str = concat!(
 
 /// T8 (AC-A3, B8): with `CHELA_INPUT_EVENTS` unset, a stream-json session's
 /// stdout equals the golden captured from the feat/ux base binary (6a318a0e),
-/// with only clocks, durations, the sandbox cwd and the version normalised —
-/// no `input_*` event and no `process_start.input_events`.
-/// Regenerate from a base binary: `CHELA_T8_BIN=<base chela> CHELA_T8_WRITE=1
-/// cargo test -p chela --test interactive_input_events t8_`.
+/// with clocks, durations, the sandbox cwd and the version normalised, plus the
+/// additive `process_start.pictures: true`. No `input_*` event or `process_start.input_events`.
+/// To refresh the base capture: `CHELA_T8_BIN=<base chela> CHELA_T8_WRITE=1
+/// cargo test -p chela --test interactive_input_events t8_`; then add `pictures` back.
 #[test]
 fn t8_env_unset_stream_json_matches_the_base_golden() {
     let bin = std::env::var("CHELA_T8_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_chela").into());

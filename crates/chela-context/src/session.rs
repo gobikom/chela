@@ -395,13 +395,33 @@ impl Session {
     ///
     /// This is the only sanctioned way to add a message: pushing onto
     /// `messages` directly leaves the id unassigned.
-    pub fn push(&mut self, mut message: ConversationMessage) -> u64 {
+    pub fn push(&mut self, message: ConversationMessage) -> u64 {
+        self.push_capping_images_since(message, 0)
+    }
+
+    /// Append a message, capping images only in the trailing messages at or after `first_id`.
+    /// An in-flight picture turn must not evict pictures from history it may roll back to.
+    pub fn push_capping_images_since(
+        &mut self,
+        mut message: ConversationMessage,
+        first_id: u64,
+    ) -> u64 {
+        let has_images = message
+            .blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Image(_)));
         let id = self.next_id.max(1);
         message.id = id;
         self.next_id = id.saturating_add(1);
         self.messages.push(message);
-        // chela#10: the one limit on the image bytes a session holds.
-        crate::compaction::cap_session_images(&mut self.messages);
+        if has_images {
+            let at = self
+                .messages
+                .iter()
+                .rposition(|m| m.id < first_id)
+                .map_or(0, |i| i + 1);
+            crate::compaction::cap_session_images(&mut self.messages[at..]);
+        }
         id
     }
 

@@ -243,7 +243,7 @@ fn drop_oldest_images(messages: &mut [ConversationMessage], mut count: usize) {
 }
 
 /// Drop the oldest images until the rest fit the session count and byte limits.
-pub(crate) fn cap_session_images(messages: &mut [ConversationMessage]) {
+pub fn cap_session_images(messages: &mut [ConversationMessage]) {
     let mut bytes = 0usize;
     let kept = messages
         .iter()

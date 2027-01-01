@@ -1419,7 +1419,7 @@ pub struct AttachmentDenial {
 pub struct AttachmentBlock {
     pub text: String,
     pub denied: Vec<AttachmentDenial>,
-    /// Unmasked text bytes charged against the shared prompt attachment budget.
+    /// Rendered body bytes the legacy attachment path charged (not the framing).
     pub raw_bytes: usize,
 }
 
@@ -6194,6 +6194,9 @@ where
     /// persistence instead of failing the caller.
     fn persist_session(&mut self) {
         self.flush_pending_notices();
+        if !self.turn_prompt_pictures.is_empty() {
+            chela_context::compaction::cap_session_images(&mut self.session.messages);
+        }
         if let Some(store) = &mut self.session_store {
             let (turn, spend) = (self.turn_number, self.spend);
             let saved = self
@@ -7384,8 +7387,8 @@ where
         // regardless of push order (replaces the pop()-based cleanup whose
         // correctness depended on that order).
         // chela#651 P1d-2: queued notes lead the prompt; a skipped duplicate keeps them for the next.
-        // Only an attachment can be rolled back before its first request; keep its queued notes.
-        let attachment_notes = (!self.turn_attachment_block.is_empty()).then(|| {
+        // A prompt with files can be rolled back before its first request; keep its queued notes.
+        let attachment_notes = self.has_turn_files().then(|| {
             let ledger = &self.user_shell_ledger;
             (
                 ledger.shared.clone(),
@@ -8055,6 +8058,10 @@ where
         }
     }
 
+    fn has_turn_files(&self) -> bool {
+        !self.turn_attachment_block.is_empty() || !self.turn_prompt_pictures.is_empty()
+    }
+
     fn run_turn_inner(
         &mut self,
         user_input: impl Into<String>,
@@ -8080,7 +8087,7 @@ where
                 ended: TurnEnd::ContextExhausted,
             });
         }
-        if !self.turn_attachment_block.is_empty() && self.interrupt_ends_turn(false) {
+        if self.has_turn_files() && self.interrupt_ends_turn(false) {
             return Ok(self.interrupted_turn());
         }
         self.verify_attempt_count = 0;
@@ -8176,7 +8183,16 @@ where
                 .cloned()
                 .map(ContentBlock::Image),
         );
-        let id = self.session.push(message);
+        // Bound new pictures separately until the attempt is kept. The request
+        // gets a capped copy, so a failed turn cannot evict older history pictures.
+        let picture_cap_start = if self.turn_prompt_pictures.is_empty() {
+            0
+        } else {
+            snapshot.first_id
+        };
+        let id = self
+            .session
+            .push_capping_images_since(message, picture_cap_start);
         if let Some(slot) = &mut self.turn_attachment_slot {
             slot.id = id;
         }
@@ -8199,8 +8215,8 @@ where
             // not pre-empt an in-flight provider call or tool: it lands on
             // this check (or the between-tools one) when it returns.
             if self.interrupt_ends_turn(false) {
-                if iterations == 0 && self.turn_attachment_slot.is_some() {
-                    // Setup raced the interrupt; no request carried the attachment.
+                if iterations == 0 && self.has_turn_files() {
+                    // Setup raced the interrupt; no request carried the files.
                     self.rollback_to_snapshot(snapshot);
                 }
                 return Ok(TurnSummary {
@@ -8275,6 +8291,9 @@ where
                 turn_skill,
                 messages: self.request_messages(),
             };
+            if picture_cap_start != 0 {
+                chela_context::compaction::cap_session_images(&mut request.messages);
+            }
             let model = self.api_client.active_model().unwrap_or_default();
             let model = model.to_string();
             let refused = &self.refused_images;
@@ -9282,7 +9301,9 @@ where
                     _ => None,
                 })
                 .flatten();
-                let result_id = self.session.push(result_message.clone());
+                let result_id = self
+                    .session
+                    .push_capping_images_since(result_message.clone(), picture_cap_start);
                 if let Some(text) = monitor_result {
                     self.taken_notices.push((result_id, vec![text]));
                 }
@@ -15857,7 +15878,7 @@ mod tests {
     }
 
     #[test]
-    fn attachment_interrupted_before_its_request_keeps_queued_notes_for_the_next_prompt() {
+    fn files_interrupted_before_their_request_keep_queued_notes_for_the_next_prompt() {
         struct CancelOnSetup(crate::interrupt::CancellationToken, bool, RecordingClient);
         impl ApiClient for CancelOnSetup {
             fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
@@ -15869,7 +15890,10 @@ mod tests {
                 }
             }
         }
-        for (early, resend) in [(false, false), (true, false), (false, true), (true, true)] {
+        for (picture_only, early, resend) in [false, true].into_iter().flat_map(|picture_only| {
+            [(false, false), (true, false), (false, true), (true, true)]
+                .map(move |(early, resend)| (picture_only, early, resend))
+        }) {
             let token = crate::interrupt::CancellationToken::new();
             let requests = Rc::new(RefCell::new(Vec::new()));
             let mut runtime = ConversationRuntime::new(
@@ -15893,7 +15917,17 @@ mod tests {
             assert!(ledger.share("shell-1"));
             ledger.external_edit("externally-edited.md");
             ledger.file_replay(1, false, 1);
-            runtime.set_attachment_block(ATTACHMENT_BLOCK.into());
+            if picture_only {
+                let image = chela_context::session::ToolImage::new(
+                    chela_context::session::ImageMediaType::Png,
+                    "AAAA".into(),
+                    3,
+                )
+                .unwrap();
+                runtime.set_prompt_pictures(vec![image]);
+            } else {
+                runtime.set_attachment_block(ATTACHMENT_BLOCK.into());
+            }
             if resend {
                 runtime.retry_with(None, false);
             }
@@ -15902,10 +15936,19 @@ mod tests {
             }
             assert_eq!(runtime.run_turn("go").unwrap().ended, TurnEnd::Interrupted);
             assert!(requests.borrow().is_empty());
+            assert!(
+                runtime.session.messages.is_empty(),
+                "unsubmitted prompt in history"
+            );
             token.reset();
             runtime.run_turn("next").unwrap();
             runtime.run_turn("later").unwrap();
             let requests = requests.borrow();
+            assert_eq!(requests.len(), 2);
+            for request in requests.iter() {
+                assert!(!request.contains("[image: png, 3 bytes]"));
+                assert!(!request.contains("FILEMARKER"));
+            }
             for note in [
                 "shared-result-marker",
                 "externally-edited.md",
@@ -31040,6 +31083,50 @@ mod image_refusal_tests {
         let a = std::slice::from_ref(&first);
         assert_ne!(hash(a), hash(&[second]));
         assert_ne!(hash(a), hash(&[]));
+    }
+
+    #[test]
+    fn a_picture_turn_rejected_with_401_keeps_all_old_history_pictures() {
+        use chela_context::compaction::MAX_ESTIMATED_IMAGES;
+
+        struct RejectPictureTurn;
+        impl ApiClient for RejectPictureTurn {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                let images: Vec<_> = request
+                    .messages
+                    .iter()
+                    .flat_map(|m| &m.blocks)
+                    .filter_map(|b| match b {
+                        ContentBlock::Image(image) => Some(image.base64()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(images.len(), MAX_ESTIMATED_IMAGES);
+                assert_eq!(images.last(), Some(&"AQAA"));
+                Err(RuntimeError::auth("401 Unauthorized"))
+            }
+        }
+        let mut session = Session::new();
+        let png = |data: &str| ToolImage::new(ImageMediaType::Png, data.into(), 3).unwrap();
+        for i in 0..MAX_ESTIMATED_IMAGES {
+            let mut message = ConversationMessage::user_text(format!("old picture {i}"));
+            message.blocks.push(ContentBlock::Image(png("AAAA")));
+            session.push(message);
+        }
+        let old = session.messages.clone();
+        let mut runtime = ConversationRuntime::new(
+            session,
+            RejectPictureTurn,
+            StaticToolExecutor::new(),
+            crate::PermissionPolicy::allow_all(),
+            vec![],
+        );
+        runtime.set_prompt_pictures(vec![png("AQAA")]);
+        assert!(runtime
+            .run_turn("new picture")
+            .unwrap_err()
+            .is_auth_failure());
+        assert_eq!(runtime.session.messages, old);
     }
 
     #[test]

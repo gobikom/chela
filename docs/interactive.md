@@ -41,10 +41,10 @@ text or a skill. No `--approval-channel` is required for `files`. Root-relative
 
 Each file is limited to 5 MiB. Chela recognizes PNG, JPEG, GIF, and WebP by their bytes;
 otherwise it accepts NUL-free UTF-8 as turn-only attachment text under the shared
-100,000-byte text budget. Pictures go only to a model that supports them, are not redacted,
-and leave only size-and-format placeholders in resumed history. Any refused file refuses
-the whole prompt; `retry` reads and verifies the files again. See the
-[framed prompt files contract](DESIGN.md) for protocol details.
+100,000-byte text budget. Pictures go only to a model that supports them. Their bytes,
+including metadata, are not scanned for secrets; resumed history keeps only size-and-format
+placeholders. A refused file refuses the whole prompt; `retry` reads and verifies the files
+again. See the [framed prompt files contract](DESIGN.md) for protocol details.
 
 Check `prompt_files` in `chela doctor --json` and `pictures` in `process_start` and a
 successful `model_switch_result`. To check candidate models offline, use
