@@ -650,9 +650,10 @@ patches_md_open_comments() {
     if (n > 0 && index(rest, "-->") == 0 && !(n == 1 && $0 ~ /^ ? ? ?<!--/)) print NR
   }'
 }
+p_open_comments=$(patches_md_open_comments <<<"$PATCHES_LOG") || fail "PATCHES.md: awk could not check for open HTML comments"
 while IFS= read -r p_ln; do
   [ -z "$p_ln" ] || fail "PATCHES.md line $p_ln: an HTML comment opens inside the line and does not close there; write it at the start of a line"
-done < <(patches_md_open_comments <<<"$PATCHES_LOG")
+done <<<"$p_open_comments"
 # chela#545 w10-15: a file cell or a token holding only spaces or tabs is not read as empty
 # (the row could be deleted unnoticed); it is refused, and so is an empty token (fail closed).
 validate_dated_row() { # $1 = dated row, $2 = log name for the message
