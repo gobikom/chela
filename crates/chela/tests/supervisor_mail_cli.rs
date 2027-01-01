@@ -57,12 +57,16 @@ printf '%s\n' '{{"type":"result","subtype":"{subtype}","is_error":{is_error},"re
     }
 
     fn submit(&self, cwd: &str, max_attempts: u32) -> i64 {
+        self.submit_spec(cwd, max_attempts, r#"{"prompt":"do it"}"#)
+    }
+
+    fn submit_spec(&self, cwd: &str, max_attempts: u32, spec_json: &str) -> i64 {
         let task = NewTask {
             cwd: self.path.join(cwd).to_str().unwrap().into(),
             queue: "default".into(),
             dedupe_key: None,
             batch_id: None,
-            spec_json: r#"{"prompt":"do it"}"#.into(),
+            spec_json: spec_json.into(),
             max_attempts,
         };
         let mut db = self.db();
@@ -92,6 +96,29 @@ printf '%s\n' '{{"type":"result","subtype":"{subtype}","is_error":{is_error},"re
             .unwrap();
         let err = String::from_utf8_lossy(&out.stderr).into_owned();
         (out.status.code(), err)
+    }
+
+    /// `supervisor run` with the in-process worker against the local provider `url`.
+    fn run_inproc(&self, url: &str, extra: &[&str]) -> (Option<i32>, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_chela"))
+            .args(["supervisor", "run", "--worker", "in-process"])
+            .args(extra)
+            .current_dir(self.path.join("cwd"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", self.path.join("home"))
+            .env("CHELA_HOME", self.path.join("chela-home"))
+            .env("TMPDIR", self.path.join("tmp"))
+            .env("CHELA_MODEL", "opencode/deepseek-v4.1-flash")
+            .env("OPENCODE_BASE_URL", url)
+            .env("OPENCODE_API_KEY", "mock")
+            .env("NO_PROXY", "127.0.0.1")
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
     }
 
     /// `(addressee, sender, body, dispatch id)` of every bridged row.
@@ -163,15 +190,99 @@ fn mail_to_resumes_a_crashed_dispatch_with_one_mail() {
             .unwrap()
             .lease;
         old.start(&lease).unwrap();
+        // A real crashed supervisor leaves its own dispatch_started event behind.
+        let crashed = "d-crashed";
+        let payload = serde_json::json!({
+            "task_id": id,
+            "attempt": lease.attempt,
+            "dispatch_id": crashed,
+            "worker": "exec-claude",
+        })
+        .to_string();
+        old.append_event(
+            id,
+            ledger::EventKind::DispatchStarted,
+            &payload,
+            Some(crashed),
+            &format!("dispatch_started:{crashed}"),
+            "dead",
+        )
+        .unwrap();
     }
     let args = ["--mail-to", "parent", "--max-tasks", "1"];
     let (code, err) = sb.run("ok", &args);
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(sb.task(id).status, TaskStatus::Done, "{err}");
     assert_eq!(sb.task(id).attempt, 2, "redispatched: {err}");
+    let events = ledger::events(&sb.db(), id).unwrap();
+    let dispatches: Vec<&str> = events
+        .iter()
+        .filter(|e| e.kind.as_deref() == Some("dispatch_started"))
+        .filter_map(|e| e.dispatch_id.as_deref())
+        .collect();
+    let last = sb.last_dispatch(id);
+    assert_eq!(dispatches, ["d-crashed", last.as_str()], "{events:?}");
     let got = sb.mail();
     assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].3, last);
+    assert_ne!(
+        got[0].3, "d-crashed",
+        "only the accepted dispatch is mailed"
+    );
+}
+
+/// The in-process worker's accepted result is mailed once, like the external worker's.
+#[test]
+fn mail_to_bridges_an_in_process_worker_result_once() {
+    let sb = Sandbox::new();
+    sb.session("parent", &sb.path.join("cwd"));
+    let spec =
+        r#"{"agent":{"subagent_type":"general-purpose","description":"d","prompt":"do it"}}"#;
+    let id = sb.submit_spec("cwd", 3, spec);
+    let args = ["--mail-to", "parent", "--max-tasks", "1"];
+    let (code, err) = sb.run_inproc(&done_provider(), &args);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(sb.task(id).status, TaskStatus::Done, "{err}");
+    let got = sb.mail();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, "parent");
+    assert_eq!(got[0].1, format!("worker task {id}"));
     assert_eq!(got[0].3, sb.last_dispatch(id));
+    assert!(got[0].2.contains("fixture complete"), "{}", got[0].2);
+}
+
+/// A local OpenAI-compatible stand-in answering every request with one `done` tool call.
+fn done_provider() -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    const SSE: &str = concat!(
+        "data: {\"id\":\"c1\",\"model\":\"mock\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_done\",\"type\":\"function\",\"function\":{\"name\":\"done\",\"arguments\":\"{\\\"summary\\\":\\\"fixture complete\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"c1\",\"model\":\"mock\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(&mut stream);
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; len];
+            let _ = reader.read_exact(&mut body);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{SSE}"
+            );
+        }
+    });
+    url
 }
 
 /// A refused mail is one fixed-token line. The result stays in the ledger and the supervisor

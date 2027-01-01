@@ -2564,8 +2564,6 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
         assert_eq!(pin(&other), None);
     }
 
-    /// #619: batches that are not the same and draw the same cell are told apart by a mark in
-    /// front of it, within the 64 characters; a batch that draws alone has none.
     /// What this change parses, on a small stack: deep, short and random UTF-8 answers.
     #[test]
     fn no_answer_panics_the_list_or_the_request_reader() {
@@ -2618,11 +2616,19 @@ echo "chela tasks: the request changed; read it again with chela tasks show $3" 
             }
         };
         // A debug build on Windows needs more for the same depth; the readers have 2 MiB.
-        let kib = if cfg!(windows) { 1024 } else { 256 };
+        // On macOS a debug build of the whole workspace enables serde_json's `raw_value`
+        // feature, and its deeper frames overflow this small stack too (chela#545).
+        let kib = if cfg!(windows) || cfg!(all(target_os = "macos", debug_assertions)) {
+            1024
+        } else {
+            256
+        };
         let thread = std::thread::Builder::new().stack_size(kib * 1024);
         thread.spawn(run).unwrap().join().unwrap();
     }
 
+    /// #619: batches that are not the same and draw the same cell are told apart by a mark in
+    /// front of it, within the 64 characters; a batch that draws alone has none.
     #[test]
     fn batches_that_draw_the_same_cell_are_marked_apart() {
         let _g = crate::events::display_test_lock();

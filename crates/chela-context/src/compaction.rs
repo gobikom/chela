@@ -683,6 +683,11 @@ pub fn render_for_summary(messages: &[ConversationMessage]) -> String {
                     // A preview, not the whole output: the point of summarising is to
                     // spend fewer tokens than the history costs, and tool output is the
                     // bulk of it.
+                    // The note of a dropped image is ours, so it does not use up the preview.
+                    let (note, output) = match output.strip_prefix(IMAGE_DROPPED_NOTE) {
+                        Some(rest) => (IMAGE_DROPPED_NOTE, rest),
+                        None => ("", output.as_str()),
+                    };
                     let preview: String = output.chars().take(SUMMARY_RESULT_PREVIEW).collect();
                     // Say when it was cut. Without the marker the summariser reads a
                     // truncated result as the whole thing and states it as settled fact,
@@ -690,9 +695,9 @@ pub fn render_for_summary(messages: &[ConversationMessage]) -> String {
                     // left to check it against. The rescue announces
                     // itself for the same reason.
                     if output.chars().count() > SUMMARY_RESULT_PREVIEW {
-                        format!("[{prefix} (truncated): {preview}…]")
+                        format!("[{prefix} (truncated): {note}{preview}…]")
                     } else {
-                        format!("[{prefix}: {preview}]")
+                        format!("[{prefix}: {note}{preview}]")
                     }
                 }
             })
@@ -1014,6 +1019,19 @@ mod tests {
         assert_eq!(compacted.len(), 4);
         assert!(estimate_messages_tokens(&compacted, false) > 10);
         assert!(compacted[0].plain_text().len() <= RESCUE_MIN_CHARS + 128);
+    }
+
+    /// chela#634: the note of a dropped image does not push result text out of the preview.
+    #[test]
+    fn the_dropped_image_note_does_not_use_up_the_summary_preview() {
+        for len in [450, 500, 600] {
+            let output = format!("{}{}", super::IMAGE_DROPPED_NOTE, "#".repeat(len));
+            let rendered =
+                render_for_summary(&[ConversationMessage::tool_result("t", "shot", output, false)]);
+            assert_eq!(rendered.matches('#').count(), len.min(500), "{rendered}");
+            assert!(rendered.contains("an image of this result was dropped"));
+            assert_eq!(rendered.contains("(truncated)"), len > 500, "{rendered}");
+        }
     }
 
     #[test]
