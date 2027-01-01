@@ -1,0 +1,13 @@
+# Refs chela#705: waiting background results are saved with the session, a compacted result
+# is not repeated after a rollback, one-shot signals write a bounded process_end, and the
+# remaining session stderr messages survive a closed stderr.
+# Measured production LOC from scripts/loc-count.py against main, tests excluded:
+# chela-kernel 24146 to 24198,
+# chela-tools 30574 to 30608,
+# chela-transport 13343 to 13482,
+# chela 33188 to 33243.
+[budgets]
+chela-kernel = 52
+chela-tools = 34
+chela-transport = 139
+chela = 55

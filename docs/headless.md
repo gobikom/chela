@@ -37,6 +37,12 @@ A startup failure (for example a missing `--cwd`, exit 10) in text mode prints
 `❌ startup failed (exit code N): [code] message` on stderr. In stream-json the same cause is
 an `error` event (followed by `turn_end`) on stdout, and no `❌` line is printed (chela#626).
 
+One-shot runs ended by a signal (SIGTERM, SIGINT, SIGHUP, SIGQUIT) exit by that signal (shell code
+`128 + signal`). With `--output-format stream-json` they write one `process_end` event as the last
+event, with `exit_code: 128 + signal` and `reason: "signal"`, unless the stream already has a partly
+written line or a `process_end`. The wait for writing it is bounded (200 ms), so a reader that does
+not read does not hold the exit.
+
 A trusted-root problem at startup uses the code `trusted_path` and exits 10, for example a
 `--trusted-path` that does not resolve or a default root that cannot be created, or, for a
 subagent, one that is no longer in canonical form, a default root that differs from the parent's,

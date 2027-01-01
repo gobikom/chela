@@ -63,6 +63,39 @@ pub(crate) fn sweep_on_exit() {
     chela_policy::process_registry::report_sweep_failures(&failures);
 }
 
+/// chela#705: the one-shot emitter, so the signal thread can write the terminal
+/// `process_end` event; and when the one-shot began, for its duration.
+static ONE_SHOT_EMITTER: Mutex<Option<StreamEmitter>> = Mutex::new(None);
+static ONE_SHOT_STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+/// Bound on writing `process_end` at a signal: a stalled reader never holds the exit.
+const SIGNAL_TERMINAL_WAIT: Duration = Duration::from_millis(200);
+
+/// Install the emitter a signal-ended one-shot writes its last event through.
+pub(crate) fn install_one_shot_terminal(emitter: StreamEmitter) {
+    *ONE_SHOT_EMITTER.lock().unwrap_or_else(|p| p.into_inner()) = Some(emitter);
+}
+
+/// Write `process_end` for a one-shot ended by `signal`, at most once and bounded.
+fn emit_one_shot_signal_terminal(signal: libc::c_int) {
+    let emitter = ONE_SHOT_EMITTER
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let Some(emitter) = emitter else {
+        return;
+    };
+    let started = *ONE_SHOT_STARTED.get_or_init(Instant::now);
+    let event = Event::ProcessEnd {
+        tasks_completed: 0,
+        total_cost_usd: None,
+        duration_secs: started.elapsed().as_secs_f64(),
+        exit_code: 128 + signal,
+        reason: Some(EndReason::Signal),
+        usage: None,
+    };
+    let _ = emitter.emit_signal_terminal(&event, SIGNAL_TERMINAL_WAIT);
+}
+
 fn one_shot_sigset() -> Result<libc::sigset_t, String> {
     terminal_sigset_with_ignores(true)
 }
@@ -72,6 +105,7 @@ fn one_shot_grace(subagent: bool) -> Duration {
 }
 
 pub(crate) fn watch_one_shot(subagent: bool) -> Result<(), String> {
+    let _ = ONE_SHOT_STARTED.get_or_init(Instant::now);
     let set = one_shot_sigset()?;
     let mut mask = set;
     if subagent {
@@ -101,6 +135,7 @@ pub(crate) fn watch_one_shot(subagent: bool) -> Result<(), String> {
                 return;
             };
             let _exit = one_shot_exit();
+            emit_one_shot_signal_terminal(sig);
             let (failures, _spawn_gate) = chela_rpc::sweep_for_exit(one_shot_grace(subagent));
             chela_policy::process_registry::report_sweep_failures(&failures);
             // SAFETY: re-deliver the original signal to this thread with its default action.

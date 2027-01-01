@@ -12,7 +12,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::io::AsRawFd;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -3887,6 +3887,83 @@ fn e25_a_closing_segment_over_the_cap_sends_nothing() {
     std::thread::sleep(Duration::from_millis(600));
     session.type_bytes(b"FRESH\n");
     assert_prompt_completes(&session, "FRESH");
+}
+
+/// chela#705: a one-shot `-p` ended by a signal writes `process_end` last with the
+/// exit code the process ends with, and exits within the bound.
+#[test]
+fn one_shot_signal_writes_last_process_end() {
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        let (url, received) = mock(vec![(Duration::from_secs(60), text_sse("late"))]);
+        let sandbox = Sandbox::new(&format!("one-shot-signal-{sig}"));
+        let root = sandbox.0.clone();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
+            .args([
+                "-p",
+                "go",
+                "--output-format",
+                "stream-json",
+                "--policy",
+                "allow-all",
+            ])
+            .current_dir(root.join("home"))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", root.join("home"))
+            .env("CHELA_HOME", root.join("chela-home"))
+            .env("CLAUDE_CONFIG_HOME", root.join("no-claude-store"))
+            .env("TMPDIR", root.join("tmp"))
+            .env("CHELA_MODEL", "claude-opus-5")
+            .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+            .env("ANTHROPIC_BASE_URL", &url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn chela");
+        wait_for_requests(&received, 1, SPAWN_BOUND);
+        let started = Instant::now();
+        send_signal(child.id(), sig);
+        let status = loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                break status;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "chela did not exit on signal {sig}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "signal {sig} exit took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            status.signal() == Some(sig) || status.code() == Some(128 + sig),
+            "status {status:?}"
+        );
+        let mut stdout = String::new();
+        child
+            .stdout
+            .take()
+            .expect("stdout")
+            .read_to_string(&mut stdout)
+            .expect("read stdout");
+        let events: Vec<Value> = stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("json line"))
+            .collect();
+        let ends: Vec<&Value> = events
+            .iter()
+            .filter(|event| event["type"] == "process_end")
+            .collect();
+        assert_eq!(ends.len(), 1, "signal {sig}: {events:?}");
+        let last = events.last().expect("events");
+        assert_eq!(last["type"], "process_end", "signal {sig}: {events:?}");
+        assert_eq!(last["exit_code"], 128 + sig, "signal {sig}: {last}");
+        assert_eq!(last["reason"], "signal", "signal {sig}: {last}");
+    }
 }
 
 /// A path that reopens the PTY slave `fd`: through `/proc/self/fd` on Linux, by its

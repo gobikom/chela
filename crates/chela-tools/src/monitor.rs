@@ -1057,6 +1057,30 @@ impl MonitorSupervisor {
         Ok(id)
     }
 
+    /// chela#705: finished monitor results a one-shot never read, rendered and marked
+    /// delivered. Never waits on a running monitor or the reaper.
+    pub fn take_unread_finished(&mut self) -> Vec<String> {
+        let mut inner = self.shared.inner.lock().unwrap_or_else(poisoned);
+        let mut out = Vec::new();
+        for finished in inner.finished.iter_mut() {
+            if finished.delivered {
+                continue;
+            }
+            finished.delivered = true;
+            let mut result = finished.clone();
+            result.output = std::mem::take(&mut finished.output);
+            let tail = std::mem::take(&mut finished.remainder);
+            if !tail.is_empty() {
+                if !result.output.is_empty() && !result.output.ends_with('\n') {
+                    result.output.push('\n');
+                }
+                result.output.push_str(&String::from_utf8_lossy(&tail));
+            }
+            out.push(render_finished(&result));
+        }
+        out
+    }
+
     /// Poll a live monitor: deliver redacted output under the page budget.
     pub fn check(&mut self, monitor_id: &str) -> Result<MonitorCheckResult, String> {
         let mut inner = self.shared.inner.lock().unwrap_or_else(poisoned);
@@ -4166,6 +4190,37 @@ mod snapshot_tests {
             delivered,
             remainder: Vec::new(),
         }
+    }
+
+    /// chela#705: unread finished monitor results are returned once, with their page tail.
+    #[test]
+    fn unread_finished_monitor_results_are_taken_once() {
+        let mut inner = empty_inner();
+        push_finished(&mut inner, finished_result("a", false));
+        push_finished(&mut inner, finished_result("b", true));
+        let mut third = finished_result("c", false);
+        third.remainder = b"tail-c".to_vec();
+        push_finished(&mut inner, third);
+        let mut supervisor = MonitorSupervisor {
+            shared: Arc::new(SupervisorShared {
+                inner: Mutex::new(inner),
+                shutdown: (Mutex::new(false), Condvar::new()),
+                closed: AtomicBool::new(false),
+            }),
+            reaper_handle: None,
+        };
+        let got = supervisor.take_unread_finished();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(
+            got[0].contains("out-a") && got[0].contains("[monitor a] finished"),
+            "{got:?}"
+        );
+        assert!(
+            got[1].contains("out-c") && got[1].contains("tail-c"),
+            "{got:?}"
+        );
+        assert!(supervisor.take_unread_finished().is_empty());
+        assert_eq!(snapshot_for(empty_inner()).status(), (0, 0));
     }
 
     /// chela#705: an unread result evicted to make room is still counted as unread.

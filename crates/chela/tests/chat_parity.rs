@@ -4575,6 +4575,44 @@ fn closed_stderr_does_not_panic_before_a_one_shot_prompt() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("one-shot completed"));
 }
 
+/// chela#705: a session's build-time notice on a closed stderr must not panic to 101.
+#[test]
+fn closed_stderr_does_not_panic_on_a_recall_skip_notice() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let sandbox = Sandbox::new();
+    std::fs::write(
+        sandbox.path("chela-home/config.json"),
+        r#"{"memory_servers":{"oracle":{"recall_tool":"recall","learn_tool":"learn"}}}"#,
+    )
+    .unwrap();
+    let mock = Mock::start(|_, _| Reply::text("one-shot completed"));
+    let (read, write) = UnixStream::pair().expect("stderr socket");
+    drop(read);
+    let out = Command::new(env!("CARGO_BIN_EXE_chela"))
+        .args(["-p", "hello", "--policy", "allow-all", "--recall", "oracle"])
+        .current_dir(sandbox.path("ws"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", sandbox.path("home"))
+        .env("CHELA_HOME", sandbox.path("chela-home"))
+        .env("CHELA_MODEL", "claude-opus-5")
+        .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+        .env("ANTHROPIC_BASE_URL", &mock.url)
+        .stdin(Stdio::null())
+        .stderr(Stdio::from(OwnedFd::from(write)))
+        .output()
+        .expect("spawn chela");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("one-shot completed"));
+}
+
 /// chela#705: `/retry` with nothing to retry writes a message that a gone stderr reader
 /// must not turn into a panic (exit 101).
 #[cfg(unix)]
@@ -5644,8 +5682,13 @@ fn one_shot_warns_about_background_work_that_still_runs() {
 }
 
 fn run_one_shot_with_mock(sandbox: &Sandbox, mock: &Mock) -> std::process::Output {
+    run_one_shot_with_args(sandbox, mock, &[])
+}
+
+fn run_one_shot_with_args(sandbox: &Sandbox, mock: &Mock, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_chela"))
         .args(["-p", "go", "--output-format", "stream-json"])
+        .args(args)
         .args(["--policy", "allow-all"])
         .current_dir(sandbox.path("ws"))
         .env_clear()
@@ -5701,6 +5744,51 @@ fn one_shot_warns_about_an_unread_finished_monitor_result() {
         stderr.contains("background result was not used: a one-shot run has no next turn"),
         "{stderr}"
     );
+}
+
+/// chela#705: a one-shot that keeps its session saves the unread result, says so, and a
+/// chat that continues that session carries it in its first request.
+#[test]
+fn a_kept_one_shot_session_saves_an_unread_result_for_a_later_chat() {
+    let sandbox = Sandbox::new();
+    let resumed = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = Arc::clone(&resumed);
+    let mock = Mock::start(move |body, n| match n {
+        0 => Reply::tool(
+            "monitor_start",
+            &json!({"command": "echo monitor-$((40+2))", "description": "quick", "timeoutSecs": 60}),
+        ),
+        1 => {
+            std::thread::sleep(Duration::from_millis(2500));
+            Reply::tool("done", &json!({"summary": "started"}))
+        }
+        _ => {
+            log.lock().unwrap().push(body.to_string());
+            Reply::tool("done", &json!({"summary": "read it"}))
+        }
+    });
+    let result = sandbox.path("first.json");
+    let result = result.to_str().unwrap();
+    let out = run_one_shot_with_args(&sandbox, &mock, &["--result", result]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(
+            "1 background result was not used: saved with the session for when it is resumed"
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("no next turn"), "{stderr}");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(result).unwrap()).unwrap();
+    let id = saved["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+    let mut chat = Chat::start(Loop::Framed, &sandbox, &mock, &["--continue", &id]);
+    chat.say("go on");
+    chat.wait_turns(1);
+    let resumed = resumed.lock().unwrap();
+    assert_eq!(resumed[0].matches("monitor-42").count(), 1, "{resumed:?}");
 }
 
 /// A repeated typed prompt is told in plain words; repeated agent mail keeps its own notice.

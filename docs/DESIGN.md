@@ -1628,10 +1628,17 @@ resume(session_id) -> session                           # reattach from SQLite s
   the attempt and the ones a compaction added during it (its summary or fallback notice,
   and a `PostCompact` note) stay; the attempt's own messages go and that compaction is not
   undone or repeated. A finished background result, or the result of a `monitor_check` or `monitor_stop`, that the
-  rollback takes out of the history comes again with the next request. `--continue <id>` restores the last saved history and uses the next
+  rollback takes out of the history comes again with the next request, unless a compaction kept it in the summary
+  or another kept message (then it is already in the history and does not come twice). In a run that keeps its session, a result waiting
+  for the next request is saved with it, so a chat started with `--resume` or `--continue` carries it once; at the end of a run,
+  finished background results and finished monitor results that were never read are saved too when they are
+  already available without waiting; a one-shot run that keeps its session says so on stderr. `--continue <id>` restores the last saved history and uses the next
   turn number.
   Framed stdin EOF alone drains queued work.
-- **One-shot signals:** TERM, INT, HUP and QUIT sweep tracked groups before exiting by the signal.
+- **One-shot signals:** TERM, INT, HUP and QUIT sweep tracked groups before exiting by the signal. With
+  `--output-format stream-json`, a signal-ended one-shot writes `process_end` (`exit_code` `128 + signal`,
+  `reason: "signal"`) as its last event, once, and not after a partly written line; the write waits at most
+  200 ms, so a reader that does not read cannot hold the exit.
   A process's own thread can still reap an unowned group leader while the sweep holds its group number.
   A nested `chela -p` started by a command gets the same signal grace as the outer one-shot,
   so a TERM-ignoring command inside it can outlive both.
