@@ -5181,6 +5181,30 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn finished_bash_background_group_is_retired() {
+        let mut command = tokio::process::Command::new("/bin/bash");
+        command.args(["-c", "sleep 30 </dev/null >/dev/null 2>&1 & echo $! $$"]);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let run = rt.block_on(super::run_capped(command, 5_000)).unwrap();
+        let mut pids = std::str::from_utf8(&run.stdout)
+            .unwrap()
+            .split_whitespace()
+            .map(|pid| pid.parse::<i32>().unwrap());
+        let (pid, pgid) = (pids.next().unwrap(), pids.next().unwrap());
+        assert!(pid > 0 && pgid > 0);
+        // SAFETY: query and stop only the live fixture process, not a process group.
+        let group = unsafe { libc::getpgid(pid) };
+        let stopped = unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert_eq!(group, pgid);
+        assert_eq!(stopped, 0);
+        assert!(!chela_policy::process_registry::is_tracked_for_tests(pgid));
+    }
+
     // ------------------------------------------ background path rejected (chela#97)
 
     /// `run_in_background: true` bypasses every bound the first three sentences of the

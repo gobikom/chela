@@ -62,7 +62,7 @@ pub fn plain_name(name: &str) -> bool {
     name.len() <= 64
         && bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.'))
-        && crate::scrub::scrub(name) == name
+        && crate::scrub::display_raw(name) == name
 }
 
 /// Commands first, then skills as `skill · {description}` (in the approval card's escaped

@@ -587,14 +587,17 @@ pub(crate) fn spawn_plain_signal_thread(
     let last_int = Arc::new(std::sync::Mutex::new(None));
     // chela#80 item 2: ONE off-thread, ordered hint sink for both entries (the signal loop
     // and the stdin reader's terminal Ctrl-C), so neither ever waits on a stalled note.
-    let hint = off_thread_hint_sink(signal_hint_sink(queue));
+    let hint = off_thread_hint_sink(signal_hint_sink(Arc::clone(&queue)));
     {
         // chela#950: terminal Ctrl-C (an in-band byte) takes the same decision
         // as an external SIGINT, on the reader, before later bytes are routed.
         let (token, running, last) = (token.clone(), turn_running.clone(), last_int.clone());
         let hint = Arc::clone(&hint);
-        crate::plain_input::set_terminal_interrupt(Box::new(move || {
-            terminal_interrupt_hook(&last, &token, &running, &*hint, plain_force_exit);
+        let queue = Arc::clone(&queue);
+        crate::plain_input::set_terminal_interrupt(Box::new(move |draft| {
+            terminal_interrupt_hook(&last, &token, &running, &*hint, |code| {
+                plain_force_exit(code, &queue, draft);
+            });
         }));
     }
     // chela#337: the reader's own notes use the same sink.
@@ -619,7 +622,7 @@ pub(crate) fn spawn_plain_signal_thread(
                         error => Err(error),
                     }
                 },
-                plain_force_exit,
+                |code| plain_force_exit(code, &queue, ""),
                 hint,
             );
         })
@@ -763,8 +766,9 @@ fn plain_force_exit_sequence() {
 /// the signal line 200 ms, the renderer flush 200 ms plus one missed-flush line 200 ms (a
 /// stalled writer or a busy renderer; chela#80 item 11), the restore 600 ms (TTY_LOCK wait
 /// 100 + escape write 200 + TTY_LOCK wait 100 + ONE report line 200, which carries both
-/// the lock-less and the failed-apply report) and the sweep report 200 ms: 1.4 s in all,
-/// plus up to 2.85 s in sweep windows (2 s TERM, 250 ms fast exit, and two 300 ms
+/// the lock-less and the failed-apply report) and the sweep report 200 ms: 1.4 s in all.
+/// A double Ctrl-C can add one 200 ms input report after restoring the terminal. Add
+/// up to 2.85 s in sweep windows (2 s TERM, 250 ms fast exit, and two 300 ms
 /// polls for refused and killed groups), excluding scheduling and in-flight probes. The forced
 /// `tcsetattr` runs under TTY_LOCK without a timeout: it never blocks (TCSANOW), an
 /// assumption inherited from chela#78.
@@ -795,8 +799,12 @@ fn force_exit_line_stalled(line: &str) -> bool {
     ) == chela_policy::bounded_stderr::LineOutcome::Stalled
 }
 
-fn plain_force_exit(code: libc::c_int) {
+fn plain_force_exit(code: libc::c_int, queue: &crate::plain_input::InputQueue, draft: &str) {
+    let report = (code == 130).then(|| queue.forced_exit_report(draft));
     plain_force_exit_sequence();
+    if let Some(report) = report.filter(|s| !s.is_empty()) {
+        force_exit_line(&report);
+    }
     // SAFETY: immediate process exit; no Rust state relied on after it.
     unsafe { libc::_exit(code) }
 }
@@ -1757,7 +1765,7 @@ mod tests {
     fn signal_hint_sink_falls_back_to_the_bounded_writer() {
         let recorder = StalledRecorder::default();
         recorder.install();
-        let sink = signal_hint_sink(Arc::new(crate::plain_input::InputQueue::new(false)));
+        let sink = signal_hint_sink(Arc::new(crate::plain_input::InputQueue::new(false, None)));
         let started = Instant::now();
         sink("chela: Ctrl-C again to exit");
         let elapsed = started.elapsed();

@@ -822,18 +822,39 @@ fn a3_two_sigints_within_the_window_force_exit_130() {
             &json!({"command": format!("sleep 300; : {marker}")}),
         ),
     )]);
-    let mut session = PlainSession::start("a3", &url, false);
-    session.send_line("run it");
+    let (master, slave) = open_pty();
+    let initial = termios_of(&master);
+    let mut session =
+        PlainSession::launch(Sandbox::new("a3"), &url, false, Some(slave), true, true);
+    session.tty = Some((master, initial));
+    session.wait_ready();
+    session.type_bytes(b"run it\n");
     session.await_marker(&marker, &received, "the bash child never started");
 
-    send_signal(session.pid(), libc::SIGINT);
-    std::thread::sleep(Duration::from_millis(200)); // well inside the 2 s double-tap window
-    send_signal(session.pid(), libc::SIGINT);
+    let value = "Zq8".repeat(12);
+    let unsent = format!(
+        "typed ahead {}{value} {}",
+        ["gh", "p_"].concat(),
+        "word ".repeat(30)
+    );
+    session.type_bytes(format!("{unsent}\n").as_bytes());
+    assert!(session.stderr_contains("chela: queued", TURN_BOUND));
+
+    // Use in-band interrupts from the same read burst: an external SIGINT gap
+    // can give the REPL time to take the queued input before the second interrupt.
+    session.type_bytes(b"\x03\x03");
 
     let status = session
         .wait_exit(Duration::from_secs(5))
         .expect("chela did not exit after a double SIGINT");
     assert_eq!(status.code(), Some(130));
+    assert!(session.stderr_contains("not run (quit): typed ahead [REDACTED:", TURN_BOUND));
+    let stderr = session.stderr.lock().unwrap();
+    let line = stderr
+        .lines()
+        .find(|line| line.contains("not run (quit): typed ahead"))
+        .unwrap();
+    assert!(!line.contains(&value) && line.ends_with('…'));
     assert!(
         wait_marker_gone(&marker, Duration::from_secs(2)),
         "a tracked process group survived the forced exit"
@@ -3186,13 +3207,14 @@ fn e5_ctrl_c_first_cancels_second_within_the_window_exits_130() {
     // second one, inside the two-second window, still ends it.
     std::thread::sleep(Duration::from_millis(300));
     assert!(session.is_alive(), "the first Ctrl-C exited");
-    session.type_bytes(&[0x03]);
+    session.type_bytes(b"unfinished draft\x03");
     let status = session.wait_exit(Duration::from_secs(10));
     assert_eq!(
         status.and_then(|s| s.code()),
         Some(130),
         "the second Ctrl-C did not exit 130"
     );
+    assert!(session.stderr_contains("not sent: unfinished draft", TURN_BOUND));
 }
 
 /// The child of a PTY session holds only the fds the fixture intends: never

@@ -1,0 +1,6 @@
+# Refs chela#715 and chela#705: bounded unsent-input reporting and whole-text TUI redaction.
+# Measured production LOC: chela 33438 against 33392; chela-tui 10454 against 10383.
+# Reuses the existing stderr writer and redactors; no new crate or duplicate scrub rules.
+[budgets]
+chela = 46
+chela-tui = 71

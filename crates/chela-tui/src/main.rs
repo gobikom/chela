@@ -695,8 +695,9 @@ struct App {
     last_write: Option<Instant>,
     last_change: Option<Instant>,
     frame_cursor: Position,
-    cancelled_quit: bool, // quit by a second ctrl+c while a turn ran
-    nothing_left: bool,   // at the quit chela held no line it could still run
+    cancelled_quit: bool,        // quit by a second ctrl+c while a turn ran
+    quit_report: Option<String>, // double ctrl+c: also print these rows after restoring the tty
+    nothing_left: bool,          // at the quit chela held no line it could still run
     /// The connection used to answer approvals on this screen.
     wire: Option<wire::Wire>,
     /// Startup input waits until we know which session will read it.
@@ -841,6 +842,7 @@ fn start_app(mode: &Mode, work: ledger::Reads) -> App {
         last_change: None,
         frame_cursor: Position::ORIGIN,
         cancelled_quit: false,
+        quit_report: None,
         nothing_left: false,
         wire: None,
         startup_lines: None,
@@ -1153,6 +1155,13 @@ fn run(mode: Mode, answers: Option<bool>, grouped: bool) -> std::io::Result<()> 
         for line in error_exit_rows(&mut app, &rx) {
             let _ = writeln!(err, "{line}"); // E8 must not fail or panic
         }
+    } else if let Some(report) = app
+        .quit_report
+        .take()
+        .filter(|s| !s.is_empty() && !signals::ended_in_background())
+    {
+        use chela_policy::bounded_stderr::{bounded_stderr_line, FORCE_EXIT_STDERR_WAIT};
+        bounded_stderr_line(&report, FORCE_EXIT_STDERR_WAIT);
     }
     let mut died = None;
     if let Some((mut c, stdin, log)) = child {
@@ -1264,7 +1273,7 @@ fn batch_row(line: &str) {
     if signals::ended_in_background() {
         return;
     }
-    let line = scrub::scrub(&events::sanitize(line.to_string()));
+    let line = scrub::display(line);
     let _ = writeln!(std::io::stderr(), "{}", stderr_safe(&line));
 }
 
@@ -1290,7 +1299,7 @@ fn apply_msg(app: &mut App, msg: Msg, width: u16) {
             if app.wire.is_none()
                 && (text.starts_with("[proposals] ") || text.starts_with("[proactive] "))
             {
-                let line = scrub::scrub(&events::sanitize(line));
+                let line = scrub::display(&line);
                 if !line.trim().is_empty() {
                     app.push_row(queue::note(line));
                 }
@@ -1991,9 +2000,32 @@ fn exit_drain(app: &mut App, rx: &Receiver<Msg>, width: u16) {
     // A chela without input events does not say what it still holds.
     let known = app.live.input_events || !app.live.started;
     app.nothing_left = known && !app.queue.may_run_more();
-    let rows = app.queue.closed("quit", false);
-    app.pending.extend(rows);
+    let first = app.pending.len();
+    app.pending.extend(app.queue.closed("quit", false));
     close_startup_lines(app, "quit");
+    if let Some(report) = &mut app.quit_report {
+        *report = app.pending[first..]
+            .iter()
+            .filter_map(|row| row.get(1)) // omit the transcript-only closing mark
+            .map(|span| {
+                let line = &span.content;
+                let line = line.split_once(": ").map_or_else(
+                    || line.to_string(),
+                    |(label, text)| format!("{label}: {}", queue::preview(text)),
+                );
+                stderr_safe(&line)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !app.input.is_empty() {
+            use std::fmt::Write as _;
+            if !report.is_empty() {
+                report.push('\n');
+            }
+            let draft = queue::preview(&queue::shown(app.input.text()));
+            let _ = write!(report, "not sent: {}", stderr_safe(&draft));
+        }
+    }
     // A turn cancelled by ctrl+c twice ends the same way whether or not chela's answer came
     // first: no spinner, the idle footer, and a cancelled row in the transcript.
     if std::mem::take(&mut app.cancelled_quit) && app.live.busy {
@@ -2415,6 +2447,7 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io:
         } else {
             // The second ctrl+c of a running turn: the exit shows a settled turn (`exit_drain`).
             app.cancelled_quit = app.live.busy && !app.closed && stdin.is_some() && again && !card;
+            app.quit_report = again.then(String::new);
             quit(app);
         }
         return Ok(());
@@ -3052,7 +3085,7 @@ fn send_input(app: &mut App, stdin: Option<&mut dyn Write>, line: &str, typed: b
 
 fn close_startup_lines(app: &mut App, reason: &str) {
     for line in app.startup_lines.take().into_iter().flatten() {
-        let line = scrub::scrub(&events::sanitize(line));
+        let line = scrub::display(&line);
         app.pending
             .push(events::closing_row(format!("not run ({reason}): {line}")));
     }
@@ -3217,10 +3250,7 @@ fn steer(app: &mut App, stdin: Option<&mut dyn Write>) {
     if !app.live.input_events || app.wire.is_some() {
         legacy_row(
             app,
-            queue::note(format!(
-                "steer: {}",
-                queue::shorten(scrub::scrub(&events::sanitize(text)).trim().to_string())
-            )),
+            queue::note(format!("steer: {}", queue::preview(&scrub::display(&text)))),
             app.wire.is_some(),
         );
     }
@@ -4629,6 +4659,7 @@ mod approval_card_tests {
             last_change: None,
             frame_cursor: Position::ORIGIN,
             cancelled_quit: false,
+            quit_report: None,
             nothing_left: false,
             wire: None,
             startup_lines: None,

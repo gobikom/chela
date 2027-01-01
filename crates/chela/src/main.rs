@@ -10334,7 +10334,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     interactive_signals::set_force_exit_flush(text_renderer.as_ref().map(Arc::downgrade));
     // chela#1011 UX6: lines waiting; previews and the hint row need a tty on stdin and stderr.
     let tty_pair = steering_ack && std::io::stdin().is_terminal();
-    let input_queue = Arc::new(plain_input::InputQueue::new(tty_pair));
+    let input_queue = Arc::new(plain_input::InputQueue::new(
+        tty_pair,
+        Some(secret_redactor.clone()),
+    ));
     runtime.set_input_ending({
         let queue = Arc::clone(&input_queue);
         move || queue.input_ending()

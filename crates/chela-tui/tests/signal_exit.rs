@@ -45,6 +45,40 @@ struct Tui {
     reader: Option<JoinHandle<()>>,
 }
 
+#[test]
+fn double_interrupt_lists_queue_and_draft_on_stderr() {
+    let program = PathBuf::from(env!("CARGO_BIN_EXE_chela-tui"));
+    let mut tui = Tui::start_configured(
+        program,
+        "unsent",
+        false,
+        &["--no-answer-approvals"],
+        |cmd, dir| {
+            let fake = dir.join("chela");
+            exec_support::write_executable(
+                &fake,
+                concat!(
+                    "#!/bin/sh\n",
+                    "echo '{\"type\":\"process_start\",\"input_events\":true}'\n",
+                    "echo '{\"type\":\"turn_start\",\"turn\":1}'\n",
+                    "exec sleep 30\n",
+                ),
+            );
+            cmd.stderr(std::fs::File::create(dir.join("stderr")).unwrap());
+        },
+    );
+    until("busy footer", || tui.wrote("ctrl+c×2 quit"));
+    tui.send(b"queued line\r");
+    tui.send(b"\x03");
+    until("first interrupt", || tui.wrote("again within 2 s"));
+    tui.send(b"draft line\x03");
+    tui.exit();
+    tui.assert_line_mode();
+    let out = std::fs::read_to_string(tui.dir.join("stderr")).unwrap();
+    assert!(out.contains("not run (quit): queued line"));
+    assert!(out.contains("not sent: draft line"));
+}
+
 impl Tui {
     /// chela-tui over a fake chela that neither reads its input nor ends by itself.
     fn start(tag: &str, ignore_hup: bool) -> Self {

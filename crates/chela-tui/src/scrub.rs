@@ -1,17 +1,70 @@
-//! chela#1075 B21 (3b): a light, self-contained credential scrub for text the TUI renders.
+//! chela#1075 B21 (3b): credential scrubbing for text the TUI renders.
 //!
-//! The producer (`chela`) already scrubs everything it emits; this is the second layer, for a
-//! frame from an older or foreign producer. It has no `chela-transport` dependency (the TUI
-//! parses raw NDJSON), so it is hand-written over ASCII bytes. The shared corpus
-//! `ci/fixtures/scrub-corpus.tsv` is the contract: every `both` row is hidden here and every
-//! `stays` row is unchanged.
+//! The producer (`chela`) already scrubs what it emits. On Unix, display rows also use its
+//! shape spans on the whole text, before cleaning or shortening it. The light byte scan adds
+//! the TUI's existing masks, including on the cleaned view. Neither scan reads the other's
+//! replacements. The shared corpus `ci/fixtures/scrub-corpus.tsv` tests the light scan.
 //!
-//! Covered: auth header values (`Authorization`, `Proxy-Authorization`, `X-Api-Key`,
-//! `Private-Token`, with `:`, `=` or `=>`, quoted or JSON-escaped), `Bearer <run>`, and the
-//! GitHub, GitLab, OpenAI/Anthropic and Slack token prefixes.
-//! Intentionally omitted (the corpus `full` rows): PEM and PuTTY key blocks, JWTs, URL
-//! userinfo, AWS key ids and secrets, the `token` keyword, name/value array shapes, a glued
-//! `sk-` and known-value redaction. They need multi-line state or are false-positive prone.
+//! Covered by the light scan: auth header values (`Authorization`, `Proxy-Authorization`,
+//! `X-Api-Key`, `Private-Token`, with `:`, `=` or `=>`, quoted or JSON-escaped), `Bearer <run>`,
+//! and the GitHub, GitLab, OpenAI/Anthropic and Slack token prefixes.
+//! The producer spans add more shapes (the corpus `full` rows); only the producer can mask
+//! registered values by name, since the TUI has no access to its registered values.
+
+type Mask = (usize, usize, &'static str);
+
+#[cfg(unix)]
+fn display_shapes(text: &str, extra: Vec<Mask>) -> String {
+    use chela_context::redactor::SecretRedactor;
+    use chela_transport::scrub::{self as producer, Span};
+    use std::sync::LazyLock;
+
+    static SHAPES: LazyLock<SecretRedactor> =
+        LazyLock::new(|| SecretRedactor::new(&Default::default()));
+    producer::whole_text(|| {
+        SHAPES.withhold(text, &|text| {
+            let mut spans = SHAPES.display_json_sink_spans(text);
+            spans.extend(extra.iter().map(|&(start, end, label)| Span {
+                range: start..end,
+                label: label.into(),
+                known: false,
+            }));
+            producer::replace_spans(text, spans)
+        })
+    })
+}
+
+#[cfg(not(unix))]
+fn display_shapes(text: &str, extra: Vec<Mask>) -> String {
+    replace(text, extra).0
+}
+
+pub fn display_raw(text: &str) -> String {
+    display_shapes(text, light_spans(text).collect())
+}
+
+/// Keep the old masks on the cleaned view by mapping their ranges back to the source.
+pub fn display(text: &str) -> String {
+    let mut at = Vec::new();
+    let cleaned = crate::events::sanitize_with_origin(text, |i, c| {
+        at.extend(std::iter::repeat_n(i, c.len_utf8()))
+    });
+    let masks = light_spans(text).chain(light_spans(&cleaned).map(|(a, z, label)| {
+        let end = at[z - 1];
+        (
+            at[a],
+            end + text[end..].chars().next().unwrap().len_utf8(),
+            label,
+        )
+    }));
+    crate::events::sanitize(display_shapes(text, masks.collect()))
+}
+
+fn light_spans(text: &str) -> impl Iterator<Item = (usize, usize, &'static str)> {
+    spans_with(text, true)
+        .into_iter()
+        .chain(spans_with(text, false))
+}
 
 /// Header names whose value is a credential whole.
 const HEADERS: [&str; 4] = [
@@ -118,6 +171,7 @@ impl<F: Fn(u8) -> bool> Memo<F> {
 const FINAL_MARKERS: [&[u8]; 2] = [b"[REDACTED:square-token]", b"[REDACTED:docker-token]"];
 
 /// `text` with credential shapes replaced by `[REDACTED:<label>]`, and how many were.
+#[cfg(test)]
 pub fn scrub_counted(text: &str) -> (String, usize) {
     // The legacy spans and the new ones, both found on the original and merged once, so no
     // byte the legacy scrub hides can show (chela#66 round 2).
@@ -282,7 +336,8 @@ fn header_value(
 }
 
 /// Merge overlapping spans and replace each merged span once.
-fn replace(text: &str, mut spans: Vec<(usize, usize, &'static str)>) -> (String, usize) {
+#[cfg(any(test, not(unix)))]
+fn replace(text: &str, mut spans: Vec<Mask>) -> (String, usize) {
     spans.sort_by_key(|s| (s.0, std::cmp::Reverse(s.1)));
     let mut out = String::with_capacity(text.len());
     let (mut cursor, mut count, mut i) = (0, 0, 0);
@@ -305,6 +360,7 @@ fn replace(text: &str, mut spans: Vec<(usize, usize, &'static str)>) -> (String,
 }
 
 /// `text` with credential shapes replaced by `[REDACTED:<label>]`.
+#[cfg(test)]
 pub fn scrub(text: &str) -> String {
     scrub_counted(text).0
 }
@@ -355,6 +411,51 @@ mod tests {
             both >= 10 && full >= 3 && stays >= 5,
             "{both}/{full}/{stays}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rows_mask_whole_text_before_display() {
+        let left = "Ab3".repeat(2);
+        let right = "Zq8".repeat(9);
+        for gap in ["\t", "\n", "\r\n"] {
+            let text = format!("before {}{gap}{left}{right} after", ["gh", "p_"].concat());
+            let row = crate::queue::shown(&text);
+            assert!(!row.contains(&left) && !row.contains(&right));
+            assert!(row.contains("[REDACTED:") && row.ends_with(" after"));
+        }
+        let ordinary = "let a = 1;\nlet b = a + 2;\nname\tvalue\nfoo\tbar";
+        assert_eq!(crate::queue::shown(ordinary), ordinary.replace('\t', " "));
+    }
+
+    #[test]
+    fn display_does_not_unmask_old_matches() {
+        let mut state = 0xa5b7_8672_u32;
+        let separators = [" ", "\t", "\n", "\r\n", "\x1b", "•", "", "  "];
+        for i in 0..512 {
+            let secret = format!("Zq8{:08x}{}", i, "Ab4".repeat(8));
+            let prefix = ["Authorization: Bearer", "X-Api-Key:", "Bearer", "ghp_"][i % 4];
+            let mut gap = || {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                separators[state as usize % separators.len()]
+            };
+            let text = format!("before{}{prefix}{}{secret}{}after", gap(), gap(), gap());
+            let old = scrub(&crate::events::sanitize(text.clone()));
+            if !old.contains(&secret) {
+                assert!(
+                    !display(&text).contains(&secret),
+                    "legacy mask lost in case {i}"
+                );
+            }
+            if !scrub(&text).contains(&secret) {
+                assert!(
+                    !display_raw(&text).contains(&secret),
+                    "raw legacy mask lost in case {i}"
+                );
+            }
+        }
     }
 
     #[test]
