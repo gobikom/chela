@@ -1072,6 +1072,30 @@ pt_usage_reset; p13_append "| 2026-01-02 | $UF"
 pt_expect_fail "an unterminated legacy dated row" "no dated PATCHES entry: $UF"
 pt_reset
 
+# chela#545 w10-13: a dated row inside a code fence or an HTML comment is not a record.
+for hidden in fence comment; do
+  pt_usage_reset
+  [ "$hidden" = fence ] && { p13_append '```'; p13_append "| 2026-01-02 | $UF | hidden in fence | w |"; p13_append '```'; }
+  [ "$hidden" = comment ] && { p13_append '<!--'; p13_append "| 2026-01-02 | $UF | hidden in comment | w |"; p13_append '-->'; }
+  pt_expect_fail "a dated row hidden in a code $hidden" "no dated PATCHES entry: $UF"
+done
+
+# chela#545 w10-15: a file cell or token holding only a tab, or only a space, is not read as
+# empty; the row is refused instead of vanishing with no trace.
+for bad_cell in tab space; do
+  pt_reset
+  if [ "$bad_cell" = tab ]; then p13_append "| 2026-01-02 | "$'\t'" | c | w |"
+  else p13_append '| 2026-01-02 |   | c | w |'; fi
+  pt_expect_fail "a $bad_cell-only file cell" "file cell or token holding only spaces or tabs"
+done
+for bad_tok in tab space; do
+  pt_reset
+  if [ "$bad_tok" = tab ]; then p13_append "| 2026-01-02 | vendor/MANIFEST.md,"$'\t'" | c | w |"
+  else p13_append '| 2026-01-02 | vendor/MANIFEST.md,   | c | w |'; fi
+  pt_expect_fail "a $bad_tok-only file-cell token" "whitespace-only file-cell token"
+done
+pt_reset
+
 # 7m. #164: a dated record of the base may not disappear while its file stays. RB_TREE is a git repo
 #     whose base commit is the real log plus one fragment (two files) and one legacy row. Each case
 #     changes the tree in place (as a local run sees it) and is undone by rb_reset.
@@ -1199,7 +1223,8 @@ rb_git add -f -A; rb_git commit -q -m double-prefix; rb_git update-ref refs/remo
 rb_drop 'rb overlap'; printf '%s\n' "$RB_SINGLE" >> "$RB_TREE/PATCHES.md"
 rb_case "a double-prefix row rewritten to one prefix" "$RB_GONE, and this change does not remove its file: removed:removed:docs/rb-absent.txt"
 rb_git update-ref refs/remotes/origin/main "$RB_BASE"
-# The marker spelling cannot serve as both a crossed rewrite and the destination of a rename.
+# The marker spelling cannot serve as both a crossed rewrite and the destination of a rename:
+# two spellings of the same path cannot share one count.
 RB_OLD_PATH=docs/rb-old.txt
 seq 2000 2200 > "$RB_TREE/$RB_OLD_PATH"
 printf '%s\n' "$RB_PLAIN" "${RB_PLAIN/docs\/rb-absent.txt/$RB_OLD_PATH}" >> "$RB_TREE/PATCHES.md"
@@ -1243,6 +1268,45 @@ rb_case "a row that drops a renamed file while its copy is rewritten" "its file 
 rb_absent
 echo d > "$RB_TREE/docs/rb-d.txt"; sed_i 's/removed:docs\/rb-d/docs\/rb-d/' "$RB_TREE/PATCHES.md"
 rb_case "a removed: row that names its restored file" ok
+rb_git update-ref refs/remotes/origin/main "$RB_BASE"
+# chela#545 w10-13: a dated row inside a code fence or an HTML comment is not a record.
+for rb_wrap in fence comment; do
+  rb_git reset -q --hard "$RB_BASE"; rb_git update-ref refs/remotes/origin/main "$RB_BASE"
+  python3 - "$RB_TREE/PATCHES.md" "$RB_OLD" "$rb_wrap" <<'PY'
+import sys
+p, row, kind = sys.argv[1:4]
+t = open(p, encoding="utf-8").read()
+if t.count(row) != 1: sys.exit("w10-13 fixture row missing")
+o, c = ("```\n", "\n```") if kind == "fence" else ("<!--\n", "\n-->")
+open(p, "w", encoding="utf-8").write(t.replace(row, o + row + c))
+PY
+  rb_case "a dated row hidden in a code $rb_wrap is not a record" "$RB_GONE"
+done
+rb_git update-ref refs/remotes/origin/main "$RB_BASE"
+# chela#545 w10-16: a tab and a space in a row count as equal.
+rb_git reset -q --hard "$RB_BASE"
+printf '%s\n' "| 2026-01-02 | $RB_A | rb"$'\t'"space | rb why |" >> "$RB_TREE/PATCHES.md"
+rb_git add -f -A; rb_git commit -q -m tab-space; rb_git update-ref refs/remotes/origin/main HEAD
+python3 - "$RB_TREE/PATCHES.md" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p, encoding="utf-8").read()
+old = "| 2026-01-02 | docs/rb-a.txt | rb\tspace | rb why |"
+new = "| 2026-01-02 | docs/rb-a.txt | rb space | rb why |"
+if t.count(old) != 1: sys.exit("w10-16 fixture tab row missing")
+open(p, "w", encoding="utf-8").write(t.replace(old, new))
+PY
+rb_case "a tab and a space in a row count as equal" ok
+# chela#545 w10-16: a record count reading zero is not a kept record (the guard requires > 0).
+mk_tmp_dir RB_ZERO
+printf '#!/bin/sh\nif [ "$1" = -cxF ]; then echo 0; exit 0; fi\nexec "%s" "$@"\n' "$(command -v grep)" > "$RB_ZERO/grep"
+chmod +x "$RB_ZERO/grep"
+rb_git reset -q --hard "$RB_ABSENT"; rb_git update-ref refs/remotes/origin/main "$RB_ABSENT"
+rb_drop 'rb never'
+rb_git add -f -A
+rb_run PATH="$RB_ZERO:$PATH"
+rb_check "a zero record count is not a kept record" "its file was already gone"
+rb_reset
 rb_git update-ref refs/remotes/origin/main "$RB_BASE"
 # A comparison that cannot run is a failure.
 mk_tmp_dir RB_STUB; printf '#!/bin/sh\nexit 1\n' > "$RB_STUB/comm"; chmod +x "$RB_STUB/comm"

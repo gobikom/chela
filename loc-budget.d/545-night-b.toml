@@ -1,0 +1,6 @@
+# Refs chela#545: outcome.rs replaces the deprecated AtomicU64 fetch_update with a
+# compare-exchange loop (w10-28), same behaviour and orderings.
+# Measured production LOC against origin/main a3b6f408 (scripts/loc-count.py, tests excluded):
+# chela 32995 before, 33000 after.
+[budgets]
+chela = 5

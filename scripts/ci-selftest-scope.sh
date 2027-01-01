@@ -72,9 +72,10 @@ ci/test-ci-selftest-scope.sh'
 # it copies, reads or mutates by name (the self-test checks that every scripts/ ci/ tools/
 # vendor/ crates/ docs/ file a self-test or the gate script it tests names is covered).
 # Whole-tree copies are not listed: crates/ in ci/test-loc-gate.sh; scripts/ ci/ crates/
-# vendor/ in ci/test-vendor-audit.sh; scripts/ ci/ crates/ .github/ docs/ tools/ in
-# ci/test-claim-drift.sh. ci/test-gate-dependencies.sh runs every gate and self-test against
-# the real checkout, so its result can also depend on files outside GATE_PATH_RE. The gates'
+# vendor/ in ci/test-vendor-audit.sh; scripts/ ci/ crates/ .github/ tools/ in
+# ci/test-claim-drift.sh (its docs/ copy IS listed: the gate reads every docs/ page).
+# ci/test-gate-dependencies.sh runs every gate and self-test against the real checkout, so its
+# result can also depend on files outside GATE_PATH_RE. The gates'
 # real-tree checks run unwrapped on every PR (LOC gate, vendor verify, claim-drift gate and the
 # rest); a self-test regression that only such a change exposes shows first on the push-to-main
 # run.
@@ -87,7 +88,7 @@ triggers() {
     ci/test-gate-dependencies.sh)
       printf '%s' "$GATE_PATH_RE" ;;
     ci/test-claim-drift.sh)
-      printf '%s' '^scripts/claim-drift-gate\.sh$|^ci/test-claim-drift\.sh$|^scripts/vendor-blobs-digest\.sh$|^scripts/vendor-audit\.sh$|^ci/test-vendor-audit\.sh$|^tools/local-gates\.sh$|^(CLAUDE|PROJECT|README|PATCHES)\.md$|^NOTICE$|^Cargo\.toml$|^loc-budget\.toml$|^loc-budget\.d/|^patches\.d/|^vendor/MANIFEST\.md$|^docs/DESIGN\.md$|^crates/chela-providers/src/oauth\.rs$|^crates/chela-tools/src/bash\.rs$' ;;
+      printf '%s' '^scripts/claim-drift-gate\.sh$|^ci/test-claim-drift\.sh$|^scripts/vendor-blobs-digest\.sh$|^scripts/vendor-audit\.sh$|^ci/test-vendor-audit\.sh$|^tools/local-gates\.sh$|^(CLAUDE|PROJECT|README|PATCHES)\.md$|^NOTICE$|^Cargo\.toml$|^loc-budget\.toml$|^loc-budget\.d/|^patches\.d/|^vendor/MANIFEST\.md$|^docs/|^crates/chela-providers/src/oauth\.rs$|^crates/chela-tools/src/bash\.rs$' ;;
     ci/test-loc-gate.sh)
       printf '%s' '^scripts/loc-gate\.sh$|^scripts/loc-count\.py$|^ci/test-loc-gate\.sh$|^loc-budget\.toml$|^loc-budget\.d/|^crates/chela-policy/src/lib\.rs$|^crates/chela-rpc/src/lib\.rs$' ;;
     ci/test-vendor-audit.sh)
