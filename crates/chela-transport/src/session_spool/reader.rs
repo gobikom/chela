@@ -2256,6 +2256,26 @@ mod tests {
         assert!(f.demux.lock().queue.is_empty());
     }
 
+    /// chela#782: only a `command` frame may stop a monitor. A prompt needs no command
+    /// permission, so one that carries the same members is still just a prompt.
+    #[test]
+    fn a_prompt_that_names_bg_stop_stays_a_prompt() {
+        use crate::BgStopOutcome;
+        let mut f = fixture_with(false);
+        let query = Arc::new(StopQuery::new(BgStopOutcome::Stopping));
+        f.reader.context.background = Some(query.clone());
+        f.reader.handle(signed(serde_json::json!(
+            {"type": "prompt", "id": "p1", "epoch": 0, "n": 1, "text": "hello",
+             "name": "bg_stop", "args": "monitor:session:0000000a:1767225600000"}
+        )));
+        assert_eq!(
+            acks(&f),
+            vec![("p1".to_string(), AckStatus::Accepted, None)]
+        );
+        assert!(query.calls.lock().unwrap().is_empty());
+        assert!(f.demux.pop(false).is_some());
+    }
+
     /// chela#782: every malformed target is refused as `malformed` before the query is
     /// called, and nothing enters the queue.
     #[test]
@@ -2264,7 +2284,8 @@ mod tests {
         let mut f = fixture();
         let query = Arc::new(StopQuery::new(BgStopOutcome::Stopping));
         f.reader.context.background = Some(query.clone());
-        let long = format!("monitor:session:0000000a:{}", "1".repeat(60));
+        // Zero-padded, so only the length limit can refuse it: the number itself parses.
+        let long = format!("monitor:session:0000000a:{:0>60}", 1);
         let cases = [
             "".to_string(),
             "   ".to_string(),

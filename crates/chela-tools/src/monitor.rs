@@ -4312,6 +4312,26 @@ mod tests_user_stop {
         wait_pgrep_empty(&pattern);
     }
 
+    /// A program that ends by itself after the user's mark, before the reaper acts on it,
+    /// is a natural end: neither stopped by the user nor timed out.
+    #[test]
+    fn a_natural_end_after_the_users_mark_is_not_a_user_stop() {
+        let mut sup = MonitorSupervisor::new();
+        let id = sup
+            .start(&start_input("sleep 1; echo bye", 60), None)
+            .expect("start");
+        // The mark alone, so the reaper sees the exit and never a deadline.
+        {
+            let mut inner = sup.shared.inner.lock().unwrap_or_else(poisoned);
+            inner.active.get_mut(&id).expect("running").stop_requested = true;
+        }
+        wait_finished(&sup, &id);
+        let stored = stored_result(&sup, &id);
+        assert!(!stored.stopped_by_user);
+        assert!(!stored.timed_out);
+        assert!(!render_finished(&stored).contains("stopped_by_user"));
+    }
+
     /// A monitor past its time limit ends as a time-out, also when the user's stop comes
     /// before the reaper.
     #[test]
