@@ -3,7 +3,8 @@
 //! The producer (`chela`) already scrubs what it emits. On Unix, display rows also use its
 //! shape spans on the whole text, before cleaning or shortening it. The light byte scan adds
 //! the TUI's existing masks, including on the cleaned view. Neither scan reads the other's
-//! replacements. The shared corpus `ci/fixtures/scrub-corpus.tsv` tests the light scan.
+//! replacements; the producer's final mask runs after both. The shared corpus
+//! `ci/fixtures/scrub-corpus.tsv` tests the light scan.
 //!
 //! Covered by the light scan: auth header values (`Authorization`, `Proxy-Authorization`,
 //! `X-Api-Key`, `Private-Token`, with `:`, `=` or `=>`, quoted or JSON-escaped), `Bearer <run>`,
@@ -21,7 +22,7 @@ fn display_shapes(text: &str, extra: Vec<Mask>) -> String {
 
     static SHAPES: LazyLock<SecretRedactor> =
         LazyLock::new(|| SecretRedactor::new(&Default::default()));
-    producer::whole_text(|| {
+    let masked = producer::whole_text(|| {
         SHAPES.withhold(text, &|text| {
             let mut spans = SHAPES.display_json_sink_spans(text);
             spans.extend(extra.iter().map(|&(start, end, label)| Span {
@@ -31,7 +32,11 @@ fn display_shapes(text: &str, extra: Vec<Mask>) -> String {
             }));
             producer::replace_spans(text, spans)
         })
-    })
+    });
+    match producer::final_mask(&masked) {
+        std::borrow::Cow::Owned(final_text) => final_text,
+        std::borrow::Cow::Borrowed(_) => masked,
+    }
 }
 
 #[cfg(not(unix))]
@@ -424,7 +429,17 @@ mod tests {
             assert!(!row.contains(&left) && !row.contains(&right));
             assert!(row.contains("[REDACTED:") && row.ends_with(" after"));
         }
-        let ordinary = "let a = 1;\nlet b = a + 2;\nname\tvalue\nfoo\tbar";
+        for (prefix, size, label) in [
+            ("sq0atp-", 22, "square-token"),
+            ("sq0csp-", 43, "square-token"),
+            ("dckr_pat_", 27, "docker-token"),
+        ] {
+            let text = format!("before {prefix}{} after", &"Ab3".repeat(15)[..size]);
+            let masked = format!("before [REDACTED:{label}] after");
+            assert_eq!(crate::queue::shown(&text), masked);
+            assert_eq!(crate::queue::shown(&masked), masked);
+        }
+        let ordinary = "let a = 1;\nlet b = a + 2;\nname\tvalue\nfoo\tbar\nภาษาไทย";
         assert_eq!(crate::queue::shown(ordinary), ordinary.replace('\t', " "));
     }
 

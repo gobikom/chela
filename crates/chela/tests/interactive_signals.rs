@@ -349,7 +349,7 @@ impl PlainSession {
         // chela#836: the s* tests match queued lines by their `task_start`
         // prompt text, which is only emitted when prompt logging is on.
         .env("CHELA_LOG_PROMPTS", "1")
-        .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+        .env("ANTHROPIC_API_KEY", "fixture-provider-key-for-tests")
         .env("ANTHROPIC_BASE_URL", url)
         .stdin(if framed {
             Stdio::piped()
@@ -2835,6 +2835,7 @@ fn s15_exit_while_a_turn_runs_reports_queued_lines_and_runs_none() {
     wait_for_requests(&received, 1, Duration::from_secs(15));
     session.send_line("a");
     session.send_line("b");
+    session.send_line("c fixture-provider-key-for-tests");
     assert!(
         session.stderr_contains("chela: queued (1): a", TURN_BOUND),
         "no queued ack for a: {}",
@@ -2866,6 +2867,14 @@ fn s15_exit_while_a_turn_runs_reports_queued_lines_and_runs_none() {
     assert!(
         session.stderr_contains("chela: not run (exit): b", TURN_BOUND),
         "b was not reported: {}",
+        session.stderr.lock().expect("stderr")
+    );
+    assert!(
+        session.stderr_contains(
+            "chela: not run (exit): c [REDACTED:ANTHROPIC_API_KEY]",
+            TURN_BOUND
+        ),
+        "the registered value was not masked in the exit row: {}",
         session.stderr.lock().expect("stderr")
     );
     assert_eq!(

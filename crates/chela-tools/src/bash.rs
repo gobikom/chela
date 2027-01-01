@@ -5184,8 +5184,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn finished_bash_background_group_is_retired() {
+        struct StopSleeper(i32);
+        impl Drop for StopSleeper {
+            fn drop(&mut self) {
+                // SAFETY: this positive pid came from `$!` of our sleep fixture.
+                unsafe { libc::kill(self.0, libc::SIGKILL) };
+            }
+        }
+
         let mut command = tokio::process::Command::new("/bin/bash");
-        command.args(["-c", "sleep 30 </dev/null >/dev/null 2>&1 & echo $! $$"]);
+        command.env_clear().args([
+            "-c",
+            "/bin/sleep 30 </dev/null >/dev/null 2>&1 & echo $! $$",
+        ]);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -5195,13 +5206,12 @@ mod tests {
             .unwrap()
             .split_whitespace()
             .map(|pid| pid.parse::<i32>().unwrap());
-        let (pid, pgid) = (pids.next().unwrap(), pids.next().unwrap());
-        assert!(pid > 0 && pgid > 0);
-        // SAFETY: query and stop only the live fixture process, not a process group.
-        let group = unsafe { libc::getpgid(pid) };
-        let stopped = unsafe { libc::kill(pid, libc::SIGKILL) };
-        assert_eq!(group, pgid);
-        assert_eq!(stopped, 0);
+        let pid = pids.next().filter(|&pid| pid > 0).expect("sleep pid");
+        let _stop_sleeper = StopSleeper(pid);
+        let pgid = pids.next().filter(|&pgid| pgid > 0).expect("bash pid");
+        // SAFETY: query the fixture process by its positive pid.
+        assert_eq!(unsafe { libc::getpgid(pid) }, pgid);
+        assert!(run.stderr.is_empty(), "unexpected shell startup output");
         assert!(!chela_policy::process_registry::is_tracked_for_tests(pgid));
     }
 

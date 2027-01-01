@@ -242,7 +242,7 @@ fn steer_text(trimmed: &str) -> Option<String> {
 /// line, other control bytes (ESC included — a pasted payload must not be
 /// able to drive the terminal through chela's own ack line) dropped, `…`
 /// only when the text was actually cut.
-pub(crate) fn ack_preview(text: &str) -> String {
+fn ack_preview(text: &str) -> String {
     const PREVIEW_CHARS: usize = 80;
     let trimmed = text.trim();
     let mut flat = String::with_capacity(trimmed.len());
@@ -304,8 +304,21 @@ impl InputQueue {
 
     /// Snapshot only already-masked, bounded previews; never wait on the reader.
     pub(crate) fn forced_exit_report(&self, draft: &str) -> String {
-        let draft = (!draft.is_empty()).then(|| format!("not sent: {}", self.preview(draft)));
-        let mut rows: Vec<String> = draft.into_iter().collect();
+        // Whitespace and paste framing alone are not a draft. Keep the original
+        // input for masking when there is a body.
+        let body = draft
+            .trim_start()
+            .trim_start_matches(PASTE_START)
+            .trim_end_matches(PASTE_END);
+        let draft = self.preview(if body.trim_start().is_empty() {
+            ""
+        } else {
+            draft
+        });
+        let mut rows = Vec::new();
+        if !draft.is_empty() {
+            rows.push(format!("not sent: {draft}"));
+        }
         if let Ok(previews) = self.previews.try_lock() {
             rows.extend(previews.iter().take(10).map(|text| {
                 let text = if text.is_empty() { "(blank)" } else { text };
@@ -322,11 +335,22 @@ impl InputQueue {
         rows.join("\n")
     }
 
-    fn preview(&self, text: &str) -> String {
+    pub(crate) fn preview(&self, text: &str) -> String {
+        // Keep leading space when it could be part of a registered value.
+        let head = if self.redactor.as_ref().is_some_and(|r| !r.is_empty()) {
+            text
+        } else {
+            text.trim_start()
+        };
+        // Even the first 80 chars can contain URL user info whose `@` falls past
+        // 4 KiB, or the start of a cut registered value. Hide the whole row.
+        if head.len() > 4096 {
+            return format!("(input too long to preview: {} bytes)…", text.len());
+        }
         self.redactor.as_ref().map_or_else(
-            || ack_preview(text),
+            || ack_preview(head),
             |redactor| {
-                let masked = redactor.one_line_safe(text);
+                let masked = redactor.one_line_safe(head);
                 ack_preview(&chela_transport::scrub::final_mask(&masked))
             },
         )
@@ -2154,6 +2178,94 @@ mod tests {
     }
 
     // --- ack preview ----------------------------------------------------------
+
+    #[test]
+    fn forced_exit_report_skips_empty_drafts() {
+        let queue = InputQueue::new(
+            true,
+            Some(chela_context::redactor::SecretRedactor::new(
+                &Default::default(),
+            )),
+        );
+        for draft in [" \t\n", PASTE_START, PASTE_END, "\x1b[200~ \t\x1b[201~"] {
+            assert!(queue.forced_exit_report(draft).is_empty(), "{draft:?}");
+        }
+    }
+
+    #[test]
+    fn preview_withholds_large_rows() {
+        let queue = InputQueue::new(
+            true,
+            Some(chela_context::redactor::SecretRedactor::new(
+                &Default::default(),
+            )),
+        );
+        // The cap is in bytes after leading whitespace, not chars or total input size.
+        let head = format!("a{}", "ก".repeat(1365));
+        assert_eq!(head.len(), 4096);
+        assert_eq!(
+            queue.preview(&format!("  {head}")),
+            format!("a{}…", "ก".repeat(79))
+        );
+        for text in [format!("{head}ก"), "x".repeat(3 * 1024 * 1024)] {
+            assert_eq!(
+                queue.preview(&text),
+                format!("(input too long to preview: {} bytes)…", text.len())
+            );
+        }
+    }
+
+    #[test]
+    fn preview_withholds_credentials_crossing_the_cap() {
+        use chela_context::redactor::SecretRedactor;
+
+        let value = "inventedValue".repeat(350);
+        let known = SecretRedactor::new(
+            &[
+                ("TEST_VALUE".to_string(), value.clone()),
+                (
+                    "TEST_PADDED".to_string(),
+                    "  padded fixture value".to_string(),
+                ),
+            ]
+            .into(),
+        );
+        let shapes = InputQueue::new(true, Some(SecretRedactor::new(&Default::default())));
+        let cases = [
+            format!(
+                "{}\n{value}\n-----END {}",
+                ["-----BE", "GIN PRIVATE KEY-----"].concat(),
+                "PRIVATE KEY-----"
+            ),
+            format!("https://fixture:{value}@example.invalid"),
+            format!("password=\"{value}\""),
+            format!("password: |\n  {value}\n  more"),
+        ];
+        assert!(
+            shapes.preview(&cases[1][..4096]).contains("inventedValue"),
+            "URL user info needs its closing @"
+        );
+        for text in cases {
+            assert_eq!(
+                shapes.preview(&text),
+                format!("(input too long to preview: {} bytes)…", text.len())
+            );
+        }
+        let queue = InputQueue::new(true, Some(known));
+        assert_eq!(
+            queue.preview("  padded fixture value"),
+            "[REDACTED:TEST_PADDED]"
+        );
+        let text = format!("typed ahead {value}");
+        assert!(
+            queue.preview(&text[..4096]).contains("inventedValue"),
+            "exact matching needs the entire registered value"
+        );
+        assert_eq!(
+            queue.preview(&text),
+            format!("(input too long to preview: {} bytes)…", text.len())
+        );
+    }
 
     #[test]
     fn forced_exit_report_does_not_wait_for_previews() {
