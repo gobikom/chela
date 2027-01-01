@@ -926,6 +926,8 @@ fn platform_usage(data: &str, value: &Value) -> Option<TokenUsage> {
     struct Usage {
         input_tokens: u32,
         output_tokens: u32,
+        #[serde(rename = "total_tokens", default)]
+        _total_tokens: u32,
         input_tokens_details: Option<Details>,
     }
     #[derive(serde::Deserialize, Default)]

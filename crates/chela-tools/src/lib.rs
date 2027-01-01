@@ -7142,7 +7142,7 @@ mod unfinished_warning_tests {
             "\"input_tokens_details\":[99,0]}}}\n\n",
         );
         // A JSON value keeps the last of two equal keys; the text shows both.
-        let twice = |usage: &str| -> &'static str {
+        let completed = |usage: &str| -> &'static str {
             Box::leak(
                 format!(
                     "event: response.completed\ndata: {{\"response\":{{\"model\":\"gpt-6.1-terra\",{usage}}}}}\n\n"
@@ -7151,9 +7151,14 @@ mod unfinished_warning_tests {
             )
         };
         let count_twice =
-            twice(r#""usage":{"input_tokens":100,"output_tokens":100,"output_tokens":1}"#);
-        let usage_twice = twice(
+            completed(r#""usage":{"input_tokens":100,"output_tokens":100,"output_tokens":1}"#);
+        let usage_twice = completed(
             r#""usage":{"input_tokens":100,"output_tokens":100},"usage":{"input_tokens":1,"output_tokens":1}"#,
+        );
+        let total_a_text =
+            completed(r#""usage":{"input_tokens":1,"output_tokens":1,"total_tokens":"280001"}"#);
+        let total_twice = completed(
+            r#""usage":{"input_tokens":1,"output_tokens":1,"total_tokens":280001,"total_tokens":2}"#,
         );
         let two_ends: &str = Box::leak(format!("{NO_INPUT}{OPENAI_COMPLETED}").into_boxed_str());
         for sse in [
@@ -7164,6 +7169,8 @@ mod unfinished_warning_tests {
             DETAILS_AN_ARRAY,
             count_twice,
             usage_twice,
+            total_a_text,
+            total_twice,
             two_ends,
         ] {
             let (settled, held) = used(sse);
