@@ -487,12 +487,12 @@ CC16=$(awk -v sq="'" '
   function flush() {
     if (in_list && has_prov) {
       saw_prov = 1
-      if (!has_refuse) bad = bad (bad == "" ? "" : " ") FILENAME ":" listline
+      if (!has_refuse) bad = bad (bad == "" ? "" : " ") file ":" listline
     }
     in_list = 0; has_prov = 0; has_refuse = 0
   }
-  FNR == 1 { flush() }
-  /^[[:space:]]*paths:[[:space:]]*$/ { flush(); in_list = 1; listline = FNR; next }
+  FNR == 1 { flush(); file = FILENAME }
+  /^[[:space:]]*paths:[[:space:]]*(#.*)?$/ { flush(); in_list = 1; listline = FNR; next }
   in_list && /^[[:space:]]*-[[:space:]]+/ {
     line = $0; sub(/^[[:space:]]*-[[:space:]]+/, "", line); sub(/[[:space:]]+$/, "", line)
     q = substr(line, 1, 1)

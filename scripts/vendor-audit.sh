@@ -616,8 +616,9 @@ ok "verdicts: $verdict_count support modules each carry a verdict on their own l
 
 # A dated row inside a code fence or an HTML comment is not a record (chela#545 w10-13):
 # only a row in the table counts. Reads PATCHES.md text on stdin and prints its dated rows
-# that sit outside both. As in Markdown, a comment block starts only at the start of a line and a
-# backtick fence has no backtick after its opening run, so text that mentions either hides no row.
+# that sit outside both. A comment is read only when it opens at the start of a line;
+# patches_md_open_comments refuses every other unclosed one. A backtick fence has no backtick
+# after its opening run, so an inline code span hides no row.
 patches_md_rows() {
   local l fence="" fence_len=0 in_comment=0 f c
   local COMMENT_OPEN='^ {0,3}<!--' FENCE_OPEN='^ {0,3}(`{3,}[^`]*$|~{3,})' FENCE_CLOSE='^ {0,3}([`~]{3,})[[:space:]]*$'
@@ -640,6 +641,18 @@ patches_md_rows() {
     [[ "$l" =~ ^\|\ 20[0-9]{2}-[0-9]{2}-[0-9]{2}\ \|\  ]] && printf '%s\n' "$l"
   done
 }
+# Markdown also lets a comment open in the middle of a line and run on, and whether it does depends
+# on code spans. That is not parsed here: such a line is refused. Prints the line numbers.
+patches_md_open_comments() {
+  LC_ALL=C awk '{
+    rest = $0; n = 0
+    while ((i = index(rest, "<!--")) > 0) { n++; rest = substr(rest, i + 4) }
+    if (n > 0 && index(rest, "-->") == 0 && !(n == 1 && $0 ~ /^ ? ? ?<!--/)) print NR
+  }'
+}
+while IFS= read -r p_ln; do
+  [ -z "$p_ln" ] || fail "PATCHES.md line $p_ln: an HTML comment opens inside the line and does not close there; write it at the start of a line"
+done < <(patches_md_open_comments <<<"$PATCHES_LOG")
 # chela#545 w10-15: a file cell or a token holding only spaces or tabs is not read as empty
 # (the row could be deleted unnoticed); it is refused, and so is an empty token (fail closed).
 validate_dated_row() { # $1 = dated row, $2 = log name for the message
@@ -648,7 +661,7 @@ validate_dated_row() { # $1 = dated row, $2 = log name for the message
   cell=${1:15}
   [[ "$cell" == *' | '* ]] || return 0
   cell=${cell%% | *}
-  if [ -z "$cell" ]; then
+  if [ -z "$cell" ] || [[ "$cell" == '|'* ]]; then
     fail "$2 dated row has an empty file cell: ${1:0:120}"; return 0
   fi
   ws=${cell// /}; ws=${ws//$'\t'/}
