@@ -963,6 +963,7 @@ NON_LITERAL_OK = {
     # main's rec is run_one's record, or the written line read back
     ("main", "rec", "=", "run_one(task, harness, Path(a.fixture_root), ctx)"),
     ("main", "rec", "=", "json.loads(line)"),
+    ("main", "rec", "call", "run_cost"),  # reads cost fields without changing the record
     ("main", "rec", "call", "serialize_record"),  # reads rec, returns a new line
     # serialize_record copies the keys of the record it was given; _redact_body rewrites values
     ("serialize_record", "body", "subscript", "k"),

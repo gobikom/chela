@@ -45,6 +45,8 @@ chela's builtin OpenAI pricing. `codex-openai` uses the `codex-sol` sandbox flag
 with an empty, writable `CODEX_HOME` in the sandbox's tmpfs. No login file or operator `~/.codex`
 is mounted. Codex 0.180.0's local-exec auth diagnostic names `CODEX_API_KEY`; only its child
 receives the renamed copy of the same `OPENAI_API_KEY`. The driver redacts both names' values.
+Another process running as your user on the host can read the key from the harness's environment.
+Run these arms only on a machine or VM you use alone.
 Run this pair separately from the OAuth and fair arms. The reporter selects the API-key pair
 for an API-key-only file, labels the delta a harness gap and marks Codex cost as an estimate.
 
@@ -155,8 +157,9 @@ is escaped, so Markdown in it (pipes, links, code, emphasis, HTML) renders liter
 **Cost cap.** `--max-cost-usd X` is required for either OpenAI API-key arm and optional for
 other arms. It and `--run-reserve-usd` (default $0.60) must be finite and positive. The next
 run starts only if the charged total plus the reserve fits. Measured chela cost includes helpers.
-Missing or incomplete usage, a timeout or a crash charges the reserve (`cost_reserve_charged_usd`);
-two consecutive unknown costs stop the campaign. Load skips are not runs and cost nothing.
+Missing or incomplete usage, a timeout or a crash charges the larger of the reserve and the cost
+reported so far (`cost_reserve_charged_usd`); two consecutive unknown costs stop the campaign.
+Load skips and runs that never start the harness cost nothing and do not affect that streak.
 A known run above the reserve raises it to that run's cost. The trailer includes `spent_usd`
 and, if cut short by the budget, `stopped: "cost_cap"` or `"unknown_cost"` and exit 5.
 

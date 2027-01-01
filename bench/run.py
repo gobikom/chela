@@ -699,7 +699,7 @@ def sandbox_available():
     return shutil.which("bwrap") is not None
 
 NO_SANDBOX = False
-METRIC_EVENTS = {"result", "system", "process_start", "process_end", "subagent_end", "error"}
+METRIC_EVENTS = {"result", "system", "process_start", "process_end", "subagent_start", "subagent_end", "error"}
 
 class EnvMissing(Exception):
     pass
@@ -816,10 +816,18 @@ def extract_metrics(kind, events, secrets=None):
     """Copy tokens/cost from the harness's own final event. A missing source event or
     field leaves the field ABSENT and sets metrics_missing — never a 0 stand-in."""
     last = {}
-    sub_costs, sub_missing = [], 0
+    sub_costs, sub_missing, pending = [], 0, set()
     for ev in events:
         t = ev.get("type")
-        if t == "subagent_end":
+        call_id = ev.get("call_id")
+        if t == "subagent_start":
+            if isinstance(call_id, str) and call_id:
+                pending.add(call_id)
+            else:
+                sub_missing += 1
+        elif t == "subagent_end":
+            if isinstance(call_id, str):
+                pending.discard(call_id)
             c = _num(ev.get("cost_usd"))
             if c is None:
                 sub_missing += 1
@@ -856,6 +864,7 @@ def extract_metrics(kind, events, secrets=None):
                 m["subagent_cost_usd"] = total
             else:  # each value was in range, their sum is not: malformed, never written (#1029)
                 sub_missing += len(sub_costs)  # every dropped event, not one (#1061)
+        sub_missing += len(pending)
         if sub_missing:
             m["subagent_cost_missing"] = sub_missing
     # Empty config is part of the fair-arms invariant. MCP servers are the config signal;
@@ -928,30 +937,36 @@ def codex_cost_estimate(usage):
     if not usage or any(_int(usage.get(k)) is None for k in CODEX_USAGE_KEYS):
         return None
     total, cached, output = (usage[k] for k in CODEX_USAGE_KEYS)
-    if cached > total:
+    if total == 0 or cached > total:
         return None
     # Cached reads are included in total input; conservatively price all other input as writes.
     inp = ((total - cached) * max(TERRA_INPUT_RATE, TERRA_CACHE_WRITE_RATE)
            + cached * TERRA_CACHE_READ_RATE)
-    out = output * TERRA_OUTPUT_RATE
+    output_cost = output * TERRA_OUTPUT_RATE
     if total > TERRA_LONG_PROMPT_TOKENS:  # no per-call sizes: price the entire run at the upper tier
         inp *= TERRA_LONG_INPUT_MULT
-        out *= TERRA_LONG_OUTPUT_MULT
-    return (inp + out) / 1_000_000
+        output_cost *= TERRA_LONG_OUTPUT_MULT
+    return (inp + output_cost) / 1_000_000
 
 
 def run_cost(rec):
-    """Measured or estimated spend; None means the reserve must stand in for it."""
-    if (rec.get("harness_exit_code", 0) != 0 or rec.get("harness_reported_exit_code", 0) != 0
-            or rec.get("stream_data_complete") is False or any(rec.get(k) for k in (
-                "timed_out", "harness_error", "metrics_missing", "metrics_partial", "stream_parse_errors",
-                "stream_drain_error", "usage_missing_calls", "unpriced_calls", "subagent_cost_missing"))):
-        return None
+    """Return the usable cost (even if partial) and whether it is complete."""
     if rec["harness"] == "codex-openai":
-        return _num(rec.get("cost_estimated_usd"))
-    cost = _num(rec.get("cost_usd"))
-    sub = _num(rec.get("subagent_cost_usd", 0))
-    return Decimal(str(cost)) + Decimal(str(sub)) if cost is not None and sub is not None else None
+        estimate = _num(rec.get("cost_estimated_usd"))
+        cost = estimate if estimate is not None else codex_cost_estimate(rec.get("codex_usage"))
+        complete = estimate is not None
+    else:
+        parent = _num(rec.get("cost_usd"))
+        helpers = _num(rec.get("subagent_cost_usd", 0))
+        cost = Decimal(str(parent or 0)) + Decimal(str(helpers or 0))
+        complete = parent is not None and helpers is not None
+    complete = (complete and rec.get("harness_exit_code", 0) == 0
+                and rec.get("harness_reported_exit_code", 0) == 0
+                and rec.get("stream_data_complete") is not False and not any(rec.get(k) for k in (
+                    "error", "timed_out", "harness_error", "metrics_missing", "metrics_partial",
+                    "stream_parse_errors", "stream_drain_error", "usage_missing_calls", "unpriced_calls",
+                    "subagent_cost_missing")))
+    return cost, complete
 
 
 def cost_unpriced_expected(m):
@@ -1381,6 +1396,7 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
         return rec
     workdir = Path(tempfile.mkdtemp(prefix=f"chela-bench-{task['id']}-"))
     staged = None  # (stage dir, real auth file, its token paths) of a paired arm
+    proc, group_reaped = None, False
     try:
         if harness in PAIRED_ARMS:
             staged = stage_auth(harness)
@@ -1459,6 +1475,7 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
         proc.wait()
         rec["harness_exit_code"] = proc.returncode  # negative = killed by that signal
         killpg_err, reaped = reap_group(proc.pid)  # a detached child must not outlive the run (#1127)
+        group_reaped = True
         if killpg_err:
             rec["killpg_error"] = killpg_err  # weakens: a child may still be writing
         if reaped:
@@ -1780,6 +1797,10 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
         e.bench_partial_rec = dict(rec)
         raise
     finally:
+        if proc is not None and not group_reaped:
+            _kill_group(proc.pid)
+            proc.wait()
+            reap_group(proc.pid)
         _rmtree_unlocked(workdir)  # disposable, always cleaned
         if staged:  # the stage never outlives the run; the real login is rewritten only if valid
             rec["auth_writeback"] = finish_auth(harness, *staged, secrets=ctx.get("secrets"))
@@ -2030,28 +2051,27 @@ def main():
     # env_pass values are redacted from every record, console line and exit message: a hostile
     # run could write one into a watched file (edit_diff), the stream or an exception message.
     # So they are known before anything is printed (#776).
+    unknown = [h for h in harnesses if h not in HARNESSES]
+    if not harnesses or unknown or len(set(harnesses)) != len(harnesses):
+        _die(f"--harness: unknown or repeated arm in {scrub(a.harness)!r}")
     selected = set(harnesses)
     SECRETS = {n: every[n] for h in harnesses for n in ARM_META.get(h, {}).get("env_pass", []) if n in every}
     if OPENAI_KEY in SECRETS and "codex-openai" in selected:
         SECRETS[CODEX_KEY] = SECRETS[OPENAI_KEY]  # the child copy, never the operator's override
-    active_secrets = dict(SECRETS)
     if CODEX_KEY in every and selected & OPENAI_ARMS and every[CODEX_KEY] != SECRETS.get(CODEX_KEY):
         SECRETS["host:" + CODEX_KEY] = every[CODEX_KEY]
     # A short value cannot be redacted without false hits, and one that is also text of this
     # driver (a key like "attempted") cannot be told apart from its own output: both are refused
     # (fail closed), naming the var only. An unset one is env_missing per run.
-    short = sorted(n for n, v in active_secrets.items() if len(v) < SECRET_MIN)
+    short = sorted(n for n, v in SECRETS.items() if len(v) < SECRET_MIN)
     if short:
         _die(f"refused: env_pass {', '.join(short)} is under {SECRET_MIN} characters, too short "
              "to redact reliably")
     own = Path(__file__).read_text(errors="replace")
-    clash = sorted(n for n, v in active_secrets.items() if v in own)
+    clash = sorted(n for n, v in SECRETS.items() if v in own)
     if clash:
         _die(f"refused: env_pass {', '.join(clash)} is text that run.py itself writes, so it "
              "could not be redacted from the records")
-    unknown = [h for h in harnesses if h not in HARNESSES]
-    if not harnesses or unknown or len(set(harnesses)) != len(harnesses):
-        _die(f"--harness: unknown or repeated arm in {a.harness!r}")
     if selected & OPENAI_ARMS:
         if selected & (PAIRED_ARMS | FAIR_ARMS):
             _die("run the OpenAI API-key arms separately from the OAuth pair and fair arms")
@@ -2156,14 +2176,15 @@ def main():
                                "error": f"infra_error:{type(e).__name__}: {e}",
                                "traceback": tb, "load1_at_start": ctx["load1"],
                                "passed": False}
-                if budget is not None and ok:
-                    cost = run_cost(rec)
-                    if cost is None:
-                        spent += reserve
-                        rec["cost_reserve_charged_usd"] = float(reserve)
+                if budget is not None and (rec.get("harness_started") is True or "harness_exit_code" in rec):
+                    cost, complete_cost = run_cost(rec)
+                    cost = Decimal(str(cost or 0))
+                    if not complete_cost:
+                        charge = max(reserve, cost)
+                        spent += charge
+                        rec["cost_reserve_charged_usd"] = float(charge)
                         unknown_streak += 1
                     else:
-                        cost = Decimal(str(cost))
                         spent += cost
                         reserve = max(reserve, cost)
                         unknown_streak = 0
@@ -2205,14 +2226,17 @@ def main():
                     stopped = "unknown_cost"
                     break
         finally:  # an interrupted campaign is told apart from a complete one by this line
+            exc = sys.exc_info()[1]
             trailer = {"campaign_end": True, "planned": len(plan), **counts,
                        "complete": counts["attempted"] == len(plan)}
             if budget is not None:
+                if at and getattr(exc, "bench_partial_rec", {}).get("harness_started") is True:
+                    spent += reserve  # run_one raised before the run could be charged
                 trailer["spent_usd"] = float(spent)
                 if stopped:
                     trailer["stopped"] = stopped
-            if at and sys.exc_info()[0] and not trailer["complete"]:  # which run aborted it; the class only
-                trailer.update(aborted_at=at, error=sys.exc_info()[0].__name__)
+            if at and exc is not None and not trailer["complete"]:  # which run aborted it; the class only
+                trailer.update(aborted_at=at, error=type(exc).__name__)
             out.write(serialize_record(trailer, SECRETS) + "\n")
     _say(f"runs: planned {len(plan)}, attempted {counts['attempted']}, counted {counts['counted']}, "
           f"skipped {counts['skipped']}, errored {counts['errored']}")
@@ -2220,6 +2244,11 @@ def main():
         _say(f"run: campaign incomplete: {stopped}, charged ${spent} after {counts['attempted']} run(s)",
              file=sys.stderr)
         sys.exit(EXIT_CAMPAIGN_INCOMPLETE)
+    if budget is not None and trailer["complete"]:
+        warnings = (["cost_cap (spend exceeded the cap)"] if spent > budget else []) + (
+            ["unknown_cost (last two costs were unknown)"] if unknown_streak >= 2 else [])
+        if warnings:
+            _say(f"WARNING: final run: {'; '.join(warnings)}, charged ${spent}", file=sys.stderr)
     if counts["counted"] == 0:
         _die("no run was counted (every run was skipped or errored)")
     none = [h for h, n in counted_by.items() if n == 0]
