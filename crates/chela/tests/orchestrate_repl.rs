@@ -266,6 +266,12 @@ fn t9b_exit_lists_running_batches_and_they_survive() {
         text.contains("still running") && text.contains("kill -TERM -"),
         "{text}"
     );
+    let pid: i32 = text
+        .lines()
+        .find_map(|line| line.split_once("is still running; stop it with: kill -TERM -"))
+        .and_then(|(_, pid)| pid.trim().parse().ok())
+        .filter(|pid| *pid > 1)
+        .expect("detached driver's PID");
     fs::write(repl.p("release"), "").unwrap();
     let end = Instant::now() + Duration::from_secs(60);
     loop {
@@ -283,6 +289,13 @@ fn t9b_exit_lists_running_batches_and_they_survive() {
         }
         assert!(Instant::now() < end, "the detached batch never finished");
         std::thread::sleep(Duration::from_millis(100));
+    }
+    // A committed ledger result is visible before the driver has shut down. Keep its
+    // test HOME alive until the detached process group is no longer running.
+    use chela_policy::process_registry::{group_state, GroupState};
+    while group_state(pid) != GroupState::Gone {
+        assert!(Instant::now() < end, "detached driver {pid} did not exit");
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 

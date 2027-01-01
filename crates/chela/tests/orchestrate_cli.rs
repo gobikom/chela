@@ -4646,6 +4646,31 @@ fn orchestrate_sandbox_sets_the_level_and_never_loosens_the_config() {
     }
 }
 
+#[test]
+fn refused_second_driver_does_not_announce_the_sandbox() {
+    let sb = Sandbox::new();
+    sb.file(A);
+    let (code, _, err) = sb.drive(&[]);
+    assert_eq!(code, 0, "{err}");
+    let lock_file = fs::read_dir(sb.path("chela-home/orchestrate-locks"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let lock = File::open(lock_file.path()).unwrap();
+    lock.try_lock().unwrap();
+    agent_task(&sb, "general-purpose");
+
+    let ((code, _, err), bodies) = run_calls(&sb, &[], &["--sandbox", "danger-full-access"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err.contains("another chela orchestrate is driving batch rel"),
+        "{err}"
+    );
+    assert!(!err.contains("every job runs with --sandbox"), "{err}");
+    assert!(bodies.is_empty());
+}
+
 /// chela#652: every worker of a parallel batch gets the level.
 #[test]
 fn orchestrate_sandbox_reaches_every_parallel_worker() {

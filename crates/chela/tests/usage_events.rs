@@ -1071,6 +1071,12 @@ fn text_status_counts_compaction_spend() {
         );
         let _ = std::fs::remove_dir_all(&root);
         let all = format!("{out}\n{err}");
+        assert!(
+            out.lines()
+                .last()
+                .is_some_and(|line| line.starts_with("Session:")),
+            "{case}: spinner output must not follow the closing line: {out:?}"
+        );
         let money = |l: &str| -> f64 {
             let at = l
                 .find('$')

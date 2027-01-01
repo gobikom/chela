@@ -444,7 +444,7 @@ fn a_read_only_review_pass_reads_the_bundle_and_nothing_else() {
     let worker: Value =
         serde_json::from_str(&std::fs::read_to_string(&result).expect("result file"))
             .expect("result JSON");
-    // README exit-code contract: a clean one-shot run is `completed` or `stopped`, exit 0.
+    // docs/headless.md: a clean one-shot run is `completed` or `stopped`, exit 0.
     assert!(
         matches!(worker["status"].as_str(), Some("completed" | "stopped")),
         "{worker}"

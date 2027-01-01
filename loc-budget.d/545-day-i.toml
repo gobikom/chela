@@ -1,0 +1,7 @@
+# Refs chela#545: join the plain renderer before session close, take the batch
+# lock before announcing its sandbox, and preserve a supervised child's blocked status.
+# Measured production LOC: chela 33407 before, 33415 after;
+# chela-tools 30807 before, 30810 after.
+[budgets]
+chela = 8
+chela-tools = 3

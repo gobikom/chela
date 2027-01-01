@@ -18217,7 +18217,7 @@ mod tests {
             let mut f = fx(LedgerDigestMode::Shadow, true, true);
             // The 300 other-project cwds are inserted before the first ledger operation: the
             // scan is memoized per process and has no invalidation, so a later raw insert would
-            // not be seen (as documented in README).
+            // not be seen (see docs/hooks.md).
             {
                 let db = rusqlite::Connection::open(db_path(&f.dir)).unwrap();
                 for i in 0..300 {

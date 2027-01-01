@@ -1286,65 +1286,89 @@ reference</a>
         assert!(!results[0].snippet.is_empty());
     }
 
-    /// chela#452: a send error keeps its cause (here the refused connection), not only
-    /// "error sending request".
-    #[test]
-    fn ddg_send_error_names_its_cause() {
-        let port = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap().port()
-        };
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let endpoint = format!("http://127.0.0.1:{port}/html/");
-        let Err(SearchError::Transient(text)) = runtime.block_on(search_ddg("q", 3, &endpoint))
-        else {
-            panic!("a refused connection must be a transient error");
-        };
-        assert!(text.starts_with("ddg: error sending request"), "{text}");
-        assert!(text.to_lowercase().contains("refused"), "{text}");
+    // Keep the port owned throughout the request. Serve an invalid HTTP header so the
+    // failure has a known transport cause, rather than racing to connect to an unowned port.
+    async fn broken_http() -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let serve = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert_ne!(stream.read(&mut [0; 4096]).await.unwrap(), 0);
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ninvalid header\r\n\r\n")
+                    .await
+                    .unwrap();
+            };
+            tokio::time::timeout(PER_BACKEND_TIMEOUT, serve)
+                .await
+                .expect("loopback server hung");
+        });
+        (base, server)
     }
 
-    fn closed_port() -> u16 {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
+    /// chela#452: a send error keeps its transport cause, not only "error sending request".
+    #[tokio::test]
+    async fn ddg_send_error_names_its_cause() {
+        let (base, server) = broken_http().await;
+        let endpoint = format!("{base}/html/");
+        let Err(SearchError::Transient(text)) =
+            tokio::time::timeout(PER_BACKEND_TIMEOUT, search_ddg("q", 3, &endpoint))
+                .await
+                .expect("search hung")
+        else {
+            panic!("an invalid response must be a transient error");
+        };
+        server.await.unwrap();
+        assert!(text.starts_with("ddg: error sending request"), "{text}");
+        assert!(text.contains("invalid HTTP header"), "{text}");
     }
 
     #[test]
     fn tavily_send_error_names_its_cause() {
         let _lock = crate::test_env_lock();
         let _key = crate::TestEnvVar::set("TAVILY_API_KEY", "made-up-test-key");
-        let port = closed_port();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let endpoint = format!("http://127.0.0.1:{port}/search");
-        let Err(SearchError::Transient(text)) = runtime.block_on(search_tavily("q", 3, &endpoint))
-        else {
-            panic!("a refused connection must be a transient error");
-        };
-        assert!(text.starts_with("tavily: error sending request"), "{text}");
-        assert!(text.to_lowercase().contains("refused"), "{text}");
+        cause_runtime().block_on(async {
+            let (base, server) = broken_http().await;
+            let endpoint = format!("{base}/search");
+            let Err(SearchError::Transient(text)) =
+                tokio::time::timeout(PER_BACKEND_TIMEOUT, search_tavily("q", 3, &endpoint))
+                    .await
+                    .expect("search hung")
+            else {
+                panic!("an invalid response must be a transient error");
+            };
+            server.await.unwrap();
+            assert!(text.starts_with("tavily: error sending request"), "{text}");
+            assert!(text.contains("invalid HTTP header"), "{text}");
+        });
     }
 
     #[test]
     fn brave_send_error_names_its_cause() {
         let _lock = crate::test_env_lock();
         let _key = crate::TestEnvVar::set("BRAVE_SEARCH_API_KEY", "made-up-test-key");
-        let port = closed_port();
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        cause_runtime().block_on(async {
+            let (base, server) = broken_http().await;
+            let endpoint = format!("{base}/res/v1/web/search");
+            let Err(SearchError::Transient(text)) =
+                tokio::time::timeout(PER_BACKEND_TIMEOUT, search_brave("q", 3, &endpoint))
+                    .await
+                    .expect("search hung")
+            else {
+                panic!("an invalid response must be a transient error");
+            };
+            server.await.unwrap();
+            assert!(text.starts_with("brave: error sending request"), "{text}");
+            assert!(text.contains("invalid HTTP header"), "{text}");
+        });
+    }
+
+    fn cause_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .unwrap();
-        let endpoint = format!("http://127.0.0.1:{port}/res/v1/web/search");
-        let Err(SearchError::Transient(text)) = runtime.block_on(search_brave("q", 3, &endpoint))
-        else {
-            panic!("a refused connection must be a transient error");
-        };
-        assert!(text.starts_with("brave: error sending request"), "{text}");
-        assert!(text.to_lowercase().contains("refused"), "{text}");
+            .unwrap()
     }
 }

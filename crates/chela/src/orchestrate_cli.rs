@@ -827,10 +827,17 @@ fn asked_level(
     let cwd = std::env::current_dir().map_err(|e| e.to_string()).and_then(|cwd| ledger::canonical_cwd(&cwd).map_err(|e| e.to_string()))
         .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
     let home = path.parent().unwrap_or(Path::new("."));
-    // Keep the lock from the default decision through submission.
-    let lock = sandbox_default.then(|| driver_lock(home, cwd.as_str(), id, err, r)).transpose()?;
-    let recorded = batch_lock::peek_level(home, cwd.as_str(), id)
-        .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e))?;
+    // Explicit sandboxes and the chat default need the lock before startup. A recorded
+    // level on an unflagged resume is read below, then re-read if it needs the lock too.
+    let mut lock = (sandbox_default || (*worker == WorkerChoice::InProcess && flag.is_some()))
+        .then(|| driver_lock(home, cwd.as_str(), id, err, r)).transpose()?;
+    let read_level = |err: &mut dyn Write| batch_lock::peek_level(home, cwd.as_str(), id)
+        .map_err(|e| diagnostic(err, r, ExitCode::TaskFailed, &e));
+    let mut recorded = read_level(err)?;
+    if lock.is_none() && *worker == WorkerChoice::InProcess && recorded.is_some() {
+        lock = Some(driver_lock(home, cwd.as_str(), id, err, r)?);
+        recorded = read_level(err)?;
+    }
     if sandbox_default {
         return Ok((recorded.or(Some(SandboxPreset::WorkspaceWrite)), lock));
     }

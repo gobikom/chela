@@ -3049,8 +3049,10 @@ mod tests {
 
     #[test]
     fn render_keeps_legacy_flag_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let trusted = tmp.path().canonicalize().unwrap();
         let mut p = parent();
-        p.trusted_paths = vec!["/tmp".into()];
+        p.trusted_paths = vec![trusted.clone()];
         p.sandbox = Some("read-only".into());
         p.gh_flags = strs(&["--allow-gh"]);
         p.tmux_flags = strs(&["--allow-tmux", "/s"]);
@@ -3064,7 +3066,7 @@ mod tests {
                 "--tools",
                 "bash,read_file",
                 "--trusted-path",
-                "/tmp",
+                trusted.to_str().unwrap(),
                 "--sandbox",
                 "read-only",
                 "--allow-gh",

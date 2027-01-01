@@ -100,10 +100,11 @@ printf '%s\n' '{{"type":"result","subtype":"{subtype}","is_error":{is_error},"re
     }
 
     /// `supervisor run` with the in-process worker against the local provider `url`.
-    /// Bounded wait: the child alone is killed and reaped when the limit runs out.
+    /// Capture stderr in a regular file so a descendant holding the descriptor
+    /// cannot keep a pipe reader waiting after the supervisor exits.
     fn run_inproc(&self, url: &str, extra: &[&str]) -> (Option<i32>, String) {
-        use std::io::Read as _;
         use std::process::Stdio;
+        let stderr = tempfile::NamedTempFile::new_in(self.path.join("tmp")).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
             .args(["supervisor", "run", "--worker", "in-process"])
             .args(extra)
@@ -117,22 +118,10 @@ printf '%s\n' '{{"type":"result","subtype":"{subtype}","is_error":{is_error},"re
             .env("OPENCODE_BASE_URL", url)
             .env("OPENCODE_API_KEY", "mock")
             .env("NO_PROXY", "127.0.0.1")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(stderr.reopen().unwrap())
             .spawn()
             .unwrap();
-        let mut child_stdout = child.stdout.take().unwrap();
-        let mut child_stderr = child.stderr.take().unwrap();
-        let stdout_reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = child_stdout.read_to_end(&mut buf);
-            buf
-        });
-        let stderr_reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = child_stderr.read_to_end(&mut buf);
-            buf
-        });
         let deadline = Instant::now() + Duration::from_secs(120);
         let status = loop {
             if let Some(status) = child.try_wait().expect("poll chela") {
@@ -145,8 +134,7 @@ printf '%s\n' '{{"type":"result","subtype":"{subtype}","is_error":{is_error},"re
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        let _ = stdout_reader.join();
-        let stderr = stderr_reader.join().unwrap();
+        let stderr = fs::read(stderr.path()).unwrap();
         (status.code(), String::from_utf8_lossy(&stderr).into_owned())
     }
 

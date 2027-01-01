@@ -1829,7 +1829,7 @@ mod tests {
     /// delivers NOTHING — it stays held until the marker (or EOF, case 7),
     /// never submitted half-done. The kernel half (a paste without Enter
     /// stays pending, delivered by the next Enter) is cooked-mode tty
-    /// behaviour, documented in the README rather than unit-tested.
+    /// behaviour, documented in docs/interactive.md rather than unit-tested.
     #[test]
     fn case4_unterminated_paste_stays_held() {
         let mut a = PasteAssembler::new(true);

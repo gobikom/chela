@@ -1011,11 +1011,14 @@ fn zero_exit_status(
     requests: &[IrreversibleRequest],
     status: Option<&str>,
 ) -> WorkerStatus {
-    if supervised && !requests.is_empty() && status == Some(WorkerStatus::Stopped.as_str()) {
-        WorkerStatus::Stopped
-    } else {
-        WorkerStatus::Completed
+    if supervised && !requests.is_empty() {
+        match status {
+            Some("blocked") => return WorkerStatus::Blocked,
+            Some("stopped") => return WorkerStatus::Stopped,
+            _ => {}
+        }
     }
+    WorkerStatus::Completed
 }
 
 #[cfg(test)]
