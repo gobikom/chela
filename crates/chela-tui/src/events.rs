@@ -126,6 +126,14 @@ impl Live {
             || !self.promoted_steers.is_empty();
     }
 
+    /// An older chela answered `/proposals` on stderr only. A list there can be without a
+    /// marker, so the answer also stands for the commands before the approval it ends.
+    pub fn proposals_answered_on_stderr(&mut self) {
+        let runs = self.proposals.iter().position(|(_, runs)| *runs);
+        self.proposals.drain(..runs.map_or(0, |at| at + 1));
+        self.settle();
+    }
+
     pub fn input_turn_taken(&mut self) {
         (self.busy, self.input_turn) = (true, true);
     }
@@ -1206,8 +1214,6 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
             if !live.turn_open && !std::mem::take(&mut live.took_leftovers) {
                 live.promoted_steers.pop_front();
             }
-            // A raw `/proposals` line that opened a turn was a prompt, not a command.
-            live.proposals.retain(|(id, _)| !id.is_empty());
             (live.busy, live.turn_open) = (true, true);
             live.turn = v
                 .get("turn")

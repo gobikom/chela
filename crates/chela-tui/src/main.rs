@@ -671,6 +671,8 @@ struct App {
     /// #472: `start_flags` at start: the status strip mark, and `--sandbox` was passed.
     allow_all: bool,
     sandboxed: bool,
+    /// chela was started with `--unattended`, so it has `/proposals`.
+    unattended: bool,
     /// #467: the slash list's selection, and an Esc that closed it for this draft.
     slash: slash::Slash,
     /// #468: the work panel, when it is open (ctrl+t). It takes the place of the input box.
@@ -821,6 +823,7 @@ fn start_app(mode: &Mode, work: ledger::Reads) -> App {
         deferred: Vec::new(),
         allow_all,
         sandboxed,
+        unattended: matches!(mode, Mode::Live(extra) if extra.iter().any(|a| a == "--unattended")),
         slash: slash::Slash::default(),
         panel: None,
         overlay: [false; 3],
@@ -1281,9 +1284,14 @@ fn apply_msg(app: &mut App, msg: Msg, width: u16) {
         Msg::Note(n) => app.push_row(vec![Span::styled(n, events::notice_style(events::dim()))]),
         Msg::Stderr(line) => {
             // With the approval channel these replies arrive as `command_reply` events, and
-            // those of `/proposals` always do. Other stderr text stays in the log.
+            // those of `/proposals` do from a current chela; an older one answers only here.
+            // Other stderr text stays in the log.
             let text = line.strip_prefix("chela: ").unwrap_or(&line);
-            if app.wire.is_none() && text.starts_with("[proactive] ") {
+            let proposals = text.starts_with("[proposals] ");
+            if app.wire.is_none() && (proposals || text.starts_with("[proactive] ")) {
+                if proposals {
+                    app.live.proposals_answered_on_stderr();
+                }
                 let line = scrub::scrub(&events::sanitize(line));
                 if !line.trim().is_empty() {
                     app.push_row(queue::note(line));
@@ -3012,7 +3020,8 @@ fn send_input(app: &mut App, stdin: Option<&mut dyn Write>, line: &str, typed: b
                     app.live.batches.push(events::ASKED.into());
                 }
                 if app.wire.is_none() {
-                    if let Some(approves) = proposals_command(line) {
+                    // Without `--unattended` chela reads the line as a prompt.
+                    if let Some(approves) = proposals_command(line).filter(|_| app.unattended) {
                         app.live.proposals.push_back((String::new(), approves));
                         if approves {
                             app.live.busy = true;
@@ -4604,6 +4613,7 @@ mod approval_card_tests {
             deferred: Vec::new(),
             allow_all: false,
             sandboxed: false,
+            unattended: false,
             slash: slash::Slash::default(),
             panel: None,
             overlay: [false; 3],
@@ -17012,6 +17022,10 @@ mod wire_tests {
         );
         app.wire = None;
         app.pending.clear();
+        // Without `--unattended` it is a prompt: nothing waits for a reply.
+        type_line(&mut app, "/proposals approve 6", &mut out);
+        assert!(app.live.proposals.is_empty() && !app.live.busy);
+        app.unattended = true;
         type_line(&mut app, "/proposals approve 7", &mut out);
         assert!(app.live.busy, "busy from the moment the command is sent");
         key(
@@ -17031,6 +17045,19 @@ mod wire_tests {
         );
         assert!(!app.live.busy, "the reply ends the run");
         assert!(!app.quit);
+        // A turn that was queued before the approval does not end its run.
+        type_line(&mut app, "/proposals approve 8", &mut out);
+        feed(&mut app, json!({"type": "turn_start", "turn": 1}));
+        let end = json!({"type": "turn_end", "stop_reason": "end_turn"});
+        feed(&mut app, end);
+        assert!(app.live.busy, "the approval is still to run");
+        // An older chela answers on stderr only; a list there has no marker of its own.
+        app.live.proposals.push_front((String::new(), false));
+        app.pending.clear();
+        let reply = "[proposals] #8 executed";
+        apply_msg(&mut app, Msg::Stderr(reply.into()), 200);
+        assert!(!app.live.busy && app.live.proposals.is_empty());
+        assert!(text(&app).contains(reply), "{}", text(&app));
     }
 
     /// A refused steer gets one notice: the `steer dropped` row, not also `not run`.
@@ -17076,6 +17103,12 @@ mod wire_tests {
             "{rows}"
         );
         assert_eq!(rows.matches("not run (not_delivered)").count(), 0, "{rows}");
+        // A prompt that only starts like the command is not a steer.
+        type_line(&mut app, "/steering the build", &mut out);
+        feed(&mut app, taken(3, "turn", 0));
+        feed(&mut app, rejected("t3", "not_delivered"));
+        let row = "not run (not_delivered): /steering the build";
+        assert!(text(&app).contains(row), "{}", text(&app));
     }
 
     /// A duplicate-skipped prompt says so; agent mail skipped the same way stays quiet.
@@ -19009,15 +19042,10 @@ exit 2
             "{rows}"
         );
         assert!(!rows.contains(&secret), "{rows}");
-        apply_msg(
-            &mut plain,
-            Msg::Stderr("chela: [proposals] #1 open".into()),
-            200,
-        );
+        apply_msg(&mut plain, Msg::Stderr("[proposals] #1".into()), 200);
         apply_msg(&mut plain, Msg::Stderr("chela: a warning".into()), 200);
         let rows = text(&plain);
-        // The `command_reply` event shows it; the stderr copy would be a second row.
-        assert!(!rows.contains("[proposals] #1 open"), "{rows}");
+        assert_eq!(rows.matches("[proposals] #1").count(), 1, "{rows}");
         assert!(!rows.contains("a warning"), "{rows}");
         let (mut framed, _) = wired();
         apply_msg(&mut framed, Msg::Stderr(line), 200);

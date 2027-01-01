@@ -130,9 +130,9 @@ pub struct InputQueue {
     strip: VecDeque<(u64, Option<String>, bool)>,
     /// Steers accepted into the inbox: `(input_seq, text, echoed, settled)`.
     steers: Vec<(u64, String, bool, bool)>,
-    /// The line chela took last, `(input_seq, text, starts_turn)`: a `not_delivered` can
+    /// The line chela took last, `(input_seq, text, starts_turn, steer)`: a `not_delivered` can
     /// still follow, but only before it takes the next one.
-    taken: Option<(u64, String, bool)>,
+    taken: Option<(u64, String, bool, bool)>,
 }
 
 /// First 80 chars, `\n`/`\t` flattened, cut on a char boundary (mirrors chela's
@@ -209,13 +209,13 @@ impl InputQueue {
 
     /// Whether the frame `seq` was taken as a new turn.
     pub fn taken_turn(&self, seq: u64) -> bool {
-        matches!(self.taken, Some((n, _, true)) if n == seq)
+        matches!(self.taken, Some((n, _, true, _)) if n == seq)
     }
 
     /// The text of the line chela took last as a new turn, before its turn boundary.
     pub fn taken_text(&self) -> Option<&str> {
-        let taken = self.taken.as_ref().filter(|(.., turn)| *turn);
-        taken.map(|(_, text, _)| text.as_str())
+        let taken = self.taken.as_ref().filter(|(_, _, turn, _)| *turn);
+        taken.map(|(_, text, ..)| text.as_str())
     }
 
     pub fn frames_busy(&self) -> bool {
@@ -264,7 +264,7 @@ impl InputQueue {
                     return (rows, false);
                 };
                 starts_turn = kind == "turn" || kind == "command" && line.starts_turn;
-                let taken_text = starts_turn.then(|| line.text.clone());
+                let taken_text = starts_turn.then(|| (line.text.clone(), line.steer));
                 if merged {
                     // A duplicate merged prompt is refused after the take, before turn_end.
                     self.frames
@@ -274,7 +274,7 @@ impl InputQueue {
                             line.state = Leftover;
                         }
                     }
-                    self.taken = taken_text.map(|text| (seq, text, true));
+                    self.taken = taken_text.map(|(text, steer)| (seq, text, true, steer));
                 } else if let Some(line) = self.frames.remove(&seq) {
                     self.frames.retain(|_, line| !line.state.inbox_steer());
                     match kind.as_str() {
@@ -283,7 +283,7 @@ impl InputQueue {
                             if !line.echoed {
                                 echo(&mut rows, &line.text);
                             }
-                            self.taken = Some((seq, line.text, starts_turn));
+                            self.taken = Some((seq, line.text, starts_turn, line.steer));
                         }
                     }
                 }
@@ -304,9 +304,9 @@ impl InputQueue {
                             &line.text,
                         ));
                     }
-                } else if let Some((_, text, _)) = self.taken.take_if(|(n, ..)| *n == seq) {
+                } else if let Some((_, text, _, steer)) = self.taken.take_if(|(n, ..)| *n == seq) {
                     // A steer's rejection is the notice `events` already wrote.
-                    if not_delivered && steer_text(&text) == text {
+                    if not_delivered && !steer {
                         rows.push(not_run("not_delivered", &text));
                     }
                 }
@@ -343,7 +343,7 @@ impl InputQueue {
     /// `command` opened no turn. A prompt taken after it stays.
     fn no_turn(&mut self, command: &str) {
         self.taken
-            .take_if(|(_, text, _)| text.split_whitespace().next() == Some(command));
+            .take_if(|(_, text, ..)| text.split_whitespace().next() == Some(command));
     }
 
     /// A frame left without a take, so no `waiting` came with it.
@@ -546,7 +546,7 @@ impl InputQueue {
                             dropped.extend(drained.filter_map(|(_, t, e)| t.map(|t| (t, e))));
                             match self.strip.pop_front() {
                                 Some((_, Some(text), echoed)) if shown => {
-                                    self.taken = Some((seq, text.clone(), kind == "turn"));
+                                    self.taken = Some((seq, text.clone(), kind == "turn", false));
                                     if !echoed {
                                         echo(&mut out, &text);
                                     }
@@ -741,7 +741,7 @@ mod tests {
     #[test]
     fn strip_removes_only_one_steer_prefix() {
         let mut queue = InputQueue::default();
-        queue.sent_frame(1, "/steer /steer x", true, false, true, false);
+        queue.sent_frame(1, "/steer/steer x", true, false, true, false);
         queue.apply_frame(InputFact::Received {
             seq: 1,
             disposition: "queue".into(),

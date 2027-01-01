@@ -54,7 +54,9 @@ pub(crate) fn say_coded(
     code: Option<&str>,
     text: &str,
 ) {
-    let lines: Vec<String> = text.lines().map(|l| cap_line(r.one_line_safe(l))).collect();
+    // Masked before the cut: half a token no longer looks like one.
+    let safe = |l| chela_transport::scrub::final_mask(&r.one_line_safe(l)).into_owned();
+    let lines: Vec<String> = text.lines().map(|l| cap_line(safe(l))).collect();
     match sink {
         None => lines
             .iter()
@@ -898,6 +900,25 @@ mod tests {
         let wire = String::from_utf8(rec.0.lock().unwrap().clone()).unwrap();
         assert!(wire.len() < 2 * LINE_MAX_BYTES, "{}", wire.len());
         assert!(wire.contains("line truncated"), "{wire}");
+    }
+
+    /// A token that the line cap would cut in two is masked whole first.
+    #[test]
+    fn say_masks_a_token_before_the_cut() {
+        let rec = Recorder::default();
+        let emitter = StreamEmitter::new(Box::new(rec.clone()), "test-agent");
+        let r = SecretRedactor::new(&Default::default());
+        let token = format!("dckr_pat_{}", "Ab3".repeat(9));
+        let pad = "z ".repeat((LINE_MAX_BYTES - token.len() / 2) / 2);
+        say(
+            &r,
+            Some(&emitter),
+            "proposals",
+            &format!("{pad}{token}{}", " z".repeat(99)),
+        );
+        let wire = String::from_utf8(rec.0.lock().unwrap().clone()).unwrap();
+        assert!(wire.contains("line truncated"), "the token is at the cut");
+        assert!(!wire.contains("Ab3Ab3"), "part of the token is shown");
     }
 
     #[derive(Clone, Default)]

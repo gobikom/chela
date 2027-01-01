@@ -1580,8 +1580,9 @@ fn send_command(chat: &mut Chat<'_>, kind: Loop, name: &str, args: &str) {
 /// The text that answers a command: a line on stderr, or the reply frame.
 fn command_text(kind: Loop, name: &'static str, text: &'static str) -> Evidence {
     match kind {
-        Loop::Plain => Evidence::Stderr(text),
-        Loop::Framed => Evidence::Reply(name, text),
+        // `/proposals` answers with an event in both.
+        Loop::Plain if name != "proposals" => Evidence::Stderr(text),
+        _ => Evidence::Reply(name, text),
     }
 }
 
@@ -1603,14 +1604,13 @@ fn failed_proposal_reports_why_and_is_used_up() {
         chat.wait_evidence(command_text(kind, "proposals", "none in this session"));
         let db = rusqlite::Connection::open(sandbox.path("chela-home/sessions.db")).unwrap();
         if kind == Loop::Plain {
-            // Answered once: the JSON reply is not a second copy in a text chat.
+            // Answered once: the event is the only copy.
             let told = chat.stderr.lock().unwrap().clone();
-            assert_eq!(told.matches("none in this session").count(), 1, "{told}");
+            assert!(!told.contains("[proposals]"), "{told}");
         }
         let wait_reply = |chat: &mut Chat<'_>, text: &str| {
-            chat.wait(text, |c| match kind {
-                Loop::Plain => c.stderr.lock().unwrap().contains(text),
-                Loop::Framed => c.events().iter().any(|e| {
+            chat.wait(text, |c| {
+                c.events().iter().any(|e| {
                     e["type"] == "command_reply"
                         && e["command"] == "proposals"
                         && e["lines"]
@@ -1618,7 +1618,7 @@ fn failed_proposal_reports_why_and_is_used_up() {
                             .unwrap()
                             .iter()
                             .any(|line| line.as_str().is_some_and(|line| line.contains(text)))
-                }),
+                })
             });
         };
         for (command, reason) in [
@@ -1636,16 +1636,14 @@ fn failed_proposal_reports_why_and_is_used_up() {
             send_command(&mut chat, kind, "proposals", &format!("show {id}"));
             chat.wait_evidence(command_text(kind, "proposals", command));
             send_command(&mut chat, kind, "proposals", &format!("approve {id}"));
-            if kind == Loop::Framed {
-                chat.wait("this proposal's failed reply", |c| {
-                    c.events().iter().any(|e| {
-                        e["type"] == "command_reply"
-                            && e["command"] == "proposals"
-                            && e["code"] == "failed"
-                            && e["lines"].to_string().contains(&format!("#{id} failed"))
-                    })
-                });
-            }
+            chat.wait("this proposal's failed reply", |c| {
+                c.events().iter().any(|e| {
+                    e["type"] == "command_reply"
+                        && e["command"] == "proposals"
+                        && e["code"] == "failed"
+                        && e["lines"].to_string().contains(&format!("#{id} failed"))
+                })
+            });
             wait_reply(&mut chat, &format!("#{id} failed"));
             wait_reply(&mut chat, &format!("command failed: {reason}"));
             send_command(&mut chat, kind, "proposals", &format!("approve {id}"));

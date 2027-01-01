@@ -10980,16 +10980,11 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 halt.report_hard(&mut report_stop);
             }
             if reply_json {
-                let sink = Some(&emitter);
-                orchestrate_repl::say_coded(
-                    &secret_redactor,
-                    sink,
-                    "proposals",
-                    Some(code),
-                    &reply,
-                );
+                let (r, sink) = (&secret_redactor, Some(&emitter));
+                orchestrate_repl::say_coded(r, sink, "proposals", Some(code), &reply);
+            } else {
+                chela_transport::feprintln!("{reply}");
             }
-            chela_transport::feprintln!("{reply}");
             if let Some(ref renderer) = text_renderer {
                 lock_renderer(renderer).render_prompt_block();
             }
