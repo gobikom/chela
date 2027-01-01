@@ -2348,6 +2348,9 @@ fn failed_closed(emitter: &StreamEmitter, session_dir: &Option<PathBuf>) -> bool
     emitter.spool_failed() || (session_dir.is_none() && emitter.delivery_failed())
 }
 
+/// The longest wait for a forced exit that already told how the session ended.
+const FORCED_EXIT_WAIT: Duration = Duration::from_secs(10);
+
 /// chela#651 P1d: emit `process_end` with the code the process exits with, so a
 /// session that failed closed (an event lost at close included) says so on the
 /// wire; a `process_end` that is itself lost still fails the exit status.
@@ -2366,6 +2369,16 @@ fn end_session(
         code
     };
     emitter.emit_lossy(&process_end(tasks, started, code, reason, spend));
+    // A forced exit that wrote its own end first also ends the process, after its sweep.
+    // Leave that to it: returning here could exit with a code the event did not name.
+    let waited = Instant::now();
+    while emitter
+        .process_end_code()
+        .is_some_and(|told| told != code.code())
+        && waited.elapsed() < FORCED_EXIT_WAIT
+    {
+        std::thread::sleep(Duration::from_millis(25));
+    }
     final_exit_code(emitter, session_dir, code, reason)
 }
 
@@ -3202,6 +3215,37 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// The forced exit told 143; the orderly end must not end the process with 0 before it.
+    #[test]
+    fn an_orderly_end_leaves_the_exit_to_a_forced_exit_that_told_its_code() {
+        let capture = approval_gate::Shared::default();
+        let emitter = StreamEmitter::new(Box::new(capture.clone()), "t");
+        let forced = Event::ProcessEnd {
+            tasks_completed: 0,
+            total_cost_usd: None,
+            duration_secs: 0.0,
+            exit_code: 143,
+            reason: Some(EndReason::Signal),
+            usage: None,
+        };
+        assert!(emitter.emit_signal_terminal(&forced, Duration::from_secs(30)));
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let code = end_session(
+                &emitter,
+                &None,
+                0,
+                Instant::now(),
+                ExitCode::Clean,
+                None,
+                (None, None),
+            );
+            let _ = done.send(code);
+        });
+        assert!(ended.recv_timeout(Duration::from_millis(500)).is_err());
+        assert_eq!(capture.events().len(), 1, "one process_end");
     }
 
     #[test]
