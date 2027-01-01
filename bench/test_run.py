@@ -3703,7 +3703,7 @@ def test_codex_sol_record_is_honest(tmp_path, monkeypatch, ctx):
     plain = _stub_run_one(tmp_path, monkeypatch, "codex", {**ctx, "secrets": {}}) \
         if False else None
     assert plain is None
-    assert run.NO_TURN_CAP_ARMS == {"codex", "codex-sol"}
+    assert run.NO_TURN_CAP_ARMS == {"codex", "codex-sol", "codex-openai"}
     chela = rec_for_report("chela-codex", 1, True)
     solr = rec_for_report("codex-sol", 1, True, turn_cap=None, turn_cap_unsupported=True,
                           model=run.PAIR_MODEL, metrics_unavailable=True)

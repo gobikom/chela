@@ -14,6 +14,7 @@ SCOPE_EXEMPT = {
     "chela-native": (".sandbox-home/", ".sandbox-tmp/", ".sandbox-root/"),
     "chela-glm": (".sandbox-home/", ".sandbox-tmp/", ".sandbox-root/"),
     "chela-codex": (".sandbox-home/", ".sandbox-tmp/", ".sandbox-root/"),
+    "chela-openai": (".sandbox-home/", ".sandbox-tmp/", ".sandbox-root/"),
     "codex": (".codex/",),
     "codex-sol": (".codex/",),
     "thclaws": (".thclaws/",),

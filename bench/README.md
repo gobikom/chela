@@ -24,8 +24,8 @@ must check that the `bench` check is green.
 
 ## Arms
 
-Every arm gets a byte-identical prompt, fixture, sandbox layout, task timeout and turn cap.
-Per arm, only the harness binary, the model id and the NAMES of the env vars it reads differ.
+Every arm gets a byte-identical prompt, fixture and task timeout. The fair arms share the
+sandbox layout and turn cap; the Codex CLI has no turn cap.
 
 | arm | harness | model | env_pass (names only) |
 |---|---|---|---|
@@ -36,6 +36,17 @@ Per arm, only the harness binary, the model id and the NAMES of the env vars it 
 | `chela-agent-sdk` | chela `agent/` route | agent/claude-sonnet-5 | (subscription creds, not a baseline arm) |
 | `chela-codex` | pinned chela build | chatgpt-codex/gpt-6.2-sol | (subscription OAuth, paired arm) |
 | `codex-sol` | codex CLI, `-m gpt-6.2-sol` | gpt-6.2-sol | (subscription OAuth, paired arm) |
+| `chela-openai` | pinned chela build | gpt-6.1-terra | OPENAI_API_KEY |
+| `codex-openai` | codex CLI, `exec --json -m gpt-6.1-terra` | gpt-6.1-terra | OPENAI_API_KEY (as CODEX_API_KEY in the child) |
+
+**OpenAI API-key pair.** Same prompt, fixture, timeout and scope rules as the OAuth pair.
+Both require bwrap; `--no-sandbox` is refused. `chela-openai` needs `--chela-bin` and uses
+chela's builtin OpenAI pricing. `codex-openai` uses the `codex-sol` sandbox flags and starts
+with an empty, writable `CODEX_HOME` in the sandbox's tmpfs. No login file or operator `~/.codex`
+is mounted. Codex 0.180.0's local-exec auth diagnostic names `CODEX_API_KEY`; only its child
+receives the renamed copy of the same `OPENAI_API_KEY`. The driver redacts both names' values.
+Run this pair separately from the OAuth and fair arms. The reporter selects the API-key pair
+for an API-key-only file, labels the delta a harness gap and marks Codex cost as an estimate.
 
 **Paired arms** (`PAIRED_ARMS`: `chela-codex`, `codex-sol`) run the same model through two
 harnesses, so a gap between them is a harness gap. They are not in `FAIR_ARMS`: codex has no
@@ -49,7 +60,7 @@ turn cap, no env_pass and no stream parser. Both authenticate with subscription 
 - `codex-sol` stages `auth.json` only (no `config.toml`, so the operator's MCP/profile config is
   not exposed) into a private dir bound at `~/.codex`; the codex CLI honours `CODEX_HOME`, and
   the default is `~/.codex`. Same write-back rule. Like `codex`, it is not an `ARM_META` arm:
-  `codex exec` prints plain text, so its record carries `model` set to the pair model,
+  its JSONL usage is informational, so its record carries `model` set to the pair model,
   `metrics_unavailable: true`, `turn_cap: null` and `turn_cap_unsupported: true`, and the run
   prints a caveat that cost and token comparisons need chela-codex only.
 - Preflight (in main, before any run): the auth file exists and parses, the identity probe works,
@@ -78,7 +89,7 @@ turn cap, no env_pass and no stream parser. Both authenticate with subscription 
   pair deltas are labelled order-insensitively.
 - Turn cap: `CHELA_MAX_ITERATIONS` for chela-codex; `codex exec` has no cap flag.
 - The model id is `gpt-6.2-sol`, chosen by the owner. chela passes the id through after the `chatgpt-codex/` prefix, but its price table does not list it, so chela-codex cost is expected to be unpriced: the record sets `cost_unpriced_expected` and the report shows `unpriced` in the cost cell (it is not a missing or weakened cost, and `$ per pass` leaves it out).
-- `--no-sandbox` is refused for both, and for plain `codex` too: its argv turns codex's own sandbox off, so bwrap is the only one.
+- `--no-sandbox` is refused for both, and for plain `codex` too, as defense in depth.
 
 - **Empty config.** The sandbox HOME is an empty tmpfs. No arm binds `~/.claude.json`, a
   credentials file, user skills, MCP servers or plugins. Claude Code then reports no MCP servers
@@ -141,6 +152,25 @@ in warnings at the top. Record text
 is escaped, so Markdown in it (pipes, links, code, emphasis, HTML) renders literally.
 `--max-runs` must cover tasks × arms × reps, or the campaign aborts before the first run.
 
+**Cost cap.** `--max-cost-usd X` is required for either OpenAI API-key arm and optional for
+other arms. It and `--run-reserve-usd` (default $0.60) must be finite and positive. The next
+run starts only if the charged total plus the reserve fits. Measured chela cost includes helpers.
+Missing or incomplete usage, a timeout or a crash charges the reserve (`cost_reserve_charged_usd`);
+two consecutive unknown costs stop the campaign. Load skips are not runs and cost nothing.
+A known run above the reserve raises it to that run's cost. The trailer includes `spent_usd`
+and, if cut short by the budget, `stopped: "cost_cap"` or `"unknown_cost"` and exit 5.
+
+Codex CLI usage has cached reads **inside** total input (the installed binary's Responses
+schema nests `cached_tokens` under `input_tokens_details`, matching chela's Responses parser).
+The `cost_estimated_usd` field charges the rest of input at the cache-write rate even if not all
+of it was written, so the estimate can be high. If total input exceeds 272,000 tokens, totals
+cannot rule out a long prompt, so the whole run uses the higher input, cache and output rates.
+The OAuth Codex arm stays unpriced.
+
+**Not a hard billing limit.** The cap is checked between runs; a single run can go past it.
+The task timeout bounds wall time, and chela also has a turn cap. Codex has no turn cap.
+An unknown-cost reserve is an accounting fallback, not a bound on the actual bill.
+
 The driver stops before the first run, with a non-zero exit, in these cases:
 - the task set is empty;
 - two task files share an `id`;
@@ -165,8 +195,9 @@ redacted and the exit is 1. The JSONL always ends with a `campaign_end` trailer,
 gives planned, attempted, counted, skipped and errored counts. `run.py` exits non-zero when no
 run was counted (exit codes: see "Driver exit codes"). `report.py` warns when a file does not end with a trailer (also when a later
 campaign was appended and killed) or fewer runs were attempted than planned. A row holding
-`campaign_end` must be exactly that trailer (its seven keys, plus `aborted_at` and `error` together on an incomplete campaign; integer counts that add up, a
-`complete` that matches them), and its counts must match the rows since the previous trailer
+`campaign_end` must be exactly that trailer (its seven keys, plus `aborted_at` and `error` together
+when an exception ends it; a capped campaign also has `spent_usd` and, on a cost stop, `stopped`).
+Counts must add up, agree with `complete` and match the rows since the previous trailer
 in that file, counted as `run.py` counts them (skipped, else errored, else counted); anything
 else stops the report with its file:line. Other readers of
 the JSONL (`verify/regrade.py`) skip the trailer.
@@ -349,7 +380,7 @@ so even `!canUseKv() && x` (open only when `x` holds) is wrong.
 `report.py` also prints "Auth write-back and codex usage (information only)" when a counted run has
 `auth_writeback` or `codex_usage`: per arm, how many runs wrote the refreshed login back
 (`written` / `unchanged` / `rejected` / none) and the sum of the `turn.completed` usage of the runs that
-reported all three counts. It is never `tokens`, is not priced and enters no total. The `codex exec --json`
+reported all three counts. It is never `tokens`; only `codex-openai` uses it for an estimate. The `codex exec --json`
 usage shape (`input_tokens`, `cached_input_tokens`, `output_tokens`, codex-cli 0.172.0) is not confirmed
 against a live run in this repo (no recorded stream): an absent or odd value leaves the run unpriced and
 unchanged, as before.

@@ -52,12 +52,15 @@ GAP_LABELS = {("claude-code", "chela-native"): "harness gap",
               ("claude-code-glm", "chela-glm"): "harness gap",
               ("chela-native", "chela-glm"): "model gap",
               ("claude-code", "claude-code-glm"): "model gap",
-              ("chela-codex", "codex-sol"): "harness gap"}
+              ("chela-codex", "codex-sol"): "harness gap",
+              ("chela-openai", "codex-openai"): "harness gap"}
 # Mirrors run.py FAIR_ARMS / PAIRED_ARMS (a test pins the equality): a report must not put the
 # paired arms (codex has no turn cap, no usage stream) next to the fair arms by accident.
 FAIR_ARMS = {"claude-code", "chela-native", "chela-glm", "claude-code-glm"}
 PAIRED_ARMS = {"chela-codex", "codex-sol"}
 PAIRED_ORDER = ["chela-codex", "codex-sol"]  # PAIRED_ARMS order for the default --arms
+OPENAI_ORDER = ["chela-openai", "codex-openai"]
+OPENAI_ARMS = set(OPENAI_ORDER)
 NUMERIC_FIELDS = ("wall_secs", "cost_usd", "subagent_cost_usd", "stall_events")
 NUM_MAX = 10 ** 15  # as run.py: a larger value is malformed (it would overflow float sums)
 NOISE_BAND_PP, NOISE_BAND_REPS = 6, 3  # measured in chela#766
@@ -65,7 +68,7 @@ NOISE_BAND_PP, NOISE_BAND_REPS = 6, 3  # measured in chela#766
 # Every key run.py writes into a run record is in exactly one class (chela#775 R2, #777), so a
 # new driver signal cannot be dropped silently: an unclassified key on a counted run weakens it.
 METRIC_KEYS = {"passed", "wall_secs", "tokens", "cost_usd", "subagent_cost_usd", "cache_hit_pct",
-               "api_calls"}
+               "api_calls", "cost_estimated_usd", "cost_reserve_charged_usd"}
 EXCLUSION_KEYS = {"skipped", "error"}  # the run leaves the counts and is listed
 # infra_attempt, infra_rerun_of, rerun_of_rep (here) and infra_signature (WEAKENING) are not
 # written by run.py: only a one-off phase-1 merge script added them to the archived campaigns (both
@@ -136,7 +139,7 @@ def _model(v, r):
 
 def _model_reported(v, r):
     if v is None:  # absent or null
-        if r.get("metrics_unavailable") is True:  # codex-sol: the harness reports no model
+        if r.get("metrics_unavailable") is True:  # Codex JSONL doesn't report the served model
             return None
         return "model_reported=missing" if _model_arm(r) or r.get("model") is not None else None
     m = r.get("model")
@@ -374,6 +377,10 @@ def _is_num(v):
             and (isinstance(v, int) or math.isfinite(v)) and abs(v) <= NUM_MAX)
 
 
+def _usd(v):
+    return type(v) in (int, float) and 0 <= v <= sys.float_info.max
+
+
 def _int(v):
     return isinstance(v, int) and not isinstance(v, bool)
 
@@ -417,6 +424,11 @@ def _invalid(rec):
     for k in NUMERIC_FIELDS:
         if rec.get(k) is not None and not _is_num(rec[k]):
             return f"'{k}' must be a number"
+    for k in ("cost_reserve_charged_usd", "cost_estimated_usd"):
+        if k in rec and not _usd(rec[k]):
+            return f"'{k}' must be a finite non-negative number"
+    if "cost_estimated_usd" in rec and (rec["harness"] != "codex-openai" or rec.get("cost_usd") is not None):
+        return "'cost_estimated_usd' is only for codex-openai and cannot accompany measured cost"
     tok = rec.get("tokens")
     if tok is not None and (not isinstance(tok, dict)
                             or any(v is not None and not _is_num(v) for v in tok.values())):
@@ -461,7 +473,7 @@ def _invalid(rec):
 
 TRAILER_COUNTS = ("planned", "attempted", "counted", "skipped", "errored")
 TRAILER_ABORT_KEYS = ("aborted_at", "error")  # run.py adds both, or neither, when an exception ended the campaign
-TRAILER_KEYS = {"campaign_end", "complete", *TRAILER_COUNTS, *TRAILER_ABORT_KEYS}
+TRAILER_KEYS = {"campaign_end", "complete", *TRAILER_COUNTS, *TRAILER_ABORT_KEYS, "spent_usd", "stopped"}
 
 
 def _bad_trailer(t):
@@ -485,6 +497,11 @@ def _bad_trailer(t):
     if abort and (len(abort) != 2 or not all(isinstance(t[k], str) and t[k] for k in abort)
                   or t["complete"]):
         return "campaign_end trailer needs aborted_at and error together, as strings, on an incomplete campaign"
+    if "spent_usd" in t and not _usd(t["spent_usd"]):
+        return "campaign_end trailer needs finite non-negative spent_usd"
+    if "stopped" in t and (t["stopped"] not in ("cost_cap", "unknown_cost")
+                           or "spent_usd" not in t or t["complete"] or abort):
+        return "campaign_end trailer needs a valid cost stop on an incomplete campaign with spent_usd"
     return None
 
 
@@ -569,7 +586,8 @@ def load(paths, notes=None):
                 notes.append(f"{p}: campaign incomplete: {t.get('attempted')} of "
                              f"{t.get('planned')} planned runs attempted"
                              + (f" (aborted at {t['aborted_at'][:80]!r}: {t['error'][:80]!r})"
-                                if "aborted_at" in t else ""))
+                                if "aborted_at" in t else "")
+                             + (f" ({t['stopped']}, charged ${t['spent_usd']:.4f})" if "stopped" in t else ""))
     return recs
 
 
@@ -738,7 +756,7 @@ class Report(str):
 
 
 WRITEBACK = ("written", "unchanged", "rejected")  # finish_auth's results (run.py)
-CODEX_ARMS = ("codex", "codex-sol")
+CODEX_ARMS = ("codex", "codex-sol", "codex-openai")
 USAGE_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens")
 
 
@@ -775,7 +793,7 @@ def _info_table(counted, arms):
             "Auth write-back is what the driver did with the staged login after each run (`written`: the "
             "refreshed login replaced the real one; `absent`: no record; `unknown`: a value finish_auth never writes). Codex usage is "
             "the sum of `turn.completed` usage from `codex exec --json` over the runs that reported all "
-            "three counts; it is never `tokens`, is not priced, and does not enter any total above.", "",
+            "three counts; it is never `tokens`. Only codex-openai uses it for a cost estimate.", "",
             "| arm | runs | written | unchanged | rejected | absent | unknown | usage runs | input | cached input "
             "| output |", "|---" * 11 + "|"] + rows
 
@@ -796,7 +814,11 @@ def render(recs, arms, allow_mixed=False, notes=()):
         seen.add(key)
     weakened = [r for r in counted if flags(r)]
     mixed, shared = mixed_arms(counted, arms), shared_mixed(counted)
-    both = sorted(set(arms) & PAIRED_ARMS) + sorted(set(arms) & FAIR_ARMS)
+    selected = set(arms)
+    cross_pair = bool(selected & OPENAI_ARMS and selected & (PAIRED_ARMS | FAIR_ARMS))
+    if cross_pair and not allow_mixed:
+        sys.exit("report: OpenAI API-key arms mixed with OAuth or fair arms; pass --allow-mixed to report anyway")
+    both = sorted(selected & PAIRED_ARMS) + sorted(selected & FAIR_ARMS)
     if set(arms) & PAIRED_ARMS and set(arms) & FAIR_ARMS and not allow_mixed:
         sys.exit(f"report: paired arms and fair arms in one report ({', '.join(both)}): codex has "
                  "no turn cap and no usage stream, so the arms are not comparable; pass "
@@ -820,6 +842,8 @@ def render(recs, arms, allow_mixed=False, notes=()):
              for t in tasks for a in arms}
 
     out = ["# Bench campaign report", ""]
+    if cross_pair:
+        out += ["**MIXED: OpenAI API-key arms shown with OAuth or fair arms. Do not compare across pairs.**", ""]
     if weakened or mixed or shared:
         out += [f"**MIXED: the fair-comparison invariant (chela#777) does not hold: "
                 f"{len(weakened)} weakened run(s), {len(mixed)} mixed arm(s), {len(shared)} "
@@ -841,6 +865,8 @@ def render(recs, arms, allow_mixed=False, notes=()):
         out += ["> Caveat: codex-sol: no turn cap, no token/cost metrics; chela-codex cost is "
                 "`unpriced` until chela prices the model. Only pass rate and wall time compare.",
                 ""]
+    if "codex-openai" in arms:
+        out += ["> Caveat: codex-openai has no turn cap; its cost is an estimate, not measured spend.", ""]
     out += ["## Pass counts (passed/counted runs, + excluded)", "",
             "| task | " + " | ".join(arms) + " |", "|---" * (len(arms) + 1) + "|"]
     for t in tasks:
@@ -885,6 +911,9 @@ def render(recs, arms, allow_mixed=False, notes=()):
             cost_cell = "unpriced"
         per_pass = (f"{sum(_cost(r) for r in full) / _passed(full):.4f}{star}"
                     if costs and _passed(full) else "-")
+        estimates = [r["cost_estimated_usd"] for r in runs if r.get("cost_estimated_usd") is not None]
+        if a == "codex-openai" and estimates:
+            cost_cell = f"{sum(estimates):.4f} (estimate; {len(estimates)}/{len(runs)} runs)"
         n_weak = sum(1 for r in runs if flags(r))
         missing = sum(1 for r in runs if r.get("metrics_missing") and not _unpriced_expected(r))
         part = f" ({len(walls)} of {len(runs)} runs)" if len(walls) < len(runs) else ""
@@ -962,7 +991,7 @@ def render(recs, arms, allow_mixed=False, notes=()):
         names = sorted({_md(r["harness"]) for r in other})
         out += ["", f"## Runs of arms not in --arms: {len(other)} ({', '.join(names)})"]
     text = Report("\n".join(out) + "\n")
-    text.mixed = bool(weakened or mixed or shared)
+    text.mixed = bool(cross_pair or weakened or mixed or shared)
     text.warnings = bool(warnings)
     return text
 
@@ -987,22 +1016,25 @@ def main():
     recs = load(a.files, notes)
     if a.arms is None:
         arms = list(DEFAULT_ARMS)
-        if not any(r.get("harness") in arms for r in recs):
-            # a campaign of the paired arms only: report them, in PAIRED_ORDER (B25)
-            present = {r.get("harness") for r in recs}
-            if present & PAIRED_ARMS and present <= PAIRED_ARMS | {None}:
-                arms = [x for x in PAIRED_ORDER if x in present]
-                print(f"report: arms chosen: {','.join(arms)} (no default arm present)",
-                      file=sys.stderr)
-                missing = [x for x in PAIRED_ORDER if x not in present]
-                if missing:  # one arm only: there is no pair to compare, and the file may be partial
-                    notes.append(f"only {','.join(arms)} has records; no records for "
-                                 f"{','.join(missing)}, so there are no paired deltas")
+        present = {r.get("harness") for r in recs}
+        if present & OPENAI_ARMS and present & (PAIRED_ARMS | FAIR_ARMS):
+            sys.exit("report: file contains OpenAI API-key arms and OAuth or fair arms; select --arms explicitly")
+        if not present & set(arms):
+            for order in (PAIRED_ORDER, OPENAI_ORDER):
+                if present & set(order) and present <= set(order) | {None}:
+                    arms = [x for x in order if x in present]
+                    print(f"report: arms chosen: {','.join(arms)} (no default arm present)",
+                          file=sys.stderr)
+                    missing = [x for x in order if x not in present]
+                    if missing:
+                        notes.append(f"only {','.join(arms)} has records; no records for "
+                                     f"{','.join(missing)}, so there are no paired deltas")
+                    break
     else:
         arms = [x for x in a.arms.split(",") if x]
     if not any(r.get("harness") in arms for r in recs):  # never exit 0 here
         sys.exit(f"report: no record matches --arms {','.join(arms)}; pass --arms with the arms "
-                 "in the file (for a paired campaign: --arms chela-codex,codex-sol)")
+                 "in the file (e.g. --arms chela-codex,codex-sol or --arms chela-openai,codex-openai)")
     text = render(recs, arms, a.allow_mixed, notes)
     print(text, end="")
     empty = empty_arms(recs, arms)

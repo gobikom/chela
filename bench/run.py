@@ -14,6 +14,7 @@ Safety contract (peer-review R2):
 """
 import argparse, difflib, hashlib, json, math, os, shlex, shutil, signal, subprocess, sys, tempfile, time
 import errno, re, stat, threading, traceback
+from decimal import Decimal
 from pathlib import Path
 
 from fixture_version import FIXTURE_DIGEST_VERSION
@@ -51,6 +52,10 @@ def _chela(model, binary=None):
 # (responses_api::wire_model, no registry gate); `gpt-6.2-sol` is in the codex CLI model list.
 # chela's usage price table does not list it yet, so chela-codex records no cost for it.
 PAIR_MODEL = "gpt-6.2-sol"
+OPENAI_MODEL = "gpt-6.1-terra"
+OPENAI_KEY = "OPENAI_API_KEY"
+CODEX_KEY = "CODEX_API_KEY"  # codex-cli 0.180.0 local exec's environment auth
+CODEX_OPENAI_HOME = "/tmp/chela-codex-home"
 CHELA_CODEX_PREFIX = "chatgpt-codex/"
 # codex-cli 0.172.0 removed --full-auto (checked against that version). The codex arms run codex's
 # own workspace-write sandbox, nested inside bwrap: tool commands stay offline, as under the old
@@ -69,6 +74,9 @@ HARNESSES = {
     # --json: codex-cli 0.172.0 `codex exec --json` prints events as JSONL (B26, `codex exec --help`)
     "codex-sol": lambda p, c: ["codex", "exec", "--json", "-m", PAIR_MODEL, *CODEX_SANDBOX,
                                "--skip-git-repo-check", p],
+    "chela-openai": _chela(OPENAI_MODEL),
+    "codex-openai": lambda p, c: ["codex", "exec", "--json", "-m", OPENAI_MODEL, *CODEX_SANDBOX,
+                                  "--skip-git-repo-check", p],
     "thclaws": lambda p, c: ["thclaws", "-p", p, "-m", "agent/claude-sonnet-5"],
     "dummy":   lambda p, c: ["sh", "-c", "echo dummy-harness-ran > harness-output.txt"],
 }
@@ -76,7 +84,7 @@ HARNESSES = {
 # "chela" = chela `process_end`). env_pass: env var NAMES copied from the operator's
 # environment; a missing one fails the run closed. Values never enter argv, records or logs.
 # Arms whose CLI has no turn-cap flag: their records carry turn_cap=null, turn_cap_unsupported.
-NO_TURN_CAP_ARMS = {"codex", "codex-sol"}
+NO_TURN_CAP_ARMS = {"codex", "codex-sol", "codex-openai"}
 ARM_META = {
     "claude-code":     {"model": "claude-sonnet-5-5", "metrics": "cc", "env_pass": ["ANTHROPIC_API_KEY"]},
     "chela-native":    {"model": "claude-sonnet-5-5", "metrics": "chela", "env_pass": ["ANTHROPIC_API_KEY"]},
@@ -88,6 +96,9 @@ ARM_META = {
     # OAuth, no env_pass: the token is the bound codex-auth dir, and CHELA_HOME points at it.
     "chela-codex":     {"model": CHELA_CODEX_PREFIX + PAIR_MODEL, "metrics": "chela",
                         "env_pass": [], "baseline": False, "chela_home": True},
+    "chela-openai":    {"model": OPENAI_MODEL, "metrics": "chela",
+                        "env_pass": [OPENAI_KEY], "baseline": False},
+    "codex-openai":    {"model": OPENAI_MODEL, "env_pass": [OPENAI_KEY], "baseline": False},
 }
 # codex-sol is deliberately NOT in ARM_META, like `codex`: codex's usage events are not a measured
 # metrics source (their schema is unverified against a live run), so tokens/cost stay unavailable
@@ -97,7 +108,7 @@ ARM_META = {
 #   jsonl  `codex exec --json`: stderr is captured apart (B34), so a plain stdout line is noise
 #          (stream_noise_lines), a defense in depth; only a line that opens a JSON object and does not parse is an error
 #   plain  `codex exec`: declares no JSON stream, nothing is parsed or counted
-STREAM_KIND = {"codex": "plain", "codex-sol": "jsonl", "dummy": "plain"}  # dummy prints no stream
+STREAM_KIND = {"codex": "plain", "codex-sol": "jsonl", "codex-openai": "jsonl", "dummy": "plain"}
 PARSE_SAMPLES_MAX, PARSE_SAMPLE_CLIP = 3, 120
 # chela's own info lines (B32, chela#1123) normally arrive on stderr, captured apart since B34; this
 # classifier is the fallback for one that still lands on a chela-* stdout: `[tag] text`
@@ -287,10 +298,11 @@ def auth_scan_text(raw_stdout, err_tail):
 
 
 VERIFY_DETAIL_CLIP = 400
-PINNED_CHELA_ARMS = {"chela-native", "chela-glm", "chela-codex"}
-# The pair that differs only in harness. Not FAIR_ARMS: codex has no turn cap, no env_pass and
-# no metrics stream, so the fair-arms invariant does not fit; test_paired_arms_* pins its own.
+PINNED_CHELA_ARMS = {"chela-native", "chela-glm", "chela-codex", "chela-openai"}
+# Keep OAuth staging and API-key auth separate. Both pairs differ in harness but are not fair
+# arms: Codex has no turn cap and no measured cost.
 PAIRED_ARMS = {"chela-codex", "codex-sol"}
+OPENAI_ARMS = {"chela-openai", "codex-openai"}
 # The arms the fair-arms invariant covers: same prompt, fixture, sandbox, timeout, cap.
 FAIR_ARMS = {"claude-code", "chela-native", "chela-glm", "claude-code-glm"}
 VERIFY_ALLOWLIST = {"cargo", "npm", "pnpm", "npx", "pytest", "python3", "vitest", "grep", "test", "diff"}
@@ -435,6 +447,8 @@ HARNESS_PROFILES = {
     # A staged copy of $CHELA_HOME/codex-auth/default.json, bound RW (a refresh rewrites it) at
     # ~/.chela/codex-auth; nothing else of the real CHELA_HOME and not ~/.codex (B23).
     "chela-codex": {"rw": [], "ro": [], "ro_chela_bin": True, "staged_auth": "chela"},
+    "chela-openai": {"rw": [], "ro": [], "ro_chela_bin": True},
+    "codex-openai": {"rw": [], "ro": ["~/.npm-global"]},
     "thclaws":     {"rw": ["~/.thclaws", "~/.claude/.credentials.json"],
                     "ro": ["~/ops/bin", "~/repos/agents/thclaws/target/release/thclaws"]},
     "chela-agent-sdk": {"rw": [], "ro": ["~/.claude/.credentials.json", CHELA_AGENT_SDK_BIN]},
@@ -620,7 +634,7 @@ AUTH_STOP_AFTER = 2  # consecutive auth-infra records that stop an arm
 USAGE_RE = re.compile(r"^error: unexpected argument '|^error: unrecognized subcommand '"
                       r"|^error: invalid value '[^']*' for '|^Usage: codex", re.M)
 USAGE_MAX_BYTES = 4096
-USAGE_ARMS = PAIRED_ARMS | {"codex"}
+USAGE_ARMS = PAIRED_ARMS | OPENAI_ARMS | {"codex"}
 INFRA_STOP_AFTER = {"auth": AUTH_STOP_AFTER, "harness_usage": 1}
 
 
@@ -674,6 +688,8 @@ def sandbox_cmd(inner, workdir, net, extra_ro=(), auth=False, harness=None, chel
             raise ValueError(f"{harness} needs a staged auth dir (stage_auth)")
         sub, dst = STAGE_LAYOUT[kind]
         cmd += ["--bind", os.path.join(str(auth_stage), sub), os.path.join(home, dst)]
+    if auth and harness == "codex-openai":
+        cmd += ["--dir", CODEX_OPENAI_HOME]  # fresh writable dir on the sandbox's /tmp tmpfs
     for pth in extra_ro:
         cmd += ["--ro-bind", str(pth), str(pth)]
     cmd += ["--bind", str(workdir), str(workdir), "--chdir", str(workdir)]
@@ -702,6 +718,9 @@ def arm_env(harness, ctx, environ=None):
         env["CHELA_HOME"] = os.path.join(env["HOME"], ".chela")
     if harness == "codex-sol":  # codex honours CODEX_HOME (codex-rs/utils/home-dir find_codex_home)
         env["CODEX_HOME"] = os.path.join(env["HOME"], ".codex")
+    if harness == "codex-openai":
+        env[CODEX_KEY] = env.pop(OPENAI_KEY)
+        env["CODEX_HOME"] = CODEX_OPENAI_HOME
     if meta.get("metrics") == "chela":
         env["CHELA_MAX_ITERATIONS"] = str(ctx["cap"])  # chela's turn cap; CC gets --max-turns
     return env
@@ -884,16 +903,55 @@ CODEX_USAGE_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens")
 def codex_usage(turns):
     """Sum of the `usage` of codex `turn.completed` events, or None unless there is at least one
     turn and every turn carries all three counts as ints (a partial sum would be an undercount).
-    Information only: it never feeds `tokens` (the field semantics are unverified, B26)."""
+    Information only for OAuth; the API-key arm uses it for a separate cost estimate."""
     if not turns:
         return None
     total = dict.fromkeys(CODEX_USAGE_KEYS, 0)
     for u in turns:
-        if not isinstance(u, dict) or any(_int(u.get(k)) is None or u[k] < 0 for k in CODEX_USAGE_KEYS):
+        if (not isinstance(u, dict) or any(_int(u.get(k)) is None for k in CODEX_USAGE_KEYS)
+                or u["cached_input_tokens"] > u["input_tokens"]):
             return None
         for k in CODEX_USAGE_KEYS:
             total[k] += u[k]
     return {**total, "turns": len(turns)}
+
+
+# USD per million tokens, standard tier, and long-prompt rates: chela-context/src/usage.rs
+# (builtin gpt-6.1-terra pricing and TERRA_LONG_PROMPT_TOKENS).
+TERRA_INPUT_RATE, TERRA_OUTPUT_RATE = 1.00, 5.00
+TERRA_CACHE_WRITE_RATE, TERRA_CACHE_READ_RATE = 1.25, 0.05
+TERRA_LONG_PROMPT_TOKENS = 272_000
+TERRA_LONG_INPUT_MULT, TERRA_LONG_OUTPUT_MULT = 2, 1.5
+
+
+def codex_cost_estimate(usage):
+    if not usage or any(_int(usage.get(k)) is None for k in CODEX_USAGE_KEYS):
+        return None
+    total, cached, output = (usage[k] for k in CODEX_USAGE_KEYS)
+    if cached > total:
+        return None
+    # Cached reads are included in total input; conservatively price all other input as writes.
+    inp = ((total - cached) * max(TERRA_INPUT_RATE, TERRA_CACHE_WRITE_RATE)
+           + cached * TERRA_CACHE_READ_RATE)
+    out = output * TERRA_OUTPUT_RATE
+    if total > TERRA_LONG_PROMPT_TOKENS:  # no per-call sizes: price the entire run at the upper tier
+        inp *= TERRA_LONG_INPUT_MULT
+        out *= TERRA_LONG_OUTPUT_MULT
+    return (inp + out) / 1_000_000
+
+
+def run_cost(rec):
+    """Measured or estimated spend; None means the reserve must stand in for it."""
+    if (rec.get("harness_exit_code", 0) != 0 or rec.get("harness_reported_exit_code", 0) != 0
+            or rec.get("stream_data_complete") is False or any(rec.get(k) for k in (
+                "timed_out", "harness_error", "metrics_missing", "metrics_partial", "stream_parse_errors",
+                "stream_drain_error", "usage_missing_calls", "unpriced_calls", "subagent_cost_missing"))):
+        return None
+    if rec["harness"] == "codex-openai":
+        return _num(rec.get("cost_estimated_usd"))
+    cost = _num(rec.get("cost_usd"))
+    sub = _num(rec.get("subagent_cost_usd", 0))
+    return Decimal(str(cost)) + Decimal(str(sub)) if cost is not None and sub is not None else None
 
 
 def cost_unpriced_expected(m):
@@ -1306,10 +1364,11 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
         rec["model"] = meta["model"]
         rec["baseline"] = meta.get("baseline", True)
         rec.update(ctx.get("identity") or {})
-    elif harness in PAIRED_ARMS:  # codex-sol: binary identity; codex reports no model or usage
+    elif harness == "codex-sol":  # binary identity and the pinned -m id
         rec.update(ctx.get("identity") or {})
-        rec["model"] = PAIR_MODEL  # the pinned -m id; there is no model_reported to compare
-        rec["metrics_unavailable"] = True
+        rec["model"] = PAIR_MODEL
+    if harness in {"codex-sol", "codex-openai"}:
+        rec["metrics_unavailable"] = True  # no reported model or measured cost
     if harness in NO_TURN_CAP_ARMS:  # codex exec has no turn-cap flag: say so, never claim one
         rec["turn_cap"], rec["turn_cap_unsupported"] = None, True
     rec["sandbox"] = harness != "dummy" and not NO_SANDBOX
@@ -1449,7 +1508,7 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
         raw_stream = b"".join(stream_chunks)
         raw_err, err_truncated, err_incomplete = err_reader.collect()
         raw_both = raw_stream + b"\n" + raw_err
-        if (harness in PAIRED_ARMS and rec["harness_exit_code"] != 0 and not timed_out
+        if (harness in PAIRED_ARMS | OPENAI_ARMS and rec["harness_exit_code"] != 0 and not timed_out
                 and AUTH_RE.search(auth_scan_text(raw_stream, err_reader.tail))):
             # a dead or missing login is infrastructure, not a task failure (B23): the report
             # excludes the run; the driver stops the arm after AUTH_STOP_AFTER in a row
@@ -1536,7 +1595,16 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
             rec["heartbeat_max_interval_s"] = 0
         if timed_out or stalls > 0 or stream_truncated:
             rec["stream_data_complete"] = False
-        if meta:
+        if harness == "codex-openai":
+            estimate = codex_cost_estimate(usage)
+            if (estimate is None or rec.get("stream_data_complete") is False or stream_parse_errors
+                    or rec.get("stream_drain_error") or rec["harness_exit_code"] != 0
+                    or event_counts.get("turn.failed")
+                    or event_counts.get("turn.started", 0) > usage["turns"]):
+                rec["metrics_missing"] = True
+            else:
+                rec["cost_estimated_usd"] = estimate
+        if meta and meta.get("metrics"):
             rec.update(extract_metrics(meta["metrics"], metric_events, secrets))
             rec.update(harness_outcome(meta["metrics"], metric_events, secrets))
             if harness == "chela-codex" and cost_unpriced_expected(dict(rec)):
@@ -1931,8 +1999,12 @@ class _Parser(argparse.ArgumentParser):
 def main():
     # The command line can carry a value too (an unknown argument is echoed): argparse's own
     # messages are scrubbed with the values of every arm, read before parsing (#776).
+    global SECRETS
     every = {n: os.environ[n] for m in ARM_META.values() for n in m.get("env_pass", [])
              if os.environ.get(n)}
+    if alias := os.environ.get(CODEX_KEY) or every.get(OPENAI_KEY):
+        every[CODEX_KEY] = alias
+    SECRETS = every
     ap = _Parser(secrets=every)
     ap.add_argument("--tasks", required=True, help="task YAML file or directory")
     ap.add_argument("--max-runs", type=int, required=True,
@@ -1940,7 +2012,11 @@ def main():
     ap.add_argument("--harness", required=True,
                     help="comma-separated arms: " + ",".join(sorted(HARNESSES)))
     ap.add_argument("--reps", type=int, default=1)
-    ap.add_argument("--chela-bin", help="pinned chela build (required for chela-native/chela-glm/chela-codex)")
+    ap.add_argument("--max-cost-usd", type=float, help="between-run spend cap (required for OpenAI API-key arms)")
+    ap.add_argument("--run-reserve-usd", type=float, default=0.60,
+                    help="minimum headroom for the next run (default $0.60)")
+    ap.add_argument("--chela-bin", help="pinned chela build (required for "
+                    + ",".join(sorted(PINNED_CHELA_ARMS)) + ")")
     ap.add_argument("--turn-cap", type=int, default=80)
     ap.add_argument("--load-max", type=float, default=6.0)
     ap.add_argument("--load-wait-max", type=float, default=1800)
@@ -1954,27 +2030,41 @@ def main():
     # env_pass values are redacted from every record, console line and exit message: a hostile
     # run could write one into a watched file (edit_diff), the stream or an exception message.
     # So they are known before anything is printed (#776).
-    global SECRETS
-    SECRETS = {n: os.environ[n] for h in harnesses for n in ARM_META.get(h, {}).get("env_pass", [])
-               if os.environ.get(n)}
+    selected = set(harnesses)
+    SECRETS = {n: every[n] for h in harnesses for n in ARM_META.get(h, {}).get("env_pass", []) if n in every}
+    if OPENAI_KEY in SECRETS and "codex-openai" in selected:
+        SECRETS[CODEX_KEY] = SECRETS[OPENAI_KEY]  # the child copy, never the operator's override
+    active_secrets = dict(SECRETS)
+    if CODEX_KEY in every and selected & OPENAI_ARMS and every[CODEX_KEY] != SECRETS.get(CODEX_KEY):
+        SECRETS["host:" + CODEX_KEY] = every[CODEX_KEY]
     # A short value cannot be redacted without false hits, and one that is also text of this
     # driver (a key like "attempted") cannot be told apart from its own output: both are refused
     # (fail closed), naming the var only. An unset one is env_missing per run.
-    short = sorted(n for n, v in SECRETS.items() if len(v) < SECRET_MIN)
+    short = sorted(n for n, v in active_secrets.items() if len(v) < SECRET_MIN)
     if short:
         _die(f"refused: env_pass {', '.join(short)} is under {SECRET_MIN} characters, too short "
              "to redact reliably")
     own = Path(__file__).read_text(errors="replace")
-    clash = sorted(n for n, v in SECRETS.items() if v in own)
+    clash = sorted(n for n, v in active_secrets.items() if v in own)
     if clash:
         _die(f"refused: env_pass {', '.join(clash)} is text that run.py itself writes, so it "
              "could not be redacted from the records")
     unknown = [h for h in harnesses if h not in HARNESSES]
     if not harnesses or unknown or len(set(harnesses)) != len(harnesses):
         _die(f"--harness: unknown or repeated arm in {a.harness!r}")
+    if selected & OPENAI_ARMS:
+        if selected & (PAIRED_ARMS | FAIR_ARMS):
+            _die("run the OpenAI API-key arms separately from the OAuth pair and fair arms")
+        if a.max_cost_usd is None:
+            _die("--max-cost-usd is required for the OpenAI API-key arms")
+    for flag, amount in (("--max-cost-usd", a.max_cost_usd), ("--run-reserve-usd", a.run_reserve_usd)):
+        if amount is not None and (not math.isfinite(amount) or amount <= 0):
+            _die(f"{flag} must be finite and > 0")
+    budget = Decimal(str(a.max_cost_usd)) if a.max_cost_usd is not None else None
+    reserve, spent, unknown_streak, stopped = Decimal(str(a.run_reserve_usd)), Decimal(0), 0, None
     # plain codex is refused --no-sandbox too, as defense in depth: its sandbox is codex's own,
     # nested in bwrap (B25)
-    sandbox_required = sorted((FAIR_ARMS | PAIRED_ARMS | {"codex"}) & set(harnesses))
+    sandbox_required = sorted((FAIR_ARMS | PAIRED_ARMS | OPENAI_ARMS | {"codex"}) & selected)
     if a.no_sandbox and sandbox_required:
         _die(f"--no-sandbox is refused for {','.join(sandbox_required)}: the fair and paired arms must "
              "share the sandbox, and an arm that turns its own sandbox off needs bwrap")
@@ -1985,7 +2075,8 @@ def main():
     chela_bin = None
     if PINNED_CHELA_ARMS & set(harnesses):
         if not a.chela_bin:
-            _die("--chela-bin is required for chela-native/chela-glm/chela-codex (a pinned build)")
+            _die("--chela-bin is required for " + ",".join(sorted(PINNED_CHELA_ARMS & selected))
+                 + " (a pinned build)")
         chela_bin = os.path.realpath(os.path.expanduser(a.chela_bin))
         if chela_bin == os.path.realpath(os.path.expanduser("~/ops/bin/chela")):
             _die("--chela-bin must be a pinned build, not ~/ops/bin/chela (deploys move it)")
@@ -2040,6 +2131,9 @@ def main():
             for rep, task, harness in plan:
                 if harness in auth_stopped:
                     continue
+                if budget is not None and spent + reserve > budget:
+                    stopped = "cost_cap"
+                    break
                 at = f"{task['id']}/{harness}/r{rep}"  # named in the trailer if this run aborts the campaign
                 ok, load = wait_for_load(a.load_max, a.load_wait_max, log=_say)
                 ctx = {"cap": a.turn_cap, "chela_bin": chela_bin, "nice": a.nice, "rep": rep,
@@ -2062,6 +2156,17 @@ def main():
                                "error": f"infra_error:{type(e).__name__}: {e}",
                                "traceback": tb, "load1_at_start": ctx["load1"],
                                "passed": False}
+                if budget is not None and ok:
+                    cost = run_cost(rec)
+                    if cost is None:
+                        spent += reserve
+                        rec["cost_reserve_charged_usd"] = float(reserve)
+                        unknown_streak += 1
+                    else:
+                        cost = Decimal(str(cost))
+                        spent += cost
+                        reserve = max(reserve, cost)
+                        unknown_streak = 0
                 line = serialize_record(rec, SECRETS)
                 out.write(line + "\n")
                 out.flush()
@@ -2079,25 +2184,42 @@ def main():
                         why = ("its CLI rejected the command line (usage error); check the "
                                "installed CLI version against the argv in HARNESSES"
                                if sig == "harness_usage" else
-                               f"{n} auth failures in a row; log in again and re-run it")
+                               (f"{n} auth failures in a row; check the supplied API key" if harness in OPENAI_ARMS
+                                else f"{n} auth failures in a row; log in again and re-run it"))
                         _say(f"STOPPING {harness}: {why}", file=sys.stderr)
                 counts["attempted"] += 1
                 kind = "skipped" if rec.get("skipped") else "errored" if rec.get("error") else "counted"
                 counts[kind] += 1
                 if kind == "counted":
                     counted_by[harness] += 1
+                cost_text = rec.get("cost_usd", "-")
+                if "cost_estimated_usd" in rec:
+                    cost_text = f"{rec['cost_estimated_usd']} (estimate)"
+                if "cost_reserve_charged_usd" in rec:
+                    cost_text = f"{rec['cost_reserve_charged_usd']} (reserve; unknown cost)"
                 _say(f"r{rep} {rec.get('task_id')} {harness}: passed={rec.get('passed')} "
-                      f"wall={rec.get('wall_secs', '-')}s cost={rec.get('cost_usd', '-')} "
+                      f"wall={rec.get('wall_secs', '-')}s cost={cost_text} "
                       f"skipped={rec.get('skipped', '')} error={rec.get('error', '')}")
                 at = None  # cleared last: a failure in anything above still names this run
+                if unknown_streak >= 2 and counts["attempted"] < len(plan):
+                    stopped = "unknown_cost"
+                    break
         finally:  # an interrupted campaign is told apart from a complete one by this line
             trailer = {"campaign_end": True, "planned": len(plan), **counts,
                        "complete": counts["attempted"] == len(plan)}
+            if budget is not None:
+                trailer["spent_usd"] = float(spent)
+                if stopped:
+                    trailer["stopped"] = stopped
             if at and sys.exc_info()[0] and not trailer["complete"]:  # which run aborted it; the class only
                 trailer.update(aborted_at=at, error=sys.exc_info()[0].__name__)
             out.write(serialize_record(trailer, SECRETS) + "\n")
     _say(f"runs: planned {len(plan)}, attempted {counts['attempted']}, counted {counts['counted']}, "
           f"skipped {counts['skipped']}, errored {counts['errored']}")
+    if stopped:
+        _say(f"run: campaign incomplete: {stopped}, charged ${spent} after {counts['attempted']} run(s)",
+             file=sys.stderr)
+        sys.exit(EXIT_CAMPAIGN_INCOMPLETE)
     if counts["counted"] == 0:
         _die("no run was counted (every run was skipped or errored)")
     none = [h for h, n in counted_by.items() if n == 0]

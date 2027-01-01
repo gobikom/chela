@@ -1,0 +1,221 @@
+"""Offline API-key pair and cost-cap regressions. No real CLI or network."""
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+import report
+import run
+from test_run import CHELA_END, ctx, rec_for_report, run_main, sandbox_on, write_task  # noqa: F401
+
+
+ARMS = ("chela-openai", "codex-openai")
+FAKE_KEY = "made-up-openai-key-for-n24"
+HOST_ALIAS = "unrelated-fake-codex-key-for-n24"
+REAL_RUN_ONE = run.run_one
+
+
+@pytest.fixture
+def campaign(tmp_path, monkeypatch, ctx):
+    task = write_task(tmp_path, "t1")
+    out = tmp_path / "out.jsonl"
+    monkeypatch.setenv("OPENAI_API_KEY", FAKE_KEY)
+    monkeypatch.setenv("CODEX_API_KEY", HOST_ALIAS)
+    monkeypatch.setattr(run, "sandbox_available", lambda: True)
+    monkeypatch.setattr(run, "read_load1", lambda: 0.1)
+    monkeypatch.setattr(run, "harness_identity", lambda _: ctx["identity"])
+    monkeypatch.setattr(run, "stage_auth", lambda *_: pytest.fail("must not stage OAuth"))
+    monkeypatch.setattr(run, "paired_preflight", lambda *_: pytest.fail("must not read OAuth"))
+    monkeypatch.setattr(run, "run_one", lambda *_: pytest.fail("must not start a run"))
+    Path(ctx["chela_bin"]).chmod(0o700)
+
+    def drive(*opts, arms="dummy", reps=1):
+        run_main(monkeypatch, "--tasks", str(task), "--out", str(out), "--harness", arms,
+                 "--chela-bin", ctx["chela_bin"], "--nice", "0", "--reps", str(reps),
+                 "--max-runs", str(reps * len(arms.split(","))), *opts)
+
+    return drive, out
+
+
+def test_insufficient_headroom_before_first_run(campaign):
+    drive, out = campaign
+    with pytest.raises(SystemExit) as e:
+        drive("--max-cost-usd", "0.59")
+    assert e.value.code == 5
+    assert [json.loads(line) for line in out.read_text().splitlines()] == [
+        {"campaign_end": True, "planned": 1, "attempted": 0, "counted": 0, "skipped": 0,
+         "errored": 0, "complete": False, "stopped": "cost_cap", "spent_usd": 0}]
+    notes = []
+    assert report.load([out], notes) == []
+    assert "cost_cap" in notes[0]
+
+
+@pytest.mark.parametrize("flag", ["--max-cost-usd", "--run-reserve-usd"])
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf"])
+def test_invalid_amount_refused(campaign, flag, value):
+    drive, out = campaign
+    with pytest.raises(SystemExit, match=f"{flag} must be finite and > 0"):
+        drive(f"{flag}={value}")
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("arm", ARMS)
+def test_key_arms_require_cap_and_sandbox(campaign, arm):
+    drive, out = campaign
+    with pytest.raises(SystemExit, match="--max-cost-usd is required"):
+        drive(arms=arm)
+    with pytest.raises(SystemExit, match="--no-sandbox is refused"):
+        drive("--max-cost-usd", "1", "--no-sandbox", arms=arm)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("other", ["codex-sol", "chela-native"])
+def test_key_campaign_must_be_separate(campaign, other):
+    drive, out = campaign
+    with pytest.raises(SystemExit, match="separately"):
+        drive("--max-cost-usd", "1", arms=f"chela-openai,{other}")
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("costs,cap,reserve,attempted,spent,stop,charges", [
+    ([{"cost_usd": .1, "subagent_cost_usd": .1}] * 4, "0.8", "0.6", 2, .4, "cost_cap", []),
+    ([{"cost_usd": .7}] * 4, "1.35", "0.6", 1, .7, "cost_cap", []),
+    ([{"cost_usd": .8}] * 4, "0.6", "0.6", 1, .8, "cost_cap", []),
+    ([{}, {"cost_usd": .1}, {"harness_exit_code": 1, "cost_usd": .01}], "2", "0.4", 3, .9, None, [.4, .4]),
+    ([{"timed_out": True, "cost_usd": .01}, {}, {"cost_usd": .1}], "5", "0.6", 2, 1.2, "unknown_cost", [.6, .6]),
+], ids=["mid-with-helpers-and-equality", "raised-reserve", "can-overshoot", "unknown-reset", "two-unknowns"])
+def test_cost_schedule(campaign, monkeypatch, costs, cap, reserve, attempted, spent, stop, charges):
+    drive, out = campaign
+    called = []
+
+    def fake(task, arm, root, context):
+        called.append(context["rep"])
+        return {"task_id": task["id"], "harness": arm, "rep": context["rep"], "passed": False,
+                **costs[context["rep"] - 1]}
+
+    monkeypatch.setattr(run, "run_one", fake)
+    args = ("--max-cost-usd", cap, "--run-reserve-usd", reserve)
+    if stop:
+        with pytest.raises(SystemExit) as e:
+            drive(*args, reps=len(costs))
+        assert e.value.code == 5
+    else:
+        drive(*args, reps=len(costs))
+    assert called == list(range(1, attempted + 1))
+    records = report.load([out])
+    trailer = json.loads(out.read_text().splitlines()[-1])
+    assert trailer["attempted"] == attempted and trailer.get("stopped") == stop
+    assert trailer["spent_usd"] == spent
+    assert [r["cost_reserve_charged_usd"] for r in records if "cost_reserve_charged_usd" in r] == charges
+
+
+@pytest.mark.parametrize("inp,cached,output,dollars", [
+    (100_000, 40_000, 5_000, .102),
+    (272_000, 72_000, 10_000, .3036),
+    (272_001, 72_001, 10_000, .5822001),
+    (10, 11, 1, None),
+])
+def test_codex_cost_arithmetic(inp, cached, output, dollars):
+    usage = {"input_tokens": inp, "cached_input_tokens": cached, "output_tokens": output}
+    assert run.codex_cost_estimate(usage) == (pytest.approx(dollars) if dollars is not None else None)
+
+
+def test_new_argv_and_writable_codex_home_without_login(ctx, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "operator-codex"))
+    monkeypatch.setattr(run, "sandbox_available", lambda: True)
+    env = {"OPENAI_API_KEY": FAKE_KEY, "CODEX_API_KEY": HOST_ALIAS}
+    chela, ce = run.build_run_cmd(ARMS[0], "P", tmp_path / "work", ctx, env)
+    codex, co = run.build_run_cmd(ARMS[1], "P", tmp_path / "work", ctx, env)
+    assert chela[-9:] == [ctx["chela_bin"], "-p", "P", "--output-format", "stream-json", "--model",
+                          "gpt-6.1-terra", "--policy", "allow-all"]
+    assert codex[-9:] == ["codex", "exec", "--json", "-m", "gpt-6.1-terra", "-s", "workspace-write",
+                          "--skip-git-repo-check", "P"]
+    assert chela[0] == codex[0] == "bwrap"
+    assert ce["OPENAI_API_KEY"] == co["CODEX_API_KEY"] == FAKE_KEY
+    assert "CODEX_API_KEY" not in ce and "OPENAI_API_KEY" not in co
+    assert ce["CHELA_MAX_ITERATIONS"] == "80" and "CHELA_MAX_ITERATIONS" not in co
+    assert codex[codex.index("--dir") + 1] == co["CODEX_HOME"]
+    assert co["CODEX_HOME"].startswith("/tmp/") and "--tmpfs" in codex
+    assert str(tmp_path / ".codex") not in codex and str(tmp_path / "operator-codex") not in codex
+    assert env["CODEX_API_KEY"] == HOST_ALIAS
+    assert run.arm_prefixes("chela-openai") == run.arm_prefixes("chela-codex")
+    assert not run.arm_prefixes("codex-openai")  # its state is outside the fixture
+
+
+@pytest.mark.parametrize("arm,child_var", [(ARMS[0], "OPENAI_API_KEY"), (ARMS[1], "CODEX_API_KEY")])
+def test_key_redacted_through_real_driver_and_fake_child(campaign, monkeypatch, capsys, arm, child_var):
+    drive, out = campaign
+    event = (CHELA_END if arm == ARMS[0] else
+             {"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 40,
+                                                    "output_tokens": 5}})
+    shell = (f'printf "%s\\n" \'{json.dumps(event)}\'; '
+             f'printf "warning: %s\\n" "${child_var}" >&2')
+    monkeypatch.setitem(run.HARNESSES, arm, lambda *_: ["sh", "-c", shell])
+    monkeypatch.setattr(run, "sandbox_cmd", lambda argv, *_a, **_kw: argv)
+
+    def check(task, harness, root, context):
+        argv, env = run.build_run_cmd(harness, task["prompt"], root, context)
+        assert context["secrets"][child_var] == env[child_var] == FAKE_KEY
+        assert all(FAKE_KEY not in arg and HOST_ALIAS not in arg for arg in argv)
+        return REAL_RUN_ONE(task, harness, root, context)
+
+    monkeypatch.setattr(run, "run_one", check)
+    drive("--max-cost-usd", "1", arms=arm)
+    stdout, stderr = capsys.readouterr()
+    assert all(key not in stdout + stderr + out.read_text() for key in (FAKE_KEY, HOST_ALIAS))
+    record, trailer = [json.loads(line) for line in out.read_text().splitlines()]
+    assert record["model"] == "gpt-6.1-terra" and not record.get("auth_writeback")
+    assert "<redacted>" in str(record["stderr_warning_samples"])
+    if arm == ARMS[1]:
+        assert "cost_usd" not in record and record["turn_cap"] is None
+        assert record["cost_estimated_usd"] == pytest.approx(.000102)
+        assert trailer["spent_usd"] == record["cost_estimated_usd"]
+    else:
+        assert record["cost_usd"] == .09 and record["turn_cap"] == 80
+
+
+@pytest.mark.parametrize("arm", ARMS)
+@pytest.mark.parametrize("var,value", [("OPENAI_API_KEY", FAKE_KEY), ("CODEX_API_KEY", HOST_ALIAS)])
+def test_key_redacted_from_exceptions_and_argparse(campaign, monkeypatch, capsys, arm, var, value):
+    drive, out = campaign
+    monkeypatch.setenv(var, value)
+    with pytest.raises(SystemExit) as e:
+        drive("--max-cost-usd", "2", "--" + value, arms=arm)
+    assert e.value.code == 2
+
+    def crash(*_):
+        raise RuntimeError(value)
+
+    monkeypatch.setattr(run, "run_one", crash)
+    with pytest.raises(SystemExit):
+        drive("--max-cost-usd", "2", arms=arm)
+    stdout, stderr = capsys.readouterr()
+    assert all(key not in stdout + stderr + out.read_text() for key in (FAKE_KEY, HOST_ALIAS))
+    assert "<redacted>" in stderr and "<redacted>" in out.read_text()
+
+
+def test_openai_report_pair_default_selection_estimate_and_no_mixing(tmp_path, monkeypatch, capsys):
+    chela = rec_for_report(ARMS[0], 1, True, model="gpt-6.1-terra", model_reported="gpt-6.1-terra")
+    codex = rec_for_report(ARMS[1], 1, False, model="gpt-6.1-terra", model_reported=None,
+                           metrics_unavailable=True, turn_cap=None, turn_cap_unsupported=True,
+                           cost_usd=None, cost_estimated_usd=.05)
+    p = tmp_path / "r.jsonl"
+    p.write_text("\n".join(map(json.dumps, [chela, codex])))
+    monkeypatch.setattr(sys, "argv", ["report.py", str(p)])
+    with pytest.raises(SystemExit) as e:
+        report.main()
+    assert e.value.code == report.EXIT_WARNINGS  # deliberately no trailer
+    stdout, stderr = capsys.readouterr()
+    assert "chela-openai,codex-openai" in stderr
+    assert "chela-openai − codex-openai (harness gap, pp)" in stdout
+    assert "0.0500 (estimate; 1/1 runs)" in stdout
+    assert "codex-openai − chela-openai (harness gap, pp)" in report.render([chela, codex], ARMS[::-1])
+    for other in ("codex-sol", "chela-native"):
+        with pytest.raises(SystemExit, match="OpenAI API-key arms mixed"):
+            report.render([chela], [ARMS[0], other])
+        with p.open("a") as f:
+            f.write("\n" + json.dumps(rec_for_report(other, 1, True)))
+        with pytest.raises(SystemExit, match="select --arms explicitly"):
+            report.main()
