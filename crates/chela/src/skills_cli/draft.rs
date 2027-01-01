@@ -1,12 +1,13 @@
-//! The tools section of `chela skills create --from-last-task` (chela#45): names and counts from
+//! The tools section of `chela skills create --from-last-task` (chela#45): tool names from
 //! the newest stored session of this folder that used a tool. No text of the session is copied.
+//! No counts: an `agent/` turn is stored with each tool name once.
 use super::{redactor, Failure};
 use chela_context::store::{list_sessions, SessionStore};
 use chela_context::{
     open_read_only, session_messages, CanonicalCwd, ContentBlock, ConversationMessage, MessageRole,
 };
 use chela_transport::scrub::final_mask;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -21,9 +22,10 @@ pub(super) fn tools_used(cwd: &Path) -> Result<String, Failure> {
     }
     let db = open_read_only(&path).map_err(|_| IO)?;
     let (sessions, _) = list_sessions(&db, Some(&cwd)).map_err(|_| IO)?;
+    // A row that cannot be read is skipped, as in `sessions list`.
     for session in sessions {
         let transcript = session_messages(&db, &session.id, Some(&cwd)).map_err(|_| IO)?;
-        let mut counts = BTreeMap::<String, usize>::new();
+        let mut names = BTreeSet::<String>::new();
         for stored in transcript.messages {
             let message = ConversationMessage::from_stored(&stored.message_json).map_err(|_| IO)?;
             if message.role != MessageRole::Assistant {
@@ -33,14 +35,11 @@ pub(super) fn tools_used(cwd: &Path) -> Result<String, Failure> {
                 ContentBlock::ToolUse { name, .. } => Some(name),
                 _ => None,
             });
-            for name in message.bridge_tools.into_iter().chain(called) {
-                if is_tool_name(&name) {
-                    *counts.entry(name).or_default() += 1;
-                }
-            }
+            names.extend(message.bridge_tools.into_iter().chain(called));
         }
-        if !counts.is_empty() {
-            return Ok(render(counts));
+        if !names.is_empty() {
+            names.retain(|name| is_tool_name(name));
+            return render(names);
         }
     }
     Err(NO_TASK)
@@ -54,12 +53,14 @@ fn is_tool_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-fn render(counts: BTreeMap<String, usize>) -> String {
+fn render(names: BTreeSet<String>) -> Result<String, Failure> {
+    if names.is_empty() {
+        return Err(NO_TASK);
+    }
     let redactor = redactor();
     let mut text = "\n## Tools the last task used\n\n".to_owned();
-    for (name, count) in counts {
-        let name = redactor.one_line_safe(&name);
-        let _ = writeln!(text, "- {}: {count}", final_mask(&name));
+    for name in names {
+        let _ = writeln!(text, "- {}", final_mask(&redactor.one_line_safe(&name)));
     }
-    text
+    Ok(text)
 }

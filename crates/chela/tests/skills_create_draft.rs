@@ -99,7 +99,7 @@ fn tool(name: &str) -> ContentBlock {
 const TOOLS: &str = "\n## Tools the last task used\n\n";
 
 #[test]
-fn draft_is_the_starter_plus_tool_counts_of_the_newest_local_task_and_no_text() {
+fn draft_is_the_starter_plus_tool_names_of_the_newest_local_task_and_no_text() {
     let f = Fixture::new();
     f.seed(&f.cwd, vec![Msg::assistant(vec![tool("glob_search")])]);
     let mut bridge = Msg::assistant(vec![ContentBlock::Text {
@@ -134,9 +134,16 @@ fn draft_is_the_starter_plus_tool_counts_of_the_newest_local_task_and_no_text() 
     let (head, tools) = text.split_once(TOOLS).unwrap();
     assert_eq!(head, starter.replace("\"plain\"", "\"recap\""));
     let mut rows: Vec<_> = tools.lines().collect();
-    rows.retain(|row| !row.starts_with("- [REDACTED"));
-    assert_eq!(rows, ["- bash: 1", "- read_file: 2", "- write_file: 1"]);
-    assert_eq!(tools.lines().count(), 4, "{tools}");
+    rows.sort_unstable();
+    assert_eq!(
+        rows,
+        [
+            "- [REDACTED:OPENAI_API_KEY]",
+            "- bash",
+            "- read_file",
+            "- write_file"
+        ]
+    );
     assert!(!text.contains(SECRET), "{text}");
 
     let (stdout, _) = f.run(&["create", "another", "--from-last-task"], 0);
@@ -173,5 +180,12 @@ fn draft_without_a_local_task_that_used_tools_writes_nothing() {
     f.seed(&other, vec![Msg::assistant(vec![tool("bash")])]);
     no_task();
     f.seed(&f.cwd, vec![Msg::user_text("only text")]);
+    no_task();
+    // The newest task that used a tool decides, also when no name of it can be shown.
+    f.seed(&f.cwd, vec![Msg::assistant(vec![tool("bash")])]);
+    f.seed(
+        &f.cwd,
+        vec![Msg::assistant(vec![tool("a name\nwith text")])],
+    );
     no_task();
 }

@@ -50,14 +50,15 @@ Create does not change the global switch for a starter. `--json` prints exactly 
 ### Tools of the last task
 
 `chela skills create NAME --from-last-task [--json]` writes the same starter and adds a list of the
-tools, each with the number of calls, from the newest stored session of this exact folder that used a
-tool. It looks at the newest 50 sessions of the folder; headless and helper runs count too if they
-saved a session. If none of them used a tool it exits 1 with `no_task` and writes nothing. Calls that
-compaction removed from the stored session are not counted.
+tools that the newest stored session of this exact folder that used a tool called. It looks at the
+newest 50 sessions of the folder that can be read; headless and helper runs count too if they saved a
+session. If none of them used a tool, or no tool name can be shown, it exits 1 with `no_task` and
+writes nothing. The list can miss tools: calls that compaction removed from the stored session, and
+names after the first 32 of one `agent/` turn, are not stored.
 
-Only tool names and counts are copied: no prompt, answer, tool input or output, path or session ID.
-Write what the task was in your own words. A tool name is shown only if it is 1 to 64 letters, digits,
-`_` or `-`, and it is masked like other session text. JSON adds `"from_last_task":true`.
+Only tool names are copied: no prompt, answer, tool input or output, path or session ID. Write what
+the task was in your own words. A tool name is shown only if it is 1 to 64 letters, digits, `_` or
+`-`, and it is masked like other session text. JSON adds `"from_last_task":true`.
 
 | Exit | Codes |
 | --- | --- |
