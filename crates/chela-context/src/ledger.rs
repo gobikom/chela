@@ -2048,7 +2048,7 @@ fn count_col(r: &rusqlite::Row, idx: usize, task_id: i64) -> Result<u64, LedgerE
 /// payload and stderr. The scan collects its rows before any filesystem call, never fails on a
 /// non-text cwd (counted as `unresolvable_rows`), and is memoized per process per ledger with
 /// a single-flight slot; the cached outcome includes failures and has no invalidation (lives
-/// for the process; see README). A status this build cannot read is `UnreadableStatus`, never
+/// for the process; see docs/hooks.md). A status this build cannot read is `UnreadableStatus`, never
 /// skipped, also in a queue a cap leaves out. A `queue`, `status` or `reason` that is not
 /// valid text is `UnreadableField` (task id, column and cause); any other column failure
 /// keeps its SQL error. A reason cut by the char cap, the SQL prefix or at a NUL byte ends in
@@ -2309,7 +2309,7 @@ struct LegacyEntry {
 /// (I-digest-bounded, chela#134). Per-cwd counts are derived from it with no filesystem calls.
 /// The outcome (including a failed SQL scan and its reason, or `unresolvable_rows`) is cached:
 /// after the first scan, a digest for this ledger never rescans in this process. The memo has
-/// no invalidation: it lives for the life of the process (see README).
+/// no invalidation: it lives for the life of the process (see docs/hooks.md).
 struct LegacyScan {
     entries: Vec<LegacyEntry>,
     total_cwds: u64,
