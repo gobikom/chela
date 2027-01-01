@@ -363,9 +363,11 @@ impl ResponsesApiClient {
         // reported after the loop so the user sees the CAUSE, not just a
         // generic "may be truncated" warning (multi-agent review R2).
         let mut stream_error: Option<String> = None;
-        let mut stream = response.bytes_stream();
+        use futures_util::{stream, StreamExt};
+        // The last event counts without its blank line: some servers close right after it.
+        let end = stream::iter([Ok("\n\n".into())]);
+        let mut stream = response.bytes_stream().chain(end);
 
-        use futures_util::StreamExt;
         while let Some(result) = stream.next().await {
             let bytes = result.map_err(|error| {
                 report_dropped_warnings_for(
@@ -2524,12 +2526,8 @@ mod tests {
             "event: response.function_call_arguments.delta\ndata: {\"delta\":\"{}\"}\n\n",
             "event: response.output_text.delta\ndata: {\"delta\":\"lo\"}\n\n",
         );
-        let run = |live: bool, completed: bool| {
-            let end = if completed {
-                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n"
-            } else {
-                ""
-            };
+        const END: &str = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n";
+        let run = |live: bool, end: &str| {
             let sse = format!("{TEXT}{end}");
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
             let addr = listener.local_addr().expect("addr");
@@ -2565,9 +2563,16 @@ mod tests {
             server.join().expect("server");
             (outcome.expect("stream"), deltas)
         };
-        let ((live_events, live_done), deltas) = run(true, true);
-        let ((plain_events, plain_done), none) = run(false, true);
-        let ((cut_events, cut_done), _) = run(false, false);
+        let ((live_events, live_done), deltas) = run(true, END);
+        let ((plain_events, plain_done), none) = run(false, END);
+        let ((cut_events, cut_done), _) = run(false, "");
+        for unterminated in [END.trim_end(), &END[..END.len() - 1]] {
+            let ((events, done), _) = run(false, unterminated);
+            assert!(
+                done && events == plain_events,
+                "{unterminated:?}: {events:?}"
+            );
+        }
         assert!(!cut_done);
         assert!(
             !cut_events.contains(&AssistantEvent::MessageStop),
