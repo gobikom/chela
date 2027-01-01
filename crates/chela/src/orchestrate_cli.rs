@@ -12,7 +12,7 @@ use chela_context::redactor::SecretRedactor;
 use chela_context::worker_result::CostSummary;
 use chela_context::{open_read_only, SessionStore};
 use chela_kernel::config::SandboxPreset;
-use chela_kernel::gate::sanitize_reason;
+use chela_kernel::gate::sanitize_text;
 use chela_kernel::supervisor::TickOutcome;
 use chela_transport::ExitCode;
 use rusqlite::Connection;
@@ -1021,12 +1021,18 @@ impl LoopHooks for Observer {
 }
 
 fn safe_reason(r: &SecretRedactor, s: &str) -> String {
-    sanitize_reason(&r.one_line_safe(s))
+    let safe = report_safe_text(r, s);
+    safe[..safe.floor_char_boundary(chela_kernel::REASON_MAX_BYTES)].to_owned()
+}
+
+fn report_safe_text(r: &SecretRedactor, text: &str) -> String {
+    let safe = sanitize_text(&r.one_line_safe(text), usize::MAX).replace(['\n', '\t'], " ");
+    // Gate cleaning can turn a joiner into the space inside a configured value.
+    chela_transport::scrub::final_mask(&r.one_line_safe(&safe)).into_owned()
 }
 
 fn report_preview(r: &SecretRedactor, text: &str) -> Option<String> {
-    let safe = chela_kernel::gate::sanitize_text(&r.one_line_safe(text), usize::MAX);
-    let safe = chela_transport::scrub::final_mask(&safe);
+    let safe = report_safe_text(r, text);
     (!safe.trim().is_empty())
         .then(|| crate::sessions::cap_at(&safe, chela_kernel::REASON_MAX_BYTES))
 }
@@ -1700,6 +1706,55 @@ mod tests {
             let report = BatchReport::read(&db, "batch", &snapshot, &r).unwrap();
             assert_eq!(report.tasks[0]["answer"], expected);
         }
+    }
+
+    fn cleaned_value_fixture() -> SecretRedactor {
+        SecretRedactor::new(&HashMap::from([(
+            "TEST_KEY".into(),
+            "fictional-value for-tests".into(),
+        )]))
+    }
+
+    #[test]
+    fn report_title_masks_a_value_formed_by_gate_cleaning() {
+        let r = cleaned_value_fixture();
+        let spec = json!({"prompt": "Title: fictional-value\u{200d}for-tests"});
+        assert_eq!(
+            report_title(&r, &spec.to_string()).as_deref(),
+            Some("Title: [REDACTED:TEST_KEY]")
+        );
+    }
+
+    #[test]
+    fn report_answer_masks_a_value_formed_by_gate_cleaning() {
+        let f = Fixture::new();
+        assert_eq!(f.drive("done").0, SupervisorExit::Code(ExitCode::Clean));
+        let db = f.db();
+        let mut snapshot = Snapshot::read(f.scope().rows(&db).unwrap(), &db).unwrap();
+        snapshot.tasks[0].0.result_json =
+            Some(json!({"summary": "Answer: fictional-value\u{200d}for-tests"}).to_string());
+        let report = BatchReport::read(&db, "batch", &snapshot, &cleaned_value_fixture()).unwrap();
+        assert_eq!(report.tasks[0]["answer"], "Answer: [REDACTED:TEST_KEY]");
+    }
+
+    #[test]
+    fn safe_reason_masks_a_value_formed_by_gate_cleaning() {
+        assert_eq!(
+            safe_reason(
+                &cleaned_value_fixture(),
+                "Reason: fictional-value\u{200d}for-tests"
+            ),
+            "Reason: [REDACTED:TEST_KEY]"
+        );
+    }
+
+    #[test]
+    fn report_preview_masks_an_unregistered_docker_token_before_the_cut() {
+        let r = SecretRedactor::new(&HashMap::new());
+        let head = format!("{} ", "x".repeat(179));
+        let text = format!("{head}dckr_pat_Fake0123456789abcDEFghiJK tail");
+        assert_eq!(r.one_line_safe(&text), text);
+        assert_eq!(report_preview(&r, &text), Some(format!("{head}…")));
     }
 
     #[test]

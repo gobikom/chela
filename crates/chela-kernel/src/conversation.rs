@@ -7356,6 +7356,15 @@ where
         // regardless of push order (replaces the pop()-based cleanup whose
         // correctness depended on that order).
         // chela#651 P1d-2: queued notes lead the prompt; a skipped duplicate keeps them for the next.
+        // Only an attachment can be rolled back before its first request; keep its queued notes.
+        let attachment_notes = (!resending && !self.turn_attachment_block.is_empty()).then(|| {
+            let ledger = &self.user_shell_ledger;
+            (
+                ledger.shared.clone(),
+                ledger.edited.clone(),
+                ledger.file_replays.clone(),
+            )
+        });
         let input_str = if self.wake_check.is_some() {
             self.user_shell_ledger.file_replay_notes(&input_str)
         } else {
@@ -7611,6 +7620,15 @@ where
                 self.persist_session();
             } else {
                 self.keep_plan_notes();
+                if let (0, true, Some((shared, edited, file_replays))) = (
+                    retry_count,
+                    self.turn_attachment_slot.is_some(),
+                    attachment_notes,
+                ) {
+                    let ledger = &mut self.user_shell_ledger;
+                    (ledger.shared, ledger.edited, ledger.file_replays) =
+                        (shared, edited, file_replays);
+                }
             }
         }
         self.plan_notes_taken.clear();
@@ -15805,6 +15823,63 @@ mod tests {
         assert_eq!(runtime.run_turn("go").unwrap().ended, TurnEnd::Interrupted);
         assert_eq!(runtime.turn_number, 0, "the attachment was never sent");
         assert!(runtime.session.messages.is_empty());
+    }
+
+    #[test]
+    fn attachment_interrupted_during_setup_keeps_queued_notes_for_the_next_prompt() {
+        struct CancelOnSetup(crate::interrupt::CancellationToken, bool, RecordingClient);
+        impl ApiClient for CancelOnSetup {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                self.2.stream(request)
+            }
+            fn clear_ping_context(&mut self) {
+                if std::mem::take(&mut self.1) {
+                    self.0.cancel();
+                }
+            }
+        }
+        let token = crate::interrupt::CancellationToken::new();
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            CancelOnSetup(token.clone(), true, RecordingClient(requests.clone())),
+            StaticToolExecutor::new(),
+            PermissionPolicy::allow_all(),
+            vec![],
+        );
+        runtime.with_interrupt_token(token.clone());
+        let ledger = runtime.user_shell_ledger();
+        ledger.record(
+            "shell-1",
+            "echo queued",
+            &super::UserShellRun {
+                exit_code: Some(0),
+                output: "shared-result-marker".into(),
+                truncated: false,
+            },
+        );
+        assert!(ledger.share("shell-1"));
+        ledger.external_edit("externally-edited.md");
+        ledger.file_replay(1, false, 1);
+        runtime.set_attachment_block(ATTACHMENT_BLOCK.into());
+        assert_eq!(runtime.run_turn("go").unwrap().ended, TurnEnd::Interrupted);
+        assert!(requests.borrow().is_empty());
+        token.reset();
+        runtime.run_turn("next").unwrap();
+        runtime.run_turn("later").unwrap();
+        let requests = requests.borrow();
+        for note in [
+            "shared-result-marker",
+            "externally-edited.md",
+            "undid 1 file(s)",
+        ] {
+            assert_eq!(requests[0].matches(note).count(), 1, "next prompt: {note}");
+            assert_eq!(
+                requests[1].matches(note).count(),
+                1,
+                "only in history: {note}"
+            );
+        }
     }
 
     #[test]
