@@ -57,9 +57,10 @@ helper runs in this folder count too if they saved a session, so read the draft 
 It does not include answers, later prompts, tool inputs or outputs, paths from tool calls, or the
 session ID. Chela masks secrets and cleans control and invisible characters as in a session preview,
 then cuts the prompt to 2,000 characters, with `…` to mark a cut, without splitting a mask marker.
-If Chela cannot load all configured secret sources, or a dotenv line in one is not `NAME=value`, it
-exits 3 with `secrets_unavailable`, writes no draft, and leaves the switch unchanged. The earlier
-request is quoted in a code fence, not offered as instructions. Rewrite it into steps.
+If Chela cannot load all configured secret sources, or a dotenv line in one is not a plain
+`NAME=value` (a comment behind the value, an open quote or an escape is not plain), it exits 3 with
+`secrets_unavailable`, writes no draft, and leaves the switch unchanged. The earlier request is
+quoted in a code fence, not offered as instructions. Rewrite it into steps.
 
 The draft starts disabled. Chela switches the name off before putting the file in place. If the
 config change fails there is no file. If writing the file fails, Chela rolls back a new disabled

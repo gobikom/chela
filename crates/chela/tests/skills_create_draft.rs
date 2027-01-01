@@ -216,7 +216,11 @@ fn draft_skips_wake_prompts() {
 
 #[test]
 fn draft_refuses_an_incomplete_secret_list_without_writing() {
-    for second in [None, Some("SECOND_NAME a-made-up-value\n")] {
+    for second in [
+        None,
+        Some("SECOND_NAME a-made-up-value\n"),
+        Some("SECOND_NAME=a-made-up-value # note\n"),
+    ] {
         assert_draft_refuses_incomplete_secrets(second);
     }
 }

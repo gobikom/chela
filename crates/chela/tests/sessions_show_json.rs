@@ -487,6 +487,7 @@ fn prompts_nobody_typed_are_left_out() {
         Msg::user_text("[continuation]"),
         Msg::user_text(retry),
         Msg::user_text("[RETRY] Resume previous task (failed: x). Goal: g. 0 ACs pending:\n"),
+        Msg::user_text(format!("{retry} ACs pending:\nmore")),
         Msg::user_text("ARGUMENTS: (none)"),
         Msg::user_text(framed("ARGUMENTS: (none)", true, &[])),
         Msg::user_text("ARGUMENTS:\nthe diff"),

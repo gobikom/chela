@@ -6,7 +6,9 @@
 # error and replaced secret values stay masked (chela-kernel 24289 -> 24303).
 # a dotenv line without a name and value counts as an incomplete list (chela 33564 -> 33567,
 # chela-kernel 24303 -> 24315).
+# a dotenv value that can be read in two ways, and a dangling link above the config, are refused
+# (chela 33567 -> 33568, chela-kernel 24315 -> 24332).
 [budgets]
-chela = 269
+chela = 270
 chela-context = 10
-chela-kernel = 28
+chela-kernel = 45

@@ -117,9 +117,12 @@ pub fn load_secrets(config_path: Option<&Path>) -> Result<LoadedSecrets, String>
                     Err(error) => Some(Err(format!("cannot inspect {}: {error}", path.display()))),
                 })
                 .transpose()?
-                // A link to a missing file is a broken config, not "no config".
-                .or_else(|| candidates.iter().find(|path| path.is_symlink()).cloned())
-            {
+                // A link to a missing file or folder is a broken config, not "no config".
+                .or_else(|| {
+                    let broken = |path: &Path| path.is_symlink() && !path.exists();
+                    let found = candidates.iter().find(|path| path.ancestors().any(broken));
+                    found.cloned()
+                }) {
                 Some(path) => path,
                 None => {
                     return Ok(LoadedSecrets {
@@ -192,6 +195,7 @@ pub fn load_secrets(config_path: Option<&Path>) -> Result<LoadedSecrets, String>
                         continue;
                     }
                     if let Some((key, value)) = parse_dotenv_line(line) {
+                        unread_line |= !dotenv_value_is_plain(line);
                         validate_key_and_insert(
                             &key,
                             &value,
@@ -238,11 +242,12 @@ pub fn load_secrets(config_path: Option<&Path>) -> Result<LoadedSecrets, String>
 
     // The last source wins for children, but an earlier value is still a secret to mask.
     let mut known = env_vars.clone();
-    for (mut name, value) in replaced {
-        while known.contains_key(&name) {
-            name.push_str(":replaced");
+    let mut next = 0..;
+    for (key, value) in replaced {
+        let mut names = next.by_ref().map(|n: usize| format!("{key}:replaced:{n}"));
+        if let Some(name) = names.find(|name| !known.contains_key(name)) {
+            known.insert(name, value);
         }
-        known.insert(name, value);
     }
     let redactor = redactor_with_env(&known, std::env::vars_os());
 
@@ -303,6 +308,19 @@ fn parse_dotenv_line(line: &str) -> Option<(String, String)> {
         value = value[1..value.len() - 1].to_string();
     }
     Some((key.to_string(), value))
+}
+
+/// False when another dotenv reader could take the value for something else than the parser above
+/// does: a comment behind it, an open quote, a quote or an escape inside quotes.
+fn dotenv_value_is_plain(line: &str) -> bool {
+    let value = line.split_once('=').map_or("", |(_, value)| value.trim());
+    match value.chars().next() {
+        Some(quote @ ('"' | '\'')) => {
+            let inner = value[1..].strip_suffix(quote);
+            inner.is_some_and(|v| !v.contains(quote) && (quote == '\'' || !v.contains('\\')))
+        }
+        _ => !value.contains([' ', '\t', '#', '"', '\'', '\\']),
+    }
 }
 
 fn expand_tilde(path: &str) -> PathBuf {
@@ -836,6 +854,36 @@ mod tests {
                 "{name}: {error}"
             );
         }
+        let dir = temp_dir();
+        std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join("chela")).unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        let error = load_secrets(None).err().unwrap_or_default();
+        assert!(error.contains("secrets config not found"), "{error}");
+    }
+
+    #[test]
+    fn a_dotenv_value_that_can_be_read_in_two_ways_marks_the_list_incomplete() {
+        let dir = temp_dir();
+        for (value, plain) in [
+            ("made-up-value-1", true),
+            ("\"made up value # 1\"", true),
+            ("'made\\up value'", true),
+            ("made-up=value==", true),
+            ("made-up-value-1 # note", false),
+            ("made-up-value-1\t# note", false),
+            ("made-up#value", false),
+            ("made\\ up", false),
+            ("\"made-up-value-1", false),
+            ("'made-up-value-1", false),
+            ("\"made-up-value-1\" # a \"note\"", false),
+            ("\"made-up\\\"value\"", false),
+            ("made-up\"value\"", false),
+        ] {
+            let env = write_file(dir.path(), "a.env", &format!("export KEY={value}\n"));
+            let config = serde_json::json!({"sources": [{"path": env}]}).to_string();
+            let loaded = load_secrets(Some(&write_file(dir.path(), "s.json", &config))).unwrap();
+            assert_eq!(loaded.unread_line, !plain, "{value}");
+        }
     }
 
     #[test]
@@ -871,6 +919,20 @@ mod tests {
         let loaded = load_secrets(Some(&write_file(dir.path(), "s.json", &config))).unwrap();
         let shown = loaded.redactor.redact(text);
         assert!(!shown.contains("made-up-value"), "{shown}");
+    }
+
+    #[test]
+    fn many_replaced_values_keep_short_names() {
+        let dir = temp_dir();
+        let text: String = (0..300)
+            .map(|n| format!("KEY=made-up-value-{n:04}\n"))
+            .collect();
+        let env = write_file(dir.path(), "a.env", &text);
+        let config = serde_json::json!({"sources": [{"path": env}]}).to_string();
+        let loaded = load_secrets(Some(&write_file(dir.path(), "s.json", &config))).unwrap();
+        let shown = loaded.redactor.redact(&text);
+        assert!(!shown.contains("made-up-value"), "{shown}");
+        assert!(shown.lines().all(|line| line.len() < 60), "{shown}");
     }
 
     #[cfg(unix)]

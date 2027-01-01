@@ -706,9 +706,10 @@ fn typed_words(prompt: &str) -> Option<&str> {
     let prompt = typed_prompt(prompt);
     let retry = prompt.strip_prefix(RETRY_PROMPT_HEAD).is_some_and(|rest| {
         rest.contains("). Goal: ")
-            && rest
-                .rsplit_once(RETRY_PROMPT_LIST)
-                .is_some_and(|(_, list)| list.is_empty() || list.starts_with("  - ["))
+            && rest.match_indices(RETRY_PROMPT_LIST).any(|(at, head)| {
+                let list = &rest[at + head.len()..];
+                list.is_empty() || list.starts_with("  - [")
+            })
     });
     if retry || prompt == CONTINUATION_PROMPT || prompt == SKILL_NO_ARGUMENTS {
         return None;
