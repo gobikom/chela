@@ -12,7 +12,7 @@
 //! a sizing function only.
 
 use chela_context::redactor::SecretRedactor;
-use chela_context::{compaction, ConversationMessage, Session, TokenUsage};
+use chela_context::{compaction, ContentBlock, ConversationMessage, Session, TokenUsage};
 use chela_transport::scrub::{final_mask, replace_spans, Span};
 use compaction::{CompactionTarget, EstimateOptions};
 
@@ -546,8 +546,15 @@ pub(crate) fn compact_session_with<C: ApiClient>(
             }
         }
     } else if after_rescue < before_rescue {
+        let images_only = image_count(&messages) > image_count(&compacted)
+            && summarised_text_preserved(&messages, &compacted, true);
+        let line = if images_only {
+            "[compact] dropped images to fit"
+        } else {
+            "[compact] truncated content in place to fit"
+        };
         chela_transport::feprintln!(
-            "[compact] truncated content in place to fit: {before_rescue} -> {after_rescue} \
+            "{line}: {before_rescue} -> {after_rescue} \
              est. tokens over {} message(s) in the compacted session",
             compacted.len()
         );
@@ -654,13 +661,11 @@ fn summarise<C: ApiClient>(
     // is fine; one presented as covering all of it is a claim the model will act on. The
     // mechanical path already discloses its loss through FALLBACK_NOTICE; this is the same
     // honesty on the path that succeeds.
-    // TOKENS, not message count. `compact` reduces two ways — it drops messages AND it
-    // truncates content in place via the oversized-message rescue — and only the first
-    // moves the count. Comparing counts therefore labelled a summary built from truncated
-    // history as complete, which is the same over-claim the PARTIAL clause exists to stop,
-    // through the door the first version of this check left open.
+    // TEXT the summariser would see, not token estimates: an image is never sent
+    // (`render_for_summary` omits it), so a history that lost only image bytes is
+    // complete, while dropped messages and text cut in place are still partial.
     let bounded_tokens = options.estimate(&bounded);
-    let covered_everything = bounded_tokens == options.estimate(messages);
+    let covered_everything = summarised_text_preserved(messages, &bounded, false);
     if !covered_everything {
         chela_transport::feprintln!(
             "[compact] history reduced from {} messages / {} est. tokens to {} / {} before \
@@ -813,6 +818,63 @@ fn summarise<C: ApiClient>(
         CompactionOutcome::SummarisedPartially
     };
     Ok((outcome, text, Some((usage, tail, calls))))
+}
+
+/// The text blocks `render_for_summary` would send from `message`, in order, with
+/// any [`compaction::IMAGE_DROPPED_NOTE`] prefix removed: the note records an image
+/// drop, it is not history. Empty text and images are never sent; reasoning is sent
+/// to nothing either, so it is included only when `include_reasoning` says so.
+fn summarised_text(message: &ConversationMessage, include_reasoning: bool) -> Vec<String> {
+    message
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } if !text.is_empty() => Some(format!("text\0{text}")),
+            ContentBlock::Text { .. } => None,
+            ContentBlock::Reasoning { text } if include_reasoning => {
+                Some(format!("reason\0{text}"))
+            }
+            ContentBlock::ToolUse { name, input, .. } => Some(format!("use\0{name}\0{input}")),
+            ContentBlock::ToolResult {
+                output, is_error, ..
+            } => {
+                let output = output
+                    .strip_prefix(compaction::IMAGE_DROPPED_NOTE)
+                    .unwrap_or(output);
+                Some(format!("result\0{}\0{output}", u8::from(*is_error)))
+            }
+            ContentBlock::Reasoning { .. } | ContentBlock::Image(_) => None,
+        })
+        .collect()
+}
+
+/// Whether `original` and `compacted` hold the same text, ignoring dropped images and
+/// their note. `compact_to` only removes messages from the front and edits the rest in
+/// place, so `compacted` is a tail of `original`.
+fn summarised_text_preserved(
+    original: &[ConversationMessage],
+    compacted: &[ConversationMessage],
+    include_reasoning: bool,
+) -> bool {
+    if compacted.len() > original.len() {
+        return false;
+    }
+    let dropped = &original[..original.len() - compacted.len()];
+    let kept = &original[original.len() - compacted.len()..];
+    dropped
+        .iter()
+        .all(|message| summarised_text(message, include_reasoning).is_empty())
+        && kept.iter().zip(compacted).all(|(before, after)| {
+            summarised_text(before, include_reasoning) == summarised_text(after, include_reasoning)
+        })
+}
+
+fn image_count(messages: &[ConversationMessage]) -> usize {
+    messages
+        .iter()
+        .flat_map(|message| &message.blocks)
+        .filter(|block| matches!(block, ContentBlock::Image(_)))
+        .count()
 }
 
 /// The control/bidi filter shared by every terminal-bound writer —
@@ -2710,6 +2772,104 @@ mod tests {
             .messages
             .iter()
             .any(compaction::carries_tool_result));
+    }
+
+    fn shot_with_image(text: &str) -> ConversationMessage {
+        use chela_context::session::{ImageMediaType, ToolImage};
+        let mut shot = ConversationMessage::tool_result("t", "shot", text, false);
+        shot.attach_tool_images(vec![
+            ToolImage::new(ImageMediaType::Png, "AAAA".into(), 3).unwrap()
+        ]);
+        shot
+    }
+
+    fn session_with_shot(text: &str) -> Session {
+        let mut session = Session::new();
+        session.push(shot_with_image(text));
+        for _ in 0..4 {
+            session.push(ConversationMessage::user_text("x".repeat(20)));
+        }
+        session
+    }
+
+    /// chela#634: an image is never sent to the summariser, so losing only image
+    /// bytes is not a partial summary; the drop note is not lost history.
+    #[test]
+    fn image_only_reduction_still_summarises_completely() {
+        let session = session_with_shot("look");
+        let mut client = ScriptedClient::text("summary");
+        let result = super::compact_session(
+            &session,
+            CompactionConfig::default(),
+            super::calibrated_target(100, 1.0),
+            &mut client,
+            &CompactTrigger::Manual { instructions: None },
+            None,
+        )
+        .unwrap();
+        assert_eq!(result.outcome, CompactionOutcome::Summarised);
+    }
+
+    /// chela#634: truncated text is still partial, even when an image was dropped
+    /// in the same reduction.
+    #[test]
+    fn truncated_text_with_an_image_dropped_is_still_partial() {
+        let session = session_with_shot(&"y".repeat(20_000));
+        let mut client = ScriptedClient::text("summary");
+        let result = super::compact_session(
+            &session,
+            CompactionConfig::default(),
+            super::calibrated_target(100, 1.0),
+            &mut client,
+            &CompactTrigger::Manual { instructions: None },
+            None,
+        )
+        .unwrap();
+        assert_eq!(result.outcome, CompactionOutcome::SummarisedPartially);
+    }
+
+    /// chela#634: an image-only rescue says images were dropped, not that text was
+    /// truncated.
+    #[test]
+    fn image_only_rescue_reports_images_not_truncation() {
+        const CHILD: &str = "COMPACT_IMAGE_STDERR_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let mut session = Session::new();
+            session.push(ConversationMessage::user_text("old prompt"));
+            session.push(ConversationMessage::user_text("x".repeat(20)));
+            session.push(ConversationMessage::user_text("x".repeat(20)));
+            session.push(shot_with_image("look"));
+            session.push(ConversationMessage::user_text("x".repeat(20)));
+            let mut client = ScriptedClient::text("summary");
+            let _ = super::compact_session(
+                &session,
+                CompactionConfig::default(),
+                super::calibrated_target(100, 1.0),
+                &mut client,
+                &CompactTrigger::Manual { instructions: None },
+                None,
+            )
+            .unwrap();
+            return;
+        }
+        let name = std::thread::current().name().unwrap().to_string();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "status {:?}\nstdout: {}\nstderr: {stderr}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            stderr.contains("[compact] dropped images to fit"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("truncated content in place"), "{stderr}");
     }
 
     // ── chela#844 W3-2: manual /compact at the compaction seam (B1, B3, B4, B5) ──
