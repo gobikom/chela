@@ -24,7 +24,8 @@ pub fn bad_steer_char(text: &str) -> Option<char> {
 }
 #[cfg(not(any(target_os = "linux", target_os = "macos", all(test, unix))))]
 pub fn describe_hidden_char(c: char) -> String {
-    format!("U+{:04X}", c as u32)
+    let name = if c == '\n' { " line break" } else { "" };
+    format!("U+{:04X}{name}", c as u32)
 }
 #[cfg(not(any(target_os = "linux", target_os = "macos", all(test, unix))))]
 pub fn steer_refusal(text: &str) -> Option<String> {

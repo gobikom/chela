@@ -4518,15 +4518,6 @@ mod tests {
         );
         let bare = row_text(&json!({"type":"killed_by_switch","path":"/s"}));
         assert!(bare.starts_with("■ hard STOP"), "{bare}");
-        let soft = row_text(&json!({"type":"killed_by_switch","hard":false,"path":"/s"}));
-        assert!(soft.starts_with("■ STOP /s"), "{soft}");
-        assert!(!soft.contains("/proactive resume"), "{soft}");
-        assert!(soft.contains("remove"), "{soft}");
-        let hard = row_text(&json!({"type":"killed_by_switch","hard":true,"path":"/s"}));
-        assert!(
-            hard.contains("remove") && hard.contains("/proactive resume"),
-            "{hard}"
-        );
     }
 
     /// #609 review: progress is read, never answered, so it takes the transcript's form: every

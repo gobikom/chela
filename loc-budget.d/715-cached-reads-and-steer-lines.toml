@@ -2,8 +2,8 @@
 # names what helps, a steer refusal names the control or invisible character, one
 # notice per refused steer, and an approved proposal is busy without the channel.
 # Measured production LOC with scripts/loc-count.py, tests excluded:
-# chela 33188 to 33201, chela-tui 10266 to 10376, chela-transport 13343 to 13432.
+# chela 33188 to 33201, chela-tui 10266 to 10377, chela-transport 13343 to 13432.
 [budgets]
 chela = 13
-chela-tui = 110
+chela-tui = 111
 chela-transport = 89
