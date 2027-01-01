@@ -132,8 +132,9 @@ then switch to `enforce`. To roll back the guard, unset
 The 2026-12-03 measurement recorded in [the #1242 discussion](https://github.com/gobikom/chela/issues/1242) put cache-read share at **93–99%**:
 volume, not cache misses, was the main driver. No paid benchmark was run for E3.
 
-gpt-6.1-terra prompts over 272,000 tokens are priced at 2x input and cache rates
-and 1.5x output for the whole request (vendor page, read 2026-12-09). The estimate
+gpt-6.1-terra and gpt-6.2-sol prompts over 272,000 tokens are priced at 2x input and
+cache rates and 1.5x output for the whole request (vendor pages, read 2026-12-09 and
+2027-01-02). The estimate
 uses the same tier once the request body exceeds 272,000 bytes, which is
 conservative: bytes are at least tokens, so a 272 KB to 1 MB request may reserve
 up to 2x its true tier.
