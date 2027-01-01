@@ -51,6 +51,7 @@ impl Fixture {
             .env_clear()
             .env("HOME", &self.home)
             .env("CHELA_HOME", &self.home)
+            .env("XDG_CONFIG_HOME", self.home.join("xdg"))
             .env("TMPDIR", self._root.path())
             .env("OPENAI_API_KEY", SECRET)
             .current_dir(&self.cwd)
@@ -176,6 +177,72 @@ fn draft_uses_the_newest_local_typed_task_and_only_its_first_prompt_and_tool_cou
     ] {
         assert!(stdout.contains(phrase), "{stdout}");
     }
+}
+
+fn assert_draft_skips_non_typed_prompt(non_typed: Msg) {
+    let f = Fixture::new();
+    f.seed(&f.cwd, vec![Msg::user_text("Older typed prompt")]);
+    f.seed(
+        &f.cwd,
+        vec![
+            non_typed.clone(),
+            Msg::user_text("Typed after the non-typed row"),
+        ],
+    );
+    let same_session = f.create("same-session");
+    f.seed(&f.cwd, vec![non_typed]);
+    let older_session = f.create("older-session");
+    for text in [&same_session, &older_session] {
+        assert!(text.contains("Typed after the non-typed row"), "{text}");
+    }
+}
+
+#[test]
+fn draft_skips_injected_steers() {
+    use chela_kernel::steering::STEERING_PREFIX;
+    assert_draft_skips_non_typed_prompt(Msg::injected_text(format!(
+        "{STEERING_PREFIX}\nSteer, not a task prompt"
+    )));
+}
+
+#[test]
+fn draft_skips_wake_prompts() {
+    use chela_kernel::wake::{render, WakeEvent, WakeSource};
+    assert_draft_skips_non_typed_prompt(Msg::user_text(render(&WakeEvent {
+        sources: vec![WakeSource::Mail],
+        dropped: 0,
+    })));
+}
+
+#[test]
+fn draft_refuses_missing_secret_source_without_writing() {
+    let f = Fixture::new();
+    let secret = "fictionalRegisteredValueForDraftOnly456";
+    let good_source = f.home.join("good.env");
+    fs::write(&good_source, format!("DRAFT_TEST_SECRET={secret}\n")).unwrap();
+    let secrets_dir = f.home.join("xdg/chela");
+    fs::create_dir_all(&secrets_dir).unwrap();
+    fs::write(
+        secrets_dir.join("secrets.json"),
+        json!({"sources": [{"path": good_source}, {"path": f.home.join("missing.env")}]})
+            .to_string(),
+    )
+    .unwrap();
+    f.seed(&f.cwd, vec![Msg::user_text(format!("Look at {secret}"))]);
+    let config = f.home.join("config.json");
+    let start = b"{\"disabled_skills\":[\"already-off\"],\"keep\":1}\n";
+    fs::write(&config, start).unwrap();
+    let (stdout, stderr) = f.run(&["create", "recap", "--from-last-task", "--json"], 3);
+    assert!(!stdout.contains(secret) && !stderr.contains(secret));
+    assert_eq!(stdout.lines().count(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout).unwrap(),
+        json!({"ok": false, "error": "secrets_unavailable"})
+    );
+    assert_eq!(stderr, "chela skills: secrets_unavailable\n");
+    assert_eq!(fs::read(config).unwrap(), start);
+    assert!(!f.cwd.join(".claude").exists());
+    assert!(!f.home.join(".config.json.lock").exists());
 }
 
 #[test]

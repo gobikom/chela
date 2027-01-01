@@ -921,13 +921,14 @@ pub(crate) fn edit_config_hooked(
     if create_home {
         fs::create_dir_all(home).map_err(|e| unchanged("create config directory", e))?;
     }
-    let _lock = lock_config(home)?;
-    edit_config_locked(home, before_compare, mutate)
+    let lock = lock_config(home)?;
+    edit_config_locked(home, &lock, before_compare, mutate)
 }
 
 /// The caller holds `lock_config` across this edit and any dependent publication.
 pub(crate) fn edit_config_locked(
     home: &Path,
+    _lock: &File,
     before_compare: impl FnOnce(),
     mutate: impl FnOnce(&mut serde_json::Map<String, Value>) -> Result<bool, Failure>,
 ) -> Result<bool, Failure> {

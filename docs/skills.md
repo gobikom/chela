@@ -52,22 +52,28 @@ Create does not change the global switch for a starter. `--json` prints exactly 
 `chela skills create NAME --from-last-task [--json]` uses the newest stored session of this exact
 folder that has a prompt typed by a person. If there is none, it exits 1 with `no_task` and writes
 nothing. The draft includes only that session's first typed prompt and the tool names and counts.
+“First” means earliest still stored; after compaction this can be a later prompt. Headless runs and
+helper runs in this folder count too if they saved a session, so read the draft before using it.
 It does not include answers, later prompts, tool inputs or outputs, paths from tool calls, or the
 session ID. Chela masks secrets and cleans control and invisible characters as in a session preview,
 then cuts the prompt to 2,000 characters, with `…` to mark a cut, without splitting a mask marker.
-The earlier request is quoted in a code fence, not offered as instructions. Rewrite it into steps.
+If Chela cannot load all configured secret sources, it exits 3 with `secrets_unavailable`, writes
+no draft, and leaves the switch unchanged. The earlier request is quoted in a code fence, not offered
+as instructions. Rewrite it into steps.
 
 The draft starts disabled. Chela switches the name off before putting the file in place. If the
 config change fails there is no file. If writing the file fails, Chela rolls back a new disabled
-entry but leaves an existing one alone. The switch is global: a skill with the same name in another
-folder is switched off too. Read and edit the new file, check the earlier request for anything you
-should not commit, then run `chela skills enable NAME`. JSON adds `"from_last_task":true` and sets
-`"enabled":false`.
+entry but leaves an existing one alone. If Chela stops between switching off the name and putting
+the file in place, the name can stay off; `chela skills enable NAME` turns it on. A Chela session
+starting at the same moment can still list the draft until it restarts. The switch is global: a skill
+with the same name in another folder is switched off too. Read and edit the new file, check the earlier
+request for anything you should not commit, then run `chela skills enable NAME`. JSON adds
+`"from_last_task":true` and sets `"enabled":false`.
 
 | Exit | Codes |
 | --- | --- |
 | 1 | `not_found` (disable of a name not found here; enable of a name neither found nor listed; an import source that does not exist), `not_toggleable`, `too_many` (the list already holds 256 names), `no_task` (no local typed task to draft from), `exists`, `reserved`, `invalid_skill`, `symlink` (import or create), `too_large`, `hardlink` (import). |
 | 2 | `usage`, `invalid_name`. |
-| 3 | `invalid_config`, `config_locked`, `config_changed`, `io_error`, `home_unresolved`, `cwd_unresolved`. |
+| 3 | `invalid_config`, `config_locked`, `config_changed`, `io_error`, `home_unresolved`, `cwd_unresolved`, `secrets_unavailable`. |
 
 A refused `enable` takes no lock and creates nothing (no `CHELA_HOME`, no lock file).

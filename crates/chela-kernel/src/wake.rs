@@ -475,6 +475,9 @@ pub fn clean_label(label: &str) -> String {
         .collect()
 }
 
+/// Prefix of the synthetic user prompt for a wake turn.
+pub const WAKE_PROMPT_HEAD: &str = "[chela wake] ";
+
 /// ONE user message naming every source of the wake.
 #[must_use]
 pub fn render(event: &WakeEvent) -> String {
@@ -489,7 +492,7 @@ pub fn render(event: &WakeEvent) -> String {
         })
         .collect();
     let mut text = format!(
-        "[chela wake] {} event(s): {}",
+        "{WAKE_PROMPT_HEAD}{} event(s): {}",
         parts.len(),
         parts.join("; ")
     );

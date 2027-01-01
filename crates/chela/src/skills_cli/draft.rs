@@ -1,13 +1,16 @@
 //! Draft a disabled project skill from a stored task, without replaying the session.
 use super::import::{write_file, Target};
-use super::{classify, redactor, Failure};
+use super::{classify, Failure};
 use crate::mcp_cli::{edit_config_locked, lock_config};
 use crate::sessions::{chat_entry, cut_keeping_markers, is_compaction_head};
 use chela_context::compaction::before_truncation_notice;
+use chela_context::redactor::SecretRedactor;
 use chela_context::store::{list_sessions_with_limit, SessionStore};
 use chela_context::{
-    open_read_only, session_messages, CanonicalCwd, ContentBlock, ConversationMessage, MessageRole,
+    open_read_only, session_messages, CanonicalCwd, ContentBlock, ConversationMessage,
+    MessageOrigin, MessageRole,
 };
+use chela_kernel::{secrets::load_secrets, wake::WAKE_PROMPT_HEAD};
 use chela_transport::scrub::final_mask;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -15,6 +18,7 @@ use std::path::Path;
 
 const NO_TASK: Failure = (1, "no_task");
 const IO: Failure = (3, "io_error");
+const SECRETS_UNAVAILABLE: Failure = (3, "secrets_unavailable");
 
 pub(super) fn write(
     home: &Path,
@@ -23,7 +27,9 @@ pub(super) fn write(
     target: Target<'_>,
 ) -> Result<(), Failure> {
     let cwd = CanonicalCwd::resolve(cwd).map_err(|_| (3, "cwd_unresolved"))?;
-    let text = last_task(name, &cwd)?;
+    // Missing values are load errors. The reserved-key override warning still loads the value.
+    let secrets = load_secrets(None).map_err(|_| SECRETS_UNAVAILABLE)?;
+    let text = last_task(name, &cwd, &secrets.redactor)?;
     publish_disabled(home, name, || {
         target.write(|dir| write_file(&dir.join("SKILL.md"), text.as_bytes()))?;
         Ok(())
@@ -37,9 +43,10 @@ fn publish_disabled(
 ) -> Result<(), Failure> {
     std::fs::create_dir_all(home).map_err(|_| IO)?;
     // Keep other config editors (including `enable`) out until publication or rollback.
-    let _lock = lock_config(home).map_err(classify)?;
+    let lock = lock_config(home).map_err(classify)?;
     let added = edit_config_locked(
         home,
+        &lock,
         || {},
         |object| super::set_disabled(object, name, true),
     )
@@ -48,6 +55,7 @@ fn publish_disabled(
     if result.is_err() && added {
         edit_config_locked(
             home,
+            &lock,
             || {},
             |object| super::set_disabled(object, name, false),
         )
@@ -56,7 +64,7 @@ fn publish_disabled(
     result
 }
 
-fn last_task(name: &str, cwd: &CanonicalCwd) -> Result<String, Failure> {
+fn last_task(name: &str, cwd: &CanonicalCwd, redactor: &SecretRedactor) -> Result<String, Failure> {
     let path = SessionStore::default_path();
     if !path.try_exists().map_err(|_| IO)? {
         return Err(NO_TASK);
@@ -69,10 +77,16 @@ fn last_task(name: &str, cwd: &CanonicalCwd) -> Result<String, Failure> {
         for stored in transcript.messages {
             let message = ConversationMessage::from_stored(&stored.message_json).map_err(|_| IO)?;
             match message.role {
-                MessageRole::User if prompt.is_none() && !is_compaction_head(&message) => {
+                MessageRole::User
+                    if prompt.is_none()
+                        && message.origin == MessageOrigin::Prompt
+                        && !is_compaction_head(&message) =>
+                {
                     prompt = chat_entry(&message)
                         .map(|(_, text, _)| text)
-                        .filter(|text| !text.trim().is_empty());
+                        .filter(|text| {
+                            !text.trim().is_empty() && !text.starts_with(WAKE_PROMPT_HEAD)
+                        });
                 }
                 MessageRole::Assistant => {
                     for name in message.bridge_tools {
@@ -95,14 +109,18 @@ fn last_task(name: &str, cwd: &CanonicalCwd) -> Result<String, Failure> {
             }
         }
         if let Some(prompt) = prompt {
-            return Ok(render(name, &prompt, counts));
+            return Ok(render(name, &prompt, counts, redactor));
         }
     }
     Err(NO_TASK)
 }
 
-fn render(name: &str, prompt: &str, counts: BTreeMap<String, usize>) -> String {
-    let redactor = redactor();
+fn render(
+    name: &str,
+    prompt: &str,
+    counts: BTreeMap<String, usize>,
+    redactor: &SecretRedactor,
+) -> String {
     // An already-cut stored prompt might end inside a secret. Do not disclose its prefix.
     let safe = if before_truncation_notice(prompt).is_some() {
         "(Earlier request was shortened in the session and cannot be shown safely.)".into()
