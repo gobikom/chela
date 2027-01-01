@@ -317,6 +317,8 @@ struct Active<H> {
     /// The Accept verdict, evaluated once per active dispatch (P5-b).
     gate_accept: Option<GateCache>,
     gate_irreversible: Option<GateCache>,
+    /// A failed stop cancel is printed once per active task, not every tick.
+    stop_cancel_reported: bool,
 }
 
 #[derive(Debug)]
@@ -676,6 +678,7 @@ impl<'a, W: Worker> Supervisor<'a, W> {
             gate_dispatch: None,
             gate_accept: None,
             gate_irreversible: None,
+            stop_cancel_reported: false,
         });
         self.step_active()
     }
@@ -985,6 +988,16 @@ impl<'a, W: Worker> Supervisor<'a, W> {
         );
     }
 
+    fn warn_stop_cancel(&mut self, error: &WorkerError) {
+        let line = format!("[chela] supervisor: worker stop request failed: {error}");
+        #[cfg(test)]
+        if let Some(sink) = self.observation_stderr.as_mut() {
+            let _ = writeln!(sink, "{line}");
+            return;
+        }
+        chela_transport::feprintln!("{line}");
+    }
+
     fn flush_one_budget_observation(&mut self) {
         use chela_context::ledger::LedgerErrorKind;
         use chela_context::store::StoreErrorKind;
@@ -1018,22 +1031,28 @@ impl<'a, W: Worker> Supervisor<'a, W> {
     /// Probe the running worker (`Alive`: renew the lease if the cadence says due;
     /// `Exited`: collect once and commit the answer).
     fn poll_running(&mut self) -> Result<TickOutcome, SupervisorError> {
+        let stopping = self.stopping;
+        let mut cancel_error = None;
         let liveness = {
-            let active = self.active.as_ref().expect("active");
+            let active = self.active.as_mut().expect("active");
             let Stage::Running { handle, .. } = &active.stage else {
                 unreachable!("poll_running runs only in the running stage");
             };
             let liveness = self.worker.heartbeat(handle);
-            if self.stopping && matches!(liveness, Liveness::Alive { .. }) {
+            if stopping && matches!(liveness, Liveness::Alive { .. }) {
                 // Exec workers use a per-call token, not the run token.
                 if let Err(error) = self.worker.cancel(handle) {
-                    chela_transport::feprintln!(
-                        "[chela] supervisor: worker stop request failed: {error}"
-                    );
+                    if !active.stop_cancel_reported {
+                        active.stop_cancel_reported = true;
+                        cancel_error = Some(error);
+                    }
                 }
             }
             liveness
         };
+        if let Some(error) = cancel_error {
+            self.warn_stop_cancel(&error);
+        }
         match liveness {
             Liveness::Exited => self.collect_active(),
             Liveness::Alive { progressed } => {
@@ -2714,6 +2733,47 @@ pub(crate) mod tests {
         assert_eq!(row.result_json, None);
         assert_eq!(sup.tick().unwrap(), TickOutcome::Idle);
         assert_eq!(cancels(&sup.worker), 1, "no second cancel on later ticks");
+    }
+
+    #[test]
+    fn stopping_cancel_failure_warns_once_per_task_and_keeps_trying() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_file(&dir, "stop-cancel");
+        let mut db = open(&path);
+        let clock = TestClock::new(1_000);
+        let cwd = cwd_for(&dir);
+        let id = submit(&mut db, &clock, &cwd, "q", "{}", 3);
+        let ceiling = ceiling();
+        let cadence = FakeCadence::new(0);
+        let worker = FakeWorker::new("fake").script(
+            FakeDispatch::result(
+                &[ALIVE, ALIVE, ALIVE, ALIVE],
+                result(WorkerStatus::Completed, "done", "never"),
+            )
+            .cancel_fails(),
+        );
+        let mut sup = Supervisor::new(
+            Ledger::new(&mut db, &clock),
+            &ceiling,
+            worker,
+            cfg(&cwd, "q"),
+            &cadence,
+        )
+        .unwrap();
+        assert_eq!(sup.tick().unwrap(), TickOutcome::Dispatched(id));
+        let sink = ObservationDiagnostic::default();
+        sup.observation_stderr = Some(Box::new(sink.clone()));
+        for _ in 0..3 {
+            let _ = sup.tick_with_stop(true).unwrap();
+        }
+        assert_eq!(cancels(&sup.worker), 3, "cancel is attempted every tick");
+        let text = String::from_utf8(sink.bytes.borrow().clone()).unwrap();
+        assert_eq!(
+            text.matches("worker stop request failed").count(),
+            1,
+            "the failure is printed once per task: {text:?}"
+        );
+        assert!(text.contains("fake cancel send failed"), "{text:?}");
     }
 
     // ---- L6 ----

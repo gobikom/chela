@@ -1957,6 +1957,27 @@ mod tests {
         assert!(fb.flat_rate());
     }
 
+    /// `image_estimate` through the forwarding client is the active candidate's value.
+    #[test]
+    fn image_estimate_follows_the_wrapped_client() {
+        struct Vision(chela_context::compaction::ImageEstimate);
+        impl ApiClient for Vision {
+            fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                unreachable!("not streamed in this test")
+            }
+            fn image_estimate(&self) -> chela_context::compaction::ImageEstimate {
+                self.0
+            }
+        }
+        let expected = chela_context::compaction::ImageEstimate {
+            tokens: 123,
+            limit: 7,
+        };
+        let fb = FallbackApiClient::new("a".into(), Box::new(Vision(expected)), "m0".into());
+        let got = fb.image_estimate();
+        assert!((got.tokens, got.limit) == (expected.tokens, expected.limit));
+    }
+
     /// chela#47.1 (chela#149 A2, D1): a task-end reset while a child is live is immediate; the
     /// child's carve stays reserved (freed only when the child is confirmed reaped), one stderr
     /// line says so, and task end is

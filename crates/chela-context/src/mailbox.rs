@@ -1344,15 +1344,16 @@ pub fn list_with_skipped(
 ) -> Result<(Vec<Listed>, crate::store::SkippedHits), MailError> {
     use std::io::ErrorKind;
 
-    let cwds = list_scope(db, cwd)?;
-    let listed = list_rows(db, cwds.as_deref(), state, None, limit)?;
+    let txn = db.unchecked_transaction()?;
+    let cwds = list_scope(&txn, cwd)?;
+    let listed = list_rows(&txn, cwds.as_deref(), state, None, limit)?;
     let mut skipped = crate::store::SkippedHits::default();
     if cwds.is_some() {
         let sql = format!(
             "SELECT cwd, (SELECT s.cwd FROM sessions s WHERE s.id=addressed_session_id) \
              FROM mail_messages WHERE NOT {LIST_SCOPE} AND (:state IS NULL OR state=:state)"
         );
-        let mut stmt = db.prepare(&sql)?;
+        let mut stmt = txn.prepare(&sql)?;
         let mut rows =
             stmt.query(named_params! {":cwds": cwds, ":state": state.map(MailState::as_str)})?;
         let mut checked = std::collections::HashMap::new();
@@ -1375,6 +1376,7 @@ pub fn list_with_skipped(
             }
         }
     }
+    drop(txn);
     Ok((listed, skipped))
 }
 
@@ -4062,6 +4064,17 @@ NN state='bogus'";
             // No acks, no clock read: a plain save is unaffected.
             let _ = try_save(&mut a, &s, &[], via, &Broken).unwrap();
         }
+    }
+
+    /// The listed rows and the skipped-mail count come from one consistent read snapshot.
+    #[test]
+    fn list_with_skipped_reads_rows_and_skipped_in_one_transaction() {
+        let src = include_str!("mailbox.rs");
+        let start = src.find("pub fn list_with_skipped(").unwrap();
+        let body = &src[start..start + src[start..].find("\n}\n").unwrap()];
+        assert!(body.contains("let txn = db.unchecked_transaction()?;"));
+        assert!(body.contains("list_rows(&txn,"));
+        assert!(body.contains("txn.prepare(&sql)"));
     }
 
     /// R1: `sync_messages_in_tx` (private to store.rs) has exactly one caller, inside

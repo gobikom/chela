@@ -1405,7 +1405,7 @@ pub(crate) fn run(options: OrchestrateOptions) -> SupervisorExit {
         }
         OrchestrateOptions::List { json } => {
             let r = chela_kernel::secrets::load_secrets(None).map_or(pattern, |s| s.redactor);
-            let list = match list_only(&SessionStore::default_path(), &r) {
+            let list = match list_only(&SessionStore::default_path(), &r, &mut err) {
                 Ok(list) => list,
                 Err(e) => return diagnostic(&mut err, &r, ExitCode::TaskFailed, &e),
             };
@@ -1472,7 +1472,7 @@ fn read_cwd() -> Result<ledger::CanonCwd, String> {
     ledger::canonical_cwd(&cwd).map_err(|e| e.to_string())
 }
 
-fn list_only(path: &Path, r: &SecretRedactor) -> Result<BatchList, String> {
+fn list_only(path: &Path, r: &SecretRedactor, err: &mut dyn Write) -> Result<BatchList, String> {
     let cwd = read_cwd()?;
     let mut list = BatchList::default();
     if !path.is_file() {
@@ -1483,17 +1483,29 @@ fn list_only(path: &Path, r: &SecretRedactor) -> Result<BatchList, String> {
     if !ledger::tables_present(&txn).map_err(|e| e.to_string())? {
         return Ok(list);
     }
-    let read = || -> rusqlite::Result<Vec<String>> {
+    let read = || -> rusqlite::Result<Vec<Option<String>>> {
         let mut stmt = txn.prepare(
             "SELECT batch_id FROM ledger_tasks WHERE cwd=?1 AND batch_id IS NOT NULL \
              GROUP BY batch_id ORDER BY MIN(created_ms) DESC, batch_id LIMIT ?2",
         )?;
-        let rows = stmt.query_map((cwd.as_str(), BATCH_LIST_LIMIT + 1), |row| row.get(0))?;
+        let rows = stmt.query_map((cwd.as_str(), BATCH_LIST_LIMIT + 1), |row| {
+            // Tasks are looked up by a text id, so an id of another type would match none.
+            Ok(row.get_ref(0)?.as_str().ok().map(str::to_owned))
+        })?;
         rows.collect()
     };
-    let ids = read().map_err(|e| e.to_string())?;
-    list.truncated = ids.len() > BATCH_LIST_LIMIT;
-    for id in ids.into_iter().take(BATCH_LIST_LIMIT) {
+    let raw_ids = read().map_err(|e| e.to_string())?;
+    list.truncated = raw_ids.len() > BATCH_LIST_LIMIT;
+    let unreadable = raw_ids.iter().filter(|id| id.is_none()).count();
+    if unreadable != 0 {
+        let what = if unreadable == 1 {
+            "batch with an unreadable id was"
+        } else {
+            "batches with unreadable ids were"
+        };
+        let _ = writeln!(err, "chela orchestrate: {unreadable} {what} left out");
+    }
+    for id in raw_ids.into_iter().flatten().take(BATCH_LIST_LIMIT) {
         let read_batch = || {
             let filter = ListFilter {
                 cwd: Some(cwd.as_str().into()),
@@ -1643,6 +1655,58 @@ mod tests {
         ] {
             assert_eq!(report_title(&r, spec), None, "{spec}");
         }
+    }
+
+    #[test]
+    fn list_leaves_out_an_unreadable_batch_id_and_lists_the_rest() {
+        use rusqlite::params;
+        let _lock = crate::tests::test_env_lock();
+        let cwd = ledger::canonical_cwd(&std::env::current_dir().unwrap())
+            .unwrap()
+            .as_str()
+            .to_owned();
+        let fx = Fixture::new();
+        let mut db = fx.db();
+        Ledger::new(&mut db, &SystemClock)
+            .submit(
+                &NewTask {
+                    cwd: cwd.clone(),
+                    queue: "orchestrate:good".into(),
+                    batch_id: Some("good".into()),
+                    dedupe_key: Some("k".into()),
+                    spec_json: "{}".into(),
+                    max_attempts: 1,
+                },
+                "test",
+            )
+            .unwrap();
+        // The second id is valid text, but it is stored as a blob.
+        for (key, bad) in [("k1", b"bad\xff".to_vec()), ("k2", b"badblob".to_vec())] {
+            db.execute(
+                "INSERT INTO ledger_tasks (cwd, queue, batch_id, dedupe_key, spec_json, status, attempt, max_attempts, created_ms, updated_ms) \
+                 VALUES (?1, ?2, ?3, ?4, '{}', 'queued', 0, 1, 1, 1)",
+                params![cwd, "orchestrate:bad", bad, key],
+            )
+            .unwrap();
+        }
+        drop(db);
+        let r = SecretRedactor::new(&HashMap::new());
+        let mut err = Vec::new();
+        let list = list_only(&fx.path(), &r, &mut err).unwrap();
+        let mut out = Vec::new();
+        list.render(false, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let err = String::from_utf8(err).unwrap();
+        assert!(out.contains("good: 1 tasks"), "{out}");
+        assert!(!out.contains("bad"), "{out}");
+        assert!(
+            err.contains("2 batches with unreadable ids were left out"),
+            "{err}"
+        );
+        assert!(
+            !err.as_bytes().contains(&0xff),
+            "raw id bytes leaked: {err:?}"
+        );
     }
 
     struct Fixture {
