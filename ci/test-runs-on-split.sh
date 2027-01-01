@@ -2776,6 +2776,42 @@ for tname, tdata in (("M311 an unreadable git index", None), ("M312 an empty tra
             os.environ["RUNS_ON_SPLIT_SHADOW_CHILD"] = was_child
 
 
+# M457 through the reader of the tracked-file list, not only a mocked TRACKED set: an
+# undecodable name beside a pinned action must reach only_pinned_actions as a surrogate escape
+# (read_tracked decodes with surrogateescape). Dropping it would leave the directory looking
+# all-pinned, so the word would be accepted instead of refused.
+import tempfile
+with tempfile.TemporaryDirectory() as td:
+    listing = os.path.join(td, "tracked-list")
+    with open(listing, "wb") as fh:
+        fh.write(ACT.encode() + b"\0m457dir/\xff.txt\0")
+    saved_env = {k: os.environ.get(k) for k in ("RUNS_ON_SPLIT_TRACKED_LIST", "RUNS_ON_SPLIT_SHADOW_CHILD")}
+    os.environ["RUNS_ON_SPLIT_TRACKED_LIST"] = listing
+    os.environ["RUNS_ON_SPLIT_SHADOW_CHILD"] = "1"
+    try:
+        read = read_tracked()
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    saved = TRACKED, RUN_PINS
+    TRACKED = read
+    RUN_PINS = {**saved[1], ACT: {}}
+    try:
+        d = copy.deepcopy(docs)
+        add_run("ls m457dir\n")(d[CI])
+        got = [l for l in check(d) if "cannot classify 'm457dir'" in l]
+    finally:
+        TRACKED, RUN_PINS = saved
+if got:
+    print("RUNS-ON-SPLIT ok:   M457 the reader keeps an undecodable name beside a pinned action: a word that names it is refused")
+else:
+    fails += 1
+    print("RUNS-ON-SPLIT FAIL: M457 read_tracked dropped an undecodable name beside a pinned action")
+
+
 def gate_step_edit(name, key, value):
     def edit(doc):
         step_named(doc, GATES_ID, name)[key] = value

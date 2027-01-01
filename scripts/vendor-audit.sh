@@ -614,6 +614,70 @@ for module in $SUPPORT_MODULES; do
 done
 ok "verdicts: $verdict_count support modules each carry a verdict on their own line"
 
+# A dated row inside a code fence or an HTML comment is not a record (chela#545 w10-13):
+# only a row in the table counts. Reads PATCHES.md text on stdin and prints its dated rows
+# that sit outside both. A comment is read only when it opens at the start of a line;
+# patches_md_open_comments refuses every other unclosed one. A backtick fence has no backtick
+# after its opening run, so an inline code span hides no row.
+patches_md_rows() {
+  local l fence="" fence_len=0 in_comment=0 f c
+  local COMMENT_OPEN='^ {0,3}<!--' FENCE_OPEN='^ {0,3}(`{3,}[^`]*$|~{3,})' FENCE_CLOSE='^ {0,3}([`~]{3,})[[:space:]]*$'
+  while IFS= read -r l || [ -n "$l" ]; do
+    if [ -n "$fence" ]; then
+      if [[ "$l" =~ $FENCE_CLOSE ]]; then
+        c=${BASH_REMATCH[1]}
+        if [ "${c:0:1}" = "$fence" ] && [ "${#c}" -ge "$fence_len" ]; then fence=""; fence_len=0; fi
+      fi
+      continue
+    fi
+    if [ "$in_comment" -eq 1 ] || [[ "$l" =~ $COMMENT_OPEN ]]; then
+      in_comment=1
+      case $l in *'-->'*) in_comment=0 ;; esac
+      continue
+    fi
+    if [[ "$l" =~ $FENCE_OPEN ]]; then
+      f=${BASH_REMATCH[1]}; fence=${f:0:1}; f=${f%%[!"$fence"]*}; fence_len=${#f}; continue
+    fi
+    [[ "$l" =~ ^\|\ 20[0-9]{2}-[0-9]{2}-[0-9]{2}\ \|\  ]] && printf '%s\n' "$l"
+  done
+}
+# Markdown also lets a comment open in the middle of a line and run on, and whether it does depends
+# on code spans. That is not parsed here: such a line is refused. Prints the line numbers.
+patches_md_open_comments() {
+  LC_ALL=C awk '{
+    rest = $0; n = 0
+    while ((i = index(rest, "<!--")) > 0) { n++; rest = substr(rest, i + 4) }
+    if (n > 0 && index(rest, "-->") == 0 && !(n == 1 && $0 ~ /^ ? ? ?<!--/)) print NR
+  }'
+}
+while IFS= read -r p_ln; do
+  [ -z "$p_ln" ] || fail "PATCHES.md line $p_ln: an HTML comment opens inside the line and does not close there; write it at the start of a line"
+done < <(patches_md_open_comments <<<"$PATCHES_LOG")
+# chela#545 w10-15: a file cell or a token holding only spaces or tabs is not read as empty
+# (the row could be deleted unnoticed); it is refused, and so is an empty token (fail closed).
+validate_dated_row() { # $1 = dated row, $2 = log name for the message
+  local cell ws tok toks
+  [[ "$1" =~ ^\|\ 20[0-9]{2}-[0-9]{2}-[0-9]{2}\ \|\  ]] || return 0
+  cell=${1:15}
+  [[ "$cell" == *' | '* ]] || return 0
+  cell=${cell%% | *}
+  if [ -z "$cell" ] || [[ "$cell" == '|'* ]]; then
+    fail "$2 dated row has an empty file cell: ${1:0:120}"; return 0
+  fi
+  ws=${cell// /}; ws=${ws//$'\t'/}
+  if [ -z "$ws" ]; then
+    fail "$2 dated row has a file cell or token holding only spaces or tabs: ${1:0:120}"; return 0
+  fi
+  IFS=',' read -ra toks <<<"$cell,"
+  for tok in ${toks[@]+"${toks[@]}"}; do
+    tok=${tok//$'\t'/ }
+    tok=${tok#"${tok%%[! ]*}"}; tok=${tok%"${tok##*[! ]}"}
+    if [ -z "$tok" ]; then
+      fail "$2 dated row has an empty or whitespace-only file-cell token: ${1:0:120}"; return 0
+    fi
+  done
+}
+
 # Every MODIFIED/SLIM/PARTIAL destination needs a dated PATCHES row naming the file.
 modified_dests=$(printf '%s\n' "$mapping_rows" \
                  | awk -F'|' '$5 ~ /(MODIFIED|SLIM|PARTIAL)/ {gsub(/ /,"",$4); print $4}' \
@@ -622,7 +686,8 @@ modified_dests=$(printf '%s\n' "$mapping_rows" \
 # file-cell token: the file cell (second cell) of a dated row, split on ',', each token trimmed.
 # Neither a prefix (`usage.rs.old`), a mention in another cell, nor a `removed:` token stands in.
 LEGACY_DATED_PATHS=""
-while IFS= read -r p_l; do
+while IFS= read -r p_l || [ -n "$p_l" ]; do
+  validate_dated_row "$p_l" "PATCHES.md"
   [[ "$p_l" =~ ^\|\ 20[0-9]{2}-[0-9]{2}-[0-9]{2}\ \|\ (.*)$ ]] || continue
   p_cell=${BASH_REMATCH[1]}
   [[ "$p_cell" == *' | '* ]] || continue
@@ -632,7 +697,7 @@ while IFS= read -r p_l; do
     p_t=$(p_trim "$p_t")
     case $p_t in ''|removed:*) ;; *) LEGACY_DATED_PATHS+=$p_t$'\n' ;; esac
   done
-done <<<"$PATCHES_LOG"
+done < <(patches_md_rows <<<"$PATCHES_LOG")
 for d in $modified_dests; do
   if ! grep -qxF "$d" <<<"$LEGACY_DATED_PATHS" && ! grep -qxF "$d" <<<"$PATCHES_FRAG_PATHS"; then
     fail "modified vendored file has no dated PATCHES entry: $d"
@@ -657,8 +722,9 @@ ok "patches: $(printf '%s\n' "$modified_dests" | grep -c .) modified files each 
 # whose old content was small or similar; a directory token is not followed through a rename;
 # a new name that git quotes, or a letter-case-only rename on a disk that folds case, is refused as
 # a rename edit (keep the old row); a file replaced by a directory is still there (keep the row).
-# A row in an HTML comment or a code fence counts. Only dated rows are compared: the verdict table
-# and the MANIFEST have their own checks.
+# A row in an HTML comment or a code fence does NOT count (chela#545 w10-13): only a dated row in
+# the table is a record. Only dated rows are compared: the verdict table and the MANIFEST have
+# their own checks.
 #
 # False reds, and the edit that passes. All of them keep the record, so none hides a removal:
 #   - a file is deleted and a similar one is added or rewritten, so git reports a rename: name both, the
@@ -704,9 +770,9 @@ record_entries() { # stdin: rows; prints `token<TAB>date | change | why |` per f
     done
   done
 }
-base_rows() { # the rows of PATCHES.md and of every fragment at R_BASE; fails if git cannot read one
+base_rows() { # $1 = base PATCHES.md text; its dated rows plus every fragment at R_BASE
   local names name
-  git cat-file blob "$R_BASE:$PATCHES" || return 1
+  patches_md_rows <<<"$1"
   names=$(git ls-tree --name-only "$R_BASE" "$PATCHES_DIR/") || return 1
   while IFS= read -r name; do
     [ -z "$name" ] || { echo; git cat-file blob "$R_BASE:$name"; } || return 1
@@ -721,11 +787,13 @@ record_count_kept() { # $1 = base, $2 = head, $3 = path, $4 = rest
   [ "$count" -gt 0 ] && [ "$(record_count "$2" "$3" "$4")" -ge "$count" ]
 }
 check_records() {
-  local rows base head renames missing tok rest path new n
-  rows=$(base_rows 2>/dev/null) || { fail "records: cannot read $PATCHES and $PATCHES_DIR/ at the base $R_BASE"; return; }
+  local rows base head renames missing tok rest path new n base_md
+  base_md=$(git cat-file blob "$R_BASE:$PATCHES" 2>/dev/null) || { fail "records: cannot read $PATCHES and $PATCHES_DIR/ at the base $R_BASE"; return; }
+  while IFS= read -r rows || [ -n "$rows" ]; do validate_dated_row "$rows" "base $PATCHES"; done < <(patches_md_rows <<<"$base_md")
+  rows=$(base_rows "$base_md" 2>/dev/null) || { fail "records: cannot read $PATCHES and $PATCHES_DIR/ at the base $R_BASE"; return; }
   base=$(record_entries <<<"$rows" | LC_ALL=C sort)
   [ -n "$base" ] || { fail "records: the base $R_BASE holds no dated row, so nothing can be compared"; return; }
-  head=$(record_entries <<<"$PATCHES_LOG"$'\n'"$PATCHES_FRAG_ROWS" | LC_ALL=C sort)
+  head=$({ patches_md_rows <<<"$PATCHES_LOG"; printf '%s' "$PATCHES_FRAG_ROWS"; } | record_entries | LC_ALL=C sort)
   # Twice: -B also sees a move onto a path that existed, but may pair a plain rename differently.
   renames=$(git diff --no-ext-diff -M -l0 --diff-filter=R --name-status "$R_BASE" -- \
     && git diff --no-ext-diff -B -M -l0 --diff-filter=R --name-status "$R_BASE" --) \
