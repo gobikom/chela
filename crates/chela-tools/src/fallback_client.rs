@@ -38,6 +38,35 @@ use chela_providers::{
 
 use crate::{AnthropicRuntimeClient, ChatGptCodexRuntimeClient, OpenAIRuntimeClient};
 
+/// Shared API-key constructor for the primary and model-switch candidates.
+pub fn build_openai_key_client(
+    api_key: Credential,
+    base_url: String,
+    model: &str,
+    loop_config: chela_kernel::LoopConfig,
+    allowed: BTreeSet<String>,
+    extra_tools: Vec<chela_rpc::McpToolDef>,
+    redactor: chela_context::redactor::SecretRedactor,
+) -> Result<Box<dyn ApiClient>, String> {
+    use chela_providers::responses_api::{use_openai_responses, ResponsesApiClient};
+    if use_openai_responses(ProviderKind::detect(model), model, &base_url) {
+        let client =
+            ResponsesApiClient::new_openai(api_key, &base_url, loop_config.max_output_tokens)
+                .with_redactor(redactor);
+        return Ok(Box::new(
+            ChatGptCodexRuntimeClient::new_from_client(client, model, loop_config, allowed)?
+                .with_extra_tools(extra_tools),
+        ));
+    }
+    let client = chela_providers::openai::OpenAIClient::new(api_key)
+        .with_base_url(base_url)
+        .with_redactor(redactor);
+    Ok(Box::new(
+        OpenAIRuntimeClient::new_from_client(client, model, loop_config, allowed)?
+            .with_extra_tools(extra_tools),
+    ))
+}
+
 /// The OAuth config a `--auth subscription` Anthropic client authenticates and reloads with:
 /// `Some` only for that one case (chela#1088). A client built with it remembers the origin of
 /// its credential, so a reload never swaps the stored token for an env key.
@@ -247,22 +276,16 @@ pub fn build_bare_client(
                     ))
                 }
             };
-            let client = chela_providers::openai::OpenAIClient::new(api_key)
-                .with_base_url(kind.resolve_base_url().map_err(|error| error.to_string())?)
-                // chela#825: same redaction guarantee as the primary (see the
-                // Codex arm above).
-                .with_redactor(redactor.clone());
-            finish(
+            build_openai_key_client(
+                api_key,
+                kind.resolve_base_url().map_err(|error| error.to_string())?,
                 model,
-                OpenAIRuntimeClient::new_from_client(client, model, loop_config, allowed.clone())
-                    .map(|c| {
-                        if extra_tools.is_empty() {
-                            c
-                        } else {
-                            c.with_extra_tools(extra_tools.to_vec())
-                        }
-                    }),
+                loop_config,
+                allowed.clone(),
+                extra_tools.to_vec(),
+                redactor.clone(),
             )
+            .map_err(|error| format!("init candidate {model}: {error}"))
         }
         ProviderKind::Anthropic => {
             let auth = resolve_fallback_auth(model, use_subscription_auth, config)?;
@@ -711,6 +734,51 @@ mod tests {
             name: "skill".to_string(),
             description: "invoke a skill".to_string(),
             input_schema: serde_json::json!({"type": "object"}),
+        }
+    }
+
+    #[test]
+    fn openai_responses_primary_and_candidate_route_agree() {
+        let _lock = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let _key = crate::TestEnvVar::set("OPENAI_API_KEY", "fixture-key");
+        let config = ChelaConfig::defaults_in(home.path());
+        let official = ProviderKind::OpenAI.default_base_url();
+        for (model, base, responses) in [
+            ("gpt-5.4-mini", official, true),
+            ("gpt-6.1-terra", "https://api.openai.com/v1/", true),
+            ("gpt-5.3-x", official, false),
+            ("gpt-6.1-terra", "http://127.0.0.1:1/v1", false),
+        ] {
+            let _base = crate::TestEnvVar::set("OPENAI_BASE_URL", base);
+            let primary = build_openai_key_client(
+                Credential::new("fixture-key"),
+                base.into(),
+                model,
+                config.loop_config().clone(),
+                BTreeSet::new(),
+                Vec::new(),
+                test_redactor(),
+            )
+            .unwrap();
+            let candidate = build_bare_client(
+                model,
+                &config,
+                &BTreeSet::new(),
+                false,
+                &[],
+                &test_redactor(),
+            )
+            .unwrap();
+            assert_eq!(
+                primary.credential_fingerprint(),
+                candidate.credential_fingerprint()
+            );
+            assert_eq!(
+                candidate.credential_fingerprint().is_some(),
+                responses,
+                "{model} at {base}"
+            );
         }
     }
 

@@ -8146,23 +8146,16 @@ fn build_runtime_with_emitter(
                     ));
                 }
             };
-            let client = chela_providers::openai::OpenAIClient::new(api_key)
-                .with_base_url(base_url_or_fail(&emitter, provider_kind)?)
-                .with_redactor(secret_redactor.clone());
-            match chela_tools::OpenAIRuntimeClient::new_from_client(
-                client,
-                model,
+            match chela_tools::fallback_client::build_openai_key_client(
+                api_key,
+                base_url_or_fail(&emitter, provider_kind)?,
+                &model,
                 config.loop_config().clone(),
                 allowed.clone(),
+                extra_tools,
+                secret_redactor.clone(),
             ) {
-                Ok(c) => {
-                    let c = if extra_tools.is_empty() {
-                        c
-                    } else {
-                        c.with_extra_tools(extra_tools)
-                    };
-                    Box::new(c)
-                }
+                Ok(client) => client,
                 Err(error) => {
                     return Err(fail(&emitter, ExitCode::Internal, "provider_init", &error))
                 }
@@ -31384,6 +31377,15 @@ mod p3b1b_ceiling_tests {
             scan("/* /* session_store = 1 */ */ let c = '\"'; let l: &'a str = x;"),
             None
         );
+    }
+
+    /// The primary uses the same API-key constructor as the candidate route test.
+    #[test]
+    fn openai_responses_primary_uses_shared_constructor() {
+        let src = code_only(include_str!("main.rs"));
+        let body = src.split("fn build_runtime_with_emitter(").nth(1).unwrap();
+        let body = body.split("\n}\n").next().unwrap();
+        assert!(body.contains("chela_tools::fallback_client::build_openai_key_client("));
     }
 
     /// chela#162 151.3: the cwd read once by the runtime build is the one the compact hooks,
