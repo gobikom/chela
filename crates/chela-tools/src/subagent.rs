@@ -356,6 +356,9 @@ pub struct BgEntry {
     pub label: String,
     pub started: Instant,
     pub last_activity: Instant,
+    /// chela#782 part 2: wall-clock start in unix milliseconds for a monitor target;
+    /// agents have no target.
+    pub started_unix_ms: Option<u64>,
 }
 
 /// chela#759 R4 S1: ends a child's live row as `error` if its run unwinds after
@@ -613,6 +616,7 @@ impl Background {
             label: label.to_string(),
             started: now,
             last_activity: now,
+            started_unix_ms: None,
         };
         self.lock().entries.insert(id.to_string(), entry);
     }

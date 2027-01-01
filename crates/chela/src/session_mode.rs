@@ -124,6 +124,22 @@ impl ReaderEventSink for EmitterSink {
         });
         say_coded(&self.redactor, Some(&self.emitter), "bg", None, reply);
     }
+    fn bg_stopped(&self, input_id: &str, target: &str, outcome: chela_transport::BgStopOutcome) {
+        self.emitter.emit_lossy(&Event::BgStopped {
+            input_id: input_id.to_string(),
+            target: target.to_string(),
+            outcome,
+        });
+        let reply = match outcome {
+            chela_transport::BgStopOutcome::Stopping => "Stopping the monitor.",
+            chela_transport::BgStopOutcome::AlreadyFinished => "The monitor has already finished.",
+            chela_transport::BgStopOutcome::NotFound => "No such monitor is running.",
+            chela_transport::BgStopOutcome::Unavailable => {
+                "The monitor cannot be stopped right now."
+            }
+        };
+        say_coded(&self.redactor, Some(&self.emitter), "bg_stop", None, reply);
+    }
 }
 
 /// The kernel's inbox behind the reader's `SteerInbox`.
@@ -1054,11 +1070,15 @@ fn run_framed_loop(
             .filter(|name| match *name {
                 "proactive" => goal_check,
                 "proposals" => unattended.is_some(),
+                "bg_stop" => !input_events,
                 _ => true,
             })
             .collect();
     } else if allow_chat_commands {
-        bundle.start_facts.commands = CHAT_COMMAND_NAMES.to_vec();
+        bundle.start_facts.commands = CHAT_COMMAND_NAMES
+            .into_iter()
+            .filter(|name| *name != "bg_stop" || !input_events)
+            .collect();
     }
     bundle.start_facts.steer =
         human_frame_permitted(human_channel, allow_chat_commands, FrameKind::Steer, None);
@@ -2680,6 +2700,7 @@ mod tests {
                 label: "watch".into(),
                 age_secs: 4,
                 idle_secs: None,
+                target: Some("monitor:session:0000000a:1767225600000".into()),
             }],
             queued: 2,
             omitted: 1,
@@ -2708,6 +2729,21 @@ mod tests {
         assert!(all[2].get("omitted").is_none(), "{}", all[2]);
         assert_eq!(all[3]["type"], "command_reply");
         assert_eq!(all[3]["lines"][0], "Background: state unavailable");
+
+        sink.bg_stopped(
+            "s1",
+            "monitor:session:0000000a:1767225600000",
+            chela_transport::BgStopOutcome::Stopping,
+        );
+        let all = events();
+        assert_eq!(all.len(), 6);
+        assert_eq!(all[4]["type"], "bg_stopped");
+        assert_eq!(all[4]["input_id"], "s1");
+        assert_eq!(all[4]["target"], "monitor:session:0000000a:1767225600000");
+        assert_eq!(all[4]["outcome"], "stopping");
+        assert_eq!(all[5]["type"], "command_reply");
+        assert_eq!(all[5]["command"], "bg_stop");
+        assert_eq!(all[5]["lines"].as_array().map(Vec::len), Some(1));
     }
 
     /// chela#417: the `task_start` a framed prompt emits gives the plan its task number

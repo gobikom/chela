@@ -491,6 +491,52 @@ done"#;
     std::fs::write(sandbox.path("chela-home/config.json"), config.to_string()).expect("config");
 }
 
+/// chela#782: a `sleep` whose argv is unique to this test process, and the `pgrep -f`
+/// pattern that matches only it.
+fn unique_sleep(secs: u32) -> (String, String) {
+    let pid = std::process::id();
+    (
+        format!("sleep {secs}.{pid}"),
+        format!("sleep {secs}\\.{pid}( |$)"),
+    )
+}
+
+fn pgrep_survivors(pattern: &str) -> String {
+    let out = std::process::Command::new("pgrep")
+        .args(["-f", pattern])
+        .output()
+        .expect("pgrep must be available for this test to mean anything");
+    assert!(
+        out.status.code().is_some_and(|code| code <= 1),
+        "pgrep failed ({:?}) for {pattern:?}",
+        out.status
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn wait_pgrep_nonempty(pattern: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while pgrep_survivors(pattern).is_empty() {
+        assert!(Instant::now() < deadline, "no process matched {pattern:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_pgrep_empty(pattern: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let found = pgrep_survivors(pattern);
+        if found.is_empty() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "survivors for {pattern:?}: {found}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn start_reviewer() -> Reply {
     Reply::tool(
         "agent",
@@ -1931,7 +1977,7 @@ fn a_command_needs_the_human_channel() {
 /// Without the channel, the chat commands retain their replies and no other command is
 /// advertised or admitted. The input-events marker still needs the channel.
 #[test]
-fn allow_chat_commands_advertises_and_runs_only_compact_goal_and_bg() {
+fn allow_chat_commands_advertises_and_runs_only_compact_goal_bg_and_bg_stop() {
     let sandbox = Sandbox::new();
     let mock = Mock::start(|_, _| Reply::text("ok"));
     let mut chat = Chat::start_with_env(
@@ -1945,7 +1991,10 @@ fn allow_chat_commands_advertises_and_runs_only_compact_goal_and_bg() {
     chat.wait_event("process_start", "");
     let start = chat.events().remove(0);
     assert_eq!(start["type"], "process_start");
-    assert_eq!(start["commands"], json!(["compact", "goal", "bg"]));
+    assert_eq!(
+        start["commands"],
+        json!(["compact", "goal", "bg", "bg_stop"])
+    );
     assert_eq!(start["steer"], true);
     assert!(start.get("input_events").is_none(), "{start}");
 
@@ -2431,6 +2480,39 @@ fn framed_goal_state_follows_the_store() {
     chat.finish();
 }
 
+/// Waits for a framed `bg_stop`'s `bg_stopped` event and its reply, and asserts the ack,
+/// event and reply came in that order, once.
+fn bg_stop_before_reply(chat: &mut Chat, id: &str) -> Value {
+    let find = |c: &Chat| -> Option<(usize, usize, usize, Value)> {
+        let events = c.events();
+        let ack = events
+            .iter()
+            .position(|e| e["type"] == "input_ack" && e["input_id"] == id)?;
+        let stopped = events
+            .iter()
+            .position(|e| e["type"] == "bg_stopped" && e["input_id"] == id)?;
+        let reply = events[stopped..]
+            .iter()
+            .position(|e| e["type"] == "command_reply" && e["command"] == "bg_stop")?;
+        let reply = stopped + reply;
+        Some((ack, stopped, reply, events[stopped].clone()))
+    };
+    chat.wait("the bg_stopped and its reply", |c| find(c).is_some());
+    let (ack, stopped, reply, event) = find(chat).expect("just seen");
+    let sent = chat
+        .events()
+        .iter()
+        .filter(|e| e["type"] == "bg_stopped" && e["input_id"] == id)
+        .count();
+    assert_eq!(sent, 1, "{}", chat.report());
+    assert!(
+        ack < stopped && stopped < reply,
+        "ack, bg_stopped and reply order: {}",
+        chat.report()
+    );
+    event
+}
+
 /// Waits for a framed `bg` command's `bg_state` and its reply, and asserts the ack, `bg_state`
 /// and reply came in that order, once.
 fn bg_state_before_reply(chat: &mut Chat, id: &str) -> Value {
@@ -2476,7 +2558,7 @@ fn framed_bg_state_is_empty_between_turns_and_non_empty_args_keep_the_reply() {
     );
     chat.wait_event(
         "process_start",
-        "\"commands\":[\"compact\",\"goal\",\"bg\"]",
+        "\"commands\":[\"compact\",\"goal\",\"bg\",\"bg_stop\"]",
     );
     let id = chat.frame(command_frame("bg", ""));
     let state = bg_state_before_reply(&mut chat, &id);
@@ -2513,6 +2595,15 @@ fn framed_bg_state_needs_the_chat_flag_or_the_human_channel() {
     assert_eq!(ack["status"], "rejected", "{ack}");
     assert_eq!(ack["reason"], "no_human_channel", "{ack}");
     assert!(!chat.has(Evidence::Event("bg_state", "")));
+    assert!(!chat.has(REPLY));
+    let id = chat.frame(command_frame(
+        "bg_stop",
+        "monitor:session:0000000a:1767225600000",
+    ));
+    let ack = chat.wait_ack(&id);
+    assert_eq!(ack["status"], "rejected", "{ack}");
+    assert_eq!(ack["reason"], "no_human_channel", "{ack}");
+    assert!(!chat.has(Evidence::Event("bg_stopped", "")));
     assert!(!chat.has(REPLY));
     chat.finish();
 }
@@ -2639,6 +2730,13 @@ fn framed_bg_state_lists_a_running_monitor_with_a_masked_one_line_label() {
     assert_eq!(item["kind"], "monitor");
     assert_eq!(item["source"], "session");
     assert_eq!(item["id"].as_str().map(str::len), Some(8), "{item}");
+    let target = item["target"].as_str().expect("target");
+    let parts: Vec<_> = target.split(':').collect();
+    assert_eq!(parts.len(), 4, "{target}");
+    assert_eq!(parts[0], "monitor", "{target}");
+    assert_eq!(parts[1], "session", "{target}");
+    assert_eq!(parts[2], item["id"].as_str().unwrap(), "{target}");
+    assert!(parts[3].parse::<u64>().is_ok(), "{target}");
     let label = item["label"].as_str().expect("label");
     assert!(!label.contains("ghp_"), "{label}");
     assert!(label.contains("[REDACTED:github-token]"), "{label}");
@@ -2693,6 +2791,8 @@ printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"
     assert_eq!(items[0]["source"], "bridge");
     assert_eq!(items[0]["label"], "bridge watch");
     assert_eq!(items[0]["id"].as_str().map(str::len), Some(8));
+    let target = items[0]["target"].as_str().expect("target");
+    assert!(target.starts_with("monitor:bridge:"), "{target}");
     assert!(mock.bodies().is_empty(), "{}", chat.report());
     chat.finish();
 }
@@ -2735,7 +2835,23 @@ fn framed_bg_state_counts_a_queued_helper() {
     assert_eq!(items.len(), 1, "{state}");
     assert_eq!(items[0]["kind"], "agent");
     assert!(items[0].get("source").is_none(), "{state}");
+    assert!(
+        items[0].get("target").is_none(),
+        "agents have no target: {state}"
+    );
     assert_eq!(state["queued"], 1, "{state}");
+    // The words of the reply name the queued helper as well.
+    let events = chat.events();
+    let reply = events
+        .iter()
+        .rfind(|e| e["type"] == "command_reply" && e["command"] == "bg")
+        .expect("the bg reply");
+    assert!(
+        reply["lines"]
+            .to_string()
+            .contains("1 more waiting or starting"),
+        "{reply}"
+    );
     gate.open();
     chat.wait("both helpers to finish", |c| {
         c.events()
@@ -2782,6 +2898,206 @@ fn a_replayed_bg_command_id_is_refused() {
         1
     );
     assert!(mock.bodies().is_empty());
+    chat.finish();
+}
+
+/// chela#782: `bg_stop` is answered during a held turn with ack, `bg_stopped`, reply,
+/// adds no model request, and the monitor's program really ends before the turn does.
+#[test]
+fn framed_bg_stop_ends_a_monitor_during_a_held_turn() {
+    let sandbox = Sandbox::new();
+    let (sleeper, pattern) = unique_sleep(41);
+    let command = sleeper.clone();
+    let gate = Gate::default();
+    let held = gate.clone();
+    let mock = Mock::start(move |_, n| match n {
+        0 => Reply::tool(
+            "monitor_start",
+            &json!({"command": command.clone(), "description": "held watch"}),
+        ),
+        1 => Reply::text("started"),
+        2 => {
+            held.wait();
+            Reply::text("ok")
+        }
+        _ => Reply::text("ok"),
+    });
+    let mut chat = Chat::start_as(
+        Loop::Framed,
+        &sandbox,
+        &mock,
+        &["--allow-chat-commands", "--policy", "allow-all"],
+    );
+    chat.wait_event("process_start", "");
+    chat.say("start a monitor");
+    chat.wait_turns(1);
+    let id = chat.frame(command_frame("bg", ""));
+    let state = bg_state_before_reply(&mut chat, &id);
+    let items = state["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "{state}");
+    let target = items[0]["target"].as_str().expect("target").to_string();
+    assert!(target.starts_with("monitor:session:"), "{target}");
+    wait_pgrep_nonempty(&pattern);
+
+    chat.say("hold the turn");
+    chat.wait("the held turn's request", |c| c.mock.bodies().len() == 3);
+    let id = chat.frame(command_frame("bg_stop", &target));
+    let stopped = bg_stop_before_reply(&mut chat, &id);
+    let ack = chat.wait_ack(&id);
+    assert_eq!(ack["status"], "accepted", "{ack}");
+    assert_eq!(stopped["target"], target.as_str());
+    assert_eq!(stopped["outcome"], "stopping");
+    assert_eq!(
+        chat.events()
+            .iter()
+            .filter(|e| e["type"] == "command_reply" && e["command"] == "bg_stop")
+            .count(),
+        1
+    );
+    assert_eq!(
+        chat.events()
+            .iter()
+            .filter(|e| e["type"] == "turn_end")
+            .count(),
+        1,
+        "the turn is still held: {}",
+        chat.report()
+    );
+    assert_eq!(mock.bodies().len(), 3, "bg_stop added no request");
+    wait_pgrep_empty(&pattern);
+    assert_eq!(
+        chat.events()
+            .iter()
+            .filter(|e| e["type"] == "turn_end")
+            .count(),
+        1,
+        "the turn is still held: {}",
+        chat.report()
+    );
+    assert_eq!(mock.bodies().len(), 3, "bg_stop added no request");
+    gate.open();
+    chat.wait_turns(2);
+    let events = chat.events();
+    let stopped_at = events
+        .iter()
+        .position(|e| e["type"] == "bg_stopped" && e["input_id"] == id.as_str())
+        .expect("bg_stopped");
+    let last_end = events
+        .iter()
+        .rposition(|e| e["type"] == "turn_end")
+        .expect("turn_end");
+    assert!(stopped_at < last_end, "{}", chat.report());
+    assert_eq!(mock.bodies().len(), 3, "bg_stop added no request");
+    chat.finish();
+}
+
+/// chela#782: a bridge monitor is stopped through its `bridge` target; the same id
+/// with a `session` target does not touch it.
+#[cfg(unix)]
+#[test]
+fn framed_bg_stop_stops_a_bridge_monitor_only_through_its_source() {
+    let sandbox = Sandbox::new();
+    let (sleeper, pattern) = unique_sleep(42);
+    let fake = sandbox.path("tmp/claude");
+    let script = r#"#!/bin/sh
+IFS= read -r init || exit 1
+printf '%s\n' '{"type":"control_response","success":true}'
+IFS= read -r input || exit 2
+printf '%s\n' '{"type":"control_request","request_id":"mon","request":{"subtype":"mcp_message","message":{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"monitor_start","arguments":{"command":"SLEEP_CMD","description":"bridge watch"}}}}}'
+IFS= read -r reply || exit 3
+case "$reply" in *'"isError":false'*) ;; *) exit 4 ;; esac
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"started monitor"}]}}' '{"type":"result","session_id":"s","subtype":"success","usage":{"input_tokens":3,"output_tokens":2}}'
+"#
+    .replace("SLEEP_CMD", &sleeper);
+    exec_support::write_executable_mode(&fake, script, 0o700);
+    let mock = Mock::start(|_, _| Reply::error("unexpected direct request"));
+    let mut chat = Chat::start_as(
+        Loop::Framed,
+        &sandbox,
+        &mock,
+        &[
+            "--model",
+            "agent/claude-opus-5",
+            "--policy",
+            "allow-all",
+            "--allow-chat-commands",
+        ],
+    );
+    chat.say("start a bridge monitor");
+    chat.wait_turns(1);
+    let id = chat.frame(command_frame("bg", ""));
+    let state = bg_state_before_reply(&mut chat, &id);
+    let items = state["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "{state}");
+    let target = items[0]["target"].as_str().expect("target").to_string();
+    let parts: Vec<_> = target.split(':').collect();
+    assert_eq!(parts.len(), 4, "{target}");
+    assert_eq!((parts[0], parts[1]), ("monitor", "bridge"), "{target}");
+    wait_pgrep_nonempty(&pattern);
+
+    let session_target = format!("monitor:session:{}:{}", parts[2], parts[3]);
+    let id = chat.frame(command_frame("bg_stop", &session_target));
+    let stopped = bg_stop_before_reply(&mut chat, &id);
+    assert_eq!(stopped["outcome"], "not_found", "{stopped}");
+    assert!(
+        !pgrep_survivors(&pattern).is_empty(),
+        "session target stopped it"
+    );
+
+    let id = chat.frame(command_frame("bg_stop", &target));
+    let stopped = bg_stop_before_reply(&mut chat, &id);
+    assert_eq!(stopped["target"], target.as_str());
+    assert_eq!(stopped["outcome"], "stopping");
+    wait_pgrep_empty(&pattern);
+    assert!(mock.bodies().is_empty(), "{}", chat.report());
+    chat.finish();
+}
+
+/// chela#782: with work-queue receipts `bg_stop` is refused `unsupported_in_this_phase`,
+/// never queued, and not listed in `process_start.commands`.
+#[test]
+fn framed_bg_stop_with_input_events_is_refused_and_not_advertised() {
+    let sandbox = Sandbox::new();
+    let mock = Mock::start(|_, _| Reply::text("ok"));
+    let mut chat = Chat::start_with_env(
+        Loop::Framed,
+        &sandbox,
+        &mock,
+        &["--approval-channel"],
+        Some("1"),
+        None,
+    );
+    chat.wait_event("process_start", "");
+    let start = chat.events().remove(0);
+    assert_eq!(start["input_events"], true);
+    let commands = start["commands"].as_array().expect("commands");
+    assert!(
+        !commands.iter().any(|c| c.as_str() == Some("bg_stop")),
+        "bg_stop advertised with receipts: {start}"
+    );
+    assert!(commands.iter().any(|c| c.as_str() == Some("bg")), "{start}");
+    let id = chat.frame(command_frame(
+        "bg_stop",
+        "monitor:session:0000000a:1767225600000",
+    ));
+    let ack = chat.wait_ack(&id);
+    assert_eq!(ack["status"], "rejected", "{ack}");
+    assert_eq!(ack["reason"], "unsupported_in_this_phase", "{ack}");
+    let events = chat.events();
+    assert!(
+        !events
+            .iter()
+            .any(|e| e["type"] == "input_received" || e["type"] == "input_taken"),
+        "bg_stop entered the queue: {}",
+        chat.report()
+    );
+    assert!(!events.iter().any(|e| e["type"] == "bg_stopped"));
+    assert!(!events
+        .iter()
+        .any(|e| e["type"] == "command_reply" && e["command"] == "bg_stop"));
+    chat.say("hello");
+    chat.wait_turns(1);
+    assert_eq!(mock.bodies().len(), 1);
     chat.finish();
 }
 
@@ -5870,4 +6186,10 @@ fn a_repeated_prompt_says_that_it_was_not_sent() {
     chat.say("[Reply from agent] same words");
     chat.wait("the mail notice", |c| said(c, "duplicate message skipped"));
     assert_eq!(mock.bodies().len(), 1);
+}
+
+/// Shared race-free executable fakes (chela#395).
+#[allow(dead_code)]
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
 }
