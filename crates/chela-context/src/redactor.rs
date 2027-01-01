@@ -771,7 +771,7 @@ sinks!(Display, DisplayJson, DisplaySafe, OneLineSafe, Separated);
 /// Holds loaded secret values sorted longest-first so a secret that is a
 /// substring of another is replaced by the more specific match. Thread-safe
 /// via `Arc` — the entries never change after construction.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct SecretRedactor {
     entries: Arc<Vec<(String, String)>>,
 }
@@ -832,11 +832,13 @@ fn marker_ranges(
 
 impl SecretRedactor {
     pub fn new(secrets: &HashMap<String, String>) -> Self {
-        let mut entries: Vec<(String, String)> = secrets
-            .iter()
-            .filter(|(_, v)| !v.is_empty())
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+        Self::default().with_more(secrets.iter().map(|(k, v)| (k.clone(), v.clone())))
+    }
+
+    /// The same redactor with more known values. A name may come again with another value.
+    #[must_use]
+    pub fn with_more(&self, more: impl IntoIterator<Item = (String, String)>) -> Self {
+        let mut entries: Vec<_> = more.into_iter().filter(|(_, v)| !v.is_empty()).collect();
         // chela#601: a tool result is JSON text, where such a value stands as JSON writes it.
         let written = entries.iter().filter_map(|(k, v)| {
             let json = serde_json::to_string(v).ok()?;
@@ -844,7 +846,9 @@ impl SecretRedactor {
             (inner != v).then(|| (k.clone(), inner.to_string()))
         });
         entries.extend(written.collect::<Vec<_>>());
-        entries.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
+        entries.extend(self.entries.iter().cloned());
+        entries.sort_by(|a, b| (b.1.len(), a).cmp(&(a.1.len(), b)));
+        entries.dedup();
         Self {
             entries: Arc::new(entries),
         }
