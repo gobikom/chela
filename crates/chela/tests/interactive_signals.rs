@@ -349,7 +349,7 @@ impl PlainSession {
         // chela#836: the s* tests match queued lines by their `task_start`
         // prompt text, which is only emitted when prompt logging is on.
         .env("CHELA_LOG_PROMPTS", "1")
-        .env("ANTHROPIC_API_KEY", "sk-ant-mock")
+        .env("ANTHROPIC_API_KEY", "fixture-provider-key-for-tests")
         .env("ANTHROPIC_BASE_URL", url)
         .stdin(if framed {
             Stdio::piped()
@@ -840,6 +840,63 @@ fn a3_two_sigints_within_the_window_force_exit_130() {
     );
 }
 
+/// chela#705: a double Ctrl-C tells the line typed ahead, masked and shortened.
+#[test]
+fn a_double_ctrl_c_tells_the_line_typed_ahead() {
+    let marker = format!("chela-705-ahead-{}", std::process::id());
+    let (url, received) = mock(vec![(
+        Duration::ZERO,
+        tool_call_sse(
+            "t1",
+            "bash",
+            &json!({"command": format!("sleep 300; : {marker}")}),
+        ),
+    )]);
+    let (master, slave) = open_pty();
+    let initial = termios_of(&master);
+    let mut session = PlainSession::launch(
+        Sandbox::new("typed-ahead"),
+        &url,
+        false,
+        Some(slave),
+        true,
+        true,
+    );
+    session.tty = Some((master, initial));
+    session.wait_ready();
+    session.type_bytes(b"run it\n");
+    session.await_marker(&marker, &received, "the bash child never started");
+
+    let value = "Zq8".repeat(12);
+    let unsent = format!(
+        "typed ahead {}{value} {}",
+        ["gh", "p_"].concat(),
+        "word ".repeat(30)
+    );
+    session.type_bytes(format!("{unsent}\n").as_bytes());
+    assert!(session.stderr_contains("chela: queued", TURN_BOUND));
+
+    // Use in-band interrupts from the same read burst: an external SIGINT gap
+    // can give the REPL time to take the queued input before the second interrupt.
+    session.type_bytes(b"\x03\x03");
+
+    let status = session
+        .wait_exit(Duration::from_secs(5))
+        .expect("chela did not exit after a double SIGINT");
+    assert_eq!(status.code(), Some(130));
+    assert!(session.stderr_contains("not run (quit): typed ahead [REDACTED:", TURN_BOUND));
+    let stderr = session.stderr.lock().unwrap();
+    let line = stderr
+        .lines()
+        .find(|line| line.contains("not run (quit): typed ahead"))
+        .unwrap();
+    assert!(!line.contains(&value) && line.ends_with('…'));
+    assert!(
+        wait_marker_gone(&marker, Duration::from_secs(2)),
+        "a tracked process group survived the forced exit"
+    );
+}
+
 // A first Ctrl-C cancels the turn and also reaches a hook in its own group.
 #[test]
 fn first_terminal_ctrl_c_reaches_an_isolated_pre_tool_hook() {
@@ -1121,6 +1178,30 @@ fn framed_hook_first_terminal_ctrl_c_allows_process_end() {
     drop(hook.session.tty.take());
     drop(hook.tty_slave.take());
     assert!(hook.session.wait_exit(EXIT_BOUND).is_some());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn framed_double_ctrl_c_writes_one_last_process_end() {
+    let mut hook = FramedHook::start("framed-double-int", true, "trap '' INT");
+    hook.prompt();
+    send_signal(hook.session.pid(), libc::SIGINT);
+    std::thread::sleep(Duration::from_millis(250));
+    if hook.session.is_alive() {
+        send_signal(hook.session.pid(), libc::SIGINT);
+    }
+    let status = hook.session.wait_exit(EXIT_BOUND).and_then(|s| s.code());
+    while hook.session.events.recv_timeout(EXIT_BOUND).is_ok() {}
+    let events = hook.session.log.lock().unwrap();
+    let ends: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "process_end")
+        .collect();
+    assert_eq!(ends.len(), 1, "{events:?}");
+    assert_eq!(events.last(), ends.first().copied());
+    assert_eq!(ends[0]["reason"], "signal");
+    assert_eq!(ends[0]["exit_code"], 130);
+    assert_eq!(status, Some(130));
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2754,6 +2835,7 @@ fn s15_exit_while_a_turn_runs_reports_queued_lines_and_runs_none() {
     wait_for_requests(&received, 1, Duration::from_secs(15));
     session.send_line("a");
     session.send_line("b");
+    session.send_line("c fixture-provider-key-for-tests");
     assert!(
         session.stderr_contains("chela: queued (1): a", TURN_BOUND),
         "no queued ack for a: {}",
@@ -2785,6 +2867,14 @@ fn s15_exit_while_a_turn_runs_reports_queued_lines_and_runs_none() {
     assert!(
         session.stderr_contains("chela: not run (exit): b", TURN_BOUND),
         "b was not reported: {}",
+        session.stderr.lock().expect("stderr")
+    );
+    assert!(
+        session.stderr_contains(
+            "chela: not run (exit): c [REDACTED:ANTHROPIC_API_KEY]",
+            TURN_BOUND
+        ),
+        "the registered value was not masked in the exit row: {}",
         session.stderr.lock().expect("stderr")
     );
     assert_eq!(
@@ -3153,7 +3243,7 @@ fn e5_ctrl_c_first_cancels_second_within_the_window_exits_130() {
     let mut session = PlainSession::start_tty("e5", &url);
     session.type_bytes(b"run it\n");
     wait_for_requests(&received, 1, Duration::from_secs(40));
-    session.type_bytes(&[0x03]);
+    session.type_bytes(b"early draft\x03");
     assert!(
         session.turn_end_with(TURN_BOUND, "interrupted").is_some(),
         "the first Ctrl-C did not cancel the turn"
@@ -3162,13 +3252,16 @@ fn e5_ctrl_c_first_cancels_second_within_the_window_exits_130() {
     // second one, inside the two-second window, still ends it.
     std::thread::sleep(Duration::from_millis(300));
     assert!(session.is_alive(), "the first Ctrl-C exited");
-    session.type_bytes(&[0x03]);
+    session.type_bytes(b"unfinished draft\x03");
     let status = session.wait_exit(Duration::from_secs(10));
     assert_eq!(
         status.and_then(|s| s.code()),
         Some(130),
         "the second Ctrl-C did not exit 130"
     );
+    // The first Ctrl-C clears its draft; both are told.
+    assert!(session.stderr_contains("not sent: early draft", TURN_BOUND));
+    assert!(session.stderr_contains("not sent: unfinished draft", TURN_BOUND));
 }
 
 /// The child of a PTY session holds only the fds the fixture intends: never

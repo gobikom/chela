@@ -145,7 +145,7 @@ USAGE:
     chela msg list [--pending|--state S] [--limit N] [--all-cwd] [--json]
     chela msg show <id> [--all-cwd] [--json] | chela msg cancel <id> [--all-cwd]
     chela --self-test [--model ID] [--json]  # post-deploy smoke test — exit 0 = pass, 1 = fail (details on stderr; --json adds one JSON line on stdout)
-    chela mcp list|add|remove|check|enable|disable|test\n    chela skills list|enable|disable NAME [--json]  # per-name switch kept in config.json `disabled_skills` (global; older chela ignores it); skill files are never edited; a skill whose name `list` hides cannot be toggled\n    chela skills import <dir|file.md> [--name NAME] [--replace] [--json]  # copy one skill into ./.claude/skills/NAME (no symlinks, max 64 entries / 1 MiB, .DS_Store files skipped); errors: not_found exists reserved invalid_skill too_large symlink hardlink (exit 1), usage invalid_name (2), invalid_config io_error cwd_unresolved home_unresolved (3)\n    chela help [topic]        # a short page, or one section: commands options auth tools exit-codes login-json all
+    chela mcp list|add|remove|check|enable|disable|test\n    chela skills list|enable|disable NAME [--json]  # per-name switch kept in config.json `disabled_skills` (global; older chela ignores it); skill files are never edited; a skill whose name `list` hides cannot be toggled\n    chela skills import <dir|file.md> [--name NAME] [--replace] [--json]  # copy one skill into ./.claude/skills/NAME (no symlinks, max 64 entries / 1 MiB, .DS_Store files skipped); errors: not_found exists reserved invalid_skill too_large symlink hardlink (exit 1), usage invalid_name (2), invalid_config io_error cwd_unresolved home_unresolved (3)\n    chela skills create NAME [--from-last-task] [--json]  # write ./.claude/skills/NAME/SKILL.md; --from-last-task adds the names of the tools the newest task in this folder used; errors: exists reserved symlink no_task (exit 1), usage invalid_name (2), invalid_config io_error cwd_unresolved home_unresolved (3)\n    chela help [topic]        # a short page, or one section: commands options auth tools exit-codes login-json all
     chela doctor              # check sign-in, model and config (read-only; exit 0 = ready, 1 = not ready)
     chela --help | --version
 
@@ -3612,10 +3612,22 @@ impl UsageLedger {
     }
 
     fn process(&self) -> TurnSpend {
-        let state = self.state();
+        self.state().process_spend()
+    }
+
+    #[cfg(unix)]
+    fn try_process(&self) -> TurnSpend {
+        self.0
+            .try_lock()
+            .map_or((None, None), |state| state.process_spend())
+    }
+}
+
+impl LedgerState {
+    fn process_spend(&self) -> TurnSpend {
         (
-            state.process.nonempty(),
-            state.process.known_cost(state.process_cost),
+            self.process.nonempty(),
+            self.process.known_cost(self.process_cost),
         )
     }
 }
@@ -10334,7 +10346,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     interactive_signals::set_force_exit_flush(text_renderer.as_ref().map(Arc::downgrade));
     // chela#1011 UX6: lines waiting; previews and the hint row need a tty on stdin and stderr.
     let tty_pair = steering_ack && std::io::stdin().is_terminal();
-    let input_queue = Arc::new(plain_input::InputQueue::new(tty_pair));
+    let input_queue = Arc::new(plain_input::InputQueue::new(
+        tty_pair,
+        Some(secret_redactor.clone()),
+    ));
     runtime.set_input_ending({
         let queue = Arc::clone(&input_queue);
         move || queue.input_ending()
@@ -10911,8 +10926,9 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                 // TurnGuard mirror a turn's so STOP/Ctrl-C cancels the
                 // summariser (B6) instead of printing the idle hint; the
                 // guard drops before the prompt returns.
-                interrupt_token.reset();
-                let turn_guard = interactive_signals::TurnGuard::begin(&turn_running);
+                let turn_guard =
+                    interactive_signals::TurnGuard::begin(&turn_running, &interrupt_token);
+                proactive::HaltControl::cancel_if_held(halt_control.as_ref(), &interrupt_token);
                 // chela#876 PR-A: no kernel echo while the summariser runs —
                 // typed lines surface as `chela: queued` acks instead.
                 let busy_echo = plain_input::BusyEcho::begin();
@@ -10985,8 +11001,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         if let (Some(u), Some(arg)) = (&unattended, proposals::proposals_arg(trimmed)) {
             // As `/compact`: an earlier stop does not end the approved action, a new one does,
             // and a dead signal thread ends the chat before a proposal is used up.
-            interrupt_token.reset();
-            let turn_guard = interactive_signals::TurnGuard::begin(&turn_running);
+            let turn_guard = interactive_signals::TurnGuard::begin(&turn_running, &interrupt_token);
             let busy_echo = plain_input::BusyEcho::begin();
             if signal_thread.is_dead() {
                 drop(busy_echo);
@@ -11057,8 +11072,8 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // chela#827 PR-A (AC-A1): re-arm the token before every turn, mirroring
         // session mode's begin_turn; mark the turn running so a SIGINT cancels
         // it instead of just hinting (interactive_signals::plain_signal_loop).
-        interrupt_token.reset();
-        let turn_guard = interactive_signals::TurnGuard::begin(&turn_running);
+        let turn_guard = interactive_signals::TurnGuard::begin(&turn_running, &interrupt_token);
+        proactive::HaltControl::cancel_if_held(halt_control.as_ref(), &interrupt_token);
         // chela#876 PR-A: no kernel echo while the turn runs — typed or
         // pasted lines surface as `chela: queued` acks instead of raw bytes
         // interleaved with the turn's output.
@@ -11071,8 +11086,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // chela#836: known race, shared with Ctrl-C and deliberately not
         // "fixed" — any STOP read by the reader thread before
         // `TurnGuard::begin` above sees `turn_running == false` and prints
-        // the idle hint instead of cancelling. The window is not just the
-        // gap between `reset()` above and `begin`: it covers every moment
+        // the idle hint instead of cancelling. The window covers every moment
         // the preceding line is still queued in the channel or being
         // dispatched (classify_line, /status, /skills). That is exactly
         // today's Ctrl-C behaviour (the plan documents it; do not close the
@@ -11080,7 +11094,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
         // chela#827 PR-A review (round 4, security-reviewer): a death during
         // the blocking stdin read, or any point up to here (classify_line,
         // /status, /skills), would otherwise have its PlainSignalGuard::drop
-        // cancel wiped out by the reset() above, with no live collector left
+        // cancel wiped out by the reset in `begin` above, with no live collector left
         // to catch the next one. Re-check right after re-arming instead of
         // before it — this is the single point every LineAction::Send
         // reaches before a turn runs; every other LineAction continues back
@@ -11352,6 +11366,13 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     note_above_block(text_renderer.as_deref(), &line);
                 }
                 if let Some(ref renderer) = text_renderer {
+                    if summary.ended == TurnEnd::Interrupted
+                        && halt_control
+                            .as_ref()
+                            .is_some_and(proactive::HaltControl::is_latched)
+                    {
+                        note_above_block(Some(renderer), proposals::HARD_STOP_REFUSAL);
+                    }
                     lock_renderer(renderer).render_turn_end(
                         stop_reason,
                         cost,
@@ -11646,7 +11667,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             not_run.push(text);
         }
     }
-    for note in not_run_exit_lines(not_run) {
+    for note in not_run_exit_lines(&input_queue, not_run) {
         note_above_block(text_renderer.as_deref(), &note);
     }
     for notice in orchestrate_runs.exit_notice() {
@@ -13324,14 +13345,17 @@ fn exit_race_not_run(line: Option<String>, wake: bool) -> Option<String> {
 /// chela#1349: queued lines the REPL never ran, each reported once as
 /// `chela: not run (exit): <preview>`. Control lines (commands and STOP) are skipped,
 /// as the TUI's `closed()` skips cancel/STOP lines.
-fn not_run_exit_lines(lines: impl IntoIterator<Item = String>) -> Vec<String> {
+fn not_run_exit_lines(
+    queue: &plain_input::InputQueue,
+    lines: impl IntoIterator<Item = String>,
+) -> Vec<String> {
     lines
         .into_iter()
         .filter(|text| {
             !plain_input::is_stop_word(text.trim())
                 && matches!(classify_line(text), LineAction::Send(_))
         })
-        .map(|text| format!("chela: not run (exit): {}", plain_input::ack_preview(&text)))
+        .map(|text| format!("chela: not run (exit): {}", queue.preview(&text)))
         .collect()
 }
 
@@ -29816,7 +29840,7 @@ mod t1202_tests {
             "one\ntwo".to_string(),
         ];
         assert_eq!(
-            super::not_run_exit_lines(lines),
+            super::not_run_exit_lines(&Default::default(), lines),
             [
                 "chela: not run (exit): a",
                 "chela: not run (exit): b",
@@ -29828,10 +29852,10 @@ mod t1202_tests {
     /// chela#1349: an over-long queued line is reported with the same 80-char preview
     /// (and `…`) the queued ack uses.
     #[test]
-    fn not_run_exit_lines_uses_the_ack_preview() {
+    fn not_run_exit_lines_uses_the_queue_preview() {
         let long = "x".repeat(90);
         assert_eq!(
-            super::not_run_exit_lines(vec![long]),
+            super::not_run_exit_lines(&Default::default(), vec![long]),
             [format!("chela: not run (exit): {}…", "x".repeat(80))]
         );
     }

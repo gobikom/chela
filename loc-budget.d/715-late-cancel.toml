@@ -1,0 +1,7 @@
+# Refs chela#715, chela#705: a late cancel stays with its turn, a hard STOP cancels every
+# turn while held, and a framed session ended by Ctrl-C writes its last event and exits 130.
+# Measured production LOC against 075c005f (scripts/loc-count.py, tests excluded):
+# chela 33353 before, 33449 after; chela-transport 13669 before, 13714 after.
+[budgets]
+chela = 96
+chela-transport = 45

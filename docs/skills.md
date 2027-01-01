@@ -38,9 +38,31 @@ old one removed; where the system can swap two directories in one step it does, 
 name is currently disabled the result says `"enabled":false` (the text output says so too). `--json`
 prints exactly one line, `{"name","location":"cwd","files":N,"replaced":bool,"enabled":bool}`.
 
+## `chela skills create`
+
+`chela skills create NAME [--json]` writes a starter `.claude/skills/NAME/SKILL.md` in the current
+folder. Replace its description and fill in when to use it, the steps, and how to check the result.
+Create uses the same name, link and file mode rules as import. An existing package or a command of
+the same name in this folder is `exists`; a built-in name is `reserved`. There is no `--replace`.
+Create does not change the global switch for a starter. `--json` prints exactly one line with
+`name`, `location` (`"cwd"`), and `enabled` (true or false).
+
+### Tools of the last task
+
+`chela skills create NAME --from-last-task [--json]` writes the same starter and adds a list of the
+tools that the newest stored session of this exact folder that used a tool called. It looks at the
+newest 50 sessions of the folder that can be read; headless and helper runs count too if they saved a
+session. If none of them used a tool, or no tool name can be shown, it exits 1 with `no_task` and
+writes nothing. The list can miss tools: calls that compaction removed from the stored session, and
+names after the first 32 of one `agent/` turn, are not stored.
+
+Only tool names are copied: no prompt, answer, tool input or output, path or session ID. Write what
+the task was in your own words. A tool name is shown only if it is 1 to 64 letters, digits, `_` or
+`-`, and it is masked like other session text. JSON adds `"from_last_task":true`.
+
 | Exit | Codes |
 | --- | --- |
-| 1 | `not_found` (disable of a name not found here; enable of a name neither found nor listed; an import source that does not exist), `not_toggleable`, `too_many` (the list already holds 256 names), and for `import`: `exists`, `reserved`, `invalid_skill`, `too_large`, `symlink`, `hardlink`. |
+| 1 | `not_found` (disable of a name not found here; enable of a name neither found nor listed; an import source that does not exist), `not_toggleable`, `too_many` (the list already holds 256 names), `no_task` (no stored session of this folder used a tool), `exists`, `reserved`, `invalid_skill`, `symlink` (import or create), `too_large`, `hardlink` (import). |
 | 2 | `usage`, `invalid_name`. |
 | 3 | `invalid_config`, `config_locked`, `config_changed`, `io_error`, `home_unresolved`, `cwd_unresolved`. |
 

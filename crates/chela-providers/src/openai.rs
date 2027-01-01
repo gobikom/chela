@@ -260,6 +260,7 @@ impl OpenAIClient {
 
         use futures_util::StreamExt;
         let mut ended = false;
+        let mut saw_done = false;
         let mut malformed = 0usize; // chela#1296: D4-malformed payloads dropped in this call
         let mut failure = None; // chela#1296: a failed read ends at the one finish point below
         'read: while !ended {
@@ -286,7 +287,8 @@ impl OpenAIClient {
                     if let Some(data) = line.strip_prefix("data:") {
                         let data = data.trim();
                         if data == "[DONE]" {
-                            break;
+                            saw_done = true;
+                            break 'read;
                         }
                         if let Some(error) = stream_error_frame(data) {
                             failure = Some(error);
@@ -337,6 +339,10 @@ impl OpenAIClient {
             return Err(error);
         }
         let mut result = tagged_events(chunks, &request.model);
+        if saw_done && !result.1 {
+            result.0.push(AssistantEvent::MessageStop);
+            result.1 = true;
+        }
         if let Some(text) = warning {
             result.0.insert(0, AssistantEvent::ProviderWarning(text));
         }
@@ -822,7 +828,9 @@ fn openai_chunks_to_events(chunks: Vec<OpenAIStreamChunk>) -> (Vec<AssistantEven
     if let Some(usage) = usage {
         events.push(AssistantEvent::Usage(usage));
     }
-    events.push(AssistantEvent::MessageStop);
+    if saw_stop {
+        events.push(AssistantEvent::MessageStop);
+    }
 
     (events, saw_stop)
 }
@@ -1487,15 +1495,14 @@ mod live_tests {
     #[test]
     fn live_deltas_equal_the_final_text_and_change_no_event() {
         use std::io::{Read, Write};
-        const SSE: &str = concat!(
+        const TEXT: &str = concat!(
             "data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",",
             "\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]}}]}\n\n",
-            "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\n",
-            "data: [DONE]\n\n",
         );
-        let run = |live: bool| {
+        let run = |live: bool, ending: &str| {
+            let sse = format!("{TEXT}{ending}");
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
             let addr = listener.local_addr().expect("addr");
             let server = std::thread::spawn(move || {
@@ -1505,10 +1512,10 @@ mod live_tests {
                 let head = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
                      content-length: {}\r\nconnection: close\r\n\r\n",
-                    SSE.len()
+                    sse.len()
                 );
                 let _ = conn.write_all(head.as_bytes());
-                let _ = conn.write_all(SSE.as_bytes());
+                let _ = conn.write_all(sse.as_bytes());
                 let _ = conn.flush();
             });
             let client =
@@ -1533,8 +1540,10 @@ mod live_tests {
             server.join().expect("server");
             (outcome.expect("stream"), deltas)
         };
-        let ((live_events, live_done), deltas) = run(true);
-        let ((plain_events, plain_done), none) = run(false);
+        const FINISH: &str =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\n";
+        let ((live_events, live_done), deltas) = run(true, FINISH);
+        let ((plain_events, plain_done), none) = run(false, FINISH);
         let final_text: String = live_events
             .iter()
             .filter_map(|e| match e {
@@ -1547,6 +1556,15 @@ mod live_tests {
         assert!(none.is_empty());
         assert_eq!(live_events, plain_events);
         assert_eq!((live_done, plain_done), (true, true));
+        for (ending, complete) in [("", false), ("data: [DONE]\n\n", true), (FINISH, true)] {
+            let ((events, finished), _) = run(false, ending);
+            assert_eq!(
+                events.contains(&AssistantEvent::MessageStop),
+                complete,
+                "stop event must reflect terminal evidence: {ending:?}"
+            );
+            assert_eq!(finished, complete);
+        }
     }
 
     /// chela#1192 K1 (R1 Medium): an HTTP 200 stream that fails with an error frame AFTER a

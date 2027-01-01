@@ -1524,10 +1524,12 @@ impl BatchList {
             writeln!(out, "{id}: {} tasks · {} done · {} failed · {} cancelled · {} waiting · {} stuck · {} active · {} queued · created_ms {} · updated_ms {}",
                 batch["tasks"], counts["done"], counts["failed"], counts["cancelled"], counts["waiting"], counts["stuck"], counts["active"], counts["queued"], batch["created_ms"], batch["updated_ms"])?;
         }
+        let count = self.batches.len();
+        let noun = if count == 1 { "batch" } else { "batches" };
         if self.truncated {
-            writeln!(out, "list truncated to {} batches", self.batches.len())?;
+            writeln!(out, "list truncated to {count} {noun}")?;
         }
-        writeln!(out, "{} batches", self.batches.len())
+        writeln!(out, "{count} {noun}")
     }
 }
 
@@ -1789,6 +1791,20 @@ mod tests {
         assert_eq!(
             report_title(&r, &spec.to_string()).as_deref(),
             Some("Handwritten prompt")
+        );
+    }
+
+    #[test]
+    fn single_batch_uses_singular() {
+        let list = BatchList {
+            batches: vec![json!({"batch_id": "one", "error": "test"})],
+            truncated: false,
+        };
+        let mut out = Vec::new();
+        list.render(false, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap().lines().last(),
+            Some("1 batch")
         );
     }
 

@@ -15,8 +15,21 @@ When a credential is present and no sandbox is active, the policy refuses comman
 A script or a pipe is unaffected: `chela` with no arguments, or with only those options, there still prints the usage error and exits 10.
 
 An otherwise clean end to a marked approval chat exits 3 if a provider authentication failure
-is still unresolved. If a signal ends the framed session, it keeps exit 0 and reports
-`process_end` with `reason: "signal"` and `exit_code: 0` (delivery failures still fail closed).
+is still unresolved. Ctrl-C ends a framed session with exit 130. A second Ctrl-C stops
+waiting for the turn. On a forced exit, Chela tries to write one final `process_end` with
+`reason: "signal"` only after `process_start` was written and only without `--session-dir`.
+It won't wait indefinitely for stdout. With `--session-dir`, a forced exit adds no final
+event to the spool. Other terminal signals still exit 0 if the session shuts down
+normally (delivery failures fail closed).
+
+In plain `chela --interactive`, Ctrl-C cancels the current turn or hints when idle. Press it
+twice within two seconds to exit with code 130. At the second Ctrl-C, Chela lists on stderr
+up to ten queued lines and the unsent draft (also one that the first Ctrl-C cleared, if you
+entered no line after it), with credentials masked and long lines shortened; for an input
+over 4 KiB it tells at most the size.
+This is a best-effort snapshot: it can miss an unfinished paste, a draft when the signal
+came from outside the terminal, or a message already handed to the running turn, and the
+list can be cut short or missing when stderr is blocked.
 
 ## Proactive chat
 
@@ -29,8 +42,8 @@ Use `/proactive status`, `/proactive pause 5m` or
 `/proactive off` to control wakes. A hard STOP stays in force after the file is removed;
 use `/proactive resume` to release it. If a hard STOP is present at startup, wakes arm
 only after a successful resume, unless you turned them off or the wake budget refuses another wake.
-`/proactive status` shows a hard hold even if wakes are off or never armed. Each hard hold
-can interrupt one running turn and is reported once, including after a soft STOP at startup.
+`/proactive status` shows a hard hold even if wakes are off or never armed. A hard hold
+keeps cancelling running turns and is reported once, including after a soft STOP at startup.
 A soft STOP at startup still leaves wakes unarmed for that session. A soft STOP, and an
 unreadable STOP file when no hard STOP is held, end when the file is removed, and status says
 to remove it. Only a held hard STOP names `/proactive resume`. While the hard STOP file is

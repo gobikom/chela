@@ -12070,6 +12070,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn batch_g_direct_git_requires_the_typed_spelling() {
+        assert_eq!(head_class("git -c http.sslVerify=true status"), None);
+        assert_eq!(
+            head_class("GIT -c http.sslVerify=true status"),
+            Some(GIT_CREDENTIAL)
+        );
+    }
+
     /// chela#435: a look-up that starts with the action is main's to allow, wherever it stands;
     /// one that is taken back is refused there too.
     #[test]

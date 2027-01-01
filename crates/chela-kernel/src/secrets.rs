@@ -115,7 +115,12 @@ pub fn load_secrets(config_path: Option<&Path>) -> Result<LoadedSecrets, String>
                     Err(error) => Some(Err(format!("cannot inspect {}: {error}", path.display()))),
                 })
                 .transpose()?
-            {
+                // A link to a missing file or folder is a broken config, not "no config".
+                .or_else(|| {
+                    let broken = |path: &Path| path.is_symlink() && !path.exists();
+                    let found = candidates.iter().find(|path| path.ancestors().any(broken));
+                    found.cloned()
+                }) {
                 Some(path) => path,
                 None => {
                     return Ok(LoadedSecrets {
@@ -154,6 +159,7 @@ pub fn load_secrets(config_path: Option<&Path>) -> Result<LoadedSecrets, String>
     };
 
     let mut env_vars = HashMap::new();
+    let mut replaced = Vec::new();
     let mut source_paths = Vec::new();
     let mut warnings = Vec::new();
 
@@ -190,6 +196,7 @@ pub fn load_secrets(config_path: Option<&Path>) -> Result<LoadedSecrets, String>
                             &value,
                             &source.override_reserved,
                             &mut env_vars,
+                            &mut replaced,
                             &mut warnings,
                         )?;
                     }
@@ -211,6 +218,7 @@ pub fn load_secrets(config_path: Option<&Path>) -> Result<LoadedSecrets, String>
                     &value,
                     &source.override_reserved,
                     &mut env_vars,
+                    &mut replaced,
                     &mut warnings,
                 )?;
             }
@@ -225,7 +233,8 @@ pub fn load_secrets(config_path: Option<&Path>) -> Result<LoadedSecrets, String>
 
     let secret_dirs: Vec<PathBuf> = config.secret_dirs.iter().map(|d| expand_tilde(d)).collect();
 
-    let redactor = redactor_with_env(&env_vars, std::env::vars_os());
+    // The last source wins for children, but an earlier value is still a secret to mask.
+    let redactor = redactor_with_env(&env_vars, std::env::vars_os()).with_more(replaced);
 
     Ok(LoadedSecrets {
         env_vars,
@@ -241,6 +250,7 @@ fn validate_key_and_insert(
     value: &str,
     override_reserved: &[String],
     env_vars: &mut HashMap<String, String>,
+    replaced: &mut Vec<(String, String)>,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
     if value.is_empty() || value.contains('\0') {
@@ -258,7 +268,11 @@ fn validate_key_and_insert(
             ));
         }
     }
-    env_vars.insert(key.to_string(), value.to_string());
+    if let Some(old) = env_vars.insert(key.to_string(), value.to_string()) {
+        if old != value {
+            replaced.push((key.to_string(), old));
+        }
+    }
     Ok(())
 }
 
@@ -271,8 +285,9 @@ fn parse_dotenv_line(line: &str) -> Option<(String, String)> {
     }
     let mut value = rest.trim().to_string();
     // Strip surrounding quotes
-    if (value.starts_with('"') && value.ends_with('"'))
-        || (value.starts_with('\'') && value.ends_with('\''))
+    if value.len() > 1
+        && ((value.starts_with('"') && value.ends_with('"'))
+            || (value.starts_with('\'') && value.ends_with('\'')))
     {
         value = value[1..value.len() - 1].to_string();
     }
@@ -446,12 +461,13 @@ fn json_value(s: &str) -> String {
         return s.to_string();
     }
     // String — strip quotes if present
-    let unquoted =
-        if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
-            &s[1..s.len() - 1]
-        } else {
-            s
-        };
+    let unquoted = if s.len() > 1
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    };
     format!(
         "\"{}\"",
         unquoted.replace('\\', "\\\\").replace('"', "\\\"")
@@ -534,6 +550,7 @@ mod tests {
             "/tmp/b49-claude",
             &[],
             &mut env_vars,
+            &mut Vec::new(),
             &mut warnings,
         );
         assert_eq!(
@@ -550,6 +567,7 @@ mod tests {
             "/tmp/b49-claude",
             &["CLAUDE_CONFIG_HOME".to_string()],
             &mut env_vars,
+            &mut Vec::new(),
             &mut warnings,
         );
         assert_eq!(accepted, Ok(()));
@@ -578,6 +596,7 @@ mod tests {
             "value",
             &["ANTHROPIC_CUSTOM".to_string()],
             &mut env_vars,
+            &mut Vec::new(),
             &mut warnings,
         );
         assert!(result.is_ok());
@@ -594,6 +613,7 @@ mod tests {
             "value",
             &[],
             &mut env_vars,
+            &mut Vec::new(),
             &mut warnings,
         );
         assert!(result.is_err());
@@ -603,7 +623,14 @@ mod tests {
     fn empty_value_rejected() {
         let mut env_vars = HashMap::new();
         let mut warnings = Vec::new();
-        let result = validate_key_and_insert("KEY", "", &[], &mut env_vars, &mut warnings);
+        let result = validate_key_and_insert(
+            "KEY",
+            "",
+            &[],
+            &mut env_vars,
+            &mut Vec::new(),
+            &mut warnings,
+        );
         assert!(result.is_err());
     }
 
@@ -611,7 +638,14 @@ mod tests {
     fn nul_value_rejected() {
         let mut env_vars = HashMap::new();
         let mut warnings = Vec::new();
-        let result = validate_key_and_insert("KEY", "has\0nul", &[], &mut env_vars, &mut warnings);
+        let result = validate_key_and_insert(
+            "KEY",
+            "has\0nul",
+            &[],
+            &mut env_vars,
+            &mut Vec::new(),
+            &mut warnings,
+        );
         assert!(result.is_err());
     }
 
@@ -772,6 +806,121 @@ mod tests {
                 Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
                 None => std::env::remove_var("XDG_CONFIG_HOME"),
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_default_config_link_is_an_error() {
+        let _lock = crate::test_env_lock();
+        let _restore = XdgGuard(std::env::var_os("XDG_CONFIG_HOME"));
+        for name in ["secrets.yaml", "secrets.json"] {
+            let dir = temp_dir();
+            std::fs::create_dir(dir.path().join("chela")).unwrap();
+            let link = dir.path().join("chela").join(name);
+            std::os::unix::fs::symlink(dir.path().join("gone"), link).unwrap();
+            std::env::set_var("XDG_CONFIG_HOME", dir.path());
+            let error = load_secrets(None).err().unwrap_or_default();
+            assert!(
+                error.contains("secrets config not found"),
+                "{name}: {error}"
+            );
+        }
+        let dir = temp_dir();
+        std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join("chela")).unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        let error = load_secrets(None).err().unwrap_or_default();
+        assert!(error.contains("secrets config not found"), "{error}");
+    }
+
+    #[test]
+    fn a_value_replaced_by_a_later_source_is_still_redacted() {
+        let dir = temp_dir();
+        let values = [
+            "first-made-up-value-1",
+            "second-made-up-value-2",
+            "third-made-up-value-3",
+        ];
+        let sources: Vec<_> = values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let text = format!("SHARED_NAME={v}\n");
+                serde_json::json!({"path": write_file(dir.path(), &format!("{i}.env"), &text)})
+            })
+            .collect();
+        let config = serde_json::json!({ "sources": sources }).to_string();
+        let loaded = load_secrets(Some(&write_file(dir.path(), "s.json", &config))).unwrap();
+        assert_eq!(loaded.env_vars, file_of(&[("SHARED_NAME", values[2])]));
+        for value in values {
+            assert!(!loaded.redactor.redact(value).contains(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn a_value_that_comes_again_is_kept_once() {
+        let dir = temp_dir();
+        let load = |times| {
+            let text = "KEY=made-up-value-1\nKEY=made-up-value-2\n".repeat(times);
+            let env = write_file(dir.path(), &format!("{times}.env"), &text);
+            let config = serde_json::json!({"sources": [{"path": env}]}).to_string();
+            load_secrets(Some(&write_file(dir.path(), "s.json", &config))).unwrap()
+        };
+        assert!(load(1).redactor == load(400).redactor);
+    }
+
+    #[test]
+    fn a_replaced_value_never_takes_the_place_of_a_real_name() {
+        let dir = temp_dir();
+        let text = "KEY=first-made-up-value-1\nKEY=second-made-up-value-2\nKEY:replaced:0=third-made-up-value-3\n";
+        let env = write_file(dir.path(), "a.env", text);
+        let config = serde_json::json!({"sources": [{"path": env}]}).to_string();
+        let loaded = load_secrets(Some(&write_file(dir.path(), "s.json", &config))).unwrap();
+        let shown = loaded.redactor.redact(text);
+        assert!(!shown.contains("made-up-value"), "{shown}");
+    }
+
+    #[test]
+    fn many_replaced_values_keep_the_plain_name() {
+        let dir = temp_dir();
+        let text: String = (0..300)
+            .map(|n| format!("KEY=made-up-value-{n:04}\n"))
+            .collect();
+        let env = write_file(dir.path(), "a.env", &text);
+        let config = serde_json::json!({"sources": [{"path": env}]}).to_string();
+        let loaded = load_secrets(Some(&write_file(dir.path(), "s.json", &config))).unwrap();
+        let shown = loaded.redactor.redact(&text);
+        assert!(!shown.contains("made-up-value"), "{shown}");
+        assert!(
+            shown.lines().all(|line| line == "KEY=[REDACTED:KEY]"),
+            "{shown}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_yaml_link_does_not_hide_a_working_json_config() {
+        let _lock = crate::test_env_lock();
+        let _restore = XdgGuard(std::env::var_os("XDG_CONFIG_HOME"));
+        let dir = temp_dir();
+        let chela = dir.path().join("chela");
+        std::fs::create_dir(&chela).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("gone"), chela.join("secrets.yaml")).unwrap();
+        write_file(&chela, "secrets.json", r#"{"secret_dirs": ["/made-up"]}"#);
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        assert_eq!(
+            load_secrets(None).unwrap().secret_dirs,
+            [PathBuf::from("/made-up")]
+        );
+    }
+
+    #[test]
+    fn a_lone_quote_is_a_value_and_does_not_panic() {
+        for quote in ["'", "\""] {
+            let (key, value) = parse_dotenv_line(&format!("KEY={quote}")).unwrap();
+            assert_eq!((&*key, &*value), ("KEY", quote));
+            let path: String = serde_json::from_str(&json_value(quote)).unwrap();
+            assert_eq!(path, quote);
         }
     }
 

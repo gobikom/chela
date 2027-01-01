@@ -496,11 +496,14 @@ while it polls. The refused-group and post-kill polls can each take up to
 300 ms. These are sweep windows (up to 2.85 s), not a bound on total time to exit:
 spawn registration, scheduling, in-flight probes and exit reporting can add time.
 The 35-second mark lets the watchdog act; it is not the time of the sweep or the exit.
-Only tracked groups are swept: children that leave their group (`setsid`) are
-not covered. `kill -9` of chela itself during a freeze can leave the group
-stopped until someone resumes or kills it. A dropped stdio MCP client uses the
-same TERM then KILL sequence, blocking the dropping thread for the 2 s grace
-and up to another 50 ms of stop polling before SIGKILL.
+Only tracked groups are swept. On Unix, once a `bash` call returns and its leader
+has been reaped, background processes that closed the call's output can keep running.
+Chela cannot safely signal the old group number after that: the OS may reuse it.
+Children that leave their group (`setsid`) are not covered. `kill -9` of chela
+itself during a freeze can leave the group stopped until someone resumes or kills
+it. A dropped stdio MCP client uses the same TERM then KILL sequence, blocking
+its dropping thread for the 2 s grace and up to another 50 ms of stop polling
+before SIGKILL.
 Once armed, the one-shot body, including building its output emitter, runs inside
 one panic boundary. A panic that unwinds out of it before finalization claims the
 terminal resolves to exit 10 (`task_error`), or to an outcome latched earlier. The
@@ -1311,7 +1314,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     and there is no retry target, `retry_failed` says the wake cannot be retried.
     A signed `proposals approve` runs with interrupts enabled.
     While a hard STOP is in force, each approval is refused before its action starts.
-    Each hard STOP hold can interrupt one running turn and emits one `killed_by_switch`.
+    A hard STOP keeps cancelling running turns and emits one `killed_by_switch` per hold.
     A resume reports an unseen hold before releasing it.
     A `tasks` command holds the next turn for up to about 34 s, while the
     reader goes on. A client sends the frame only when `commands` lists the name.

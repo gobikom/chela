@@ -1319,8 +1319,10 @@ impl HttpIo {
             let body = response.text().await.map_err(|e| {
                 McpError::Protocol(format!(
                     "read body from {}: {}",
-                    self.url,
-                    crate::tls::render_cause(&e)
+                    mcp_http_origin(&self.url)
+                        .as_deref()
+                        .unwrap_or("<invalid MCP URL>"),
+                    crate::tls::render_cause(&e.without_url())
                 ))
             })?;
             let resp: jsonrpc::Response = serde_json::from_str(body.trim())
@@ -1368,20 +1370,23 @@ impl HttpIo {
     }
 }
 
-fn mcp_http_origin(url: &reqwest::Url) -> String {
-    url.origin().ascii_serialization()
+/// The only displayable part of a configured MCP HTTP URL.
+pub fn mcp_http_origin(raw: &str) -> Option<String> {
+    let url = reqwest::Url::parse(raw).ok()?;
+    (matches!(url.scheme(), "http" | "https") && url.has_host())
+        .then(|| url.origin().ascii_serialization())
 }
 
 /// Replace only the configured and URL-serialized endpoint spellings in diagnostics.
 fn mask_mcp_http_url(configured: &str, text: &str) -> String {
-    let Ok(url) = reqwest::Url::parse(configured) else {
+    let (Ok(url), Some(origin)) = (reqwest::Url::parse(configured), mcp_http_origin(configured))
+    else {
         return if configured.is_empty() {
             text.to_owned()
         } else {
             text.replace(configured, "<invalid MCP URL>")
         };
     };
-    let origin = mcp_http_origin(&url);
     let raw = configured.split('#').next().unwrap_or(configured);
     let raw_tail = raw.split_once("://").and_then(|(_, rest)| {
         let start = rest.find(['/', '?'])?;
@@ -1409,6 +1414,9 @@ fn mask_mcp_http_url(configured: &str, text: &str) -> String {
 }
 
 fn http_post_error(url: &str, error: reqwest::Error) -> McpError {
+    let url = mcp_http_origin(url);
+    let url = url.as_deref().unwrap_or("<invalid MCP URL>");
+    let error = error.without_url();
     if error.is_timeout() {
         return McpError::Timeout;
     }
@@ -1432,6 +1440,8 @@ fn http_status_error(status: reqwest::StatusCode, url: &str) -> McpError {
     } else {
         ""
     };
+    let url = mcp_http_origin(url);
+    let url = url.as_deref().unwrap_or("<invalid MCP URL>");
     McpError::Protocol(format!("HTTP {status} from {url}{hint}"))
 }
 
@@ -1452,7 +1462,10 @@ async fn read_sse_response(
     let mut data = String::new();
     loop {
         let chunk = stream.next().await.transpose().map_err(|e| {
-            McpError::Protocol(format!("SSE read error: {}", crate::tls::render_cause(&e)))
+            McpError::Protocol(format!(
+                "SSE read error: {}",
+                crate::tls::render_cause(&e.without_url())
+            ))
         })?;
         match chunk {
             None => {
@@ -2049,6 +2062,7 @@ for line in sys.stdin:
         interleave_notification: bool,
         /// Status line to return for post-initialize requests.
         later_status: String,
+        fail_method: Option<&'static str>,
         /// `Mcp-Session-Id` header value to set on initialize (None => omit).
         session_id: Option<&'static str>,
     }
@@ -2060,6 +2074,7 @@ for line in sys.stdin:
                 later_sse: false,
                 interleave_notification: false,
                 later_status: "200 OK".into(),
+                fail_method: None,
                 session_id: Some("sess-123"),
             }
         }
@@ -2137,7 +2152,7 @@ for line in sys.stdin:
                 } else {
                     mock.later_sse
                 };
-                let status = if is_init {
+                let status = if is_init || mock.fail_method.is_some_and(|target| target != method) {
                     "200 OK".to_string()
                 } else {
                     mock.later_status.clone()
@@ -2223,6 +2238,16 @@ for line in sys.stdin:
             if served >= n_requests {
                 break;
             }
+        }
+    }
+
+    fn secret_http_url(addr: std::net::SocketAddr) -> String {
+        format!("http://fake-user:fake-password@{addr}/fake-path?key=fake-query")
+    }
+
+    fn assert_no_url_secrets(text: &str) {
+        for marker in ["fake-user", "fake-password", "fake-path", "fake-query"] {
+            assert!(!text.contains(marker), "HTTP diagnostic exposed {marker}");
         }
     }
 
@@ -2351,13 +2376,14 @@ for line in sys.stdin:
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(serve_cut_body(listener, content_type));
-        let mut config = http_config(format!("http://{addr}/mcp"));
+        let mut config = http_config(secret_http_url(addr));
         config.auth_token = Some("tok-452-secret".into());
         let error = match McpClient::connect(name, &config).await {
             Err(error) => error.to_string(),
             Ok(_) => panic!("a cut body must fail connect"),
         };
         server.await.unwrap();
+        assert_no_url_secrets(&error);
         assert!(!error.contains("tok-452-secret"), "token echoed: {error}");
         error
     }
@@ -2475,18 +2501,54 @@ for line in sys.stdin:
         let auth_ignored = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         tokio::spawn(serve_http_mock(listener, mock, seen_clone, auth_ignored, 2));
 
-        let config = http_config(format!("http://{addr}/mcp"));
+        let config = http_config(secret_http_url(addr));
         let err = match McpClient::connect("http-mock-500", &config).await {
             Err(e) => e,
             Ok(_) => panic!("500 on tools/list must fail connect"),
         };
         let msg = err.to_string();
         assert!(msg.contains("HTTP 500"), "status in error: {msg}");
-        assert!(
-            msg.ends_with(&format!(" from http://{addr}")),
-            "origin in error: {msg}"
-        );
-        assert!(!msg.contains("/mcp"), "only the origin is shown: {msg}");
+        assert_no_url_secrets(&msg);
+        assert!(msg.ends_with(&format!("from http://{addr}")), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn http_transport_status_is_safe_in_shutdown_warning_and_tool_error() {
+        for method in ["shutdown", "tools/call"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mock = HttpMock {
+                later_status: "500 Internal Server Error".into(),
+                fail_method: Some(method),
+                ..HttpMock::default()
+            };
+            let server = tokio::spawn(serve_http_mock(
+                listener,
+                mock,
+                Default::default(),
+                Default::default(),
+                4,
+            ));
+            let mut client = McpClient::connect("test", &http_config(secret_http_url(addr)))
+                .await
+                .unwrap();
+            let lines = if method == "shutdown" {
+                take_test_diagnostics();
+                client.shutdown().await;
+                take_test_diagnostics().join("\n")
+            } else {
+                client
+                    .call_tool("search", "{}")
+                    .await
+                    .unwrap_err()
+                    .to_string()
+            };
+            assert_no_url_secrets(&lines);
+            assert!(lines.contains(&format!(
+                "HTTP 500 Internal Server Error from http://{addr}"
+            )));
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -2522,8 +2584,7 @@ for line in sys.stdin:
         let addr = listener.local_addr().unwrap();
         drop(listener);
 
-        let url = format!("http://{addr}/");
-        let config = http_config(url.clone());
+        let config = http_config(secret_http_url(addr));
         let err = match McpClient::connect("http-mock-refused", &config).await {
             Err(e) => e,
             Ok(_) => panic!("connection refused must fail connect"),
@@ -2532,6 +2593,7 @@ for line in sys.stdin:
             panic!("expected I/O error, got {err:?}");
         };
         assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+        assert_no_url_secrets(&err.to_string());
         assert!(err
             .to_string()
             .starts_with(&format!("POST http://{addr} failed: ")));

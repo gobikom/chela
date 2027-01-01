@@ -109,7 +109,7 @@ impl Live {
         }
         if let Some(batch) = line.strip_prefix("[orchestrate] started batch ") {
             let batch = batch.split(": ").next().unwrap_or(batch);
-            self.batches.push(crate::scrub::scrub(batch));
+            self.batches.push(crate::scrub::display_raw(batch));
         }
     }
 
@@ -493,7 +493,7 @@ pub fn str_of(v: &Value, key: &str) -> String {
         Some(other) if !other.is_null() => other.to_string(),
         _ => String::new(),
     };
-    crate::scrub::scrub(&sanitize(raw))
+    crate::scrub::display(&raw)
 }
 
 /// The first line of a text that is drawn on one row.
@@ -731,14 +731,22 @@ fn raw_of(v: &Value, key: &str) -> String {
 /// shown instead: `action_display` escapes every one on the card, `paint_safe`
 /// the zero-width ones and every bidi control on the transcript.
 pub(crate) fn sanitize(input: String) -> String {
+    sanitize_with_origin(&input, |_, _| {})
+}
+
+pub(crate) fn sanitize_with_origin(input: &str, mut origin: impl FnMut(usize, char)) -> String {
     input
-        .replace("\r\n", "\n")
-        .chars()
-        .filter_map(|c| match c {
-            '\n' | '\r' | '\u{B}' | '\u{C}' | '\u{85}' | '\u{2028}' | '\u{2029}' => Some('\n'),
-            '\t' => Some(' '),
-            _ if c.is_control() => None,
-            _ => Some(c),
+        .char_indices()
+        .filter_map(|(i, c)| {
+            let shown = match c {
+                '\r' if input.as_bytes().get(i + 1) == Some(&b'\n') => return None,
+                '\n' | '\r' | '\u{B}' | '\u{C}' | '\u{85}' | '\u{2028}' | '\u{2029}' => '\n',
+                '\t' => ' ',
+                _ if c.is_control() => return None,
+                _ => c,
+            };
+            origin(i, shown);
+            Some(shown)
         })
         .collect()
 }
@@ -793,7 +801,7 @@ pub fn steer_dropped(ack: &Value, text: &str) -> String {
     } else if why == "not_delivered" {
         why += "; a turn that read it may have acted on it";
     }
-    let text = crate::scrub::scrub(&sanitize(text.to_string()));
+    let text = crate::scrub::display(text);
     format!("steer dropped ({why}): {text}")
 }
 
@@ -850,7 +858,7 @@ fn tool_summary(name: &str, parsed: &Value) -> String {
         if let Some(Value::String(x)) = parsed.get(key) {
             // Only the first line fits a summary row; the rest is counted, not
             // dropped without a sign (#977).
-            let text = crate::scrub::scrub(&sanitize(x.clone()));
+            let text = crate::scrub::display(x);
             // A trailing newline hides nothing, so it is not counted.
             let mut lines = text.strip_suffix('\n').unwrap_or(&text).split('\n');
             let first = lines.next().unwrap_or("").to_string();
@@ -917,11 +925,11 @@ pub(crate) fn hidden_note(n: usize) -> String {
 }
 
 /// The masked copy of an approval field: the producer's `key` when it sent a string, else
-/// the light scrub of `raw`, both through the light scrub. `None` when nothing changed.
+/// `raw`. `None` when nothing changed.
 fn display_copy(v: &Value, key: &str, raw: &str) -> Option<String> {
     let shown = match v.get(key) {
-        Some(Value::String(x)) => crate::scrub::scrub(x),
-        _ => crate::scrub::scrub(raw),
+        Some(Value::String(x)) => crate::scrub::display_raw(x),
+        _ => crate::scrub::display_raw(raw),
     };
     (shown != raw).then_some(shown)
 }
@@ -1018,10 +1026,7 @@ pub fn apply(line: &str, live: &mut Live, width: u16) -> Vec<Logical> {
             }
             let mut rows = live.flush_tools();
             rows.push(vec![s(
-                format!(
-                    "[non-json] {}",
-                    crate::scrub::scrub(&sanitize(line.to_string()))
-                ),
+                format!("[non-json] {}", crate::scrub::display(line)),
                 notice_style(fg(Color::Red)),
             )]);
             return rows;
@@ -1516,7 +1521,7 @@ fn render_event(v: Value, kind: String, live: &mut Live, width: u16) -> Vec<Logi
                 lines.clone().for_each(|line| live.batch_line(line));
             }
             lines
-                .map(|l| vec![s(crate::scrub::scrub(&sanitize(l.to_string())), dim())])
+                .map(|l| vec![s(crate::scrub::display(l), dim())])
                 .collect()
         }
         "steer_applied" | "goal_state" | "bg_state" | "bg_stopped" => vec![],

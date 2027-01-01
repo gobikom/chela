@@ -250,13 +250,17 @@ fn copy_file(
     if rel == "SKILL.md" && std::str::from_utf8(&bytes).is_err() {
         return Err((1, "invalid_skill"));
     }
+    write_file(to, &bytes)
+}
+
+pub(super) fn write_file(to: &Path, bytes: &[u8]) -> Result<(), Failure> {
     let mut output = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o644)
         .open(to)
         .map_err(io_error)?;
-    output.write_all(&bytes).map_err(io_error)?;
+    output.write_all(bytes).map_err(io_error)?;
     output
         .set_permissions(fs::Permissions::from_mode(0o644))
         .map_err(io_error)
@@ -377,12 +381,7 @@ pub(super) fn run(args: &[&str]) -> Result<(), Failure> {
         (Some(name), _) | (None, Some(name)) => name,
         (None, None) => return Err((2, "invalid_name")),
     };
-    if !valid_skill_name(name) || !crate::start_name(&redactor(), name) {
-        return Err((2, "invalid_name"));
-    }
-    if BUILTIN_NAMES.contains(&name) {
-        return Err((1, "reserved"));
-    }
+    validate_name(name)?;
     let home = chela_kernel::config::default_home().map_err(|_| (3, "home_unresolved"))?;
     let disabled = crate::mcp_cli::read_config(&home)
         .map_err(super::classify)?
@@ -390,57 +389,7 @@ pub(super) fn run(args: &[&str]) -> Result<(), Failure> {
         .contains(name);
     let cwd = std::env::current_dir().map_err(|_| (3, "cwd_unresolved"))?;
     let found = inspect(source)?;
-    let (claude, skills) = (cwd.join(".claude"), cwd.join(".claude/skills"));
-    let target = skills.join(name);
-    let present = if !dir_exists(&claude)? || !dir_exists(&skills)? {
-        None
-    } else {
-        match fs::symlink_metadata(&target) {
-            Ok(meta) if meta.file_type().is_symlink() => return Err((1, "symlink")),
-            Ok(meta) => Some(meta),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(_) => return Err((3, "io_error")),
-        }
-    };
-    // A command of the same name at this level is found first and would hide the package.
-    let shadowed = SkillRegistry::discover_with(&cwd, &mut |_| {})
-        .get(name)
-        .is_some_and(|d| d.dir_depth == 0 && d.source == SkillSource::ProjectCommands);
-    if shadowed
-        || present
-            .as_ref()
-            .is_some_and(|m| !args.replace || !m.is_dir())
-    {
-        return Err((1, "exists"));
-    }
-    ensure_dir(&claude)?;
-    ensure_dir(&skills)?;
-    let staging = tempfile::Builder::new()
-        .prefix(".chela-import-")
-        .tempdir_in(&skills)
-        .map_err(io_error)?;
-    let mut budget = MAX_BYTES;
-    for dir in &found.dirs {
-        ensure_dir(&staging.path().join(dir))?;
-    }
-    // SKILL.md goes last, so a half-built staging directory never lists as a skill.
-    let (last, rest): (Vec<_>, Vec<_>) = found
-        .files
-        .iter()
-        .partition(|(rel, _, _)| rel == "SKILL.md");
-    for file in rest.into_iter().chain(last) {
-        copy_file(&found, file, &staging.path().join(&file.0), &mut budget)?;
-    }
-    if !lists_as_a_skill(name, &staging.path().join("SKILL.md"))? {
-        return Err((1, "invalid_skill"));
-    }
-    // exec-ok: the finished skill directory made 0755, never executed.
-    fs::set_permissions(staging.path(), fs::Permissions::from_mode(0o755)).map_err(io_error)?;
-    let replaced = present.is_some();
-    install(staging.path(), &target, &claude, replaced)?;
-    // A plain import renamed `staging` away; after a swap it holds the replaced copy and this
-    // drop removes it, now that the new skill is in place.
-    drop(staging);
+    let replaced = Target::check(&cwd, name, args.replace)?.write(|dir| copy(&found, dir))?;
     let files = found.files.len();
     if args.json {
         println!(
@@ -453,6 +402,93 @@ pub(super) fn run(args: &[&str]) -> Result<(), Failure> {
         if disabled {
             println!("{name} is disabled; chela skills enable {name} turns it on");
         }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_name(name: &str) -> Result<(), Failure> {
+    if !valid_skill_name(name) || !crate::start_name(&redactor(), name) {
+        return Err((2, "invalid_name"));
+    }
+    if BUILTIN_NAMES.contains(&name) {
+        return Err((1, "reserved"));
+    }
+    Ok(())
+}
+
+pub(super) struct Target<'a> {
+    name: &'a str,
+    claude: PathBuf,
+    skills: PathBuf,
+    path: PathBuf,
+    present: bool,
+}
+
+impl<'a> Target<'a> {
+    pub(super) fn check(cwd: &Path, name: &'a str, replace: bool) -> Result<Self, Failure> {
+        let (claude, skills) = (cwd.join(".claude"), cwd.join(".claude/skills"));
+        let path = skills.join(name);
+        let present = if !dir_exists(&claude)? || !dir_exists(&skills)? {
+            false
+        } else {
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_symlink() => return Err((1, "symlink")),
+                Ok(meta) if replace && meta.is_dir() => true,
+                Ok(_) => return Err((1, "exists")),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(_) => return Err((3, "io_error")),
+            }
+        };
+        // A command of the same name at this level is found first and would hide the package.
+        if SkillRegistry::discover_with(cwd, &mut |_| {})
+            .get(name)
+            .is_some_and(|d| d.dir_depth == 0 && d.source == SkillSource::ProjectCommands)
+        {
+            return Err((1, "exists"));
+        }
+        Ok(Self {
+            name,
+            claude,
+            skills,
+            path,
+            present,
+        })
+    }
+
+    pub(super) fn write(
+        self,
+        build: impl FnOnce(&Path) -> Result<(), Failure>,
+    ) -> Result<bool, Failure> {
+        ensure_dir(&self.claude)?;
+        ensure_dir(&self.skills)?;
+        let staging = tempfile::Builder::new()
+            .prefix(".chela-import-")
+            .tempdir_in(&self.skills)
+            .map_err(io_error)?;
+        build(staging.path())?;
+        if !lists_as_a_skill(self.name, &staging.path().join("SKILL.md"))? {
+            return Err((1, "invalid_skill"));
+        }
+        // exec-ok: the finished skill directory made 0755, never executed.
+        fs::set_permissions(staging.path(), fs::Permissions::from_mode(0o755)).map_err(io_error)?;
+        install(staging.path(), &self.path, &self.claude, self.present)?;
+        // After a swap the staging guard removes the replaced copy.
+        Ok(self.present)
+    }
+}
+
+fn copy(found: &Source, staging: &Path) -> Result<(), Failure> {
+    let mut budget = MAX_BYTES;
+    for dir in &found.dirs {
+        ensure_dir(&staging.join(dir))?;
+    }
+    // SKILL.md goes last, so a half-built staging directory never lists as a skill.
+    let (last, rest): (Vec<_>, Vec<_>) = found
+        .files
+        .iter()
+        .partition(|(rel, _, _)| rel == "SKILL.md");
+    for file in rest.into_iter().chain(last) {
+        copy_file(found, file, &staging.join(&file.0), &mut budget)?;
     }
     Ok(())
 }
