@@ -487,10 +487,10 @@ impl<'a> Hunk<'a> {
 }
 
 fn render_line(marker: char, text: &str) -> String {
-    let mut line = String::from(marker);
     let mut used = 0;
+    let mut cut = text.len();
     let mut truncated = false;
-    for ch in text.chars() {
+    for (i, ch) in text.char_indices() {
         let width = match ch {
             '\\' => 2,
             ch if escaped_control(ch) => ch.escape_debug().count(),
@@ -498,14 +498,23 @@ fn render_line(marker: char, text: &str) -> String {
         };
         if used + width > LINE_CHARS {
             truncated = true;
+            cut = i;
             break;
         }
+        used += width;
+    }
+    if truncated {
+        if let Some(start) = mask_marker_start_before(text, cut) {
+            cut = start;
+        }
+    }
+    let mut line = String::from(marker);
+    for ch in text[..cut].chars() {
         match ch {
             '\\' => line.push_str("\\\\"),
             ch if escaped_control(ch) => line.extend(ch.escape_debug()),
             ch => line.push(ch),
         }
-        used += width;
     }
     if truncated {
         line.push_str(" …[line truncated]");
@@ -514,6 +523,26 @@ fn render_line(marker: char, text: &str) -> String {
         }
     }
     line
+}
+
+/// The start of a redactor marker (`[REDACTED:<label>]`) that `cut` falls inside, so a
+/// line cut never shows part of a marker.
+fn mask_marker_start_before(text: &str, cut: usize) -> Option<usize> {
+    const PREFIX: &str = "[REDACTED:";
+    let mut from = 0;
+    while let Some(at) = text[from..].find(PREFIX) {
+        let start = from + at;
+        if start >= cut {
+            return None;
+        }
+        let body = start + PREFIX.len();
+        let end = text[body..].find(']').map_or(text.len(), |i| body + i + 1);
+        if cut < end {
+            return Some(start);
+        }
+        from = end;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -584,6 +613,26 @@ mod tests {
         let cut = render_line('+', &boundary);
         assert!(!cut.contains("\\u{"), "an escape was split: {cut}");
         assert!(cut.ends_with(" …[line truncated]"), "{cut}");
+    }
+
+    #[test]
+    fn truncation_never_cuts_inside_a_redaction_marker() {
+        let secret = "made-up-secret-value";
+        let key = "MADE_UP_LONG_KEY";
+        let r = SecretRedactor::new(&HashMap::from([(key.into(), secret.into())]));
+        let marker = format!("[REDACTED:{key}]");
+        assert_eq!(
+            r.redact_for_display_json(&format!("x{secret}y")),
+            format!("x{marker}y")
+        );
+        for start in (LINE_CHARS - 12)..LINE_CHARS {
+            let prefix = "a".repeat(start);
+            let redacted = r.redact_for_display_json(&format!("{prefix}{secret}"));
+            assert!(redacted.starts_with(&format!("{prefix}{marker}")));
+            let cut = render_line('+', &redacted);
+            assert_eq!(cut, format!("+{prefix} …[line truncated]"), "{start}");
+            assert!(!cut.contains("[RED"), "a marker was split: {cut}");
+        }
     }
 
     #[test]
