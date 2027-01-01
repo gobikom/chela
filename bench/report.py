@@ -588,7 +588,7 @@ def load(paths, notes=None):
             notes.append(f"{p}: records after the last campaign_end trailer, so the last "
                          "campaign may have been interrupted")
         if any("cost_reserve_charged_usd" in rec for rec in recs[first:]):
-            notes.append(f"{p}: a run's cost is not fully known, so spent_usd is only a lower bound")
+            notes.append(f"{p}: a run's cost is not fully known, so spent_usd is what was charged to the cap, not the real bill")
         for t in trailers:
             if not t["complete"]:
                 notes.append(f"{p}: campaign incomplete: {t.get('attempted')} of "

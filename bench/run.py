@@ -75,8 +75,9 @@ HARNESSES = {
     "codex-sol": lambda p, c: ["codex", "exec", "--json", "-m", PAIR_MODEL, *CODEX_SANDBOX,
                                "--skip-git-repo-check", p],
     "chela-openai": _chela(OPENAI_MODEL),
+    # no web search: it is billed per call, which the token counts do not show
     "codex-openai": lambda p, c: ["codex", "exec", "--json", "-m", OPENAI_MODEL, *CODEX_SANDBOX,
-                                  "--skip-git-repo-check", p],
+                                  "--web-search", "disabled", "--skip-git-repo-check", p],
     "thclaws": lambda p, c: ["thclaws", "-p", p, "-m", "agent/claude-sonnet-5"],
     "dummy":   lambda p, c: ["sh", "-c", "echo dummy-harness-ran > harness-output.txt"],
 }
@@ -940,6 +941,17 @@ TERRA_LONG_PROMPT_TOKENS = 272_000
 TERRA_LONG_INPUT_MULT, TERRA_LONG_OUTPUT_MULT = 2, 1.5
 
 
+def codex_tokens_only(ev):
+    """True for the events of a run that the token counts fully price. Any other event or item
+    (a helper agent, a web search, an MCP call, a warning, a new type) may cost more."""
+    if ev.get("type") in ("thread.started", "turn.started", "turn.completed"):
+        return True
+    item = ev.get("item")
+    return (ev.get("type") in ("item.started", "item.updated", "item.completed")
+            and isinstance(item, dict) and item.get("type") in (
+                "agent_message", "reasoning", "command_execution", "file_change", "todo_list"))
+
+
 def codex_cost_estimate(usage):
     if not usage or any(_int(usage.get(k)) is None for k in CODEX_USAGE_KEYS):
         return None
@@ -1549,8 +1561,8 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
                            and bool(USAGE_RE.search(raw_both.decode("utf-8", errors="replace")))
                            and "infra_signature" not in rec)
         event_counts = {}
-        turn_kinds = {"turn.started": 0, "turn.failed": 0}  # not bounded as event_counts is
-        helper_seen = False  # codex started a helper agent: its spend is not known to be in the usage
+        turns_started = 0  # not bounded as event_counts is
+        cost_doubt = False  # an event shows spend that the reported usage may not hold
         heartbeat_ts = []
         metric_events = []  # only the few event types extract_metrics reads
         stream_parse_errors = 0
@@ -1566,12 +1578,12 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
                 ev = json.loads(line)
                 kind = ev.get("type")
                 parsed_events += 1
-                item = ev.get("item")
-                if isinstance(item, dict) and str(item.get("type")).startswith("collab"):
-                    helper_seen = True
+                # chela's own error event, fatal or not (a cut-off stream): a call may lack its usage
+                if (harness == "codex-openai" and not codex_tokens_only(ev)
+                        or harness == "chela-openai" and kind == "error"):
+                    cost_doubt = True
                 if kind and isinstance(kind, str):
-                    if kind in turn_kinds:
-                        turn_kinds[kind] += 1
+                    turns_started += kind == "turn.started"
                     # The label only: redacting `kind` itself could hide an event from the cost below.
                     label = redact_then_clip(kind, 64, secrets)  # cap key length; prevent SUT-controlled key explosion
                     if label in event_counts or len(event_counts) < 100:  # allow existing keys past cap
@@ -1634,15 +1646,16 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
             estimate = codex_cost_estimate(usage)
             if (estimate is None or rec.get("stream_data_complete") is False or stream_parse_errors
                     or rec.get("stream_drain_error") or rec["harness_exit_code"] != 0
-                    or turn_kinds["turn.failed"] or helper_seen or rec.get("codex_usage_unparsed")
-                    or any(ev.get("type") == "error" for ev in metric_events)
-                    or turn_kinds["turn.started"] > usage["turns"]):
+                    or cost_doubt or rec.get("codex_usage_unparsed")
+                    or turns_started > usage["turns"]):
                 rec["metrics_missing"] = True
             else:
                 rec["cost_estimated_usd"] = estimate
         if meta and meta.get("metrics"):
             rec.update(extract_metrics(meta["metrics"], metric_events, secrets))
             rec.update(harness_outcome(meta["metrics"], metric_events, secrets))
+            if cost_doubt:
+                rec["metrics_partial"] = True
             if harness == "chela-codex" and cost_unpriced_expected(dict(rec)):
                 # chela has no price for the id: tokens are real, cost is unpriced, not missing
                 rec["cost_unpriced_expected"] = True

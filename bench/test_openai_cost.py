@@ -136,8 +136,8 @@ def test_new_argv_and_writable_codex_home_without_login(ctx, tmp_path, monkeypat
     codex, co = run.build_run_cmd(ARMS[1], "P", tmp_path / "work", ctx, env)
     assert chela[-9:] == [ctx["chela_bin"], "-p", "P", "--output-format", "stream-json", "--model",
                           "gpt-6.1-terra", "--policy", "allow-all"]
-    assert codex[-9:] == ["codex", "exec", "--json", "-m", "gpt-6.1-terra", "-s", "workspace-write",
-                          "--skip-git-repo-check", "P"]
+    assert codex[-11:] == ["codex", "exec", "--json", "-m", "gpt-6.1-terra", "-s", "workspace-write",
+                          "--web-search", "disabled", "--skip-git-repo-check", "P"]
     assert chela[0] == codex[0] == "bwrap"
     assert ce["OPENAI_API_KEY"] == co["CODEX_API_KEY"] == FAKE_KEY
     assert "CODEX_API_KEY" not in ce and "OPENAI_API_KEY" not in co
@@ -238,7 +238,44 @@ def test_helper_cost_counts_when_a_key_matches_an_event_name(campaign, monkeypat
     monkeypatch.setattr(run, "sandbox_cmd", lambda argv, *_a, **_kw: argv)
     monkeypatch.setattr(run, "run_one", REAL_RUN_ONE)
     drive("--max-cost-usd", "1", arms=ARMS[0])
-    assert json.loads(out.read_text().splitlines()[-1])["spent_usd"] == .59
+    record, trailer = map(json.loads, out.read_text().splitlines())
+    assert trailer["spent_usd"] == .59
+    counts = record["stream_event_counts"]
+    assert set(counts.values()) == {1} and len(counts) == 3, counts
+    assert "subagent_start" not in counts, counts  # the written label is redacted
+
+
+@pytest.mark.parametrize("message", [
+    "stream ended without finish_reason \u2014 response may be truncated", "a new warning"])
+def test_chela_error_event_makes_the_cost_unknown(campaign, monkeypatch, message):
+    drive, out = campaign
+    events = [{"type": "error", "code": "provider_warning", "fatal": False, "message": message},
+              CHELA_END]
+    shell = "printf '%s\\n' " + " ".join(f"'{json.dumps(ev)}'" for ev in events)
+    monkeypatch.setitem(run.HARNESSES, ARMS[0], lambda *_: ["sh", "-c", shell])
+    monkeypatch.setattr(run, "sandbox_cmd", lambda argv, *_a, **_kw: argv)
+    monkeypatch.setattr(run, "run_one", REAL_RUN_ONE)
+    with pytest.raises(SystemExit) as e:
+        drive("--max-cost-usd", "5", arms=ARMS[0], reps=2)
+    assert e.value.code == 5
+    record, trailer = map(json.loads, out.read_text().splitlines())
+    assert record["cost_reserve_charged_usd"] == .6 and trailer["stopped"] == "unknown_cost"
+
+
+def test_codex_token_only_run_is_priced(campaign, monkeypatch):
+    drive, out = campaign
+    usage = {"input_tokens": 1_000_000, "cached_input_tokens": 0, "output_tokens": 300_000}
+    items = ["reasoning", "command_execution", "file_change", "todo_list", "agent_message"]
+    events = [{"type": "thread.started", "thread_id": "t"}, {"type": "turn.started"},
+              *({"type": "item.completed", "item": {"type": i}} for i in items),
+              {"type": "turn.completed", "usage": usage}]
+    shell = "printf '%s\\n' " + " ".join(f"'{json.dumps(ev)}'" for ev in events)
+    monkeypatch.setitem(run.HARNESSES, ARMS[1], lambda *_: ["sh", "-c", shell])
+    monkeypatch.setattr(run, "sandbox_cmd", lambda argv, *_a, **_kw: argv)
+    monkeypatch.setattr(run, "run_one", REAL_RUN_ONE)
+    drive("--max-cost-usd", "5", arms=ARMS[1])
+    record, trailer = map(json.loads, out.read_text().splitlines())
+    assert "cost_reserve_charged_usd" not in record and trailer["spent_usd"] == 4.75
 
 
 @pytest.mark.parametrize("matched,counters", [(False, {}), (True, {}), (True, {"usage_missing_calls": "1"}),
@@ -384,7 +421,12 @@ def test_host_helpers_do_not_receive_paid_keys(tmp_path, monkeypatch, ctx):
     [{"type": "error", "message": "reconnecting"}],
     [*({"type": f"made-up.{n}"} for n in range(98)), {"type": "turn.failed"}],
     [{"type": "item.completed", "item": {"type": "collab_tool_call", "tool": "spawn_agent"}}],
-], ids=["missing-usage", "zero-usage", "error-event", "failed-turn-after-many-kinds", "helper"])
+    [{"type": "item.completed", "item": {"type": "web_search", "query": "q"}}],
+    [{"type": "item.started", "item": {"type": "made_up"}}],
+    [{"type": "item.completed"}],
+    [{"type": "made.up"}],
+], ids=["missing-usage", "zero-usage", "error-event", "failed-turn-after-many-kinds", "helper",
+        "web-search", "new-item", "no-item", "new-event"])
 def test_codex_incomplete_stream_charges_reported_usage(campaign, monkeypatch, extra):
     drive, out = campaign
     usage = {"input_tokens": 1_000_000, "cached_input_tokens": 0, "output_tokens": 300_000}
@@ -501,7 +543,7 @@ def test_report_warns_about_a_last_run_of_unknown_cost(tmp_path):
     older.write_text("\n".join(map(json.dumps, [good, dict(trailer, planned=1, attempted=1, errored=0)])))
     notes = []
     report.load([p, older], notes)
-    assert len(notes) == 1 and "runs.jsonl" in notes[0] and "lower bound" in notes[0], notes
+    assert len(notes) == 1 and "runs.jsonl" in notes[0] and "not the real bill" in notes[0], notes
 
 
 def test_host_key_redacted_from_invalid_harness_list(campaign):
