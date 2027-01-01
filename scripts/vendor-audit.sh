@@ -616,10 +616,11 @@ ok "verdicts: $verdict_count support modules each carry a verdict on their own l
 
 # A dated row inside a code fence or an HTML comment is not a record (chela#545 w10-13):
 # only a row in the table counts. Reads PATCHES.md text on stdin and prints its dated rows
-# that sit outside both.
+# that sit outside both. As in Markdown, a comment block starts only at the start of a line and a
+# backtick fence has no backtick after its opening run, so text that mentions either hides no row.
 patches_md_rows() {
-  local l tail fence="" fence_len=0 in_comment=0 was_comment f c
-  local FENCE_OPEN='^ {0,3}([`~]{3,})' FENCE_CLOSE='^ {0,3}([`~]{3,})[[:space:]]*$'
+  local l fence="" fence_len=0 in_comment=0 f c
+  local COMMENT_OPEN='^ {0,3}<!--' FENCE_OPEN='^ {0,3}(`{3,}[^`]*$|~{3,})' FENCE_CLOSE='^ {0,3}([`~]{3,})[[:space:]]*$'
   while IFS= read -r l || [ -n "$l" ]; do
     if [ -n "$fence" ]; then
       if [[ "$l" =~ $FENCE_CLOSE ]]; then
@@ -628,18 +629,13 @@ patches_md_rows() {
       fi
       continue
     fi
-    was_comment=$in_comment
-    tail=$l
-    while :; do
-      if [ "$in_comment" -eq 0 ]; then
-        case $tail in *'<!--'*) tail=${tail#*'<!--'}; in_comment=1 ;; *) break ;; esac
-      else
-        case $tail in *'-->'*) tail=${tail#*'-->'}; in_comment=0 ;; *) break ;; esac
-      fi
-    done
-    [ "$was_comment" -eq 0 ] || continue
+    if [ "$in_comment" -eq 1 ] || [[ "$l" =~ $COMMENT_OPEN ]]; then
+      in_comment=1
+      case $l in *'-->'*) in_comment=0 ;; esac
+      continue
+    fi
     if [[ "$l" =~ $FENCE_OPEN ]]; then
-      f=${BASH_REMATCH[1]}; fence=${f:0:1}; fence_len=${#f}; continue
+      f=${BASH_REMATCH[1]}; fence=${f:0:1}; f=${f%%[!"$fence"]*}; fence_len=${#f}; continue
     fi
     [[ "$l" =~ ^\|\ 20[0-9]{2}-[0-9]{2}-[0-9]{2}\ \|\  ]] && printf '%s\n' "$l"
   done

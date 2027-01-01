@@ -1079,6 +1079,12 @@ for hidden in fence comment; do
   [ "$hidden" = comment ] && { p13_append '<!--'; p13_append "| 2026-01-02 | $UF | hidden in comment | w |"; p13_append '-->'; }
   pt_expect_fail "a dated row hidden in a code $hidden" "no dated PATCHES entry: $UF"
 done
+# Text that only mentions a comment or fence marker opens neither, so the row below it counts.
+for mention in 'Notes on `<!--` in a line.' '```x``` in a line.'; do
+  pt_usage_reset; p13_append "$mention"; p13_append "| 2026-01-02 | $UF | after a mention | w |"
+  if [ "$(pt_rc)" != 0 ]; then echo "SELF-TEST FAIL: a dated row below '$mention' must count"; pt_run | tail -5; exit 1; fi
+done
+echo "SELF-TEST ok:   a dated row below a line that mentions a comment or fence marker counts"
 
 # chela#545 w10-15: a file cell or token holding only a tab, or only a space, is not read as
 # empty; the row is refused instead of vanishing with no trace.
