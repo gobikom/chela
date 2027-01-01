@@ -488,15 +488,26 @@ impl<'a> Hunk<'a> {
 
 fn render_line(marker: char, text: &str) -> String {
     let mut line = String::from(marker);
-    let mut chars = text.chars();
-    for ch in chars.by_ref().take(LINE_CHARS) {
+    let mut used = 0;
+    let mut truncated = false;
+    for ch in text.chars() {
+        let width = match ch {
+            '\\' => 2,
+            ch if escaped_control(ch) => ch.escape_debug().count(),
+            _ => 1,
+        };
+        if used + width > LINE_CHARS {
+            truncated = true;
+            break;
+        }
         match ch {
             '\\' => line.push_str("\\\\"),
             ch if escaped_control(ch) => line.extend(ch.escape_debug()),
             ch => line.push(ch),
         }
+        used += width;
     }
-    if chars.next().is_some() {
+    if truncated {
         line.push_str(" …[line truncated]");
         if text.ends_with('\r') {
             line.push_str("\\r");
@@ -556,6 +567,45 @@ mod tests {
         }
         let text = show(Some(b"only\n"), b"", 0o644, &r);
         assert!(text.contains("@@ -1,1 +0,0 @@\n-only\n"));
+    }
+
+    #[test]
+    fn invisible_line_is_cut_once_after_escaping_on_a_whole_escape() {
+        let invisible = "\u{E0001}".repeat(LINE_CHARS);
+        let escaped = render_line('+', &invisible);
+        assert!(
+            escaped.len() <= 4096,
+            "escaped line grew past the reply line cap: {}",
+            escaped.len()
+        );
+        assert!(escaped.ends_with(" …[line truncated]"));
+        assert_eq!(escaped.matches("line truncated").count(), 1);
+        let boundary = format!("{}{}", "a".repeat(LINE_CHARS - 1), '\u{E0001}');
+        let cut = render_line('+', &boundary);
+        assert!(!cut.contains("\\u{"), "an escape was split: {cut}");
+        assert!(cut.ends_with(" …[line truncated]"), "{cut}");
+    }
+
+    #[test]
+    fn redacted_text_too_large_to_show_is_skipped() {
+        let key = format!("MADE_UP_LABEL_{}", "X".repeat(200));
+        let secret = "madeupsecret";
+        let r = SecretRedactor::new(&HashMap::from([(key, secret.to_string())]));
+        let new = format!("{secret}\n").repeat(50_000);
+        assert!(new.len() < super::super::FILE_LIMIT);
+        let mut reply = Reply::new(1);
+        reply.file(
+            "\"secret-file\"",
+            Ok((None, image(new.as_bytes(), 0o644))),
+            &r,
+        );
+        let (code, text) = reply.finish();
+        assert_eq!(code, "refused");
+        assert!(
+            text.contains("\"secret-file\": redacted text is too large to show"),
+            "{text}"
+        );
+        assert!(!text.contains(secret));
     }
 
     #[test]
