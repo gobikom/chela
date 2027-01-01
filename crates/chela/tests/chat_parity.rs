@@ -2969,7 +2969,6 @@ fn framed_bg_stop_ends_a_monitor_during_a_held_turn() {
 #[cfg(unix)]
 #[test]
 fn framed_bg_stop_stops_a_bridge_monitor_only_through_its_source() {
-    use std::os::unix::fs::PermissionsExt;
     let sandbox = Sandbox::new();
     let (sleeper, pattern) = unique_sleep(42);
     let fake = sandbox.path("tmp/claude");
@@ -2983,8 +2982,7 @@ case "$reply" in *'"isError":false'*) ;; *) exit 4 ;; esac
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"started monitor"}]}}' '{"type":"result","session_id":"s","subtype":"success","usage":{"input_tokens":3,"output_tokens":2}}'
 "#
     .replace("SLEEP_CMD", &sleeper);
-    std::fs::write(&fake, script).unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+    exec_support::write_executable_mode(&fake, script, 0o700);
     let mock = Mock::start(|_, _| Reply::error("unexpected direct request"));
     let mut chat = Chat::start_as(
         Loop::Framed,
@@ -6038,4 +6036,10 @@ fn a_repeated_prompt_says_that_it_was_not_sent() {
     chat.say("[Reply from agent] same words");
     chat.wait("the mail notice", |c| said(c, "duplicate message skipped"));
     assert_eq!(mock.bodies().len(), 1);
+}
+
+/// Shared race-free executable fakes (chela#395).
+#[allow(dead_code)]
+mod exec_support {
+    include!("../../../test-support/write_executable.rs");
 }
