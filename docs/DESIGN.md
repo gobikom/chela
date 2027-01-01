@@ -1468,6 +1468,48 @@ resume(session_id) -> session                           # reattach from SQLite s
     `policy`, `secret_path`, `secret_content`, `secret_scan_unavailable`, `root_changed` (the pinned root was
     renamed or replaced: checked before the walk, after the open and after the read), `root_unpinned`, `unsupported_os`, `io`. A prompt without
     `attachments` reaches the model unchanged;
+    **prompt files** (Refs #10, Unix): a framed `prompt` may also carry `files`, an array of
+    1–10 objects with exactly `path`, `sha256` and `name`. `path` is absolute, NUL-free and at
+    most 4096 bytes; `sha256` is exactly 64 lowercase hex digits; `name` is a nonblank label
+    of at most 255 bytes with no control characters and is never opened. Invalid shapes and
+    `files` on a non-prompt frame are acked `rejected`/`malformed`. A nonblank prompt or a
+    skill is still needed. `attachments` and `files` may coexist; only `attachments`
+    needs `--approval-channel`. The signed frame commits to the file bytes by hash.
+
+    At the turn boundary (also on `retry`) chela opens each file with `O_NOFOLLOW` on the
+    last component and `O_NONBLOCK`, requires a regular file, and verifies SHA-256 over the
+    same in-memory bytes it uses. `prompt_file.unreadable` covers not found, symlink,
+    non-regular file, I/O failure and hash mismatch alike; `prompt_file.too_large` means
+    the file exceeds 5 MiB and reveals only size information (not content). The shared MCP
+    image header checks recognize PNG, JPEG, GIF and WebP regardless of name; otherwise
+    NUL-free UTF-8 is text, and other content is `prompt_file.unsupported`. Text uses the
+    attachment framing, masking, marker defanging, secret scan and turn-only persistence,
+    spending what's left of the shared 100,000-byte budget. Legacy `attachments` charge
+    the text they inline after masking and marker defanging; `files` charge source bytes
+    before masking. Configured secrets in text or labels yield `prompt_file.secret_content`;
+    an unavailable secret scanner refuses with `prompt_file.secret_scan_unavailable`.
+    On `agent/` models, the prompt text, including text from `files` and legacy
+    `attachments`, stays in the subprocess's own transcript even though chela's history
+    keeps only placeholders for the attached files.
+
+    A picture is on the prompt's own user message after the text, not a tool result.
+    Image bytes, including metadata, are not scanned for secrets. History
+    keeps `[image: png, N bytes]`, never the picture's path or label. The request and session
+    cap pictures at 20 and 15 MiB, newest first; a prompt that on its own exceeds the cap is
+    `prompt_file.too_many_pictures`. A picture on a model without vision (including `agent/`
+    models) is `prompt_file.model_without_pictures`. One refused file refuses the entire
+    prompt before a provider call: one nonfatal `error {code: "prompt_file_refused", message:
+    "file i/n refused: prompt_file.<rule>"}`, with no path, name or content.
+
+    `process_start` and a successful `model_switch_result` carry `pictures: bool`. To check
+    names without signing in or using the network, run
+    `chela models --pictures <model> [<model>...] --json` (1–600 names). It resolves registry
+    aliases and built-in shortcuts as `/model` does, returning
+    `{"pictures":{"<model as given>":bool}}`. It uses the default registry lookup, not a
+    registry supplied only via a session's `--model-registry` flag. The same provider rules
+    apply offline and in a live session: a name no provider rule allows is false.
+    `chela doctor --json` advertises `prompt_files: true` on Unix.
+
     **plan mode** (P1d, `--approval-channel` only; `propose_plan` is not offered otherwise
     and is refused if called): `propose_plan {steps: [{id, title}]}` (1–32 steps, unique ids
     of `[A-Za-z0-9._-]{1,64}`, titles 1–200 characters after removing Cc, Cf,

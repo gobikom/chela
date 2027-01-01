@@ -124,7 +124,7 @@ impl MessageRequest {
                             }
                         }
                     }
-                    InputContentBlock::ToolUse { .. } => {}
+                    InputContentBlock::ToolUse { .. } | InputContentBlock::Image { .. } => {}
                 }
             }
         }
@@ -177,6 +177,12 @@ pub enum InputContentBlock {
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
+    /// A picture attached to a user message, not nested in a tool result.
+    Image {
+        source: ImageSource,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
     ToolUse {
         id: String,
         name: String,
@@ -216,6 +222,16 @@ pub struct ImageSource {
     pub data: String,
 }
 
+impl ImageSource {
+    fn from_image(image: &chela_context::session::ToolImage) -> Self {
+        Self {
+            kind: "base64".to_string(),
+            media_type: image.media_type().mime().to_string(),
+            data: image.base64().to_string(),
+        }
+    }
+}
+
 impl std::fmt::Debug for ImageSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -230,8 +246,9 @@ impl std::fmt::Debug for ImageSource {
 /// chela#10: whether `wire_model` of `kind` takes image input. An allowlist of exact model
 /// ids (a dated snapshot `-YYYY-MM-DD` of one counts as it): no prefix match, so a text-only
 /// sibling such as `o3-mini` or `gpt-4o-audio-preview` is never let through (review r616 I1).
-/// Claude is the one family rule, with the text-only generations excluded. A model not named
-/// here gets a text note in place of each image, never the bytes.
+/// Claude is the one family rule, with the text-only generations excluded. The listed
+/// GPT-6 Codex IDs are exact, without snapshot or context-window suffixes. A model not
+/// named here gets a text note in place of each image, never the bytes.
 #[must_use]
 pub fn supports_vision(kind: crate::ProviderKind, wire_model: &str) -> bool {
     use crate::ProviderKind as K;
@@ -246,7 +263,7 @@ pub fn supports_vision(kind: crate::ProviderKind, wire_model: &str) -> bool {
         "gpt-5-nano",
         "o3",
     ];
-    const OPENAI_MORE: [&str; 2] = ["o3-pro", "o4-mini"];
+    const OPENAI_MORE: [&str; 4] = ["o3-pro", "o4-mini", "gpt-5.4-mini", "gpt-5.4-nano"];
     let model = wire_model.strip_suffix("[1m]").unwrap_or(wire_model);
     let listed = |ids: &[&str]| ids.iter().any(|id| is_snapshot_of(model, id));
     match kind {
@@ -256,8 +273,20 @@ pub fn supports_vision(kind: crate::ProviderKind, wire_model: &str) -> bool {
                     .iter()
                     .any(|old| model.starts_with(old))
         }
-        K::OpenAI => listed(&OPENAI) || listed(&OPENAI_MORE) || is_gpt5_point(model),
-        K::ChatGptCodex => listed(&["gpt-5", "gpt-5-codex"]) || is_gpt5_point(model),
+        K::OpenAI => {
+            listed(&OPENAI)
+                || listed(&OPENAI_MORE)
+                || is_gpt5_point(model)
+                || model.match_indices('-').nth(1).is_some_and(|(i, _)| {
+                    let id = &model[..i];
+                    is_gpt5_point(id) && is_snapshot_of(model, id)
+                })
+        }
+        K::ChatGptCodex => {
+            matches!(wire_model, "gpt-6.2-sol" | "gpt-6.1-terra")
+                || listed(&["gpt-5", "gpt-5-codex"])
+                || is_gpt5_point(model)
+        }
         K::GLM | K::Grok | K::DeepSeek | K::OpenCode => false,
     }
 }
@@ -370,6 +399,24 @@ impl ImagePlan {
         }
     }
 
+    /// Anthropic: a user picture (or its note) is a top-level user content block.
+    pub fn push_anthropic_user(
+        &mut self,
+        content: &mut Vec<InputContentBlock>,
+        image: &chela_context::session::ToolImage,
+    ) {
+        content.push(match self.next(image) {
+            Ok(image) => InputContentBlock::Image {
+                source: ImageSource::from_image(image),
+                cache_control: None,
+            },
+            Err(note) => InputContentBlock::Text {
+                text: note.to_string(),
+                cache_control: None,
+            },
+        });
+    }
+
     /// Anthropic: the image (or its note) joins the last tool result of `content`.
     pub fn push_anthropic(
         &mut self,
@@ -378,11 +425,7 @@ impl ImagePlan {
     ) {
         let block = match self.next(image) {
             Ok(image) => ToolResultContentBlock::Image {
-                source: ImageSource {
-                    kind: "base64".to_string(),
-                    media_type: image.media_type().mime().to_string(),
-                    data: image.base64().to_string(),
-                },
+                source: ImageSource::from_image(image),
             },
             Err(note) => ToolResultContentBlock::Text {
                 text: note.to_string(),
@@ -889,6 +932,12 @@ mod image_tests {
             "gpt-5-mini",
             "gpt-5-nano",
             "gpt-5.2",
+            "gpt-5.2-2025-12-11",
+            "gpt-5.4-2026-03-05",
+            "gpt-5.4-mini",
+            "gpt-5.4-mini-2026-03-17",
+            "gpt-5.4-nano",
+            "gpt-5.4-nano-2026-03-17",
             "o3",
             "o3-2025-04-16",
             "o3-pro",
@@ -918,16 +967,33 @@ mod image_tests {
             "gpt-5-chat-latest",
             "gpt-5.",
             "gpt-5.x",
+            "gpt-5.4-mini-x",
+            "gpt-5.4mini",
+            "gpt-5.3-codex-spark",
+            "gpt-5.4-2026-03-0x",
             "gpt-5-2025-08-0",
             "gpt-5x2025-08-07",
             "o3-2025-04-1a",
         ] {
             assert!(!supports_vision(K::OpenAI, model), "{model}");
         }
+        for model in ["gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.4-2026-03-05"] {
+            assert!(!supports_vision(K::ChatGptCodex, model), "{model}");
+        }
         assert!(supports_vision(K::ChatGptCodex, "gpt-5.5"));
         assert!(supports_vision(K::ChatGptCodex, "gpt-5-codex"));
         assert!(!supports_vision(K::ChatGptCodex, "gpt-5-codex-mini"));
         assert!(!supports_vision(K::ChatGptCodex, "o3-mini"));
+        for id in ["gpt-6.2-sol", "gpt-6.1-terra"] {
+            assert!(supports_vision(K::ChatGptCodex, id), "{id}");
+            assert!(!supports_vision(K::OpenAI, id), "{id}");
+            for suffix in ["-preview", "-2026-08-01", "[1m]"] {
+                assert!(!supports_vision(K::ChatGptCodex, &format!("{id}{suffix}")));
+            }
+        }
+        for id in ["gpt-6.2-terra", "gpt-6.1-sol", "gpt-6-astra"] {
+            assert!(!supports_vision(K::ChatGptCodex, id), "{id}");
+        }
         for kind in [K::GLM, K::Grok, K::DeepSeek, K::OpenCode] {
             assert!(!supports_vision(kind, "gpt-5"), "{kind:?}");
         }
@@ -1010,6 +1076,123 @@ mod image_tests {
             body.contains(IMAGE_NOT_SUPPORTED) && !body.contains(PNG),
             "{body}"
         );
+    }
+
+    fn user_picture() -> ConversationMessage {
+        let mut message = ConversationMessage::user_text("look here");
+        message.blocks.push(ContentBlock::Image(png()));
+        message
+    }
+
+    #[test]
+    fn user_picture_serializes_inline_in_all_three_formats() {
+        let messages = [user_picture()];
+        let mut anthropic = InputMessage::user_text("look here");
+        ImagePlan::new(&messages, true).push_anthropic_user(&mut anthropic.content, &png());
+        assert_eq!(
+            serde_json::to_value(anthropic).unwrap(),
+            serde_json::json!({"role": "user", "content": [
+                {"type": "text", "text": "look here"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}}
+            ]})
+        );
+
+        let chat =
+            crate::openai::messages_to_openai_with_images(None, &messages, None, false, true);
+        assert_eq!(chat.len(), 1);
+        assert_eq!(chat[0].role, "user");
+        assert_eq!(
+            chat[0].content,
+            Some(serde_json::json!([
+                {"type": "text", "text": "look here"},
+                {"type": "image_url", "image_url": {"url": png().data_url()}}
+            ]))
+        );
+
+        let responses = crate::responses_api::messages_to_responses_input_with_images(
+            None, &messages, None, true,
+        );
+        assert_eq!(
+            responses,
+            [serde_json::json!({"role": "user", "content": [
+                {"type": "input_text", "text": "look here"},
+                {"type": "input_image", "image_url": png().data_url()}
+            ]})]
+        );
+    }
+
+    #[test]
+    fn mixed_user_and_tool_pictures_share_the_budget_and_keep_their_notes() {
+        let mut messages = history(vec![png(); MAX_REQUEST_IMAGES - 1]);
+        messages[0] = user_picture();
+        messages.push(user_picture());
+
+        for (vision, note) in [(true, IMAGE_NOT_RESENT), (false, IMAGE_NOT_SUPPORTED)] {
+            let mut plan = ImagePlan::new(&messages, vision);
+            let mut old = InputMessage::user_text("look here");
+            plan.push_anthropic_user(&mut old.content, &png());
+            let mut tool = InputMessage::user_tool_result("t1", "shot", false);
+            for _ in 0..MAX_REQUEST_IMAGES - 1 {
+                plan.push_anthropic(&mut tool.content, &png());
+            }
+            let mut new = InputMessage::user_text("look here");
+            plan.push_anthropic_user(&mut new.content, &png());
+            let anthropic = serde_json::to_value([old, tool, new]).unwrap();
+            assert_eq!(anthropic[0]["content"][1]["text"], note);
+            let chat =
+                crate::openai::messages_to_openai_with_images(None, &messages, None, false, vision);
+            assert_eq!(
+                chat[0].content,
+                Some(Value::String(format!("look here\n{note}")))
+            );
+            let responses = crate::responses_api::messages_to_responses_input_with_images(
+                None, &messages, None, vision,
+            );
+            assert_eq!(responses[0]["content"][1]["text"], note);
+            assert_eq!(chat[2].tool_call_id.as_deref(), Some("t1"));
+            assert_eq!(responses[2]["call_id"], "t1");
+
+            if vision {
+                assert_eq!(anthropic[1]["content"][0]["content"][1]["type"], "image");
+                assert_eq!(anthropic[2]["content"][1]["type"], "image");
+                assert_eq!(chat.len(), 5);
+                assert_eq!(responses.len(), 5);
+                let tool_chat = chat[3].content.as_ref().unwrap();
+                assert_eq!(tool_chat[0]["text"], crate::openai::TOOL_IMAGES_LABEL);
+                assert_eq!(tool_chat.as_array().unwrap().len(), MAX_REQUEST_IMAGES);
+                assert_eq!(chat[4].content.as_ref().unwrap()[1]["type"], "image_url");
+                assert_eq!(
+                    responses[3]["content"][0]["text"],
+                    crate::openai::TOOL_IMAGES_LABEL
+                );
+                assert_eq!(
+                    responses[3]["content"].as_array().unwrap().len(),
+                    MAX_REQUEST_IMAGES
+                );
+                assert_eq!(responses[4]["content"][1]["type"], "input_image");
+            } else {
+                assert_eq!(anthropic[1]["content"][0]["content"][1]["text"], note);
+                assert_eq!(anthropic[2]["content"][1]["text"], note);
+                assert_eq!(chat.len(), 4);
+                assert_eq!(responses.len(), 4);
+                let notes = format!("\n{note}").repeat(MAX_REQUEST_IMAGES - 1);
+                let tool_note = format!("shot{notes}");
+                assert_eq!(chat[2].content, Some(Value::String(tool_note.clone())));
+                assert_eq!(responses[2]["output"], tool_note);
+                assert_eq!(
+                    chat[3].content,
+                    Some(Value::String(format!("look here\n{note}")))
+                );
+                assert_eq!(responses[3]["content"][1]["text"], note);
+                for body in [
+                    anthropic.to_string(),
+                    serde_json::to_string(&chat).unwrap(),
+                    serde_json::to_string(&responses).unwrap(),
+                ] {
+                    assert!(!body.contains(PNG));
+                }
+            }
+        }
     }
 
     #[test]

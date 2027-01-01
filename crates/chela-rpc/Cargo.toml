@@ -9,6 +9,7 @@ license.workspace = true
 test-support = ["dep:rcgen"]
 
 [dependencies]
+chela-context = { workspace = true }
 chela-policy = { workspace = true }
 # chela#512: `scrub::final_mask` at this crate's stderr writes (a workspace edge, no new package).
 chela-transport = { workspace = true }

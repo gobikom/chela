@@ -756,8 +756,8 @@ pub fn messages_to_responses_input(
 }
 
 /// chela#10: [`messages_to_responses_input`] for a model that may take images (`vision`).
-/// A run of tool results is followed by one user message holding their images; a note joins
-/// the output an image that is not sent belongs to.
+/// User pictures stay in their user item. A run of tool results is followed by one user
+/// item holding their images. A skipped image is replaced by a note in its original context.
 #[must_use]
 pub fn messages_to_responses_input_with_images(
     system: Option<&str>,
@@ -786,6 +786,31 @@ pub fn messages_to_responses_input_with_images(
     for message in messages {
         if message.role != MessageRole::Tool {
             flush(&mut input, &mut images);
+        }
+        if message.role == MessageRole::User
+            && message
+                .blocks
+                .iter()
+                .any(|b| matches!(b, ContentBlock::Image(_)))
+        {
+            let content: Vec<_> = message
+                .blocks
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => {
+                        Some(json!({ "type": "input_text", "text": text }))
+                    }
+                    ContentBlock::Image(image) => Some(match plan.next(image) {
+                        Ok(image) => {
+                            json!({ "type": "input_image", "image_url": image.data_url() })
+                        }
+                        Err(note) => json!({ "type": "input_text", "text": note }),
+                    }),
+                    _ => None,
+                })
+                .collect();
+            input.push(json!({ "role": "user", "content": content }));
+            continue;
         }
         let role = match message.role {
             MessageRole::User => "user",

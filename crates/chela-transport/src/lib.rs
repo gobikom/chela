@@ -541,7 +541,8 @@ pub enum Event {
     /// `sign_in_required`, `restart_required`, `build_failed`. `from`/`to` appear on
     /// `switched` and `already_active` only (a failure never echoes the requested name);
     /// `provider` is the target's provider label; `provider_changed`, `in_chain` and `auth`
-    /// appear on `switched` only. Failures carry no free text.
+    /// appear on `switched` only. `pictures` reports the resulting model capability when
+    /// available. Failures carry no free text.
     ModelSwitchResult {
         id: String,
         code: String,
@@ -557,6 +558,8 @@ pub enum Event {
         in_chain: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         auth: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pictures: Option<bool>,
     },
     /// chela#651 P1a: ack for an authenticated input frame — every `prompt`,
     /// `interrupt`, `end` and P1b–P1d type, and every authenticated rejection —
@@ -873,6 +876,8 @@ pub enum Event {
         cwd: String,
         version: String,
         interactive: bool,
+        /// Whether the startup model accepts pictures.
+        pictures: bool,
         skill_count: usize,
         /// Discovered skills with public, allowlisted names.
         #[serde(skip_serializing_if = "Vec::is_empty", default)]
@@ -2771,6 +2776,7 @@ mod tests {
                 cwd: "/tmp".to_string(),
                 version: "0.0.0-test".to_string(),
                 interactive: true,
+                pictures: false,
                 skill_count: 0,
                 skills: Vec::new(),
                 instructions: Vec::new(),
@@ -2839,10 +2845,10 @@ mod tests {
 
         // The base-commit (d48ee96d4, pre-P1a) wire lines for this lifecycle,
         // RAW — key order and bytes exactly as serialized, `ts` value replaced.
-        // P1a's only change to the default format is the additive envelope
-        // `seq` as the first key; every other byte must be identical.
+        // P1a adds `seq` as the first key. The baseline also includes the
+        // later additive `process_start.pictures` capability.
         let base_lines: [&str; 8] = [
-            r#"{"ts":"<TS>","agent":"test-agent","type":"process_start","model":"test-model","cwd":"/tmp","version":"0.0.0-test","interactive":true,"skill_count":0,"mcp_server_count":0}"#,
+            r#"{"ts":"<TS>","agent":"test-agent","type":"process_start","model":"test-model","cwd":"/tmp","version":"0.0.0-test","interactive":true,"pictures":false,"skill_count":0,"mcp_server_count":0}"#,
             r#"{"ts":"<TS>","agent":"test-agent","type":"task_start","task_number":1}"#,
             r#"{"ts":"<TS>","agent":"test-agent","type":"turn_start","turn":1}"#,
             r#"{"ts":"<TS>","agent":"test-agent","type":"tool_call","id":"call_1","name":"bash","input":"ls"}"#,
@@ -2965,6 +2971,7 @@ mod tests {
             cwd: "/".to_string(),
             version: "0".to_string(),
             interactive: true,
+            pictures: false,
             skill_count: 0,
             skills: Vec::new(),
             instructions: Vec::new(),
@@ -3385,6 +3392,7 @@ mod tests {
                 provider_changed: Some(true),
                 in_chain: Some(false),
                 auth: Some("ok".to_string()),
+                pictures: Some(false),
             })
             .expect("emit");
         emitter
@@ -3397,6 +3405,7 @@ mod tests {
                 provider_changed: None,
                 in_chain: None,
                 auth: None,
+                pictures: None,
             })
             .expect("emit");
         let text = recorder.text();
@@ -3414,6 +3423,7 @@ mod tests {
         assert_eq!(ok["provider_changed"], true);
         assert_eq!(ok["in_chain"], false);
         assert_eq!(ok["auth"], "ok");
+        assert_eq!(ok["pictures"], false);
         assert_eq!(fail["type"], "model_switch_result");
         assert_eq!(fail["code"], "sign_in_required");
         assert_eq!(fail["provider"], "codex");
@@ -3423,6 +3433,7 @@ mod tests {
             "provider_changed",
             "in_chain",
             "auth",
+            "pictures",
             "message",
         ] {
             assert!(
@@ -4409,6 +4420,7 @@ mod tests {
                 cwd: "/tmp/work".to_string(),
                 version: "1.7.0".to_string(),
                 interactive: true,
+                pictures: true,
                 skill_count: 5,
                 skills: Vec::new(),
                 instructions: Vec::new(),
@@ -4429,6 +4441,7 @@ mod tests {
         assert_eq!(value["cwd"], "/tmp/work");
         assert_eq!(value["version"], "1.7.0");
         assert_eq!(value["interactive"], true);
+        assert_eq!(value["pictures"], true);
         assert_eq!(value["skill_count"], 5);
         assert_eq!(value["mcp_server_count"], 2);
     }
@@ -5534,6 +5547,7 @@ mod subagent_event_tests {
             cwd: "/".to_string(),
             version: "0".to_string(),
             interactive: true,
+            pictures: false,
             skill_count: 0,
             skills: Vec::new(),
             instructions: Vec::new(),
@@ -5935,6 +5949,7 @@ mod subagent_event_tests {
             cwd: "/".to_string(),
             version: "0".to_string(),
             interactive: false,
+            pictures: false,
             skill_count: 0,
             skills: Vec::new(),
             instructions: Vec::new(),
@@ -5955,6 +5970,7 @@ mod subagent_event_tests {
             cwd: "/".to_string(),
             version: "0".to_string(),
             interactive: false,
+            pictures: false,
             skill_count: 0,
             skills: Vec::new(),
             instructions: Vec::new(),

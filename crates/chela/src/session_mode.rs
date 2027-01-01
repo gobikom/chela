@@ -21,7 +21,7 @@ use chela_kernel::approval::{
 };
 use chela_kernel::interrupt::CancellationToken;
 use chela_kernel::steering::SteeringInbox;
-use chela_kernel::{RuntimeError, TurnEnd, TurnSummary, UserShellOutcome};
+use chela_kernel::{ApiClient as _, RuntimeError, TurnEnd, TurnSummary, UserShellOutcome};
 use chela_transport::session_spool::approvals::{action_hash, Approvals, Decision};
 use chela_transport::session_spool::input::{
     read_auth_init, wait_readable, Frame, FrameKind, FrameVerifier, RejectReason, SessionKey,
@@ -1089,9 +1089,11 @@ fn run_framed_loop(
     // holds — so a spool whose first line is this process_start proves the
     // kernel's turn events share the session spool (ci/test-session-dir.sh).
     // It also ends the chela#678 hold: events the build emitted follow it.
+    let client = bundle.runtime.api_client_ref();
+    let model = client.active_model().unwrap_or(&bundle.model_for_pricing);
     bundle.emitter.emit_lossy(&process_start(ProcessStartInfo {
-        provider: Some(chela_providers::provider_name_for_model(&bundle.model_for_pricing).into()),
-        model: bundle.model_for_pricing.clone(),
+        provider: Some(chela_providers::provider_name_for_model(model).into()),
+        model: model.to_owned(),
         cwd: bundle.start_cwd.to_string_lossy().into_owned(),
         skill_count: bundle.skill_count,
         skills: std::mem::take(&mut bundle.skills),
@@ -1605,6 +1607,7 @@ fn run_framed_loop(
                 // chela#1330: attachments are read here, at the turn boundary, through
                 // the confined reader; one refusal refuses the whole prompt before
                 // any provider call (the frame was already acked accepted).
+                let mut attachment_block = chela_kernel::AttachmentBlock::default();
                 if let Some(items) = frame
                     .payload
                     .get("attachments")
@@ -1615,23 +1618,7 @@ fn run_framed_loop(
                         .filter_map(|v| v.as_str().map(str::to_string))
                         .collect();
                     match runtime.prompt_attachments(&paths) {
-                        Ok(block) => {
-                            // chela#73 r2: an attachment the read gate denied is left out
-                            // and the turn goes on; the user is told which one and why
-                            // (label and rule only, never content).
-                            for denial in &block.denied {
-                                emitter.emit_lossy(&Event::Error {
-                                    code: "attachment_denied".to_string(),
-                                    fatal: false,
-                                    message: format!(
-                                        "attachment {}/{} ({}) not attached: denied by the read policy ({})",
-                                        denial.index, denial.total, denial.label, denial.policy_id
-                                    ),
-                                    class: None,
-                                });
-                            }
-                            runtime.set_attachment_block(block.text);
-                        }
+                        Ok(block) => attachment_block = block,
                         Err(refusal) => {
                             if !retry {
                                 last_failed.refuse_prompt();
@@ -1656,12 +1643,70 @@ fn run_framed_loop(
                         }
                     }
                 }
+                let files = frame.files();
+                let mut pictures = Vec::new();
+                if !files.is_empty() {
+                    // Retry reopens the file and verifies the digest in the signed
+                    // frame, rather than trusting a path or a cached copy.
+                    let model = runtime
+                        .api_client_ref()
+                        .active_model()
+                        .unwrap_or(&bundle.model_for_pricing);
+                    let supports_pictures = crate::model_supports_pictures(model);
+                    match runtime.tool_executor_mut().prompt_files(
+                        files
+                            .iter()
+                            .map(|f| (f.path.as_str(), f.sha256.as_str(), f.name.as_str())),
+                        attachment_block.raw_bytes,
+                        supports_pictures,
+                    ) {
+                        Ok((text, images)) => {
+                            attachment_block.text.push_str(&text);
+                            pictures = images;
+                        }
+                        Err(refusal) => {
+                            if !retry {
+                                last_failed.refuse_prompt();
+                            }
+                            demux.set_turn_running(false);
+                            emitter.emit_lossy(&Event::Error {
+                                code: "prompt_file_refused".to_string(),
+                                fatal: false,
+                                message: format!(
+                                    "file {}/{} refused: {}",
+                                    refusal.index, refusal.total, refusal.policy_id
+                                ),
+                                class: None,
+                            });
+                            last_work = Instant::now();
+                            if let Some(end) =
+                                terminal_condition(&emitter, signals, &session_dir, last_work)
+                            {
+                                break 'session end;
+                            }
+                            continue;
+                        }
+                    }
+                }
                 if goal_check
                     && !begin_turn(&token, &demux, &emitter, signals, &session_dir, last_work)
                 {
                     not_delivered(&*sink, [&frame]);
                     continue 'session;
                 }
+                for denial in &attachment_block.denied {
+                    emitter.emit_lossy(&Event::Error {
+                        code: "attachment_denied".to_string(),
+                        fatal: false,
+                        message: format!(
+                            "attachment {}/{} ({}) not attached: denied by the read policy ({})",
+                            denial.index, denial.total, denial.label, denial.policy_id
+                        ),
+                        class: None,
+                    });
+                }
+                runtime.set_attachment_block(attachment_block.text);
+                runtime.set_prompt_pictures(pictures);
                 proactive::HaltControl::cancel_if_held(halt_control.as_ref(), &token);
                 let (input, skill) = match skill_turn {
                     Some((name, (user_msg, skill_context))) => {
@@ -1881,16 +1926,18 @@ fn model_switch_result(
     use crate::SetModelOutcome as Outcome;
     let name = |model: String| redactor.one_line_safe(&model);
     let provider = resolved.provider.map(str::to_string);
-    let result = |code: &str, from: Option<String>, to: Option<String>| Event::ModelSwitchResult {
-        id: id.to_string(),
-        code: code.to_string(),
-        from,
-        to,
-        provider: provider.clone(),
-        provider_changed: None,
-        in_chain: None,
-        auth: None,
-    };
+    let result =
+        |code: &str, from: Option<String>, to: Option<String>, pictures| Event::ModelSwitchResult {
+            id: id.to_string(),
+            code: code.to_string(),
+            from,
+            to,
+            provider: provider.clone(),
+            provider_changed: None,
+            in_chain: None,
+            auth: None,
+            pictures,
+        };
     match resolved.outcome {
         Outcome::Switched {
             from,
@@ -1899,12 +1946,13 @@ fn model_switch_result(
             provider_changed,
             auth,
         } => {
+            let pictures = Some(crate::model_supports_pictures(&to));
             let (from, to) = (name(from), name(to));
             let audit = Event::ModelSwitch {
                 from: from.clone(),
                 to: to.clone(),
             };
-            let mut event = result("switched", Some(from), Some(to));
+            let mut event = result("switched", Some(from), Some(to), pictures);
             if let Event::ModelSwitchResult {
                 provider_changed: changed,
                 in_chain: chain,
@@ -1919,16 +1967,17 @@ fn model_switch_result(
             (Some(audit), event)
         }
         Outcome::AlreadyActive { model } => {
+            let pictures = Some(crate::model_supports_pictures(&model));
             let model = name(model);
             (
                 None,
-                result("already_active", Some(model.clone()), Some(model)),
+                result("already_active", Some(model.clone()), Some(model), pictures),
             )
         }
-        Outcome::Invalid => (None, result("invalid_model", None, None)),
-        Outcome::RestartRequired => (None, result("restart_required", None, None)),
-        Outcome::SignInRequired => (None, result("sign_in_required", None, None)),
-        Outcome::BuildFailed(_) => (None, result("build_failed", None, None)),
+        Outcome::Invalid => (None, result("invalid_model", None, None, None)),
+        Outcome::RestartRequired => (None, result("restart_required", None, None, None)),
+        Outcome::SignInRequired => (None, result("sign_in_required", None, None, None)),
+        Outcome::BuildFailed(_) => (None, result("build_failed", None, None, None)),
     }
 }
 
@@ -2023,6 +2072,7 @@ fn unresolved_auth_after_turn(
 
 fn process_start(info: ProcessStartInfo) -> Event {
     Event::ProcessStart {
+        pictures: crate::model_supports_pictures(&info.model),
         model: info.model,
         provider: info.provider,
         cwd: info.cwd,
@@ -2872,6 +2922,49 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn model_switch_result_reports_target_pictures_on_success() {
+        use crate::SetModelOutcome as Outcome;
+        let report = |outcome| {
+            let (_, event) = model_switch_result(
+                "1",
+                crate::SetModelResolved {
+                    outcome,
+                    provider: Some("codex"),
+                },
+                &chela_context::redactor::SecretRedactor::default(),
+            );
+            serde_json::to_value(event).unwrap()
+        };
+        for (to, expected) in [
+            ("chatgpt-codex/gpt-5.5", true),
+            ("chatgpt-codex/gpt-5.5-preview", false),
+        ] {
+            let event = report(Outcome::Switched {
+                from: "claude-sonnet-5".into(),
+                to: to.into(),
+                in_chain: true,
+                provider_changed: true,
+                auth: "ok",
+            });
+            assert_eq!(event["pictures"], expected);
+            let already_active = report(Outcome::AlreadyActive { model: to.into() });
+            assert_eq!(already_active["pictures"], expected);
+        }
+        assert!(report(Outcome::SignInRequired).get("pictures").is_none());
+    }
+
+    #[test]
+    fn process_start_reports_model_pictures() {
+        for (model, expected) in [("chatgpt-codex/gpt-5.5", true), ("glm-5.3", false)] {
+            let event = process_start(ProcessStartInfo {
+                model: model.into(),
+                ..Default::default()
+            });
+            assert_eq!(serde_json::to_value(event).unwrap()["pictures"], expected);
+        }
+    }
 
     /// chela#162 151.3: `process_start` reports the cwd the runtime build read once, not a
     /// fresh read of the process cwd with a "" fallback; production has no other cwd read.

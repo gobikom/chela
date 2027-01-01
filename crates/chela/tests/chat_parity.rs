@@ -203,8 +203,8 @@ const ROWS: &[Row] = &[
         name: "/model <name>",
         probe: Probe::Command {
             setup: Setup::Idle,
-            line: "/model claude-sonnet-5",
-            frame: || json!({"type": "set_model", "model": "claude-sonnet-5"}),
+            line: "/model sonnet",
+            frame: || json!({"type": "set_model", "model": "sonnet"}),
             plain: Evidence::Event("model_switch", "claude-sonnet-5"),
             framed: Evidence::Event("model_switch_result", "\"code\":\"switched\""),
         },

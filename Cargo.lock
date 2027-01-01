@@ -368,6 +368,7 @@ dependencies = [
 name = "chela-rpc"
 version = "1.67.0"
 dependencies = [
+ "chela-context",
  "chela-policy",
  "chela-transport",
  "futures-util",
@@ -398,6 +399,7 @@ dependencies = [
 name = "chela-tools"
 version = "1.67.0"
 dependencies = [
+ "base64 0.22.1",
  "chela-context",
  "chela-hooks",
  "chela-kernel",

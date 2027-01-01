@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::process::Stdio;
 use std::time::Duration;
 
+use chela_context::session::{ImageMediaType, ToolImage};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -55,12 +56,10 @@ pub fn take_stderr_tail(server: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// chela#10 (decision B): the cap on one image, decoded: 5 MB.
-pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+/// chela#10: the cap on one image, decoded: 5 MB.
+pub const MAX_IMAGE_BYTES: usize = ToolImage::MAX_BYTES;
 /// The longest base64 text a [`MAX_IMAGE_BYTES`] image needs; longer is refused unread.
-const MAX_IMAGE_BASE64: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
-/// chela#10: the image types passed on.
-const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+const MAX_IMAGE_BASE64: usize = ToolImage::MAX_BASE64_LEN;
 /// chela#10 (review r616a M2): at most this many images are kept from one result; later
 /// image blocks become a note without being read. Matches the per-request cap in
 /// `chela_providers::types::MAX_REQUEST_IMAGES`.
@@ -186,14 +185,10 @@ pub fn parse_tool_result(result: Value) -> Result<McpToolOutput, McpError> {
 /// chela#10: check an untrusted image without decoding it into memory. The base64 length is
 /// capped first, then each character is checked and the decoded size computed from the
 /// length; only the first 18 bytes are decoded (on the stack) to check the type's header
-/// ([`header_fits`]), so a provider never receives bytes that contradict their declared
-/// type. The reason never echoes the input.
+/// ([`ToolImage::header_fits`]), so a provider never receives bytes that contradict their
+/// declared type. The reason never echoes the input.
 fn validate_image(mime: Option<&str>, data: &str) -> Result<(&'static str, usize), &'static str> {
-    let Some(&mime) = mime.and_then(|mime| {
-        IMAGE_TYPES
-            .iter()
-            .find(|known| known.eq_ignore_ascii_case(mime))
-    }) else {
+    let Some(kind) = mime.and_then(ImageMediaType::from_mime) else {
         return Err("type not allowed (png, jpeg, gif or webp only)");
     };
     if data.len() > MAX_IMAGE_BASE64 {
@@ -227,34 +222,10 @@ fn validate_image(mime: Option<&str>, data: &str) -> Result<(&'static str, usize
         });
         out.copy_from_slice(&word.to_be_bytes()[1..]);
     }
-    if !header_fits(mime, &head[..decoded_len.min(head.len())], decoded_len) {
+    if !ToolImage::header_fits(kind, &head[..decoded_len.min(head.len())], decoded_len) {
         return Err("bytes do not match the declared type");
     }
-    Ok((mime, decoded_len))
-}
-
-/// chela#10 (review M3): the signature plus a minimal structure a provider can decode: PNG
-/// with a 13-byte IHDR chunk first, JPEG SOI followed by a marker, GIF with its logical
-/// screen descriptor, WebP whose RIFF size matches the data.
-fn header_fits(mime: &str, head: &[u8], len: usize) -> bool {
-    match mime {
-        "image/png" => len >= 33 && head.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR"),
-        "image/jpeg" => {
-            head.starts_with(b"\xff\xd8\xff")
-                && head.get(3).is_some_and(|m| (0xc0..0xff).contains(m))
-        }
-        "image/gif" => len >= 13 && (head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a")),
-        "image/webp" => {
-            let riff = head
-                .get(4..8)
-                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-            len >= 20
-                && head.starts_with(b"RIFF")
-                && head.get(8..12) == Some(b"WEBP".as_slice())
-                && riff.and_then(|n| usize::try_from(n).ok()) == Some(len - 8)
-        }
-        _ => false,
-    }
+    Ok((kind.mime(), decoded_len))
 }
 
 /// One standard-alphabet base64 character's value.

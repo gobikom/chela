@@ -577,9 +577,10 @@ pub fn messages_to_openai(
     messages_to_openai_with_images(system, messages, task_state, echo_reasoning, false)
 }
 
-/// chela#10: [`messages_to_openai`] for a model that may take images (`vision`). A tool
-/// message cannot carry one, so a run of tool messages is followed by one user message
-/// holding their images; a note takes the place of an image that is not sent.
+/// chela#10: [`messages_to_openai`] for a model that may take images (`vision`).
+/// A user picture stays on its user message. A tool message cannot carry one, so a run of
+/// tool messages is followed by one user message holding their images. A note takes the
+/// place of an image that is not sent.
 pub fn messages_to_openai_with_images(
     system: Option<&str>,
     messages: &[chela_context::ConversationMessage],
@@ -606,18 +607,42 @@ pub fn messages_to_openai_with_images(
         }
         match msg.role {
             chela_context::MessageRole::User => {
-                let text: String = msg
+                use chela_context::ContentBlock;
+
+                let parts: Vec<_> = msg
                     .blocks
                     .iter()
-                    .filter_map(|b| match b {
-                        chela_context::ContentBlock::Text { text } => Some(text.as_str()),
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } => Some(Err(text.as_str())),
+                        ContentBlock::Image(image) => Some(plan.next(image)),
                         _ => None,
                     })
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                    .collect();
+                let content = if parts.iter().any(Result::is_ok) {
+                    Value::Array(
+                        parts
+                            .into_iter()
+                            .map(|part| match part {
+                                Ok(image) => serde_json::json!({
+                                    "type": "image_url",
+                                    "image_url": { "url": image.data_url() },
+                                }),
+                                Err(text) => serde_json::json!({ "type": "text", "text": text }),
+                            })
+                            .collect(),
+                    )
+                } else {
+                    Value::String(
+                        parts
+                            .into_iter()
+                            .filter_map(Result::err)
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    )
+                };
                 result.push(OpenAIMessage {
                     role: "user".to_string(),
-                    content: Some(Value::String(text)),
+                    content: Some(content),
                     ..Default::default()
                 });
             }

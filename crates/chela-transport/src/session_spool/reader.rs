@@ -564,6 +564,12 @@ impl Reader {
         }
         let id = frame.id().unwrap_or("").to_string();
         let ack = |status, reason| context.sink.input_ack(&id, status, reason);
+        // The signed frame names the exact bytes by hash, so `files` cannot be
+        // used to learn file content that the sender does not already have.
+        if frame.payload.contains_key("files") && frame.parse_files().is_none() {
+            ack(AckStatus::Rejected, Some(RejectReason::Malformed));
+            return true;
+        }
         match frame.kind {
             FrameKind::AttachHello => {
                 let nonce = frame
@@ -1392,6 +1398,121 @@ mod tests {
             })));
             assert_eq!(acks(&f), vec![("p".to_string(), AckStatus::Accepted, None)]);
             assert!(f.demux.pop(false).is_some(), "a valid shape is queued");
+        }
+    }
+
+    #[test]
+    fn prompt_files_shape_table() {
+        use serde_json::json;
+
+        let path = if cfg!(windows) { "C:/a.png" } else { "/a.png" };
+        let sha = "ab".repeat(32);
+        let file = json!({"path": path, "sha256": sha, "name": "a.png"});
+        let files = json!([file]);
+        let mut unknown_member = file.clone();
+        unknown_member["bytes"] = json!(1);
+        let mut nul_path = file.clone();
+        nul_path["path"] = json!(format!("{path}\0"));
+        for bad in [
+            json!(null),
+            json!([]),
+            file.clone(),
+            json!(vec![file.clone(); 11]),
+            json!([[path, sha, "a.png"]]),
+            json!([unknown_member]),
+            json!([{"path": path, "sha256": sha}]),
+            json!([{"path": path, "name": "a.png"}]),
+            json!([{"sha256": sha, "name": "a.png"}]),
+            json!([{"path": format!("{path}{}", "a".repeat(4096)), "sha256": sha, "name": "a"}]),
+            json!([{"path": path, "sha256": sha, "name": "é".repeat(128)}]),
+            json!([{"path": path, "sha256": sha, "name": 8}]),
+            json!([{"path": path, "sha256": sha, "name": " "}]),
+            json!([{"path": path, "sha256": 8, "name": "a"}]),
+            json!([{"path": 1, "sha256": sha, "name": "a.png"}]),
+            json!([{"path": "relative", "sha256": sha, "name": "a.png"}]),
+            json!([nul_path]),
+            json!([{"path": path, "sha256": "ab", "name": "a.png"}]),
+            json!([{"path": path, "sha256": "zz".repeat(32), "name": "a.png"}]),
+            json!([{"path": path, "sha256": sha.to_uppercase(), "name": "a.png"}]),
+            json!([{"path": path, "sha256": sha, "name": "a\nb"}]),
+        ] {
+            let mut f = fixture_with(false);
+            f.reader.handle(signed(json!({
+                "type": "prompt", "id": "p", "epoch": 0, "n": 1, "text": "hi", "files": bad,
+            })));
+            assert_eq!(
+                acks(&f),
+                [(
+                    "p".to_string(),
+                    AckStatus::Rejected,
+                    Some(RejectReason::Malformed),
+                )],
+                "{bad}"
+            );
+            assert!(f.demux.pop(false).is_none());
+        }
+
+        for (text, skill, accepted) in [
+            (None, None, false),
+            (Some(" \t"), None, false),
+            (Some("look"), None, true),
+            (None, Some("recap"), true),
+        ] {
+            let mut f = fixture_with(false);
+            let mut prompt = json!({
+                "type": "prompt", "id": "p", "epoch": 0, "n": 1, "files": files,
+            });
+            if let Some(text) = text {
+                prompt["text"] = json!(text);
+            }
+            if let Some(skill) = skill {
+                prompt["skill"] = json!(skill);
+            }
+            f.reader.handle(signed(prompt));
+            if accepted {
+                assert_eq!(acks(&f), [("p".to_string(), AckStatus::Accepted, None)]);
+                assert_eq!(
+                    serde_json::to_value(f.demux.pop(false).unwrap().files()).unwrap(),
+                    files
+                );
+            } else {
+                assert_eq!(
+                    acks(&f),
+                    [(
+                        "p".to_string(),
+                        AckStatus::Rejected,
+                        Some(RejectReason::Malformed)
+                    )]
+                );
+                assert!(f.demux.pop(false).is_none());
+            }
+        }
+
+        let mut f = fixture();
+        f.reader.handle(signed(json!({
+            "type": "prompt", "id": "both", "epoch": 0, "n": 1,
+            "text": "look", "files": files, "attachments": ["notes.md"],
+        })));
+        assert_eq!(acks(&f), [("both".to_string(), AckStatus::Accepted, None)]);
+        assert_eq!(f.demux.pop(false).unwrap().files().len(), 1);
+
+        for human_channel in [false, true] {
+            for kind in ["steer", "command", "end"] {
+                let mut f = fixture_with(human_channel);
+                f.reader.handle(signed(json!({
+                    "type": kind, "id": "x", "epoch": 0, "n": 1, "text": "look", "files": files,
+                })));
+                assert_eq!(
+                    acks(&f),
+                    [(
+                        "x".to_string(),
+                        AckStatus::Rejected,
+                        Some(RejectReason::Malformed),
+                    )],
+                    "{kind}"
+                );
+                assert!(f.demux.pop(false).is_none());
+            }
         }
     }
 

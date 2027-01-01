@@ -2413,6 +2413,31 @@ impl ChelaToolExecutor {
         self
     }
 
+    /// Verify and load signed prompt file references using the session secret scanner.
+    ///
+    /// # Errors
+    /// The first refused file, without its name, path or content.
+    pub fn prompt_files<'a>(
+        &self,
+        files: impl ExactSizeIterator<Item = (&'a str, &'a str, &'a str)>,
+        attachment_bytes: usize,
+        pictures: bool,
+    ) -> Result<(String, Vec<chela_context::session::ToolImage>), chela_kernel::AttachmentRefusal>
+    {
+        let redactor = self
+            .redactor
+            .as_ref()
+            .filter(|_| !self.secret_scan_unavailable);
+        let Some(redactor) = redactor else {
+            return Err(chela_kernel::AttachmentRefusal {
+                index: 1,
+                total: files.len(),
+                policy_id: "prompt_file.secret_scan_unavailable".to_string(),
+            });
+        };
+        attachments::build_prompt_files(files, redactor, attachment_bytes, pictures)
+    }
+
     /// chela#651 P1c review r2: mark the secret scan unavailable (the secret
     /// config failed to load), so a user read is refused rather than returning
     /// bytes checked against a stand-in redactor.
@@ -5585,7 +5610,11 @@ fn convert_messages(messages: &[ConversationMessage], vision: bool) -> Vec<Input
             for block in &message.blocks {
                 let converted = match block {
                     ContentBlock::Image(image) => {
-                        images.push_anthropic(&mut content, image);
+                        if message.role == MessageRole::User {
+                            images.push_anthropic_user(&mut content, image);
+                        } else {
+                            images.push_anthropic(&mut content, image);
+                        }
                         None
                     }
                     // DeepSeek/OpenCode reasoning has no Anthropic wire form.
@@ -5920,10 +5949,9 @@ fn apply_message_cache_breakpoint(request: &mut MessageRequest) {
     if let Some(last_msg) = request.messages.last_mut() {
         if let Some(last_block) = last_msg.content.last_mut() {
             match last_block {
-                InputContentBlock::Text { cache_control, .. } => {
-                    *cache_control = Some(CacheControl::ephemeral());
-                }
-                InputContentBlock::ToolResult { cache_control, .. } => {
+                InputContentBlock::Text { cache_control, .. }
+                | InputContentBlock::Image { cache_control, .. }
+                | InputContentBlock::ToolResult { cache_control, .. } => {
                     *cache_control = Some(CacheControl::ephemeral());
                 }
                 InputContentBlock::ToolUse { .. } => {}
@@ -6878,6 +6906,58 @@ mod unfinished_warning_tests {
         "\"input_tokens\":100,\"output_tokens\":40,\"input_tokens_details\":{\"cached_tokens\":30,",
         "\"cache_write_tokens\":20},\"output_tokens_details\":{\"reasoning_tokens\":15}}}}\n\n",
     );
+
+    #[test]
+    fn openai_responses_retries_a_refused_user_picture_as_text() {
+        use chela_context::session::{ImageMediaType, Session, ToolImage};
+        use chela_kernel::{ConversationRuntime, PermissionPolicy, StaticToolExecutor};
+
+        const HTTP_ERROR: &str =
+            r#"{"error":{"code":"invalid_image","message":"Could not process image"}}"#;
+        const SSE_ERROR: &str = concat!(
+            "event: error\ndata: {\"type\":\"error\",\"code\":\"invalid_image\",",
+            "\"message\":\"Could not process image\"}\n\n",
+        );
+        for refusal in [("400 Bad Request", HTTP_ERROR), ("200 OK", SSE_ERROR)] {
+            let (port, server) = serve_sse_script_capturing(
+                vec![refusal, ("200 OK", OPENAI_COMPLETED)],
+                |head, body| {
+                    assert_eq!(head.lines().next(), Some("POST /v1/responses HTTP/1.1"));
+                    assert_eq!(body["model"], "gpt-5.4-mini");
+                    body
+                },
+            );
+            let mut client = openai_fixture(port);
+            client.model = "gpt-5.4-mini".into();
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                client,
+                StaticToolExecutor::new(),
+                PermissionPolicy::allow_all(),
+                vec![],
+            );
+            runtime.set_prompt_pictures(vec![ToolImage::new(
+                ImageMediaType::Png,
+                "AQID".into(),
+                3,
+            )
+            .unwrap()]);
+            runtime
+                .run_turn("look here")
+                .expect("picture retry succeeds");
+            let bodies = server.join().unwrap();
+            let input_items = |i: usize| bodies[i]["input"].as_array().unwrap();
+            assert!(input_items(0).contains(&json!({"role": "user", "content": [
+                {"type": "input_text", "text": "look here"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AQID"},
+            ]})));
+            assert!(input_items(1).windows(2).any(|items| items == [
+                json!({"role": "user", "content": "look here"}),
+                json!({"role": "user", "content": "[image not shown: the provider refused it]"}),
+            ]));
+            assert!(!bodies[1].to_string().contains("input_image"));
+        }
+    }
 
     #[test]
     fn openai_responses_tool_loop() {
@@ -10915,6 +10995,36 @@ mod tests {
         let blind = serde_json::to_string(&convert_messages(&messages, false)).unwrap();
         assert!(!blind.contains(PNG), "{blind}");
         assert!(blind.contains(chela_providers::types::IMAGE_NOT_SUPPORTED));
+    }
+
+    #[test]
+    fn anthropic_conversion_keeps_prompt_and_tool_pictures_in_their_own_blocks() {
+        use chela_context::session::{ImageMediaType, ToolImage};
+
+        let image = ToolImage::new(ImageMediaType::Png, "AAAA".into(), 3).unwrap();
+        let mut user = ConversationMessage::user_text("look");
+        user.blocks.push(ContentBlock::Image(image.clone()));
+        let mut tool = ConversationMessage::tool_result("t1", "mcp__s__shot", "shot", false);
+        tool.attach_tool_images(vec![image]);
+        let messages = [user, tool];
+        let sent = serde_json::to_value(convert_messages(&messages, true)).unwrap();
+        assert_eq!(sent[0]["content"][0]["text"], "look");
+        assert_eq!(sent[0]["content"][1]["type"], "image");
+        assert_eq!(sent[1]["content"][0]["content"][1]["type"], "image");
+        let blind = serde_json::to_value(convert_messages(&messages, false)).unwrap();
+        assert_eq!(
+            blind[0]["content"][1]["text"],
+            chela_providers::types::IMAGE_NOT_SUPPORTED
+        );
+    }
+
+    #[test]
+    fn prompt_files_fail_closed_when_the_secret_scan_is_unavailable() {
+        let executor = ChelaToolExecutor::new().with_secret_scan_unavailable(true);
+        let refusal = executor
+            .prompt_files(std::iter::once(("/missing", "", "picked")), 0, true)
+            .unwrap_err();
+        assert_eq!(refusal.policy_id, "prompt_file.secret_scan_unavailable");
     }
 
     /// DeepSeek reasoning has no Anthropic wire form: dropped, and a message left empty by it

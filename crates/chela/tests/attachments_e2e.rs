@@ -90,7 +90,18 @@ fn mock_provider(bodies: Arc<Mutex<Vec<String>>>) -> String {
                 let Some(body) = read_request(&mut stream) else {
                     return;
                 };
+                let refused = body.contains("test-force-provider-failure");
+                let refuse_image = body.contains("test-force-image-refusal")
+                    && body.contains("\"type\":\"image\"");
                 bodies.lock().expect("bodies").push(body);
+                if refuse_image {
+                    let _ = write!(stream, "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"message\":\"Could not process image\"}}}}");
+                    return;
+                }
+                if refused {
+                    let _ = write!(stream, "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"message\":\"Your credit balance is too low to access the Anthropic API.\"}}}}");
+                    return;
+                }
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{}",
@@ -244,7 +255,8 @@ impl Session {
             root,
             bodies,
         };
-        session.wait_for("process_start", |e| e["type"] == "process_start");
+        let start = session.wait_for("process_start", |e| e["type"] == "process_start");
+        session.seen.push(start);
         session
     }
 
@@ -328,6 +340,331 @@ fn a_prompt_without_attachments_is_unchanged() {
     assert_eq!(bodies.len(), 1, "provider requests");
     assert!(bodies[0].contains(&format!("\"text\":\"{}\"", json_escaped("summarise\nthis"))));
     assert!(!bodies[0].contains("[attachment"));
+    let (_, root) = session.finish();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn prompt_file(path: &std::path::Path, name: &str, bytes: &[u8]) -> Value {
+    use sha2::{Digest, Sha256};
+    json!({"path": path, "name": name, "sha256": format!("{:x}", Sha256::digest(bytes))})
+}
+
+fn prompt_png() -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    bytes.resize(33, 0);
+    bytes
+}
+
+#[test]
+fn prompt_files_without_channel_are_typed_by_bytes_and_bound_to_the_user() {
+    let mut session = Session::start("prompt-files", false, None);
+    let outside = tempfile::tempdir().unwrap();
+    let png = prompt_png();
+    let image_path = outside.path().join("private-image-path");
+    let text_path = outside.path().join("private-text-path");
+    let text = b"HELLO_FROM_OUTSIDE";
+    std::fs::write(&image_path, &png).unwrap();
+    std::fs::write(&text_path, text).unwrap();
+    session.send(
+        json!({"type": "prompt", "id": "pick", "text": "look here", "files": [
+            prompt_file(&image_path, "picture-label.txt", &png),
+            prompt_file(&text_path, "text-label.png", text),
+        ]}),
+    );
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let bodies = session.bodies();
+    assert_eq!(bodies.len(), 1, "provider requests");
+    let request: Value = serde_json::from_str(&bodies[0]).unwrap();
+    let user = request["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(user["role"], "user");
+    assert!(user["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("text-label.png"));
+    assert!(user["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("HELLO_FROM_OUTSIDE"));
+    assert_eq!(user["content"][1]["type"], "image");
+    assert_eq!(user["content"][1]["source"]["media_type"], "image/png");
+    assert_eq!(
+        user["content"][1]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    assert!(user["content"][0].get("cache_control").is_none());
+    assert!(!bodies[0].contains("picture-label.txt"));
+    let stderr = Arc::clone(&session.stderr);
+    let (events, root) = session.finish();
+    let events = format!("{events:?} {}", stderr.lock().unwrap());
+    for value in [
+        "private-image-path",
+        "private-text-path",
+        "picture-label.txt",
+        "text-label.png",
+        "HELLO_FROM_OUTSIDE",
+    ] {
+        assert!(!events.contains(value), "leaked {value}");
+    }
+    let resumed = chela_context::SessionStore::resume_latest(
+        &root.join("chela-home/sessions.db"),
+        root.to_str().unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    let history = resumed.load_session().unwrap();
+    let first = history
+        .messages
+        .iter()
+        .find(|message| {
+            message.role == chela_context::MessageRole::User
+                && message.plain_text().starts_with("look here")
+        })
+        .unwrap();
+    let durable = first.plain_text();
+    assert_eq!(durable.matches("[image: png, 33 bytes]").count(), 1);
+    assert!(!durable.contains("HELLO_FROM_OUTSIDE"));
+    assert!(!durable.contains("label."));
+    assert!(first
+        .blocks
+        .iter()
+        .all(|block| !matches!(block, chela_context::ContentBlock::Image(_))));
+    drop(resumed);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_refused_framed_prompt_picture_is_resent_as_a_note_with_the_same_text() {
+    let mut session = Session::start("prompt-image-refusal", false, None);
+    let outside = tempfile::tempdir().unwrap();
+    let path = outside.path().join("picture");
+    let bytes = prompt_png();
+    std::fs::write(&path, &bytes).unwrap();
+    let text = "look here: test-force-image-refusal";
+    session.send(
+        json!({"type": "prompt", "id": "pick", "text": text, "files": [
+            prompt_file(&path, "picture", &bytes),
+        ]}),
+    );
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let bodies = session.bodies();
+    assert_eq!(bodies.len(), 2);
+    let content = |body: &str| {
+        let req: Value = serde_json::from_str(body).unwrap();
+        let user = req["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(user["role"], "user");
+        user["content"].as_array().unwrap().clone()
+    };
+    let first = content(&bodies[0]);
+    let second = content(&bodies[1]);
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0]["text"], text);
+    assert_eq!(first[1]["type"], "image");
+    assert_eq!(second.len(), 2);
+    assert_eq!(second[0]["text"], first[0]["text"]);
+    assert_eq!(second[1]["type"], "text");
+    assert_eq!(
+        second[1]["text"],
+        "[image not shown: the provider refused it]"
+    );
+    assert!(!bodies[1].contains("\"type\":\"image\""));
+    let (_, root) = session.finish();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn prompt_file_refusals_are_atomic_and_do_not_echo_file_metadata() {
+    let mut session = Session::start(
+        "prompt-file-refusals",
+        false,
+        Some("ATTACH_TOKEN=outside-secret-9a8b7c\n"),
+    );
+    let outside = tempfile::tempdir().unwrap();
+    let path = outside.path().join("file-private-path");
+    let missing = outside.path().join("file-private-missing");
+    let link = outside.path().join("file-private-link");
+    let fifo = outside.path().join("file-private-fifo");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let clean = outside.path().join("file-private-clean");
+    std::fs::write(&clean, b"safe").unwrap();
+    let mut unreadable = Vec::new();
+    for (at, (target, actual, claimed, rule)) in [
+        (&missing, &b""[..], &b"x"[..], "unreadable"),
+        (&path, &b"y"[..], &b"x"[..], "unreadable"),
+        (&link, &b""[..], &b"y"[..], "unreadable"),
+        (&fifo, &b""[..], &b""[..], "unreadable"),
+        (&path, &b"\0"[..], &b"\0"[..], "unsupported"),
+        (
+            &path,
+            &b"outside-secret-9a8b7c"[..],
+            &b"outside-secret-9a8b7c"[..],
+            "secret_content",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if target == &path {
+            std::fs::write(target, actual).unwrap();
+        }
+        session.send(
+            json!({"type": "prompt", "id": format!("p{at}"), "text": "look", "files": [
+                prompt_file(&clean, "file-private-label", b"safe"),
+                prompt_file(target, "file-private-label", claimed),
+            ]}),
+        );
+        let mut error = session.wait_for("file refusal", |e| e["code"] == "prompt_file_refused");
+        assert_eq!(
+            error["message"],
+            format!("file 2/2 refused: prompt_file.{rule}")
+        );
+        assert_eq!(error["fatal"], false);
+        let envelope = error.as_object_mut().unwrap();
+        envelope.remove("seq");
+        envelope.remove("ts");
+        if rule == "unreadable" {
+            unreadable.push(error.to_string());
+        }
+    }
+    assert!(unreadable.windows(2).all(|pair| pair[0] == pair[1]));
+    assert!(session.bodies().is_empty());
+    let stderr = Arc::clone(&session.stderr);
+    let (events, root) = session.finish();
+    assert!(!format!("{events:?} {}", stderr.lock().unwrap()).contains("file-private-"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn offline_and_live_picture_capabilities_agree_for_model_aliases() {
+    let outside = tempfile::tempdir().unwrap();
+    let registry = outside.path().join("models.yaml");
+    std::fs::write(
+        &registry,
+        "version: 1\naliases:\n  claude-text-only: {provider: anthropic, model: claude-2, auth: subscription-oauth}\nfallbacks: {}\nplatform_defaults: {}\n",
+    )
+    .unwrap();
+    let offline = Command::new(common::chela_bin(false))
+        .env_clear()
+        .env("HOME", outside.path())
+        .env("CHELA_MODEL_REGISTRY", &registry)
+        .args([
+            "models",
+            "--pictures",
+            "sonnet",
+            "claude-text-only",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(offline.status.success(), "{offline:?}");
+    let offline: Value = serde_json::from_slice(&offline.stdout).unwrap();
+    let path = outside.path().join("picture");
+    let bytes = prompt_png();
+    std::fs::write(&path, &bytes).unwrap();
+
+    for (alias, model, pictures) in [
+        ("sonnet", "claude-sonnet-5", true),
+        ("claude-text-only", "claude-2", false),
+    ] {
+        assert_eq!(offline["pictures"][alias], pictures);
+        let mut session = Session::start_args(
+            alias,
+            false,
+            None,
+            &[],
+            &[
+                "--model",
+                alias,
+                "--model-registry",
+                registry.to_str().unwrap(),
+                "--allow-set-model",
+            ],
+        );
+        let start = session.wait_for("process_start", |e| e["type"] == "process_start");
+        assert_eq!(start["model"], model);
+        assert_eq!(start["pictures"], pictures);
+        session.send(json!({"type": "set_model", "id": "alias", "model": alias}));
+        let switch = session.wait_for("alias switch", |e| e["type"] == "model_switch_result");
+        assert_eq!(switch["code"], "already_active");
+        assert_eq!(switch["to"], model);
+        assert_eq!(switch["pictures"], pictures);
+        session.send(
+            json!({"type": "prompt", "id": "pick", "text": "look", "files": [
+                prompt_file(&path, "picture", &bytes),
+            ]}),
+        );
+        if pictures {
+            session.wait_for("turn_end", |e| e["type"] == "turn_end");
+            let bodies = session.bodies();
+            assert_eq!(bodies.len(), 1);
+            let request: Value = serde_json::from_str(&bodies[0]).unwrap();
+            assert_eq!(request["model"], model);
+            let user = request["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(user["content"][1]["type"], "image");
+        } else {
+            let error = session.wait_for("file refusal", |e| e["code"] == "prompt_file_refused");
+            assert_eq!(
+                error["message"],
+                "file 1/1 refused: prompt_file.model_without_pictures"
+            );
+            assert!(session.bodies().is_empty());
+        }
+        let (_, root) = session.finish();
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prompt_files_and_attachments_share_one_text_budget() {
+    let legacy = vec![b'a'; 99_990];
+    let mut session =
+        Session::start_with("shared-file-budget", true, None, &[("legacy.txt", &legacy)]);
+    let outside = tempfile::tempdir().unwrap();
+    let path = outside.path().join("outside");
+    let bytes = b"0123456789OUTSIDE_THE_BUDGET";
+    std::fs::write(&path, bytes).unwrap();
+    session.send(json!({"type": "prompt", "id": "both", "text": "look", "attachments": ["legacy.txt"], "files": [
+        prompt_file(&path, "selected.txt", bytes),
+    ]}));
+    session.wait_for("turn_end", |e| e["type"] == "turn_end");
+    let requests = session.bodies();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains("[attachment 1/1: legacy.txt, 99990 bytes]"));
+    assert!(requests[0].contains("[truncated: showed 10 of 28 bytes]"));
+    assert!(!requests[0].contains("OUTSIDE_THE_BUDGET"));
+    let (_, root) = session.finish();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn retry_reopens_and_checks_the_files_before_calling_the_provider() {
+    let mut session = Session::start("prompt-file-retry", true, None);
+    let outside = tempfile::tempdir().unwrap();
+    let path = outside.path().join("picked");
+    std::fs::write(&path, b"first version").unwrap();
+    session.send(
+        json!({"type": "prompt", "id": "pick", "text": "test-force-provider-failure", "files": [
+            prompt_file(&path, "picked", b"first version"),
+        ]}),
+    );
+    session.wait_for("provider failure", |e| {
+        e["type"] == "error" && e["code"] == "turn_error"
+    });
+    let requests = session.bodies().len();
+    assert!(requests > 0);
+    std::fs::write(&path, b"new version").unwrap();
+    session.send(json!({"type": "command", "id": "retry", "name": "retry", "args": ""}));
+    let error = session.wait_for("file refusal on resend", |e| {
+        e["code"] == "prompt_file_refused"
+    });
+    assert_eq!(error["message"], "file 1/1 refused: prompt_file.unreadable");
+    assert_eq!(session.bodies().len(), requests);
     let (_, root) = session.finish();
     let _ = std::fs::remove_dir_all(root);
 }

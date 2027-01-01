@@ -211,6 +211,20 @@ fn drop_oldest_images(messages: &mut [ConversationMessage], mut count: usize) {
         if count == 0 {
             return;
         }
+        if message.role == MessageRole::User {
+            for block in &mut message.blocks {
+                if count == 0 {
+                    break;
+                }
+                if let ContentBlock::Image(image) = block {
+                    *block = ContentBlock::Text {
+                        text: image.placeholder(),
+                    };
+                    count -= 1;
+                }
+            }
+            continue;
+        }
         let before = count;
         message.blocks.retain(|block| {
             let drop = count > 0 && matches!(block, ContentBlock::Image(_));
@@ -228,10 +242,10 @@ fn drop_oldest_images(messages: &mut [ConversationMessage], mut count: usize) {
     }
 }
 
-/// Drop the oldest images until the rest fit [`MAX_SESSION_IMAGE_BYTES`].
-pub(crate) fn cap_session_images(messages: &mut [ConversationMessage]) {
+/// Drop the oldest images until the rest fit the session count and byte limits.
+pub fn cap_session_images(messages: &mut [ConversationMessage]) {
     let mut bytes = 0usize;
-    let over = messages
+    let kept = messages
         .iter()
         .rev()
         .flat_map(|message| message.blocks.iter().rev())
@@ -239,16 +253,14 @@ pub(crate) fn cap_session_images(messages: &mut [ConversationMessage]) {
             ContentBlock::Image(image) => Some(image.decoded_len()),
             _ => None,
         })
-        .skip_while(|len| {
-            let total = bytes.saturating_add(*len);
-            let fits = total <= MAX_SESSION_IMAGE_BYTES;
-            if fits {
-                bytes = total;
-            }
-            fits
+        .take(MAX_ESTIMATED_IMAGES)
+        .take_while(|len| {
+            bytes = bytes.saturating_add(*len);
+            bytes <= MAX_SESSION_IMAGE_BYTES
         })
         .count();
-    drop_oldest_images(messages, over);
+    let total: usize = messages.iter().map(image_count).sum();
+    drop_oldest_images(messages, total.saturating_sub(kept));
 }
 
 /// Estimated token cost of a message slice. `echo_reasoning`: the active provider echoes
@@ -674,8 +686,8 @@ pub fn render_for_summary(messages: &[ConversationMessage]) -> String {
             .iter()
             .map(|block| match block {
                 ContentBlock::Text { text } => text.clone(),
-                // Reasoning has no value once its turn is summarised; an image's
-                // placeholder is already in its result's output (chela#10).
+                // Tool images already have a placeholder in their result's output.
+                ContentBlock::Image(img) if message.role == MessageRole::User => img.placeholder(),
                 ContentBlock::Reasoning { .. } | ContentBlock::Image(_) => String::new(),
                 ContentBlock::ToolUse { name, input, .. } => {
                     format!("[Called tool: {name} with {input}]")
@@ -1100,6 +1112,19 @@ mod tests {
     }
 
     #[test]
+    fn summary_renders_user_pictures_and_does_not_repeat_tool_pictures() {
+        let image = ToolImage::new(ImageMediaType::Png, "AQID".into(), 3).unwrap();
+        let mut picture = user("look");
+        picture.blocks.push(ContentBlock::Image(image.clone()));
+        let mut result = ConversationMessage::tool_result("t", "shot", image.placeholder(), false);
+        result.attach_tool_images(vec![image]);
+        assert_eq!(
+            render_for_summary(&[picture, result]),
+            "User:\n  look\n  [image: png, 3 bytes]\n\nTool:\n  [Result: [image: png, 3 bytes]]"
+        );
+    }
+
+    #[test]
     fn content_cannot_forge_a_turn_boundary_in_the_summary_prompt() {
         // Tool output is attacker-reachable — a file the agent read, a page it fetched,
         // a command's stderr. Unindented, these bytes ARE a turn boundary.
@@ -1393,6 +1418,38 @@ mod tests {
             panic!("reasoning stays first: {:?}", message.blocks);
         };
         assert!(text.len() < 50_000 && text.contains(super::COMPACTION_TRUNCATION_NOTICE));
+    }
+
+    #[test]
+    fn user_pictures_share_session_and_compaction_limits() {
+        for (len, kept) in [(3, super::MAX_ESTIMATED_IMAGES), (ToolImage::MAX_BYTES, 3)] {
+            let image =
+                ToolImage::new(ImageMediaType::Png, "A".repeat(len.div_ceil(3) * 4), len).unwrap();
+            let mut session = Session::new();
+            for i in 0..=kept {
+                let mut message = ConversationMessage::user_text(format!("prompt {i}"));
+                message.blocks.push(ContentBlock::Image(image.clone()));
+                session.push(message);
+            }
+            assert_eq!(
+                session
+                    .messages
+                    .iter()
+                    .map(super::image_count)
+                    .sum::<usize>(),
+                kept
+            );
+            assert_eq!(super::image_count(&session.messages[0]), 0);
+            assert!(session.messages[0]
+                .plain_text()
+                .contains(&image.placeholder()));
+            let compacted = compact(&session.messages, 2_000, 1, false);
+            assert!(compacted.iter().map(super::image_count).sum::<usize>() < kept);
+            assert_eq!(
+                compacted.last().unwrap().id,
+                session.messages.last().unwrap().id
+            );
+        }
     }
 
     #[test]

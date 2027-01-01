@@ -111,6 +111,34 @@ impl ToolImage {
     /// The longest base64 text a [`Self::MAX_BYTES`] image can need.
     pub const MAX_BASE64_LEN: usize = Self::MAX_BYTES.div_ceil(3) * 4;
 
+    /// Minimal image structure shared by MCP and prompt uploads. `head` need
+    /// only contain the first 16 decoded bytes; `len` is the full decoded size.
+    #[must_use]
+    pub fn header_fits(media_type: ImageMediaType, head: &[u8], len: usize) -> bool {
+        match media_type {
+            ImageMediaType::Png => {
+                len >= 33 && head.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR")
+            }
+            ImageMediaType::Jpeg => {
+                len >= 4
+                    && head.starts_with(b"\xff\xd8\xff")
+                    && head.get(3).is_some_and(|m| (0xc0..0xff).contains(m))
+            }
+            ImageMediaType::Gif => {
+                len >= 13 && (head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a"))
+            }
+            ImageMediaType::Webp => {
+                let riff = head
+                    .get(4..8)
+                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                len >= 20
+                    && head.starts_with(b"RIFF")
+                    && head.get(8..12) == Some(b"WEBP".as_slice())
+                    && riff.and_then(|n| usize::try_from(n).ok()) == Some(len - 8)
+            }
+        }
+    }
+
     /// Wrap base64 the caller has validated (`chela_rpc::mcp` does). `None` when the sizes
     /// break the cap or disagree with each other: a cheap guard, not a re-validation.
     #[must_use]
@@ -367,13 +395,33 @@ impl Session {
     ///
     /// This is the only sanctioned way to add a message: pushing onto
     /// `messages` directly leaves the id unassigned.
-    pub fn push(&mut self, mut message: ConversationMessage) -> u64 {
+    pub fn push(&mut self, message: ConversationMessage) -> u64 {
+        self.push_capping_images_since(message, 0)
+    }
+
+    /// Append a message, capping images only in the trailing messages at or after `first_id`.
+    /// An in-flight picture turn must not evict pictures from history it may roll back to.
+    pub fn push_capping_images_since(
+        &mut self,
+        mut message: ConversationMessage,
+        first_id: u64,
+    ) -> u64 {
+        let has_images = message
+            .blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Image(_)));
         let id = self.next_id.max(1);
         message.id = id;
         self.next_id = id.saturating_add(1);
         self.messages.push(message);
-        // chela#10: the one limit on the image bytes a session holds.
-        crate::compaction::cap_session_images(&mut self.messages);
+        if has_images {
+            let at = self
+                .messages
+                .iter()
+                .rposition(|m| m.id < first_id)
+                .map_or(0, |i| i + 1);
+            crate::compaction::cap_session_images(&mut self.messages[at..]);
+        }
         id
     }
 
@@ -620,7 +668,10 @@ impl ConversationMessage {
     pub fn plain_text(&self) -> String {
         self.blocks
             .iter()
-            .map(ContentBlock::plain_text)
+            .map(|block| match block {
+                ContentBlock::Image(image) if self.role == MessageRole::User => image.placeholder(),
+                _ => block.plain_text(),
+            })
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
             .join("\n")
@@ -647,11 +698,13 @@ impl ConversationMessage {
         );
         object.insert(
             "blocks".to_string(),
-            // chela#10: an image is never written; the result's output holds its placeholder.
+            // User pictures serialize as text placeholders; tool results already have one.
             JsonValue::Array(
                 self.blocks
                     .iter()
-                    .filter(|block| !matches!(block, ContentBlock::Image(_)))
+                    .filter(|block| {
+                        self.role == MessageRole::User || !matches!(block, ContentBlock::Image(_))
+                    })
                     .map(ContentBlock::to_json)
                     .collect(),
             ),
@@ -2085,6 +2138,25 @@ mod image_tests {
         );
         assert_eq!(ImageMediaType::from_mime("image/svg+xml"), None);
         assert_eq!(ImageMediaType::Jpeg.short(), "jpeg");
+    }
+
+    #[test]
+    fn a_resumed_user_picture_is_only_a_placeholder() {
+        let mut message = ConversationMessage::user_text("look");
+        message.blocks.push(ContentBlock::Image(png()));
+        let mut session = Session::new();
+        session.push(message);
+        let json = session.to_json();
+        assert!(!json.render().contains(PNG));
+        let resumed = Session::from_json(&json).unwrap();
+        assert_eq!(
+            resumed.messages[0].plain_text(),
+            "look\n[image: png, 16 bytes]"
+        );
+        assert!(resumed.messages[0]
+            .blocks
+            .iter()
+            .all(|block| matches!(block, ContentBlock::Text { .. })));
     }
 
     #[test]

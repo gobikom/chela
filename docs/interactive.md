@@ -31,6 +31,27 @@ This is a best-effort snapshot: it can miss an unfinished paste, a draft when th
 came from outside the terminal, or a message already handed to the running turn, and the
 list can be cut short or missing when stderr is blocked.
 
+## Prompt files
+
+On Unix, framed clients can attach files you pick, paste or drop by sending a signed
+`prompt` with a `files` array. Each of the 1–10 entries supplies an absolute `path`, the
+`sha256` of the exact bytes (lowercase hex), and a display `name`. A prompt still needs
+text or a skill. No `--approval-channel` is required for `files`. Root-relative
+`attachments` still require the channel and can be sent on the same prompt.
+
+Each file is limited to 5 MiB. Chela recognizes PNG, JPEG, GIF, and WebP by their bytes;
+otherwise it accepts NUL-free UTF-8 as turn-only attachment text under the shared
+100,000-byte text budget. Pictures go only to a model that supports them. Their bytes,
+including metadata, are not scanned for secrets; resumed history keeps only size-and-format
+placeholders. A refused file refuses the whole prompt; `retry` reads and verifies the files
+again. See the [framed prompt files contract](DESIGN.md) for protocol details.
+
+Check `prompt_files` in `chela doctor --json` and `pictures` in `process_start` and a
+successful `model_switch_result`. To check candidate models offline, use
+`chela models --pictures <model> [<model>...] --json` (up to 600 names, including aliases).
+It uses the default registry lookup; it does not see a registry supplied only through a
+session's `--model-registry` flag.
+
 ## Proactive chat
 
 With `--proactive`, background work, timers and mail can start a turn while the chat is

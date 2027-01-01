@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chela_context::compaction::before_truncation_notice;
+use chela_context::session::ToolImage;
 use chela_context::{
     context_window_for, is_context_overflow_text, pricing_for, AcStatus, AcceptanceCriterion,
     ArchivedTaskRecord, ContentBlock, ConversationMessage, DelegationInfo, Session, SessionStore,
@@ -278,7 +279,7 @@ fn image_key(model: &str, image: &chela_context::session::ToolImage) -> u64 {
     hasher.finish()
 }
 
-/// Leaves out of `messages` every image `refused` picks, saying so in its tool result.
+/// Leaves out of `messages` every image `refused` picks, with a note on its message.
 fn strip_images(
     messages: &mut [ConversationMessage],
     mut refused: impl FnMut(&chela_context::session::ToolImage) -> bool,
@@ -292,6 +293,10 @@ fn strip_images(
             if let Some(ContentBlock::ToolResult { output, .. }) = message.blocks.first_mut() {
                 output.push('\n');
                 output.push_str(IMAGE_REFUSED);
+            } else if message.role == chela_context::MessageRole::User {
+                message.blocks.push(ContentBlock::Text {
+                    text: IMAGE_REFUSED.to_string(),
+                });
             }
         }
     }
@@ -1414,6 +1419,8 @@ pub struct AttachmentDenial {
 pub struct AttachmentBlock {
     pub text: String,
     pub denied: Vec<AttachmentDenial>,
+    /// Rendered body bytes the legacy attachment path charged (not the framing).
+    pub raw_bytes: usize,
 }
 
 /// The attachment refusal ids that are the N2 gate's (not the path rules'): they
@@ -1809,7 +1816,12 @@ fn hash_body(body: &str) -> u64 {
 /// block leaves the key exactly as without attachments. chela#530: the turn's skill, when
 /// there is one, is part of the key too: the same input under another skill (or with
 /// none) is a different request.
-fn hash_input_with_attachments(input: &str, block: &str, skill: Option<&str>) -> u64 {
+fn hash_input_with_attachments(
+    input: &str,
+    block: &str,
+    skill: Option<&str>,
+    pictures: &[ToolImage],
+) -> u64 {
     let routed = strip_routing_prefix(input);
     let body = if routed.len() == input.len() {
         input
@@ -1817,7 +1829,7 @@ fn hash_input_with_attachments(input: &str, block: &str, skill: Option<&str>) ->
         routed.trim_end()
     };
     let mut hash = hash_body(body);
-    if block.is_empty() && skill.is_none() {
+    if block.is_empty() && skill.is_none() && pictures.is_empty() {
         return hash;
     }
     let mut mix = |bytes: &[u8]| {
@@ -1833,6 +1845,10 @@ fn hash_input_with_attachments(input: &str, block: &str, skill: Option<&str>) ->
     if let Some(skill) = skill {
         mix(b"\x00skill\x00");
         mix(skill.as_bytes());
+    }
+    for picture in pictures {
+        mix(b"\x00picture\x00");
+        mix(picture.base64().as_bytes());
     }
     hash
 }
@@ -3645,6 +3661,8 @@ pub struct ConversationRuntime<C, T> {
     /// parsing see the original prompt only; the block reaches the model alone.
     pending_attachment_block: String,
     turn_attachment_block: String,
+    pending_prompt_pictures: Vec<ToolImage>,
+    turn_prompt_pictures: Vec<ToolImage>,
     /// chela#76: where the running turn's user message sits in `session.messages`
     /// and the model-only text it expands to. The session (and so the store) holds
     /// the placeholder; each provider request of this turn carries the expansion.
@@ -3922,6 +3940,8 @@ where
             turn_base_len,
             pending_attachment_block: String::new(),
             turn_attachment_block: String::new(),
+            pending_prompt_pictures: Vec::new(),
+            turn_prompt_pictures: Vec::new(),
             turn_attachment_slot: None,
             interrupt_token: None,
             input_ending: None,
@@ -6191,6 +6211,9 @@ where
     /// persistence instead of failing the caller.
     fn persist_session(&mut self) {
         self.flush_pending_notices();
+        if !self.turn_prompt_pictures.is_empty() {
+            chela_context::compaction::cap_session_images(&mut self.session.messages);
+        }
         if let Some(store) = &mut self.session_store {
             let (turn, spend) = (self.turn_number, self.spend);
             let saved = self
@@ -6386,8 +6409,8 @@ where
             m.id == slot.id
                 && m.role == chela_context::MessageRole::User
                 && matches!(
-                    m.blocks.as_slice(),
-                    [ContentBlock::Text { text }] if *text == slot.placeholder
+                    m.blocks.first(),
+                    Some(ContentBlock::Text { text }) if text == &slot.placeholder
                 )
         };
         match self.session.messages.get(slot.index) {
@@ -7184,9 +7207,9 @@ where
         if let (Some(slot), Some(at)) =
             (&self.turn_attachment_slot, self.attachment_slot_position())
         {
-            messages[at].blocks = vec![ContentBlock::Text {
+            messages[at].blocks[0] = ContentBlock::Text {
                 text: slot.expanded.clone(),
-            }];
+            };
         }
         messages
     }
@@ -7204,6 +7227,11 @@ where
     /// delegation parsing and ping routing never see it.
     pub fn set_attachment_block(&mut self, block: String) {
         self.pending_attachment_block = block;
+    }
+
+    /// Queue user pictures for the next turn, not for recall or prompt logging.
+    pub fn set_prompt_pictures(&mut self, pictures: Vec<ToolImage>) {
+        self.pending_prompt_pictures = pictures;
     }
 
     /// Mark the next turn as an intentional, ID-checked host send unless its original
@@ -7236,6 +7264,7 @@ where
         // Taken first: a refused or skipped turn must not leave metadata for the next one.
         let original_input = self.pending_skill_input.take();
         self.turn_attachment_block = std::mem::take(&mut self.pending_attachment_block);
+        self.turn_prompt_pictures = std::mem::take(&mut self.pending_prompt_pictures);
         // chela#43 P2-b: one mail turn around every exit of the retry loop.
         self.mail.turn_start();
         // chela#43 P6-c: one ledger probe per user turn; compaction refreshes it mid-turn.
@@ -7245,6 +7274,7 @@ where
         // The block is for this turn's requests only, whatever the ending.
         self.turn_attachment_slot = None;
         self.turn_attachment_block.clear();
+        self.turn_prompt_pictures.clear();
         self.mail.turn_end();
         self.postponed_text_cut = false;
         ended
@@ -7307,6 +7337,7 @@ where
             key_input,
             &self.turn_attachment_block,
             skill.or(self.turn_skill.as_deref()),
+            &self.turn_prompt_pictures,
         );
         let now = Arc::new(Instant::now());
         if dedup {
@@ -7373,8 +7404,8 @@ where
         // regardless of push order (replaces the pop()-based cleanup whose
         // correctness depended on that order).
         // chela#651 P1d-2: queued notes lead the prompt; a skipped duplicate keeps them for the next.
-        // Only an attachment can be rolled back before its first request; keep its queued notes.
-        let attachment_notes = (!self.turn_attachment_block.is_empty()).then(|| {
+        // A prompt with files can be rolled back before its first request; keep its queued notes.
+        let attachment_notes = self.has_turn_files().then(|| {
             let ledger = &self.user_shell_ledger;
             (
                 ledger.shared.clone(),
@@ -8044,6 +8075,10 @@ where
         }
     }
 
+    fn has_turn_files(&self) -> bool {
+        !self.turn_attachment_block.is_empty() || !self.turn_prompt_pictures.is_empty()
+    }
+
     fn run_turn_inner(
         &mut self,
         user_input: impl Into<String>,
@@ -8069,7 +8104,7 @@ where
                 ended: TurnEnd::ContextExhausted,
             });
         }
-        if !self.turn_attachment_block.is_empty() && self.interrupt_ends_turn(false) {
+        if self.has_turn_files() && self.interrupt_ends_turn(false) {
             return Ok(self.interrupted_turn());
         }
         self.verify_attempt_count = 0;
@@ -8145,22 +8180,38 @@ where
         // The attachment block (empty without attachments) is model content only: the
         // session keeps a placeholder (chela#76) and the turn's requests expand it.
         self.turn_attachment_slot = None;
-        if self.turn_attachment_block.is_empty() {
-            self.session
-                .push(ConversationMessage::user_text(user_input));
+        let text = if self.turn_attachment_block.is_empty() {
+            user_input
         } else {
             let note = attachment_placeholder(self.turn_attachment_block.len());
             let placeholder = format!("{user_input}{note}");
-            let index = self.session.messages.len();
-            let id = self
-                .session
-                .push(ConversationMessage::user_text(placeholder.clone()));
             self.turn_attachment_slot = Some(AttachmentSlot {
-                index,
-                id,
-                placeholder,
+                index: self.session.messages.len(),
+                id: 0, // assigned by Session::push below
+                placeholder: placeholder.clone(),
                 expanded: format!("{user_input}{}", self.turn_attachment_block),
             });
+            placeholder
+        };
+        let mut message = ConversationMessage::user_text(text);
+        message.blocks.extend(
+            self.turn_prompt_pictures
+                .iter()
+                .cloned()
+                .map(ContentBlock::Image),
+        );
+        // Bound new pictures separately until the attempt is kept. The request
+        // gets a capped copy, so a failed turn cannot evict older history pictures.
+        let picture_cap_start = if self.turn_prompt_pictures.is_empty() {
+            0
+        } else {
+            snapshot.first_id
+        };
+        let id = self
+            .session
+            .push_capping_images_since(message, picture_cap_start);
+        if let Some(slot) = &mut self.turn_attachment_slot {
+            slot.id = id;
         }
 
         let mut assistant_messages = Vec::new();
@@ -8181,8 +8232,8 @@ where
             // not pre-empt an in-flight provider call or tool: it lands on
             // this check (or the between-tools one) when it returns.
             if self.interrupt_ends_turn(false) {
-                if iterations == 0 && self.turn_attachment_slot.is_some() {
-                    // Setup raced the interrupt; no request carried the attachment.
+                if iterations == 0 && self.has_turn_files() {
+                    // Setup raced the interrupt; no request carried the files.
                     self.rollback_to_snapshot(snapshot);
                 }
                 return Ok(TurnSummary {
@@ -8257,6 +8308,9 @@ where
                 turn_skill,
                 messages: self.request_messages(),
             };
+            if picture_cap_start != 0 {
+                chela_context::compaction::cap_session_images(&mut request.messages);
+            }
             let model = self.api_client.active_model().unwrap_or_default();
             let model = model.to_string();
             let refused = &self.refused_images;
@@ -9264,7 +9318,9 @@ where
                     _ => None,
                 })
                 .flatten();
-                let result_id = self.session.push(result_message.clone());
+                let result_id = self
+                    .session
+                    .push_capping_images_since(result_message.clone(), picture_cap_start);
                 if let Some(text) = monitor_result {
                     self.taken_notices.push((result_id, vec![text]));
                 }
@@ -15839,7 +15895,7 @@ mod tests {
     }
 
     #[test]
-    fn attachment_interrupted_before_its_request_keeps_queued_notes_for_the_next_prompt() {
+    fn files_interrupted_before_their_request_keep_queued_notes_for_the_next_prompt() {
         struct CancelOnSetup(crate::interrupt::CancellationToken, bool, RecordingClient);
         impl ApiClient for CancelOnSetup {
             fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
@@ -15851,7 +15907,10 @@ mod tests {
                 }
             }
         }
-        for (early, resend) in [(false, false), (true, false), (false, true), (true, true)] {
+        for (picture_only, early, resend) in [false, true].into_iter().flat_map(|picture_only| {
+            [(false, false), (true, false), (false, true), (true, true)]
+                .map(move |(early, resend)| (picture_only, early, resend))
+        }) {
             let token = crate::interrupt::CancellationToken::new();
             let requests = Rc::new(RefCell::new(Vec::new()));
             let mut runtime = ConversationRuntime::new(
@@ -15875,7 +15934,17 @@ mod tests {
             assert!(ledger.share("shell-1"));
             ledger.external_edit("externally-edited.md");
             ledger.file_replay(1, false, 1);
-            runtime.set_attachment_block(ATTACHMENT_BLOCK.into());
+            if picture_only {
+                let image = chela_context::session::ToolImage::new(
+                    chela_context::session::ImageMediaType::Png,
+                    "AAAA".into(),
+                    3,
+                )
+                .unwrap();
+                runtime.set_prompt_pictures(vec![image]);
+            } else {
+                runtime.set_attachment_block(ATTACHMENT_BLOCK.into());
+            }
             if resend {
                 runtime.retry_with(None, false);
             }
@@ -15884,10 +15953,19 @@ mod tests {
             }
             assert_eq!(runtime.run_turn("go").unwrap().ended, TurnEnd::Interrupted);
             assert!(requests.borrow().is_empty());
+            assert!(
+                runtime.session.messages.is_empty(),
+                "unsubmitted prompt in history"
+            );
             token.reset();
             runtime.run_turn("next").unwrap();
             runtime.run_turn("later").unwrap();
             let requests = requests.borrow();
+            assert_eq!(requests.len(), 2);
+            for request in requests.iter() {
+                assert!(!request.contains("[image: png, 3 bytes]"));
+                assert!(!request.contains("FILEMARKER"));
+            }
             for note in [
                 "shared-result-marker",
                 "externally-edited.md",
@@ -28341,7 +28419,7 @@ IMPLEMENT TASK: verify the 3-tier task awareness feature.
             ) -> Result<crate::AttachmentBlock, crate::AttachmentRefusal> {
                 CheckingReader::attach(paths, check).map(|text| crate::AttachmentBlock {
                     text,
-                    denied: Vec::new(),
+                    ..Default::default()
                 })
             }
         }
@@ -31102,6 +31180,60 @@ mod image_refusal_tests {
                            messages.0.content.0.image.source.base64: unusable";
 
     #[test]
+    fn picture_bytes_participate_in_prompt_dedup() {
+        let first = ToolImage::new(ImageMediaType::Png, "AAAA".into(), 3).unwrap();
+        let second = ToolImage::new(ImageMediaType::Png, "AQAA".into(), 3).unwrap();
+        let hash = |pictures: &[ToolImage]| hash_input_with_attachments("look", "", None, pictures);
+        let a = std::slice::from_ref(&first);
+        assert_ne!(hash(a), hash(&[second]));
+        assert_ne!(hash(a), hash(&[]));
+    }
+
+    #[test]
+    fn a_picture_turn_rejected_with_401_keeps_all_old_history_pictures() {
+        use chela_context::compaction::MAX_ESTIMATED_IMAGES;
+
+        struct RejectPictureTurn;
+        impl ApiClient for RejectPictureTurn {
+            fn stream(&mut self, request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+                let images: Vec<_> = request
+                    .messages
+                    .iter()
+                    .flat_map(|m| &m.blocks)
+                    .filter_map(|b| match b {
+                        ContentBlock::Image(image) => Some(image.base64()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(images.len(), MAX_ESTIMATED_IMAGES);
+                assert_eq!(images.last(), Some(&"AQAA"));
+                Err(RuntimeError::auth("401 Unauthorized"))
+            }
+        }
+        let mut session = Session::new();
+        let png = |data: &str| ToolImage::new(ImageMediaType::Png, data.into(), 3).unwrap();
+        for i in 0..MAX_ESTIMATED_IMAGES {
+            let mut message = ConversationMessage::user_text(format!("old picture {i}"));
+            message.blocks.push(ContentBlock::Image(png("AAAA")));
+            session.push(message);
+        }
+        let old = session.messages.clone();
+        let mut runtime = ConversationRuntime::new(
+            session,
+            RejectPictureTurn,
+            StaticToolExecutor::new(),
+            crate::PermissionPolicy::allow_all(),
+            vec![],
+        );
+        runtime.set_prompt_pictures(vec![png("AQAA")]);
+        assert!(runtime
+            .run_turn("new picture")
+            .unwrap_err()
+            .is_auth_failure());
+        assert_eq!(runtime.session.messages, old);
+    }
+
+    #[test]
     fn refusal_shapes_of_the_providers() {
         for yes in [
             REFUSAL,
@@ -31356,6 +31488,16 @@ mod image_refusal_tests {
             assert!(replayed.get(), "a stale mark hid the retry's tool intent");
         }
         (ended, calls.get())
+    }
+
+    #[test]
+    fn refused_user_pictures_leave_a_note_on_the_user_message() {
+        let mut message = ConversationMessage::user_text("look");
+        let image = ToolImage::new(ImageMediaType::Png, "AAAA".into(), 3).unwrap();
+        message.blocks.push(ContentBlock::Image(image));
+        strip_images(std::slice::from_mut(&mut message), |_| true);
+        assert_eq!(message.plain_text(), format!("look\n{IMAGE_REFUSED}"));
+        assert_eq!(message.blocks.len(), 2);
     }
 
     #[test]
