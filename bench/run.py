@@ -902,6 +902,8 @@ def extract_metrics(kind, events, secrets=None):
         for field in ("usage_missing_calls", "unpriced_calls"):
             if _int(usage.get(field)) is not None:
                 m[field] = usage[field]
+            elif field in usage:
+                m["metrics_missing"] = True  # not a plain count: nothing says the totals are whole
         # Calls with no usage block or no price make the totals an undercount.
         if m.get("usage_missing_calls") or m.get("unpriced_calls"):
             m["metrics_partial"] = True
@@ -965,6 +967,8 @@ def run_cost(rec):
         helpers = _num(rec.get("subagent_cost_usd", 0))
         cost = Decimal(str(parent or 0)) + Decimal(str(helpers or 0))
         complete = parent is not None and helpers is not None
+        if rec["harness"] == "chela-openai":  # chela always writes this one (unpriced_calls only when > 0)
+            complete = complete and "usage_missing_calls" in rec
     complete = (complete and rec.get("harness_exit_code", 0) == 0
                 and rec.get("harness_reported_exit_code", 0) == 0
                 and rec.get("stream_data_complete") is not False and not any(rec.get(k) for k in (
@@ -1546,6 +1550,7 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
                            and "infra_signature" not in rec)
         event_counts = {}
         turn_kinds = {"turn.started": 0, "turn.failed": 0}  # not bounded as event_counts is
+        helper_seen = False  # codex started a helper agent: its spend is not known to be in the usage
         heartbeat_ts = []
         metric_events = []  # only the few event types extract_metrics reads
         stream_parse_errors = 0
@@ -1561,6 +1566,9 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
                 ev = json.loads(line)
                 kind = ev.get("type")
                 parsed_events += 1
+                item = ev.get("item")
+                if isinstance(item, dict) and str(item.get("type")).startswith("collab"):
+                    helper_seen = True
                 if kind and isinstance(kind, str):
                     if kind in turn_kinds:
                         turn_kinds[kind] += 1
@@ -1625,7 +1633,7 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
             estimate = codex_cost_estimate(usage)
             if (estimate is None or rec.get("stream_data_complete") is False or stream_parse_errors
                     or rec.get("stream_drain_error") or rec["harness_exit_code"] != 0
-                    or turn_kinds["turn.failed"] or rec.get("codex_usage_unparsed")
+                    or turn_kinds["turn.failed"] or helper_seen or rec.get("codex_usage_unparsed")
                     or any(ev.get("type") == "error" for ev in metric_events)
                     or turn_kinds["turn.started"] > usage["turns"]):
                 rec["metrics_missing"] = True

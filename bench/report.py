@@ -773,6 +773,8 @@ def _codex_usage(r):
     partial or odd usage is never summed (information only, it is not `tokens`)."""
     if r.get("codex_usage_unparsed"):
         return None  # a completed turn had no usable counts, so the sum covers only part of the run
+    if r.get("harness") == "codex-openai" and r.get("metrics_missing"):
+        return None  # a failed turn, a helper or a cut stream: the same
     u = r.get("codex_usage")
     return u if isinstance(u, dict) and all(_int(u.get(k)) and 0 <= u[k] <= NUM_MAX for k in USAGE_KEYS) else None
 

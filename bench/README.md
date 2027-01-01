@@ -177,7 +177,9 @@ The OAuth Codex arm stays unpriced.
 **Not a hard billing limit.** The cap is checked between runs; a single run can go past it.
 The task timeout bounds wall time, and chela also has a turn cap. Codex has no turn cap.
 An unknown-cost reserve is an accounting fallback, not a bound on the actual bill.
-Reported cost cannot show calls the harness never reported, so the provider's own budget limit is the last guard.
+A Codex run that starts a helper agent also counts as unknown cost. Reported cost cannot show calls the
+harness never reported, or cache writes that chela's Chat Completions parser does not see, so the provider's
+own budget limit is the last guard.
 
 The driver stops before the first run, with a non-zero exit, in these cases:
 - the task set is empty;
