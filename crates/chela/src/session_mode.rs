@@ -999,6 +999,13 @@ fn run_framed_loop(
                 input_events,
                 ..Default::default()
             }));
+            if session_dir.is_none() {
+                crate::interactive_signals::install_session_terminal(
+                    emitter.clone(),
+                    started,
+                    Default::default(),
+                );
+            }
             // The build's fail() only QUEUED its error during the hold, so it
             // could not see a delivery failure; the writes happened just now.
             // Delivery and the spool outrank the startup code, as on every
@@ -1073,6 +1080,13 @@ fn run_framed_loop(
         facts: std::mem::take(&mut bundle.start_facts),
         input_events,
     }));
+    if session_dir.is_none() {
+        crate::interactive_signals::install_session_terminal(
+            emitter.clone(),
+            started,
+            bundle.usage_ledger.clone(),
+        );
+    }
     // chela#758: the observer fills it per response; each turn_end and process_end drains it.
     let usage_ledger = bundle.usage_ledger.clone();
     let mut last_failed = Retry::default();
@@ -1228,7 +1242,7 @@ fn run_framed_loop(
 
     let mut tasks_completed: u32 = 0;
     let mut last_work = Instant::now();
-    let (code, reason) = match &reader {
+    let (mut code, mut reason) = match &reader {
         Err(error) => {
             elog!("chela: input reader failed to start: {error}");
             (FAIL_CLOSED, Some(EndReason::ReaderDead))
@@ -1347,6 +1361,7 @@ fn run_framed_loop(
                             });
                     let compact = (frame.kind == FrameKind::Command && field("name") == "compact")
                         .then(|| {
+                            proactive::HaltControl::cancel_if_held(halt_control.as_ref(), &token);
                             let text = Some(field("args").trim()).filter(|a| !a.is_empty());
                             runtime.compact_manual(text.map(str::to_string))
                         });
@@ -1626,6 +1641,7 @@ fn run_framed_loop(
                     not_delivered(&*sink, [&frame]);
                     continue 'session;
                 }
+                proactive::HaltControl::cancel_if_held(halt_control.as_ref(), &token);
                 let (input, skill) = match skill_turn {
                     Some((name, (user_msg, skill_context))) => {
                         runtime.set_original_skill_input(field("text"), &name);
@@ -1721,6 +1737,7 @@ fn run_framed_loop(
                     &bundle.start_cwd,
                     &*sink,
                     &token,
+                    halt_control.as_ref(),
                     &demux,
                     &emitter,
                     signals,
@@ -1771,6 +1788,10 @@ fn run_framed_loop(
     runtime.save_ready_notices();
     if demux.stdin_closed() && reason == Some(EndReason::ReaderDead) {
         _exit_guard.finish(bundle.background.as_deref());
+    }
+    // Catch SIGINT during orderly teardown without overriding a fail-closed outcome.
+    if code != FAIL_CLOSED && matches!(signals.outcome(), Some((ExitCode::Interrupted, _))) {
+        (code, reason) = (ExitCode::Interrupted, Some(EndReason::Signal));
     }
     let code = end_session(
         &emitter,
@@ -2164,6 +2185,7 @@ fn run_wake_turn<
     cwd: &Path,
     sink: &dyn ReaderEventSink,
     token: &CancellationToken,
+    halt: Option<&proactive::HaltControl>,
     demux: &Demux,
     emitter: &StreamEmitter,
     signals: &SignalThread,
@@ -2173,6 +2195,7 @@ fn run_wake_turn<
     if !begin_turn(token, demux, emitter, signals, session_dir, last_work) {
         return None;
     }
+    proactive::HaltControl::cancel_if_held(halt, token);
     let goal = TurnGoal::begin(runtime, cwd, true);
     emitter.defer_task_start(task_start);
     demux.open_steering();
@@ -3047,7 +3070,7 @@ mod tests {
     fn quiet_signals() -> SignalThread {
         SignalThread {
             exited: Arc::new(AtomicBool::new(false)),
-            collected: Arc::new(AtomicBool::new(false)),
+            collected: Arc::new(std::sync::atomic::AtomicI32::new(0)),
         }
     }
 
@@ -3219,7 +3242,7 @@ mod tests {
             Instant::now()
         ));
         signals.exited.store(true, Ordering::SeqCst);
-        signals.collected.store(true, Ordering::SeqCst);
+        signals.collected.store(libc::SIGTERM, Ordering::SeqCst);
         assert!(!turn_may_start(
             &demux,
             &emitter,
@@ -3299,7 +3322,7 @@ mod tests {
                 move || token.cancel()
             },
         };
-        let seen = AtomicBool::new(false);
+        let seen = std::sync::atomic::AtomicI32::new(0);
         let mut signals = vec![Ok(libc::SIGTERM), Ok(libc::SIGINT)].into_iter();
         let forced = std::cell::Cell::new(None);
         collect_signals(
@@ -3317,11 +3340,14 @@ mod tests {
             },
             |code| forced.set(Some(code)),
         );
-        assert!(seen.load(Ordering::SeqCst));
+        assert!(seen.load(Ordering::SeqCst) != 0);
         assert_eq!(forced.get(), Some(128 + libc::SIGINT));
 
         // One signal only: the session ends normally and nothing is forced.
-        let (exited, seen) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false));
+        let (exited, seen) = (
+            Arc::new(AtomicBool::new(false)),
+            std::sync::atomic::AtomicI32::new(0),
+        );
         let guard = TerminalGuard {
             flag: exited.clone(),
             cancel: || {},
@@ -3334,7 +3360,7 @@ mod tests {
             || signals.next().unwrap(),
             |c| forced.set(Some(c)),
         );
-        assert!(exited.load(Ordering::SeqCst) && seen.load(Ordering::SeqCst));
+        assert!(exited.load(Ordering::SeqCst) && seen.load(Ordering::SeqCst) == libc::SIGTERM);
         assert_eq!(forced.get(), None);
     }
 
@@ -4035,6 +4061,7 @@ mod tests {
                 dir.path(),
                 &sink,
                 &token,
+                None,
                 demux,
                 &emitter,
                 signals,
@@ -4046,7 +4073,7 @@ mod tests {
         ended.halt();
         assert!(run(&ended, &quiet_signals(), "/proactive off").is_none());
         let signals = quiet_signals();
-        signals.collected.store(true, Ordering::SeqCst);
+        signals.collected.store(libc::SIGTERM, Ordering::SeqCst);
         signals.exited.store(true, Ordering::SeqCst);
         assert!(run(&Demux::default(), &signals, "/proactive off").is_none());
         assert!(requests.lock().unwrap().is_empty());
@@ -4086,7 +4113,7 @@ mod tests {
         assert!(!token.is_cancelled(), "a stale interrupt is re-armed away");
         demux.set_turn_running(false);
         // The signal thread published then cancelled; the re-arm erases the cancel.
-        signals.collected.store(true, Ordering::SeqCst);
+        signals.collected.store(libc::SIGTERM, Ordering::SeqCst);
         signals.exited.store(true, Ordering::SeqCst);
         token.cancel();
         assert!(!begin_turn(

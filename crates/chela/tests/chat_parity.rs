@@ -1722,12 +1722,7 @@ fn a_hard_stop_refuses_every_approval() {
 
 fn hard_stop_refuses_every_approval(kind: Loop) {
     let sandbox = Sandbox::new();
-    let mock = Mock::start(|body, _| {
-        if body.contains("after the stop") {
-            std::thread::sleep(Duration::from_secs(1)); // four looks of the wake thread
-        }
-        Reply::text("ok")
-    });
+    let mock = Mock::start(|_, _| Reply::text("ok"));
     let mut chat = Chat::start(
         kind,
         &sandbox,
@@ -1773,13 +1768,34 @@ fn hard_stop_refuses_every_approval(kind: Loop) {
     std::fs::write(&stop, "hard\n").unwrap();
     assert!(!approve(&mut chat, 0), "{}", chat.report());
     assert!(!approve(&mut chat, 1), "{}", chat.report());
-    // The STOP interrupts at most one turn of the user; `/compact` then runs as in plain chat.
-    chat.say("after the stop");
-    chat.wait_turns(4);
+    // Every turn stays cancelled until resume, not just the first token under this hold.
+    for (i, text) in ["after the stop", "still under the stop"]
+        .into_iter()
+        .enumerate()
+    {
+        chat.say(text);
+        chat.wait_turns(4 + i);
+    }
+    let events = chat.events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["type"] == "turn_end" && e["stop_reason"] == "interrupted")
+            .count(),
+        2,
+        "{}",
+        chat.report()
+    );
+    assert_eq!(mock.bodies().len(), 3, "{}", chat.report());
     if kind == Loop::Framed {
         chat.frame(command_frame("compact", ""));
         chat.wait("the compact answer", |c| !codes(c, "compact").is_empty());
-        assert_eq!(codes(&chat, "compact"), ["ok"], "{}", chat.report());
+        assert_eq!(
+            codes(&chat, "compact"),
+            ["interrupted"],
+            "{}",
+            chat.report()
+        );
     }
     // The latch holds after the file is gone.
     std::fs::remove_file(&stop).unwrap();

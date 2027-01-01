@@ -1229,6 +1229,8 @@ pub enum ExitCode {
     /// chela#166 (155.1): the work finished and the AC passed, but the delegation callback's
     /// reply was NOT delivered (reply file refused or not written). Replaces a clean 0 only.
     ReplyUndelivered = 11,
+    /// Ended by Ctrl-C (128 + SIGINT).
+    Interrupted = 130,
 }
 
 impl ExitCode {
@@ -1925,7 +1927,7 @@ impl StreamEmitter {
         out.flush().map_err(|e| (DeliveryFailure::Flush, e))
     }
 
-    /// chela#705: write `process_end` as the last event after a one-shot signal, waiting at
+    /// chela#705: write `process_end` as the last event after a signal, waiting at
     /// most `wait` for the writer lock or the sink. A partly written line, or a terminal
     /// already written, skips it. Returns whether it was written.
     pub fn emit_signal_terminal(&self, event: &Event, wait: Duration) -> bool {

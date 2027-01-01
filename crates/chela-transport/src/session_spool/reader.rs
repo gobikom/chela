@@ -128,6 +128,9 @@ const STEER_IDS: &str = "steer_ids";
 pub struct Demux {
     queue: Mutex<WorkQueue>,
     turn_running: Arc<AtomicBool>,
+    /// Counts turn starts and ends: odd while a turn runs, so a late interrupt is told apart
+    /// from one meant for the turn that runs now.
+    turn_generation: std::sync::atomic::AtomicU64,
     /// Set once the session is ending (`end`, or the spool latch). Lock-free
     /// on purpose: the spool-failure hook sets it from inside the emitter
     /// lock, and the reader takes the queue lock BEFORE the emitter lock, so
@@ -273,7 +276,10 @@ impl Demux {
     }
 
     fn set_turn_running_locked(&self, running: bool) {
-        self.turn_running.store(running, Ordering::SeqCst);
+        // Even generations are idle; odds identify distinct running turns.
+        if self.turn_running.swap(running, Ordering::SeqCst) != running {
+            self.turn_generation.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     /// The same turn flag read by the reader and the wake/STOP threads.
@@ -514,6 +520,7 @@ impl Reader {
             BoundedLine::Line(text) => text,
         };
         let context = &self.context;
+        let turn = context.demux.turn_generation.load(Ordering::SeqCst);
         let mut verifier = context
             .verifier
             .lock()
@@ -560,7 +567,8 @@ impl Reader {
             }
             FrameKind::Interrupt => {
                 let queue = context.demux.lock();
-                let running = context.demux.turn_running.load(Ordering::SeqCst);
+                let running =
+                    turn & 1 == 1 && turn == context.demux.turn_generation.load(Ordering::SeqCst);
                 if running {
                     context.interrupt.interrupt_now();
                 }
@@ -1365,6 +1373,24 @@ mod tests {
                     Some(RejectReason::NoTurnRunning)
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn interrupt_received_while_idle_does_not_cancel_a_turn_started_during_bookkeeping() {
+        let mut f = fixture();
+        f.reader.context.human_channel = true;
+        let demux = f.demux.clone();
+        f.reader.context.on_human_input = Some(Box::new(move || demux.set_turn_running(true)));
+        f.reader.handle(work("interrupt", "late", 1));
+        assert_eq!(f.interrupt.0.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            acks(&f),
+            [(
+                "late".into(),
+                AckStatus::Rejected,
+                Some(RejectReason::NoTurnRunning)
+            )]
         );
     }
 

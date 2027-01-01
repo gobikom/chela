@@ -10,7 +10,7 @@
 //! [`spawn_plain_signal_thread`], instead of reusing [`SignalThread`]'s
 //! "any first terminal signal ends the session" rule.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -94,11 +94,20 @@ fn emit_one_shot_signal_terminal(signal: libc::c_int) {
     let (usage, total_cost_usd) = ONE_SHOT_SPEND
         .get()
         .map_or((None, None), crate::UsageLedger::process);
+    emit_signal_terminal(&emitter, started, 128 + signal, (usage, total_cost_usd));
+}
+
+fn emit_signal_terminal(
+    emitter: &StreamEmitter,
+    started: Instant,
+    exit_code: libc::c_int,
+    (usage, total_cost_usd): crate::TurnSpend,
+) {
     let event = Event::ProcessEnd {
         tasks_completed: 0,
         total_cost_usd,
         duration_secs: started.elapsed().as_secs_f64(),
-        exit_code: 128 + signal,
+        exit_code,
         reason: Some(EndReason::Signal),
         usage,
     };
@@ -275,7 +284,7 @@ impl<F: Fn()> Drop for TerminalGuard<F> {
 #[cfg(test)]
 pub(crate) fn collect_signals<F: Fn()>(
     guard: TerminalGuard<F>,
-    seen: &AtomicBool,
+    seen: &AtomicI32,
     wait: impl FnMut() -> Result<libc::c_int, libc::c_int>,
     exit: impl Fn(libc::c_int),
 ) {
@@ -288,7 +297,7 @@ pub(crate) fn collect_signals<F: Fn()>(
 /// watchdog exit there; the loop keeps collecting, so a second signal still exits at once.
 pub(crate) fn collect_signals_with<F: Fn()>(
     guard: TerminalGuard<F>,
-    seen: &AtomicBool,
+    seen: &AtomicI32,
     mut wait: impl FnMut() -> Result<libc::c_int, libc::c_int>,
     exit: impl Fn(libc::c_int),
     on_stalled: impl Fn(libc::c_int),
@@ -300,7 +309,7 @@ pub(crate) fn collect_signals_with<F: Fn()>(
                 // chela#80 item 1: publish and cancel FIRST; the line is a bounded
                 // courtesy after, so a wedged terminal delays neither the session end nor
                 // the next sigwait (the second signal's forced exit).
-                seen.store(true, Ordering::SeqCst);
+                seen.store(signal, Ordering::SeqCst);
                 drop(guard.take()); // publish + cancel
                 if force_exit_line_stalled(&format!(
                     "chela: received signal {signal}; ending the session"
@@ -345,8 +354,23 @@ pub(crate) fn mark_orderly_shutdown() {
     ORDERLY_SHUTDOWN.store(true, Ordering::SeqCst);
 }
 
-/// The session-mode forced exit: the restore-then-sweep sequence, then `_exit`.
+/// What a forced exit of a framed session writes its `process_end` with.
+type SessionTerminal = (StreamEmitter, Instant, crate::UsageLedger);
+static SESSION_TERMINAL: std::sync::OnceLock<SessionTerminal> = std::sync::OnceLock::new();
+
+pub(crate) fn install_session_terminal(
+    emitter: StreamEmitter,
+    started: Instant,
+    spend: crate::UsageLedger,
+) {
+    let _ = SESSION_TERMINAL.set((emitter, started, spend));
+}
+
+/// The session-mode forced exit: try the last event, restore and sweep, then `_exit`.
 fn session_force_exit(code: libc::c_int) {
+    if let Some((emitter, started, spend)) = SESSION_TERMINAL.get() {
+        emit_signal_terminal(emitter, *started, code, spend.process());
+    }
     session_force_exit_sequence();
     // SAFETY: immediate process exit; no Rust state is relied on after it.
     unsafe { libc::_exit(code) }
@@ -386,7 +410,7 @@ pub(crate) fn spawn_stalled_stderr_exit(
 /// and the supervisor fails the session closed.
 pub(crate) struct SignalThread {
     pub(crate) exited: Arc<AtomicBool>,
-    pub(crate) collected: Arc<AtomicBool>,
+    pub(crate) collected: Arc<AtomicI32>,
 }
 
 impl SignalThread {
@@ -394,7 +418,7 @@ impl SignalThread {
     pub(crate) fn spawn(token: CancellationToken) -> Result<Self, String> {
         let set = terminal_sigset()?;
         let exited = Arc::new(AtomicBool::new(false));
-        let collected = Arc::new(AtomicBool::new(false));
+        let collected = Arc::new(AtomicI32::new(0));
         let guard = TerminalGuard {
             flag: exited.clone(),
             cancel: move || cancel_turn_and_hooks(&token),
@@ -433,15 +457,16 @@ impl SignalThread {
     /// `Some` once the thread has ended: the clean signal exit, or its death.
     pub(crate) fn outcome(&self) -> Option<(ExitCode, EndReason)> {
         if !self.exited.load(Ordering::SeqCst) {
-            None
-        } else if self.collected.load(Ordering::SeqCst) {
-            Some((ExitCode::Clean, EndReason::Signal))
-        } else {
+            return None;
+        }
+        match self.collected.load(Ordering::SeqCst) {
             // Exit 10, the fail-closed terminal path. Session mode reaches
             // it through this `outcome()`; plain `--interactive` has its own
             // `PlainSignalThread::is_dead()` latch instead (chela#827 PR-A,
             // checked in `run_interactive`'s REPL loop in `main.rs`).
-            Some((ExitCode::Internal, EndReason::SignalThreadDead))
+            0 => Some((ExitCode::Internal, EndReason::SignalThreadDead)),
+            libc::SIGINT => Some((ExitCode::Interrupted, EndReason::Signal)),
+            _ => Some((ExitCode::Clean, EndReason::Signal)),
         }
     }
 }
@@ -509,6 +534,9 @@ impl<F: Fn()> Drop for PlainSignalGuard<F> {
     }
 }
 
+// Serialize plain turn boundaries with cancellation and hook notification.
+static PLAIN_TURN: Mutex<()> = Mutex::new(());
+
 /// Marks a turn running for as long as this guard lives, clearing it again
 /// on drop — chela#827 PR-A review (round 3, type-design-analyzer): replaces
 /// a bare `Arc<AtomicBool>` manually toggled at each call site, where an
@@ -523,7 +551,9 @@ pub(crate) struct TurnGuard<'a> {
 }
 
 impl<'a> TurnGuard<'a> {
-    pub(crate) fn begin(running: &'a AtomicBool) -> Self {
+    pub(crate) fn begin(running: &'a AtomicBool, token: &CancellationToken) -> Self {
+        let _turn = PLAIN_TURN.lock().unwrap_or_else(|p| p.into_inner());
+        token.reset();
         running.store(true, Ordering::SeqCst);
         Self { running }
     }
@@ -531,6 +561,7 @@ impl<'a> TurnGuard<'a> {
 
 impl Drop for TurnGuard<'_> {
     fn drop(&mut self) {
+        let _turn = PLAIN_TURN.lock().unwrap_or_else(|p| p.into_inner());
         self.running.store(false, Ordering::SeqCst);
     }
 }
@@ -626,17 +657,19 @@ pub(crate) fn cancel_running_turn_or_hint(
     turn_running: &AtomicBool,
     note: &dyn Fn(&str),
 ) -> bool {
-    if turn_running.load(Ordering::SeqCst) {
-        cancel_turn_and_hooks(token);
-        true
-    } else {
-        // chela#999 PR-1 (B15): idle Ctrl-C also drops pending wakes.
-        if let Some(line) = crate::proactive::cancel_pending(crate::proactive::installed_hub()) {
-            note(&line);
+    {
+        let _turn = PLAIN_TURN.lock().unwrap_or_else(|p| p.into_inner());
+        if turn_running.load(Ordering::SeqCst) {
+            cancel_turn_and_hooks(token);
+            return true;
         }
-        note("chela: Ctrl-C again to exit");
-        false
     }
+    // chela#999 PR-1 (B15): idle Ctrl-C also drops pending wakes.
+    if let Some(line) = crate::proactive::cancel_pending(crate::proactive::installed_hub()) {
+        note(&line);
+    }
+    note("chela: Ctrl-C again to exit");
+    false
 }
 
 /// One step of the session-mode forced exit. Named variants, not two positional closures,
@@ -659,7 +692,7 @@ fn session_exit_steps() -> [SessionExitStep; 2] {
 /// [`session_exit_steps`] order. The order is restore, then `kill_all`: `kill_all` can wait
 /// on its failure report (up to 200 ms), and that must not delay putting the terminal back.
 /// The full sequence from the second signal is: the second-signal line (bounded, 200 ms,
-/// written by the caller first), the tty restore, then `kill_all` (the sweep, then its
+/// written by the caller first), the last `process_end` (bounded, 200 ms), the tty restore, then `kill_all` (the sweep, then its
 /// report). This is not the plain path's shape (flush, sweep, restore, report); it only
 /// shares the rule that the restore never waits on the sweep report. Session mode never
 /// enables paste mode, so the restore is a no-op there (state NOT_OWNED); the order is for
@@ -1347,7 +1380,7 @@ mod tests {
                 move || token.cancel()
             },
         };
-        let seen = AtomicBool::new(false);
+        let seen = AtomicI32::new(0);
         let mut signals = vec![Ok(libc::SIGTERM), Ok(libc::SIGINT)].into_iter();
         let forced = Cell::new(None);
         collect_signals(
@@ -1364,11 +1397,11 @@ mod tests {
             },
             |code| forced.set(Some(code)),
         );
-        assert!(seen.load(Ordering::SeqCst));
+        assert_eq!(seen.load(Ordering::SeqCst), libc::SIGTERM);
         assert_eq!(forced.get(), Some(128 + libc::SIGINT));
 
         // One signal only: the session ends normally and nothing is forced.
-        let (exited, seen) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false));
+        let (exited, seen) = (Arc::new(AtomicBool::new(false)), AtomicI32::new(0));
         let guard = TerminalGuard {
             flag: exited.clone(),
             cancel: || {},
@@ -1381,7 +1414,7 @@ mod tests {
             || signals.next().unwrap(),
             |c| forced.set(Some(c)),
         );
-        assert!(exited.load(Ordering::SeqCst) && seen.load(Ordering::SeqCst));
+        assert!(exited.load(Ordering::SeqCst) && seen.load(Ordering::SeqCst) == libc::SIGTERM);
         assert_eq!(forced.get(), None);
     }
 
@@ -1418,7 +1451,7 @@ mod tests {
     // dropped explicitly.
     fn turn_guard_sets_running_and_clears_it_on_drop() {
         let running = AtomicBool::new(false);
-        let guard = TurnGuard::begin(&running);
+        let guard = TurnGuard::begin(&running, &CancellationToken::new());
         assert!(running.load(Ordering::SeqCst), "begin must mark it running");
         drop(guard);
         assert!(
@@ -1750,7 +1783,7 @@ mod tests {
             flag: Arc::clone(&exited),
             cancel: || {},
         };
-        let seen = AtomicBool::new(false);
+        let seen = AtomicI32::new(0);
         let mut signals = vec![Ok(libc::SIGTERM), Ok(libc::SIGTERM)].into_iter();
         let code = Cell::new(None);
         recorder.install();
@@ -1796,7 +1829,7 @@ mod tests {
                 move || *at.lock().unwrap() = Some(started.elapsed())
             },
         };
-        let seen = AtomicBool::new(false);
+        let seen = AtomicI32::new(0);
         let mut signals = vec![Ok(libc::SIGTERM), Err(libc::EINVAL)].into_iter();
         recorder.install();
         collect_signals(
@@ -1807,7 +1840,11 @@ mod tests {
         );
         let elapsed = started.elapsed();
         chela_policy::bounded_stderr::set_stderr_for_tests(None);
-        assert!(seen.load(Ordering::SeqCst), "the signal was recorded");
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            libc::SIGTERM,
+            "the signal was recorded"
+        );
         assert!(
             exited.load(Ordering::SeqCst),
             "the session end was published"
@@ -1842,7 +1879,7 @@ mod tests {
             flag: Arc::new(AtomicBool::new(false)),
             cancel: || {},
         };
-        let seen = AtomicBool::new(false);
+        let seen = AtomicI32::new(0);
         let mut signals = vec![Ok(libc::SIGTERM), Err(libc::EINVAL)].into_iter();
         let stalled = Cell::new(Vec::new());
         recorder.install();
@@ -1884,7 +1921,7 @@ mod tests {
             flag: Arc::new(AtomicBool::new(false)),
             cancel: || {},
         };
-        let seen = AtomicBool::new(false);
+        let seen = AtomicI32::new(0);
         let mut signals = vec![Ok(libc::SIGINT), Err(libc::EINVAL)].into_iter();
         collect_signals_with(
             guard,
@@ -1983,7 +2020,7 @@ mod tests {
             flag: Arc::new(AtomicBool::new(false)),
             cancel: || {},
         };
-        let seen = AtomicBool::new(false);
+        let seen = AtomicI32::new(0);
         let mut signals = vec![Ok(libc::SIGTERM), Err(libc::EINVAL)].into_iter();
         collect_signals_with(
             guard,
@@ -2004,7 +2041,7 @@ mod tests {
             flag: Arc::new(AtomicBool::new(false)),
             cancel: || {},
         };
-        let seen = AtomicBool::new(false);
+        let seen = AtomicI32::new(0);
         recorder.install();
         let started = Instant::now();
         collect_signals(guard, &seen, || Err(libc::EINVAL), |_| {});
