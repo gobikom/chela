@@ -4089,7 +4089,11 @@ fn assert_sub_agents_keep_commands(tag: &str, flag: &str) {
             .find(|e| e["type"] == "process_start")
             .expect("parent process_start");
         assert_eq!(start["steer"], true, "{start}");
-        assert_eq!(start["commands"], json!(["compact", "goal"]), "{start}");
+        assert_eq!(
+            start["commands"],
+            json!(["compact", "goal", "bg"]),
+            "{start}"
+        );
     }
     session.send(json!({"type": "prompt", "id": "p1", "text": "delegate"}));
     session.wait_for("turn_end", |e| e["type"] == "turn_end");

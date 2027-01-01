@@ -734,7 +734,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     a hook, a tier or an approval prompt can still
     refuse or ask. `commands` (chela#609, omitted when empty) lists the names a `command` frame
     may carry in this session. Without the channel, `--allow-chat-commands` lists only
-    `compact` and `goal`. `steer: true` is present when the framed session accepts signed
+    `compact`, `goal` and `bg`. `steer: true` is present when the framed session accepts signed
     steers (with `--approval-channel` or `--allow-chat-commands`), and omitted otherwise.
     `steer_outcomes: true` accompanies it and advertises reply-only steering and receipts.
     `bash_override: true` (omitted when false) says a policy override, the
@@ -1277,7 +1277,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     **typed command** (chela#609): `command {name, args}` is a work frame, acked at once and run
     between turns in arrival order with prompts. The signature, envelope and fencing are checked
     first, then permission, then the payload's shape. Without `--approval-channel`, only the exact
-    names `compact` and `goal` are admitted, and only with `--allow-chat-commands`. With that flag
+    names `compact`, `goal` and `bg` are admitted, and only with `--allow-chat-commands`. With that flag
     alone, every other name, including `proactive` and `proposals`, gets `input_ack` with status
     `rejected` and reason `no_human_channel`, with no `command_reply`. A missing or non-string
     name is refused the same way. `--allow-set-model` does not admit commands. With the channel,
@@ -1312,6 +1312,11 @@ resume(session_id) -> session                           # reattach from SQLite s
     `unavailable` (the session was not started with the flag, or a startup STOP left proactive
     wakes unarmed), `nothing_to_compact`, `interrupted` or `blocked` (a PreCompact hook or an
     unreadable goal). A `goal_state` event comes before each `goal` reply ([events.md](events.md)).
+    A `bg` with empty `args` is answered by the reader directly, during a turn too, and a
+    `bg_state` event comes before its reply ([events.md](events.md)), except with work-queue
+    receipts on (`--approval-channel` and `CHELA_INPUT_EVENTS=1`): then `bg` keeps the
+    ordinary queued path (`input_received`, `input_taken`, then its `command_reply`, with
+    no `bg_state`), since a client may take a mid-turn `user` take as a turn boundary.
     A turn counts as running while `compact`
     works, so an `interrupt` cancels it and leaves the history; one that comes later is refused
     `no_turn_running`. A billing error is the plain REPL's `credits_exhausted` `error` event, then
@@ -1345,6 +1350,8 @@ resume(session_id) -> session                           # reattach from SQLite s
     popped but not yet reported taken or `not_delivered`. It counts steers that became
     prompts (a merged prompt counts once), but not steers in the running turn's inbox.
     Dropped queued work gets `input_ack` with `not_delivered`, not an `input_taken`.
+    `bg` with empty `args` is queued and taken like other commands when receipts are on,
+    and produces no `bg_state`.
     Without either opt-in, ordinary work has no queue receipts and
     `process_start.input_events` is absent. The environment flag is not passed to children.
     **steer** (chela#609, `--approval-channel` or `--allow-chat-commands`, refused
@@ -1401,7 +1408,7 @@ resume(session_id) -> session                           # reattach from SQLite s
     replayed. `chela doctor --json` reports `allow_set_model`; a chela without that key refuses
     the flag as an unknown argument.
     **`--allow-chat-commands`** (chela#761, framed interactive input only): without the approval
-    channel, admits signed `steer` and the `compact` and `goal` commands, and nothing else.
+    channel, admits signed `steer` and the `compact`, `goal` and `bg` commands, and nothing else.
     The client can already send a signed `prompt`; these frames do not grant new tool, file,
     or approval authority. The process is not hardened, so the frame MAC is the only
     authenticity check. Use a fresh key per session. The flag does not enable attachments,

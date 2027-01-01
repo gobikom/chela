@@ -3786,6 +3786,12 @@ impl PolicyAwareBridge {
         self
     }
 
+    /// chela#782: a read-only view of this bridge executor's running monitors.
+    #[must_use]
+    pub fn monitor_snapshot(&self) -> monitor::MonitorSnapshot {
+        self.executor.monitor_snapshot()
+    }
+
     pub fn new(
         executor: ChelaToolExecutor,
         policy_engine: Box<dyn chela_policy::PolicyEngine>,

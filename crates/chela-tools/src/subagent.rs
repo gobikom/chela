@@ -581,9 +581,19 @@ impl Background {
     /// chela#1011 UX4: the running background agents, oldest first.
     #[must_use]
     pub fn snapshot(&self) -> Vec<BgEntry> {
-        let mut entries: Vec<BgEntry> = self.lock().entries.values().cloned().collect();
+        self.snapshot_with_queued().0
+    }
+
+    /// chela#782: the running background agents, oldest first, and how many accepted
+    /// helpers are not in that list (waiting for a slot, starting, or just ending),
+    /// read under one lock so `bg_state`'s two fields agree.
+    #[must_use]
+    pub fn snapshot_with_queued(&self) -> (Vec<BgEntry>, usize) {
+        let state = self.lock();
+        let mut entries: Vec<BgEntry> = state.entries.values().cloned().collect();
         entries.sort_by_key(|e| e.started);
-        entries
+        let unlisted = state.queued + state.active.saturating_sub(entries.len());
+        (entries, unlisted)
     }
 
     /// chela#1011 UX4: note progress of a running agent (no-op for an unknown id).
@@ -7275,6 +7285,48 @@ echo 'full: [REDACTED:square-token] quoted' > \"$CHELA_SUBAGENT_FULL_TEXT\"",
         let done = notices(&ctx, 2);
         assert_eq!(done.len(), 2, "{done:?}");
         assert!(ctx.background.snapshot().is_empty());
+    }
+
+    /// chela#782: `bg_state.queued` counts accepted helpers not listed, read with the
+    /// running entries under the same lock.
+    #[test]
+    fn background_snapshot_counts_queued_agents() {
+        let f = Fixture::new("bgsnapqc", "echo start >> \"$0.trace\"\nsleep 2");
+        let ctx = capped(&f, 1, 1);
+        assert_eq!(status(&ctx.dispatch("r", &call_for("r", BG).2)), "running");
+        assert_eq!(status(&ctx.dispatch("q", &call_for("q", BG).2)), "queued");
+        started(&f);
+        let (entries, queued) = ctx.background.snapshot_with_queued();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].id, "r");
+        assert_eq!(queued, 1);
+        let done = notices(&ctx, 2);
+        assert_eq!(done.len(), 2, "{done:?}");
+        let (entries, queued) = ctx.background.snapshot_with_queued();
+        assert!(entries.is_empty());
+        assert_eq!(queued, 0);
+    }
+
+    /// chela#782: an admitted helper is counted until it is listed, and a listed one
+    /// is not counted; dropping it leaves neither.
+    #[test]
+    fn background_snapshot_counts_an_admitted_helper_until_it_is_listed() {
+        let bg = Arc::new(Background::default());
+        let mut slot = bg.admit().expect("reservation");
+        let (entries, queued) = bg.snapshot_with_queued();
+        assert!(entries.is_empty());
+        assert_eq!(queued, 1, "a helper not yet listed is counted");
+        bg.track("call_1", "rev");
+        slot.entry = Some("call_1".into());
+        let (entries, queued) = bg.snapshot_with_queued();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "call_1");
+        assert_eq!(queued, 0, "a listed helper is not counted");
+        drop(slot);
+        let (entries, queued) = bg.snapshot_with_queued();
+        assert!(entries.is_empty());
+        assert_eq!(queued, 0, "a dropped helper leaves nothing");
+        assert!(!bg.outstanding());
     }
 
     /// BUX-1 §3.3: a worker thread that cannot start never inserts an entry.
