@@ -491,7 +491,7 @@ impl SignalThread {
 
 /// Two terminal signals within this window force an immediate exit instead
 /// of politely cancelling the turn (AC-A4, AC-A7).
-const DOUBLE_SIGNAL_WINDOW: Duration = Duration::from_secs(2);
+pub(crate) const DOUBLE_SIGNAL_WINDOW: Duration = Duration::from_secs(2);
 
 /// Reset HUP/INT/TERM/QUIT to `SIG_DFL` (AC-A5). A parent such as the
 /// agent-runner can launch chela with one of these inherited as `SIG_IGN`;
@@ -610,14 +610,12 @@ pub(crate) fn spawn_plain_signal_thread(
         let (token, running, last) = (token.clone(), turn_running.clone(), last_int.clone());
         let hint = Arc::clone(&hint);
         let queue = Arc::clone(&queue);
-        // The first Ctrl-C clears the draft: keep it for the report of a second one.
-        let cleared = std::sync::Mutex::new(String::new());
         crate::plain_input::set_terminal_interrupt(Box::new(move |draft| {
-            let mut cleared = cleared.lock().unwrap_or_else(|e| e.into_inner());
             terminal_interrupt_hook(&last, &token, &running, &*hint, |code| {
-                plain_force_exit(code, &queue, &[&cleared, draft]);
+                plain_force_exit(code, &queue, draft);
             });
-            *cleared = draft.to_string();
+            // The reader clears the draft now: keep it for the report of a second one.
+            queue.keep_cleared_draft(Some(draft));
         }));
     }
     // chela#337: the reader's own notes use the same sink.
@@ -642,7 +640,7 @@ pub(crate) fn spawn_plain_signal_thread(
                         error => Err(error),
                     }
                 },
-                |code| plain_force_exit(code, &queue, &[]),
+                |code| plain_force_exit(code, &queue, ""),
                 hint,
             );
         })
@@ -819,8 +817,8 @@ fn force_exit_line_stalled(line: &str) -> bool {
     ) == chela_policy::bounded_stderr::LineOutcome::Stalled
 }
 
-fn plain_force_exit(code: libc::c_int, queue: &crate::plain_input::InputQueue, drafts: &[&str]) {
-    let report = (code == 130).then(|| queue.forced_exit_report(drafts));
+fn plain_force_exit(code: libc::c_int, queue: &crate::plain_input::InputQueue, draft: &str) {
+    let report = (code == 130).then(|| queue.forced_exit_report(draft));
     plain_force_exit_sequence();
     if let Some(report) = report.filter(|s| !s.is_empty()) {
         force_exit_line(&report);

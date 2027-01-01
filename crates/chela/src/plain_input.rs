@@ -19,7 +19,7 @@ use std::io::{BufRead as _, Write};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chela_kernel::interrupt::CancellationToken;
 use chela_kernel::steering::SteeringInbox;
@@ -288,6 +288,8 @@ pub(crate) struct InputQueue {
     /// dispatching queued lines when the turn ends and reports each as not run.
     exit_requested: AtomicBool,
     stdin_closed: AtomicBool,
+    /// The draft that the last terminal Ctrl-C cleared, until a line is entered.
+    cleared_draft: Mutex<Option<(Instant, String)>>,
 }
 
 impl InputQueue {
@@ -302,10 +304,20 @@ impl InputQueue {
         }
     }
 
+    pub(crate) fn keep_cleared_draft(&self, draft: Option<&str>) {
+        *(self.cleared_draft.lock()).unwrap_or_else(PoisonError::into_inner) =
+            draft.map(|draft| (Instant::now(), draft.to_string()));
+    }
+
     /// Snapshot only already-masked, bounded previews; never wait on the reader.
-    pub(crate) fn forced_exit_report(&self, drafts: &[&str]) -> String {
+    /// A cleared draft is told only inside the window of the Ctrl-C that cleared it.
+    pub(crate) fn forced_exit_report(&self, draft: &str) -> String {
         let mut rows = Vec::new();
-        for draft in drafts {
+        let cleared = self.cleared_draft.try_lock().ok();
+        let cleared = (cleared.iter().filter_map(|kept| kept.as_ref()))
+            .filter(|(at, _)| at.elapsed() < crate::interactive_signals::DOUBLE_SIGNAL_WINDOW)
+            .map(|(_, draft)| draft.as_str());
+        for draft in cleared.chain([draft]) {
             // Whitespace, control characters and paste framing alone are not a draft.
             let body = draft
                 .trim_start()
@@ -681,13 +693,13 @@ fn tty_mode_owned() -> bool {
 
 /// [`TTY_LOCK`]; a forced exit waits at most ~100 ms for it, then goes on without it.
 fn tty_lock(forced: bool) -> Option<std::sync::MutexGuard<'static, ()>> {
-    let deadline = std::time::Instant::now() + Duration::from_millis(100);
+    let deadline = Instant::now() + Duration::from_millis(100);
     loop {
         match TTY_LOCK.try_lock() {
             Ok(guard) => return Some(guard),
             Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
             Err(_) if !forced => return Some(TTY_LOCK.lock().unwrap_or_else(|p| p.into_inner())),
-            Err(_) if std::time::Instant::now() >= deadline => return None,
+            Err(_) if Instant::now() >= deadline => return None,
             Err(_) => std::thread::sleep(Duration::from_millis(5)),
         }
     }
@@ -1121,6 +1133,7 @@ fn route_line(
     queue: &InputQueue,
     events: Option<&InputEvents>,
 ) -> bool {
+    queue.keep_cleared_draft(None);
     let seq = events.map_or(0, InputEvents::next_seq);
     // chela#1013: every enqueue goes through `send`, so a queued line is
     // reported exactly when it reached the channel. chela#1011 UX6: and counted
@@ -2190,7 +2203,7 @@ mod tests {
             "\x1b[200~ \t\x1b[201~",
             "\x1b[200~\x01\x02",
         ] {
-            assert!(queue.forced_exit_report(&[draft]).is_empty(), "{draft:?}");
+            assert!(queue.forced_exit_report(draft).is_empty(), "{draft:?}");
         }
     }
 
@@ -2270,17 +2283,39 @@ mod tests {
     }
 
     #[test]
+    fn forced_exit_report_tells_a_cleared_draft_until_a_line_or_the_window_ends() {
+        let (sender, _receiver) = mpsc::channel();
+        let queue = InputQueue::new(false, None);
+        queue.keep_cleared_draft(Some("old"));
+        // Also without a live draft, as for a signal from outside the terminal.
+        assert_eq!(queue.forced_exit_report(""), "not sent: old");
+        assert_eq!(
+            queue.forced_exit_report("new"),
+            "not sent: old\nnot sent: new"
+        );
+        let (token, running) = (CancellationToken::new(), AtomicBool::new(false));
+        let steering = SteeringInbox::default();
+        assert!(route_line(
+            "old", &sender, &token, &running, &steering, false, &queue, None
+        ));
+        assert_eq!(queue.forced_exit_report("new"), "not sent: new");
+        let past = Instant::now() - crate::interactive_signals::DOUBLE_SIGNAL_WINDOW;
+        *queue.cleared_draft.lock().unwrap() = Some((past, "old".to_string()));
+        assert_eq!(queue.forced_exit_report("new"), "not sent: new");
+    }
+
+    #[test]
     fn forced_exit_report_does_not_wait_for_previews() {
         let queue = InputQueue::new(true, None);
-        assert!(queue.forced_exit_report(&[""]).is_empty());
+        assert!(queue.forced_exit_report("").is_empty());
         queue.push("queued line");
         let guard = queue.previews.lock().unwrap();
         assert_eq!(
-            queue.forced_exit_report(&["", "draft"]),
+            queue.forced_exit_report("draft"),
             "not sent: draft\nnot run (quit): 1 queued (previews unavailable)"
         );
         drop(guard);
-        assert_eq!(queue.forced_exit_report(&[]), "not run (quit): queued line");
+        assert_eq!(queue.forced_exit_report(""), "not run (quit): queued line");
     }
 
     #[test]

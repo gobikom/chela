@@ -24,8 +24,9 @@ normally (delivery failures fail closed).
 
 In plain `chela --interactive`, Ctrl-C cancels the current turn or hints when idle. Press it
 twice within two seconds to exit with code 130. At the second Ctrl-C, Chela lists on stderr
-up to ten queued lines and the unsent draft (also one that the first Ctrl-C cleared), with
-credentials masked and long lines shortened; for an input over 4 KiB it tells only the size.
+up to ten queued lines and the unsent draft (also one that the first Ctrl-C cleared, if you
+entered no line after it), with credentials masked and long lines shortened; for an input
+over 4 KiB it tells at most the size.
 This is a best-effort snapshot: it can miss an unfinished paste, a draft when the signal
 came from outside the terminal, or a message already handed to the running turn, and the
 list can be cut short or missing when stderr is blocked.
