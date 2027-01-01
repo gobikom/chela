@@ -912,7 +912,8 @@ def render(recs, arms, allow_mixed=False, notes=()):
         ex_runs = [r for r in excluded if r.get("harness") == a and _excluded_cost(r) is not None]
         ex_costs = [_excluded_cost(r) for r in ex_runs]
         ex_star = "*" if any(_excluded_partial(r) for r in ex_runs) else ""
-        ex_cell = f"{sum(ex_costs):.4f}{ex_star}" if ex_costs else "-"
+        reserved = any("cost_reserve_charged_usd" in r for r in excluded if r.get("harness") == a)
+        ex_cell = f"{sum(ex_costs):.4f}{ex_star}" if ex_costs else "-*" if reserved else "-"
         if not runs:
             out.append(f"| {a} | 0/0 | {n_ex} | 0 |" + " - |" * (len(cols) - 5) + f" {ex_cell} |")
             continue

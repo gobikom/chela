@@ -162,10 +162,11 @@ other arms. It and `--run-reserve-usd` (default $0.60) must be finite and positi
 run starts only if the charged total plus the reserve fits. Measured chela cost
 includes helpers.
 Missing or incomplete usage, a timeout or a crash charges the larger of the reserve and the cost
-reported so far (`cost_reserve_charged_usd`) and stops the campaign. So do a chela error event
-(for example a cut-off stream), a chela compaction or any warning line on stderr, a stderr that was
-not read in full, a helper agent in either arm, and any Codex event or item that
-tokens alone do not price.
+reported so far (`cost_reserve_charged_usd`) and stops the campaign. So do a chela error or retry
+event (for example a cut-off stream), a stderr line of either arm that names a compaction, warning,
+error, retry, disconnect or timeout, a stderr that was not read in full, a helper agent in either
+arm, and any Codex event or item that tokens alone do not price. What a harness does not show there
+is not seen: set a budget limit at the provider too.
 `spent_usd` is then what was charged to the cap: the real bill may be lower or higher. Check the
 provider's usage page before you start the rest as a new campaign. Load skips and runs that
 fail before the sandbox or harness process starts cost nothing and stop nothing; once that process

@@ -120,6 +120,7 @@ def test_cost_schedule(campaign, monkeypatch, costs, cap, reserve, attempted, sp
 @pytest.mark.parametrize("cost,cell", [
     ({"cost_usd": .25, "usage_missing_calls": 1, "cost_reserve_charged_usd": .6}, "0.2500*"),
     ({"cost_usd": None, "subagent_cost_usd": .25, "cost_reserve_charged_usd": .6}, "0.2500*"),
+    ({"cost_usd": None, "cost_reserve_charged_usd": .6}, "-*"), ({"cost_usd": None}, "-"),
     ({"cost_usd": .25}, "0.2500")])
 def test_partial_cost_of_an_excluded_run_is_marked(cost, cell):
     late = rec_for_report(ARMS[0], 1, False, error="infra_error:auth", infra_signature="auth", **cost)
@@ -289,7 +290,10 @@ def test_helper_cost_counts_when_a_key_matches_an_event_name(campaign, monkeypat
     "echo '[compact] trigger=auto' >&2; ", "echo '[x] provider warning: cut' >&2; ",
     "echo 'WARNING: provider cached_tokens Some(2) > prompt_tokens 1; clamped' >&2; ",
     "head -c 40000000 /dev/zero >&2; ", "", "echo '[chela] a plain note' >&2; ",
-], ids=["helper-start", "helper-end", "compaction", "provider-warning", "usage-warning", "long-stderr", "clean", "note"])
+    "printf '%s\n' '" + json.dumps({"type": "turn_retry", "attempt": 1, "max": 2}) + "'; ",
+    "echo '[chela] retrying turn 1 (attempt 1/2) after transient fault' >&2; ",
+], ids=["helper-start", "helper-end", "compaction", "provider-warning", "usage-warning", "long-stderr", "clean",
+        "note", "retry-event", "retry-line"])
 def test_each_sign_of_unseen_chela_spend_stops_alone(campaign, monkeypatch, extra):
     drive, out = campaign
     shell = extra + "printf '%s\n' '" + json.dumps(CHELA_END) + "'"
@@ -304,6 +308,31 @@ def test_each_sign_of_unseen_chela_spend_stops_alone(campaign, monkeypatch, extr
         drive("--max-cost-usd", "5", arms=ARMS[0], reps=2)
     assert e.value.code == 5
     assert json.loads(out.read_text().splitlines()[-1])["stopped"] == "unknown_cost"
+
+
+@pytest.mark.parametrize("extra,stops", [
+    ("echo 'Reading prompt from stdin...' >&2; ", False),
+    ("echo 'WARN core: stream disconnected before completion: reset' >&2; ", True),
+    ("echo 'stream disconnected' >&2; ", True), ("echo 'request timed out' >&2; ", True),
+    ("head -c 40000000 /dev/zero >&2; ", True),
+    ("printf '%s\n' '{\"type\": \"turn.started\"}'; ", True),
+], ids=["note", "warn", "disconnect", "timeout", "long-stderr", "turn-without-an-end"])
+def test_each_sign_of_unseen_codex_spend_stops_alone(campaign, monkeypatch, extra, stops):
+    drive, out = campaign
+    usage = {"input_tokens": 100, "cached_input_tokens": 40, "output_tokens": 5}
+    events = [{"type": "turn.started"}, {"type": "turn.completed", "usage": usage}]
+    shell = "printf '%s\n' " + " ".join(f"'{json.dumps(ev)}'" for ev in events) + "; " + extra
+    monkeypatch.setitem(run.HARNESSES, ARMS[1], lambda *_: ["sh", "-c", shell])
+    monkeypatch.setattr(run, "sandbox_cmd", lambda argv, *_a, **_kw: argv)
+    monkeypatch.setattr(run, "run_one", REAL_RUN_ONE)
+    if stops:
+        with pytest.raises(SystemExit) as e:
+            drive("--max-cost-usd", "5", arms=ARMS[1], reps=2)
+        assert e.value.code == 5
+    else:
+        drive("--max-cost-usd", "5", arms=ARMS[1], reps=2)
+    trailer = json.loads(out.read_text().splitlines()[-1])
+    assert (trailer["attempted"], trailer.get("stopped")) == ((1, "unknown_cost") if stops else (2, None))
 
 
 @pytest.mark.parametrize("message", [
