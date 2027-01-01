@@ -115,6 +115,17 @@ def test_cost_schedule(campaign, monkeypatch, costs, cap, reserve, attempted, sp
     assert [r["cost_reserve_charged_usd"] for r in records if "cost_reserve_charged_usd" in r] == charges
 
 
+@pytest.mark.parametrize("extra,cell", [
+    ({"usage_missing_calls": 1, "cost_reserve_charged_usd": .6}, "0.2500*"), ({}, "0.2500")])
+def test_partial_cost_of_an_excluded_run_is_marked(extra, cell):
+    late = rec_for_report(ARMS[0], 1, False, cost_usd=.25, error="infra_error:auth",
+                          infra_signature="auth", **extra)
+    full = rec_for_report(ARMS[0], 2, True, cost_usd=.2)
+    text = report.render([late, full], [ARMS[0]], allow_mixed=True)
+    row = next(ln for ln in text.splitlines() if ln.startswith(f"| {ARMS[0]} | 1/1"))
+    assert row.endswith(f"| {cell} |"), row
+
+
 @pytest.mark.parametrize("inp,cached,output,dollars", [
     (100_000, 40_000, 5_000, .102),
     (272_000, 72_000, 10_000, .3036),
@@ -246,6 +257,28 @@ def test_helper_cost_counts_when_a_key_matches_an_event_name(campaign, monkeypat
     counts = record["stream_event_counts"]
     assert set(counts.values()) == {1} and len(counts) == 3, counts
     assert "subagent_start" not in counts, counts  # the written label is redacted
+
+
+@pytest.mark.parametrize("extra", [
+    "printf '%s\n' '" + json.dumps({"type": "subagent_start", "call_id": "a"}) + "'; ",
+    "printf '%s\n' '" + json.dumps({"type": "subagent_end", "call_id": "a", "cost_usd": .02}) + "'; ",
+    "echo '[compact] trigger=auto' >&2; ", "echo '[x] provider warning: cut' >&2; ",
+    "head -c 40000000 /dev/zero >&2; ", "", "echo '[chela] a plain note' >&2; ",
+], ids=["helper-start", "helper-end", "compaction", "provider-warning", "long-stderr", "clean", "note"])
+def test_each_sign_of_unseen_chela_spend_stops_alone(campaign, monkeypatch, extra):
+    drive, out = campaign
+    shell = extra + "printf '%s\n' '" + json.dumps(CHELA_END) + "'"
+    monkeypatch.setitem(run.HARNESSES, ARMS[0], lambda *_: ["sh", "-c", shell])
+    monkeypatch.setattr(run, "sandbox_cmd", lambda argv, *_a, **_kw: argv)
+    monkeypatch.setattr(run, "run_one", REAL_RUN_ONE)
+    if extra == "" or "plain note" in extra:
+        drive("--max-cost-usd", "5", arms=ARMS[0], reps=2)
+        assert json.loads(out.read_text().splitlines()[-1])["spent_usd"] == .18
+        return
+    with pytest.raises(SystemExit) as e:
+        drive("--max-cost-usd", "5", arms=ARMS[0], reps=2)
+    assert e.value.code == 5
+    assert json.loads(out.read_text().splitlines()[-1])["stopped"] == "unknown_cost"
 
 
 @pytest.mark.parametrize("message", [

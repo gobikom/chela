@@ -719,11 +719,14 @@ def _cost(r):
 
 
 def _excluded_partial(r):
-    """The excluded cost comes only from subagent_cost_usd and a subagent cost is missing: the
-    value is a lower bound, marked with the same `*` as the counted-cost column."""
+    """The excluded cost is a lower bound: the full cost is not known, or it comes only from
+    subagent_cost_usd and a subagent cost is missing. Marked with the same `*` as the
+    counted-cost column."""
+    if _cost(r) is not None:
+        return not _cost_complete(r)
     s = r.get("subagent_cost_usd")
     m = r.get("subagent_cost_missing")
-    return (_cost(r) is None and isinstance(s, (int, float)) and not isinstance(s, bool)
+    return (isinstance(s, (int, float)) and not isinstance(s, bool)
             and isinstance(m, (int, float)) and not isinstance(m, bool) and m > 0)
 
 

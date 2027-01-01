@@ -1621,6 +1621,10 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
             rec["stderr_incomplete"] = True  # a child still held the pipe at the join timeout
         if err_reader.error:
             rec["stderr_read_error"] = err_reader.error
+        # chela reports a compaction call only on stderr, and its stream may have been cut off.
+        if harness == "chela-openai" and (b"[compact]" in raw_err or b"provider warning" in raw_err
+                                          or err_truncated or err_incomplete or err_reader.error):
+            cost_doubt = True
         if event_counts:
             rec["stream_event_counts"] = event_counts
         if stream_parse_errors:
