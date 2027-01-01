@@ -65,8 +65,7 @@ printed line is at most 240 bytes. `show` prints each message up to 2 KiB unless
 `--full`. Printed ids, cwd,
 snippets and messages go through the display redactor (control and bidi characters,
 credential shapes, registered secrets). Continue with the printed
-`chela --continue <id> --result chela-continue-<id>.json` (any writable path; one-shot continuation; plain `chela --continue`
-resumes the latest session interactively).
+`chela --continue <id> --result chela-continue-<id>.json` (any writable path; this starts a new one-shot run that gets the task state (plan) and the goal of the earlier session, and its summary if one was stored when the context ran out, not its messages; plain `chela --continue <id>` restores the messages and resumes it interactively, and plain `chela --continue` resumes the latest session).
 
 The directory you invoke chela from is read once, at the start. If it cannot be read or
 resolved (deleted, not a directory, a parent without permission), `list`, `search` and `show` exit 1
@@ -132,7 +131,7 @@ chela sessions show <id> [--all-cwd] [--full | --json]
 `invalid search query` และไม่พิมพ์ SQL ตัวอย่างข้อความไม่เกิน 24 โทเคน `show`
 แสดงแต่ละข้อความไม่เกิน 2 KiB เว้นแต่ใส่ `--full` id, cwd, ตัวอย่าง และข้อความที่พิมพ์
 ผ่านตัวกรองแสดงผล (อักขระควบคุม, bidi, รูปแบบรหัสลับ และความลับที่ลงทะเบียนไว้)
-ทำต่อด้วย `chela --continue <id> --result chela-continue-<id>.json` ที่พิมพ์ไว้ (ใช้ path ที่เขียนได้ก็ได้) (`chela --continue` เฉยๆ จะต่อเซสชันล่าสุดแบบ interactive)
+ทำต่อด้วย `chela --continue <id> --result chela-continue-<id>.json` ที่พิมพ์ไว้ (ใช้ path ที่เขียนได้ก็ได้) (ตัวนี้เริ่ม run ใหม่แบบ one-shot ที่ได้ task state (plan) และ goal ของเซสชันก่อน พร้อมบทสรุปถ้ามีการบันทึกไว้ตอน context เต็ม แต่ไม่ได้ข้อความสนทนา; `chela --continue <id>` เฉยๆ จะคืนข้อความและต่อเซสชันนั้นแบบ interactive และ `chela --continue` เฉยๆ จะต่อเซสชันล่าสุด)
 ไดเรกทอรีที่เรียก chela ถูกอ่านครั้งเดียวตอนเริ่ม ถ้าอ่านหรือ resolve ไม่ได้ (ถูกลบ, ไม่ใช่ไดเรกทอรี,
 ไม่มีสิทธิ์ในไดเรกทอรีแม่) `list`, `search` และ `show` จบด้วยรหัส 1 พร้อม `cannot read the current directory: <kind>`
 หรือ `cannot resolve the current directory: <kind>` ก่อนตรวจผลใด ๆ (`--all-cwd` ไม่ใช้ค่านี้) ผลที่อ่าน

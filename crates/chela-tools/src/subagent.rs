@@ -192,6 +192,7 @@ pub enum InprocOutcome {
     Refused(String),
 }
 
+#[derive(Clone)]
 pub struct SubagentContext {
     pub chela_bin: PathBuf,
     pub parent_model: String,
@@ -245,6 +246,7 @@ impl SpawnReplay {
     }
 }
 
+#[derive(Clone)]
 pub struct SpawnAttendance {
     pub replay: SpawnReplay,
     pub attendance: Arc<dyn chela_policy::Attendance>,
@@ -1413,6 +1415,21 @@ fn write_capable(tools: &BTreeSet<String>, approval: &BTreeSet<String>) -> bool 
 }
 
 impl SubagentContext {
+    /// Tools this child holds but refuses, because the session does not simply allow them.
+    /// Without an attended parent the set is not handed down, so it says nothing.
+    fn approval_refusal_note(&self, tools: &BTreeSet<String>) -> Option<String> {
+        let asked: Vec<&str> = tools
+            .intersection(self.ceiling.approval_tools())
+            .map(String::as_str)
+            .collect();
+        (self.ceiling.attended() && !asked.is_empty()).then(|| {
+            format!(
+                "this sub-agent could not use {}: the session does not allow these tools without asking, and a sub-agent cannot ask",
+                asked.join(", ")
+            )
+        })
+    }
+
     fn decision(&self, id: &str, decision: Decision) -> Result<(), ToolError> {
         self.on_note.as_ref().map_or(Ok(()), |sink| {
             sink(SubagentNote::Decision {
@@ -2079,6 +2096,7 @@ impl SubagentContext {
             self.background.log(warning);
         }
         let (tools, dropped) = allowed_for(&def, grant.tools());
+        let approval_note = self.approval_refusal_note(&tools);
         let launch = grant.narrow_tools(&tools).render();
         // chela#43 P3-a2b-2 (I2-budget): the carve admitted at render is refunded when this
         // launch drops without a successful spawn; the errors below say so (B5).
@@ -2736,6 +2754,9 @@ impl SubagentContext {
                 "\n[warning: tools not available to this subagent and dropped: {}]",
                 dropped.join(", ")
             ));
+        }
+        if let Some(note) = &approval_note {
+            out.push_str(&format!("\n[warning: {note}]"));
         }
         if fell_back {
             // chela#878: the child's save warning dies with the Scratch dir — the parent names the fallback.
@@ -4011,6 +4032,65 @@ pub(crate) mod tests {
                 .any(|l| l.starts_with("[agents] WARNING: the ") && l.contains(want)),
             "{logged:?}"
         );
+    }
+
+    /// chela#705: when the policy asks for approval, the result names what the child
+    /// could not do and why; the policy decision itself is unchanged.
+    #[test]
+    fn approval_refusals_are_named_in_the_agent_result() {
+        let fork = r#"{"subagent_type":"fork","description":"d","prompt":"look"}"#;
+        let f = Fixture::new("approval-note-cmd", &writes("ok"));
+        let mut ctx = f.ctx();
+        ctx.ceiling = fixture_ceiling(&f.dir, |c| {
+            (c.attended, c.approval_tools) = (true, ["bash".to_string()].into());
+        });
+        let out = ctx.run_blocking("c", fork).expect("ok");
+        assert!(
+            out.contains("this sub-agent could not use bash: the session does not allow"),
+            "{out}"
+        );
+        assert!(out.ends_with("ok"), "the summary stays last: {out}");
+
+        let f = Fixture::new("approval-note-write", &writes("ok"));
+        let mut ctx = f.ctx();
+        ctx.ceiling = fixture_ceiling(&f.dir, |c| {
+            c.tools.insert("write_file".to_string());
+            (c.attended, c.approval_tools) = (true, ["write_file".to_string()].into());
+        });
+        let out = ctx
+            .run_blocking(
+                "w",
+                r#"{"subagent_type":"rev","description":"d","prompt":"look"}"#,
+            )
+            .expect("ok");
+        assert!(
+            out.contains("this sub-agent could not use write_file: the session does not allow"),
+            "{out}"
+        );
+
+        // Any tool the child refuses is named, an MCP tool too.
+        let f = Fixture::new("approval-note-mcp", &writes("ok"));
+        let mut ctx = f.ctx();
+        ctx.ceiling = fixture_ceiling(&f.dir, |c| {
+            c.tools.insert("mcp__srv__act".to_string());
+            (c.attended, c.approval_tools) = (true, ["mcp__srv__act".to_string()].into());
+        });
+        let out = ctx.run_blocking("m", fork).expect("ok");
+        assert!(out.contains("could not use mcp__srv__act: "), "{out}");
+
+        // Without an attended parent the child does not get the set.
+        let f = Fixture::new("approval-note-headless", &writes("ok"));
+        let mut ctx = f.ctx();
+        ctx.ceiling = fixture_ceiling(&f.dir, |c| {
+            c.approval_tools = ["bash".to_string()].into();
+        });
+        let out = ctx.run_blocking("h", fork).expect("ok");
+        assert!(!out.contains("could not use"), "{out}");
+
+        // Not asked: no such sentence.
+        let f = Fixture::new("approval-note-none", &writes("ok"));
+        let out = f.ctx().run_blocking("n", fork).expect("ok");
+        assert!(!out.contains("could not use"), "{out}");
     }
 
     /// P6-e2a T4: the agent-tool path (`run_blocking` -> `run_parsed_with` with
