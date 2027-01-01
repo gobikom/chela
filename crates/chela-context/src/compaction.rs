@@ -279,6 +279,10 @@ fn estimate_text_with(
         .sum()
 }
 
+fn within_target(text: usize, images: usize, target: CompactionTarget) -> bool {
+    text + images <= target.for_images(images)
+}
+
 fn shed_images(
     messages: &mut [ConversationMessage],
     target: CompactionTarget,
@@ -290,12 +294,12 @@ fn shed_images(
             return;
         }
         let text = estimate_text_tokens(messages, options.echo_reasoning);
-        let text = (text as f64 * target.ratio).ceil() as usize;
-        let available = target.raw.saturating_sub(text);
-        let fits = available
-            .checked_div(options.image.tokens)
-            .unwrap_or(usize::MAX);
-        if images.min(options.image.limit) <= fits {
+        let max = images.min(options.image.limit);
+        let fits = (0..=max)
+            .rev()
+            .find(|&count| within_target(text, count * options.image.tokens, target))
+            .unwrap_or(0);
+        if fits == max {
             return;
         }
         drop_oldest_images(messages, (images - fits).min(images - 1));
@@ -348,7 +352,7 @@ pub fn compact_to(
     }
     let over_budget = |messages: &[ConversationMessage]| {
         let (text, images) = options.parts(messages);
-        text + images > target.for_images(images)
+        !within_target(text, images, target)
     };
     let mut owned = messages.to_vec();
     shed_images(&mut owned, target, options);
@@ -1389,6 +1393,36 @@ mod tests {
             panic!("reasoning stays first: {:?}", message.blocks);
         };
         assert!(text.len() < 50_000 && text.contains(super::COMPACTION_TRUNCATION_NOTICE));
+    }
+
+    #[test]
+    fn shed_images_uses_the_same_image_limit_as_over_budget() {
+        let image = ToolImage::new(ImageMediaType::Png, "AAAA".into(), 3).unwrap();
+        let messages = vec![
+            user(&"x".repeat(668)),
+            ConversationMessage::assistant(vec![ContentBlock::Image(image.clone())]),
+            ConversationMessage::assistant(vec![ContentBlock::Image(image)]),
+        ];
+        let options = super::EstimateOptions {
+            echo_reasoning: false,
+            image: super::ImageEstimate {
+                tokens: 1,
+                limit: 2,
+            },
+        };
+        let target = super::CompactionTarget::new(189, 1.1);
+        let (text, images) = options.parts(&messages);
+        assert_eq!((text, images), (170, 2));
+        assert!(
+            super::within_target(text, images, target),
+            "fixture must already fit over_budget"
+        );
+        let out = super::compact_to(&messages, target, messages.len(), options);
+        assert_eq!(
+            options.parts(&out).1,
+            2,
+            "shed_images dropped an image although over_budget fitted"
+        );
     }
 
     /// chela#10: dense text cut to a budget that still counted the images stayed over budget

@@ -2513,11 +2513,12 @@ mod tests {
             .contains("PARTIAL"));
     }
 
-    // The rescue reduces by truncating content in place, which leaves the message COUNT
-    // unchanged — so a count-based coverage check called such a summary complete. That is
-    // the same over-claim the PARTIAL clause exists to stop, through a different door.
+    // Coverage is measured on the text the summariser would see, not on message count or
+    // tokens: the rescue truncates content in place, which leaves the message COUNT
+    // unchanged, and a count-based check called such a summary complete. That is the same
+    // over-claim the PARTIAL clause exists to stop, through a different door.
     #[test]
-    fn coverage_is_measured_in_tokens_so_truncation_counts_as_partial() {
+    fn coverage_is_measured_on_text_so_truncation_counts_as_partial() {
         let mut session = Session::new();
         session.push(ConversationMessage::user_text("x".repeat(400_000)));
         for _ in 0..4 {
@@ -2870,6 +2871,52 @@ mod tests {
             "{stderr}"
         );
         assert!(!stderr.contains("truncated content in place"), "{stderr}");
+    }
+
+    /// Text cut and an image dropped in the same rescue reports the text truncation.
+    #[test]
+    fn truncated_text_with_an_image_dropped_reports_truncation() {
+        const CHILD: &str = "COMPACT_TRUNCATED_IMAGE_STDERR_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let mut session = Session::new();
+            session.push(ConversationMessage::user_text("old prompt"));
+            session.push(ConversationMessage::user_text("x".repeat(20)));
+            session.push(ConversationMessage::user_text("x".repeat(20)));
+            session.push(shot_with_image(&"y".repeat(20_000)));
+            session.push(ConversationMessage::user_text("x".repeat(20)));
+            let mut client = ScriptedClient::text("summary");
+            let _ = super::compact_session(
+                &session,
+                CompactionConfig::default(),
+                super::calibrated_target(100, 1.0),
+                &mut client,
+                &CompactTrigger::Manual { instructions: None },
+                None,
+            )
+            .unwrap();
+            return;
+        }
+        let name = std::thread::current().name().unwrap().to_string();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "status {:?}\nstdout: {}\nstderr: {stderr}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            stderr.contains("[compact] truncated content in place to fit"),
+            "{stderr}"
+        );
+        assert!(
+            !stderr.contains("[compact] dropped images to fit"),
+            "{stderr}"
+        );
     }
 
     // ── chela#844 W3-2: manual /compact at the compaction seam (B1, B3, B4, B5) ──

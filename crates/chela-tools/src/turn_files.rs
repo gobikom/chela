@@ -223,9 +223,13 @@ pub(crate) fn note_read(path: &Path, witness: ContentWitness) {
 
 impl Session {
     fn note_read(&self, path: &Path, witness: ContentWitness) {
-        let Ok(_exclusion) = self.exclusion.read() else {
-            return;
-        };
+        // Same rule as `Recording::new`: keep even a poisoned guard, so a read stays
+        // excluded from replay. The history lock keeps its own rule: a poisoned history
+        // is skipped, as `Recording` skips it.
+        let _exclusion = self
+            .exclusion
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         if let (Ok(path), Ok(mut history)) =
             (path.strip_prefix(&self.ctx.root), self.history.lock())
         {
@@ -730,7 +734,7 @@ fn apply(
     snapshot: &mut Snapshot,
     after: &Stamp,
     redo: bool,
-) -> Result<usize, &'static str> {
+) -> Result<usize, String> {
     let before = snapshot.before.as_deref();
     let expected = if redo { before.map(Image::stamp) } else { None };
     let expected = if redo { expected.as_ref() } else { Some(after) };
@@ -1110,7 +1114,10 @@ mod tests {
             fs::hard_link(&path, ctx.root.join("new-link")).unwrap();
             Ok(())
         });
-        assert!(matches!(result, Err("path was replaced or is linked")));
+        assert_eq!(
+            result.err().as_deref(),
+            Some("path was replaced or is linked")
+        );
         assert_eq!(crate::user_read_gate::written(&path), Some(written));
     }
 
@@ -1191,6 +1198,30 @@ mod tests {
     #[test]
     fn quotes_paths_without_escaping_thai_marks() {
         assert_eq!(quote_path("บันทึก\"\\\n\u{1b}"), r#""บันทึก\"\\\n\u{1b}""#);
+    }
+
+    #[test]
+    fn note_read_survives_a_poisoned_exclusion_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::new(test_context(&dir));
+        let path = session.ctx.root.join("seen");
+        session.history.lock().unwrap().reread.insert(
+            Path::new("seen").to_path_buf(),
+            ContentWitness::NotFileScoped,
+        );
+        std::thread::scope(|scope| {
+            let poison = scope.spawn(|| {
+                let _guard = session.exclusion.write().unwrap();
+                panic!("expected: poisons the exclusion lock");
+            });
+            assert!(poison.join().is_err());
+        });
+        assert!(session.exclusion.is_poisoned());
+        session.note_read(&path, ContentWitness::Unavailable);
+        assert_eq!(
+            session.history.lock().unwrap().reread[Path::new("seen")],
+            ContentWitness::Unavailable
+        );
     }
 
     #[test]

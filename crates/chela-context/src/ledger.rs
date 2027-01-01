@@ -891,7 +891,7 @@ impl<'a> Ledger<'a> {
 
     /// Return an interrupted worker's attempt without keeping its lease or result.
     pub fn requeue_stopped(&mut self, l: &Lease) -> Result<(), LedgerError> {
-        let set = ", attempt=attempt-1, reason=NULL, result_json=NULL";
+        let set = ", attempt=MAX(attempt-1, 0), reason=NULL, result_json=NULL";
         let mut s = Step::holder(l, "'running'", TaskStatus::Queued, set);
         s.detail = Some("stopped by supervisor signal");
         self.step(s, &[])
@@ -5253,6 +5253,29 @@ mod tests {
         let l2 = take(&mut db, &clock).lease;
         lg(&mut db, &clock).block(&l2, "g").unwrap();
         assert_eq!(row(&db, l2.task_id).status, TaskStatus::Blocked);
+    }
+
+    #[test]
+    fn requeue_stopped_never_lowers_the_attempt_below_zero() {
+        let mut db = open("requeue-floor");
+        let clock = FakeClock::new(1_000);
+        let l = running(&mut db, &clock);
+        db.execute("UPDATE ledger_tasks SET attempt=0 WHERE id=?1", [l.task_id])
+            .unwrap();
+        let zero = Lease {
+            attempt: 0,
+            ..l.clone()
+        };
+        lg(&mut db, &clock).requeue_stopped(&zero).unwrap();
+        let attempt: i64 = db
+            .query_row(
+                "SELECT attempt FROM ledger_tasks WHERE id=?1",
+                [l.task_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(attempt, 0, "requeue lowered the attempt below zero");
+        assert_eq!(row(&db, l.task_id).status, TaskStatus::Queued);
     }
 
     #[test]

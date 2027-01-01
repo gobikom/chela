@@ -22,11 +22,13 @@
 //! that may not be inspected (not tested).
 //!
 //! Stated limit: where the member list is unreadable (no `/proc`, a denied list, a scan past its
-//! bound, or a unix other than Linux and macOS), a zombie-only group stays live. A sweep then waits its
-//! grace and its SIGKILL lands on the zombies. On Linux that is delivered and prints no failure
-//! line, but on macOS a denied member list makes the SIGKILL answer EPERM, so the sweep prints a
-//! false "may still be running" line for the zombies. The cost is the wait and that line, never a
-//! hidden survivor.
+//! bound, or a unix other than Linux and macOS), a zombie-only group stays live, because the
+//! unreadable list cannot show that only zombies remain. A sweep then waits its grace and its
+//! SIGKILL lands on the zombies. On Linux that is delivered and prints no failure line; on macOS
+//! a SIGKILL to a process group that holds only zombies itself answers EPERM, so the sweep
+//! prints a false "may still be running" line for the zombies. The unreadable member list only
+//! keeps the group counted as live; the EPERM comes from the zombie-only group. The cost is the
+//! wait and that line, never a hidden survivor.
 
 use std::io;
 
