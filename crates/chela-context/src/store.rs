@@ -988,16 +988,7 @@ impl SessionStore {
                     if thread_stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    let ok = Connection::open(&path)
-                        .and_then(|db| {
-                            db.pragma_update(None, "busy_timeout", 5000)?;
-                            db.execute(
-                                "UPDATE sessions SET heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?1 AND owner_token=?2",
-                                params![id, owner_token],
-                            )?;
-                            Ok(())
-                        });
-                    match ok {
+                    match beat(&path, &id, &owner_token) {
                         Ok(()) => {
                             if was_failing {
                                 let _ = writeln!(stderr(), "[chela] NOTE: session heartbeat recovered after {consecutive_failures} failures");
@@ -1023,6 +1014,21 @@ impl SessionStore {
             }
         }
     }
+}
+
+/// One heartbeat on its own connection. Opened without the create flag (chela#545): a database
+/// deleted under a running session is an error here, never a new empty file at its path.
+fn beat(path: &Path, id: &str, owner_token: &str) -> rusqlite::Result<()> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::default().difference(OpenFlags::SQLITE_OPEN_CREATE),
+    )?;
+    db.pragma_update(None, "busy_timeout", 5000)?;
+    db.execute(
+        "UPDATE sessions SET heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?1 AND owner_token=?2",
+        params![id, owner_token],
+    )?;
+    Ok(())
 }
 
 // ---- chela#412 Phase 2b: run-level budget tracking ----
@@ -3638,6 +3644,38 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    /// Refs #545: a heartbeat updates its own row, and fails on a deleted database without
+    /// putting a new empty file at the path.
+    #[test]
+    fn a_heartbeat_never_recreates_a_deleted_database() {
+        let path = temp_db("beat-no-create");
+        let store = SessionStore::open_or_create(&path, "m", "/tmp/chela-store-beat").unwrap();
+        let id = store.session_id().to_string();
+        drop(store); // ends the store's own heartbeat thread
+        let db = Connection::open(&path).unwrap();
+        db.execute(
+            "UPDATE sessions SET owner_token='tok', heartbeat_at='old' WHERE id=?1",
+            [&id],
+        )
+        .unwrap();
+        let beat_at = || -> String {
+            db.query_row(
+                "SELECT heartbeat_at FROM sessions WHERE id=?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        beat(&path, &id, "other").unwrap();
+        assert_eq!(beat_at(), "old", "another owner's row is left alone");
+        beat(&path, &id, "tok").unwrap();
+        assert_ne!(beat_at(), "old");
+        drop(db);
+        fs::remove_file(&path).unwrap();
+        assert!(beat(&path, &id, "tok").is_err());
+        assert!(!path.exists(), "the heartbeat must not create the file");
     }
 
     /// Refs #768: compaction puts a summary with a newer id in front of the messages it
