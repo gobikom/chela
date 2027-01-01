@@ -655,7 +655,7 @@ fn render_http_error(error: &reqwest::Error) -> String {
     }
 }
 
-fn body_cause(error: &reqwest::Error) -> Option<&'static str> {
+pub(crate) fn body_cause(error: &reqwest::Error) -> Option<&'static str> {
     use serde_json::error::Category;
     if error.is_timeout() {
         return Some(io_cause(std::io::ErrorKind::TimedOut));
