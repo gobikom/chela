@@ -90,7 +90,7 @@ fn mock_provider(bodies: Arc<Mutex<Vec<String>>>) -> String {
                 let Some(body) = read_request(&mut stream) else {
                     return;
                 };
-                let refused = body.contains("test-force-provider-auth-failure");
+                let refused = body.contains("test-force-provider-failure");
                 let refuse_image = body.contains("test-force-image-refusal")
                     && body.contains("\"type\":\"image\"");
                 bodies.lock().expect("bodies").push(body);
@@ -99,7 +99,7 @@ fn mock_provider(bodies: Arc<Mutex<Vec<String>>>) -> String {
                     return;
                 }
                 if refused {
-                    let _ = write!(stream, "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{{\"type\":\"error\",\"error\":{{\"type\":\"authentication_error\",\"message\":\"mock unauthorized\"}}}}");
+                    let _ = write!(stream, "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"message\":\"Your credit balance is too low to access the Anthropic API.\"}}}}");
                     return;
                 }
                 let _ = write!(
@@ -648,16 +648,18 @@ fn retry_reopens_and_checks_the_files_before_calling_the_provider() {
     let outside = tempfile::tempdir().unwrap();
     let path = outside.path().join("picked");
     std::fs::write(&path, b"first version").unwrap();
-    session.send(json!({"type": "prompt", "id": "pick", "text": "test-force-provider-auth-failure", "files": [
-        prompt_file(&path, "picked", b"first version"),
-    ]}));
+    session.send(
+        json!({"type": "prompt", "id": "pick", "text": "test-force-provider-failure", "files": [
+            prompt_file(&path, "picked", b"first version"),
+        ]}),
+    );
     session.wait_for("provider failure", |e| {
         e["type"] == "error" && e["code"] == "turn_error"
     });
     let requests = session.bodies().len();
     assert!(requests > 0);
     std::fs::write(&path, b"new version").unwrap();
-    session.send(json!({"type": "command", "id": "retry", "name": "retry"}));
+    session.send(json!({"type": "command", "id": "retry", "name": "retry", "args": ""}));
     let error = session.wait_for("file refusal on resend", |e| {
         e["code"] == "prompt_file_refused"
     });
