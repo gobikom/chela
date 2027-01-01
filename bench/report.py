@@ -546,6 +546,7 @@ def load(paths, notes=None):
     recs = []
     for p in paths:
         trailers, last_is_trailer, seg = [], False, dict.fromkeys(TRAILER_COUNTS[1:], 0)
+        paid_segment = False
         for n, line in enumerate(Path(p).read_text().splitlines(), 1):
             if not line.strip():
                 continue
@@ -561,16 +562,20 @@ def load(paths, notes=None):
             last_is_trailer = "campaign_end" in rec
             if last_is_trailer:
                 why = _bad_trailer(rec) or _unreconciled(rec, seg)
+                if not why and paid_segment and "spent_usd" not in rec:
+                    why = "campaign_end trailer needs spent_usd for a segment with a paid arm"
                 if why:
                     sys.exit(f"report: {p}:{n}: {why}")
                 trailers.append(rec)
                 seg = dict.fromkeys(seg, 0)
+                paid_segment = False
                 continue
             why = _invalid(rec)
             if why:
                 sys.exit(f"report: {p}:{n}: {why}")
             rec["task_id"] = str(rec["task_id"])  # 1 and "1" are one task everywhere below
             recs.append(rec)
+            paid_segment |= rec["harness"] in OPENAI_ARMS
             seg["attempted"] += 1
             seg[_driver_category(rec)] += 1
         if notes is None:
@@ -735,8 +740,8 @@ PARTIAL_COST = ("subagent_cost_missing", "metrics_partial", "usage_missing_calls
 
 
 def _cost_complete(r):
-    return (_cost(r) is not None and not any(r.get(k) for k in PARTIAL_COST)
-            and r.get("stream_data_complete") is not False)
+    return (_cost(r) is not None and "cost_reserve_charged_usd" not in r
+            and not any(r.get(k) for k in PARTIAL_COST) and r.get("stream_data_complete") is not False)
 
 
 def _p95(xs):
@@ -906,14 +911,15 @@ def render(recs, arms, allow_mixed=False, notes=()):
         costs = [c for c in (_cost(r) for r in runs) if c is not None]
         full = [r for r in runs if _cost_complete(r)]
         star = "*" if len(full) < len(runs) else ""
-        cost_cell = f"{sum(costs):.4f}{star}" if costs else "-"
+        reserve_star = "*" if any("cost_reserve_charged_usd" in r for r in runs) else ""
+        cost_cell = f"{sum(costs):.4f}{star}" if costs else f"-{reserve_star}"
         if not costs and all(_unpriced_expected(r) for r in runs):
-            cost_cell = "unpriced"
+            cost_cell = f"unpriced{reserve_star}"
         per_pass = (f"{sum(_cost(r) for r in full) / _passed(full):.4f}{star}"
                     if costs and _passed(full) else "-")
         estimates = [r["cost_estimated_usd"] for r in runs if r.get("cost_estimated_usd") is not None]
         if a == "codex-openai" and estimates:
-            cost_cell = f"{sum(estimates):.4f} (estimate; {len(estimates)}/{len(runs)} runs)"
+            cost_cell = f"{sum(estimates):.4f}{reserve_star} (estimate; {len(estimates)}/{len(runs)} runs)"
         n_weak = sum(1 for r in runs if flags(r))
         missing = sum(1 for r in runs if r.get("metrics_missing") and not _unpriced_expected(r))
         part = f" ({len(walls)} of {len(runs)} runs)" if len(walls) < len(runs) else ""

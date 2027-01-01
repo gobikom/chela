@@ -309,6 +309,10 @@ VERIFY_ALLOWLIST = {"cargo", "npm", "pnpm", "npx", "pytest", "python3", "vitest"
 
 SAFE_ENV = {"PATH", "LANG", "LC_ALL", "TERM", "TZ", "USER", "SHELL"}
 
+def host_helper_env():
+    return {k: v for k, v in os.environ.items() if k not in (OPENAI_KEY, CODEX_KEY)}
+
+
 def harness_env():
     """Allowlist env for the agent CLI. Keeps real HOME (CLIs read their own auth
     from ~/.claude etc.) but drops ALL other vars incl. tokens, SSH_AUTH_SOCK,
@@ -909,20 +913,20 @@ def extract_metrics(kind, events, secrets=None):
 CODEX_USAGE_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens")
 
 
-def codex_usage(turns):
-    """Sum of the `usage` of codex `turn.completed` events, or None unless there is at least one
-    turn and every turn carries all three counts as ints (a partial sum would be an undercount).
-    Information only for OAuth; the API-key arm uses it for a separate cost estimate."""
-    if not turns:
-        return None
+def codex_usage(turns, *, partial=False):
+    """Sum usage from completed turns. Only the API-key arm keeps partial totals for charging."""
     total = dict.fromkeys(CODEX_USAGE_KEYS, 0)
+    metered = 0
     for u in turns:
         if (not isinstance(u, dict) or any(_int(u.get(k)) is None for k in CODEX_USAGE_KEYS)
                 or u["cached_input_tokens"] > u["input_tokens"]):
+            if partial:
+                continue
             return None
+        metered += 1
         for k in CODEX_USAGE_KEYS:
             total[k] += u[k]
-    return {**total, "turns": len(turns)}
+    return {**total, "turns": metered} if metered else None
 
 
 # USD per million tokens, standard tier, and long-prompt rates: chela-context/src/usage.rs
@@ -1417,16 +1421,17 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
                     raise ValueError(f"fixture symlink escapes workdir: {pth}")
             gitdir = workdir / ".git"
             if gitdir.exists():
+                git_env = host_helper_env()
                 names = subprocess.run(["git", "-C", str(workdir), "remote"],
-                                       capture_output=True, text=True).stdout.split()
+                                       capture_output=True, text=True, env=git_env).stdout.split()
                 for n in names:
                     subprocess.run(["git", "-C", str(workdir), "remote", "remove", n],
-                                   capture_output=True)
+                                   capture_output=True, env=git_env)
                 shutil.rmtree(gitdir / "hooks", ignore_errors=True)
                 subprocess.run(["git", "-C", str(workdir), "config", "--unset-all",
-                                "credential.helper"], capture_output=True)
+                                "credential.helper"], capture_output=True, env=git_env)
                 subprocess.run(["git", "-C", str(workdir), "config", "core.hooksPath",
-                                "/dev/null"], capture_output=True)
+                                "/dev/null"], capture_output=True, env=git_env)
         pre_hashes = tree_hashes(workdir)
         rec["fixture_sha256"], why = fixture_digest(workdir)
         if rec["fixture_sha256"] is not None:
@@ -1599,11 +1604,11 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
             rec["stream_info_kinds"] = info_kinds
         if stream_kind in ("json", "jsonl") and not parsed_events:  # B34: stderr noise cannot hide a dead run
             rec["stream_no_events"] = True  # a declared JSON stream that yielded no event
-        usage = codex_usage(codex_turns)
+        usage = codex_usage(codex_turns, partial=harness == "codex-openai")
         if usage:
             rec["codex_usage"] = usage
-        elif codex_turns:
-            rec["codex_usage_unparsed"] = True  # turn.completed seen, usage not provable (B31, #1099)
+        if codex_turns and (usage is None or usage["turns"] < len(codex_turns)):
+            rec["codex_usage_unparsed"] = True  # at least one completed turn lacked usable counts
         if len(heartbeat_ts) >= 2:
             heartbeat_ts.sort()
             max_gap = max(heartbeat_ts[i+1] - heartbeat_ts[i] for i in range(len(heartbeat_ts)-1))
@@ -1616,7 +1621,8 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
             estimate = codex_cost_estimate(usage)
             if (estimate is None or rec.get("stream_data_complete") is False or stream_parse_errors
                     or rec.get("stream_drain_error") or rec["harness_exit_code"] != 0
-                    or event_counts.get("turn.failed")
+                    or event_counts.get("turn.failed") or rec.get("codex_usage_unparsed")
+                    or any(ev.get("type") == "error" for ev in metric_events)
                     or event_counts.get("turn.started", 0) > usage["turns"]):
                 rec["metrics_missing"] = True
             else:
@@ -2230,8 +2236,13 @@ def main():
             trailer = {"campaign_end": True, "planned": len(plan), **counts,
                        "complete": counts["attempted"] == len(plan)}
             if budget is not None:
-                if at and getattr(exc, "bench_partial_rec", {}).get("harness_started") is True:
-                    spent += reserve  # run_one raised before the run could be charged
+                partial = getattr(exc, "bench_partial_rec", {})
+                if at and partial.get("harness_started") is True:
+                    charge = reserve
+                    if isinstance(exc, KeyboardInterrupt):
+                        cost, _ = run_cost(partial)
+                        charge = max(reserve, Decimal(str(cost or 0)))
+                    spent += charge  # run_one raised before the run could be charged
                 trailer["spent_usd"] = float(spent)
                 if stopped:
                     trailer["stopped"] = stopped

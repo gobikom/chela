@@ -46,7 +46,8 @@ with an empty, writable `CODEX_HOME` in the sandbox's tmpfs. No login file or op
 is mounted. Codex 0.180.0's local-exec auth diagnostic names `CODEX_API_KEY`; only its child
 receives the renamed copy of the same `OPENAI_API_KEY`. The driver redacts both names' values.
 Another process running as your user on the host can read the key from the harness's environment.
-Run these arms only on a machine or VM you use alone.
+Run these arms only on a machine or VM you use alone. A system-wide Codex config under
+`/etc/codex` is visible in the sandbox, so use a machine without one.
 Run this pair separately from the OAuth and fair arms. The reporter selects the API-key pair
 for an API-key-only file, labels the delta a harness gap and marks Codex cost as an estimate.
 
@@ -173,6 +174,7 @@ The OAuth Codex arm stays unpriced.
 **Not a hard billing limit.** The cap is checked between runs; a single run can go past it.
 The task timeout bounds wall time, and chela also has a turn cap. Codex has no turn cap.
 An unknown-cost reserve is an accounting fallback, not a bound on the actual bill.
+Reported cost cannot show calls the harness never reported, so the provider's own budget limit is the last guard.
 
 The driver stops before the first run, with a non-zero exit, in these cases:
 - the task set is empty;

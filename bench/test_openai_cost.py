@@ -1,8 +1,10 @@
 """Offline API-key pair and cost-cap regressions. No real CLI or network."""
 import json
+import os
 import signal
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -151,10 +153,10 @@ def test_new_argv_and_writable_codex_home_without_login(ctx, tmp_path, monkeypat
 @pytest.mark.parametrize("arm,child_var", [(ARMS[0], "OPENAI_API_KEY"), (ARMS[1], "CODEX_API_KEY")])
 def test_key_redacted_through_real_driver_and_fake_child(campaign, monkeypatch, capsys, arm, child_var):
     drive, out = campaign
-    event = (CHELA_END if arm == ARMS[0] else
-             {"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 40,
-                                                    "output_tokens": 5}})
-    shell = (f'printf "%s\\n" \'{json.dumps(event)}\'; '
+    events = ([CHELA_END] if arm == ARMS[0] else
+              [{"type": "turn.started"}, {"type": "turn.completed", "usage": {
+                  "input_tokens": 100, "cached_input_tokens": 40, "output_tokens": 5}}])
+    shell = ("printf '%s\\n' " + " ".join(f"'{json.dumps(ev)}'" for ev in events) + "; "
              f'printf "warning: %s\\n" "${child_var}" >&2')
     monkeypatch.setitem(run.HARNESSES, arm, lambda *_: ["sh", "-c", shell])
     monkeypatch.setattr(run, "sandbox_cmd", lambda argv, *_a, **_kw: argv)
@@ -321,6 +323,105 @@ def test_last_run_cost_warning(campaign, monkeypatch, capsys, costs, cap, spent,
     assert len(warnings) == bool(warning), warnings
     if warning:
         assert warning in warnings[0]
+
+
+def test_host_helpers_do_not_receive_paid_keys(tmp_path, monkeypatch, ctx):
+    fixture = tmp_path / "fixture"
+    (fixture / ".git").mkdir(parents=True)
+    monkeypatch.setenv("OPENAI_API_KEY", FAKE_KEY)
+    monkeypatch.setenv("CODEX_API_KEY", HOST_ALIAS)
+    monkeypatch.setenv("BENCH_HELPER_CANARY", "keep this")
+    git_envs, probe_envs = [], []
+
+    def record_env(argv, *, env=None, **_):
+        if argv[0] == "git":
+            git_envs.append(dict(os.environ if env is None else env))
+            return SimpleNamespace(stdout="origin\n")
+        probe_envs.append(env)
+        return SimpleNamespace(stdout="fake version\n", returncode=0)
+
+    def stop(*_):
+        raise RuntimeError("stop before spawning")
+
+    monkeypatch.setattr(run.subprocess, "run", record_env)
+    monkeypatch.setattr(run, "build_run_cmd", stop)
+    task = {"id": "t1", "prompt": "P", "fixture": "fixture"}
+    run.harness_identity(ctx["chela_bin"])
+    with pytest.raises(RuntimeError, match="stop before spawning"):
+        REAL_RUN_ONE(task, "dummy", tmp_path, ctx)
+    keys = {"OPENAI_API_KEY", "CODEX_API_KEY"}
+    expected = {k: v for k, v in os.environ.items() if k not in keys}
+    assert len(git_envs) == 4
+    leaked = [sorted(keys & env.keys()) for env in git_envs]
+    assert not any(leaked), leaked
+    assert git_envs == [expected] * 4
+    assert probe_envs == [run.harness_env()]
+    assert not keys & probe_envs[0].keys()
+
+
+@pytest.mark.parametrize("extra", [
+    [{"type": "turn.started"}, {"type": "turn.completed"}],
+    [{"type": "error", "message": "reconnecting"}],
+], ids=["missing-usage", "error-event"])
+def test_codex_incomplete_stream_charges_reported_usage(campaign, monkeypatch, extra):
+    drive, out = campaign
+    usage = {"input_tokens": 1_000_000, "cached_input_tokens": 0, "output_tokens": 300_000}
+    events = [{"type": "turn.started"}, {"type": "turn.completed", "usage": usage}, *extra]
+    shell = "printf '%s\\n' " + " ".join(f"'{json.dumps(ev)}'" for ev in events)
+    monkeypatch.setitem(run.HARNESSES, ARMS[1], lambda *_: ["sh", "-c", shell])
+    monkeypatch.setattr(run, "sandbox_cmd", lambda argv, *_a, **_kw: argv)
+    monkeypatch.setattr(run, "run_one", REAL_RUN_ONE)
+    drive("--max-cost-usd", "5", arms=ARMS[1])
+    record, trailer = map(json.loads, out.read_text().splitlines())
+    assert (record.get("cost_reserve_charged_usd"), trailer["spent_usd"]) == (4.75, 4.75), (
+        record.get("cost_reserve_charged_usd"), trailer["spent_usd"])
+    assert record["metrics_missing"] is True and "cost_estimated_usd" not in record
+    assert record["codex_usage"] == {**usage, "turns": 1}
+
+
+def test_interrupted_run_charges_reported_cost(campaign, monkeypatch):
+    drive, out = campaign
+
+    def interrupted(_task, arm, _root, _context):
+        exc = KeyboardInterrupt()
+        exc.bench_partial_rec = {"harness": arm, "harness_started": True, "cost_usd": .8}
+        raise exc
+
+    monkeypatch.setattr(run, "run_one", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        drive("--max-cost-usd", "1", arms=ARMS[0])
+    trailer = json.loads(out.read_text())
+    assert (trailer["spent_usd"], trailer["attempted"], trailer["error"]) == (.8, 0, "KeyboardInterrupt")
+
+
+def test_report_marks_reserve_charged_cost_incomplete():
+    chela = rec_for_report(ARMS[0], 1, True, cost_usd=.2, cost_reserve_charged_usd=.6)
+    full = rec_for_report(ARMS[0], 2, True)
+    codex = rec_for_report(ARMS[1], 1, True, cost_usd=None, cost_estimated_usd=.05,
+                           cost_reserve_charged_usd=.6, metrics_unavailable=True,
+                           turn_cap=None, turn_cap_unsupported=True)
+    text = report.render([chela, full, codex], ARMS, allow_mixed=True)
+    assert "| 0.3000* | 0.1000* |" in text
+    assert "| 0.0500* (estimate; 1/1 runs) | - |" in text
+    del codex["cost_estimated_usd"]
+    text = report.render([codex], [ARMS[1]], allow_mixed=True)
+    assert "| -* | - |" in text
+
+
+def test_paid_segment_requires_spend_in_its_own_trailer(tmp_path):
+    p = tmp_path / "runs.jsonl"
+    trailer = dict(campaign_end=True, complete=True, planned=1, attempted=1, counted=1, skipped=0, errored=0)
+    older = rec_for_report("chela-codex", 1, True)
+    paid = rec_for_report(ARMS[0], 1, True)
+
+    def write(*rows):
+        p.write_text("\n".join(map(json.dumps, rows)))
+
+    write(paid, dict(trailer, spent_usd=.1), older, trailer)
+    assert report.load([p]) == [paid, older]
+    write(paid, dict(trailer, spent_usd=.1), older, trailer, paid, trailer)
+    with pytest.raises(SystemExit, match=r":6: .*spent_usd"):
+        report.load([p])
 
 
 def test_host_key_redacted_from_invalid_harness_list(campaign):
