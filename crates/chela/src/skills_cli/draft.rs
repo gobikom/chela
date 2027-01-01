@@ -16,6 +16,14 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
+/// Heads of prompts that a program delivers as user text: wake-ups, agent pings, replies, mail.
+const DELIVERED_HEADS: [&str; 4] = [
+    WAKE_PROMPT_HEAD,
+    "[Ping from ",
+    "[Reply from ",
+    "[chela mail #",
+];
+
 const NO_TASK: Failure = (1, "no_task");
 const IO: Failure = (3, "io_error");
 const SECRETS_UNAVAILABLE: Failure = (3, "secrets_unavailable");
@@ -88,7 +96,8 @@ fn last_task(name: &str, cwd: &CanonicalCwd, redactor: &SecretRedactor) -> Resul
                     prompt = chat_entry(&message)
                         .map(|(_, text, _)| text)
                         .filter(|text| {
-                            !text.trim().is_empty() && !text.starts_with(WAKE_PROMPT_HEAD)
+                            let text = text.trim_start();
+                            !text.is_empty() && !DELIVERED_HEADS.iter().any(|h| text.starts_with(h))
                         });
                 }
                 MessageRole::Assistant => {

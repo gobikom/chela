@@ -50,7 +50,8 @@ Create does not change the global switch for a starter. `--json` prints exactly 
 ### Draft from the last task
 
 `chela skills create NAME --from-last-task [--json]` uses the newest stored session of this exact
-folder that has a prompt typed by a person. If there is none, it exits 1 with `no_task` and writes
+folder that has a prompt typed by a person. Messages delivered by other agents (pings, replies, mail)
+and wake-ups do not count. If there is none, it exits 1 with `no_task` and writes
 nothing. The draft includes only that session's first typed prompt and the tool names and counts.
 “First” means earliest still stored; after compaction this can be a later prompt. Headless runs and
 helper runs in this folder count too if they saved a session, so read the draft before using it.

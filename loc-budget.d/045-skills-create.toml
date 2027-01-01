@@ -8,7 +8,9 @@
 # chela-kernel 24303 -> 24315).
 # a dotenv value that can be read in two ways, and a dangling link above the config, are refused
 # (chela 33567 -> 33568, chela-kernel 24315 -> 24332).
+# Messages delivered by other agents are not typed prompts, and a lone quote in the YAML config does
+# not panic (chela 33568 -> 33576, chela-kernel 24332 -> 24333).
 [budgets]
-chela = 270
+chela = 278
 chela-context = 10
-chela-kernel = 45
+chela-kernel = 46

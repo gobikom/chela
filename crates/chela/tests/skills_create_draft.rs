@@ -215,6 +215,17 @@ fn draft_skips_wake_prompts() {
 }
 
 #[test]
+fn draft_skips_messages_from_other_agents() {
+    for head in [
+        "[Ping from peer | tmux:peer | reply:/made-up/mail]",
+        " [Reply from peer | re: a question]",
+        "[chela mail #1 from peer nonce=0]\n",
+    ] {
+        assert_draft_skips_non_typed_prompt(Msg::user_text(format!("{head} not typed here")));
+    }
+}
+
+#[test]
 fn draft_refuses_an_incomplete_secret_list_without_writing() {
     for second in [
         None,

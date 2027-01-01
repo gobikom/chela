@@ -490,12 +490,13 @@ fn json_value(s: &str) -> String {
         return s.to_string();
     }
     // String — strip quotes if present
-    let unquoted =
-        if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
-            &s[1..s.len() - 1]
-        } else {
-            s
-        };
+    let unquoted = if s.len() > 1
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    };
     format!(
         "\"{}\"",
         unquoted.replace('\\', "\\\\").replace('"', "\\\"")
@@ -957,6 +958,8 @@ mod tests {
         for quote in ["'", "\""] {
             let (key, value) = parse_dotenv_line(&format!("KEY={quote}")).unwrap();
             assert_eq!((&*key, &*value), ("KEY", quote));
+            let path: String = serde_json::from_str(&json_value(quote)).unwrap();
+            assert_eq!(path, quote);
         }
     }
 
