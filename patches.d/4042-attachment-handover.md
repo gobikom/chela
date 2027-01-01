@@ -1,1 +1,0 @@
-| 2027-01-01 | crates/chela-kernel/src/conversation.rs | Roll back attachment turns cancelled before handing the first request to the client | Refs #545: keep unsent attachments out of history and carry queued notes to the next prompt |

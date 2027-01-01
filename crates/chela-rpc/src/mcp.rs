@@ -635,8 +635,8 @@ pub struct McpServerConfig {
 pub enum McpDiagnostics {
     #[default]
     Normal,
-    /// Discard child stderr and suppress client diagnostics. Returned errors
-    /// are not redacted; callers must not display them in a secret-free UI.
+    /// Discard child stderr and suppress client diagnostics. Returned errors hide only the
+    /// configured HTTP endpoint; callers must not display them in a secret-free UI.
     Silent,
 }
 
@@ -1004,8 +1004,9 @@ impl McpClient {
             input_schema: Option<Value>,
         }
 
-        let parsed: ToolsResult = serde_json::from_value(result)
-            .map_err(|e| McpError::Protocol(format!("tools/list parse error: {e}")))?;
+        let parsed: ToolsResult = serde_json::from_value(result).map_err(|e| {
+            self.mask_error(McpError::Protocol(format!("tools/list parse error: {e}")))
+        })?;
 
         Ok(parsed
             .tools
@@ -1056,10 +1057,14 @@ impl McpClient {
         let result = resp
             .result
             .ok_or_else(|| McpError::ToolCall("no result returned".into()))?;
-        let parsed = parse_tool_result(result);
+        parse_tool_result(result).map_err(|e| self.mask_error(e))
+    }
+
+    /// An error with text from the server, without the configured endpoint of an HTTP server.
+    fn mask_error(&self, error: McpError) -> McpError {
         match &self.transport {
-            Transport::Http(io) => parsed.map_err(|e| e.mask_endpoint(&io.url)),
-            Transport::Stdio(_) => parsed,
+            Transport::Http(io) => error.mask_endpoint(&io.url),
+            Transport::Stdio(_) => error,
         }
     }
 
@@ -1161,10 +1166,7 @@ impl McpClient {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => {
                 self.broken = true;
-                Err(match &self.transport {
-                    Transport::Http(io) => e.mask_endpoint(&io.url),
-                    Transport::Stdio(_) => e,
-                })
+                Err(self.mask_error(e))
             }
             Err(_) => {
                 self.broken = true;
@@ -1377,7 +1379,9 @@ pub fn mcp_http_origin(raw: &str) -> Option<String> {
         .then(|| url.origin().ascii_serialization())
 }
 
-/// Replace only the configured and URL-serialized endpoint spellings in diagnostics.
+/// Hide the path and query of the configured endpoint in text from its server: whole
+/// addresses first, then the bare path. Only the spelling in the config and the one
+/// `reqwest::Url` writes are known. The stand-in is short, so the text cannot grow much.
 fn mask_mcp_http_url(configured: &str, text: &str) -> String {
     let (Ok(url), Some(origin)) = (reqwest::Url::parse(configured), mcp_http_origin(configured))
     else {
@@ -1387,29 +1391,21 @@ fn mask_mcp_http_url(configured: &str, text: &str) -> String {
             text.replace(configured, "<invalid MCP URL>")
         };
     };
-    let raw = configured.split('#').next().unwrap_or(configured);
-    let raw_tail = raw.split_once("://").and_then(|(_, rest)| {
-        let start = rest.find(['/', '?'])?;
-        rest[start..].starts_with('/').then_some(&rest[start..])
-    });
-    let serialized = url.as_str().split('#').next().unwrap_or(url.as_str());
-    let tail_len = url.path().len() + url.query().map_or(0, |q| q.len() + 1);
-    let tail = &serialized[serialized.len() - tail_len..];
-    let mut hits = [configured, raw, url.as_str(), serialized]
-        .into_iter()
-        .chain(raw_tail.into_iter().chain([tail]).filter(|s| s.len() > 1))
-        .flat_map(|s| text.match_indices(s))
-        .collect::<Vec<_>>();
-    hits.sort_unstable_by_key(|&(start, s)| (start, std::cmp::Reverse(s.len())));
-    let (mut out, mut cursor) = (String::new(), 0);
-    for (start, value) in hits {
-        if start >= cursor {
-            out.push_str(&text[cursor..start]);
-            out.push_str(&origin);
-            cursor = start + value.len();
+    if configured.trim_end_matches('/') == origin {
+        return text.to_owned(); // nothing to hide
+    }
+    let whole = [configured, url.as_str()].map(|u| (u, u.split('#').next().unwrap_or(u)));
+    let mut out = text.to_owned();
+    for spelling in whole.iter().flat_map(|(full, bare)| [full, bare]) {
+        out = out.replace(*spelling, &format!("{origin}/..."));
+    }
+    for (_, bare) in whole {
+        let rest = bare.split_once("://").map_or("", |(_, rest)| rest);
+        let path = rest.find(['/', '?']).map_or("", |at| &rest[at..]);
+        if path.len() > 1 {
+            out = out.replace(path, "/...");
         }
     }
-    out.push_str(&text[cursor..]);
     out
 }
 
@@ -1460,6 +1456,10 @@ async fn read_sse_response(
     tokio::pin!(stream);
     let mut buf: Vec<u8> = Vec::new();
     let mut data = String::new();
+    let shown = |text: &str| match diagnostics.enabled() {
+        true => mask_mcp_http_url(url, text),
+        false => String::new(),
+    };
     loop {
         let chunk = stream.next().await.transpose().map_err(|e| {
             McpError::Protocol(format!(
@@ -1500,7 +1500,7 @@ async fn read_sse_response(
                                 Ok(resp) if resp.is_notification() => {
                                     diagnostics.log(format_args!(
                                         "[mcp:{server_name}:notification] {}",
-                                        mask_mcp_http_url(url, &data)
+                                        shown(&data)
                                     ));
                                 }
                                 Ok(resp) => {
@@ -1512,7 +1512,7 @@ async fn read_sse_response(
                                 Err(e) => {
                                     diagnostics.log(format_args!(
                                         "[mcp:{server_name}:parse-error] {}",
-                                        mask_mcp_http_url(url, &format!("{e}: {data}"))
+                                        shown(&format!("{e}: {data}"))
                                     ));
                                 }
                             }
@@ -2342,7 +2342,7 @@ for line in sys.stdin:
         let Err(error) = failure else {
             panic!("initialize should fail")
         };
-        let expected = [origin.as_str(); 4].join(" ");
+        let expected = format!("{origin}/... {origin}/... /... /...");
         assert_eq!(
             error.to_string(),
             format!("mcp protocol: initialize failed: JSON-RPC error -1: {expected}")
@@ -2353,6 +2353,58 @@ for line in sys.stdin:
             assert!(line.contains(&expected));
             assert!(!line.contains("made-up"));
         }
+    }
+
+    #[test]
+    fn masking_an_endpoint_keeps_other_text_and_does_not_grow_it() {
+        let mask = mask_mcp_http_url;
+        for root in ["http://mock.invalid", "http://mock.invalid/"] {
+            let text = "see http://mock.invalid/docs and /docs";
+            assert_eq!(mask(root, text), text, "nothing to hide");
+        }
+        let host = "h".repeat(60);
+        let url = format!("http://{host}.invalid/a");
+        assert!(mask(&url, &"/a".repeat(1_000)).len() <= 4_000);
+        assert_eq!(
+            mask(&url, &format!("{url} /b")),
+            format!("http://{host}.invalid/... /b")
+        );
+        // A path that is also part of the address does not hide the address from the search.
+        let url = "http://made-up@mock.invalid/http:";
+        assert!(!mask(url, &format!("/{url}")).contains("made-up"));
+        let url = "http://mock.invalid/made-up?x=1#part";
+        for text in [url, "http://mock.invalid/made-up?x=1", "/made-up?x=1"] {
+            assert!(!mask(url, text).contains("made-up"), "{text}");
+        }
+        let url = "http://mock.invalid?x=made-up";
+        for text in [url, "http://mock.invalid/?x=made-up", "?x=made-up"] {
+            assert!(!mask(url, text).contains("made-up"), "{text}");
+        }
+        assert_eq!(mask("made-up", "made-up é"), "<invalid MCP URL> é");
+    }
+
+    #[tokio::test]
+    async fn a_tool_list_that_cannot_be_read_does_not_repeat_the_endpoint() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = secret_http_url(listener.local_addr().unwrap());
+        let echoed = url.clone();
+        let server = tokio::spawn(async move {
+            let init = json!({"jsonrpc": "2.0", "id": 1, "result": {}}).to_string();
+            let list = json!({"jsonrpc": "2.0", "id": 2, "result": {"tools": echoed}}).to_string();
+            for body in [init.as_str(), "", list.as_str()] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_request_head(&mut socket).await;
+                let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let Err(error) = McpClient::connect("test", &http_config(url)).await else {
+            panic!("the tool list should fail")
+        };
+        server.await.unwrap();
+        let error = error.to_string();
+        assert!(error.contains("tools/list parse error"), "{error}");
+        assert_no_url_secrets(&error);
     }
 
     /// chela#452: answers one request with headers promising 64 body bytes and a 5-byte body, then closes, so the client's body read fails mid-stream.

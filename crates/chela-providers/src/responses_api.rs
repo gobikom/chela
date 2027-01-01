@@ -1080,7 +1080,8 @@ fn parse_sse_frame_with_warnings_for(
                 "/response/incomplete_details/reason",
             ]
             .into_iter()
-            .find_map(|path| value.pointer(path).and_then(Value::as_str))
+            .filter_map(|path| value.pointer(path).and_then(Value::as_str))
+            .find(|text| !text.trim().is_empty())
             .unwrap_or("no message in error event");
             let code = value
                 .pointer("/response/error/code")
@@ -2493,6 +2494,17 @@ mod tests {
             "data: {\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n",
         ));
         assert!(!completed);
+        let error = error.expect("incomplete response must remain an error");
+        assert!(error.contains("max_output_tokens"), "{error}");
+    }
+
+    #[test]
+    fn a_blank_error_message_does_not_hide_the_incomplete_reason() {
+        let (_, _, error) = replay_frames(concat!(
+            "event: response.incomplete\n",
+            "data: {\"response\":{\"error\":{\"message\":\" \"},",
+            "\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n",
+        ));
         let error = error.expect("incomplete response must remain an error");
         assert!(error.contains("max_output_tokens"), "{error}");
     }

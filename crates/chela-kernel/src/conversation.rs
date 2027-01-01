@@ -7733,11 +7733,15 @@ where
     fn stream_retrying_refused_images(
         &mut self,
         request: ApiRequest,
-        spare: Option<ApiRequest>,
         model: &str,
         iterations: usize,
         announced: &mut HashSet<usize>,
     ) -> Result<StreamOutcome, RuntimeError> {
+        let has_images = request.messages.iter().any(|message| {
+            let mut blocks = message.blocks.iter();
+            blocks.any(|block| matches!(block, ContentBlock::Image(_)))
+        });
+        let spare = has_images.then(|| request.clone());
         let iteration = u32::try_from(iterations).ok();
         // chela#1192 K1: `observer` and `api_client` are disjoint fields, so the live sink
         // borrows only the observer while the client streams.
@@ -8265,38 +8269,9 @@ where
                     report(&slots);
                 }
             }
-            let has_images = request.messages.iter().any(|message| {
-                message
-                    .blocks
-                    .iter()
-                    .any(|block| matches!(block, ContentBlock::Image(_)))
-            });
-            let spare = has_images.then(|| request.clone());
             let mut announced = HashSet::new();
-            // Setup callbacks may cancel after the loop-top check. Once the client has
-            // the first request, the attachment counts as sent.
-            if iterations == 1
-                && self.turn_attachment_slot.is_some()
-                && self.interrupt_ends_turn(false)
-            {
-                self.rollback_to_snapshot(snapshot);
-                let kept = self
-                    .session
-                    .messages
-                    .iter()
-                    .map(|m| m.id)
-                    .collect::<Vec<_>>();
-                self.mail.rollback(&kept, self.session_store.as_mut());
-                self.requeue_steers();
-                return Ok(self.interrupted_turn());
-            }
-            let streamed = self.stream_retrying_refused_images(
-                request,
-                spare,
-                &model,
-                iterations,
-                &mut announced,
-            );
+            let streamed =
+                self.stream_retrying_refused_images(request, &model, iterations, &mut announced);
             // A bridge may have read replies before the provider failed or was interrupted.
             // Like direct tool calls, those reads survive the turn's rollback.
             self.drain_awaited_replies();
@@ -15859,37 +15834,16 @@ mod tests {
                 }
             }
         }
-        struct CancelOnTurnStart(crate::interrupt::CancellationToken, bool);
-        impl TurnObserver for CancelOnTurnStart {
-            fn on_turn_start(&mut self, _: u32) {
-                if std::mem::take(&mut self.1) {
-                    self.0.cancel();
-                }
-            }
-        }
-        for phase in ["early", "setup", "turn start"] {
-            for resend in [false, true] {
-                check(phase, resend);
-            }
-        }
-        fn check(phase: &str, resend: bool) {
+        for (early, resend) in [(false, false), (true, false), (false, true), (true, true)] {
             let token = crate::interrupt::CancellationToken::new();
             let requests = Rc::new(RefCell::new(Vec::new()));
             let mut runtime = ConversationRuntime::new(
                 Session::new(),
-                CancelOnSetup(
-                    token.clone(),
-                    phase == "setup",
-                    RecordingClient(requests.clone()),
-                ),
+                CancelOnSetup(token.clone(), !early, RecordingClient(requests.clone())),
                 StaticToolExecutor::new(),
                 PermissionPolicy::allow_all(),
                 vec![],
-            )
-            .with_observer(Box::new(CancelOnTurnStart(
-                token.clone(),
-                phase == "turn start",
-            )));
+            );
             runtime.with_interrupt_token(token.clone());
             let ledger = runtime.user_shell_ledger();
             ledger.record(
@@ -15908,14 +15862,10 @@ mod tests {
             if resend {
                 runtime.retry_with(None, false);
             }
-            if phase == "early" {
+            if early {
                 token.cancel();
             }
             assert_eq!(runtime.run_turn("go").unwrap().ended, TurnEnd::Interrupted);
-            assert!(
-                runtime.session.messages.is_empty(),
-                "unsent prompt in history: {phase} {resend}"
-            );
             assert!(requests.borrow().is_empty());
             token.reset();
             runtime.run_turn("next").unwrap();
@@ -15929,12 +15879,12 @@ mod tests {
                 assert_eq!(
                     requests[0].matches(note).count(),
                     1,
-                    "next prompt: {note} {phase} {resend}"
+                    "next prompt: {note} {early} {resend}"
                 );
                 assert_eq!(
                     requests[1].matches(note).count(),
                     1,
-                    "only in history: {note} {phase} {resend}"
+                    "only in history: {note} {early} {resend}"
                 );
             }
         }
