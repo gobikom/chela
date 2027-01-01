@@ -3243,7 +3243,7 @@ fn e5_ctrl_c_first_cancels_second_within_the_window_exits_130() {
     let mut session = PlainSession::start_tty("e5", &url);
     session.type_bytes(b"run it\n");
     wait_for_requests(&received, 1, Duration::from_secs(40));
-    session.type_bytes(&[0x03]);
+    session.type_bytes(b"early draft\x03");
     assert!(
         session.turn_end_with(TURN_BOUND, "interrupted").is_some(),
         "the first Ctrl-C did not cancel the turn"
@@ -3259,6 +3259,8 @@ fn e5_ctrl_c_first_cancels_second_within_the_window_exits_130() {
         Some(130),
         "the second Ctrl-C did not exit 130"
     );
+    // The first Ctrl-C clears its draft; both are told.
+    assert!(session.stderr_contains("not sent: early draft", TURN_BOUND));
     assert!(session.stderr_contains("not sent: unfinished draft", TURN_BOUND));
 }
 

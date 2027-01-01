@@ -610,10 +610,14 @@ pub(crate) fn spawn_plain_signal_thread(
         let (token, running, last) = (token.clone(), turn_running.clone(), last_int.clone());
         let hint = Arc::clone(&hint);
         let queue = Arc::clone(&queue);
+        // The first Ctrl-C clears the draft: keep it for the report of a second one.
+        let cleared = std::sync::Mutex::new(String::new());
         crate::plain_input::set_terminal_interrupt(Box::new(move |draft| {
+            let mut cleared = cleared.lock().unwrap_or_else(|e| e.into_inner());
             terminal_interrupt_hook(&last, &token, &running, &*hint, |code| {
-                plain_force_exit(code, &queue, draft);
+                plain_force_exit(code, &queue, &[&cleared, draft]);
             });
+            *cleared = draft.to_string();
         }));
     }
     // chela#337: the reader's own notes use the same sink.
@@ -638,7 +642,7 @@ pub(crate) fn spawn_plain_signal_thread(
                         error => Err(error),
                     }
                 },
-                |code| plain_force_exit(code, &queue, ""),
+                |code| plain_force_exit(code, &queue, &[]),
                 hint,
             );
         })
@@ -815,8 +819,8 @@ fn force_exit_line_stalled(line: &str) -> bool {
     ) == chela_policy::bounded_stderr::LineOutcome::Stalled
 }
 
-fn plain_force_exit(code: libc::c_int, queue: &crate::plain_input::InputQueue, draft: &str) {
-    let report = (code == 130).then(|| queue.forced_exit_report(draft));
+fn plain_force_exit(code: libc::c_int, queue: &crate::plain_input::InputQueue, drafts: &[&str]) {
+    let report = (code == 130).then(|| queue.forced_exit_report(drafts));
     plain_force_exit_sequence();
     if let Some(report) = report.filter(|s| !s.is_empty()) {
         force_exit_line(&report);

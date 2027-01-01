@@ -303,18 +303,17 @@ impl InputQueue {
     }
 
     /// Snapshot only already-masked, bounded previews; never wait on the reader.
-    pub(crate) fn forced_exit_report(&self, draft: &str) -> String {
-        // Whitespace, control characters and paste framing alone are not a draft. Keep the original
-        // input for masking when there is a body.
-        let body = draft
-            .trim_start()
-            .trim_start_matches(PASTE_START)
-            .trim_end_matches(PASTE_END);
-        let blank = |c: char| c.is_whitespace() || c.is_control();
-        let draft = self.preview(if body.chars().all(blank) { "" } else { draft });
+    pub(crate) fn forced_exit_report(&self, drafts: &[&str]) -> String {
         let mut rows = Vec::new();
-        if !draft.is_empty() {
-            rows.push(format!("not sent: {draft}"));
+        for draft in drafts {
+            // Whitespace, control characters and paste framing alone are not a draft.
+            let body = draft
+                .trim_start()
+                .trim_start_matches(PASTE_START)
+                .trim_end_matches(PASTE_END);
+            if !body.chars().all(|c| c.is_whitespace() || c.is_control()) {
+                rows.push(format!("not sent: {}", self.preview(draft)));
+            }
         }
         if let Ok(previews) = self.previews.try_lock() {
             rows.extend(previews.iter().take(10).map(|text| {
@@ -2191,7 +2190,7 @@ mod tests {
             "\x1b[200~ \t\x1b[201~",
             "\x1b[200~\x01\x02",
         ] {
-            assert!(queue.forced_exit_report(draft).is_empty(), "{draft:?}");
+            assert!(queue.forced_exit_report(&[draft]).is_empty(), "{draft:?}");
         }
     }
 
@@ -2273,15 +2272,15 @@ mod tests {
     #[test]
     fn forced_exit_report_does_not_wait_for_previews() {
         let queue = InputQueue::new(true, None);
-        assert!(queue.forced_exit_report("").is_empty());
+        assert!(queue.forced_exit_report(&[""]).is_empty());
         queue.push("queued line");
         let guard = queue.previews.lock().unwrap();
         assert_eq!(
-            queue.forced_exit_report("draft"),
+            queue.forced_exit_report(&["", "draft"]),
             "not sent: draft\nnot run (quit): 1 queued (previews unavailable)"
         );
         drop(guard);
-        assert_eq!(queue.forced_exit_report(""), "not run (quit): queued line");
+        assert_eq!(queue.forced_exit_report(&[]), "not run (quit): queued line");
     }
 
     #[test]
