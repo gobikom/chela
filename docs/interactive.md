@@ -23,7 +23,9 @@ without a final event. Other terminal signals still exit 0 if the session shuts 
 normally (delivery failures fail closed).
 
 In plain `chela --interactive`, Ctrl-C cancels the current turn or hints when idle. Press
-it twice within two seconds to exit with code 130.
+it twice within two seconds to exit with code 130. Chela then lists on stderr the queued
+lines that did not run and the text not yet sent, with credentials masked and long lines
+shortened.
 
 ## Proactive chat
 

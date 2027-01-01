@@ -1,6 +1,8 @@
-# Refs chela#715 and chela#705: bounded unsent-input reporting and whole-text TUI redaction.
-# Measured production LOC: chela 33438 against 33392; chela-tui 10454 against 10383.
-# Reuses the existing stderr writer and redactors; no new crate or duplicate scrub rules.
+# Refs chela#715, chela#705: TUI rows use chela's display masks on the whole text, and the
+# plain chat tells the unsent lines at a double Ctrl-C.
+# Measured production LOC, tests excluded (scripts/loc-count.py), on top of
+# loc-budget.d/715-late-cancel.toml: chela 33437 before, 33483 after;
+# chela-tui 10383 before, 10421 after.
 [budgets]
 chela = 46
-chela-tui = 71
+chela-tui = 38

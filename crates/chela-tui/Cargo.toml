@@ -13,8 +13,6 @@ path = "src/main.rs"
 [dependencies]
 # Scroll only the transcript region when the inline UI is at the bottom of the screen.
 ratatui = { version = "0.30", features = ["scrolling-regions"] }
-# The forced-exit report uses the same bounded stderr writer as chela.
-chela-policy = { workspace = true }
 serde_json = { workspace = true }
 unicode-width = { workspace = true }
 # A Thai consonant + vowel + tone mark is ONE cursor step.
@@ -27,3 +25,7 @@ chela-context = { workspace = true }
 chela-transport = { workspace = true }
 # #619: sigaction for TERM and HUP (src/signals.rs), and the pty of tests/signal_exit.rs.
 libc = { workspace = true }
+
+[dev-dependencies]
+# chela#471: the tests take an approval's `action` from the function chela builds it with.
+chela-policy = { workspace = true }

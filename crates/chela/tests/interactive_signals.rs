@@ -822,10 +822,46 @@ fn a3_two_sigints_within_the_window_force_exit_130() {
             &json!({"command": format!("sleep 300; : {marker}")}),
         ),
     )]);
+    let mut session = PlainSession::start("a3", &url, false);
+    session.send_line("run it");
+    session.await_marker(&marker, &received, "the bash child never started");
+
+    send_signal(session.pid(), libc::SIGINT);
+    std::thread::sleep(Duration::from_millis(200)); // well inside the 2 s double-tap window
+    send_signal(session.pid(), libc::SIGINT);
+
+    let status = session
+        .wait_exit(Duration::from_secs(5))
+        .expect("chela did not exit after a double SIGINT");
+    assert_eq!(status.code(), Some(130));
+    assert!(
+        wait_marker_gone(&marker, Duration::from_secs(2)),
+        "a tracked process group survived the forced exit"
+    );
+}
+
+/// chela#705: a double Ctrl-C tells the line typed ahead, masked and shortened.
+#[test]
+fn a_double_ctrl_c_tells_the_line_typed_ahead() {
+    let marker = format!("chela-705-ahead-{}", std::process::id());
+    let (url, received) = mock(vec![(
+        Duration::ZERO,
+        tool_call_sse(
+            "t1",
+            "bash",
+            &json!({"command": format!("sleep 300; : {marker}")}),
+        ),
+    )]);
     let (master, slave) = open_pty();
     let initial = termios_of(&master);
-    let mut session =
-        PlainSession::launch(Sandbox::new("a3"), &url, false, Some(slave), true, true);
+    let mut session = PlainSession::launch(
+        Sandbox::new("typed-ahead"),
+        &url,
+        false,
+        Some(slave),
+        true,
+        true,
+    );
     session.tty = Some((master, initial));
     session.wait_ready();
     session.type_bytes(b"run it\n");
