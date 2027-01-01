@@ -221,19 +221,20 @@ pub(crate) fn is_stop_word(trimmed: &str) -> bool {
 }
 
 /// chela#839 (B11): only an exact trimmed `/steer` (empty text) or a
-/// `/steer ` prefix counts — `/steering` and `/steerx` are ordinary lines.
-/// chela#876 review R2: a multi-line input is a paste, never a steer — a
-/// pasted doc starting with `/steer ` must reach the model as the prompt it
-/// is, not be consumed as steering instructions.
+/// `/steer` followed by whitespace counts — `/steering` and `/steerx` are ordinary
+/// lines. chela#876 review R2: a multi-line input is a paste, never a steer — a
+/// pasted doc starting with `/steer ` must reach the model as the prompt it is,
+/// not be consumed as steering instructions.
 fn steer_text(trimmed: &str) -> Option<String> {
-    if trimmed == "/steer" {
-        Some(String::new())
-    } else {
-        trimmed
-            .strip_prefix("/steer ")
-            .filter(|_| !trimmed.contains('\n'))
-            .map(|rest| rest.trim().to_string())
+    if trimmed.contains('\n') {
+        return None;
     }
+    if trimmed == "/steer" {
+        return Some(String::new());
+    }
+    let rest = trimmed.strip_prefix("/steer")?;
+    rest.starts_with(char::is_whitespace)
+        .then(|| rest.trim().to_string())
 }
 
 /// chela#876 PR-A: the queued-line ack preview — the first 80 chars of the
@@ -1094,6 +1095,15 @@ fn route_line(
         }
         report(InputDisposition::Stop);
         return true;
+    }
+    if !trimmed.contains('\n') {
+        if let Some(why) = chela_transport::text::steer_refusal(trimmed) {
+            if ack {
+                queue.note(&format!("chela: {why}"));
+            }
+            report(InputDisposition::SteerRejected);
+            return true;
+        }
     }
     if let Some(text) = steer_text(trimmed) {
         if text.is_empty() {
@@ -2912,6 +2922,62 @@ mod tests {
         ] {
             assert_eq!(steer_text(word.trim()), steer, "{word:?}");
         }
+    }
+
+    /// A steer whose line carries a control or invisible character is refused with a
+    /// notice naming it, never sent as a steer or an ordinary prompt. Only a line that
+    /// is `/steer` once the invisible characters are gone is refused.
+    #[test]
+    fn steer_with_control_or_invisible_is_refused_naming_the_character() {
+        for (line, name) in [
+            ("/steer\x07fix", "U+0007"),
+            ("/steer \x07fix", "U+0007"),
+            ("\u{200B}/steer fix", "U+200B zero width space"),
+            ("/steer\u{200B} fix", "U+200B zero width space"),
+        ] {
+            let token = CancellationToken::new();
+            let running = AtomicBool::new(true);
+            let steering = SteeringInbox::default();
+            steering.open();
+            let (sender, receiver) = mpsc::channel();
+            let queue = InputQueue::new(true);
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&seen);
+            queue.set_on_note(Box::new(move |note| {
+                log.lock()
+                    .expect("log")
+                    .push(note.unwrap_or("<left prompt>").to_string());
+                true
+            }));
+            assert!(
+                route_line(line, &sender, &token, &running, &steering, true, &queue, None),
+                "{line:?}"
+            );
+            assert!(receiver.try_recv().is_err(), "{line:?} was sent to chela");
+            let notes = seen.lock().expect("log").clone();
+            assert!(
+                notes.iter().any(|note| note.contains(name)),
+                "{line:?}: {notes:?}"
+            );
+            assert!(!steering
+                .close()
+                .iter()
+                .any(|s| s.contains('\u{7}') || s.contains('\u{200B}')));
+        }
+        // With the invisible character gone this is `/steerfix`, not a steer line.
+        let token = CancellationToken::new();
+        let idle = AtomicBool::new(false);
+        let steering = SteeringInbox::default();
+        let (sender, receiver) = mpsc::channel();
+        let queue = InputQueue::new(true);
+        let line = "/steer\u{200B}fix";
+        assert!(route_line(
+            line, &sender, &token, &idle, &steering, true, &queue, None
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(PlainInput::Line(text)) if text == line
+        ));
     }
 
     // --- chela#1013 input events ----------------------------------------------

@@ -1,0 +1,9 @@
+# Refs chela#715 (loc_bump): a cached read or search stays in its group, STOP status
+# names what helps, a steer refusal names the control or invisible character, one
+# notice per refused steer, and an approved proposal is busy without the channel.
+# Measured production LOC with scripts/loc-count.py, tests excluded:
+# chela 33288 to 33298, chela-tui 10266 to 10382, chela-transport 13461 to 13550.
+[budgets]
+chela = 10
+chela-tui = 116
+chela-transport = 89
