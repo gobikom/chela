@@ -1968,6 +1968,12 @@ impl StreamEmitter {
         }
     }
 
+    /// The delivered end code. It can wait for a thread that holds the lock.
+    #[must_use]
+    pub fn process_end_code(&self) -> Option<i32> {
+        self.lock_strict().process_end_written
+    }
+
     /// The delivered end code, if available without waiting on another thread.
     #[must_use]
     pub fn try_process_end_code(&self) -> Option<i32> {
@@ -2025,8 +2031,10 @@ impl StreamEmitter {
         }
         {
             let mut strict = self.lock_strict();
-            let skip =
-                strict.signal_closed || strict.process_end_written.is_some() || strict.partial_line;
+            let skip = strict.signal_closed
+                || strict.process_end_written.is_some()
+                || strict.partial_line
+                || self.spool_failed();
             strict.signal_closed = true;
             if skip {
                 return false;
