@@ -2475,6 +2475,18 @@ for line in sys.stdin:
     #[cfg(unix)]
     #[tokio::test]
     async fn drop_probes_the_group_before_reaping_the_leader() {
+        // Both a zombie-only group and an empty group report Gone. The hooks alone
+        // cannot distinguish swapping the calls between them, so also pin that order.
+        let between_hooks = include_str!("mcp.rs")
+            .split_once("seam(\"mcp-drop-before-probe\");")
+            .and_then(|(_, tail)| tail.split_once("seam(\"mcp-drop-after-reap\");"))
+            .expect("the two drop hooks bracket the poll")
+            .0;
+        assert!(
+            between_hooks.find("group_state(p)").unwrap()
+                < between_hooks.find("child.try_wait()").unwrap(),
+            "the group must be probed before reaping its leader"
+        );
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
         let script = mock_server_script(
@@ -2507,8 +2519,9 @@ for line in sys.stdin:
         let thread = std::thread::current().id();
         let once = Arc::new(AtomicBool::new(false));
         let fired = Arc::clone(&once);
-        let reaped_in_call = Arc::new(AtomicBool::new(false));
-        let reaped_flag = Arc::clone(&reaped_in_call);
+        let reaped_on_first_probe = Arc::new(AtomicBool::new(false));
+        let reaped_flag = Arc::clone(&reaped_on_first_probe);
+        let first_reap = AtomicBool::new(true);
         struct SeamReset;
         impl Drop for SeamReset {
             fn drop(&mut self) {
@@ -2529,19 +2542,30 @@ for line in sys.stdin:
                     // and leave it an unreaped zombie, so the probe that follows must call
                     // the group gone and the reap must then collect this leader.
                     // SAFETY: a signal to this test's own child.
-                    unsafe { libc::kill(pid, libc::SIGKILL) };
-                    // SAFETY: WNOWAIT waits for the exit without consuming its status.
-                    unsafe {
-                        let mut info: libc::siginfo_t = std::mem::zeroed();
-                        libc::waitid(
-                            libc::P_PID,
-                            pid as libc::id_t,
-                            &mut info,
-                            libc::WEXITED | libc::WNOWAIT,
-                        );
+                    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    loop {
+                        // SAFETY: WNOWAIT observes our child's exit without consuming it.
+                        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                        let rc = unsafe {
+                            libc::waitid(
+                                libc::P_PID,
+                                pid as libc::id_t,
+                                &mut info,
+                                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                            )
+                        };
+                        if rc == -1 {
+                            let error = std::io::Error::last_os_error();
+                            assert_eq!(error.kind(), std::io::ErrorKind::Interrupted, "{error}");
+                        } else if unsafe { info.si_pid() } == pid {
+                            break;
+                        }
+                        assert!(std::time::Instant::now() < deadline, "leader did not exit");
+                        std::thread::sleep(Duration::from_millis(5));
                     }
                 }
-                "mcp-drop-after-reap" if fired.load(Ordering::SeqCst) => {
+                "mcp-drop-after-reap" if first_reap.swap(false, Ordering::SeqCst) => {
                     // SAFETY: WNOWAIT on our own child; ECHILD means it was reaped.
                     let reaped = unsafe {
                         let mut info: libc::siginfo_t = std::mem::zeroed();
@@ -2568,8 +2592,8 @@ for line in sys.stdin:
             "the drop never probed the group"
         );
         assert!(
-            reaped_in_call.load(Ordering::SeqCst),
-            "a group called gone had not had its leader reaped by the drop poll"
+            reaped_on_first_probe.load(Ordering::SeqCst),
+            "the first probe left the exited leader unreaped"
         );
         let diags = take_test_diagnostics();
         assert!(

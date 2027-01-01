@@ -10590,6 +10590,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     let render_end = |text_renderer: &Option<Arc<Mutex<TextRenderer>>>| {
         if let Some(ref renderer) = text_renderer {
             let mut renderer = lock_renderer(renderer);
+            renderer.clear_task_status();
             session_spend(&mut renderer, end_ledger.process(), &restored);
             renderer.render_session_end();
         }

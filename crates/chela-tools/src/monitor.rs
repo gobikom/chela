@@ -2283,7 +2283,9 @@ mod tests {
     fn ac3_stop_returns_final_output_and_status() {
         let mut sup = MonitorSupervisor::new();
         let id = sup
-            .start(&start_input("echo before-stop; sleep 30", 60), None)
+            // Keep the shell from returning its foreground child's numeric exit status
+            // when the group is signalled. The monitored PID itself must die by signal.
+            .start(&start_input("echo before-stop; exec sleep 30", 60), None)
             .expect("start");
         // Wait for the echo.
         for _ in 0..100 {

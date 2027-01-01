@@ -821,6 +821,12 @@ JSON
             ),
             (
                 "blocked",
+                chela_transport::ExitCode::Clean,
+                reports.as_slice(),
+                WorkerStatus::Blocked,
+            ),
+            (
+                "blocked",
                 chela_transport::ExitCode::Blocked,
                 reports.as_slice(),
                 WorkerStatus::Blocked,
@@ -926,6 +932,7 @@ JSON
                 assert_eq!(row.status, TaskStatus::Failed);
             }
             if expected == WorkerStatus::Blocked {
+                assert_eq!(saved.exit_code, exit_code.code());
                 assert_eq!(saved.irreversible_requests.len(), 8);
                 assert!(saved.truncated);
                 let redacted = &saved.irreversible_requests[1];
