@@ -56,8 +56,7 @@ not count. Skipped agent mail adds no such row in the terminal UI, except in a r
 a chela that reports no input events: there nothing tells whose text it was.
 
 `/retry` can resend the newest typed prompt if it failed at the provider (including
-sign-in and credit errors), or if you stopped it before it ran a tool, and it had no task
-of its own. A prompt that was too large is
+sign-in and credit errors) and had no task of its own. A prompt that was too large is
 not resent unchanged: shorten it, run `/compact`, or switch to a
 larger-context model with `/model <name>`, then send it again. A provider 413
 (`request_too_large`), `prompt is too long` and `input is too long` count as too large; a

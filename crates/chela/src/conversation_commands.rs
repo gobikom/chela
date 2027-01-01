@@ -348,13 +348,6 @@ impl<P> PromptRetry<P> {
         self.context_overflow = matches!(result, Err(error) if retry_needs_smaller_context(error));
         self.resend = match result {
             Err(error) if resend_failed_prompt(error, runtime) => Some(prompt()),
-            Ok(summary)
-                if summary.ended == TurnEnd::Interrupted
-                    && summary.tool_results.is_empty() // a resend would run the tools again
-                    && runtime.task_state().is_none_or(|state| state.ended) =>
-            {
-                Some(prompt())
-            }
             _ => None,
         };
     }
@@ -654,21 +647,6 @@ mod tests {
             assert_eq!(retry.failed.pop().unwrap().1.goal, "previous");
 
             runtime.end_task();
-            let mut prompt = PromptRetry::default();
-            let interrupted = Ok(TurnSummary {
-                ended: TurnEnd::Interrupted,
-                ..skipped.as_ref().unwrap().clone()
-            });
-            prompt.record(&interrupted, &runtime, || "interrupted prompt");
-            assert_eq!(prompt.resend, Some("interrupted prompt"));
-            let after_tool = Ok(TurnSummary {
-                tool_results: vec![chela_kernel::ConversationMessage::tool_result(
-                    "t", "bash", "ok", false,
-                )],
-                ..interrupted.as_ref().unwrap().clone()
-            });
-            prompt.record(&after_tool, &runtime, || "interrupted prompt");
-            assert_eq!(prompt.resend, None, "the tool already ran");
             let mut payload = serde_json::from_value(serde_json::json!({
                 "text": "again", "skill": "tidy", "attachments": ["notes.md"],
                 "steer_ids": ["a", "b"]
