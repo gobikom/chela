@@ -963,6 +963,7 @@ NON_LITERAL_OK = {
     # main's rec is run_one's record, or the written line read back
     ("main", "rec", "=", "run_one(task, harness, Path(a.fixture_root), ctx)"),
     ("main", "rec", "=", "json.loads(line)"),
+    ("main", "rec", "call", "run_cost"),  # reads cost fields without changing the record
     ("main", "rec", "call", "serialize_record"),  # reads rec, returns a new line
     # serialize_record copies the keys of the record it was given; _redact_body rewrites values
     ("serialize_record", "body", "subscript", "k"),
@@ -2917,6 +2918,16 @@ def test_r2_clean_control_renders(tmp_path, monkeypatch, capsys):
 
 # --- B10 fix round 1, PR-2 (QA r1 #5, #9, #10, #12) -------------------------------------------
 
+def test_kill_group_never_signals_our_own_group(monkeypatch):
+    sent = []
+    monkeypatch.setattr(run.os, "killpg", lambda *a: sent.append(a))
+    for pid in (0, 1, -1, None, True, os.getpgrp()):
+        run._kill_group(pid)
+    assert sent == []
+    run._kill_group(10 ** 9)
+    assert sent == [(10 ** 9, run.signal.SIGKILL)]
+
+
 def test_failure_after_spawn_before_exit_is_a_counted_fail(tmp_path, monkeypatch, ctx):
     # QA #5: Popen succeeded, then os.set_blocking raised; the partial record had no exit code,
     # so the run was excluded and the report stayed clean
@@ -2928,7 +2939,7 @@ def test_failure_after_spawn_before_exit_is_a_counted_fail(tmp_path, monkeypatch
     def fake_popen(cmd, **kw):
         spawned.append(cmd)
         return types.SimpleNamespace(stdout=types.SimpleNamespace(fileno=lambda: 0), pid=0,
-                                     poll=lambda: 0, returncode=0)
+                                     poll=lambda: 0, wait=lambda: 0, returncode=0)
 
     def boom(fd, flag):
         raise OSError("synthetic post-spawn setup failure")
@@ -3703,7 +3714,7 @@ def test_codex_sol_record_is_honest(tmp_path, monkeypatch, ctx):
     plain = _stub_run_one(tmp_path, monkeypatch, "codex", {**ctx, "secrets": {}}) \
         if False else None
     assert plain is None
-    assert run.NO_TURN_CAP_ARMS == {"codex", "codex-sol"}
+    assert run.NO_TURN_CAP_ARMS == {"codex", "codex-sol", "codex-openai"}
     chela = rec_for_report("chela-codex", 1, True)
     solr = rec_for_report("codex-sol", 1, True, turn_cap=None, turn_cap_unsupported=True,
                           model=run.PAIR_MODEL, metrics_unavailable=True)
