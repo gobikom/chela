@@ -909,8 +909,19 @@ fn report_dropped_warnings(events: &[AssistantEvent], sink: &mut impl Write) {
 }
 
 /// The usage of a metered turn, all of it or nothing: what cannot be read exactly keeps the
-/// paid hold. Typed like Chat Completions' usage, so a wrong JSON type is never a zero.
-fn platform_usage(value: &Value) -> Option<TokenUsage> {
+/// paid hold. Typed from the event's text like Chat Completions' usage, so neither a wrong
+/// JSON type nor a repeated key passes; `value` is the same event, already parsed.
+fn platform_usage(data: &str, value: &Value) -> Option<TokenUsage> {
+    #[derive(serde::Deserialize)]
+    struct Event {
+        response: Response,
+    }
+    #[derive(serde::Deserialize)]
+    struct Response {
+        #[serde(rename = "model")]
+        _model: Option<String>,
+        usage: Usage,
+    }
     #[derive(serde::Deserialize)]
     struct Usage {
         input_tokens: u32,
@@ -931,7 +942,7 @@ fn platform_usage(value: &Value) -> Option<TokenUsage> {
     {
         return None;
     }
-    let usage = <Usage as serde::Deserialize>::deserialize(value).ok()?;
+    let usage = serde_json::from_str::<Event>(data).ok()?.response.usage;
     let details = usage.input_tokens_details.unwrap_or_default();
     let cached = details.cached_tokens.unwrap_or(0);
     let written = details.cache_write_tokens.unwrap_or(0);
@@ -1267,7 +1278,7 @@ fn parse_sse_frame_with_warnings_for(
                     .pointer("/response/model")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                events.extend(platform_usage(&value).map(AssistantEvent::Usage));
+                events.extend(platform_usage(data, &value).map(AssistantEvent::Usage));
                 return;
             }
             // chela#869 R5/R17: a missing output count or any invalid count means usage is
