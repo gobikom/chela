@@ -1366,7 +1366,12 @@ impl TextRenderer {
             let _ = write!(meta, " · {}", format_elapsed(start.elapsed()));
         }
         // chela#1011 UX1 (item 7): when the turn finished, local 24 h time.
-        let _ = write!(meta, " · done {}", local_hhmm());
+        let finish = if stop_reason == "interrupted" {
+            "interrupted"
+        } else {
+            "done"
+        };
+        let _ = write!(meta, " · {finish} {}", local_hhmm());
         if context_exhausted {
             meta.push_str(" [context exhausted]");
         }

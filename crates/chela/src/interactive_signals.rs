@@ -91,20 +91,19 @@ fn emit_one_shot_signal_terminal(signal: libc::c_int) {
         return;
     };
     let started = *ONE_SHOT_STARTED.get_or_init(Instant::now);
-    let (usage, total_cost_usd) = ONE_SHOT_SPEND
-        .get()
-        .map_or((None, None), crate::UsageLedger::process);
-    emit_signal_terminal(&emitter, started, 128 + signal, (usage, total_cost_usd));
+    emit_signal_terminal(&emitter, started, 128 + signal, 0, ONE_SHOT_SPEND.get());
 }
 
 fn emit_signal_terminal(
     emitter: &StreamEmitter,
     started: Instant,
     exit_code: libc::c_int,
-    (usage, total_cost_usd): crate::TurnSpend,
+    tasks_completed: u32,
+    spend: Option<&crate::UsageLedger>,
 ) {
+    let (usage, total_cost_usd) = spend.map_or((None, None), crate::UsageLedger::try_process);
     let event = Event::ProcessEnd {
-        tasks_completed: 0,
+        tasks_completed,
         total_cost_usd,
         duration_secs: started.elapsed().as_secs_f64(),
         exit_code,
@@ -368,12 +367,29 @@ pub(crate) fn install_session_terminal(
 
 /// The session-mode forced exit: try the last event, restore and sweep, then `_exit`.
 fn session_force_exit(code: libc::c_int) {
-    if let Some((emitter, started, spend)) = SESSION_TERMINAL.get() {
-        emit_signal_terminal(emitter, *started, code, spend.process());
+    let terminal = SESSION_TERMINAL.get();
+    if let Some((emitter, started, spend)) = terminal {
+        emit_signal_terminal(
+            emitter,
+            *started,
+            session_exit_code(emitter, code),
+            crate::session_mode::TASKS_COMPLETED.load(Ordering::Relaxed),
+            Some(spend),
+        );
     }
     session_force_exit_sequence();
+    // The orderly writer may have made progress while the sweep was running.
+    let code = terminal.map_or(code, |(emitter, ..)| session_exit_code(emitter, code));
     // SAFETY: immediate process exit; no Rust state is relied on after it.
     unsafe { libc::_exit(code) }
+}
+
+fn session_exit_code(emitter: &StreamEmitter, code: libc::c_int) -> libc::c_int {
+    if emitter.delivery_failed() {
+        ExitCode::Internal.code()
+    } else {
+        emitter.try_process_end_code().unwrap_or(code)
+    }
 }
 
 /// chela#339: the first signal found stderr stalled, so the main thread may be blocked in an
@@ -1037,6 +1053,58 @@ mod tests {
             let set = set.unwrap();
             assert_eq!(libc::sigismember(&set, libc::SIGHUP), 0);
             assert_eq!(libc::sigismember(&set, libc::SIGTERM), 1);
+        }
+    }
+
+    #[test]
+    fn signal_terminal_leaves_spend_out_while_accounting_holds_the_ledger() {
+        let spend = crate::UsageLedger::default();
+        spend.add_call(None, Some(&chela_context::TokenUsage::default()), true);
+        let held = spend.state();
+        let worker_spend = spend.clone();
+        let (done, result) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let output = tempfile::tempfile().unwrap();
+            let mut reader = std::io::BufReader::new(output.try_clone().unwrap());
+            let emitter = StreamEmitter::new(Box::new(output), "test-agent");
+            emit_signal_terminal(&emitter, Instant::now(), 130, 0, Some(&worker_spend));
+            use std::io::{BufRead, Seek};
+            reader.rewind().unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            done.send(serde_json::from_str::<serde_json::Value>(&line).unwrap())
+                .unwrap();
+        });
+        let before_unlock = result.recv_timeout(Duration::from_secs(5));
+        drop(held);
+        worker.join().unwrap();
+        let end = before_unlock.unwrap();
+        assert_eq!(end["type"], "process_end");
+        assert_eq!(end["exit_code"], 130);
+        assert!(end.get("usage").is_none());
+        assert!(end.get("total_cost_usd").is_none());
+        assert!(spend.try_process().0.is_some());
+        assert_eq!(spend.try_process().1, Some(0.0));
+    }
+
+    #[test]
+    fn forced_session_exit_uses_the_orderly_end_code_unless_delivery_failed() {
+        for (orderly, forced) in [(0, 130), (130, 143)] {
+            let emitter = StreamEmitter::new(Box::new(std::io::sink()), "test-agent");
+            emitter.emit_lossy(&Event::ProcessEnd {
+                tasks_completed: 0,
+                total_cost_usd: None,
+                duration_secs: 0.0,
+                exit_code: orderly,
+                reason: Some(EndReason::Signal),
+                usage: None,
+            });
+            assert_eq!(session_exit_code(&emitter, forced), orderly);
+            emitter.note_delivery_failure();
+            assert_eq!(
+                session_exit_code(&emitter, forced),
+                ExitCode::Internal.code()
+            );
         }
     }
 

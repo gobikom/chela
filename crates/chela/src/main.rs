@@ -3612,10 +3612,22 @@ impl UsageLedger {
     }
 
     fn process(&self) -> TurnSpend {
-        let state = self.state();
+        self.state().process_spend()
+    }
+
+    #[cfg(unix)]
+    fn try_process(&self) -> TurnSpend {
+        self.0
+            .try_lock()
+            .map_or((None, None), |state| state.process_spend())
+    }
+}
+
+impl LedgerState {
+    fn process_spend(&self) -> TurnSpend {
         (
-            state.process.nonempty(),
-            state.process.known_cost(state.process_cost),
+            self.process.nonempty(),
+            self.process.known_cost(self.process_cost),
         )
     }
 }
@@ -11353,6 +11365,13 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
                     note_above_block(text_renderer.as_deref(), &line);
                 }
                 if let Some(ref renderer) = text_renderer {
+                    if summary.ended == TurnEnd::Interrupted
+                        && halt_control
+                            .as_ref()
+                            .is_some_and(proactive::HaltControl::is_latched)
+                    {
+                        note_above_block(Some(renderer), proposals::HARD_STOP_REFUSAL);
+                    }
                     lock_renderer(renderer).render_turn_end(
                         stop_reason,
                         cost,

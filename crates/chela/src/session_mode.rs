@@ -11,7 +11,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -62,6 +62,8 @@ macro_rules! elog {
 /// Exit 10, the fail-closed terminal path: a spool write error, the reader or
 /// signal thread dying, input-spool overflow, a failed bootstrap.
 const FAIL_CLOSED: ExitCode = ExitCode::Internal;
+/// One framed session per process; the forced exit needs the same count without waiting.
+pub(crate) static TASKS_COMPLETED: AtomicU32 = AtomicU32::new(0);
 /// The `auth_init` handshake and the detach readiness wait (plan: 10 s each).
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The session directory expires after this long with no work frame.
@@ -1260,7 +1262,6 @@ fn run_framed_loop(
         }));
     }
 
-    let mut tasks_completed: u32 = 0;
     let mut last_work = Instant::now();
     let (mut code, mut reason) = match &reader {
         Err(error) => {
@@ -1715,11 +1716,14 @@ fn run_framed_loop(
                     runtime,
                     retried_goal.as_deref(),
                 );
-                tasks_completed += finish_turn(
-                    &emitter,
-                    &result,
-                    usage_ledger.end_turn(),
-                    &bundle.secret_redactor,
+                TASKS_COMPLETED.fetch_add(
+                    finish_turn(
+                        &emitter,
+                        &result,
+                        usage_ledger.end_turn(),
+                        &bundle.secret_redactor,
+                    ),
+                    Ordering::Relaxed,
                 );
                 report_budget_close(proactive.as_ref(), &emitter);
                 if let Some(end) = terminal_condition(&emitter, signals, &session_dir, last_work) {
@@ -1769,11 +1773,14 @@ fn run_framed_loop(
                     if terminal_chat {
                         auth_unresolved = unresolved_auth_after_turn(auth_unresolved, &result);
                     }
-                    tasks_completed += finish_turn(
-                        &emitter,
-                        &result,
-                        usage_ledger.end_turn(),
-                        &bundle.secret_redactor,
+                    TASKS_COMPLETED.fetch_add(
+                        finish_turn(
+                            &emitter,
+                            &result,
+                            usage_ledger.end_turn(),
+                            &bundle.secret_redactor,
+                        ),
+                        Ordering::Relaxed,
                     );
                     if let Some(halt) = &halt_control {
                         halt.report_hard(&mut report_stop);
@@ -1816,7 +1823,7 @@ fn run_framed_loop(
     let code = end_session(
         &emitter,
         &session_dir,
-        tasks_completed,
+        TASKS_COMPLETED.load(Ordering::Relaxed),
         started,
         framed_exit_code(code, reason, auth_unresolved),
         reason,
