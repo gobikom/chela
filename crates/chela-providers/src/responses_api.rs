@@ -729,16 +729,12 @@ pub fn messages_to_responses_input_with_images(
 /// proxy would never split a frame and the whole stream would parse as one
 /// blob (multi-agent review R2).
 pub(crate) fn next_sse_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
-    buffer
-        .windows(2)
-        .position(|window| window == b"\n\n")
-        .map(|position| (position, 2))
-        .or_else(|| {
-            buffer
-                .windows(4)
-                .position(|window| window == b"\r\n\r\n")
-                .map(|position| (position, 4))
-        })
+    (0..buffer.len()).find_map(|at| {
+        [&b"\n\n"[..], b"\r\n\r\n"]
+            .into_iter()
+            .find(|end| buffer[at..].starts_with(end))
+            .map(|end| (at, end.len()))
+    })
 }
 
 type PendingCall = (String, String, String, String, bool); // call ID, item ID, name, input, filled by done
@@ -1076,13 +1072,17 @@ fn parse_sse_frame_with_warnings_for(
             // events) MUST NOT vanish into `_ => {}`: the user would see only
             // a generic "may be truncated" warning with the cause discarded
             // (multi-agent review R2). Extract and surface the reason.
-            let reason = value
-                .pointer("/response/error/message")
-                .or_else(|| value.pointer("/error/message"))
-                .or_else(|| value.pointer("/error"))
-                .or_else(|| value.get("message"))
-                .and_then(Value::as_str)
-                .unwrap_or("no message in error event");
+            let reason = [
+                "/response/error/message",
+                "/error/message",
+                "/error",
+                "/message",
+                "/response/incomplete_details/reason",
+            ]
+            .into_iter()
+            .filter_map(|path| value.pointer(path).and_then(Value::as_str))
+            .find(|text| !text.trim().is_empty())
+            .unwrap_or("no message in error event");
             let code = value
                 .pointer("/response/error/code")
                 .or_else(|| value.pointer("/error/code"))
@@ -1105,7 +1105,11 @@ fn parse_sse_frame_with_warnings_for(
                 one_line(reason)
             );
             if stream_error.is_none() {
-                *stream_error = Some(format!("{event_type} ({label}): {reason}"));
+                *stream_error = Some(format!(
+                    "{event_type} ({}): {}",
+                    one_line(label),
+                    one_line(reason)
+                ));
             }
         }
         "response.completed" => {
@@ -2481,6 +2485,35 @@ mod tests {
             &mut err,
         );
         assert!(tools.iter().all(|(_, _, _, input, _)| input.is_empty()));
+    }
+
+    #[test]
+    fn incomplete_event_reports_the_reason_without_an_error_message() {
+        let (_, completed, error) = replay_frames(concat!(
+            "event: response.incomplete\n",
+            "data: {\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n",
+        ));
+        assert!(!completed);
+        let error = error.expect("incomplete response must remain an error");
+        assert!(error.contains("max_output_tokens"), "{error}");
+    }
+
+    #[test]
+    fn a_blank_error_message_does_not_hide_the_incomplete_reason() {
+        let (_, _, error) = replay_frames(concat!(
+            "event: response.incomplete\n",
+            "data: {\"response\":{\"error\":{\"message\":\" \"},",
+            "\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n",
+        ));
+        let error = error.expect("incomplete response must remain an error");
+        assert!(error.contains("max_output_tokens"), "{error}");
+    }
+
+    #[test]
+    fn the_first_event_end_wins_when_both_kinds_are_in_one_chunk() {
+        assert_eq!(next_sse_boundary(b"a\r\n\r\nb\n\n"), Some((1, 4)));
+        assert_eq!(next_sse_boundary(b"a\n\nb\r\n\r\n"), Some((1, 2)));
+        assert_eq!(next_sse_boundary(b"a\r\nb\n"), None);
     }
 
     #[test]

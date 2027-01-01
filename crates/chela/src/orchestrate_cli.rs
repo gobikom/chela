@@ -1037,10 +1037,24 @@ fn safe_reason(r: &SecretRedactor, s: &str) -> String {
     safe[..safe.floor_char_boundary(chela_kernel::REASON_MAX_BYTES)].to_owned()
 }
 
+fn report_mask(r: &SecretRedactor, text: &str) -> String {
+    use chela_transport::scrub::{final_mask, replace_spans};
+    // Newlines and tabs take one byte in either view, so the masks found on
+    // the cleaned one-line view apply directly to the text with line breaks.
+    let clean = sanitize_text(text, usize::MAX);
+    let spans = r.display_json_sink_spans(&clean.replace(['\n', '\t'], " "));
+    let safe = if spans.is_empty() {
+        text.to_owned()
+    } else {
+        replace_spans(&clean, spans)
+    };
+    final_mask(&safe).into_owned()
+}
+
 fn report_safe_text(r: &SecretRedactor, text: &str) -> String {
     let safe = sanitize_text(&r.one_line_safe(text), usize::MAX).replace(['\n', '\t'], " ");
     // Gate cleaning can turn a joiner into the space inside a configured value.
-    chela_transport::scrub::final_mask(&r.one_line_safe(&safe)).into_owned()
+    report_mask(r, &r.one_line_safe(&safe))
 }
 
 fn report_preview(r: &SecretRedactor, text: &str) -> Option<String> {
@@ -1056,7 +1070,7 @@ fn report_title(r: &SecretRedactor, spec_json: &str) -> Option<String> {
     let prompt = spec["prompt"]
         .as_str()
         .or_else(|| agent["prompt"].as_str())
-        .map(|s| r.display_safe(s));
+        .map(|s| report_mask(r, &r.display_safe(s)));
     prompt
         .as_deref()
         .and_then(orchestrate_issues::prompt_title)
@@ -1825,6 +1839,16 @@ mod tests {
         assert_eq!(
             report_title(&r, &spec.to_string()).as_deref(),
             Some("Work on [REDACTED:test-secret]")
+        );
+    }
+
+    #[test]
+    fn report_title_masks_the_cleaned_prompt_before_selecting_a_line() {
+        let r = cleaned_value_fixture();
+        let spec = json!({"prompt": "Work on fictional-value\nfor-tests\nMore instructions"});
+        assert_eq!(
+            report_title(&r, &spec.to_string()).as_deref(),
+            Some("Work on [REDACTED:TEST_KEY]")
         );
     }
 

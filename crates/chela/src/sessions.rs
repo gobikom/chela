@@ -679,7 +679,7 @@ fn run_show(
         let (text, more) = if full {
             (safe, None)
         } else {
-            bound_shown(&safe)
+            bound_shown(&chela_transport::scrub::final_mask(&safe))
         };
         if writeln!(out, "{text}").is_err() {
             return ExitCode::Internal;
@@ -1579,6 +1579,19 @@ mod tests {
         assert_eq!(code, ExitCode::Clean, "{err}");
         assert!(full.contains(&body));
         assert!(!full.contains("more bytes"));
+        let _ = fs::remove_dir_all(&seeded.home);
+    }
+
+    #[test]
+    fn show_masks_a_complete_value_before_bounding_text() {
+        let head = format!("{} ", "x".repeat(SHOW_BYTES - 14));
+        let body = format!("{head}dckr_pat_Fake0123456789abcDEFghiJK tail");
+        let seeded = seed("show-mask-before-bound", &[("/cwd-a", &[&body])]);
+        let (cwd, id, _) = &seeded.sessions[0];
+        let (code, out, err) = run_args(&seeded.db, cwd, &["show", id], &empty_redactor());
+        assert_eq!((code, err.as_str()), (ExitCode::Clean, ""));
+        assert_eq!(out.lines().nth(1), Some(head.as_str()));
+        assert!(out.contains("more bytes, --full"));
         let _ = fs::remove_dir_all(&seeded.home);
     }
 
