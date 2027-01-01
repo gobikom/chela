@@ -67,12 +67,18 @@ pub(crate) fn sweep_on_exit() {
 /// `process_end` event; and when the one-shot began, for its duration.
 static ONE_SHOT_EMITTER: Mutex<Option<StreamEmitter>> = Mutex::new(None);
 static ONE_SHOT_STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+/// The one-shot's usage and cost, for the same event.
+static ONE_SHOT_SPEND: std::sync::OnceLock<crate::UsageLedger> = std::sync::OnceLock::new();
 /// Bound on writing `process_end` at a signal: a stalled reader never holds the exit.
 const SIGNAL_TERMINAL_WAIT: Duration = Duration::from_millis(200);
 
 /// Install the emitter a signal-ended one-shot writes its last event through.
 pub(crate) fn install_one_shot_terminal(emitter: StreamEmitter) {
     *ONE_SHOT_EMITTER.lock().unwrap_or_else(|p| p.into_inner()) = Some(emitter);
+}
+
+pub(crate) fn install_one_shot_spend(ledger: crate::UsageLedger) {
+    let _ = ONE_SHOT_SPEND.set(ledger);
 }
 
 /// Write `process_end` for a one-shot ended by `signal`, at most once and bounded.
@@ -85,13 +91,16 @@ fn emit_one_shot_signal_terminal(signal: libc::c_int) {
         return;
     };
     let started = *ONE_SHOT_STARTED.get_or_init(Instant::now);
+    let (usage, total_cost_usd) = ONE_SHOT_SPEND
+        .get()
+        .map_or((None, None), crate::UsageLedger::process);
     let event = Event::ProcessEnd {
         tasks_completed: 0,
-        total_cost_usd: None,
+        total_cost_usd,
         duration_secs: started.elapsed().as_secs_f64(),
         exit_code: 128 + signal,
         reason: Some(EndReason::Signal),
-        usage: None,
+        usage,
     };
     let _ = emitter.emit_signal_terminal(&event, SIGNAL_TERMINAL_WAIT);
 }
@@ -135,9 +144,17 @@ pub(crate) fn watch_one_shot(subagent: bool) -> Result<(), String> {
                 return;
             };
             let _exit = one_shot_exit();
-            emit_one_shot_signal_terminal(sig);
+            // Beside the sweep, not before it: a slow reader must not delay the sweep.
+            let (done, told) = std::sync::mpsc::channel();
+            let _ = std::thread::Builder::new()
+                .name("chela-signal-end".into())
+                .spawn(move || {
+                    emit_one_shot_signal_terminal(sig);
+                    let _ = done.send(());
+                });
             let (failures, _spawn_gate) = chela_rpc::sweep_for_exit(one_shot_grace(subagent));
             chela_policy::process_registry::report_sweep_failures(&failures);
+            let _ = told.recv_timeout(SIGNAL_TERMINAL_WAIT);
             // SAFETY: re-deliver the original signal to this thread with its default action.
             unsafe {
                 let mut one = std::mem::zeroed();

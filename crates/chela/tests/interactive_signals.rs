@@ -3894,7 +3894,10 @@ fn e25_a_closing_segment_over_the_cap_sends_nothing() {
 #[test]
 fn one_shot_signal_writes_last_process_end() {
     for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-        let (url, received) = mock(vec![(Duration::from_secs(60), text_sse("late"))]);
+        let (url, received) = mock(vec![
+            (Duration::ZERO, bash_sse("true")),
+            (Duration::from_secs(60), text_sse("late")),
+        ]);
         let sandbox = Sandbox::new(&format!("one-shot-signal-{sig}"));
         let root = sandbox.0.clone();
         let mut child = Command::new(env!("CARGO_BIN_EXE_chela"))
@@ -3921,7 +3924,7 @@ fn one_shot_signal_writes_last_process_end() {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn chela");
-        wait_for_requests(&received, 1, SPAWN_BOUND);
+        wait_for_requests(&received, 2, SPAWN_BOUND);
         let started = Instant::now();
         send_signal(child.id(), sig);
         let status = loop {
@@ -3963,6 +3966,7 @@ fn one_shot_signal_writes_last_process_end() {
         assert_eq!(last["type"], "process_end", "signal {sig}: {events:?}");
         assert_eq!(last["exit_code"], 128 + sig, "signal {sig}: {last}");
         assert_eq!(last["reason"], "signal", "signal {sig}: {last}");
+        assert_eq!(last["usage"]["calls"], 1, "signal {sig}: {last}");
     }
 }
 

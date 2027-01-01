@@ -1632,7 +1632,7 @@ resume(session_id) -> session                           # reattach from SQLite s
   or another kept message (then it is already in the history and does not come twice). In a run that keeps its session, a result waiting
   for the next request is saved with it, so a chat started with `--resume` or `--continue` carries it once; at the end of a run,
   finished background results and finished monitor results that were never read are saved too when they are
-  already available without waiting; a one-shot run that keeps its session says so on stderr. `--continue <id>` restores the last saved history and uses the next
+  already available without waiting (one that ended in the last two seconds may not be); a one-shot run that keeps its session says on stderr what was saved and what was not. `--continue <id>` restores the last saved history and uses the next
   turn number.
   Framed stdin EOF alone drains queued work.
 - **One-shot signals:** TERM, INT, HUP and QUIT sweep tracked groups before exiting by the signal. With

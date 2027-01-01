@@ -3075,12 +3075,10 @@ impl ToolExecutor for ChelaToolExecutor {
     /// chela#705: a one-shot's end also saves finished monitor results never polled.
     fn take_end_notices(&mut self) -> Vec<String> {
         let mut notices = self.take_notices();
-        notices.extend(
-            self.monitor_supervisor
-                .take_unread_finished()
-                .into_iter()
-                .map(|n| self.redact_if_needed(n)),
-        );
+        let max_chars = self.budgets.for_tool("monitor_check");
+        for result in self.monitor_supervisor.take_unread_finished() {
+            notices.push(redact_and_truncate(self.redactor.as_ref(), result, max_chars).text);
+        }
         notices
     }
 

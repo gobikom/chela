@@ -5791,6 +5791,41 @@ fn a_kept_one_shot_session_saves_an_unread_result_for_a_later_chat() {
     assert_eq!(resumed[0].matches("monitor-42").count(), 1, "{resumed:?}");
 }
 
+/// chela#705: a chat that ends with a finished monitor nobody read saves its result too, and
+/// the chat that continues the session carries it once.
+#[test]
+fn a_chat_saves_an_unread_result_at_its_end() {
+    for kind in [Loop::Plain, Loop::Framed] {
+        let sandbox = Sandbox::new();
+        let resumed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&resumed);
+        let mock = Mock::start(move |body, n| match n {
+            0 => Reply::tool(
+                "monitor_start",
+                &json!({"command": "echo monitor-$((40+2))", "description": "quick", "timeoutSecs": 60}),
+            ),
+            1 => {
+                std::thread::sleep(Duration::from_millis(2500));
+                Reply::text("started")
+            }
+            _ => {
+                log.lock().unwrap().push(body.to_string());
+                Reply::text("read it")
+            }
+        });
+        let allow = ["--policy", "allow-all", "--resume"];
+        let mut chat = Chat::start_as(kind, &sandbox, &mock, &allow[..2]);
+        chat.say("go");
+        chat.wait_turns(1);
+        chat.finish();
+        let mut chat = Chat::start_as(kind, &sandbox, &mock, &allow);
+        chat.say("go on");
+        chat.wait_turns(1);
+        let resumed = resumed.lock().unwrap();
+        assert_eq!(resumed[0].matches("monitor-42").count(), 1, "{resumed:?}");
+    }
+}
+
 /// A repeated typed prompt is told in plain words; repeated agent mail keeps its own notice.
 #[test]
 fn a_repeated_prompt_says_that_it_was_not_sent() {

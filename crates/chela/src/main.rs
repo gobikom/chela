@@ -9182,6 +9182,7 @@ fn report_unused_background(
     monitors: &chela_tools::monitor::MonitorSnapshot,
     returned: usize,
     saved: usize,
+    kept: bool,
 ) {
     let (monitor_running, monitor_unread) = monitors.status();
     let agents_running = background.is_some_and(|b| !b.snapshot().is_empty());
@@ -9191,8 +9192,13 @@ fn report_unused_background(
         );
     }
     let count = background.map_or(0, |b| b.take().len()) + monitor_unread + returned;
+    let lost = if kept {
+        "it could not be saved with the session"
+    } else {
+        "a one-shot run has no next turn"
+    };
     for (count, why) in [
-        (count, "a one-shot run has no next turn"),
+        (count, lost),
         (saved, "saved with the session for when it is resumed"),
     ] {
         if count > 0 {
@@ -9337,6 +9343,8 @@ fn run_one_shot_with_lifetime(
         ledger_watch: _,
         start_cwd,
     } = bundle;
+    #[cfg(unix)]
+    interactive_signals::install_one_shot_spend(usage_ledger.clone());
     if let Some(life) = lifetime {
         if let Some(end) = life.checkpoint() {
             return finish_one_shot(life, &emitter, end, output_format, None, move || {
@@ -9674,6 +9682,7 @@ fn run_one_shot_with_lifetime(
             &monitor_snapshot,
             runtime.unused_notices(),
             saved_notices,
+            runtime.session_store().is_some(),
         );
         return published_exit(life.finish(
             &emitter,
@@ -9711,6 +9720,7 @@ fn run_one_shot_with_lifetime(
         &monitor_snapshot,
         runtime.unused_notices(),
         saved_notices,
+        runtime.session_store().is_some(),
     );
 
     // chela#347 (AC3): delegation callback safety net — runs for BOTH the Ok

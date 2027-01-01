@@ -229,9 +229,9 @@ pub enum CommitDecision {
 struct StrictDelivery {
     recorder: Option<Arc<dyn FailureRecorder>>,
     sealed: bool,
-    /// A stdout write failed mid-line: no terminal event may follow it on this stream.
+    /// A stdout write failed, maybe mid-line: a signal adds no terminal event after it.
     partial_line: bool,
-    /// A `process_end` was written or claimed; it is never written twice.
+    /// A `process_end` was written or claimed; a signal adds no second one.
     process_end_written: bool,
     /// A signal path owns the stream; later producer events are dropped.
     signal_closed: bool,
@@ -1747,12 +1747,7 @@ impl StreamEmitter {
                 if strict.signal_closed {
                     return Ok(());
                 }
-                if matches!(event, Event::ProcessEnd { .. }) {
-                    if strict.process_end_written || strict.partial_line {
-                        return Ok(());
-                    }
-                    strict.process_end_written = true;
-                }
+                strict.process_end_written |= matches!(event, Event::ProcessEnd { .. });
             }
             let written = (|| {
                 let line = self
@@ -1860,13 +1855,7 @@ impl StreamEmitter {
         if self.lock_strict().signal_closed {
             return Ok(());
         }
-        if matches!(event, Event::ProcessEnd { .. }) {
-            let mut strict = self.lock_strict();
-            if strict.process_end_written || strict.partial_line {
-                return Ok(());
-            }
-            strict.process_end_written = true;
-        }
+        self.lock_strict().process_end_written |= matches!(event, Event::ProcessEnd { .. });
         let line = self.encode(inner, event)?;
 
         // chela#651 P1a: session-dir mode — the spool is the AUTHORITATIVE
@@ -2027,18 +2016,8 @@ impl StreamEmitter {
         let mut inner = self.lock_strict_inner(None);
         let skip = {
             let mut strict = self.lock_strict();
-            if strict.signal_closed {
-                true
-            } else if matches!(end, Event::ProcessEnd { .. }) {
-                if strict.process_end_written || strict.partial_line {
-                    true
-                } else {
-                    strict.process_end_written = true;
-                    false
-                }
-            } else {
-                false
-            }
+            strict.process_end_written |= matches!(end, Event::ProcessEnd { .. });
+            strict.signal_closed
         };
         let (task, end) = (task.map(wire_safe), wire_safe(end)); // chela#1295
         let events = task.as_deref().into_iter().chain([&*end]);
@@ -5396,10 +5375,16 @@ mod tests {
                 Ok(())
             }
         }
-        let emitter = StreamEmitter::new(Box::new(BreakAfter(Arc::clone(&bytes))), "test-agent");
-        emitter
-            .emit(&Event::TurnStart { turn: 1 })
-            .expect_err("the partial write fails");
+        let broken = || {
+            bytes.lock().unwrap().clear();
+            let sink = BreakAfter(Arc::clone(&bytes));
+            let emitter = StreamEmitter::new(Box::new(sink), "test-agent");
+            emitter
+                .emit(&Event::TurnStart { turn: 1 })
+                .expect_err("the partial write fails");
+            emitter
+        };
+        let emitter = broken();
         let before = bytes.lock().unwrap().clone();
         assert!(
             !emitter.emit_signal_terminal(&process_end_event(), std::time::Duration::from_secs(2))
@@ -5410,6 +5395,10 @@ mod tests {
             "no process_end after a partial line"
         );
         assert!(!String::from_utf8_lossy(&before).contains("process_end"));
+        // A normal end is still tried, as before: only a signal keeps quiet.
+        broken().emit(&process_end_event()).expect("normal end");
+        let text = String::from_utf8_lossy(&bytes.lock().unwrap()).into_owned();
+        assert!(text.contains("process_end"), "{text}");
     }
 
     /// chela#705: a writer lock that does not free does not hold the signal exit.

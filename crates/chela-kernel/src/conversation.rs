@@ -6159,17 +6159,15 @@ where
         if self.session_store.is_none() {
             return 0;
         }
-        let ready = self.tool_executor.take_end_notices();
-        if !ready.is_empty() {
-            self.pending_notices.extend(ready);
+        self.pending_notices
+            .extend(self.tool_executor.take_end_notices());
+        if !self.pending_notices.is_empty() {
             self.persist_session();
         }
-        let saved = std::mem::take(&mut self.flushed_notices);
         if self.session_store_degraded() {
-            0
-        } else {
-            saved
+            return 0; // `unused_notices` counts them
         }
+        std::mem::take(&mut self.flushed_notices)
     }
 
     /// Saves the session and its spend (chela#870) to the store, if any; a failure degrades
@@ -7889,10 +7887,15 @@ where
         WRITE_WARNED_THIS_TASK.with(|c| c.set(snapshot.write_warned));
     }
 
-    /// Background results that a rollback took back and that wait for a next request.
+    /// Background results that no request carried and no stored session holds.
     #[must_use]
     pub fn unused_notices(&self) -> usize {
-        self.pending_notices.len()
+        let unsaved = if self.session_store_degraded() {
+            self.flushed_notices
+        } else {
+            0
+        };
+        self.pending_notices.len() + unsaved
     }
 
     fn rollback_to_snapshot(&mut self, snapshot: &TurnSnapshot) {
@@ -7904,12 +7907,13 @@ where
         for (id, notices) in self.taken_notices.drain(..) {
             if !kept_by_rollback(snapshot.first_id, added, id) {
                 for notice in notices {
-                    // chela#705: compaction may already have folded the result into its summary
-                    // (or another kept message); it is in the history then and must not come twice.
+                    // chela#705: a compaction of this attempt may have folded the result into its
+                    // summary; it is in the history then and must not come twice.
                     let present = self
                         .session
                         .messages
                         .iter()
+                        .filter(|message| message.id >= snapshot.first_id)
                         .any(|message| message.plain_text().contains(&notice));
                     if !present {
                         self.pending_notices.push(notice);
@@ -30278,6 +30282,47 @@ mod subagent_batch_tests {
             .expect("resumed");
         let state = store.load_runtime_state().unwrap();
         assert_eq!(count(&state.session), 1, "{:#?}", state.session.messages);
+    }
+
+    /// chela#705: at the end a result that still waits is saved without a new one beside it;
+    /// when the session could not be saved it counts as lost, not as saved.
+    #[test]
+    fn a_waiting_result_is_saved_at_the_end_or_counted_as_lost() {
+        for degraded in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("s.db");
+            let store = SessionStore::open_or_create(&path, "m", "/tmp/chela-notice-end").unwrap();
+            let (runtime, _) = notice_runtime(vec![]);
+            let mut runtime = runtime.with_session_store(store);
+            runtime
+                .tool_executor
+                .background
+                .lock()
+                .expect("lock")
+                .clear();
+            runtime.pending_notices.push(NOTICE.to_string());
+            if degraded {
+                let db = rusqlite::Connection::open(&path).unwrap();
+                db.execute_batch("DROP TABLE messages").unwrap();
+            }
+            let counts = (runtime.save_ready_notices(), runtime.unused_notices());
+            assert_eq!(counts, if degraded { (0, 1) } else { (1, 0) });
+        }
+    }
+
+    /// chela#705: only a summary of this attempt can hold a result already; the same text in
+    /// older history is another result.
+    #[test]
+    fn the_same_text_in_older_history_does_not_hide_a_returned_result() {
+        let (mut runtime, requests) = notice_runtime(vec![Step::Fatal, Step::Text]);
+        runtime = runtime.with_max_retries(0);
+        runtime
+            .session
+            .push(ConversationMessage::user_text(NOTICE.to_string()));
+        runtime.run_turn("go").expect_err("fails");
+        runtime.run_turn("next").expect("next turn");
+        let requests = requests.lock().expect("lock");
+        assert_eq!(notice_count(&requests[1]), 2, "{requests:?}");
     }
 
     /// chela#705: a result waiting for the next request is saved with the session and
