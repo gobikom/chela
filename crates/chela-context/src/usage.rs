@@ -118,6 +118,8 @@ pub fn pricing_for_model(model: &str) -> Option<ModelPricing> {
         "glm-5.3-flash" => Some((0.15, 0.50, 0.03, 0.03)),
         "glm-5.3-flashx" => Some((0.37, 1.25, 0.075, 0.075)),
         "gpt-6.1-terra" => Some((1.0, 5.0, 1.25, 0.05)),
+        // developers.openai.com/api/docs/models/gpt-6.2-sol, read 2027-01-02, same tiers as terra.
+        "gpt-6.2-sol" => Some((2.0, 10.0, 2.5, 0.10)),
         // api-docs.deepseek.com/quick_start/pricing and opencode.ai/docs/zen, read 2026-12-08;
         // DeepSeek PEAK rates used as the conservative bound (off-peak is half); no cache-write
         // charge, so cache write = input rate. `deepseek-v4-flash` is the legacy alias, billed as Flash.
@@ -244,7 +246,8 @@ const HAIKU_5_LONG_PROMPT_TOKENS: u64 = 100_000;
 /// cache rates and 1.5x output for the whole request. Source, read 2026-12-09:
 /// https://developers.openai.com/api/docs/models/gpt-6.1-terra ("Prompts with more than 272K
 /// input tokens are priced at 2x input and cache rates and 1.5x output for the full request").
-/// 272_000, not 272 Ki: the lower bound errs toward the higher rate.
+/// 272_000, not 272 Ki: the lower bound errs toward the higher rate. gpt-6.2-sol has the same
+/// rule (its model page, read 2027-01-02).
 const TERRA_LONG_PROMPT_TOKENS: u64 = 272_000;
 
 /// chela#788: one provider call's cost at `model`'s rates, and where the price came from;
@@ -293,7 +296,9 @@ pub(crate) fn call_pricing(
             .to_ascii_lowercase()
             .rsplit('/')
             .next()
-            .is_some_and(|id| id.trim_end_matches("[1m]") == "gpt-6.1-terra")
+            .is_some_and(|id| {
+                matches!(id.trim_end_matches("[1m]"), "gpt-6.1-terra" | "gpt-6.2-sol")
+            })
     {
         pricing.input_cost_per_million *= 2.0;
         pricing.cache_creation_cost_per_million *= 2.0;
@@ -917,6 +922,22 @@ mod tests {
         assert!((at - (0.272 + 0.005)).abs() < 1e-9, "{at}");
         let over = cost(terra_usage(272_001, 0, 0, 1_000)).expect("priced");
         assert!((over - (0.544_002 + 0.0075)).abs() < 1e-9, "{over}");
+    }
+
+    /// Refs #24: gpt-6.2-sol has its own base rates and the same long-prompt rule as terra;
+    /// other ids with the name inside, and the subscription route, stay unpriced.
+    #[test]
+    fn sol_prices_both_tiers_for_the_exact_id_only() {
+        let cost = |u, m| call_cost_usd(u, m, None).map(|(c, _)| c);
+        let base = cost(terra_usage(100_000, 10_000, 50_000, 1_000), "gpt-6.2-sol").unwrap();
+        assert!((base - (0.2 + 0.025 + 0.005 + 0.01)).abs() < 1e-9, "{base}");
+        let at = cost(terra_usage(272_000, 0, 0, 1_000), "gpt-6.2-sol").unwrap();
+        assert!((at - (0.544 + 0.01)).abs() < 1e-9, "{at}");
+        let over = cost(terra_usage(1, 0, 272_000, 1_000), "GPT-6.2-Sol[1m]").unwrap();
+        assert!((over - (0.000_004 + 0.0544 + 0.015)).abs() < 1e-9, "{over}");
+        for id in ["gpt-6.2-sol-pro", "gpt-6-sol", "chatgpt-codex/gpt-6.2-sol"] {
+            assert_eq!(cost(terra_usage(1, 0, 0, 1), id), None, "{id}");
+        }
     }
 
     /// B3: cache read and write tokens count toward the prompt, and bill at the doubled cache rates.

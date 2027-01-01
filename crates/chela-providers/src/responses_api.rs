@@ -1,5 +1,4 @@
-//! OpenAI Responses API streaming client for the ChatGPT/Codex subscription
-//! path (chela#222).
+//! OpenAI Responses API streaming client for API keys and Codex/Grok subscriptions.
 //!
 //! The Codex subscription endpoint (`chatgpt.com/backend-api/codex/responses`)
 //! speaks the OpenAI **Responses API**, not Chat Completions — the wire shapes
@@ -12,14 +11,16 @@
 //! | SSE framing | `data:` only | `event:` + `data:` |
 //! | completion | `data: [DONE]` | `event: response.completed` |
 //!
+//! The platform endpoint (API key) takes `max_output_tokens` and gets no `session_id` header.
 //! Constraints of the subscription endpoint: `store: false` is REQUIRED
 //! (400 otherwise), and `max_output_tokens` / `previous_response_id` are
 //! REJECTED (400 "Unsupported parameter") — neither is ever sent.
 //!
 //! Every request also carries a per-process cache-routing key (chela#905):
-//! `prompt_cache_key` in the body and the same value as the `session_id`
-//! header, from [`session_cache_key`], so one chela session sticks to one
-//! prompt-cache shard instead of re-billing the whole context on a miss.
+//! `prompt_cache_key` in the body and, except on the platform endpoint, the same
+//! value as the `session_id` header, from [`session_cache_key`], so one chela
+//! session sticks to one prompt-cache shard instead of re-billing the whole
+//! context on a miss.
 
 use std::io::Write;
 use std::sync::OnceLock;
@@ -42,6 +43,38 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const MODEL_PREFIX: &str = "chatgpt-codex/";
 
+/// Select the platform Responses route, never assuming a compatible server supports it.
+#[must_use]
+pub fn use_openai_responses(kind: crate::ProviderKind, model: &str, base_url: &str) -> bool {
+    if kind != crate::ProviderKind::OpenAI
+        || base_url.strip_suffix('/').unwrap_or(base_url) != kind.default_base_url()
+    {
+        return false;
+    }
+    let model = model.trim_end_matches("[1m]");
+    let Some(id) = model.strip_prefix("gpt-") else {
+        return false;
+    };
+    let (version, suffix) = id.split_once('-').unwrap_or((id, ""));
+    if id.ends_with('-')
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return false;
+    }
+    let mut parts = version.split('.');
+    let number = |s: &str| {
+        s.parse::<u32>()
+            .ok()
+            .filter(|_| s.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let major = parts.next().and_then(number);
+    let minor = parts.next().map_or(Some(0), number);
+    matches!(major.zip(minor), Some(version) if version >= (5, 4))
+        && parts.all(|part| number(part).is_some())
+}
+
 /// Which Responses endpoint a [`ResponsesApiClient`] speaks. Codex is the default, so every
 /// existing construction site stays on the ChatGPT subscription path (chela#1240).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -51,6 +84,8 @@ pub enum ResponsesFlavor {
     /// `version` is `grok_auth::client_version` — sent as `x-grok-client-version` and in the
     /// User-Agent. It is not a secret.
     Grok { version: String },
+    /// The platform accepts an output limit; the subscription endpoints do not.
+    OpenAI { max_output_tokens: u32 },
 }
 
 impl ResponsesFlavor {
@@ -60,6 +95,7 @@ impl ResponsesFlavor {
         match self {
             Self::Codex => "chatgpt-codex",
             Self::Grok { .. } => "grok-sub",
+            Self::OpenAI { .. } => "openai",
         }
     }
 
@@ -69,6 +105,7 @@ impl ResponsesFlavor {
         match self {
             Self::Codex => MODEL_PREFIX,
             Self::Grok { .. } => "grok-sub/",
+            Self::OpenAI { .. } => "",
         }
     }
 
@@ -78,6 +115,7 @@ impl ResponsesFlavor {
         match self {
             Self::Codex => "codex",
             Self::Grok { .. } => "grok",
+            Self::OpenAI { .. } => "openai",
         }
     }
 
@@ -86,6 +124,7 @@ impl ResponsesFlavor {
         match self {
             Self::Codex => DEFAULT_BASE_URL,
             Self::Grok { .. } => "https://cli-chat-proxy.grok.com/v1/responses",
+            Self::OpenAI { .. } => "https://api.openai.com/v1/responses",
         }
     }
 }
@@ -151,6 +190,7 @@ pub struct ResponsesApiClient {
     account_id: String,
     redactor: Option<SecretRedactor>,
     flavor: ResponsesFlavor,
+    paid_guard: Option<crate::paid_send::PaidGuard>,
     /// chela#1239: bounds `.send()` and a non-success error body. A success body stream is not cut.
     pub attempt_deadline: Option<Instant>,
 }
@@ -164,8 +204,8 @@ pub struct ResponsesApiRequest {
     pub input: Vec<Value>,
     pub tools: Vec<Value>,
     /// chela#905: cache-routing key; same for every request in a process.
-    /// Sent as body `prompt_cache_key` and header `session_id` on every
-    /// request — a keyless request is unrepresentable (chela#920 R1 M2).
+    /// Sent as body `prompt_cache_key` on every request, and as header `session_id`
+    /// except on the platform endpoint — a keyless request is unrepresentable (chela#920 R1 M2).
     pub prompt_cache_key: String,
 }
 
@@ -194,11 +234,34 @@ impl ResponsesApiClient {
             account_id,
             redactor: None,
             flavor: ResponsesFlavor::Codex,
+            paid_guard: None,
             attempt_deadline: None,
         }
     }
 
-    /// Select the Codex or Grok wire flavor. Default is Codex, so existing callers are unchanged.
+    /// Build the platform endpoint from the base already checked by the routing decision.
+    pub fn new_openai(api_key: Credential, base_url: &str, max_output_tokens: u32) -> Self {
+        Self::new(api_key, String::new())
+            .with_flavor(ResponsesFlavor::OpenAI { max_output_tokens })
+            .with_base_url(format!("{}/responses", base_url.trim_end_matches('/')))
+    }
+
+    pub fn replace_openai_key(&mut self, api_key: Credential) {
+        assert!(matches!(self.flavor, ResponsesFlavor::OpenAI { .. }));
+        self.access_token = api_key;
+    }
+
+    pub fn set_send_guard(
+        &mut self,
+        guard: Option<std::sync::Arc<dyn chela_context::paid_budget::SendGuard>>,
+    ) {
+        // The platform API-key route is always metered; subscription flavors are unchanged.
+        if matches!(self.flavor, ResponsesFlavor::OpenAI { .. }) {
+            self.paid_guard = guard.map(crate::paid_send::PaidGuard::new);
+        }
+    }
+
+    /// Select the wire flavor. Default is Codex, so existing callers are unchanged.
     #[must_use]
     pub fn with_flavor(mut self, flavor: ResponsesFlavor) -> Self {
         self.flavor = flavor;
@@ -306,21 +369,52 @@ impl ResponsesApiClient {
         } else {
             request
         };
-        let body = serde_json::to_string(&build_body_for(req_ref, Some(prefix)))
-            .map_err(ApiError::Json)?;
+        let mut body = build_body_for(req_ref, Some(prefix));
+        let max_output_tokens = match self.flavor {
+            ResponsesFlavor::OpenAI { max_output_tokens } => {
+                body["max_output_tokens"] = json!(max_output_tokens);
+                // The platform makes every property required when `strict` is left out; Chat
+                // Completions does not. Keep optional tool arguments optional.
+                let tools = body.get_mut("tools").and_then(Value::as_array_mut);
+                for tool in tools.into_iter().flatten() {
+                    tool["strict"] = json!(false);
+                }
+                Some(max_output_tokens)
+            }
+            _ => None,
+        };
+        let body = serde_json::to_string(&body).map_err(ApiError::Json)?;
+        let mut hold = self
+            .paid_guard
+            .as_ref()
+            .zip(max_output_tokens)
+            .map(|(guard, limit)| guard.reserve(&request.model, body.len(), limit))
+            .transpose()?;
+        let http = if hold.is_some() {
+            crate::paid_send::http()
+        } else {
+            &self.http
+        };
 
         let deadline = self.attempt_deadline;
         // A non-success body is inside the deadline. A success body stream stays outside it.
         let stalled = std::sync::Mutex::new(None);
         let response = crate::error::bound_response_headers(deadline, &stalled, async {
-            let response = self
-                .http
+            let response = match http
                 .post(&self.base_url)
                 .headers(headers)
                 .body(body)
                 .send()
                 .await
-                .map_err(ApiError::Http)?;
+            {
+                Ok(response) => response,
+                Err(error) => {
+                    return Err(match hold.take() {
+                        Some(hold) => hold.transport_error(error),
+                        None => ApiError::Http(error),
+                    })
+                }
+            };
             if response.status().is_success() {
                 return Ok(response);
             }
@@ -338,7 +432,11 @@ impl ResponsesApiClient {
                 crate::error::stalled_body_error(status, retry_after, provider, expired.clone());
             *stalled.lock().expect("stalled") = Some(placeholder);
             // chela#901: a decode failure is surfaced, never an empty body.
-            let body_text = crate::error::read_error_body(response).await;
+            let body_text = if max_output_tokens.is_some() {
+                crate::error::read_error_body_with_hold(response, hold.take(), provider).await
+            } else {
+                crate::error::read_error_body(response).await
+            };
             stalled.lock().expect("stalled").take();
             let code = crate::error::parse_error_code(&body_text).or(expired);
             Err(ApiError::Api {
@@ -362,19 +460,32 @@ impl ResponsesApiClient {
         // First server-side error event seen (response.failed/error/incomplete):
         // reported after the loop so the user sees the CAUSE, not just a
         // generic "may be truncated" warning (multi-agent review R2).
+        let mut context = FrameContext {
+            label: self.flavor.label(),
+            platform: max_output_tokens.is_some(),
+            serving: None,
+        };
         let mut stream_error: Option<String> = None;
         use futures_util::{stream, StreamExt};
         // The last event counts without its blank line: some servers close right after it.
         let end = stream::iter([Ok("\n\n".into())]);
         let mut stream = response.bytes_stream().chain(end);
 
-        while let Some(result) = stream.next().await {
-            let bytes = result.map_err(|error| {
+        // A warning can quote the server, and this writer does not know the configured
+        // secrets: the platform flavor returns its error only, as Chat Completions does.
+        let report_dropped = |events: &[AssistantEvent]| {
+            if max_output_tokens.is_none() {
                 report_dropped_warnings_for(
-                    &events,
+                    events,
                     &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                     self.flavor.label(),
                 );
+            }
+        };
+
+        'read: while let Some(result) = stream.next().await {
+            let bytes = result.map_err(|error| {
+                report_dropped(&events);
                 ApiError::Http(error)
             })?;
             buffer.extend_from_slice(&bytes);
@@ -389,7 +500,7 @@ impl ResponsesApiClient {
                     &mut tool_calls,
                     &mut completed,
                     &mut stream_error,
-                    self.flavor.label(),
+                    &mut context,
                 );
                 for event in &events[seen..] {
                     // No boundary here: this stream's `ToolUse` events exist only after the
@@ -397,6 +508,11 @@ impl ResponsesApiClient {
                     if let AssistantEvent::TextDelta(delta) = event {
                         sink.delta(delta);
                     }
+                }
+                // The first end of a metered turn counts: a broken connection or a second end
+                // after it must not replace its error or its usage.
+                if context.platform && (completed || stream_error.is_some()) {
+                    break 'read;
                 }
             }
         }
@@ -407,11 +523,7 @@ impl ResponsesApiClient {
         }
 
         if let Some(reason) = stream_error {
-            report_dropped_warnings_for(
-                &events,
-                &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
-                self.flavor.label(),
-            );
+            report_dropped(&events);
             return Err(ApiError::Api {
                 status: reqwest::StatusCode::BAD_GATEWAY,
                 error_type: Some("responses_stream_error".to_string()),
@@ -423,6 +535,15 @@ impl ResponsesApiClient {
             });
         }
 
+        if let Some(hold) = hold.filter(|_| completed) {
+            if let Some(usage) = events.iter().rev().find_map(|event| match event {
+                AssistantEvent::Usage(usage) => Some(*usage),
+                _ => None,
+            }) {
+                hold.model_usage(&request.model, context.serving.as_deref(), usage);
+            }
+        }
+        crate::tag_serving_model(&mut events, &request.model, context.serving.as_deref());
         Ok((events, completed))
     }
 
@@ -434,10 +555,11 @@ impl ResponsesApiClient {
         match &self.flavor {
             ResponsesFlavor::Codex => self.codex_headers(request),
             ResponsesFlavor::Grok { version } => self.grok_headers(request, version),
+            ResponsesFlavor::OpenAI { .. } => self.platform_headers(),
         }
     }
 
-    /// `Authorization: Bearer`, marked sensitive. One call site for both flavors.
+    /// `Authorization: Bearer`, marked sensitive. One call site for all flavors.
     fn bearer_authorization(&self) -> Result<HeaderValue, ApiError> {
         let mut auth_value =
             HeaderValue::from_str(&format!("Bearer {}", self.access_token.expose_secret()))
@@ -452,11 +574,16 @@ impl ResponsesApiClient {
         Ok(auth_value)
     }
 
-    /// ChatGPT/Codex headers. Unchanged from the pre-flavor client.
-    fn codex_headers(&self, request: &ResponsesApiRequest) -> Result<HeaderMap, ApiError> {
+    fn platform_headers(&self) -> Result<HeaderMap, ApiError> {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         headers.insert(AUTHORIZATION, self.bearer_authorization()?);
+        Ok(headers)
+    }
+
+    /// ChatGPT/Codex headers. Unchanged from the pre-flavor client.
+    fn codex_headers(&self, request: &ResponsesApiRequest) -> Result<HeaderMap, ApiError> {
+        let mut headers = self.platform_headers()?;
         headers.insert(
             "chatgpt-account-id",
             HeaderValue::from_str(&self.account_id).map_err(|_| {
@@ -806,6 +933,58 @@ fn report_dropped_warnings(events: &[AssistantEvent], sink: &mut impl Write) {
     report_dropped_warnings_for(events, sink, ResponsesFlavor::Codex.label());
 }
 
+/// The usage of a metered turn, all of it or nothing: what cannot be read exactly keeps the
+/// paid hold. Typed from the event's text like Chat Completions' usage, so neither a wrong
+/// JSON type nor a repeated key passes; `value` is the same event, already parsed.
+fn platform_usage(data: &str, value: &Value) -> Option<TokenUsage> {
+    #[derive(serde::Deserialize)]
+    struct Event {
+        response: Response,
+    }
+    #[derive(serde::Deserialize)]
+    struct Response {
+        #[serde(rename = "model")]
+        _model: Option<String>,
+        usage: Usage,
+    }
+    #[derive(serde::Deserialize)]
+    struct Usage {
+        input_tokens: u32,
+        output_tokens: u32,
+        #[serde(rename = "total_tokens", default)]
+        _total_tokens: u32,
+        input_tokens_details: Option<Details>,
+    }
+    #[derive(serde::Deserialize, Default)]
+    struct Details {
+        cached_tokens: Option<u32>,
+        cache_write_tokens: Option<u32>,
+    }
+    let value = value.pointer("/response/usage")?;
+    // serde would also read an array, by position.
+    if value.is_array()
+        || value
+            .get("input_tokens_details")
+            .is_some_and(Value::is_array)
+    {
+        return None;
+    }
+    let usage = serde_json::from_str::<Event>(data).ok()?.response.usage;
+    let details = usage.input_tokens_details.unwrap_or_default();
+    let cached = details.cached_tokens.unwrap_or(0);
+    let written = details.cache_write_tokens.unwrap_or(0);
+    // `input_tokens` includes both cache counts; `output_tokens` includes the reasoning.
+    let fresh = usage
+        .input_tokens
+        .checked_sub(cached.checked_add(written)?)?;
+    Some(TokenUsage {
+        input_tokens: fresh,
+        output_tokens: usage.output_tokens,
+        cache_creation_input_tokens: written,
+        cache_read_input_tokens: cached,
+    })
+}
+
 fn report_dropped_warnings_for(events: &[AssistantEvent], sink: &mut impl Write, label: &str) {
     for event in events {
         if let AssistantEvent::ProviderWarning(message) = event {
@@ -838,8 +1017,25 @@ fn parse_sse_frame(
         tool_calls,
         completed,
         stream_error,
-        ResponsesFlavor::Codex.label(),
+        &mut FrameContext::subscription(ResponsesFlavor::Codex.label()),
     );
+}
+
+struct FrameContext<'a> {
+    label: &'a str,
+    platform: bool,
+    serving: Option<String>,
+}
+
+#[cfg(test)]
+impl<'a> FrameContext<'a> {
+    fn subscription(label: &'a str) -> Self {
+        Self {
+            label,
+            platform: false,
+            serving: None,
+        }
+    }
 }
 
 fn parse_sse_frame_for(
@@ -848,7 +1044,7 @@ fn parse_sse_frame_for(
     tool_calls: &mut Vec<PendingCall>,
     completed: &mut bool,
     stream_error: &mut Option<String>,
-    label: &str,
+    context: &mut FrameContext<'_>,
 ) {
     parse_sse_frame_with_warnings_for(
         frame,
@@ -857,7 +1053,7 @@ fn parse_sse_frame_for(
         completed,
         stream_error,
         &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
-        label,
+        context,
     );
 }
 
@@ -878,7 +1074,7 @@ fn parse_sse_frame_with_warnings(
         completed,
         stream_error,
         warnings,
-        ResponsesFlavor::Codex.label(),
+        &mut FrameContext::subscription(ResponsesFlavor::Codex.label()),
     );
 }
 
@@ -889,8 +1085,9 @@ fn parse_sse_frame_with_warnings_for(
     completed: &mut bool,
     stream_error: &mut Option<String>,
     warnings: &mut impl Write,
-    flavor_label: &str,
+    context: &mut FrameContext<'_>,
 ) {
+    let flavor_label = context.label;
     // `strip_prefix("event:")` + `.trim()` (not the exact "event: " literal)
     // so `event:foo`, `event:\tfoo` and a trailing `\r` left by a
     // CRLF-delimited stream all parse the same as `event: foo` — the same
@@ -1092,53 +1289,25 @@ fn parse_sse_frame_with_warnings_for(
             );
             warn(events, message);
         }
-        "response.failed" | "error" | "response.incomplete" => {
-            // Server-side failures (quota, content policy, 5xx surfaced as
-            // events) MUST NOT vanish into `_ => {}`: the user would see only
-            // a generic "may be truncated" warning with the cause discarded
-            // (multi-agent review R2). Extract and surface the reason.
-            let reason = [
-                "/response/error/message",
-                "/error/message",
-                "/error",
-                "/message",
-                "/response/incomplete_details/reason",
-            ]
-            .into_iter()
-            .filter_map(|path| value.pointer(path).and_then(Value::as_str))
-            .find(|text| !text.trim().is_empty())
-            .unwrap_or("no message in error event");
-            let code = value
-                .pointer("/response/error/code")
-                .or_else(|| value.pointer("/error/code"))
-                .and_then(Value::as_str)
-                .unwrap_or(event_type);
-            // chela#1075: a `code` that is empty or prints as nothing is no label; the event
-            // type names the line instead of an `(<unprintable error text>)` placeholder.
-            let label = if chela_transport::scrub::scrub_one_line(code)
-                .trim()
-                .is_empty()
-            {
-                event_type
-            } else {
-                code
-            };
-            let _ = writeln!(
-                warnings,
-                "[{flavor_label}] stream error event ({}): {}",
-                one_line(label),
-                one_line(reason)
-            );
-            if stream_error.is_none() {
-                *stream_error = Some(format!(
-                    "{event_type} ({}): {}",
-                    one_line(label),
-                    one_line(reason)
-                ));
-            }
-        }
-        "response.completed" => {
+        // Like Chat Completions' finish_reason=length, a platform output cap is a
+        // normal stop with any partial text and reported usage, not a provider outage.
+        "response.completed" | "response.incomplete"
+            if event_type == "response.completed"
+                || (context.platform
+                    && value
+                        .pointer("/response/incomplete_details/reason")
+                        .and_then(Value::as_str)
+                        == Some("max_output_tokens")) =>
+        {
             *completed = true;
+            if context.platform {
+                context.serving = value
+                    .pointer("/response/model")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                events.extend(platform_usage(data, &value).map(AssistantEvent::Usage));
+                return;
+            }
             // chela#869 R5/R17: a missing output count or any invalid count means usage is
             // missing, not zero. Input and cache counts can be absent.
             let readable = |v: Option<&Value>| {
@@ -1170,6 +1339,58 @@ fn parse_sse_frame_with_warnings_for(
                     cache_creation_input_tokens: 0,
                     cache_read_input_tokens: cached as u32,
                 }));
+            }
+        }
+        "response.failed" | "error" | "response.incomplete" => {
+            // Server-side failures (quota, content policy, 5xx surfaced as
+            // events) MUST NOT vanish into `_ => {}`: the user would see only
+            // a generic "may be truncated" warning with the cause discarded
+            // (multi-agent review R2). Extract and surface the reason.
+            let reason = [
+                "/response/error/message",
+                "/error/message",
+                "/error",
+                "/message",
+                "/response/incomplete_details/reason",
+            ]
+            .into_iter()
+            .filter_map(|path| value.pointer(path).and_then(Value::as_str))
+            .find(|text| !text.trim().is_empty())
+            .unwrap_or("no message in error event");
+            let code = value
+                .pointer("/response/error/code")
+                .or_else(|| value.pointer("/error/code"))
+                .or_else(|| value.get("code").filter(|_| context.platform))
+                .and_then(Value::as_str)
+                .unwrap_or(event_type);
+            // chela#1075: a `code` that is empty or prints as nothing is no label; the event
+            // type names the line instead of an `(<unprintable error text>)` placeholder.
+            let label = if chela_transport::scrub::scrub_one_line(code)
+                .trim()
+                .is_empty()
+            {
+                event_type
+            } else {
+                code
+            };
+            // The platform error is shown once, by the caller, which knows the configured
+            // secrets; this writer does not.
+            if !context.platform {
+                let _ = writeln!(
+                    warnings,
+                    "[{flavor_label}] stream error event ({}): {}",
+                    one_line(label),
+                    one_line(reason)
+                );
+            }
+            if stream_error.is_none() {
+                // As on Chat Completions, the caller gets the platform text as sent: folded
+                // here, a configured secret with a line break would no longer match.
+                *stream_error = Some(if context.platform {
+                    format!("{event_type} ({label}): {reason}")
+                } else {
+                    format!("{event_type} ({}): {}", one_line(label), one_line(reason))
+                });
             }
         }
         _ => {}
@@ -1317,7 +1538,7 @@ mod tests {
             &mut false,
             &mut None,
             &mut warnings,
-            "grok-sub",
+            &mut FrameContext::subscription("grok-sub"),
         );
         let line = String::from_utf8(warnings).unwrap();
         assert!(line.starts_with("[grok-sub] stream error event"), "{line}");
@@ -1357,6 +1578,90 @@ mod tests {
         assert_eq!(body["stream"], true);
         assert!(body.get("max_output_tokens").is_none());
         assert!(body.get("previous_response_id").is_none());
+    }
+
+    #[test]
+    fn openai_responses_route_table() {
+        use crate::ProviderKind::{OpenAI, OpenCode};
+        let official = OpenAI.default_base_url();
+        for (model, expected) in [
+            ("gpt-5", false),
+            ("gpt-5.3-x", false),
+            ("gpt-5.4-mini", true),
+            ("gpt-5.10", true),
+            ("gpt-6", true),
+            ("gpt-6.1-terra", true),
+            ("gpt-5.4-2026-04-14", true),
+            ("gpt-6.1-terra[1m]", true),
+            ("o3", false),
+            ("gpt-4.1", false),
+            ("garbage", false),
+            ("gpt-6.nope", false),
+            ("gpt-6-", false),
+            ("gpt-5.4mini", false),
+        ] {
+            assert_eq!(
+                use_openai_responses(OpenAI, model, official),
+                expected,
+                "{model}"
+            );
+        }
+        assert!(use_openai_responses(
+            OpenAI,
+            "gpt-6",
+            "https://api.openai.com/v1/"
+        ));
+        assert!(!use_openai_responses(
+            OpenAI,
+            "gpt-6",
+            "http://127.0.0.1:1/v1"
+        ));
+        assert!(!use_openai_responses(OpenCode, "gpt-6", official));
+    }
+
+    /// Refs #24: the caller shows a platform error and knows the configured secrets, so the
+    /// parser prints nothing; the code at the top level of an `error` event is kept.
+    #[test]
+    fn openai_responses_stream_error_is_returned_not_printed() {
+        let frame = concat!(
+            "event: error\ndata: {\"type\":\"error\",\"code\":\"context_length_exceeded\",",
+            "\"message\":\"made-up\\nsecret\"}\n\n",
+        );
+        let run = |platform| {
+            let (mut error, mut printed) = (None, Vec::new());
+            let mut context = FrameContext::subscription("openai");
+            context.platform = platform;
+            parse_sse_frame_with_warnings_for(
+                frame,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut false,
+                &mut error,
+                &mut printed,
+                &mut context,
+            );
+            (error.unwrap(), String::from_utf8(printed).unwrap())
+        };
+        let (error, printed) = run(true);
+        assert_eq!(error, "error (context_length_exceeded): made-up\nsecret");
+        assert_eq!(printed, "");
+        // The subscription flavors keep their line and label.
+        let (error, printed) = run(false);
+        assert_eq!(error, "error (error): made-up secret");
+        assert!(printed.contains("made-up secret"), "{printed}");
+    }
+
+    #[test]
+    fn openai_responses_only_sends_bearer_and_content_type() {
+        let client = ResponsesApiClient::new(Credential::new("fixture"), "not-for-openai".into())
+            .with_flavor(ResponsesFlavor::OpenAI {
+                max_output_tokens: 123,
+            });
+        let headers = client.request_headers(&request_with_key("key")).unwrap();
+        assert_eq!(headers.len(), 2, "{headers:?}");
+        assert_eq!(headers[CONTENT_TYPE], "application/json");
+        assert_eq!(headers[AUTHORIZATION], "Bearer fixture");
+        assert!(headers[AUTHORIZATION].is_sensitive());
     }
 
     fn request_with_key(key: &str) -> ResponsesApiRequest {

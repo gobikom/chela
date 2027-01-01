@@ -1,0 +1,1 @@
+| 2027-01-02 | crates/chela-tools/src/lib.rs,crates/chela-context/src/usage.rs | Preserve OpenAI API-key runtime behavior on the shared Responses adapter; builtin gpt-6.2-sol rates with the long-prompt rule of gpt-6.1-terra | Refs #24 |

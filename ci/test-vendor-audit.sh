@@ -832,6 +832,18 @@ if len(keep) == len(lines): sys.exit("no dated row names " + f)
 open(p, "w", encoding="utf-8").write("\n".join(keep))
 PY
   mkdir -p "$PT_TREE/patches.d"
+  # A real fragment may name usage.rs as well: drop those rows, and a fragment left empty.
+  python3 - "$PT_TREE/patches.d" "$UF" <<'PY'
+import os, sys
+d, f = sys.argv[1:3]
+for name in os.listdir(d):
+    p = os.path.join(d, name)
+    lines = open(p, encoding="utf-8").read().splitlines(True)
+    keep = [l for l in lines if f not in l]
+    if len(keep) == len(lines): continue
+    if "".join(keep).strip(): open(p, "w", encoding="utf-8").write("".join(keep))
+    else: os.remove(p)
+PY
 }
 pt_usage_reset; pt_expect_fail "usage.rs with no dated row anywhere" "no dated PATCHES entry: $UF"
 pt_usage_reset; printf '| 2026-01-02 | removed:%s.old | c | w |\n' "$UF" > "$PT_TREE/patches.d/9100-probe.md"
