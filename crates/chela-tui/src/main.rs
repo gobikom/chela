@@ -1077,7 +1077,62 @@ fn claim_child() -> signals::PanelChild {
     counted
 }
 
+#[cfg(target_os = "macos")]
+fn use_terminal_stdin() {
+    use std::ffi::CStr;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::{
+        fd::{AsRawFd, IntoRawFd},
+        unix::ffi::OsStrExt,
+    };
+
+    let tty_name = |fd| {
+        let mut buf = [0_u8; libc::PATH_MAX as usize];
+        // SAFETY: ttyname_r writes at most the size of this live buffer, including a NUL.
+        if unsafe { libc::ttyname_r(fd, buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+            return None;
+        }
+        CStr::from_bytes_until_nul(&buf).ok().map(CStr::to_owned)
+    };
+    if std::io::stdin().is_terminal()
+        && tty_name(libc::STDIN_FILENO).is_none_or(|name| name.as_bytes() != b"/dev/tty")
+    {
+        return;
+    }
+    // kqueue cannot watch /dev/tty on macOS. Use its real device before crossterm
+    // or the signal watcher touches stdin. The plain path must keep the original fd.
+    for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        // Only borrow the controlling terminal, not a second tty used for output.
+        // SAFETY: tcgetpgrp only queries this descriptor.
+        if unsafe { libc::tcgetpgrp(fd) } < 0 {
+            continue;
+        }
+        let Some(name) = tty_name(fd).filter(|name| name.as_bytes() != b"/dev/tty") else {
+            continue;
+        };
+        let path = std::ffi::OsStr::from_bytes(name.as_bytes());
+        if let Ok(tty) = File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(path)
+        {
+            if tty.as_raw_fd() == libc::STDIN_FILENO {
+                // Stdin was closed, so open already installed the descriptor.
+                let _ = tty.into_raw_fd();
+                break;
+            }
+            // SAFETY: tty owns a live descriptor; dup2 replaces stdin atomically.
+            if unsafe { libc::dup2(tty.as_raw_fd(), libc::STDIN_FILENO) } >= 0 {
+                break;
+            }
+        }
+    }
+}
+
 fn run(mode: Mode, answers: Option<bool>, grouped: bool) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    use_terminal_stdin();
     let (tx, mut rx) = mpsc::channel();
     let bin = plain::chela_bin();
     let work = work_reads(&mode, &bin, std::env::var_os("PATH"));

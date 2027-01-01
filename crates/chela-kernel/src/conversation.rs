@@ -5565,14 +5565,20 @@ where
             // Still data for the model, not a runtime error.
             Err(error) => {
                 // chela#1378: the skill name is model-supplied and can carry a
-                // registered secret value. The stderr line is terminal/log output, so
-                // redact it; the model-facing result below is unchanged.
+                // registered secret value. Redact the stderr line for display, and
+                // use only model-facing redaction for the tool result below.
                 eprintln!(
                     "{}",
                     skill_prepare_failed_line(&self.tool_executor, &error.to_string())
                 );
                 return Ok(Some(SkillRunOutcome {
-                    output: format!("[ERROR skill prepare] {error}"),
+                    output: {
+                        let text = format!("[ERROR skill prepare] {error}");
+                        match self.tool_executor.display_redactor() {
+                            Some(redactor) => redactor.redact(&text),
+                            None => text,
+                        }
+                    },
                     is_error: true,
                 }));
             }
@@ -5684,9 +5690,20 @@ where
                 }
             }
         }
+        let max = chela_context::DEFAULT_MAX_OUTPUT_CHARS;
+        let output = match self
+            .tool_executor
+            .display_redactor()
+            .filter(|r| !r.is_empty())
+        {
+            Some(redactor) => {
+                let (masked, marks) = redactor.redact_marked(&output);
+                chela_context::truncate_output_masked(output, masked, &marks, max)
+            }
+            None => chela_context::truncate_output(output, max),
+        };
         Ok(Some(SkillRunOutcome {
-            output: chela_context::truncate_output(output, chela_context::DEFAULT_MAX_OUTPUT_CHARS)
-                .text,
+            output: output.text,
             is_error: failed,
         }))
     }
@@ -22421,6 +22438,93 @@ for line in sys.stdin:
             assert!(
                 bash_calls[1].contains("echo step-two"),
                 "second step must also run: {log:?}"
+            );
+        }
+
+        #[test]
+        fn skill_bash_model_result_masks_instructions_args_and_prepare_errors() {
+            use chela_context::redactor::SecretRedactor;
+            const VALUE: &str = "SyntheticCedarForSkill7419";
+            struct Executor(Option<SecretRedactor>);
+            impl ToolExecutor for Executor {
+                fn execute(&mut self, _: &str, _: &str) -> Result<String, ToolError> {
+                    Ok("already [REDACTED:SKILL_KEY]".to_string())
+                }
+                fn display_redactor(&self) -> Option<SecretRedactor> {
+                    self.0.clone()
+                }
+            }
+            impl SkillPreparer for Executor {
+                fn prepare_skill(&self, input: &str) -> Result<SkillExecution, ToolError> {
+                    let args = input
+                        .strip_prefix("args: ")
+                        .ok_or_else(|| ToolError::new(format!("no skill: {input}")))?;
+                    let raw_content = format!(
+                        "```bash run\necho ok\n```\nSecret {VALUE}; argument $ARGUMENTS.\n"
+                    );
+                    let content =
+                        crate::skill_engine::substitute_arguments_text(&raw_content, args);
+                    Ok(SkillExecution {
+                        has_bash_steps: true,
+                        steps: parse_skill(&content),
+                        args: args_map_from(args),
+                        raw_content,
+                    })
+                }
+            }
+            let redactor = SecretRedactor::new(&std::collections::HashMap::from([(
+                "SKILL_KEY".to_string(),
+                VALUE.to_string(),
+            )]));
+            let run = |input: &str, redactor| {
+                ConversationRuntime::new(
+                    Session::new(),
+                    OneToolCallApi {
+                        tool_name: "skill",
+                        tool_input: String::new(),
+                    },
+                    Executor(redactor),
+                    PermissionPolicy::allow_all(),
+                    system_prompt(),
+                )
+                .run_skill_bash_steps("call", input)
+                .unwrap()
+                .unwrap()
+                .output
+            };
+            assert_eq!(
+                run(VALUE, Some(redactor.clone())),
+                "[ERROR skill prepare] no skill: [REDACTED:SKILL_KEY]"
+            );
+            for seed in [5_u32, 731, 9031] {
+                let mut state = seed;
+                for _ in 0..32 {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let filler = "abc!".repeat(state as usize % 30);
+                    let args = format!("args: {filler} {VALUE} {filler}");
+                    let before = format!("already [REDACTED:SKILL_KEY]\n\n--- skill instructions ---\nSecret {VALUE}; argument {}.\n", &args[6..]);
+                    assert_eq!(run(&args, None), before);
+                    assert_eq!(run(&args, Some(redactor.clone())), redactor.redact(&before));
+                }
+            }
+            let budget = chela_context::DEFAULT_MAX_OUTPUT_CHARS;
+            let long_value = "Cedar7".repeat(170);
+            let args = format!(
+                "args: {}{long_value}{}",
+                "x".repeat(budget),
+                "y".repeat(11_500)
+            );
+            let before = run(&args, None);
+            assert!(before.contains("Cedar7") && !before.contains(&long_value));
+            let result = run(
+                &args,
+                Some(redactor.with_more([("LONG_KEY".into(), long_value)])),
+            );
+            assert!(!result.contains("Cedar7"));
+            assert!(result.contains("truncated"));
+            assert_eq!(
+                result.matches("[REDACTED:").count(),
+                result.matches(']').count() - 1 // the truncation notice has its own bracket
             );
         }
 

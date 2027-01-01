@@ -38,6 +38,15 @@ impl Tui {
     }
 
     fn spawn_program(tag: &str, program: &str, args: &[&str]) -> Self {
+        Self::spawn_with_stdout(tag, program, args, None)
+    }
+
+    fn spawn_with_stdout(
+        tag: &str,
+        program: &str,
+        args: &[&str],
+        stdout: Option<&OwnedFd>,
+    ) -> Self {
         let dir = std::env::temp_dir().join(format!("chela-tui-is-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for sub in ["work", "home", "tmp"] {
@@ -53,6 +62,7 @@ impl Tui {
         let (master, slave) = pty();
         let child = {
             let mut cmd = Command::new(program);
+            let output = stdout.unwrap_or(&slave);
             cmd.args(args)
                 .current_dir(dir.join("work"))
                 .env_clear()
@@ -64,7 +74,7 @@ impl Tui {
                 .env("TERM", "xterm-256color")
                 .env("LANG", "en_US.UTF-8")
                 .stdin(Stdio::from(slave.try_clone().unwrap()))
-                .stdout(Stdio::from(slave.try_clone().unwrap()))
+                .stdout(Stdio::from(output.try_clone().unwrap()))
                 .stderr(Stdio::from(slave.try_clone().unwrap()));
             // SAFETY: only async-signal-safe calls between fork and exec.
             unsafe {
@@ -218,6 +228,60 @@ fn raw_mode(fd: i32) -> bool {
     let mut now: libc::termios = unsafe { std::mem::zeroed() };
     assert_eq!(unsafe { libc::tcgetattr(fd, &mut now) }, 0);
     now.c_lflag & libc::ICANON == 0
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn replay_draws_and_accepts_ctrl_c_with_unusual_stdin() {
+    for input in ["/dev/null", "/dev/tty"] {
+        let program = env!("CARGO_BIN_EXE_chela-tui");
+        let start = "printf '\\n' > replay.jsonl; exec \"$1\" --replay replay.jsonl < \"$2\"";
+        let mut tui = Tui::spawn_program(
+            input.rsplit('/').next().unwrap(),
+            "/bin/sh",
+            &["-c", start, "sh", program, input],
+        );
+        until(input, || tui.wrote("replay finished"));
+        let cpu = || {
+            let out = Command::new("/bin/ps")
+                .args(["-o", "time=", "-p", &tui.child.id().to_string()])
+                .output()
+                .unwrap();
+            let text = std::str::from_utf8(&out.stdout).unwrap().trim();
+            let (minutes, seconds) = text.split_once(':').unwrap();
+            minutes.parse::<f64>().unwrap() * 60.0 + seconds.parse::<f64>().unwrap()
+        };
+        let before = cpu();
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(cpu() - before < 1.0, "{input}: replay spun while idle");
+        tui.send(b"\x03");
+        until("ctrl+c exits replay", || {
+            tui.child.try_wait().unwrap().is_some_and(|s| {
+                assert!(s.success(), "{input}: {s}");
+                true
+            })
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn replay_leaves_a_second_terminal_out_of_raw_mode() {
+    let (_master, slave) = pty();
+    let program = env!("CARGO_BIN_EXE_chela-tui");
+    let start = "printf '\\n' > replay.jsonl; exec \"$1\" --replay replay.jsonl < /dev/tty";
+    let tui = Tui::spawn_with_stdout(
+        "split-tty",
+        "/bin/sh",
+        &["-c", start, "sh", program],
+        Some(&slave),
+    );
+    let input = tui.master.as_ref().unwrap().as_raw_fd();
+    // The cursor query goes to stdout, so its reply will not reach the input tty.
+    until("one terminal goes raw", || {
+        raw_mode(input) || raw_mode(slave.as_raw_fd())
+    });
+    assert!(line_mode(slave.as_raw_fd()), "stdout's terminal went raw");
 }
 
 #[test]

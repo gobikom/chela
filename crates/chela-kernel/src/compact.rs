@@ -1045,6 +1045,7 @@ fn held_line(lines: [String; 4], redactor: &SecretRedactor) -> String {
         let line: String = line.split_whitespace().collect();
         line.replace("[REDACTED:square-token]", "[REDACTED:api-key]")
             .replace("[REDACTED:docker-token]", "[REDACTED:api-key]")
+            .replace("[REDACTED:stripe-key]", "[REDACTED:api-key]")
     });
     let holds = |new: &str| bare.iter().all(|old| redactor.shows_no_more(new, old));
     let [masked, sink, ..] = lines;
@@ -1117,6 +1118,24 @@ fn reading_spans(text: &str, redactor: &SecretRedactor) -> Vec<Span> {
                 label: label.to_string(),
                 known: false,
             });
+        }
+    }
+    for prefix in ["sk_live_", "sk_test_", "rk_live_", "rk_test_"] {
+        for (start, _) in text.match_indices(prefix) {
+            let end = start
+                + 8
+                + text.as_bytes()[start + 8..]
+                    .iter()
+                    .take(247)
+                    .take_while(|b| b.is_ascii_alphanumeric())
+                    .count();
+            if final_mask(&text[start..end]) != text[start..end] {
+                spans.push(Span {
+                    range: start..end,
+                    label: "stripe-key".to_string(),
+                    known: false,
+                });
+            }
         }
     }
     spans
@@ -1646,6 +1665,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn off_process_lines_mask_stripe_keys_split_by_controls() {
+        let text = format!("bad {}_te\u{7}st_{} end", "rk", "Ab3".repeat(10));
+        assert_eq!(
+            super::off_process_text(&text, None),
+            "bad [REDACTED:stripe-key] end"
+        );
     }
 
     /// What `off_process_text` may not show more than, each alone: the two orders before
