@@ -2,10 +2,10 @@
 # is not repeated after a rollback, one-shot signals write a bounded process_end, and the
 # remaining session stderr messages survive a closed stderr.
 # Measured production LOC from scripts/loc-count.py against main, tests excluded:
-# chela-kernel 24205 to 24261,
-# chela-tools 30574 to 30606,
+# chela-kernel 24231 to 24287,
+# chela-tools 30618 to 30650,
 # chela-transport 13343 to 13461,
-# chela 33188 to 33271.
+# chela 33200 to 33283.
 [budgets]
 chela-kernel = 56
 chela-tools = 32
