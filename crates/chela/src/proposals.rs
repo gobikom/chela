@@ -272,6 +272,7 @@ pub(crate) fn proposals_arg(trimmed: &str) -> Option<&str> {
 
 /// Runs `/proposals list|show <id>|approve <id>|reject <id>` and returns the text to print.
 /// `run` executes an approved proposal; `redact` cleans text before it is shown or stored.
+#[cfg(test)]
 pub(crate) fn command(
     arg: &str,
     u: &Unattended,

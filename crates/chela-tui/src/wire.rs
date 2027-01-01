@@ -16,15 +16,29 @@ const NOT_HERE: &str =
     "is not available while approvals are answered here; restart with --no-answer-approvals";
 
 #[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
-pub use chela_transport::session_spool::reader::one_typed_line;
+pub use chela_transport::text::{bad_steer_char, describe_hidden_char, steer_refusal};
+#[cfg(not(any(target_os = "linux", target_os = "macos", all(test, unix))))]
+pub fn bad_steer_char(text: &str) -> Option<char> {
+    text.chars()
+        .find(|c| c.is_control() && *c != '\t' || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos", all(test, unix))))]
+pub fn describe_hidden_char(c: char) -> String {
+    let name = if c == '\n' { " line break" } else { "" };
+    format!("U+{:04X}{name}", c as u32)
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos", all(test, unix))))]
+pub fn steer_refusal(text: &str) -> Option<String> {
+    let rest = text.trim().strip_prefix("/steer")?;
+    let command = rest.starts_with(|c: char| c.is_whitespace() || c.is_control());
+    let bad = bad_steer_char(rest).filter(|_| command)?;
+    Some(format!(
+        "/steer takes one line, without control characters: {}",
+        describe_hidden_char(bad)
+    ))
+}
 #[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
 use chela_transport::session_spool::reader::{command_args_ok, COMMAND_NAMES};
-#[cfg(not(any(target_os = "linux", target_os = "macos", all(test, unix))))]
-pub fn one_typed_line(text: &str) -> bool {
-    !text
-        .chars()
-        .any(|c| c.is_control() && c != '\t' || matches!(c, '\u{2028}' | '\u{2029}'))
-}
 /// No session has the channel on another system.
 #[cfg(not(any(target_os = "linux", target_os = "macos", all(test, unix))))]
 const COMMAND_NAMES: [&str; 0] = [];
@@ -201,14 +215,12 @@ pub fn frame_for(text: &str, skills: &[Listed], commands: Option<&[String]>) -> 
     if matches!(line, "STOP" | "/stop") {
         return Ok(json!({"type": "interrupt"}));
     }
+    if let Some(why) = steer_refusal(line) {
+        return Err(Error::other(why));
+    }
     if let Some(rest) = line.strip_prefix("/steer").filter(|rest| {
         rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || c.is_control())
     }) {
-        if !one_typed_line(line) {
-            return Err(Error::other(
-                "/steer takes one line, without control characters",
-            ));
-        }
         let rest = rest.trim();
         if rest.is_empty() {
             return Err(Error::other("/steer needs text: /steer <text>"));
@@ -450,10 +462,12 @@ mod tests {
                     let text = format!("/{name}{args}");
                     let frame = frame_with(&text, &commands);
                     if name == "steer" {
-                        assert_eq!(
-                            frame,
-                            Err("/steer takes one line, without control characters".into()),
-                            "{text:?}"
+                        let why = frame.unwrap_err();
+                        assert!(
+                            why.starts_with(
+                                "/steer takes one line, without control characters: U+"
+                            ),
+                            "{text:?}: {why}"
                         );
                     } else if c == '\n' {
                         assert_eq!(frame, Ok(json!({"type": "prompt", "text": text})));
@@ -469,6 +483,40 @@ mod tests {
         );
         let text = "/steering a\nb";
         assert_eq!(frame(text), Ok(json!({"type": "prompt", "text": text})));
+    }
+
+    /// A steer refusal names the character that caused it; an invisible character
+    /// around `/steer` is refused only when the line is a `/steer` line once removed.
+    #[cfg(unix)]
+    #[test]
+    fn steer_refusal_names_the_character_and_catches_invisible_obfuscation() {
+        let why = frame("/steer\x07x").unwrap_err();
+        assert!(
+            why.starts_with("/steer takes one line, without control characters"),
+            "{why}"
+        );
+        assert!(why.contains("U+0007"), "{why}");
+        // Emoji and some scripts need the zero-width characters in the text itself.
+        for text in [
+            "use \u{2764}\u{FE0F}",
+            "\u{1F468}\u{200D}\u{1F469}",
+            "a\u{200C}b",
+        ] {
+            let sent = frame(&format!("/steer {text}")).unwrap();
+            assert_eq!(sent["text"], text);
+        }
+        let why = frame("\u{200B}/steer x").unwrap_err();
+        assert!(why.contains("U+200B zero width space"), "{why}");
+        let why = frame("/steer\u{200B} x").unwrap_err();
+        assert!(why.contains("U+200B zero width space"), "{why}");
+        assert_eq!(
+            frame("/steer\u{200B}x"),
+            Ok(json!({"type": "prompt", "text": "/steer\u{200B}x"}))
+        );
+        assert_eq!(
+            frame("\u{200B}/steering x"),
+            Ok(json!({"type": "prompt", "text": "\u{200B}/steering x"}))
+        );
     }
 
     /// The channel comes first, chela chooses the sandbox, and a user command setting wins.

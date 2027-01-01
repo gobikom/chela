@@ -540,7 +540,7 @@ impl HaltLatch {
         let path = hold
             .path
             .as_deref()
-            .filter(|path| matches!(read_stop(path), Ok(Some((Stop::Hard, _)))));
+            .filter(|path| matches!(read_stop(path), Ok(Some((Stop::Hard, _))) | Err(_)));
         let event = stop_event(Stop::Hard, path);
         hold.reported = true;
         drop(hold);
@@ -1769,9 +1769,7 @@ pub(crate) fn repl_command_reply(
         }
         (None, Some(_)) => (
             "unavailable",
-            "[proactive] not armed (a STOP file was present at start); only /proactive resume \
-             applies"
-                .to_string(),
+            "[proactive] not armed (a STOP file was present at start)".to_string(),
         ),
         (None, None) => return None,
     };
@@ -1783,20 +1781,23 @@ pub(crate) fn repl_command_reply(
             ..
         } = h.halt.read();
         if stop != Stop::None {
-            let line = if unreadable && path.is_none() {
-                "[proactive] hard STOP still in force (a STOP file cannot be read): wakes held; \
-                 fix the file, then /proactive resume"
-                    .to_string()
-            } else {
-                stop_status_line(stop, path.as_deref())
+            let line = match (stop, path.as_deref(), unreadable) {
+                (Stop::Hard, None, true) => {
+                    "[proactive] hard STOP still in force (a STOP file cannot be read): wakes held; \
+                     fix or remove the file first, then /proactive resume"
+                        .to_string()
+                }
+                (Stop::Soft, path, true) => format!(
+                    "[proactive] STOP file cannot be read ({}): wakes held; remove the file to end \
+                     the STOP",
+                    path.map(Path::to_string_lossy).unwrap_or_default()
+                ),
+                (stop, path, _) => stop_status_line(stop, path),
             };
             if let Some(p) = armed.filter(|p| p.halt.arm_on_resume.load(Ordering::SeqCst)) {
                 text = line;
-                if path.is_some() {
-                    text.push_str("; remove the file, then /proactive resume");
-                    if wake_allowed(p) {
-                        text.push_str(" to start wakes");
-                    }
+                if stop == Stop::Hard && path.is_some() && wake_allowed(p) {
+                    text.push_str(" to start wakes");
                 }
                 if let Some(budget) = &p.budget {
                     text.push('\n');
@@ -1844,9 +1845,9 @@ pub(crate) fn latched_line(hard: bool, path: &str) -> String {
     format!(
         "[proactive] STOP file present ({path}): wakes held{}",
         if hard {
-            "; cancelling running agents"
+            "; cancelling running agents; remove or change the file first, then /proactive resume"
         } else {
-            ""
+            "; remove the file to end the STOP"
         }
     )
 }
@@ -2644,6 +2645,54 @@ mod tests {
         }
     }
 
+    /// Soft and unreadable STOP files end when removed; they must not name a resume
+    /// that does nothing. A held hard STOP names resume, and says the file goes first.
+    #[cfg(unix)]
+    #[test]
+    fn status_names_what_helps_for_soft_unreadable_and_hard_stop() {
+        for unreadable in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            if unreadable {
+                std::fs::create_dir_all(home.path().join("proactive/STOP")).unwrap();
+            } else {
+                write_stop(home.path(), "STOP", "soft");
+            }
+            let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+            let setup = setup(hub, home.path().into(), "test", None, None);
+            let halt = setup.control();
+            let armed = match &setup {
+                Setup::Armed(p) => Some(p),
+                Setup::Unarmed(_) => None,
+            };
+            let command =
+                |arg| repl_command_reply(arg, armed, Some(&halt), Instant::now(), &mut |_| {});
+            let (_, status) = command("status").unwrap();
+            assert!(!status.contains("/proactive resume"), "{status}");
+            assert!(status.contains("remove the file"), "{status}");
+        }
+        let home = tempfile::tempdir().unwrap();
+        let path = write_stop(home.path(), "STOP", "hard");
+        let hub = Arc::new(WakeHub::new(MIN_WAKE_GAP));
+        let setup = setup(hub, home.path().into(), "test", None, None);
+        let halt = setup.control();
+        let Setup::Armed(p) = &setup else {
+            panic!("armed")
+        };
+        let command =
+            |arg| repl_command_reply(arg, Some(p), Some(&halt), Instant::now(), &mut |_| {});
+        let (_, status) = command("status").unwrap();
+        assert!(status.contains(&path.display().to_string()), "{status}");
+        assert!(status.contains("remove"), "{status}");
+        assert!(status.contains("/proactive resume"), "{status}");
+        assert!(
+            status.find("remove").unwrap() < status.find("/proactive resume").unwrap(),
+            "{status}"
+        );
+        std::fs::remove_file(&path).unwrap();
+        let (_, status) = command("status").unwrap();
+        assert!(status.contains("/proactive resume releases it"), "{status}");
+    }
+
     /// chela#715: with the latch held and a STOP file unreadable, status names the
     /// refusal's own first step instead of claiming resume releases the hold.
     #[cfg(unix)]
@@ -2671,7 +2720,7 @@ mod tests {
             let (_, status) = command("status");
             assert!(status.contains("hard STOP still in force"), "{status}");
             assert!(
-                status.contains("fix the file, then /proactive resume"),
+                status.contains("fix or remove the file first, then /proactive resume"),
                 "{status}"
             );
             assert!(!status.contains("resume releases it"), "{status}");
@@ -3299,10 +3348,7 @@ mod tests {
         );
         assert_eq!(
             repl_command("status", None, Some(&control), now),
-            Some(
-                "[proactive] not armed (a STOP file was present at start); only /proactive resume applies"
-                    .to_string()
-            )
+            Some("[proactive] not armed (a STOP file was present at start)".to_string())
         );
         assert_eq!(repl_command("x", None, None, now), None);
         assert_eq!(repl_command("resume", None, None, now), None);
@@ -3321,11 +3367,11 @@ mod tests {
         );
         assert_eq!(
             latched_line(true, "/h/STOP"),
-            "[proactive] STOP file present (/h/STOP): wakes held; cancelling running agents"
+            "[proactive] STOP file present (/h/STOP): wakes held; cancelling running agents; remove or change the file first, then /proactive resume"
         );
         assert_eq!(
             latched_line(false, "/h/STOP"),
-            "[proactive] STOP file present (/h/STOP): wakes held"
+            "[proactive] STOP file present (/h/STOP): wakes held; remove the file to end the STOP"
         );
     }
 

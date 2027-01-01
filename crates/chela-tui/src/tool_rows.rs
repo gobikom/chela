@@ -64,14 +64,79 @@ pub fn confinement_override(doc: &Value, is_result: bool) -> bool {
             .is_some_and(|mode| mode != "workspace-only")
 }
 
+/// A cache stub for a read or search call, and how many calls it counts as.
+/// Only a successful result whose plain text starts with the kernel notice for this
+/// tool counts: a failed call is never one, and the same text inside JSON file content
+/// is an object result, not this notice.
+pub fn cache_hit_count(name: &str, result: &Value, doc: &Value) -> Option<usize> {
+    if !matches!(kind(name), Some(Kind::Read | Kind::Search))
+        || doc.is_object()
+        || result["is_error"].as_bool() != Some(false)
+        || (!result["status"].is_null() && result["status"]["code"] != "ok")
+    {
+        return None;
+    }
+    let out = result["output"].as_str()?;
+    let tail = out.strip_prefix("[chela: identical to an earlier ")?;
+    if let Some(after) = tail.strip_prefix('`') {
+        let tool = after.split('`').next()?;
+        if tool != name {
+            return None;
+        }
+    }
+    let n = if name == "read_files" {
+        read_files_stub_count(out).unwrap_or(1)
+    } else {
+        1
+    };
+    Some(n)
+}
+
+fn read_files_stub_count(text: &str) -> Option<usize> {
+    let rest = text.split_once("files=")?.1;
+    if !rest.starts_with('[') {
+        return None;
+    }
+    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+    for (i, c) in rest.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '[' | '{' => depth += 1,
+            ']' | '}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    let files: Vec<Value> = serde_json::from_str(&rest[..=i]).ok()?;
+                    return Some(files.len().max(1));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 pub fn quiet_count(name: &str, result: &Value, doc: &Value, diff: bool) -> Option<usize> {
     if result["is_error"].as_bool() != Some(false)
-        // The kernel cuts long output in the middle, which leaves no JSON object.
-        || !doc.is_object()
-        || doc["truncated"] == true
         || (!result["status"].is_null() && result["status"]["code"] != "ok")
         || diff
     {
+        return None;
+    }
+    if let Some(n) = cache_hit_count(name, result, doc) {
+        return Some(n);
+    }
+    // The kernel cuts long output in the middle, which leaves no JSON object.
+    if !doc.is_object() || doc["truncated"] == true {
         return None;
     }
     match name {

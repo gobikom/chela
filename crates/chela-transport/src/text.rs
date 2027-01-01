@@ -4162,6 +4162,101 @@ fn emoji_tag_len(rest: &[char]) -> Option<usize> {
     RGI.contains(&payload.as_str()).then_some(end + 1)
 }
 
+/// Short name of a hidden character for a refusal that names it; `None` when there is none.
+#[must_use]
+pub fn hidden_char_name(c: char) -> Option<&'static str> {
+    Some(match c {
+        '\n' => "line break",
+        '\u{00AD}' => "soft hyphen",
+        '\u{034F}' => "combining grapheme joiner",
+        '\u{061C}' => "arabic letter mark",
+        '\u{180E}' => "mongolian vowel separator",
+        '\u{200B}' => "zero width space",
+        '\u{200C}' => "zero width non-joiner",
+        '\u{200D}' => "zero width joiner",
+        '\u{200E}' => "left-to-right mark",
+        '\u{200F}' => "right-to-left mark",
+        '\u{2028}' => "line separator",
+        '\u{2029}' => "paragraph separator",
+        '\u{202A}' => "left-to-right embedding",
+        '\u{202B}' => "right-to-left embedding",
+        '\u{202C}' => "pop directional formatting",
+        '\u{202D}' => "left-to-right override",
+        '\u{202E}' => "right-to-left override",
+        '\u{2060}' => "word joiner",
+        '\u{2066}' => "left-to-right isolate",
+        '\u{2067}' => "right-to-left isolate",
+        '\u{2068}' => "first strong isolate",
+        '\u{2069}' => "pop directional isolate",
+        '\u{FEFF}' => "byte order mark",
+        _ => return None,
+    })
+}
+
+/// A character as a message names it: `U+200B zero width space`, or `U+0007` alone.
+#[must_use]
+pub fn describe_hidden_char(c: char) -> String {
+    match hidden_char_name(c) {
+        Some(name) => format!("U+{:04X} {name}", c as u32),
+        None => format!("U+{:04X}", c as u32),
+    }
+}
+
+/// A control character but tab, a line separator, or a character that shows nothing.
+fn is_hidden_char(c: char) -> bool {
+    bad_steer_char(c.encode_utf8(&mut [0; 4])).is_some()
+        || is_bidi_or_invisible(c)
+        || matches!(
+            c,
+            '\u{200C}'
+                | '\u{200D}'
+                | '\u{115F}'
+                | '\u{1160}'
+                | '\u{17B4}'
+                | '\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{2800}'
+                | '\u{FFA0}'
+                | '\u{FFF0}'..='\u{FFF8}'
+                | '\u{E0000}'..='\u{E0FFF}'
+        )
+}
+
+/// The first character of `text` a steer line may not carry: a control character but tab, or
+/// a line or paragraph separator. Emoji and some scripts need the zero-width ones.
+#[must_use]
+pub fn bad_steer_char(text: &str) -> Option<char> {
+    text.chars()
+        .find(|c| c.is_control() && *c != '\t' || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
+fn is_steer_command(line: &str) -> bool {
+    line == "/steer"
+        || line
+            .strip_prefix("/steer")
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_whitespace() || c.is_control()))
+}
+
+/// The refusal for a `/steer` line that carries a control character, or for a line that is one
+/// only once the characters that show nothing are taken away.
+#[must_use]
+pub fn steer_refusal(text: &str) -> Option<String> {
+    let line = text.trim();
+    let bad = if is_steer_command(line) {
+        bad_steer_char(line)?
+    } else {
+        let shown: String = line.chars().filter(|c| !is_hidden_char(*c)).collect();
+        is_steer_command(&shown).then_some(())?;
+        line.chars().find(|c| is_hidden_char(*c))?
+    };
+    Some(format!(
+        "/steer takes one line, without control characters: {}",
+        describe_hidden_char(bad)
+    ))
+}
+
 /// chela#1014: the Unicode Cf (format) category — bidi embeddings, overrides, isolates
 /// and marks, zero-width and invisible operators, the soft hyphen, the BOM, tag
 /// characters — plus the combining grapheme joiner (U+034F), minus ZWNJ/ZWJ. The Arabic
