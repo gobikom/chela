@@ -9,9 +9,11 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
 #[cfg(unix)]
+mod draft;
+#[cfg(unix)]
 mod import;
 
-const USAGE: &str = "Usage: chela skills list [--json] | enable NAME [--json] | disable NAME [--json] | import <dir|file.md> [--name NAME] [--replace] [--json] | create NAME [--json]";
+const USAGE: &str = "Usage: chela skills list [--json] | enable NAME [--json] | disable NAME [--json] | import <dir|file.md> [--name NAME] [--replace] [--json] | create NAME [--from-last-task] [--json]";
 type Failure = (u8, &'static str);
 
 pub(super) fn run(args: &[String]) -> u8 {
@@ -41,9 +43,14 @@ fn command(args: &[&str]) -> Result<(), Failure> {
         #[cfg(unix)]
         ["import", rest @ ..] => import::run(rest)?,
         #[cfg(unix)]
-        ["create", name] => create(name, false)?,
+        ["create", name] => create(name, false, false)?,
         #[cfg(unix)]
-        ["create", name, "--json"] => create(name, true)?,
+        ["create", name, "--json"] => create(name, false, true)?,
+        #[cfg(unix)]
+        ["create", name, "--from-last-task"] => create(name, true, false)?,
+        #[cfg(unix)]
+        ["create", name, "--from-last-task", "--json"]
+        | ["create", name, "--json", "--from-last-task"] => create(name, true, true)?,
         _ => return Err((2, "usage")),
     }
     Ok(())
@@ -147,30 +154,34 @@ fn list(as_json: bool) -> Result<(), Failure> {
 }
 
 #[cfg(unix)]
-fn create(name: &str, as_json: bool) -> Result<(), Failure> {
+fn create(name: &str, from_last_task: bool, as_json: bool) -> Result<(), Failure> {
     if name.starts_with('-') {
         return Err((2, "usage"));
     }
     import::validate_name(name)?;
     let home = default_home().map_err(|_| (3, "home_unresolved"))?;
-    let enabled = !read_config(&home)
-        .map_err(classify)?
-        .disabled_skills()
-        .contains(name);
     let cwd = std::env::current_dir().map_err(|_| (3, "cwd_unresolved"))?;
     let target = import::Target::check(&cwd, name, false)?;
-    let text = format!(
-        "---\nname: {name}\ndescription: Replace this with a short description of the skill.\n---\n\n\
-         ## When to use\n\nDescribe when this skill helps.\n\n\
-         ## Steps\n\n1. Write the first step here.\n\n\
-         ## Checks\n\nDescribe how to tell the work is done.\n"
-    );
-    target.write(|dir| import::write_file(&dir.join("SKILL.md"), text.as_bytes()))?;
+    let enabled = if from_last_task {
+        draft::write(&home, &cwd, name, target)?;
+        false
+    } else {
+        let enabled = !read_config(&home)
+            .map_err(classify)?
+            .disabled_skills()
+            .contains(name);
+        let text = starter(name);
+        target.write(|dir| import::write_file(&dir.join("SKILL.md"), text.as_bytes()))?;
+        enabled
+    };
     if as_json {
-        println!(
-            "{}",
-            json!({"name": name, "location": "cwd", "enabled": enabled})
-        );
+        let mut result = json!({"name": name, "location": "cwd", "enabled": enabled});
+        if from_last_task {
+            result["from_last_task"] = json!(true);
+        }
+        println!("{result}");
+    } else if from_last_task {
+        println!("Created a disabled draft. Read and edit .claude/skills/{name}/SKILL.md, then run `chela skills enable {name}`.\nIt contains text from the earlier request; check it before committing.");
     } else {
         println!("created {name}");
         if !enabled {
@@ -178,6 +189,16 @@ fn create(name: &str, as_json: bool) -> Result<(), Failure> {
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn starter(name: &str) -> String {
+    format!(
+        "---\nname: \"{name}\"\ndescription: Replace this with a short description of the skill.\n---\n\n\
+         ## When to use\n\nDescribe when this skill helps.\n\n\
+         ## Steps\n\n1. Write the first step here.\n\n\
+         ## Checks\n\nDescribe how to tell the work is done.\n"
+    )
 }
 
 fn redactor() -> chela_context::redactor::SecretRedactor {
@@ -223,33 +244,13 @@ fn toggle(name: &str, enable: bool, as_json: bool) -> Result<(), Failure> {
         ));
     }
     let changed = edit_config(&home, |object| {
-        let mut names: BTreeSet<String> = match object.get("disabled_skills") {
-            None | Some(Value::Null) => BTreeSet::new(),
-            Some(Value::Array(items)) => items
-                .iter()
-                .map(|item| item.as_str().map(str::to_owned))
-                .collect::<Option<_>>()
-                .ok_or_else(|| (2, String::new()))?,
-            Some(_) => return Err((2, String::new())),
-        };
-        let changed = if enable {
-            if !names.remove(name) {
-                return match (builtin, found) {
-                    (true, _) => Err((1, "not_toggleable".into())),
-                    (_, true) => Ok(false),
-                    _ => Err((1, String::new())),
-                };
-            }
-            true
-        } else if names.len() >= 256 && !names.contains(name) {
-            return Err((1, "too_many".into()));
-        } else {
-            names.insert(name.to_owned())
-        };
-        if changed && names.is_empty() {
-            object.remove("disabled_skills");
-        } else if changed {
-            object.insert("disabled_skills".into(), json!(names));
+        let changed = set_disabled(object, name, !enable)?;
+        if enable && !changed {
+            return match (builtin, found) {
+                (true, _) => Err((1, "not_toggleable".into())),
+                (_, true) => Ok(false),
+                _ => Err((1, String::new())),
+            };
         }
         Ok(changed)
     })
@@ -263,6 +264,35 @@ fn toggle(name: &str, enable: bool, as_json: bool) -> Result<(), Failure> {
         println!("{} {name}", if enable { "enabled" } else { "disabled" });
     }
     Ok(())
+}
+
+fn set_disabled(
+    object: &mut serde_json::Map<String, Value>,
+    name: &str,
+    disabled: bool,
+) -> Result<bool, (u8, String)> {
+    let mut names: BTreeSet<String> = match object.get("disabled_skills") {
+        None | Some(Value::Null) => BTreeSet::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| item.as_str().map(str::to_owned))
+            .collect::<Option<_>>()
+            .ok_or_else(|| (2, String::new()))?,
+        Some(_) => return Err((2, String::new())),
+    };
+    let changed = if !disabled {
+        names.remove(name)
+    } else if names.len() >= 256 && !names.contains(name) {
+        return Err((1, "too_many".into()));
+    } else {
+        names.insert(name.to_owned())
+    };
+    if changed && names.is_empty() {
+        object.remove("disabled_skills");
+    } else if changed {
+        object.insert("disabled_skills".into(), json!(names));
+    }
+    Ok(changed)
 }
 
 #[cfg(test)]

@@ -921,7 +921,17 @@ pub(crate) fn edit_config_hooked(
     if create_home {
         fs::create_dir_all(home).map_err(|e| unchanged("create config directory", e))?;
     }
-    let _lock = lock(home)?;
+    let _lock = lock_config(home)?;
+    edit_config_locked(home, before_compare, mutate)
+}
+
+/// The caller holds `lock_config` across this edit and any dependent publication.
+pub(crate) fn edit_config_locked(
+    home: &Path,
+    before_compare: impl FnOnce(),
+    mutate: impl FnOnce(&mut serde_json::Map<String, Value>) -> Result<bool, Failure>,
+) -> Result<bool, Failure> {
+    let unchanged = |op, e: io::Error| before_rename(op, &e, None);
     let path = home.join("config.json");
     let old = snapshot(&path).map_err(snapshot_failure)?;
     let mut value = parse_config(old.as_ref().map_or(&[], |s| s.bytes.as_slice()))?;
@@ -976,7 +986,7 @@ fn sync_directory(result: io::Result<()>) -> Result<(), Failure> {
     })
 }
 
-fn lock(home: &Path) -> Result<File, Failure> {
+pub(crate) fn lock_config(home: &Path) -> Result<File, Failure> {
     let path = home.join(".config.json.lock");
     let file = OpenOptions::new()
         .read(true)
@@ -1145,7 +1155,7 @@ mod tests {
     fn another_fd_holding_lock_blocks_edit_for_five_seconds() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        let _held = lock(home).unwrap();
+        let _held = lock_config(home).unwrap();
         let start = Instant::now();
         let error = edit_in(
             home,

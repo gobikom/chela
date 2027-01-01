@@ -40,6 +40,8 @@ fn skill(dir: &Path, name: &str, description: &str) {
 
 fn run(f: &Fixture, cwd: &Path, args: &[&str], code: i32) -> (String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_chela"))
+        .env("HOME", &f.home)
+        .env("XDG_CONFIG_HOME", &f.home)
         .env("CHELA_HOME", &f.home)
         .env("SKILLS_CLI_ENV_CANARY", CANARY)
         .current_dir(cwd)
@@ -383,7 +385,7 @@ fn create_starter_in_cwd() {
     let dir = sub.join(".claude/skills/recap");
     let file = dir.join("SKILL.md");
     let text = fs::read_to_string(&file).unwrap();
-    assert!(text.starts_with("---\nname: recap\ndescription: Replace"));
+    assert!(text.starts_with("---\nname: \"recap\"\ndescription: Replace"));
     for heading in ["## When to use", "## Steps", "## Checks"] {
         assert!(text.contains(heading), "{text}");
     }

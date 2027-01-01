@@ -720,7 +720,9 @@ fn typed_words(prompt: &str) -> Option<&str> {
 /// names of the tools it called. `None` for what is not part of the chat: system and tool rows,
 /// injected notes (a steer is the user's own words and stays) and empty messages. Reasoning,
 /// tool inputs and tool results are never read.
-fn chat_entry(message: &ConversationMessage) -> Option<(&'static str, String, Vec<String>)> {
+pub(crate) fn chat_entry(
+    message: &ConversationMessage,
+) -> Option<(&'static str, String, Vec<String>)> {
     let mut texts = Vec::new();
     let mut tools = message.bridge_tools.clone();
     for block in &message.blocks {
@@ -751,7 +753,7 @@ fn chat_entry(message: &ConversationMessage) -> Option<(&'static str, String, Ve
 
 /// The summary, or the notice of a missing one, that compaction puts in place of older messages.
 /// It is stored as the user's and under a newer id than the messages kept after it.
-fn is_compaction_head(message: &ConversationMessage) -> bool {
+pub(crate) fn is_compaction_head(message: &ConversationMessage) -> bool {
     let text = message.plain_text();
     message.role == MessageRole::User
         && (text.starts_with(SUMMARY_PREFIX) || text.starts_with(FALLBACK_NOTICE))
@@ -924,7 +926,7 @@ fn cap_at(line: &str, cap: usize) -> String {
     format!("{}{ellipsis}", cut_keeping_markers(line, room))
 }
 
-fn cut_keeping_markers(text: &str, max_bytes: usize) -> &str {
+pub(crate) fn cut_keeping_markers(text: &str, max_bytes: usize) -> &str {
     let mut end = max_bytes.min(text.len());
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
