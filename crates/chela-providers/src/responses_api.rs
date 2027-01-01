@@ -203,8 +203,8 @@ pub struct ResponsesApiRequest {
     pub input: Vec<Value>,
     pub tools: Vec<Value>,
     /// chela#905: cache-routing key; same for every request in a process.
-    /// Sent as body `prompt_cache_key` and header `session_id` on every
-    /// request — a keyless request is unrepresentable (chela#920 R1 M2).
+    /// Sent as body `prompt_cache_key` on every request, and as header `session_id`
+    /// except on the platform endpoint — a keyless request is unrepresentable (chela#920 R1 M2).
     pub prompt_cache_key: String,
 }
 
@@ -374,7 +374,8 @@ impl ResponsesApiClient {
                 body["max_output_tokens"] = json!(max_output_tokens);
                 // The platform makes every property required when `strict` is left out; Chat
                 // Completions does not. Keep optional tool arguments optional.
-                for tool in body["tools"].as_array_mut().into_iter().flatten() {
+                let tools = body.get_mut("tools").and_then(Value::as_array_mut);
+                for tool in tools.into_iter().flatten() {
                     tool["strict"] = json!(false);
                 }
                 Some(max_output_tokens)
@@ -469,13 +470,21 @@ impl ResponsesApiClient {
         let end = stream::iter([Ok("\n\n".into())]);
         let mut stream = response.bytes_stream().chain(end);
 
-        while let Some(result) = stream.next().await {
-            let bytes = result.map_err(|error| {
+        // A warning can quote the server, and this writer does not know the configured
+        // secrets: the platform flavor returns its error only, as Chat Completions does.
+        let report_dropped = |events: &[AssistantEvent]| {
+            if max_output_tokens.is_none() {
                 report_dropped_warnings_for(
-                    &events,
+                    events,
                     &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
                     self.flavor.label(),
                 );
+            }
+        };
+
+        'read: while let Some(result) = stream.next().await {
+            let bytes = result.map_err(|error| {
+                report_dropped(&events);
                 ApiError::Http(error)
             })?;
             buffer.extend_from_slice(&bytes);
@@ -499,6 +508,11 @@ impl ResponsesApiClient {
                         sink.delta(delta);
                     }
                 }
+                // The first end of a metered turn counts: a broken connection or a second end
+                // after it must not replace its error or its usage.
+                if context.platform && (completed || stream_error.is_some()) {
+                    break 'read;
+                }
             }
         }
 
@@ -508,11 +522,7 @@ impl ResponsesApiClient {
         }
 
         if let Some(reason) = stream_error {
-            report_dropped_warnings_for(
-                &events,
-                &mut chela_transport::scrub::FinalMaskWriter::new(std::io::stderr()),
-                self.flavor.label(),
-            );
+            report_dropped(&events);
             return Err(ApiError::Api {
                 status: reqwest::StatusCode::BAD_GATEWAY,
                 error_type: Some("responses_stream_error".to_string()),
@@ -1309,11 +1319,13 @@ fn parse_sse_frame_with_warnings_for(
                 );
             }
             if stream_error.is_none() {
-                *stream_error = Some(format!(
-                    "{event_type} ({}): {}",
-                    one_line(label),
-                    one_line(reason)
-                ));
+                // As on Chat Completions, the caller gets the platform text as sent: folded
+                // here, a configured secret with a line break would no longer match.
+                *stream_error = Some(if context.platform {
+                    format!("{event_type} ({label}): {reason}")
+                } else {
+                    format!("{event_type} ({}): {}", one_line(label), one_line(reason))
+                });
             }
         }
         _ => {}
@@ -1548,7 +1560,7 @@ mod tests {
     fn openai_responses_stream_error_is_returned_not_printed() {
         let frame = concat!(
             "event: error\ndata: {\"type\":\"error\",\"code\":\"context_length_exceeded\",",
-            "\"message\":\"made-up-secret\"}\n\n",
+            "\"message\":\"made-up\\nsecret\"}\n\n",
         );
         let run = |platform| {
             let (mut error, mut printed) = (None, Vec::new());
@@ -1566,12 +1578,12 @@ mod tests {
             (error.unwrap(), String::from_utf8(printed).unwrap())
         };
         let (error, printed) = run(true);
-        assert_eq!(error, "error (context_length_exceeded): made-up-secret");
+        assert_eq!(error, "error (context_length_exceeded): made-up\nsecret");
         assert_eq!(printed, "");
         // The subscription flavors keep their line and label.
         let (error, printed) = run(false);
-        assert_eq!(error, "error (error): made-up-secret");
-        assert!(printed.contains("made-up-secret"), "{printed}");
+        assert_eq!(error, "error (error): made-up secret");
+        assert!(printed.contains("made-up secret"), "{printed}");
     }
 
     #[test]

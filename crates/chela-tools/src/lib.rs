@@ -7073,6 +7073,17 @@ mod unfinished_warning_tests {
         assert!(!body.to_string().contains("private goal A"));
     }
 
+    #[test]
+    fn openai_responses_without_tools_leaves_the_field_out() {
+        let (port, server) = serve_sse(OPENAI_COMPLETED, 1);
+        let mut client = openai_fixture(port);
+        client.allowed_tools.clear();
+        client.stream(snapshot_request()).unwrap();
+        let body = server.join().unwrap().pop().unwrap();
+        assert_eq!(body["max_output_tokens"], 123);
+        assert!(body.get("tools").is_none(), "{body}");
+    }
+
     /// Refs #24: a full usage settles at the real cost, also when the output limit ended the
     /// turn; a usage without its input count keeps the whole estimate.
     #[test]
@@ -7114,7 +7125,9 @@ mod unfinished_warning_tests {
         // 50 fresh x 1 + 20 written x 1.25 + 30 cached x 0.05 + 40 out x 5, rounded up.
         assert_eq!(used(OPENAI_COMPLETED), 277);
         assert_eq!(used(CAPPED), 277);
-        for sse in [NO_INPUT, TOO_MANY_CACHED] {
+        // The first end of the turn counts, not a cheaper one after it.
+        let two_ends: &str = Box::leak(format!("{NO_INPUT}{OPENAI_COMPLETED}").into_boxed_str());
+        for sse in [NO_INPUT, TOO_MANY_CACHED, two_ends] {
             let held = used(sse);
             assert!(held > 277, "{held}");
         }
