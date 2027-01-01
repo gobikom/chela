@@ -128,6 +128,11 @@ def test_partial_cost_of_an_excluded_run_is_marked(cost, cell):
     text = report.render([late, full], [ARMS[0]], allow_mixed=True)
     row = next(ln for ln in text.splitlines() if ln.startswith(f"| {ARMS[0]} | 1/1"))
     assert row.endswith(f"| {cell} |"), row
+    lost = rec_for_report(ARMS[0], 3, False, error="infra_error:auth", infra_signature="auth",
+                          cost_usd=None, cost_reserve_charged_usd=.6)
+    text = report.render([late, lost, full], [ARMS[0]], allow_mixed=True)
+    row = next(ln for ln in text.splitlines() if ln.startswith(f"| {ARMS[0]} | 1/1"))
+    assert row.endswith("-* |" if cell.startswith("-") else "| 0.2500* |"), row
 
 
 def test_stderr_still_open_at_the_join_limit_is_incomplete_even_if_the_reader_then_ends(monkeypatch):
@@ -214,8 +219,8 @@ def test_key_redacted_through_real_driver_and_fake_child(campaign, monkeypatch, 
     assert "<redacted>" in str(record["stderr_warning_samples"])
     if arm == ARMS[1]:
         assert "cost_usd" not in record and record["turn_cap"] is None
-        assert "cost_estimated_usd" not in record and record["metrics_missing"] is True  # a warning line
-        assert trailer["spent_usd"] == record["cost_reserve_charged_usd"]
+        assert record["cost_estimated_usd"] == pytest.approx(.000102)
+        assert trailer["spent_usd"] == .6  # the least charge
     else:
         assert record["cost_usd"] == .09 and record["turn_cap"] == 80
 
@@ -291,18 +296,18 @@ def test_helper_cost_counts_when_a_key_matches_an_event_name(campaign, monkeypat
     "echo 'WARNING: provider cached_tokens Some(2) > prompt_tokens 1; clamped' >&2; ",
     "head -c 40000000 /dev/zero >&2; ", "", "echo '[chela] a plain note' >&2; ",
     "printf '%s\n' '" + json.dumps({"type": "turn_retry", "attempt": 1, "max": 2}) + "'; ",
-    "echo '[chela] retrying turn 1 (attempt 1/2) after transient fault' >&2; ",
+    "echo 'chela: WARNING tool call running WITHOUT filesystem confinement' >&2; ",
 ], ids=["helper-start", "helper-end", "compaction", "provider-warning", "usage-warning", "long-stderr", "clean",
-        "note", "retry-event", "retry-line"])
+        "note", "retry-event", "plain-warning"])
 def test_each_sign_of_unseen_chela_spend_stops_alone(campaign, monkeypatch, extra):
     drive, out = campaign
     shell = extra + "printf '%s\n' '" + json.dumps(CHELA_END) + "'"
     monkeypatch.setitem(run.HARNESSES, ARMS[0], lambda *_: ["sh", "-c", shell])
     monkeypatch.setattr(run, "sandbox_cmd", lambda argv, *_a, **_kw: argv)
     monkeypatch.setattr(run, "run_one", REAL_RUN_ONE)
-    if extra == "" or "plain note" in extra:
+    if extra == "" or "plain note" in extra or "confinement" in extra:
         drive("--max-cost-usd", "5", arms=ARMS[0], reps=2)
-        assert json.loads(out.read_text().splitlines()[-1])["spent_usd"] == .18
+        assert json.loads(out.read_text().splitlines()[-1])["spent_usd"] == 1.2  # twice the least charge
         return
     with pytest.raises(SystemExit) as e:
         drive("--max-cost-usd", "5", arms=ARMS[0], reps=2)
@@ -312,11 +317,10 @@ def test_each_sign_of_unseen_chela_spend_stops_alone(campaign, monkeypatch, extr
 
 @pytest.mark.parametrize("extra,stops", [
     ("echo 'Reading prompt from stdin...' >&2; ", False),
-    ("echo 'WARN core: stream disconnected before completion: reset' >&2; ", True),
-    ("echo 'stream disconnected' >&2; ", True), ("echo 'request timed out' >&2; ", True),
+    ("echo 'Reconnecting... 1/5' >&2; ", False),  # the least charge covers it
     ("head -c 40000000 /dev/zero >&2; ", True),
     ("printf '%s\n' '{\"type\": \"turn.started\"}'; ", True),
-], ids=["note", "warn", "disconnect", "timeout", "long-stderr", "turn-without-an-end"])
+], ids=["note", "reconnect", "long-stderr", "turn-without-an-end"])
 def test_each_sign_of_unseen_codex_spend_stops_alone(campaign, monkeypatch, extra, stops):
     drive, out = campaign
     usage = {"input_tokens": 100, "cached_input_tokens": 40, "output_tokens": 5}
@@ -332,7 +336,39 @@ def test_each_sign_of_unseen_codex_spend_stops_alone(campaign, monkeypatch, extr
     else:
         drive("--max-cost-usd", "5", arms=ARMS[1], reps=2)
     trailer = json.loads(out.read_text().splitlines()[-1])
-    assert (trailer["attempted"], trailer.get("stopped")) == ((1, "unknown_cost") if stops else (2, None))
+    assert (trailer["attempted"], trailer.get("stopped"), trailer["spent_usd"]) == (
+        (1, "unknown_cost", .6) if stops else (2, None, 1.2))
+
+
+@pytest.mark.parametrize("arm", ARMS)
+def test_a_known_low_cost_is_charged_as_the_reserve_so_the_cap_bounds_the_runs(campaign, monkeypatch, arm):
+    drive, out = campaign
+    cost = {"cost_usd": .01, "usage_missing_calls": 0} if arm == ARMS[0] else {"cost_estimated_usd": .01}
+    monkeypatch.setattr(run, "run_one", lambda task, harness, root, context: {
+        "task_id": task["id"], "harness": harness, "rep": context["rep"], "passed": False,
+        "harness_started": True, **cost})
+    with pytest.raises(SystemExit) as e:
+        drive("--max-cost-usd", "1.5", arms=arm, reps=3)
+    assert e.value.code == 5
+    trailer = json.loads(out.read_text().splitlines()[-1])
+    assert (trailer["attempted"], trailer["spent_usd"], trailer["stopped"]) == (2, 1.2, "cost_cap")
+
+
+@pytest.mark.parametrize("arm", ARMS)
+def test_a_stderr_that_was_not_read_in_full_stops_alone(campaign, monkeypatch, arm):
+    drive, out = campaign
+    events = ([CHELA_END] if arm == ARMS[0] else [{"type": "turn.started"}, {
+        "type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 40, "output_tokens": 5}}])
+    shell = "printf '%s\n' " + " ".join(f"'{json.dumps(ev)}'" for ev in events)
+    monkeypatch.setitem(run.HARNESSES, arm, lambda *_: ["sh", "-c", shell])
+    monkeypatch.setattr(run, "sandbox_cmd", lambda argv, *_a, **_kw: argv)
+    monkeypatch.setattr(run, "run_one", REAL_RUN_ONE)
+    collect = run._StderrReader.collect
+    monkeypatch.setattr(run._StderrReader, "collect", lambda self, *a, **k: (*collect(self, *a, **k)[:2], True))
+    with pytest.raises(SystemExit) as e:
+        drive("--max-cost-usd", "5", arms=arm, reps=2)
+    assert e.value.code == 5
+    assert json.loads(out.read_text().splitlines()[-1])["stopped"] == "unknown_cost"
 
 
 @pytest.mark.parametrize("message", [
@@ -389,7 +425,8 @@ def test_chela_cost_is_known_only_without_a_helper_and_with_plain_counters(campa
     record, trailer = map(json.loads, out.read_text().splitlines())
     assert record.get("subagent_cost_missing", 0) == (1 if matched is False else 0), record.get("subagent_cost_missing")
     # a counter that is not a plain number leaves the cost unknown
-    assert trailer["spent_usd"] == (.09 if matched is None and counters == {} else .6)
+    known = matched is None and counters == {}
+    assert trailer["spent_usd"] == .6 and ("cost_reserve_charged_usd" in record) is not known
 
 
 @pytest.mark.parametrize("error", [AssertionError, KeyboardInterrupt, RuntimeError])

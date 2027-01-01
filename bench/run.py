@@ -1268,9 +1268,8 @@ def task_digest(task: dict, bench_root: Path = None) -> str:
 
 
 FALLBACK_MARKER = "VERDICT-FALLBACK: "
-# A stderr line of a paid arm that may mean a billed call which the reported usage does not hold:
-# a compaction, a retry, a broken connection, or a doubt about the usage itself.
-COST_DOUBT_RE = re.compile(rb"\[compact\]|warn|error|retry|disconnect|time[d-]? ?out", re.I)
+# chela's own stderr lines about a billed call that its usage does not hold, or about that usage
+CHELA_COST_DOUBT = (b"[compact]", b"provider warning", b"provider cached_tokens")
 # control characters (newline and tab kept) and bidi / zero-width controls: a verify script prints what it
 # likes, and the detail is shown in a terminal and a report
 UNSAFE_CHARS_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u2064"
@@ -1626,8 +1625,9 @@ def run_one(task: dict, harness: str, fixture_root: Path, ctx: dict) -> dict:
             rec["stderr_incomplete"] = True  # a child still held the pipe at the join timeout
         if err_reader.error:
             rec["stderr_read_error"] = err_reader.error
-        if harness in OPENAI_ARMS and (COST_DOUBT_RE.search(raw_err) or err_truncated
-                                       or err_incomplete or err_reader.error):
+        if harness in OPENAI_ARMS and (err_truncated or err_incomplete or err_reader.error):
+            cost_doubt = True
+        if harness == "chela-openai" and any(mark in raw_err for mark in CHELA_COST_DOUBT):
             cost_doubt = True
         if event_counts:
             rec["stream_event_counts"] = event_counts
@@ -2130,6 +2130,7 @@ def main():
             _die(f"{flag} must be finite and > 0")
     budget = Decimal(str(a.max_cost_usd)) if a.max_cost_usd is not None else None
     reserve, spent, unknown_cost, stopped = Decimal(str(a.run_reserve_usd)), Decimal(0), False, None
+    floor = reserve  # the least that a run of an OpenAI arm is charged
     # plain codex is refused --no-sandbox too, as defense in depth: its sandbox is codex's own,
     # nested in bwrap (B25)
     sandbox_required = sorted((FAIR_ARMS | PAIRED_ARMS | OPENAI_ARMS | {"codex"}) & selected)
@@ -2233,7 +2234,8 @@ def main():
                         rec["cost_reserve_charged_usd"] = float(charge)
                         unknown_cost = True
                     else:
-                        spent += cost
+                        # a call that the harness did not report must still fit under the cap
+                        spent += max(cost, floor) if harness in OPENAI_ARMS else cost
                         reserve = max(reserve, cost)
                 line = serialize_record(rec, SECRETS)
                 out.write(line + "\n")

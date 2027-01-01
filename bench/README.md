@@ -160,13 +160,15 @@ is escaped, so Markdown in it (pipes, links, code, emphasis, HTML) renders liter
 **Cost cap.** `--max-cost-usd X` is required for either OpenAI API-key arm and optional for
 other arms. It and `--run-reserve-usd` (default $0.60) must be finite and positive. The next
 run starts only if the charged total plus the reserve fits. Measured chela cost
-includes helpers.
+includes helpers. A run of an OpenAI API-key arm is charged at least `--run-reserve-usd`, even if
+its known cost is lower. This leaves room for a billed call that the harness did not report, such
+as one before a reconnect.
 Missing or incomplete usage, a timeout or a crash charges the larger of the reserve and the cost
 reported so far (`cost_reserve_charged_usd`) and stops the campaign. So do a chela error or retry
-event (for example a cut-off stream), a stderr line of either arm that names a compaction, warning,
-error, retry, disconnect or timeout, a stderr that was not read in full, a helper agent in either
-arm, and any Codex event or item that tokens alone do not price. What a harness does not show there
-is not seen: set a budget limit at the provider too.
+event (for example a cut-off stream), chela's stderr lines about a compaction, a provider warning or
+clamped usage, a stderr that was not read in full, a helper agent in either arm, and any Codex event
+or item that tokens alone do not price. Other stderr text is not judged. Set a budget limit at the
+provider too: it is the only hard limit.
 `spent_usd` is then what was charged to the cap: the real bill may be lower or higher. Check the
 provider's usage page before you start the rest as a new campaign. Load skips and runs that
 fail before the sandbox or harness process starts cost nothing and stop nothing; once that process
