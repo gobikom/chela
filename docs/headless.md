@@ -39,8 +39,8 @@ an `error` event (followed by `turn_end`) on stdout, and no `❌` line is printe
 
 One-shot runs ended by a signal (SIGTERM, SIGINT, SIGHUP, SIGQUIT) exit by that signal (shell code
 `128 + signal`). With `--output-format stream-json` they write one `process_end` event as the last
-event, with `exit_code: 128 + signal` and `reason: "signal"`, unless the stream already has a partly
-written line or a `process_end` (a signal after a normal `process_end` leaves that one as it is).
+event, with `exit_code: 128 + signal` and `reason: "signal"`, unless the signal comes
+before the event stream is open, or the stream already has a partly written line or a `process_end` (a signal after a normal `process_end` leaves that one as it is).
 `usage` and `total_cost_usd` cover the calls finished so far; `tasks_completed` is 0. The exit waits
 at most 200 ms for the event, so a reader that does not read does not hold the exit; the event can
 then be missing or cut.
