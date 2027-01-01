@@ -663,6 +663,12 @@ impl Ceiling {
         &self.parent.tools
     }
 
+    /// Whether a child gets [`Self::approval_tools`] and so refuses them.
+    #[must_use]
+    pub fn attended(&self) -> bool {
+        self.parent.attended
+    }
+
     /// The parent's approval tool set (rendered to an attended child).
     #[must_use]
     pub fn approval_tools(&self) -> &BTreeSet<String> {
