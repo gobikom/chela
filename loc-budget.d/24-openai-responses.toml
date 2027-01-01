@@ -3,8 +3,8 @@
 # accounting, API-key headers and reload, and platform usage conversion.
 # Measured production LOC against c7d421da (scripts/loc-count.py, tests excluded):
 # The gpt-6.2-sol price row and its long-prompt tier are in chela-context.
-# chela-context 14879 before, 14884 after; chela-providers 13769 before, 13950 after; chela-tools 30810 before, 30871 after.
+# chela-context 14879 before, 14884 after; chela-providers 13769 before, 13958 after; chela-tools 30810 before, 30871 after.
 [budgets]
 chela-context = 5
-chela-providers = 181
+chela-providers = 189
 chela-tools = 61

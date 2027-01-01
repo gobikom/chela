@@ -922,8 +922,16 @@ fn platform_usage(value: &Value) -> Option<TokenUsage> {
         cached_tokens: Option<u32>,
         cache_write_tokens: Option<u32>,
     }
-    let usage = <Usage as serde::Deserialize>::deserialize(value.pointer("/response/usage")?);
-    let usage = usage.ok()?;
+    let value = value.pointer("/response/usage")?;
+    // serde would also read an array, by position.
+    if value.is_array()
+        || value
+            .get("input_tokens_details")
+            .is_some_and(Value::is_array)
+    {
+        return None;
+    }
+    let usage = <Usage as serde::Deserialize>::deserialize(value).ok()?;
     let details = usage.input_tokens_details.unwrap_or_default();
     let cached = details.cached_tokens.unwrap_or(0);
     let written = details.cache_write_tokens.unwrap_or(0);

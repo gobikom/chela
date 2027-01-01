@@ -7131,8 +7131,25 @@ mod unfinished_warning_tests {
             "\"usage\":{\"input_tokens\":100,\"output_tokens\":1,",
             "\"input_tokens_details\":\"made up\"}}}\n\n",
         );
+        // serde reads an array as a struct by position; neither level may be one.
+        const USAGE_AN_ARRAY: &str = concat!(
+            "event: response.completed\ndata: {\"response\":{\"model\":\"gpt-6.1-terra\",",
+            "\"usage\":[1,1,null]}}\n\n",
+        );
+        const DETAILS_AN_ARRAY: &str = concat!(
+            "event: response.completed\ndata: {\"response\":{\"model\":\"gpt-6.1-terra\",",
+            "\"usage\":{\"input_tokens\":100,\"output_tokens\":1,",
+            "\"input_tokens_details\":[99,0]}}}\n\n",
+        );
         let two_ends: &str = Box::leak(format!("{NO_INPUT}{OPENAI_COMPLETED}").into_boxed_str());
-        for sse in [NO_INPUT, TOO_MANY_CACHED, DETAILS_NOT_AN_OBJECT, two_ends] {
+        for sse in [
+            NO_INPUT,
+            TOO_MANY_CACHED,
+            DETAILS_NOT_AN_OBJECT,
+            USAGE_AN_ARRAY,
+            DETAILS_AN_ARRAY,
+            two_ends,
+        ] {
             let (settled, held) = used(sse);
             assert_eq!(settled, 0, "{sse}");
             assert!(held > 277, "{held}");
