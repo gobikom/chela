@@ -67,6 +67,9 @@ pub trait ReaderEventSink: Send + Sync {
     /// chela#782: the answer to a framed `bg` with empty args. `None` means a source
     /// panicked (state unavailable). Emits `bg_state`, then the `command_reply`.
     fn bg_answer(&self, input_id: &str, answer: Option<&BgAnswer>);
+    /// chela#782: the answer to a framed `bg_stop`. Emits `bg_stopped`, then the
+    /// `command_reply`.
+    fn bg_stopped(&self, input_id: &str, target: &str, outcome: crate::BgStopOutcome);
 }
 
 /// The reader's handle on "cancel the running turn now" — a tiny trait, not a
@@ -95,6 +98,13 @@ pub struct BgAnswer {
 /// called on the reader thread. A panic makes the whole state unavailable.
 pub trait BackgroundQuery: Send + Sync {
     fn read(&self) -> BgAnswer;
+    /// Ask the monitor list `source` to stop `monitor_id` started at `started_ms`.
+    fn stop(
+        &self,
+        source: crate::BgStateSource,
+        monitor_id: &str,
+        started_ms: u64,
+    ) -> crate::BgStopOutcome;
 }
 
 /// The kernel's steering inbox, behind a trait for the same reason.
@@ -732,6 +742,43 @@ impl Reader {
                         return true;
                     }
                 }
+                // chela#782: `bg_stop` is answered here too, during a turn and without
+                // the work queue; the request never signals or waits on this thread.
+                if frame.kind == FrameKind::Command
+                    && frame
+                        .payload
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("bg_stop")
+                {
+                    if context.demux.is_halted() {
+                        ack(AckStatus::Rejected, Some(RejectReason::NotDelivered));
+                        return true;
+                    }
+                    let Some(query) = &context.background else {
+                        ack(
+                            AckStatus::Rejected,
+                            Some(RejectReason::UnsupportedInThisPhase),
+                        );
+                        return true;
+                    };
+                    let args = frame
+                        .payload
+                        .get("args")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let Some(target) = parse_bg_stop_target(args) else {
+                        ack(AckStatus::Rejected, Some(RejectReason::Malformed));
+                        return true;
+                    };
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        query.stop(target.source, target.monitor_id, target.started_ms)
+                    }))
+                    .unwrap_or(crate::BgStopOutcome::Unavailable);
+                    ack(AckStatus::Accepted, None);
+                    context.sink.bg_stopped(&id, args.trim(), outcome);
+                    return true;
+                }
                 let mut queue = context.demux.lock();
                 let n = frame.n();
                 let scoped = steer && only_this_reply(&frame);
@@ -806,8 +853,8 @@ fn set_model_permitted(human_channel: bool, allow_set_model: bool) -> bool {
 }
 
 /// chela#761: the channel-less command allowlist, also sent in `process_start.commands`.
-/// chela#782 adds the read-only `bg`.
-pub const CHAT_COMMAND_NAMES: [&str; 3] = ["compact", "goal", "bg"];
+/// chela#782 adds the read-only `bg`, and `bg_stop`, which ends one monitor.
+pub const CHAT_COMMAND_NAMES: [&str; 4] = ["compact", "goal", "bg", "bg_stop"];
 
 /// Whether a human-channel frame is permitted, independently of its shape or phase.
 /// The chat opt-in still needs a valid frame MAC, but does not harden the process.
@@ -839,9 +886,10 @@ fn model_shape_ok(model: &str) -> bool {
 }
 
 /// chela#609: the commands a `command` frame may name; `process_start.commands` lists them.
-pub const COMMAND_NAMES: [&str; 15] = [
+pub const COMMAND_NAMES: [&str; 16] = [
     "status",
     "bg",
+    "bg_stop",
     "skills",
     "model",
     "tasks",
@@ -868,6 +916,54 @@ fn command_shape_ok(payload: &serde_json::Map<String, serde_json::Value>) -> boo
         && command_args_ok(args)
         && (name != "model" || matches!(args.trim(), "" | "--list"))
         && (name != "retry" || args.trim().is_empty())
+        && (name != "bg_stop" || parse_bg_stop_target(args).is_some())
+}
+
+/// One `bg_stop` target: `monitor:(session|bridge):<8 lowercase hex>:<unix ms>`,
+/// at most 80 bytes after trimming surrounding spaces.
+struct BgStopTarget<'a> {
+    source: crate::BgStateSource,
+    monitor_id: &'a str,
+    started_ms: u64,
+}
+
+fn parse_bg_stop_target(args: &str) -> Option<BgStopTarget<'_>> {
+    let target = args.trim();
+    if target.len() > 80 {
+        return None;
+    }
+    let mut parts = target.split(':');
+    let (Some("monitor"), Some(source), Some(monitor_id), Some(started), None, None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return None;
+    };
+    let source = match source {
+        "session" => crate::BgStateSource::Session,
+        "bridge" => crate::BgStateSource::Bridge,
+        _ => return None,
+    };
+    if monitor_id.len() != 8
+        || !monitor_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    if started.is_empty() || !started.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let started_ms = started.parse::<u64>().ok()?;
+    Some(BgStopTarget {
+        source,
+        monitor_id,
+        started_ms,
+    })
 }
 
 /// chela#609: whether a `command` frame may carry `args`. chela-tui asks before it sends one.
@@ -1024,12 +1120,15 @@ mod tests {
         attach_changed: AtomicUsize,
         steers: Mutex<Vec<(u64, InputDisposition, usize)>>,
         bgs: Mutex<Vec<(String, Option<BgAnswer>)>>,
+        stops: Mutex<Vec<(String, String, crate::BgStopOutcome)>>,
+        calls: Mutex<Vec<String>>,
     }
     impl ReaderEventSink for RecordingSink {
         fn input_received(&self, n: u64, disposition: InputDisposition, waiting: usize) {
             self.steers.lock().unwrap().push((n, disposition, waiting));
         }
         fn input_ack(&self, id: &str, status: AckStatus, reason: Option<RejectReason>) {
+            self.calls.lock().unwrap().push(format!("ack:{id}"));
             self.acks
                 .lock()
                 .unwrap()
@@ -1044,6 +1143,16 @@ mod tests {
                 .unwrap()
                 .push((input_id.to_string(), answer.cloned()));
         }
+        fn bg_stopped(&self, input_id: &str, target: &str, outcome: crate::BgStopOutcome) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("bg_stopped:{input_id}"));
+            self.stops
+                .lock()
+                .unwrap()
+                .push((input_id.to_string(), target.to_string(), outcome));
+        }
     }
 
     struct FixedQuery(BgAnswer);
@@ -1051,12 +1160,53 @@ mod tests {
         fn read(&self) -> BgAnswer {
             self.0.clone()
         }
+        fn stop(&self, _: crate::BgStateSource, _: &str, _: u64) -> crate::BgStopOutcome {
+            crate::BgStopOutcome::Unavailable
+        }
+    }
+
+    struct StopQuery {
+        outcome: crate::BgStopOutcome,
+        calls: Mutex<Vec<(crate::BgStateSource, String, u64)>>,
+    }
+    impl StopQuery {
+        fn new(outcome: crate::BgStopOutcome) -> Self {
+            Self {
+                outcome,
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+    impl BackgroundQuery for StopQuery {
+        fn read(&self) -> BgAnswer {
+            BgAnswer {
+                items: Vec::new(),
+                queued: 0,
+                omitted: 0,
+                reply: "Background: nothing running".to_string(),
+            }
+        }
+        fn stop(
+            &self,
+            source: crate::BgStateSource,
+            monitor_id: &str,
+            started_ms: u64,
+        ) -> crate::BgStopOutcome {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((source, monitor_id.to_string(), started_ms));
+            self.outcome
+        }
     }
 
     struct PanicQuery;
     impl BackgroundQuery for PanicQuery {
         fn read(&self) -> BgAnswer {
             panic!("snapshot panic")
+        }
+        fn stop(&self, _: crate::BgStateSource, _: &str, _: u64) -> crate::BgStopOutcome {
+            panic!("stop panic")
         }
     }
 
@@ -1791,6 +1941,8 @@ mod tests {
             let mut f = fixture_with(false);
             f.reader.context.allow_chat_commands = chat;
             f.reader.context.allow_set_model = model;
+            // No background source: a `bg_stop` that is admitted has nothing to answer it.
+            let no_background = f.reader.context.background.is_none();
             let mut n = 0;
             let mut check = |mut frame: serde_json::Value, reason: Option<RejectReason>| {
                 n += 1;
@@ -1810,10 +1962,21 @@ mod tests {
                 .into_iter()
                 .chain(["COMPACT", "goal ", "unknown"])
             {
+                let (args, chat_ok) = if name == "bg_stop" {
+                    ("monitor:session:0000000a:1767225600000", true)
+                } else {
+                    ("", matches!(name, "compact" | "goal" | "bg"))
+                };
+                let reason = if !(chat && chat_ok) {
+                    Some(NoHumanChannel)
+                } else if name == "bg_stop" && no_background {
+                    Some(RejectReason::UnsupportedInThisPhase)
+                } else {
+                    None
+                };
                 check(
-                    json!({"type": "command", "name": name, "args": ""}),
-                    (!(chat && matches!(name, "compact" | "goal" | "bg")))
-                        .then_some(NoHumanChannel),
+                    json!({"type": "command", "name": name, "args": args}),
+                    reason,
                 );
             }
             for frame in [
@@ -1886,7 +2049,12 @@ mod tests {
         f.demux.set_turn_running(true);
         f.reader.handle(work("prompt", "p1", 1));
         for (n, name) in (2..).zip(COMMAND_NAMES) {
-            f.reader.handle(command(name, n, name, ""));
+            let args = if name == "bg_stop" {
+                "monitor:session:0000000a:1767225600000"
+            } else {
+                ""
+            };
+            f.reader.handle(command(name, n, name, args));
         }
         let after_names = 2 + COMMAND_NAMES.len();
         f.reader
@@ -1902,13 +2070,14 @@ mod tests {
         assert_eq!(bgs.len(), 1);
         assert_eq!(bgs[0].0, "bg");
         drop(bgs);
+        assert_eq!(f.sink.stops.lock().unwrap().len(), 1);
         let queued = f.demux.close_and_drain();
         let ids: Vec<_> = queued.iter().filter_map(|w| w.id()).collect();
         let expected: Vec<String> = std::iter::once("p1".to_string())
             .chain(
                 COMMAND_NAMES
                     .iter()
-                    .filter(|name| **name != "bg")
+                    .filter(|name| **name != "bg" && **name != "bg_stop")
                     .map(|name| (*name).to_string()),
             )
             .chain(["list".to_string(), "long".to_string()])
@@ -1931,6 +2100,7 @@ mod tests {
                 label: "watch tests".into(),
                 age_secs: 3,
                 idle_secs: None,
+                target: Some("monitor:session:0000000a:1767225600000".into()),
             }],
             queued: 2,
             omitted: 0,
@@ -1997,6 +2167,284 @@ mod tests {
         }
         assert_eq!(f.sink.bgs.lock().unwrap().len(), 200);
         assert_eq!(acks(&f).len(), 200);
+    }
+
+    /// chela#782: a valid `bg_stop` is acked, then reported to the sink with the
+    /// trimmed target, without touching the work queue.
+    #[test]
+    fn bg_stop_acks_then_reports_the_trimmed_target() {
+        use crate::BgStopOutcome;
+        let mut f = fixture();
+        let query = Arc::new(StopQuery::new(BgStopOutcome::Stopping));
+        f.reader.context.background = Some(query.clone());
+        assert!(f.reader.handle(command(
+            "s1",
+            1,
+            "bg_stop",
+            "  monitor:session:0000000a:1767225600000  ",
+        )));
+        assert_eq!(
+            acks(&f),
+            vec![("s1".to_string(), AckStatus::Accepted, None)]
+        );
+        assert_eq!(
+            *f.sink.stops.lock().unwrap(),
+            vec![(
+                "s1".to_string(),
+                "monitor:session:0000000a:1767225600000".to_string(),
+                BgStopOutcome::Stopping
+            )]
+        );
+        assert_eq!(
+            *f.sink.calls.lock().unwrap(),
+            vec!["ack:s1".to_string(), "bg_stopped:s1".to_string()]
+        );
+        assert_eq!(
+            *query.calls.lock().unwrap(),
+            vec![(
+                crate::BgStateSource::Session,
+                "0000000a".to_string(),
+                1767225600000
+            )]
+        );
+        assert!(f.demux.is_idle());
+        assert!(matches!(
+            f.receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+    }
+
+    /// chela#782: a session that has ended refuses `bg` and sends no list.
+    #[test]
+    fn a_halted_session_refuses_bg() {
+        let mut f = fixture();
+        f.reader.context.background = Some(Arc::new(PanicQuery));
+        f.demux.halt();
+        f.reader.handle(command("b1", 1, "bg", ""));
+        assert_eq!(
+            acks(&f),
+            vec![(
+                "b1".to_string(),
+                AckStatus::Rejected,
+                Some(RejectReason::NotDelivered)
+            )]
+        );
+        assert!(f.sink.bgs.lock().unwrap().is_empty());
+        assert!(f.demux.lock().queue.is_empty());
+    }
+
+    /// chela#782: a session that has ended stops nothing and queues nothing.
+    #[test]
+    fn a_halted_session_refuses_bg_stop() {
+        use crate::BgStopOutcome;
+        let mut f = fixture();
+        let query = Arc::new(StopQuery::new(BgStopOutcome::Stopping));
+        f.reader.context.background = Some(query.clone());
+        f.demux.halt();
+        let target = "monitor:session:0000000a:1767225600000";
+        f.reader.handle(command("s1", 1, "bg_stop", target));
+        assert_eq!(
+            acks(&f),
+            vec![(
+                "s1".to_string(),
+                AckStatus::Rejected,
+                Some(RejectReason::NotDelivered)
+            )]
+        );
+        assert!(query.calls.lock().unwrap().is_empty());
+        assert!(f.sink.stops.lock().unwrap().is_empty());
+        assert!(f.demux.lock().queue.is_empty());
+    }
+
+    /// chela#782: only a `command` frame may stop a monitor. A prompt needs no command
+    /// permission, so one that carries the same members is still just a prompt.
+    #[test]
+    fn a_prompt_that_names_bg_stop_stays_a_prompt() {
+        use crate::BgStopOutcome;
+        let mut f = fixture_with(false);
+        let query = Arc::new(StopQuery::new(BgStopOutcome::Stopping));
+        f.reader.context.background = Some(query.clone());
+        f.reader.handle(signed(serde_json::json!(
+            {"type": "prompt", "id": "p1", "epoch": 0, "n": 1, "text": "hello",
+             "name": "bg_stop", "args": "monitor:session:0000000a:1767225600000"}
+        )));
+        assert_eq!(
+            acks(&f),
+            vec![("p1".to_string(), AckStatus::Accepted, None)]
+        );
+        assert!(query.calls.lock().unwrap().is_empty());
+        assert!(f.demux.pop(false).is_some());
+    }
+
+    /// chela#782: every malformed target is refused as `malformed` before the query is
+    /// called, and nothing enters the queue.
+    #[test]
+    fn bg_stop_refuses_every_malformed_target() {
+        use crate::BgStopOutcome;
+        let mut f = fixture();
+        let query = Arc::new(StopQuery::new(BgStopOutcome::Stopping));
+        f.reader.context.background = Some(query.clone());
+        // Zero-padded, so only the length limit can refuse it: the number itself parses.
+        let long = format!("monitor:session:0000000a:{:0>60}", 1);
+        let cases = [
+            "".to_string(),
+            "   ".to_string(),
+            "agent:session:0000000a:1767225600000".to_string(),
+            "monitor:session:0000000a".to_string(),
+            "monitor:session:0000000a:1767225600000:extra".to_string(),
+            "monitor:other:0000000a:1767225600000".to_string(),
+            "monitor:session:0000000A:1767225600000".to_string(),
+            "monitor:session:0000000:1767225600000".to_string(),
+            "monitor:session:0000000g:1767225600000".to_string(),
+            "monitor:session:0000000a:".to_string(),
+            "monitor:session:0000000a:+1".to_string(),
+            "monitor:session:0000000a:-1".to_string(),
+            "monitor:session:0000000a:18446744073709551616".to_string(),
+            "monitor:session:0000000a:1 2".to_string(),
+            "monitor:session:0000000a:1 monitor:session:0000000b:2".to_string(),
+            "monitor:session:0000000a:1\n".to_string(),
+            long,
+        ];
+        for (i, args) in cases.iter().enumerate() {
+            let id = format!("s{}", i + 1);
+            assert!(f.reader.handle(command(&id, i as u64 + 1, "bg_stop", args)));
+            assert_eq!(
+                acks(&f).last().cloned(),
+                Some((id, AckStatus::Rejected, Some(RejectReason::Malformed))),
+                "{args:?}"
+            );
+        }
+        assert!(query.calls.lock().unwrap().is_empty());
+        assert!(f.sink.stops.lock().unwrap().is_empty());
+        assert!(f.demux.is_idle());
+        assert!(matches!(
+            f.receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+    }
+
+    /// chela#782: without a background query (a work-queue receipt session) `bg_stop`
+    /// is `unsupported_in_this_phase` and never queued.
+    #[test]
+    fn bg_stop_without_a_background_query_is_unsupported() {
+        let mut f = fixture();
+        f.reader.context.input_events = true;
+        f.reader.context.background = None;
+        assert!(f.reader.handle(command(
+            "s1",
+            1,
+            "bg_stop",
+            "monitor:session:0000000a:1767225600000",
+        )));
+        assert_eq!(
+            acks(&f),
+            vec![(
+                "s1".to_string(),
+                AckStatus::Rejected,
+                Some(RejectReason::UnsupportedInThisPhase)
+            )]
+        );
+        assert!(f.sink.stops.lock().unwrap().is_empty());
+        assert!(f.demux.is_idle());
+        assert!(matches!(
+            f.receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+    }
+
+    /// chela#782: `bg_stop` needs `--allow-chat-commands` or the human channel; the
+    /// query is not called when permission is refused.
+    #[test]
+    fn bg_stop_needs_the_chat_flag_or_the_human_channel() {
+        use crate::BgStopOutcome;
+        let target = "monitor:session:0000000a:1767225600000";
+        let mut f = fixture_with(false);
+        let query = Arc::new(StopQuery::new(BgStopOutcome::Stopping));
+        f.reader.context.background = Some(query.clone());
+        assert!(f.reader.handle(command("s1", 1, "bg_stop", target)));
+        assert_eq!(
+            acks(&f),
+            vec![(
+                "s1".to_string(),
+                AckStatus::Rejected,
+                Some(RejectReason::NoHumanChannel)
+            )]
+        );
+        assert!(query.calls.lock().unwrap().is_empty());
+        assert!(f.sink.stops.lock().unwrap().is_empty());
+
+        f.reader.context.allow_chat_commands = true;
+        assert!(f.reader.handle(command("s2", 2, "bg_stop", target)));
+        assert_eq!(
+            acks(&f).last().cloned(),
+            Some(("s2".to_string(), AckStatus::Accepted, None))
+        );
+        assert_eq!(query.calls.lock().unwrap().len(), 1);
+        assert_eq!(f.sink.stops.lock().unwrap().len(), 1);
+
+        let mut f = fixture();
+        let query = Arc::new(StopQuery::new(BgStopOutcome::AlreadyFinished));
+        f.reader.context.background = Some(query.clone());
+        assert!(f.reader.handle(command("s3", 1, "bg_stop", target)));
+        assert_eq!(
+            acks(&f),
+            vec![("s3".to_string(), AckStatus::Accepted, None)]
+        );
+        assert_eq!(query.calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            f.sink.stops.lock().unwrap()[0].2,
+            BgStopOutcome::AlreadyFinished
+        );
+    }
+
+    /// chela#782: a replayed `bg_stop` frame id is refused and does not stop twice.
+    #[test]
+    fn a_replayed_bg_stop_id_is_refused() {
+        use crate::BgStopOutcome;
+        let mut f = fixture();
+        let query = Arc::new(StopQuery::new(BgStopOutcome::Stopping));
+        f.reader.context.background = Some(query.clone());
+        let target = "monitor:session:0000000a:1767225600000";
+        assert!(f.reader.handle(command("s1", 1, "bg_stop", target)));
+        assert!(f.reader.handle(command("s1", 2, "bg_stop", target)));
+        assert_eq!(
+            acks(&f).last().cloned(),
+            Some((
+                "s1".to_string(),
+                AckStatus::Rejected,
+                Some(RejectReason::Duplicate)
+            ))
+        );
+        assert_eq!(query.calls.lock().unwrap().len(), 1);
+        assert_eq!(f.sink.stops.lock().unwrap().len(), 1);
+        assert!(f.demux.is_idle());
+    }
+
+    /// chela#782: a panic while stopping still acks and reports `unavailable`.
+    #[test]
+    fn a_panicking_bg_stop_query_is_unavailable() {
+        use crate::BgStopOutcome;
+        let mut f = fixture();
+        f.reader.context.background = Some(Arc::new(PanicQuery));
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let handled = f.reader.handle(command(
+            "s1",
+            1,
+            "bg_stop",
+            "monitor:session:0000000a:1767225600000",
+        ));
+        std::panic::set_hook(hook);
+        assert!(handled);
+        assert_eq!(
+            acks(&f),
+            vec![("s1".to_string(), AckStatus::Accepted, None)]
+        );
+        assert_eq!(
+            f.sink.stops.lock().unwrap()[0].2,
+            BgStopOutcome::Unavailable
+        );
+        assert!(f.demux.is_idle());
     }
 
     #[test]
@@ -2483,6 +2931,7 @@ mod tests {
             fn attach_changed(&self, _: u64, _: &str) {}
             fn input_received(&self, _: u64, _: InputDisposition, _: usize) {}
             fn bg_answer(&self, _: &str, _: Option<&BgAnswer>) {}
+            fn bg_stopped(&self, _: &str, _: &str, _: crate::BgStopOutcome) {}
         }
         let mut f = fixture();
         f.reader.context.input_events = true;
@@ -2512,6 +2961,7 @@ mod tests {
                 assert_eq!(self.2.fetch_add(1, Ordering::SeqCst), 1);
             }
             fn bg_answer(&self, _: &str, _: Option<&BgAnswer>) {}
+            fn bg_stopped(&self, _: &str, _: &str, _: crate::BgStopOutcome) {}
         }
         use InputDisposition::{Queue, Steer, SteerAsPrompt};
         for (disposition, channel, opt_in, expected) in [

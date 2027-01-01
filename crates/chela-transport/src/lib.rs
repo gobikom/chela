@@ -174,6 +174,24 @@ pub struct BgStateItem {
     /// Time since the last progress, absent when it does not differ from the age.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idle_secs: Option<u64>,
+    /// chela#782: a monitor's opaque `bg_stop` target; agents have none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+/// chela#782: `bg_stopped.outcome` — what a framed `bg_stop` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BgStopOutcome {
+    /// The stop request was taken, or this monitor was already being stopped by one.
+    Stopping,
+    /// The program ended, its time limit has passed, its end is being handled for another
+    /// reason, or it is finished.
+    AlreadyFinished,
+    /// No such id, or the start time does not match a live monitor.
+    NotFound,
+    /// The supervisor is closed.
+    Unavailable,
 }
 
 /// chela#651 P1a / chela#827 PR-A: `process_end.reason` — why a session
@@ -604,6 +622,13 @@ pub enum Event {
         /// Items left out over the 50-item limit.
         #[serde(skip_serializing_if = "Option::is_none")]
         omitted: Option<usize>,
+    },
+    /// chela#782: the answer to a framed `bg_stop`, before its `command_reply`. `target`
+    /// is the trimmed request target and `outcome` is what happened to it.
+    BgStopped {
+        input_id: String,
+        target: String,
+        outcome: BgStopOutcome,
     },
     /// chela#651 P1b: a tool call needs the human's approval (`--approval-channel`
     /// only). Answer with an `approval_answer` frame echoing `id` as `request_id`
@@ -1187,6 +1212,7 @@ impl Event {
             Self::SteerApplied { .. } => "steer_applied",
             Self::GoalState { .. } => "goal_state",
             Self::BgState { .. } => "bg_state",
+            Self::BgStopped { .. } => "bg_stopped",
             Self::InterruptPending { .. } => "interrupt_pending",
             Self::AttachChanged { .. } => "attach_changed",
             Self::InputRejected { .. } => "input_rejected",
@@ -5699,6 +5725,7 @@ mod subagent_event_tests {
                     label: "reviewer".into(),
                     age_secs: 12,
                     idle_secs: Some(3),
+                    target: None,
                 },
                 BgStateItem {
                     kind: BgStateItemKind::Monitor,
@@ -5707,6 +5734,7 @@ mod subagent_event_tests {
                     label: "watch tests".into(),
                     age_secs: 34,
                     idle_secs: None,
+                    target: Some("monitor:session:0000000a:1767225600000".into()),
                 },
                 BgStateItem {
                     kind: BgStateItemKind::Monitor,
@@ -5715,6 +5743,7 @@ mod subagent_event_tests {
                     label: "bridge watch".into(),
                     age_secs: 5,
                     idle_secs: Some(5),
+                    target: Some("monitor:bridge:0000000b:1767225605000".into()),
                 },
             ]),
             queued: Some(0),
@@ -5722,7 +5751,7 @@ mod subagent_event_tests {
         };
         assert_eq!(
             serde_json::to_string(&ok).unwrap(),
-            r#"{"type":"bg_state","input_id":"b1","state":"ok","items":[{"kind":"agent","id":"call_1","label":"reviewer","age_secs":12,"idle_secs":3},{"kind":"monitor","source":"session","id":"0000000a","label":"watch tests","age_secs":34},{"kind":"monitor","source":"bridge","id":"0000000b","label":"bridge watch","age_secs":5,"idle_secs":5}],"queued":0,"omitted":0}"#
+            r#"{"type":"bg_state","input_id":"b1","state":"ok","items":[{"kind":"agent","id":"call_1","label":"reviewer","age_secs":12,"idle_secs":3},{"kind":"monitor","source":"session","id":"0000000a","label":"watch tests","age_secs":34,"target":"monitor:session:0000000a:1767225600000"},{"kind":"monitor","source":"bridge","id":"0000000b","label":"bridge watch","age_secs":5,"idle_secs":5,"target":"monitor:bridge:0000000b:1767225605000"}],"queued":0,"omitted":0}"#
         );
         assert_eq!(ok.type_name(), "bg_state");
         let unavailable = Event::BgState {
@@ -5737,6 +5766,29 @@ mod subagent_event_tests {
             r#"{"type":"bg_state","input_id":"b2","state":"unavailable"}"#
         );
         assert_eq!(unavailable.type_name(), "bg_state");
+    }
+
+    #[test]
+    fn bg_stopped_serializes_every_outcome() {
+        for (outcome, name) in [
+            (BgStopOutcome::Stopping, "stopping"),
+            (BgStopOutcome::AlreadyFinished, "already_finished"),
+            (BgStopOutcome::NotFound, "not_found"),
+            (BgStopOutcome::Unavailable, "unavailable"),
+        ] {
+            let event = Event::BgStopped {
+                input_id: "s1".into(),
+                target: "monitor:session:0000000a:1767225600000".into(),
+                outcome,
+            };
+            assert_eq!(
+                serde_json::to_string(&event).unwrap(),
+                format!(
+                    r#"{{"type":"bg_stopped","input_id":"s1","target":"monitor:session:0000000a:1767225600000","outcome":"{name}"}}"#
+                )
+            );
+            assert_eq!(event.type_name(), "bg_stopped");
+        }
     }
 
     /// chela#1013 AC-A6: each input event serializes with its snake_case names and no
