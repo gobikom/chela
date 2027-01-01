@@ -29,6 +29,9 @@ pub(super) fn write(
     let cwd = CanonicalCwd::resolve(cwd).map_err(|_| (3, "cwd_unresolved"))?;
     // Missing values are load errors. The reserved-key override warning still loads the value.
     let secrets = load_secrets(None).map_err(|_| SECRETS_UNAVAILABLE)?;
+    if secrets.unread_line {
+        return Err(SECRETS_UNAVAILABLE);
+    }
     let text = last_task(name, &cwd, &secrets.redactor)?;
     publish_disabled(home, name, || {
         target.write(|dir| write_file(&dir.join("SKILL.md"), text.as_bytes()))?;

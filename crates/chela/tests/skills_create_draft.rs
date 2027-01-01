@@ -215,16 +215,26 @@ fn draft_skips_wake_prompts() {
 }
 
 #[test]
-fn draft_refuses_missing_secret_source_without_writing() {
+fn draft_refuses_an_incomplete_secret_list_without_writing() {
+    for second in [None, Some("SECOND_NAME a-made-up-value\n")] {
+        assert_draft_refuses_incomplete_secrets(second);
+    }
+}
+
+/// `second` is the text of the second source; `None` leaves that file out.
+fn assert_draft_refuses_incomplete_secrets(second: Option<&str>) {
     let f = Fixture::new();
     let secret = "fictionalRegisteredValueForDraftOnly456";
     let good_source = f.home.join("good.env");
     fs::write(&good_source, format!("DRAFT_TEST_SECRET={secret}\n")).unwrap();
+    if let Some(text) = second {
+        fs::write(f.home.join("second.env"), text).unwrap();
+    }
     let secrets_dir = f.home.join("xdg/chela");
     fs::create_dir_all(&secrets_dir).unwrap();
     fs::write(
         secrets_dir.join("secrets.json"),
-        json!({"sources": [{"path": good_source}, {"path": f.home.join("missing.env")}]})
+        json!({"sources": [{"path": good_source}, {"path": f.home.join("second.env")}]})
             .to_string(),
     )
     .unwrap();
