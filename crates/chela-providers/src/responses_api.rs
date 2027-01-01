@@ -17,9 +17,10 @@
 //! REJECTED (400 "Unsupported parameter") — neither is ever sent.
 //!
 //! Every request also carries a per-process cache-routing key (chela#905):
-//! `prompt_cache_key` in the body and the same value as the `session_id`
-//! header, from [`session_cache_key`], so one chela session sticks to one
-//! prompt-cache shard instead of re-billing the whole context on a miss.
+//! `prompt_cache_key` in the body and, except on the platform endpoint, the same
+//! value as the `session_id` header, from [`session_cache_key`], so one chela
+//! session sticks to one prompt-cache shard instead of re-billing the whole
+//! context on a miss.
 
 use std::io::Write;
 use std::sync::OnceLock;
@@ -907,6 +908,37 @@ fn report_dropped_warnings(events: &[AssistantEvent], sink: &mut impl Write) {
     report_dropped_warnings_for(events, sink, ResponsesFlavor::Codex.label());
 }
 
+/// The usage of a metered turn, all of it or nothing: what cannot be read exactly keeps the
+/// paid hold. Typed like Chat Completions' usage, so a wrong JSON type is never a zero.
+fn platform_usage(value: &Value) -> Option<TokenUsage> {
+    #[derive(serde::Deserialize)]
+    struct Usage {
+        input_tokens: u32,
+        output_tokens: u32,
+        input_tokens_details: Option<Details>,
+    }
+    #[derive(serde::Deserialize, Default)]
+    struct Details {
+        cached_tokens: Option<u32>,
+        cache_write_tokens: Option<u32>,
+    }
+    let usage = <Usage as serde::Deserialize>::deserialize(value.pointer("/response/usage")?);
+    let usage = usage.ok()?;
+    let details = usage.input_tokens_details.unwrap_or_default();
+    let cached = details.cached_tokens.unwrap_or(0);
+    let written = details.cache_write_tokens.unwrap_or(0);
+    // `input_tokens` includes both cache counts; `output_tokens` includes the reasoning.
+    let fresh = usage
+        .input_tokens
+        .checked_sub(cached.checked_add(written)?)?;
+    Some(TokenUsage {
+        input_tokens: fresh,
+        output_tokens: usage.output_tokens,
+        cache_creation_input_tokens: written,
+        cache_read_input_tokens: cached,
+    })
+}
+
 fn report_dropped_warnings_for(events: &[AssistantEvent], sink: &mut impl Write, label: &str) {
     for event in events {
         if let AssistantEvent::ProviderWarning(message) = event {
@@ -1227,6 +1259,8 @@ fn parse_sse_frame_with_warnings_for(
                     .pointer("/response/model")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+                events.extend(platform_usage(&value).map(AssistantEvent::Usage));
+                return;
             }
             // chela#869 R5/R17: a missing output count or any invalid count means usage is
             // missing, not zero. Input and cache counts can be absent.
@@ -1239,9 +1273,6 @@ fn parse_sse_frame_with_warnings_for(
                 let output = u.get("output_tokens")?.as_u64()?;
                 (output <= u64::from(u32::MAX)
                     && readable(u.get("input_tokens"))
-                    // A metered call without its input count keeps its hold: zero would settle
-                    // below the bill. Chat Completions requires `prompt_tokens` the same way.
-                    && (!context.platform || u.get("input_tokens").is_some_and(Value::is_u64))
                     && readable(u.pointer("/input_tokens_details/cached_tokens")))
                 .then_some((u, output))
             }) {
@@ -1253,25 +1284,13 @@ fn parse_sse_frame_with_warnings_for(
                     .pointer("/input_tokens_details/cached_tokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                let write_count = if context.platform {
-                    usage.pointer("/input_tokens_details/cache_write_tokens")
-                } else {
-                    None
-                };
-                if !readable(write_count) {
-                    return;
-                }
-                let writes = write_count.and_then(Value::as_u64).unwrap_or(0);
-                // Cache counts above the input contradict it: the hold stays here too.
-                if context.platform && cached + writes > input_tokens {
-                    return;
-                }
-                // Canonical input excludes both cached reads and writes. Output already
-                // includes reasoning tokens; the detail count is not added again.
+                // Canonical input is the UNCACHED portion, matching the
+                // Anthropic-side semantics (cached reads are reported
+                // separately, not double-counted as fresh input).
                 events.push(AssistantEvent::Usage(TokenUsage {
-                    input_tokens: input_tokens.saturating_sub(cached + writes) as u32,
+                    input_tokens: input_tokens.saturating_sub(cached) as u32,
                     output_tokens: output_tokens as u32,
-                    cache_creation_input_tokens: writes as u32,
+                    cache_creation_input_tokens: 0,
                     cache_read_input_tokens: cached as u32,
                 }));
             }

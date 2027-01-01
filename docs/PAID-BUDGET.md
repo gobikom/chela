@@ -135,7 +135,7 @@ volume, not cache misses, was the main driver. No paid benchmark was run for E3.
 gpt-6.1-terra and gpt-6.2-sol prompts over 272,000 tokens are priced at 2x input and
 cache rates and 1.5x output for the whole request (vendor pages, read 2026-12-09 and
 2027-01-02). The estimate
-uses the same tier once the request body exceeds 272,000 bytes, which is
+uses the same tier once the request body plus 256 bytes exceeds 272,000, which is
 conservative: bytes are at least tokens, so a 272 KB to 1 MB request may reserve
 up to 2x its true tier.
 

@@ -7035,7 +7035,7 @@ mod unfinished_warning_tests {
         let _lock = test_env_lock();
         let home = tempfile::tempdir().unwrap();
         let _home = TestEnvVar::set("HOME", home.path());
-        let _chela = TestEnvVar::set("CHELA_HOME", home.path());
+        let _chela = TestEnvVar::set(chela_kernel::config::CHELA_HOME_ENV, home.path());
         let _codex = TestEnvVar::set("CODEX_HOME", home.path());
         let _key = TestEnvVar::set("OPENAI_API_KEY", "made-up-reloaded-key");
         let _base = TestEnvVar::set("OPENAI_BASE_URL", "http://127.0.0.1:1");
@@ -7120,15 +7120,21 @@ mod unfinished_warning_tests {
                 .unwrap()
                 .as_secs() as i64;
             let snapshot = ledger.snapshot(now).unwrap().unwrap();
-            snapshot.settled + snapshot.reserved_live
+            (snapshot.settled, snapshot.reserved_live)
         };
         // 50 fresh x 1 + 20 written x 1.25 + 30 cached x 0.05 + 40 out x 5, rounded up.
-        assert_eq!(used(OPENAI_COMPLETED), 277);
-        assert_eq!(used(CAPPED), 277);
+        assert_eq!(used(OPENAI_COMPLETED), (277, 0));
+        assert_eq!(used(CAPPED), (277, 0));
         // The first end of the turn counts, not a cheaper one after it.
+        const DETAILS_NOT_AN_OBJECT: &str = concat!(
+            "event: response.completed\ndata: {\"response\":{\"model\":\"gpt-6.1-terra\",",
+            "\"usage\":{\"input_tokens\":100,\"output_tokens\":1,",
+            "\"input_tokens_details\":\"made up\"}}}\n\n",
+        );
         let two_ends: &str = Box::leak(format!("{NO_INPUT}{OPENAI_COMPLETED}").into_boxed_str());
-        for sse in [NO_INPUT, TOO_MANY_CACHED, two_ends] {
-            let held = used(sse);
+        for sse in [NO_INPUT, TOO_MANY_CACHED, DETAILS_NOT_AN_OBJECT, two_ends] {
+            let (settled, held) = used(sse);
+            assert_eq!(settled, 0, "{sse}");
             assert!(held > 277, "{held}");
         }
     }
