@@ -400,7 +400,9 @@ impl ResponsesApiClient {
         }
 
         flush_tool_calls(tool_calls, &mut events);
-        events.push(AssistantEvent::MessageStop);
+        if completed {
+            events.push(AssistantEvent::MessageStop);
+        }
 
         if let Some(reason) = stream_error {
             report_dropped_warnings_for(
@@ -1106,28 +1108,22 @@ fn parse_sse_frame_with_warnings_for(
         }
         "response.completed" => {
             *completed = true;
-            // chela#869 R5 (codex AC3/AC4): a `usage` that is absent, `null` or names no token
-            // count is no usage — the call is usage-missing, never zero tokens.
-            // R17: a present count that is no `u32` token count (negative, beyond `u32`,
-            // not a number) is no usage either, as on `agent/`; `null` is absent.
+            // chela#869 R5/R17: a missing output count or any invalid count means usage is
+            // missing, not zero. Input and cache counts can be absent.
             let readable = |v: Option<&Value>| {
                 v.is_none_or(|v| {
                     v.is_null() || v.as_u64().is_some_and(|n| n <= u64::from(u32::MAX))
                 })
             };
-            let counted = |u: &&Value| {
-                let counts = ["input_tokens", "output_tokens"].map(|k| u.get(k));
-                counts.iter().any(|v| v.is_some_and(Value::is_u64))
-                    && counts.into_iter().all(readable)
-                    && readable(u.pointer("/input_tokens_details/cached_tokens"))
-            };
-            if let Some(usage) = value.pointer("/response/usage").filter(counted) {
+            if let Some((usage, output_tokens)) = value.pointer("/response/usage").and_then(|u| {
+                let output = u.get("output_tokens")?.as_u64()?;
+                (output <= u64::from(u32::MAX)
+                    && readable(u.get("input_tokens"))
+                    && readable(u.pointer("/input_tokens_details/cached_tokens")))
+                .then_some((u, output))
+            }) {
                 let input_tokens = usage
                     .get("input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let output_tokens = usage
-                    .get("output_tokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
                 let cached = usage
@@ -2523,13 +2519,18 @@ mod tests {
             fn discard(&mut self) {}
         }
         use std::io::{Read, Write};
-        const SSE: &str = concat!(
+        const TEXT: &str = concat!(
             "event: response.output_text.delta\ndata: {\"delta\":\"Hel\"}\n\n",
             "event: response.function_call_arguments.delta\ndata: {\"delta\":\"{}\"}\n\n",
             "event: response.output_text.delta\ndata: {\"delta\":\"lo\"}\n\n",
-            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n",
         );
-        let run = |live: bool| {
+        let run = |live: bool, completed: bool| {
+            let end = if completed {
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n"
+            } else {
+                ""
+            };
+            let sse = format!("{TEXT}{end}");
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
             let addr = listener.local_addr().expect("addr");
             let server = std::thread::spawn(move || {
@@ -2539,10 +2540,10 @@ mod tests {
                 let head = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
                      content-length: {}\r\nconnection: close\r\n\r\n",
-                    SSE.len()
+                    sse.len()
                 );
                 let _ = conn.write_all(head.as_bytes());
-                let _ = conn.write_all(SSE.as_bytes());
+                let _ = conn.write_all(sse.as_bytes());
                 let _ = conn.flush();
             });
             let client = ResponsesApiClient::new(Credential::new("token"), "account".to_string())
@@ -2564,8 +2565,15 @@ mod tests {
             server.join().expect("server");
             (outcome.expect("stream"), deltas)
         };
-        let ((live_events, live_done), deltas) = run(true);
-        let ((plain_events, plain_done), none) = run(false);
+        let ((live_events, live_done), deltas) = run(true, true);
+        let ((plain_events, plain_done), none) = run(false, true);
+        let ((cut_events, cut_done), _) = run(false, false);
+        assert!(!cut_done);
+        assert!(
+            !cut_events.contains(&AssistantEvent::MessageStop),
+            "EOF is not response.completed"
+        );
+        assert!(live_events.contains(&AssistantEvent::MessageStop));
         assert_eq!(deltas, ["Hel", "lo"]);
         assert!(none.is_empty());
         assert_eq!(
@@ -2668,7 +2676,11 @@ mod tests {
                 r#"{"usage":{"input_tokens":5,"output_tokens":0,"input_tokens_details":{"cached_tokens":-1}}}"#,
                 false,
             ),
-            (r#"{"usage":{"input_tokens":5,"output_tokens":null}}"#, true),
+            (r#"{"usage":{"input_tokens":5}}"#, false),
+            (
+                r#"{"usage":{"input_tokens":5,"output_tokens":null}}"#,
+                false,
+            ),
         ] {
             let (mut events, mut tools, mut completed, mut err) =
                 (Vec::new(), Vec::new(), false, None);
