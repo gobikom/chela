@@ -2,7 +2,9 @@
 # constructor rather than duplicating clients. The platform route needs paid-send
 # accounting, API-key headers and reload, and platform usage conversion.
 # Measured production LOC against c7d421da (scripts/loc-count.py, tests excluded):
-# chela-providers 13769 before, 13903 after; chela-tools 30810 before, 30871 after.
+# The gpt-6.2-sol price row and its long-prompt tier are in chela-context.
+# chela-context 14879 before, 14884 after; chela-providers 13769 before, 13903 after; chela-tools 30810 before, 30871 after.
 [budgets]
+chela-context = 5
 chela-providers = 134
 chela-tools = 61
