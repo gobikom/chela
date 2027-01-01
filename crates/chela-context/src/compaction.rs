@@ -686,8 +686,8 @@ pub fn render_for_summary(messages: &[ConversationMessage]) -> String {
             .iter()
             .map(|block| match block {
                 ContentBlock::Text { text } => text.clone(),
-                // Reasoning has no value once its turn is summarised; an image's
-                // placeholder is already in its result's output (chela#10).
+                // Tool images already have a placeholder in their result's output.
+                ContentBlock::Image(img) if message.role == MessageRole::User => img.placeholder(),
                 ContentBlock::Reasoning { .. } | ContentBlock::Image(_) => String::new(),
                 ContentBlock::ToolUse { name, input, .. } => {
                     format!("[Called tool: {name} with {input}]")
@@ -1109,6 +1109,19 @@ mod tests {
         assert!(rendered.contains("[Called tool: read_file with {}]"));
         assert!(rendered.contains("[Result: contents]"));
         assert!(rendered.contains("[Error: boom]"));
+    }
+
+    #[test]
+    fn summary_renders_user_pictures_and_does_not_repeat_tool_pictures() {
+        let image = ToolImage::new(ImageMediaType::Png, "AQID".into(), 3).unwrap();
+        let mut picture = user("look");
+        picture.blocks.push(ContentBlock::Image(image.clone()));
+        let mut result = ConversationMessage::tool_result("t", "shot", image.placeholder(), false);
+        result.attach_tool_images(vec![image]);
+        assert_eq!(
+            render_for_summary(&[picture, result]),
+            "User:\n  look\n  [image: png, 3 bytes]\n\nTool:\n  [Result: [image: png, 3 bytes]]"
+        );
     }
 
     #[test]

@@ -49,6 +49,8 @@ again. See the [framed prompt files contract](DESIGN.md) for protocol details.
 Check `prompt_files` in `chela doctor --json` and `pictures` in `process_start` and a
 successful `model_switch_result`. To check candidate models offline, use
 `chela models --pictures <model> [<model>...] --json` (up to 600 names, including aliases).
+It uses the default registry lookup; it does not see a registry supplied only through a
+session's `--model-registry` flag.
 
 ## Proactive chat
 

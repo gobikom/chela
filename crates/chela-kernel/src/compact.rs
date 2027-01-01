@@ -661,9 +661,8 @@ fn summarise<C: ApiClient>(
     // is fine; one presented as covering all of it is a claim the model will act on. The
     // mechanical path already discloses its loss through FALLBACK_NOTICE; this is the same
     // honesty on the path that succeeds.
-    // TEXT the summariser would see, not token estimates: an image is never sent
-    // (`render_for_summary` omits it), so a history that lost only image bytes is
-    // complete, while dropped messages and text cut in place are still partial.
+    // Compare the text the summariser would see, not token estimates: replacing
+    // a picture with its text placeholder does not make the summary partial.
     let bounded_tokens = options.estimate(&bounded);
     let covered_everything = summarised_text_preserved(messages, &bounded, false);
     if !covered_everything {
@@ -820,10 +819,8 @@ fn summarise<C: ApiClient>(
     Ok((outcome, text, Some((usage, tail, calls))))
 }
 
-/// The text blocks `render_for_summary` would send from `message`, in order, with
-/// any [`compaction::IMAGE_DROPPED_NOTE`] prefix removed: the note records an image
-/// drop, it is not history. Empty text and images are never sent; reasoning is sent
-/// to nothing either, so it is included only when `include_reasoning` says so.
+/// Text represented in `render_for_summary`, including user picture placeholders.
+/// The tool-result image-drop note is not history. Reasoning counts only when requested.
 fn summarised_text(message: &ConversationMessage, include_reasoning: bool) -> Vec<String> {
     message
         .blocks
@@ -843,14 +840,17 @@ fn summarised_text(message: &ConversationMessage, include_reasoning: bool) -> Ve
                     .unwrap_or(output);
                 Some(format!("result\0{}\0{output}", u8::from(*is_error)))
             }
+            ContentBlock::Image(image) if message.role == chela_context::MessageRole::User => {
+                Some(format!("text\0{}", image.placeholder()))
+            }
             ContentBlock::Reasoning { .. } | ContentBlock::Image(_) => None,
         })
         .collect()
 }
 
-/// Whether `original` and `compacted` hold the same text, ignoring dropped images and
-/// their note. `compact_to` only removes messages from the front and edits the rest in
-/// place, so `compacted` is a tail of `original`.
+/// Whether `original` and `compacted` hold the same text, with live and dropped user
+/// pictures compared as the same placeholder. `compact_to` only removes messages from
+/// the front and edits the rest in place, so `compacted` is a tail of `original`.
 fn summarised_text_preserved(
     original: &[ConversationMessage],
     compacted: &[ConversationMessage],
@@ -2871,6 +2871,26 @@ mod tests {
             "{stderr}"
         );
         assert!(!stderr.contains("truncated content in place"), "{stderr}");
+    }
+
+    #[test]
+    fn shedding_a_user_picture_preserves_text_but_cutting_the_prompt_does_not() {
+        use chela_context::session::{ImageMediaType, ToolImage};
+        let image = ToolImage::new(ImageMediaType::Png, "AQID".into(), 3).unwrap();
+        let mut user = ConversationMessage::user_text("look");
+        user.blocks.push(ContentBlock::Image(image));
+        let original = [user];
+        let mut kept = compaction::compact_to(
+            &original,
+            super::calibrated_target(100, 1.0),
+            1,
+            compaction::EstimateOptions::standard(false),
+        );
+        assert_eq!(super::image_count(&original), 1);
+        assert_eq!(super::image_count(&kept), 0);
+        assert!(super::summarised_text_preserved(&original, &kept, true));
+        kept[0].blocks[0] = ContentBlock::Text { text: "lo".into() };
+        assert!(!super::summarised_text_preserved(&original, &kept, true));
     }
 
     /// Text cut and an image dropped in the same rescue reports the text truncation.

@@ -1,13 +1,13 @@
-# Refs #10: signed prompt files and picture discovery require turn and CLI wiring, 33770 -> 33874 LOC.
-# Shared headers, picture placeholders and staged image caps in context, 14879 -> 14942 LOC.
+# Refs #10: signed prompt files, shared model resolution, and active-model reporting, 33763 -> 33869 LOC.
+# Shared headers, picture placeholders and staged image caps in context, 14884 -> 14947 LOC.
 # Kernel user-picture turn state, deduplication and rollback, 24320 -> 24374 LOC.
-# Provider-native user image blocks, 13769 -> 13851 LOC.
-# Bounded file reading and text budget accounting, 30810 -> 30979 LOC.
+# Provider-native user image blocks and OpenAI vision IDs and snapshots, 13971 -> 14061 LOC.
+# Bounded file reading and text budget accounting, 30871 -> 31040 LOC.
 # Framed file validation and capability events, 13714 -> 13772 LOC.
 [budgets]
-chela = 104
+chela = 106
 chela-context = 63
 chela-kernel = 54
-chela-providers = 82
+chela-providers = 90
 chela-tools = 169
 chela-transport = 58

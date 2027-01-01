@@ -263,7 +263,7 @@ pub fn supports_vision(kind: crate::ProviderKind, wire_model: &str) -> bool {
         "gpt-5-nano",
         "o3",
     ];
-    const OPENAI_MORE: [&str; 2] = ["o3-pro", "o4-mini"];
+    const OPENAI_MORE: [&str; 4] = ["o3-pro", "o4-mini", "gpt-5.4-mini", "gpt-5.4-nano"];
     let model = wire_model.strip_suffix("[1m]").unwrap_or(wire_model);
     let listed = |ids: &[&str]| ids.iter().any(|id| is_snapshot_of(model, id));
     match kind {
@@ -273,7 +273,15 @@ pub fn supports_vision(kind: crate::ProviderKind, wire_model: &str) -> bool {
                     .iter()
                     .any(|old| model.starts_with(old))
         }
-        K::OpenAI => listed(&OPENAI) || listed(&OPENAI_MORE) || is_gpt5_point(model),
+        K::OpenAI => {
+            listed(&OPENAI)
+                || listed(&OPENAI_MORE)
+                || is_gpt5_point(model)
+                || model.match_indices('-').nth(1).is_some_and(|(i, _)| {
+                    let id = &model[..i];
+                    is_gpt5_point(id) && is_snapshot_of(model, id)
+                })
+        }
         K::ChatGptCodex => {
             matches!(wire_model, "gpt-6.2-sol" | "gpt-6.1-terra")
                 || listed(&["gpt-5", "gpt-5-codex"])
@@ -924,6 +932,12 @@ mod image_tests {
             "gpt-5-mini",
             "gpt-5-nano",
             "gpt-5.2",
+            "gpt-5.2-2025-12-11",
+            "gpt-5.4-2026-03-05",
+            "gpt-5.4-mini",
+            "gpt-5.4-mini-2026-03-17",
+            "gpt-5.4-nano",
+            "gpt-5.4-nano-2026-03-17",
             "o3",
             "o3-2025-04-16",
             "o3-pro",
@@ -953,11 +967,18 @@ mod image_tests {
             "gpt-5-chat-latest",
             "gpt-5.",
             "gpt-5.x",
+            "gpt-5.4-mini-x",
+            "gpt-5.4mini",
+            "gpt-5.3-codex-spark",
+            "gpt-5.4-2026-03-0x",
             "gpt-5-2025-08-0",
             "gpt-5x2025-08-07",
             "o3-2025-04-1a",
         ] {
             assert!(!supports_vision(K::OpenAI, model), "{model}");
+        }
+        for model in ["gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.4-2026-03-05"] {
+            assert!(!supports_vision(K::ChatGptCodex, model), "{model}");
         }
         assert!(supports_vision(K::ChatGptCodex, "gpt-5.5"));
         assert!(supports_vision(K::ChatGptCodex, "gpt-5-codex"));

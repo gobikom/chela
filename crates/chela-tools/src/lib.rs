@@ -6909,6 +6909,58 @@ mod unfinished_warning_tests {
     );
 
     #[test]
+    fn openai_responses_retries_a_refused_user_picture_as_text() {
+        use chela_context::session::{ImageMediaType, Session, ToolImage};
+        use chela_kernel::{ConversationRuntime, PermissionPolicy, StaticToolExecutor};
+
+        const HTTP_ERROR: &str =
+            r#"{"error":{"code":"invalid_image","message":"Could not process image"}}"#;
+        const SSE_ERROR: &str = concat!(
+            "event: error\ndata: {\"type\":\"error\",\"code\":\"invalid_image\",",
+            "\"message\":\"Could not process image\"}\n\n",
+        );
+        for refusal in [("400 Bad Request", HTTP_ERROR), ("200 OK", SSE_ERROR)] {
+            let (port, server) = serve_sse_script_capturing(
+                vec![refusal, ("200 OK", OPENAI_COMPLETED)],
+                |head, body| {
+                    assert_eq!(head.lines().next(), Some("POST /v1/responses HTTP/1.1"));
+                    assert_eq!(body["model"], "gpt-5.4-mini");
+                    body
+                },
+            );
+            let mut client = openai_fixture(port);
+            client.model = "gpt-5.4-mini".into();
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                client,
+                StaticToolExecutor::new(),
+                PermissionPolicy::allow_all(),
+                vec![],
+            );
+            runtime.set_prompt_pictures(vec![ToolImage::new(
+                ImageMediaType::Png,
+                "AQID".into(),
+                3,
+            )
+            .unwrap()]);
+            runtime
+                .run_turn("look here")
+                .expect("picture retry succeeds");
+            let bodies = server.join().unwrap();
+            let input_items = |i: usize| bodies[i]["input"].as_array().unwrap();
+            assert!(input_items(0).contains(&json!({"role": "user", "content": [
+                {"type": "input_text", "text": "look here"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AQID"},
+            ]})));
+            assert!(input_items(1).windows(2).any(|items| items == [
+                json!({"role": "user", "content": "look here"}),
+                json!({"role": "user", "content": "[image not shown: the provider refused it]"}),
+            ]));
+            assert!(!bodies[1].to_string().contains("input_image"));
+        }
+    }
+
+    #[test]
     fn openai_responses_tool_loop() {
         const CALL: &str = concat!(
             "event: response.output_item.added\ndata: {\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\"}}\n\n",

@@ -252,7 +252,7 @@ fn models_pictures_resolves_aliases_and_preserves_query_keys() {
         offline,
         json!({"pictures": {
             "vision": true,
-            "sonnet": false,
+            "sonnet": true,
             "chatgpt-codex/gpt-6.1-terra": true,
             "gpt-6.2-sol": false,
             "chatgpt-codex/gpt-6.2-sol-preview": false,

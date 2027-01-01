@@ -255,7 +255,8 @@ impl Session {
             root,
             bodies,
         };
-        session.wait_for("process_start", |e| e["type"] == "process_start");
+        let start = session.wait_for("process_start", |e| e["type"] == "process_start");
+        session.seen.push(start);
         session
     }
 
@@ -538,25 +539,83 @@ fn prompt_file_refusals_are_atomic_and_do_not_echo_file_metadata() {
 }
 
 #[test]
-fn a_text_only_model_refuses_a_prompt_picture_without_calling_the_provider() {
-    let mut session = Session::start_args("text-only", false, None, &[], &["--model", "claude-2"]);
+fn offline_and_live_picture_capabilities_agree_for_model_aliases() {
     let outside = tempfile::tempdir().unwrap();
+    let registry = outside.path().join("models.yaml");
+    std::fs::write(
+        &registry,
+        "version: 1\naliases:\n  claude-text-only: {provider: anthropic, model: claude-2, auth: subscription-oauth}\nfallbacks: {}\nplatform_defaults: {}\n",
+    )
+    .unwrap();
+    let offline = Command::new(common::chela_bin(false))
+        .env_clear()
+        .env("HOME", outside.path())
+        .env("CHELA_MODEL_REGISTRY", &registry)
+        .args([
+            "models",
+            "--pictures",
+            "sonnet",
+            "claude-text-only",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(offline.status.success(), "{offline:?}");
+    let offline: Value = serde_json::from_slice(&offline.stdout).unwrap();
     let path = outside.path().join("picture");
     let bytes = prompt_png();
     std::fs::write(&path, &bytes).unwrap();
-    session.send(
-        json!({"type": "prompt", "id": "pick", "text": "look", "files": [
-            prompt_file(&path, "picture", &bytes),
-        ]}),
-    );
-    let error = session.wait_for("file refusal", |e| e["code"] == "prompt_file_refused");
-    assert_eq!(
-        error["message"],
-        "file 1/1 refused: prompt_file.model_without_pictures"
-    );
-    assert!(session.bodies().is_empty());
-    let (_, root) = session.finish();
-    let _ = std::fs::remove_dir_all(root);
+
+    for (alias, model, pictures) in [
+        ("sonnet", "claude-sonnet-5", true),
+        ("claude-text-only", "claude-2", false),
+    ] {
+        assert_eq!(offline["pictures"][alias], pictures);
+        let mut session = Session::start_args(
+            alias,
+            false,
+            None,
+            &[],
+            &[
+                "--model",
+                alias,
+                "--model-registry",
+                registry.to_str().unwrap(),
+                "--allow-set-model",
+            ],
+        );
+        let start = session.wait_for("process_start", |e| e["type"] == "process_start");
+        assert_eq!(start["model"], model);
+        assert_eq!(start["pictures"], pictures);
+        session.send(json!({"type": "set_model", "id": "alias", "model": alias}));
+        let switch = session.wait_for("alias switch", |e| e["type"] == "model_switch_result");
+        assert_eq!(switch["code"], "already_active");
+        assert_eq!(switch["to"], model);
+        assert_eq!(switch["pictures"], pictures);
+        session.send(
+            json!({"type": "prompt", "id": "pick", "text": "look", "files": [
+                prompt_file(&path, "picture", &bytes),
+            ]}),
+        );
+        if pictures {
+            session.wait_for("turn_end", |e| e["type"] == "turn_end");
+            let bodies = session.bodies();
+            assert_eq!(bodies.len(), 1);
+            let request: Value = serde_json::from_str(&bodies[0]).unwrap();
+            assert_eq!(request["model"], model);
+            let user = request["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(user["content"][1]["type"], "image");
+        } else {
+            let error = session.wait_for("file refusal", |e| e["code"] == "prompt_file_refused");
+            assert_eq!(
+                error["message"],
+                "file 1/1 refused: prompt_file.model_without_pictures"
+            );
+            assert!(session.bodies().is_empty());
+        }
+        let (_, root) = session.finish();
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 #[cfg(target_os = "linux")]

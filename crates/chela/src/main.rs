@@ -2917,6 +2917,11 @@ fn model_supports_pictures(model: &str) -> bool {
     supports_vision(kind, wire_model)
 }
 
+fn resolve_model_name(registry: Option<&Registry>, name: &str) -> String {
+    let target = registry.map(|r| r.resolve(name));
+    chela_providers::normalize_model_name(target.as_deref().unwrap_or(name))
+}
+
 fn run_models_pictures(names: &[String]) -> i32 {
     let registry = match model_registry::locate(None, model_registry_env(), model_registry_home()) {
         Lookup::Found(path) => model_registry::load(&path).ok(),
@@ -2925,9 +2930,7 @@ fn run_models_pictures(names: &[String]) -> i32 {
     let pictures: std::collections::BTreeMap<_, _> = names
         .iter()
         .map(|name| {
-            let model = registry
-                .as_ref()
-                .map_or_else(|| name.clone(), |r| r.resolve(name));
+            let model = resolve_model_name(registry.as_ref(), name);
             (name, model_supports_pictures(&model))
         })
         .collect();
@@ -5268,12 +5271,10 @@ fn resolve_model_and_mode(
     options: &CommonOptions,
     config: &chela_kernel::ChelaConfig,
 ) -> (String, bool) {
-    let raw = options.model.clone().unwrap_or_else(|| {
-        options
-            .registry
-            .as_ref()
-            .map_or_else(|| config.model().to_string(), |r| r.resolve(config.model()))
-    });
+    let raw = options.model.as_deref().map_or_else(
+        || resolve_model_name(options.registry.as_ref(), config.model()),
+        |name| resolve_model_name(None, name), // CLI registry aliases were resolved during parsing.
+    );
     let model = raw
         .strip_prefix(chela_providers::CHELA_MODEL_PREFIX)
         .map(ToOwned::to_owned)
@@ -9569,10 +9570,12 @@ fn run_one_shot_with_lifetime(
 
     let process_start = std::time::Instant::now();
     // Process-level lifecycle: once per chela process (chela#280).
+    let client = runtime.api_client_ref();
+    let model = client.active_model().unwrap_or(&model_for_pricing);
     emitter.emit_lossy(&Event::ProcessStart {
-        provider: Some(chela_providers::provider_name_for_model(&model_for_pricing).into()),
-        model: model_for_pricing.clone(),
-        pictures: model_supports_pictures(&model_for_pricing),
+        provider: Some(chela_providers::provider_name_for_model(model).into()),
+        model: model.to_owned(),
+        pictures: model_supports_pictures(model),
         cwd: start_cwd.to_string_lossy().into_owned(),
         version: chela_policy::BUILD_VERSION.to_string(),
         interactive: false,
@@ -10624,10 +10627,12 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     // SUCCESSFUL turn clears it (a later non-auth failure keeps it set); exit 3
     // is auth-only — other failed turns keep the REPL's exit 0, as before.
     let mut auth_unresolved = false;
+    let client = runtime.api_client_ref();
+    let model = client.active_model().unwrap_or(&model_for_pricing);
     emitter.emit_lossy(&Event::ProcessStart {
-        provider: Some(chela_providers::provider_name_for_model(&model_for_pricing).into()),
-        model: model_for_pricing.clone(),
-        pictures: model_supports_pictures(&model_for_pricing),
+        provider: Some(chela_providers::provider_name_for_model(model).into()),
+        model: model.to_owned(),
+        pictures: model_supports_pictures(model),
         cwd: start_cwd.to_string_lossy().into_owned(),
         version: chela_policy::BUILD_VERSION.to_string(),
         interactive: true,
@@ -12526,9 +12531,7 @@ fn handle_model_command(
         ));
         return;
     }
-    let normalized = chela_providers::fallback::normalize_model_name(
-        &registry.map_or(arg.clone(), |r| r.resolve(&arg)),
-    );
+    let normalized = resolve_model_name(registry, &arg);
     // chela#748: a candidate built for /model must carry the active client's
     // extra_tools (the `skill` tool, MCP server tools) — otherwise they
     // silently vanish on switch. Read + pairing live in
@@ -12773,9 +12776,7 @@ pub(crate) fn resolve_set_model_with(
     needs_sign_in: &dyn Fn(&str) -> bool,
     build: ClientBuilder<'_>,
 ) -> SetModelResolved {
-    let normalized = chela_providers::fallback::normalize_model_name(
-        &registry.map_or(requested.to_string(), |r| r.resolve(requested)),
-    );
+    let normalized = resolve_model_name(registry, requested);
     if normalized.is_empty()
         || normalized.starts_with('-')
         || normalized.chars().any(char::is_control)

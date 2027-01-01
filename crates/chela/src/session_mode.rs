@@ -1089,9 +1089,11 @@ fn run_framed_loop(
     // holds — so a spool whose first line is this process_start proves the
     // kernel's turn events share the session spool (ci/test-session-dir.sh).
     // It also ends the chela#678 hold: events the build emitted follow it.
+    let client = bundle.runtime.api_client_ref();
+    let model = client.active_model().unwrap_or(&bundle.model_for_pricing);
     bundle.emitter.emit_lossy(&process_start(ProcessStartInfo {
-        provider: Some(chela_providers::provider_name_for_model(&bundle.model_for_pricing).into()),
-        model: bundle.model_for_pricing.clone(),
+        provider: Some(chela_providers::provider_name_for_model(model).into()),
+        model: model.to_owned(),
         cwd: bundle.start_cwd.to_string_lossy().into_owned(),
         skill_count: bundle.skill_count,
         skills: std::mem::take(&mut bundle.skills),

@@ -1504,8 +1504,10 @@ resume(session_id) -> session                           # reattach from SQLite s
     `process_start` and a successful `model_switch_result` carry `pictures: bool`. To check
     names without signing in or using the network, run
     `chela models --pictures <model> [<model>...] --json` (1–600 names). It resolves registry
-    aliases as `/model` does and returns `{"pictures":{"<model as given>":bool}}`. It uses
-    the same provider rules as the live session: a name no provider rule allows is false.
+    aliases and built-in shortcuts as `/model` does, returning
+    `{"pictures":{"<model as given>":bool}}`. It uses the default registry lookup, not a
+    registry supplied only via a session's `--model-registry` flag. The same provider rules
+    apply offline and in a live session: a name no provider rule allows is false.
     `chela doctor --json` advertises `prompt_files: true` on Unix.
 
     **plan mode** (P1d, `--approval-channel` only; `propose_plan` is not offered otherwise
