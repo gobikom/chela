@@ -1102,6 +1102,11 @@ fn use_terminal_stdin() {
     // kqueue cannot watch /dev/tty on macOS. Use its real device before crossterm
     // or the signal watcher touches stdin. The plain path must keep the original fd.
     for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        // Only borrow the controlling terminal, not a second tty used for output.
+        // SAFETY: tcgetpgrp only queries this descriptor.
+        if unsafe { libc::tcgetpgrp(fd) } < 0 {
+            continue;
+        }
         let Some(name) = tty_name(fd).filter(|name| name.as_bytes() != b"/dev/tty") else {
             continue;
         };

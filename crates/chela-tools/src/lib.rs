@@ -174,8 +174,7 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
             description: "Execute a shell command in the current workspace. Commands are \
                           killed after 120000 ms unless `timeout` is given; `timeout` is \
                           capped at 600000 ms. Output beyond 10 MiB is truncated and the \
-                          command killed. Use `monitor_start` for work that should run \
-                          in the background.".to_string(),
+                          command killed. For background work, use `monitor_start` if available.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -10187,7 +10186,7 @@ mod tests {
         assert!(bash.input_schema["properties"]
             .get("run_in_background")
             .is_none());
-        assert!(bash.description.contains("monitor_start"));
+        assert!(bash.description.contains("`monitor_start` if available"));
     }
 
     #[test]

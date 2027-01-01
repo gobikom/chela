@@ -34,9 +34,9 @@ list can be cut short or missing when stderr is blocked.
 ## Proactive chat
 
 With `--proactive`, background work, timers and mail can start a turn while the chat is
-idle and its goal is active. A turn that starts a background agent normally stays open until
-that agent finishes. The result arrives in the same turn, so it does not count against the
-wake budget or show a `[wake]` row. Your queued input goes first. A wake is a prompt, not a command,
+idle and its goal is active. A turn normally waits for its background agents, but `done`
+ends it without waiting. Results delivered in the same turn do not count against the wake
+budget or show a `[wake]` row. Your queued input goes first. A wake is a prompt, not a command,
 and `/retry` never retries a task goal created by a wake in this session. A typed task
 can still be retried if it failed during a wake that continued it. If the last failure
 was a wake and there is nothing else to retry, `/retry` says the wake cannot be retried.

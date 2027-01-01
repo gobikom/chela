@@ -88,16 +88,21 @@ fn final_mask_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
             (false, b's') => ("square-token", 7, 7 + 22),
             _ => ("docker-token", 9, 9 + 20),
         };
-        // r592b2 M1: another credential's prefix inside the match ends it there, so a reader
-        // of the finished output still sees that credential whole; inside the shape's own
-        // minimum, the run is left as written (as main writes it).
-        let other = (prefix..m.len()).find(|&k| credential_prefix(&bytes[m.start() + k..]));
-        if other.is_some_and(|k| k < min) {
-            continue;
-        }
         // The run the key cut reads: the match and at most a key name after it.
         let window = &bytes[m.start()..bytes.len().min(m.end() + 24)];
         let run = window.iter().take_while(|c| token(c)).count();
+        // r592b2 M1: another credential's prefix inside the match ends it there, so a reader
+        // of the finished output still sees that credential whole; inside the shape's own
+        // minimum, the run is left as written (as main writes it). A complete Stripe match
+        // needs no split: its marker already covers the entire run.
+        let other = if stripe && run == m.len() {
+            None
+        } else {
+            (prefix..m.len()).find(|&k| credential_prefix(&bytes[m.start() + k..]))
+        };
+        if other.is_some_and(|k| k < min) {
+            continue;
+        }
         out.extend_from_slice(&bytes[from..m.start()]);
         out.extend_from_slice(format!("[REDACTED:{label}]").as_bytes());
         // A next token's prefix inside the match starts that token (written back to back).
@@ -107,10 +112,14 @@ fn final_mask_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
                 || at.starts_with(b"sq0csp-")
                 || at.starts_with(b"dckr_pat_")
                 || stripe_prefix(at)
-                    && at
-                        .get(8..32)
-                        .is_some_and(|body| body.iter().all(u8::is_ascii_alphanumeric))
-                    && !(8..32).any(|k| credential_prefix(&at[k..]))
+                    && final_shapes()
+                        .find(&at[..at.len().min(255)])
+                        .is_some_and(|next| {
+                            next.start() == 0
+                                // Don't cut for a Stripe match that will be skipped.
+                                && (!at.get(next.end()).is_some_and(token)
+                                    || !(8..32).any(|k| credential_prefix(&at[k..])))
+                        })
         });
         let end = next.unwrap_or(m.len()).min(other.unwrap_or(m.len()));
         from = m.start() + glued_key_cut(window, run, min).min(end);
@@ -10627,11 +10636,50 @@ mod p51_final_mask_tests {
             "[REDACTED:stripe-key][REDACTED:docker-token]"
         );
         let glued = format!("{}_test_{}AIzaSyAbCd", "rk", "Z".repeat(24));
-        assert_eq!(final_mask(&glued), "[REDACTED:stripe-key]AIzaSyAbCd");
+        assert_eq!(final_mask(&glued), "[REDACTED:stripe-key]");
         let glued = format!("{}{}_test_{}", docker(20), "rk", "Z".repeat(24));
         assert_eq!(
             final_mask(&glued),
             "[REDACTED:docker-token][REDACTED:stripe-key]"
+        );
+    }
+
+    #[test]
+    fn p51_final_mask_covers_stripe_bodies_with_credential_prefixes() {
+        let marker = "[REDACTED:stripe-key]";
+        let first = format!("sk_test_{}", "B".repeat(24));
+        for prefix in ["AKIA", "ASIA", "AIza"] {
+            for offset in [1, 25] {
+                let key = format!("rk_live_{}{prefix}{}", "Z".repeat(offset), "Y".repeat(24));
+                assert_eq!(final_mask(&key), marker, "{prefix} at {offset}");
+                assert_eq!(
+                    final_mask(&format!(r#"{{"key":"{key}"}}"#)),
+                    format!(r#"{{"key":"{marker}"}}"#)
+                );
+                assert_eq!(final_mask(&format!("{key}.")), format!("{marker}."));
+                assert_eq!(
+                    final_mask(&format!("{first}{key}")),
+                    format!("{marker}{marker}")
+                );
+                let extended = format!("{key}_tail");
+                let expected = if offset < 24 {
+                    extended.clone()
+                } else {
+                    format!("{marker}{prefix}{}_tail", "Y".repeat(24))
+                };
+                assert_eq!(final_mask(&extended), expected);
+            }
+        }
+        // A Stripe match that skips must not shorten the preceding Square mask.
+        let square = format!("sq0csp-{}", "B".repeat(22));
+        let extended = format!(
+            "{square}rk_live_{}AKIA{}_tail",
+            "Z".repeat(15),
+            "Y".repeat(24)
+        );
+        assert_eq!(
+            final_mask(&extended),
+            format!("[REDACTED:square-token]ZZAKIA{}_tail", "Y".repeat(24))
         );
     }
 

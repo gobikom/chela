@@ -1,7 +1,6 @@
 # Refs chela#715: final Stripe masking, skill-result redaction, macOS terminal stdin, and bash schema documentation.
-# Measured production LOC: kernel 24320 -> 24356, tools 30871 -> 30872, transport 13714 -> 13736, TUI 10440 -> 10492.
+# Measured production LOC: kernel 24320 -> 24356, transport 13714 -> 13745, TUI 10440 -> 10497.
 [budgets]
 chela-kernel = 36
-chela-tools = 1
-chela-transport = 22
-chela-tui = 52
+chela-transport = 31
+chela-tui = 57
