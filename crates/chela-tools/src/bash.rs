@@ -5181,6 +5181,40 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn finished_bash_background_group_is_retired() {
+        struct StopSleeper(i32);
+        impl Drop for StopSleeper {
+            fn drop(&mut self) {
+                // SAFETY: this positive pid came from `$!` of our sleep fixture.
+                unsafe { libc::kill(self.0, libc::SIGKILL) };
+            }
+        }
+
+        let mut command = tokio::process::Command::new("/bin/bash");
+        command.env_clear().args([
+            "-c",
+            "/bin/sleep 30 </dev/null >/dev/null 2>&1 & echo $! $$",
+        ]);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let run = rt.block_on(super::run_capped(command, 5_000)).unwrap();
+        let mut pids = std::str::from_utf8(&run.stdout)
+            .unwrap()
+            .split_whitespace()
+            .map(|pid| pid.parse::<i32>().unwrap());
+        let pid = pids.next().filter(|&pid| pid > 0).expect("sleep pid");
+        let _stop_sleeper = StopSleeper(pid);
+        let pgid = pids.next().filter(|&pgid| pgid > 0).expect("bash pid");
+        // SAFETY: query the fixture process by its positive pid.
+        assert_eq!(unsafe { libc::getpgid(pid) }, pgid);
+        assert!(run.stderr.is_empty(), "unexpected shell startup output");
+        assert!(!chela_policy::process_registry::is_tracked_for_tests(pgid));
+    }
+
     // ------------------------------------------ background path rejected (chela#97)
 
     /// `run_in_background: true` bypasses every bound the first three sentences of the

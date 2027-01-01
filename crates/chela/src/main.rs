@@ -10346,7 +10346,10 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
     interactive_signals::set_force_exit_flush(text_renderer.as_ref().map(Arc::downgrade));
     // chela#1011 UX6: lines waiting; previews and the hint row need a tty on stdin and stderr.
     let tty_pair = steering_ack && std::io::stdin().is_terminal();
-    let input_queue = Arc::new(plain_input::InputQueue::new(tty_pair));
+    let input_queue = Arc::new(plain_input::InputQueue::new(
+        tty_pair,
+        Some(secret_redactor.clone()),
+    ));
     runtime.set_input_ending({
         let queue = Arc::clone(&input_queue);
         move || queue.input_ending()
@@ -11664,7 +11667,7 @@ fn run_interactive(options: CommonOptions) -> ExitCode {
             not_run.push(text);
         }
     }
-    for note in not_run_exit_lines(not_run) {
+    for note in not_run_exit_lines(&input_queue, not_run) {
         note_above_block(text_renderer.as_deref(), &note);
     }
     for notice in orchestrate_runs.exit_notice() {
@@ -13342,14 +13345,17 @@ fn exit_race_not_run(line: Option<String>, wake: bool) -> Option<String> {
 /// chela#1349: queued lines the REPL never ran, each reported once as
 /// `chela: not run (exit): <preview>`. Control lines (commands and STOP) are skipped,
 /// as the TUI's `closed()` skips cancel/STOP lines.
-fn not_run_exit_lines(lines: impl IntoIterator<Item = String>) -> Vec<String> {
+fn not_run_exit_lines(
+    queue: &plain_input::InputQueue,
+    lines: impl IntoIterator<Item = String>,
+) -> Vec<String> {
     lines
         .into_iter()
         .filter(|text| {
             !plain_input::is_stop_word(text.trim())
                 && matches!(classify_line(text), LineAction::Send(_))
         })
-        .map(|text| format!("chela: not run (exit): {}", plain_input::ack_preview(&text)))
+        .map(|text| format!("chela: not run (exit): {}", queue.preview(&text)))
         .collect()
 }
 
@@ -29834,7 +29840,7 @@ mod t1202_tests {
             "one\ntwo".to_string(),
         ];
         assert_eq!(
-            super::not_run_exit_lines(lines),
+            super::not_run_exit_lines(&Default::default(), lines),
             [
                 "chela: not run (exit): a",
                 "chela: not run (exit): b",
@@ -29846,10 +29852,10 @@ mod t1202_tests {
     /// chela#1349: an over-long queued line is reported with the same 80-char preview
     /// (and `…`) the queued ack uses.
     #[test]
-    fn not_run_exit_lines_uses_the_ack_preview() {
+    fn not_run_exit_lines_uses_the_queue_preview() {
         let long = "x".repeat(90);
         assert_eq!(
-            super::not_run_exit_lines(vec![long]),
+            super::not_run_exit_lines(&Default::default(), vec![long]),
             [format!("chela: not run (exit): {}…", "x".repeat(80))]
         );
     }

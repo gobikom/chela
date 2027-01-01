@@ -19,7 +19,7 @@ use std::io::{BufRead as _, Write};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chela_kernel::interrupt::CancellationToken;
 use chela_kernel::steering::SteeringInbox;
@@ -242,7 +242,7 @@ fn steer_text(trimmed: &str) -> Option<String> {
 /// line, other control bytes (ESC included — a pasted payload must not be
 /// able to drive the terminal through chela's own ack line) dropped, `…`
 /// only when the text was actually cut.
-pub(crate) fn ack_preview(text: &str) -> String {
+fn ack_preview(text: &str) -> String {
     const PREVIEW_CHARS: usize = 80;
     let trimmed = text.trim();
     let mut flat = String::with_capacity(trimmed.len());
@@ -274,8 +274,10 @@ pub(crate) type NoteHook = Box<dyn Fn(Option<&str>) -> bool + Send + Sync>;
 pub(crate) struct InputQueue {
     depth: AtomicUsize,
     previews: Mutex<VecDeque<String>>,
-    /// False unless stdin and stderr are both terminals: `/queue` is tty-only, so no preview is stored.
+    /// Whether `/queue` is available (stdin and stderr are both terminals).
     keep_previews: bool,
+    /// The session redactor also enables exit previews when input or output is piped.
+    redactor: Option<chela_context::redactor::SecretRedactor>,
     /// chela#1078 M2: called after every depth change, outside the previews lock (the
     /// REPL installs a non-blocking status-block refresh).
     on_change: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
@@ -286,14 +288,80 @@ pub(crate) struct InputQueue {
     /// dispatching queued lines when the turn ends and reports each as not run.
     exit_requested: AtomicBool,
     stdin_closed: AtomicBool,
+    /// The draft that the last terminal Ctrl-C cleared, until a line is entered.
+    cleared_draft: Mutex<Option<(Instant, String)>>,
 }
 
 impl InputQueue {
-    pub(crate) fn new(keep_previews: bool) -> Self {
+    pub(crate) fn new(
+        keep_previews: bool,
+        redactor: Option<chela_context::redactor::SecretRedactor>,
+    ) -> Self {
         Self {
             keep_previews,
+            redactor,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn keep_cleared_draft(&self, draft: Option<&str>) {
+        *(self.cleared_draft.lock()).unwrap_or_else(PoisonError::into_inner) =
+            draft.map(|draft| (Instant::now(), draft.to_string()));
+    }
+
+    /// Snapshot only already-masked, bounded previews; never wait on the reader.
+    /// A cleared draft is told only inside the window of the Ctrl-C that cleared it.
+    pub(crate) fn forced_exit_report(&self, draft: &str) -> String {
+        let mut rows = Vec::new();
+        let cleared = self.cleared_draft.try_lock().ok();
+        let cleared = (cleared.iter().filter_map(|kept| kept.as_ref()))
+            .filter(|(at, _)| at.elapsed() < crate::interactive_signals::DOUBLE_SIGNAL_WINDOW)
+            .map(|(_, draft)| draft.as_str());
+        for draft in cleared.chain([draft]) {
+            // Whitespace, control characters and paste framing alone are not a draft.
+            let body = draft
+                .trim_start()
+                .trim_start_matches(PASTE_START)
+                .trim_end_matches(PASTE_END);
+            if !body.chars().all(|c| c.is_whitespace() || c.is_control()) {
+                rows.push(format!("not sent: {}", self.preview(draft)));
+            }
+        }
+        if let Ok(previews) = self.previews.try_lock() {
+            rows.extend(previews.iter().take(10).map(|text| {
+                let text = if text.is_empty() { "(blank)" } else { text };
+                format!("not run (quit): {text}")
+            }));
+            if previews.len() > 10 {
+                rows.push(format!("not run (quit): +{} more", previews.len() - 10));
+            }
+        } else if let depth @ 1.. = self.depth() {
+            rows.push(format!(
+                "not run (quit): {depth} queued (previews unavailable)"
+            ));
+        }
+        rows.join("\n")
+    }
+
+    pub(crate) fn preview(&self, text: &str) -> String {
+        // Keep leading space when it could be part of a registered value.
+        let head = if self.redactor.as_ref().is_some_and(|r| !r.is_empty()) {
+            text
+        } else {
+            text.trim_start()
+        };
+        // Even the first 80 chars can contain URL user info whose `@` falls past
+        // 4 KiB, or the start of a cut registered value. Hide the whole row.
+        if head.len() > 4096 {
+            return format!("(input too long to preview: {} bytes)…", text.len());
+        }
+        self.redactor.as_ref().map_or_else(
+            || ack_preview(head),
+            |redactor| {
+                let masked = redactor.one_line_safe(head);
+                ack_preview(&chela_transport::scrub::final_mask(&masked))
+            },
+        )
     }
 
     /// Lines waiting; an atomic load, cheap enough for the render path.
@@ -366,7 +434,7 @@ impl InputQueue {
 
     /// A line is about to be sent: returns the new depth.
     fn push(&self, text: &str) -> usize {
-        let preview = self.keep_previews.then(|| ack_preview(text));
+        let preview = (self.keep_previews || self.redactor.is_some()).then(|| self.preview(text));
         self.step(true, |previews| previews.extend(preview))
     }
 
@@ -625,13 +693,13 @@ fn tty_mode_owned() -> bool {
 
 /// [`TTY_LOCK`]; a forced exit waits at most ~100 ms for it, then goes on without it.
 fn tty_lock(forced: bool) -> Option<std::sync::MutexGuard<'static, ()>> {
-    let deadline = std::time::Instant::now() + Duration::from_millis(100);
+    let deadline = Instant::now() + Duration::from_millis(100);
     loop {
         match TTY_LOCK.try_lock() {
             Ok(guard) => return Some(guard),
             Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
             Err(_) if !forced => return Some(TTY_LOCK.lock().unwrap_or_else(|p| p.into_inner())),
-            Err(_) if std::time::Instant::now() >= deadline => return None,
+            Err(_) if Instant::now() >= deadline => return None,
             Err(_) => std::thread::sleep(Duration::from_millis(5)),
         }
     }
@@ -1065,6 +1133,7 @@ fn route_line(
     queue: &InputQueue,
     events: Option<&InputEvents>,
 ) -> bool {
+    queue.keep_cleared_draft(None);
     let seq = events.map_or(0, InputEvents::next_seq);
     // chela#1013: every enqueue goes through `send`, so a queued line is
     // reported exactly when it reached the channel. chela#1011 UX6: and counted
@@ -1184,7 +1253,7 @@ fn queued_ack(queue: &InputQueue, text: &str) -> String {
     } else {
         format!(" ({depth})")
     };
-    let preview = ack_preview(text);
+    let preview = queue.preview(text);
     if preview.is_empty() {
         format!("chela: queued{count}")
     } else {
@@ -1193,13 +1262,13 @@ fn queued_ack(queue: &InputQueue, text: &str) -> String {
 }
 
 /// chela#950: the terminal Ctrl-C decision, registered by the signal thread.
-/// The tty has VINTR off, so Ctrl-C is an in-band byte: the reader clears its
-/// state, then runs this (the same first/second policy an external SIGINT
-/// gets) to completion before it routes any later byte.
-static TERMINAL_INTERRUPT: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> =
-    std::sync::OnceLock::new();
+/// The tty has VINTR off, so Ctrl-C is an in-band byte. The reader passes its
+/// draft to the same first/second policy an external SIGINT gets, then clears
+/// its state before routing any later byte.
+type TerminalInterrupt = Box<dyn Fn(&str) + Send + Sync>;
+static TERMINAL_INTERRUPT: std::sync::OnceLock<TerminalInterrupt> = std::sync::OnceLock::new();
 
-pub(crate) fn set_terminal_interrupt(decide: Box<dyn Fn() + Send + Sync>) {
+pub(crate) fn set_terminal_interrupt(decide: TerminalInterrupt) {
     let _ = TERMINAL_INTERRUPT.set(decide);
 }
 
@@ -1396,7 +1465,11 @@ impl TtyLine {
                 break; // EOF: a held partial line is delivered, then Ok(0)
             };
             if b == ETX {
-                // Reset first, then decide cancel or exit, then read on.
+                // Decide before resetting so the forced exit can report this draft.
+                if let Some(decide) = TERMINAL_INTERRUPT.get() {
+                    let draft = if self.discarding { &[][..] } else { &self.buf };
+                    decide(&String::from_utf8_lossy(draft));
+                }
                 self.buf.clear();
                 // Inside a bracketed paste the rest of it is dropped through
                 // its end marker: no pasted line is dispatched without Enter.
@@ -1406,9 +1479,6 @@ impl TtyLine {
                     note("chela: discarding the rest of the cancelled paste (through its end, or the Enter after 2s idle)");
                 }
                 self.interrupted = true;
-                if let Some(decide) = TERMINAL_INTERRUPT.get() {
-                    decide();
-                }
                 continue;
             }
             if b != 0x04 {
@@ -2014,7 +2084,7 @@ mod tests {
         let running = AtomicBool::new(true);
         let steering = SteeringInbox::default();
         let (sender, receiver) = mpsc::channel();
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         assert!(route_line(
             "", &sender, &token, &running, &steering, true, &queue, None
         ));
@@ -2034,7 +2104,7 @@ mod tests {
         let running = AtomicBool::new(true);
         let steering = SteeringInbox::default();
         let (sender, receiver) = mpsc::channel();
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         assert!(route_line(
             "STOP", &sender, &token, &running, &steering, true, &queue, None
         ));
@@ -2054,7 +2124,7 @@ mod tests {
         let running = AtomicBool::new(true);
         let steering = SteeringInbox::default();
         let (sender, receiver) = mpsc::channel();
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         let text = "line one\nSTOP\nline three";
         assert!(route_line(
             text, &sender, &token, &running, &steering, true, &queue, None
@@ -2078,7 +2148,7 @@ mod tests {
         let token = CancellationToken::new();
         let steering = SteeringInbox::default();
         let (sender, receiver) = mpsc::channel();
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         let busy = AtomicBool::new(true);
         for (text, depth) in [("one", 1), ("two", 2), ("three", 3)] {
             assert!(route_line(
@@ -2105,7 +2175,7 @@ mod tests {
         let steering = SteeringInbox::default();
         let (sender, receiver) = mpsc::channel();
         drop(receiver);
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         assert!(
             !route_line("hello", &sender, &token, &running, &steering, false, &queue, None),
             "a failed send must stop the reader thread"
@@ -2117,6 +2187,136 @@ mod tests {
     }
 
     // --- ack preview ----------------------------------------------------------
+
+    #[test]
+    fn forced_exit_report_skips_empty_drafts() {
+        let queue = InputQueue::new(
+            true,
+            Some(chela_context::redactor::SecretRedactor::new(
+                &Default::default(),
+            )),
+        );
+        for draft in [
+            " \t\n",
+            PASTE_START,
+            PASTE_END,
+            "\x1b[200~ \t\x1b[201~",
+            "\x1b[200~\x01\x02",
+        ] {
+            assert!(queue.forced_exit_report(draft).is_empty(), "{draft:?}");
+        }
+    }
+
+    #[test]
+    fn preview_withholds_large_rows() {
+        let queue = InputQueue::new(
+            true,
+            Some(chela_context::redactor::SecretRedactor::new(
+                &Default::default(),
+            )),
+        );
+        // The cap is in bytes after leading whitespace, not chars or total input size.
+        let head = format!("a{}", "ก".repeat(1365));
+        assert_eq!(head.len(), 4096);
+        assert_eq!(
+            queue.preview(&format!("  {head}")),
+            format!("a{}…", "ก".repeat(79))
+        );
+        for text in [format!("{head}ก"), "x".repeat(3 * 1024 * 1024)] {
+            assert_eq!(
+                queue.preview(&text),
+                format!("(input too long to preview: {} bytes)…", text.len())
+            );
+        }
+    }
+
+    #[test]
+    fn preview_withholds_credentials_crossing_the_cap() {
+        use chela_context::redactor::SecretRedactor;
+
+        let value = "inventedValue".repeat(350);
+        let known = SecretRedactor::new(
+            &[
+                ("TEST_VALUE".to_string(), value.clone()),
+                (
+                    "TEST_PADDED".to_string(),
+                    "  padded fixture value".to_string(),
+                ),
+            ]
+            .into(),
+        );
+        let shapes = InputQueue::new(true, Some(SecretRedactor::new(&Default::default())));
+        let cases = [
+            format!(
+                "{}\n{value}\n-----END {}",
+                ["-----BE", "GIN PRIVATE KEY-----"].concat(),
+                "PRIVATE KEY-----"
+            ),
+            format!("https://fixture:{value}@example.invalid"),
+            format!("password=\"{value}\""),
+            format!("password: |\n  {value}\n  more"),
+        ];
+        assert!(
+            shapes.preview(&cases[1][..4096]).contains("inventedValue"),
+            "URL user info needs its closing @"
+        );
+        for text in cases {
+            assert_eq!(
+                shapes.preview(&text),
+                format!("(input too long to preview: {} bytes)…", text.len())
+            );
+        }
+        let queue = InputQueue::new(true, Some(known));
+        assert_eq!(
+            queue.preview("  padded fixture value"),
+            "[REDACTED:TEST_PADDED]"
+        );
+        let text = format!("typed ahead {value}");
+        assert!(
+            queue.preview(&text[..4096]).contains("inventedValue"),
+            "exact matching needs the entire registered value"
+        );
+        assert_eq!(
+            queue.preview(&text),
+            format!("(input too long to preview: {} bytes)…", text.len())
+        );
+    }
+
+    #[test]
+    fn forced_exit_report_tells_a_cleared_draft_until_a_line_or_the_window_ends() {
+        let (sender, _receiver) = mpsc::channel();
+        let queue = InputQueue::new(false, None);
+        queue.keep_cleared_draft(Some("old"));
+        // Also without a live draft, as for a signal from outside the terminal.
+        assert_eq!(queue.forced_exit_report(""), "not sent: old");
+        assert_eq!(
+            queue.forced_exit_report("new"),
+            "not sent: old\nnot sent: new"
+        );
+        let (token, running) = (CancellationToken::new(), AtomicBool::new(false));
+        let steering = SteeringInbox::default();
+        assert!(route_line(
+            "old", &sender, &token, &running, &steering, false, &queue, None
+        ));
+        assert_eq!(queue.forced_exit_report("new"), "not sent: new");
+        let past = Instant::now() - crate::interactive_signals::DOUBLE_SIGNAL_WINDOW;
+        *queue.cleared_draft.lock().unwrap() = Some((past, "old".to_string()));
+        assert_eq!(queue.forced_exit_report("new"), "not sent: new");
+    }
+
+    #[test]
+    fn forced_exit_report_does_not_wait_for_previews() {
+        let queue = InputQueue::new(true, None);
+        assert!(queue.forced_exit_report("").is_empty());
+        queue.push("queued line");
+        let guard = queue.previews.lock().unwrap();
+        assert_eq!(
+            queue.forced_exit_report("draft"),
+            "not sent: draft\nnot run (quit): 1 queued (previews unavailable)"
+        );
+        drop(guard);
+        assert_eq!(queue.forced_exit_report(""), "not run (quit): queued line");
+    }
 
     #[test]
     fn ack_preview_flattens_newlines_and_truncates_at_80() {
@@ -2150,7 +2350,7 @@ mod tests {
         let steering = SteeringInbox::default();
         steering.open(); // the REPL opens the inbox right before a turn runs
         let (sender, receiver) = mpsc::channel();
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         assert!(route_line(
             "/steer fix it",
             &sender,
@@ -2178,7 +2378,7 @@ mod tests {
         let steering = SteeringInbox::default();
         steering.open();
         let (sender, receiver) = mpsc::channel();
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         assert!(route_line(
             "/steer fix it\nand also this",
             &sender,
@@ -2211,7 +2411,7 @@ mod tests {
         let idle = AtomicBool::new(false);
         let steering = SteeringInbox::default();
         let (sender, receiver) = mpsc::channel();
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         assert!(route_line(
             "/steer fix it",
             &sender,
@@ -2242,7 +2442,7 @@ mod tests {
         let idle = AtomicBool::new(false);
         let steering = SteeringInbox::default();
         let (sender, receiver) = mpsc::channel();
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         assert!(route_line(
             "/steer", &sender, &token, &idle, &steering, false, &queue, None
         ));
@@ -2261,7 +2461,7 @@ mod tests {
         let running = AtomicBool::new(true);
         let steering = SteeringInbox::default();
         let (sender, receiver) = mpsc::channel();
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         assert!(route_line(
             "hello", &sender, &token, &running, &steering, false, &queue, None
         ));
@@ -2297,7 +2497,7 @@ mod tests {
     fn idle_queue_command_lists_empty_and_sends_nothing() {
         let (sender, receiver) = mpsc::channel();
         let steering = SteeringInbox::default();
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         assert_eq!(queue_list_lines(&queue), vec!["chela: queue empty"]);
         assert!(route_plain(
             "/queue", false, true, &queue, &sender, &steering
@@ -2312,7 +2512,7 @@ mod tests {
     fn queue_command_lists_ten_previews_in_order_and_the_rest() {
         let (sender, receiver) = mpsc::channel();
         let steering = SteeringInbox::default();
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         for n in 1..=12 {
             assert!(route_plain(
                 &format!("line {n}"),
@@ -2342,7 +2542,7 @@ mod tests {
     fn queue_list_shows_a_blank_line_as_blank() {
         let (sender, _receiver) = mpsc::channel();
         let steering = SteeringInbox::default();
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         assert!(route_plain("", true, true, &queue, &sender, &steering));
         assert_eq!(
             queue_list_lines(&queue),
@@ -2356,7 +2556,7 @@ mod tests {
     fn queue_command_on_a_pipe_is_an_ordinary_line() {
         let (sender, receiver) = mpsc::channel();
         let steering = SteeringInbox::default();
-        let queue = InputQueue::new(false);
+        let queue = InputQueue::new(false, None);
         assert!(route_plain(
             "/queue", true, false, &queue, &sender, &steering
         ));
@@ -2374,7 +2574,7 @@ mod tests {
     fn queue_command_with_piped_stdin_and_tty_stderr_is_an_ordinary_line() {
         let (sender, receiver) = mpsc::channel();
         let steering = SteeringInbox::default();
-        let queue = InputQueue::new(false);
+        let queue = InputQueue::new(false, None);
         // ack == true: stderr is a terminal; `keep_previews == false`: stdin is not.
         assert!(route_plain(
             "/queue", true, true, &queue, &sender, &steering
@@ -2398,7 +2598,7 @@ mod tests {
     fn stop_keeps_the_queue_depth() {
         let (sender, receiver) = mpsc::channel();
         let steering = SteeringInbox::default();
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         for text in ["a", "b"] {
             assert!(route_plain(text, true, true, &queue, &sender, &steering));
         }
@@ -2416,7 +2616,7 @@ mod tests {
     fn multi_line_paste_is_one_queued_item() {
         let (sender, _receiver) = mpsc::channel();
         let steering = SteeringInbox::default();
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         assert!(route_plain(
             "first\nsecond\nthird",
             true,
@@ -2437,7 +2637,7 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         drop(receiver);
         let steering = SteeringInbox::default();
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         assert!(!route_plain(
             "hello", true, true, &queue, &sender, &steering
         ));
@@ -2451,7 +2651,7 @@ mod tests {
     fn steer_sends_count_once() {
         let (sender, receiver) = mpsc::channel();
         let steering = SteeringInbox::default();
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         assert!(route_plain(
             "/steer hello",
             false,
@@ -2461,14 +2661,14 @@ mod tests {
             &steering
         ));
         assert_eq!(queue.depth(), 1);
-        let pipe = InputQueue::new(false);
+        let pipe = InputQueue::new(false, None);
         assert!(route_plain(
             "/steer", false, false, &pipe, &sender, &steering
         ));
         assert_eq!(pipe.depth(), 1);
         assert!(matches!(receiver.try_recv(), Ok(PlainInput::Line(t)) if t == "hello"));
         assert!(matches!(receiver.try_recv(), Ok(PlainInput::Line(t)) if t == "/steer"));
-        let refused = InputQueue::new(true);
+        let refused = InputQueue::new(true, None);
         assert!(route_plain(
             "/steer", true, true, &refused, &sender, &steering
         ));
@@ -2479,7 +2679,7 @@ mod tests {
     /// taken as the next prompt never entered the channel and calls nothing.
     #[test]
     fn depth_moves_only_on_send_and_take() {
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         assert_eq!(queue.push("a"), 1);
         assert_eq!(queue.push("b"), 2);
         queue.pop_front();
@@ -2940,7 +3140,7 @@ mod tests {
             let steering = SteeringInbox::default();
             steering.open();
             let (sender, receiver) = mpsc::channel();
-            let queue = InputQueue::new(true);
+            let queue = InputQueue::new(true, None);
             let seen = Arc::new(Mutex::new(Vec::new()));
             let log = Arc::clone(&seen);
             queue.set_on_note(Box::new(move |note| {
@@ -2969,7 +3169,7 @@ mod tests {
         let idle = AtomicBool::new(false);
         let steering = SteeringInbox::default();
         let (sender, receiver) = mpsc::channel();
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         let line = "/steer\u{200B}fix";
         assert!(route_line(
             line, &sender, &token, &idle, &steering, true, &queue, None
@@ -3044,7 +3244,7 @@ mod tests {
     }
 
     fn route(text: &str, running: bool, ack: bool, kit: &RouteKit) -> bool {
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         route_line(
             text,
             &kit.sender,
@@ -3084,7 +3284,7 @@ mod tests {
     /// The listing does not depend on the terminal size; one file per size anyway.
     #[test]
     fn g_p1_queue_list() {
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         for i in 1..=12 {
             queue.push(&format!("queued line number {i} with some text to preview"));
         }
@@ -3106,7 +3306,7 @@ mod tests {
     /// while the previews lock is held.
     #[test]
     fn queue_change_hook_fires_per_step_outside_the_lock() {
-        let queue = Arc::new(InputQueue::new(true));
+        let queue = Arc::new(InputQueue::new(true, None));
         let fired = Arc::new(AtomicUsize::new(0));
         let (q, f) = (Arc::clone(&queue), Arc::clone(&fired));
         queue.set_on_change(Box::new(move || {
@@ -3124,7 +3324,7 @@ mod tests {
     /// in between is not counted; at 0 no number is shown.
     #[test]
     fn queued_ack_reads_the_live_depth() {
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         queue.push("first");
         queue.push("second");
         assert_eq!(queued_ack(&queue, "second"), "chela: queued (2): second");
@@ -3142,7 +3342,7 @@ mod tests {
         let running = AtomicBool::new(true);
         let steering = SteeringInbox::default();
         let (sender, _receiver) = mpsc::channel();
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
         queue.set_on_note(Box::new(move |note| {
@@ -3179,7 +3379,7 @@ mod tests {
         let running = AtomicBool::new(true);
         let steering = SteeringInbox::default();
         let (sender, receiver) = mpsc::channel();
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         assert!(route_line(
             "/exit", &sender, &token, &running, &steering, true, &queue, None
         ));
@@ -3199,7 +3399,7 @@ mod tests {
         let token = CancellationToken::new();
         let steering = SteeringInbox::default();
         let busy = AtomicBool::new(true);
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         let (sender, _receiver) = mpsc::channel();
         assert!(route_line(
             "/quit", &sender, &token, &busy, &steering, true, &queue, None
@@ -3207,7 +3407,7 @@ mod tests {
         assert!(queue.exit_requested());
         let (sender, receiver) = mpsc::channel();
         let idle = AtomicBool::new(false);
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         assert!(route_line(
             "/exit", &sender, &token, &idle, &steering, true, &queue, None
         ));
@@ -3275,7 +3475,7 @@ mod tests {
                 Ok(())
             }
         }
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         let marks = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&marks);
         queue.set_on_note(Box::new(move |note| {
@@ -3322,7 +3522,7 @@ mod tests {
         for (name, cancel) in [("STOP", stop), ("Escape", escape_cancel as Stop)] {
             let token = CancellationToken::new();
             let running = Arc::new(AtomicBool::new(true));
-            let queue = Arc::new(InputQueue::new(true));
+            let queue = Arc::new(InputQueue::new(true, None));
             let (entered, in_hook) = mpsc::channel();
             let (release, wait) = mpsc::channel::<()>();
             let wait = Mutex::new(wait);
@@ -3352,7 +3552,7 @@ mod tests {
     #[test]
     fn wake_take_leaves_queue_depth_and_seq_untouched() {
         let (kit, receiver, sink) = kit();
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         assert!(route_line(
             "u1",
             &kit.sender,
@@ -3390,7 +3590,7 @@ mod tests {
             ]
         );
         // A leftover-steer prompt was never on the channel: no pop, its own seq.
-        let queue = InputQueue::new(true);
+        let queue = InputQueue::new(true, None);
         crate::note_take(false, Taken::Steer(7), &queue, None, InputKind::Turn);
         assert_eq!(queue.depth(), 0);
     }

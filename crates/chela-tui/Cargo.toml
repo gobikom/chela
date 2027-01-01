@@ -18,29 +18,14 @@ unicode-width = { workspace = true }
 # A Thai consonant + vowel + tone mark is ONE cursor step.
 unicode-segmentation = "1"
 
-# chela#471: `--answer-approvals` signs its input with chela-transport's own key and frame code
-# (one HMAC implementation), in a hardened process. Linux and macOS, as chela's approval channel is.
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-chela-transport = { workspace = true }
-
 [target.'cfg(unix)'.dependencies]
+# Share the producer's display redaction. Its transport contains Unix-only session I/O.
+# chela#471: on Linux and macOS, the approval channel also uses transport's key and frame code.
+chela-context = { workspace = true }
+chela-transport = { workspace = true }
 # #619: sigaction for TERM and HUP (src/signals.rs), and the pty of tests/signal_exit.rs.
 libc = { workspace = true }
 
 [dev-dependencies]
 # chela#471: the tests take an approval's `action` from the function chela builds it with.
 chela-policy = { workspace = true }
-
-[target.'cfg(unix)'.dev-dependencies]
-# chela#849 round 5 (I3): off Linux and macOS chela-tui has no dependency on chela-transport at
-# runtime (it parses raw NDJSON `serde_json::Value`s directly) — this is
-# test-only, so a real `Event::CompactNotice` can be serialised through the
-# real `StreamEmitter` and fed into chela-tui's real `apply()`, proving the
-# wire-to-render path end-to-end rather than asserting on hand-built JSON.
-# unix-only (not `cfg(not(windows))`, matching chela-transport's own
-# `[target.'cfg(unix)'.dependencies] libc` split): chela-transport's
-# `session_spool` module calls `libc` unconditionally, so chela-transport
-# itself does not compile on Windows — tui-matrix's windows-latest job
-# caught this immediately (E0433 "cannot find `libc`") when this was an
-# unconditional dev-dependency. The gated test below is `#[cfg(unix)]`.
-chela-transport = { workspace = true }

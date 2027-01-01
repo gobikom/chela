@@ -1264,7 +1264,7 @@ fn batch_row(line: &str) {
     if signals::ended_in_background() {
         return;
     }
-    let line = scrub::scrub(&events::sanitize(line.to_string()));
+    let line = scrub::display(line);
     let _ = writeln!(std::io::stderr(), "{}", stderr_safe(&line));
 }
 
@@ -1290,7 +1290,7 @@ fn apply_msg(app: &mut App, msg: Msg, width: u16) {
             if app.wire.is_none()
                 && (text.starts_with("[proposals] ") || text.starts_with("[proactive] "))
             {
-                let line = scrub::scrub(&events::sanitize(line));
+                let line = scrub::display(&line);
                 if !line.trim().is_empty() {
                     app.push_row(queue::note(line));
                 }
@@ -3052,7 +3052,7 @@ fn send_input(app: &mut App, stdin: Option<&mut dyn Write>, line: &str, typed: b
 
 fn close_startup_lines(app: &mut App, reason: &str) {
     for line in app.startup_lines.take().into_iter().flatten() {
-        let line = scrub::scrub(&events::sanitize(line));
+        let line = scrub::display(&line);
         app.pending
             .push(events::closing_row(format!("not run ({reason}): {line}")));
     }
@@ -3124,7 +3124,7 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
     let legacy = !app.live.input_events && !waiting;
     if legacy {
         // An older chela (B7): echo at submit, as before chela#1013.
-        app.push_row(queue::echo_row(&text));
+        app.push_row(queue::echo_row(&queue::shown(&text)));
     }
     let writable = stdin.is_some() && !app.closed;
     let sent = send_line(app, stdin, &text);
@@ -3138,8 +3138,10 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
     } else if !sent && !app.closed {
         app.input.insert(&text); // nothing echoed it: keep the draft (B16)
     } else if waiting {
-        app.deferred
-            .extend([(false, queue::echo_row(&text)), (false, vec![])]);
+        app.deferred.extend([
+            (false, queue::echo_row(&queue::shown(&text))),
+            (false, vec![]),
+        ]);
     }
     if sent {
         app.history.record(text);
@@ -3217,10 +3219,7 @@ fn steer(app: &mut App, stdin: Option<&mut dyn Write>) {
     if !app.live.input_events || app.wire.is_some() {
         legacy_row(
             app,
-            queue::note(format!(
-                "steer: {}",
-                queue::shorten(scrub::scrub(&events::sanitize(text)).trim().to_string())
-            )),
+            queue::note(format!("steer: {}", queue::preview(&scrub::display(&text)))),
             app.wire.is_some(),
         );
     }

@@ -135,13 +135,13 @@ pub struct InputQueue {
     taken: Option<(u64, String, bool, bool)>,
 }
 
-/// First 80 chars, `\n`/`\t` flattened, cut on a char boundary (mirrors chela's
-/// `ack_preview`).
-/// Typed text as a row may show it: cleaned, then masked. Shorten only the result.
+/// Typed text as a row may show it: masked before cleaning or shortening.
 pub fn shown(text: &str) -> String {
-    crate::scrub::scrub(&crate::events::sanitize(text.to_string()))
+    crate::scrub::display(text)
 }
 
+/// First 80 chars, `\n`/`\t` flattened, cut on a char boundary (mirrors chela's
+/// `ack_preview`).
 pub fn preview(text: &str) -> String {
     let flat: String = text
         .trim()
@@ -362,7 +362,7 @@ impl InputQueue {
 
     /// A line was written to chela's stdin (only after the write succeeded).
     pub fn sent(&mut self, text: &str) {
-        let text = Some(text.replace('\n', " "));
+        let text = Some(shown(text).replace('\n', " "));
         self.sent.push_back(Sent {
             text,
             echoed: false,
@@ -384,7 +384,7 @@ impl InputQueue {
 
     /// BUX-3 #1351: a line echoed the old way before any `process_start`.
     pub fn early(&mut self, text: &str) {
-        self.early.push(text.replace('\n', " "));
+        self.early.push(shown(text).replace('\n', " "));
     }
 
     /// BUX-3 #1351: a `process_start` without input events: which early lines ran is
