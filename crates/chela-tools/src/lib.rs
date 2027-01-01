@@ -6408,19 +6408,15 @@ impl ApiClient for OpenAIRuntimeClient {
 
 // ---- ChatGPT/Codex Runtime Client ----
 
-/// Runtime client for the ChatGPT/Codex subscription Responses API
-/// (chela#222). Mirrors `OpenAIRuntimeClient` but converts to the Responses
+/// Runtime client for the Responses API (OpenAI API key and Codex/Grok subscriptions).
+/// Mirrors `OpenAIRuntimeClient` but converts to the Responses
 /// wire format — see `chela_providers::responses_api` for why none of the
 /// Chat Completions helpers are shared.
 pub struct ChatGptCodexRuntimeClient {
     runtime: tokio::runtime::Runtime,
     client: chela_providers::responses_api::ResponsesApiClient,
     model: String,
-    /// Interface parity with `OpenAIRuntimeClient`. Deliberately unread:
-    /// `max_output_tokens` is REJECTED by the subscription endpoint (400
-    /// "Unsupported parameter"), so no loop limit is ever mapped onto the
-    /// wire. Kept so future loop settings that ARE supported land here
-    /// without a breaking constructor change.
+    /// Kept for constructor parity; the platform output limit is set on its wire flavor.
     #[allow(dead_code)]
     loop_config: LoopConfig,
     allowed_tools: BTreeSet<String>,
@@ -6455,6 +6451,22 @@ impl ChatGptCodexRuntimeClient {
         self
     }
 
+    /// The request and image registry must see the same bare wire id as Chat Completions.
+    fn is_openai(&self) -> bool {
+        matches!(
+            self.client.flavor(),
+            chela_providers::responses_api::ResponsesFlavor::OpenAI { .. }
+        )
+    }
+
+    fn request_model(&self) -> std::borrow::Cow<'_, str> {
+        if self.is_openai() && self.model.contains("[1m]") {
+            self.model.replace("[1m]", "").into()
+        } else {
+            self.model.as_str().into()
+        }
+    }
+
     /// Build the Responses API request for one turn: join the system
     /// sections, resolve the tool list, convert the messages. Pure in the
     /// client's configuration — testable offline. chela#905: every request
@@ -6469,7 +6481,14 @@ impl ChatGptCodexRuntimeClient {
         // chela#560 (C2): strip the internal boundary marker before joining.
         let system = join_system_sections(&request_system_sections(request));
 
-        let mut tools: Vec<ToolDefinition> =
+        let tools = if self.is_openai() {
+            let (tools, builtin_count, unprojected_bytes) =
+                assemble_tool_definitions(&self.allowed_tools, &self.extra_tools);
+            static LOGGED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            log_tool_array_once(&LOGGED, &tools, builtin_count, unprojected_bytes);
+            tools
+        } else {
             tool_specs_for_allowed_tools(Some(&self.allowed_tools))
                 .into_iter()
                 .map(|spec| ToolDefinition {
@@ -6477,22 +6496,22 @@ impl ChatGptCodexRuntimeClient {
                     description: Some(spec.description.to_string()),
                     input_schema: spec.input_schema,
                 })
-                .collect();
-        for mcp_def in &self.extra_tools {
-            tools.push(ToolDefinition {
-                name: mcp_def.name.clone(),
-                description: Some(mcp_def.description.clone()),
-                input_schema: mcp_def.input_schema.clone(),
-            });
-        }
+                .chain(self.extra_tools.iter().map(|mcp_def| ToolDefinition {
+                    name: mcp_def.name.clone(),
+                    description: Some(mcp_def.description.clone()),
+                    input_schema: mcp_def.input_schema.clone(),
+                }))
+                .collect()
+        };
 
+        let model = self.request_model();
         let mut input = chela_providers::responses_api::messages_to_responses_input_with_images(
             system.as_deref(),
             &request.messages,
             None,
             chela_providers::types::supports_vision(
                 chela_providers::ProviderKind::detect(&self.model),
-                chela_providers::responses_api::wire_model(&self.model),
+                chela_providers::responses_api::wire_model(&model),
             ),
         );
         snapshots.apply(
@@ -6501,11 +6520,8 @@ impl ChatGptCodexRuntimeClient {
             |text| serde_json::json!({"role": "user", "content": text}),
         );
         chela_providers::responses_api::ResponsesApiRequest {
-            model: self.model.clone(),
+            model: model.into_owned(),
             input,
-            // `loop_config.max_output_tokens` is deliberately NOT mapped:
-            // the subscription endpoint rejects `max_output_tokens` with
-            // 400 "Unsupported parameter".
             tools: chela_providers::responses_api::tools_to_responses(&tools),
             prompt_cache_key: chela_providers::responses_api::session_cache_key_for(
                 self.client.flavor().label(),
@@ -6546,18 +6562,39 @@ impl ApiClient for ChatGptCodexRuntimeClient {
     fn image_estimate(&self) -> chela_context::compaction::ImageEstimate {
         chela_providers::types::image_estimate(
             chela_providers::ProviderKind::detect(&self.model),
-            chela_providers::responses_api::wire_model(&self.model),
+            chela_providers::responses_api::wire_model(&self.request_model()),
         )
     }
+
+    fn set_send_guard(
+        &mut self,
+        guard: Option<std::sync::Arc<dyn chela_context::paid_budget::SendGuard>>,
+    ) {
+        self.client.set_send_guard(guard);
+    }
+
     fn set_attempt_deadline(&mut self, deadline: Option<std::time::Instant>) {
         self.client.attempt_deadline = deadline;
     }
 
     fn take_failed_calls(&mut self) -> Vec<FailedCall> {
+        // All Responses flavors are non-flat; FailedCall's default flag is false.
         std::mem::take(&mut self.failed_calls)
     }
 
     fn reload_credentials(&mut self) -> Result<(), RuntimeError> {
+        if self.is_openai() {
+            let auth = chela_providers::resolve_startup_auth(&self.model)
+                .map_err(|error| RuntimeError::auth(format!("credential reload: {error}")))?;
+            let AuthSource::ApiKey(api_key) = auth else {
+                return Err(RuntimeError::auth(
+                    "credential reload: OpenAI requires API key auth",
+                ));
+            };
+            // Rotate only the key: retain endpoint, redaction, deadline and the paid-send guard.
+            self.client.replace_openai_key(api_key);
+            return Ok(());
+        }
         let flavor = self.client.flavor().clone();
         let grok = matches!(
             flavor,
@@ -6652,8 +6689,12 @@ impl ApiClient for ChatGptCodexRuntimeClient {
 
         // chela#1120: a failed stream has no events to carry the credential warnings, so
         // they go to stderr here rather than waiting in the queue.
-        let flush =
-            |_: &RuntimeError| chela_providers::codex_auth::flush_pending_warnings_to_stderr();
+        let file_auth = !self.is_openai();
+        let flush = |_: &RuntimeError| {
+            if file_auth {
+                chela_providers::codex_auth::flush_pending_warnings_to_stderr();
+            }
+        };
         let streamed = block_on_counted(
             &self.runtime,
             &mut self.failed_calls,
@@ -6672,7 +6713,9 @@ impl ApiClient for ChatGptCodexRuntimeClient {
         // writer (redacted, once, and in the JSON event stream too), not a raw stderr write.
         warn_if_unfinished(&mut events, provider_finished);
         // One shared queue: Grok's version lookup calls the same `warn_once` as Codex.
-        prepend_codex_auth_warnings(&mut events);
+        if file_auth {
+            prepend_codex_auth_warnings(&mut events);
+        }
 
         Ok(StreamOutcome {
             events,
@@ -6751,6 +6794,13 @@ mod unfinished_warning_tests {
     fn serve_sse_script(
         script: Vec<(&'static str, &'static str)>,
     ) -> (u16, std::thread::JoinHandle<Vec<Value>>) {
+        serve_sse_script_capturing::<Value>(script, |_, body| body)
+    }
+
+    fn serve_sse_script_capturing<T: Send + 'static>(
+        script: Vec<(&'static str, &'static str)>,
+        capture: fn(&str, Value) -> T,
+    ) -> (u16, std::thread::JoinHandle<Vec<T>>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
@@ -6781,7 +6831,8 @@ mod unfinished_warning_tests {
                         })
                         .expect("content-length header");
                     if raw.len() >= end + 4 + length {
-                        captured.push(serde_json::from_slice(&raw[end + 4..][..length]).unwrap());
+                        let body = serde_json::from_slice(&raw[end + 4..][..length]).unwrap();
+                        captured.push(capture(&text[..end], body));
                         break;
                     }
                 }
@@ -6800,6 +6851,372 @@ mod unfinished_warning_tests {
 
     fn serve_sse(sse: &'static str, count: usize) -> (u16, std::thread::JoinHandle<Vec<Value>>) {
         serve_sse_script(vec![("200 OK", sse); count])
+    }
+
+    fn openai_fixture(port: u16) -> ChatGptCodexRuntimeClient {
+        let config = LoopConfig {
+            max_output_tokens: 123,
+            ..LoopConfig::default()
+        };
+        // Explicit fixture endpoint: never selectable as Responses through OPENAI_BASE_URL.
+        let client = chela_providers::responses_api::ResponsesApiClient::new_openai(
+            chela_providers::Credential::new("made-up-initial-key"),
+            &format!("http://127.0.0.1:{port}/v1/"),
+            config.max_output_tokens,
+        );
+        ChatGptCodexRuntimeClient::new_from_client(
+            client,
+            "gpt-6.1-terra[1m]",
+            config,
+            BTreeSet::from(["read_file".into()]),
+        )
+        .unwrap()
+    }
+
+    const OPENAI_COMPLETED: &str = concat!(
+        "event: response.output_text.delta\ndata: {\"delta\":\"ok\"}\n\n",
+        "event: response.completed\ndata: {\"response\":{\"model\":\"gpt-6.1-terra\",\"usage\":{",
+        "\"input_tokens\":100,\"output_tokens\":40,\"input_tokens_details\":{\"cached_tokens\":30,",
+        "\"cache_write_tokens\":20},\"output_tokens_details\":{\"reasoning_tokens\":15}}}}\n\n",
+    );
+
+    #[test]
+    fn openai_responses_tool_loop() {
+        const CALL: &str = concat!(
+            "event: response.output_item.added\ndata: {\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\"}}\n\n",
+            "event: response.output_item.added\ndata: {\"item\":{\"type\":\"function_call\",",
+            "\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"read_file\"}}\n\n",
+            "event: response.function_call_arguments.delta\ndata: {\"item_id\":\"fc_1\",\"delta\":\"{}\"}\n\n",
+            "event: response.completed\ndata: {\"response\":{}}\n\n",
+        );
+        let (port, server) = serve_sse_script_capturing(
+            vec![("200 OK", CALL), ("200 OK", OPENAI_COMPLETED)],
+            |head, body| {
+                assert_eq!(head.lines().next(), Some("POST /v1/responses HTTP/1.1"));
+                body
+            },
+        );
+        let mut client = openai_fixture(port);
+        let mut request = snapshot_request();
+        let first = client.stream(request.clone()).unwrap();
+        assert!(first.provider_finished);
+        let (id, name, input) = first
+            .events
+            .into_iter()
+            .find_map(|event| match event {
+                AssistantEvent::ToolUse { id, name, input } => Some((id, name, input)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(id, "call_1");
+        request.messages.push(ConversationMessage::assistant(vec![
+            chela_context::ContentBlock::ToolUse {
+                id: id.clone(),
+                name: name.clone(),
+                input,
+            },
+        ]));
+        request.messages.push(ConversationMessage::tool_result(
+            &id,
+            &name,
+            "fixture result",
+            false,
+        ));
+        let mut live = String::new();
+        struct TextSink<'a>(&'a mut String);
+        impl chela_kernel::LiveSink for TextSink<'_> {
+            fn delta(&mut self, text: &str) {
+                self.0.push_str(text);
+            }
+            fn boundary(&mut self) {}
+            fn discard(&mut self) {}
+        }
+        let second = client
+            .stream_live(request, &mut TextSink(&mut live))
+            .unwrap();
+        assert!(second.provider_finished);
+        assert_eq!(live, "ok");
+        let bodies = server.join().unwrap();
+        assert_eq!(bodies[0]["model"], "gpt-6.1-terra");
+        assert_eq!(bodies[0]["max_output_tokens"], 123);
+        assert_eq!(bodies[0]["stream"], true);
+        assert_eq!(bodies[0]["store"], false);
+        assert_eq!(bodies[0]["prompt_cache_key"], bodies[1]["prompt_cache_key"]);
+        let tools = bodies[0]["tools"].as_array().unwrap();
+        assert_eq!(tools[0]["type"], "function");
+        assert_eq!(tools[0]["name"], "read_file");
+        assert!(tools[0].get("function").is_none());
+        assert!(tools.iter().all(|tool| tool["strict"] == false));
+        for body in &bodies {
+            assert_eq!(body.as_object().unwrap().len(), 7);
+        }
+        let items = bodies[1]["input"].as_array().unwrap();
+        assert!(!items.iter().any(|i| i["type"] == "reasoning"));
+        let pair = items
+            .windows(2)
+            .find(|pair| pair[0]["type"] == "function_call")
+            .unwrap();
+        assert_eq!(pair[0]["call_id"], "call_1");
+        assert_eq!(pair[1]["type"], "function_call_output");
+        assert_eq!(pair[1]["call_id"], "call_1");
+        assert_eq!(pair[1]["output"], "fixture result");
+
+        // The same model family on either subscription backend must omit the platform limit.
+        use chela_providers::responses_api::{ResponsesApiClient, ResponsesFlavor};
+        for (flavor, model) in [
+            (ResponsesFlavor::Codex, "chatgpt-codex/gpt-5.5"),
+            (
+                ResponsesFlavor::Grok {
+                    version: "1.2.3".into(),
+                },
+                "grok-sub/grok-4.7",
+            ),
+        ] {
+            let (port, server) = serve_sse(OPENAI_COMPLETED, 1);
+            let mut subscription = openai_fixture(port);
+            subscription.client = ResponsesApiClient::new(
+                chela_providers::Credential::new("fixture"),
+                "fixture".into(),
+            )
+            .with_flavor(flavor)
+            .with_base_url(format!("http://127.0.0.1:{port}/responses"));
+            subscription.model = model.into();
+            let result = subscription.stream(snapshot_request()).unwrap();
+            let body = server.join().unwrap().pop().unwrap();
+            assert_eq!(body.as_object().unwrap().len(), 6);
+            assert_eq!(body["model"], model.split_once('/').unwrap().1);
+            assert_eq!(body["stream"], true);
+            assert_eq!(body["store"], false);
+            assert!(body.get("max_output_tokens").is_none());
+            assert!(body.get("previous_response_id").is_none());
+            assert!(result
+                .events
+                .iter()
+                .any(|event| matches!(event, AssistantEvent::Usage(u)
+                if u.input_tokens == 70 && u.cache_creation_input_tokens == 0)));
+        }
+    }
+
+    #[test]
+    fn openai_responses_usage_separates_cache_writes() {
+        let (port, server) = serve_sse(OPENAI_COMPLETED, 1);
+        let result = openai_fixture(port).stream(snapshot_request()).unwrap();
+        server.join().unwrap();
+        assert!(
+            result
+                .events
+                .iter()
+                .any(|event| matches!(event, AssistantEvent::Usage(u)
+            if u.input_tokens == 50 && u.cache_read_input_tokens == 30
+                && u.cache_creation_input_tokens == 20 && u.output_tokens == 40)),
+            "{:?}",
+            result.events
+        );
+    }
+
+    #[test]
+    fn openai_responses_401_is_an_api_key_failure() {
+        let (port, server) = serve_sse_script(vec![(
+            "401 Unauthorized",
+            r#"{"error":{"code":"invalid_api_key"}}"#,
+        )]);
+        let error = openai_fixture(port)
+            .stream(snapshot_request())
+            .err()
+            .unwrap();
+        server.join().unwrap();
+        assert!(error.is_auth_failure());
+        assert!(error.to_string().contains("openai returned 401"), "{error}");
+        assert!(!error.to_string().contains("codex"));
+    }
+
+    #[test]
+    fn openai_responses_reload_keeps_flavor_endpoint_and_redactor() {
+        let _lock = test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let _home = TestEnvVar::set("HOME", home.path());
+        let _chela = TestEnvVar::set(chela_kernel::config::CHELA_HOME_ENV, home.path());
+        let _codex = TestEnvVar::set("CODEX_HOME", home.path());
+        let _key = TestEnvVar::set("OPENAI_API_KEY", "made-up-reloaded-key");
+        let _base = TestEnvVar::set("OPENAI_BASE_URL", "http://127.0.0.1:1");
+        let (port, server) =
+            serve_sse_script_capturing(vec![("200 OK", OPENAI_COMPLETED)], |head, body| {
+                (
+                    head.to_ascii_lowercase()
+                        .lines()
+                        .any(|line| line == "authorization: bearer made-up-reloaded-key"),
+                    body,
+                )
+            });
+        let mut client = openai_fixture(port);
+        let flavor = client.client.flavor().clone();
+        client.client = client
+            .client
+            .with_redactor(chela_context::redactor::SecretRedactor::new(
+                &std::collections::HashMap::from([(
+                    "FIXTURE".to_owned(),
+                    "private goal A".to_owned(),
+                )]),
+            ));
+        client.reload_credentials().unwrap();
+        assert_eq!(client.client.flavor(), &flavor);
+        assert!(client.has_redactor());
+        assert_eq!(
+            client.credential_fingerprint(),
+            Some(
+                chela_providers::Credential::new("made-up-reloaded-key").concurrency_fingerprint()
+            )
+        );
+        assert!(client.stream(snapshot_request()).unwrap().provider_finished);
+        let (correct_bearer, body) = server.join().unwrap().pop().unwrap();
+        assert!(correct_bearer);
+        assert!(!body.to_string().contains("private goal A"));
+    }
+
+    #[test]
+    fn openai_responses_without_tools_leaves_the_field_out() {
+        let (port, server) = serve_sse(OPENAI_COMPLETED, 1);
+        let mut client = openai_fixture(port);
+        client.allowed_tools.clear();
+        client.stream(snapshot_request()).unwrap();
+        let body = server.join().unwrap().pop().unwrap();
+        assert_eq!(body["max_output_tokens"], 123);
+        assert!(body.get("tools").is_none(), "{body}");
+    }
+
+    /// Refs #24: a full usage settles at the real cost, also when the output limit ended the
+    /// turn; a usage without its input count keeps the whole estimate.
+    #[test]
+    fn openai_responses_settles_only_a_full_usage() {
+        use chela_context::paid_budget::BudgetLedger;
+        const CAPPED: &str = concat!(
+            "event: response.output_text.delta\ndata: {\"delta\":\"ok\"}\n\n",
+            "event: response.incomplete\ndata: {\"response\":{\"model\":\"gpt-6.1-terra\",",
+            "\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{",
+            "\"input_tokens\":100,\"output_tokens\":40,\"input_tokens_details\":{",
+            "\"cached_tokens\":30,\"cache_write_tokens\":20}}}}\n\n",
+        );
+        const NO_INPUT: &str = concat!(
+            "event: response.completed\ndata: {\"response\":{\"model\":\"gpt-6.1-terra\",",
+            "\"usage\":{\"output_tokens\":1,\"total_tokens\":280001}}}\n\n",
+        );
+        const TOO_MANY_CACHED: &str = concat!(
+            "event: response.completed\ndata: {\"response\":{\"model\":\"gpt-6.1-terra\",",
+            "\"usage\":{\"input_tokens\":100,\"output_tokens\":1,",
+            "\"input_tokens_details\":{\"cached_tokens\":101}}}}\n\n",
+        );
+        let used = |sse: &'static str| {
+            let (port, server) = serve_sse(sse, 1);
+            let home = tempfile::tempdir().unwrap();
+            let ledger =
+                std::sync::Arc::new(BudgetLedger::new(home.path().join("ledger.db"), 1_000_000));
+            let mut client = openai_fixture(port);
+            client.set_send_guard(Some(ledger.clone()));
+            let result = client.stream(snapshot_request()).unwrap();
+            server.join().unwrap();
+            assert!(result.provider_finished);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            let snapshot = ledger.snapshot(now).unwrap().unwrap();
+            (snapshot.settled, snapshot.reserved_live)
+        };
+        // 50 fresh x 1 + 20 written x 1.25 + 30 cached x 0.05 + 40 out x 5, rounded up.
+        assert_eq!(used(OPENAI_COMPLETED), (277, 0));
+        assert_eq!(used(CAPPED), (277, 0));
+        // The first end of the turn counts, not a cheaper one after it.
+        const DETAILS_NOT_AN_OBJECT: &str = concat!(
+            "event: response.completed\ndata: {\"response\":{\"model\":\"gpt-6.1-terra\",",
+            "\"usage\":{\"input_tokens\":100,\"output_tokens\":1,",
+            "\"input_tokens_details\":\"made up\"}}}\n\n",
+        );
+        // serde reads an array as a struct by position; neither level may be one.
+        const USAGE_AN_ARRAY: &str = concat!(
+            "event: response.completed\ndata: {\"response\":{\"model\":\"gpt-6.1-terra\",",
+            "\"usage\":[1,1,2,null]}}\n\n",
+        );
+        const DETAILS_AN_ARRAY: &str = concat!(
+            "event: response.completed\ndata: {\"response\":{\"model\":\"gpt-6.1-terra\",",
+            "\"usage\":{\"input_tokens\":100,\"output_tokens\":1,",
+            "\"input_tokens_details\":[99,0]}}}\n\n",
+        );
+        // A JSON value keeps the last of two equal keys; the text shows both.
+        let completed = |usage: &str| -> &'static str {
+            Box::leak(
+                format!(
+                    "event: response.completed\ndata: {{\"response\":{{\"model\":\"gpt-6.1-terra\",{usage}}}}}\n\n"
+                )
+                .into_boxed_str(),
+            )
+        };
+        let count_twice =
+            completed(r#""usage":{"input_tokens":100,"output_tokens":100,"output_tokens":1}"#);
+        let usage_twice = completed(
+            r#""usage":{"input_tokens":100,"output_tokens":100},"usage":{"input_tokens":1,"output_tokens":1}"#,
+        );
+        let total_a_text =
+            completed(r#""usage":{"input_tokens":1,"output_tokens":1,"total_tokens":"280001"}"#);
+        let total_twice = completed(
+            r#""usage":{"input_tokens":1,"output_tokens":1,"total_tokens":280001,"total_tokens":2}"#,
+        );
+        let two_ends: &str = Box::leak(format!("{NO_INPUT}{OPENAI_COMPLETED}").into_boxed_str());
+        for sse in [
+            NO_INPUT,
+            TOO_MANY_CACHED,
+            DETAILS_NOT_AN_OBJECT,
+            USAGE_AN_ARRAY,
+            DETAILS_AN_ARRAY,
+            count_twice,
+            usage_twice,
+            total_a_text,
+            total_twice,
+            two_ends,
+        ] {
+            let (settled, held) = used(sse);
+            assert_eq!(settled, 0, "{sse}");
+            assert!(held > 277, "{held}");
+        }
+    }
+
+    #[test]
+    fn openai_responses_paid_guard_refuses_before_connecting() {
+        use chela_context::paid_budget::BudgetLedger;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            use std::io::Write;
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < until {
+                match listener.accept() {
+                    Ok((mut conn, _)) => {
+                        let _ = conn.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n",
+                        );
+                        return true;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            false
+        });
+        let home = tempfile::tempdir().unwrap();
+        let mut client = openai_fixture(port);
+        client.set_send_guard(Some(std::sync::Arc::new(BudgetLedger::new(
+            home.path().join("ledger.db"),
+            1,
+        ))));
+        let error = client.stream(snapshot_request()).err().unwrap();
+        assert!(
+            !server.join().unwrap(),
+            "paid budget refusal opened a connection: {error}"
+        );
+        assert_eq!(error.kind(), "paid_budget_exhausted");
+        assert!(client.take_failed_calls().is_empty());
     }
 
     fn snapshot_request() -> ApiRequest {

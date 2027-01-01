@@ -26,6 +26,8 @@ chela routes by model-name prefix (`crates/chela-providers/src/provider.rs`,
 | `deepseek-` | DeepSeek (OpenAI-compatible Chat Completions) | `DEEPSEEK_API_KEY` | `DEEPSEEK_BASE_URL` (`https://api.deepseek.com`) |
 | `opencode/` | OpenCode gateway (OpenAI-compatible; the prefix is stripped on the wire) | `OPENCODE_API_KEY` | `OPENCODE_BASE_URL` (`https://opencode.ai/inference/openai/v1`) |
 
+With an OpenAI API key, GPT-5.4 and later use Responses on OpenAI’s default base URL; other OpenAI requests use Chat Completions. As with ChatGPT login, chela does not send reasoning items back.
+
 DeepSeek models (and `opencode/deepseek-*`) run with `thinking: {"type": "enabled"}`: each
 assistant turn's `reasoning_content` is kept with the message and sent back on every later
 request, as DeepSeek requires on tool loops. Reasoning is never printed, and never sent to other
