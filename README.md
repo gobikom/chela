@@ -55,7 +55,7 @@ To update, run the same command again, or download the newer tarball and copy th
 
 ## First run
 
-With no model set and the terminal UI installed, `chela` on a terminal starts on your one subscription sign-in and says so, or lists the commands to choose from; `chela sol` or `chela opus` picks one by short name. See [Start](docs/terminal-ui.md#start). A run that is not on a terminal uses the built-in model, `gpt-5.5`, which needs `OPENAI_API_KEY`; set `--model` there to use another. See [Signing in](docs/providers.md#signing-in).
+With no model set and the terminal UI installed, `chela` on a terminal starts on your one subscription sign-in and says so, or lets you choose from a list; `chela sol` or `chela opus` picks one by short name. See [Start](docs/terminal-ui.md#start). A run that is not on a terminal uses the built-in model, `gpt-5.5`, which needs `OPENAI_API_KEY`; set `--model` there to use another. See [Signing in](docs/providers.md#signing-in).
 
 ```sh
 chela doctor             # what is signed in, which model, what to do next

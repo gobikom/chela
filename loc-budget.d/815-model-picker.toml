@@ -1,0 +1,10 @@
+# Refs chela#815: the model list in chela-tui, and what it needs from chela.
+# chela saves a default model, says a held session is in use, takes any option after a
+# short name, and lists sign-ins with or without asking claude. chela-context reads the
+# session row.
+# Measured production LOC against the head of the start choice change (scripts/loc-count.py,
+# tests excluded): chela +123, chela-tui +654, chela-context +12.
+[budgets]
+chela = 123
+chela-tui = 654
+chela-context = 12

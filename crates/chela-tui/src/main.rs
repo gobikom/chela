@@ -10,6 +10,7 @@ mod events;
 mod input;
 mod ledger;
 mod panel;
+mod picker;
 mod plain;
 mod queue;
 #[cfg(test)]
@@ -79,7 +80,8 @@ keys:
   ctrl+t               work panel: sub-agents, skills, tasks, MCP servers (1-4 tab, enter uses a skill, r reads again, esc closes)
                        on a task: a approve, d deny, c cancel; on a server: e enable, x disable, t test; then y (runs chela as you, outside the session's sandbox)
   /                    list commands and skills (tab completes, up/down then enter chooses)
-  /help                list keys and commands on screen (answered here, not sent to chela)";
+  /help                list keys and commands on screen (answered here, not sent to chela)
+  /model               choose a model (type to filter, enter uses it, tab makes it the default)";
 /// #455: what `/help` prints: the keys, the commands chela understands, and how to get past
 /// an approval this screen cannot answer (#472, #471).
 const HELP_ROWS: &[&str] = &[
@@ -95,7 +97,8 @@ const HELP_ROWS: &[&str] = &[
     "                       on a task: a approve, d deny, c cancel; on a server: e enable, x disable, t test; then y (runs chela as you, outside the session's sandbox)",
     "  /                    list commands and skills (tab completes, up/down then enter chooses)",
     "commands:",
-    "  /model [--list|<name>]   /retry   /compact [text]   /goal [text]   /skills [prefix]",
+    "  /model   choose a model (/model <name> or --list also work)",
+    "  /retry   /compact [text]   /goal [text]   /skills [prefix]",
     "  /status   /bg   /tasks   /steer <text>   /stop   /orchestrate [text]   /exit   /quit",
     "  /changes   /diff [turn] [path ...]   /undo [turn] [path ...]   /redo [turn] [path ...]",
     "  Without a turn, undo picks the newest eligible turn; redo picks the turn undone last.",
@@ -229,11 +232,16 @@ fn on_paste(app: &mut App, text: &str) {
     app.last_key = app.last_paste;
     let card = app.live.pending_approval.as_ref();
     let card = card.is_some_and(|a| !a.editing);
-    if card || app.panel.is_some() {
+    if card || app.panel.is_some() || app.picker.is_some() {
         // Each paste is a new act, so it always gets its notice (#968 R5).
         app.panel.iter_mut().for_each(|open| open.confirm = None);
         app.last_notice = None;
-        let hides = ["the work panel is open", "an approval is pending"][usize::from(card)];
+        let open = ["the work panel is open", "the model list is open"];
+        let hides = [
+            open[usize::from(app.picker.is_some())],
+            "an approval is pending",
+        ];
+        let hides = hides[usize::from(card)];
         notice(app, &format!("paste ignored while {hides}"));
         return;
     }
@@ -495,7 +503,13 @@ fn spawn_source(
         }
         Mode::Live(extra) => {
             let (log_file, log) = open_stderr_log()?;
-            let mut child = live_command(bin, extra)
+            let mut command = live_command(bin, extra);
+            if std::env::var_os("CHELA_SESSION_ID_FILE").is_none() {
+                let file = session_id_file(&log);
+                let _ = std::fs::remove_file(&file); // chela never overwrites one
+                command.env("CHELA_SESSION_ID_FILE", file);
+            }
+            let mut child = command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::from(log_file))
@@ -678,7 +692,7 @@ struct App {
     slash: slash::Slash,
     /// #468: the work panel, when it is open (ctrl+t). It takes the place of the input box.
     panel: Option<panel::Panel>,
-    overlay: [bool; 3], // #468 r1: the card, panel and slash list of the last frame
+    overlay: [bool; 4], // #468 r1: the card, panel, slash and model list of the last frame
     panel_closed: Option<Instant>, // when a card closed the panel: Esc waits `ARM_DELAY`
     short_told: bool,   // the too-short notice is written, and nothing changed since
     width: u16,         // the terminal's columns at the last loop turn, for /help
@@ -703,6 +717,19 @@ struct App {
     /// Startup input waits until we know which session will read it.
     startup_lines: Option<Vec<String>>,
     unwire: Option<String>,
+    /// chela#815: the model list, while open, and what it needs to act.
+    picker: Option<picker::Picker>,
+    bin: String,
+    /// The approval start of `run`, for the chela a model pick starts.
+    start: Option<bool>,
+    /// No chela was started: a model is chosen first.
+    no_chat: bool,
+    /// Start chela again on this model.
+    restart: Option<String>,
+    /// The frame id and model of a switch chela has not answered.
+    switching: Option<(String, String)>,
+    /// Sent prompts with no finished turn: back into the box if chela ends for want of a sign-in.
+    unanswered: Vec<String>,
 }
 
 impl App {
@@ -827,7 +854,7 @@ fn start_app(mode: &Mode, work: ledger::Reads) -> App {
         unattended: matches!(mode, Mode::Live(extra) if extra.iter().any(|a| a == "--unattended")),
         slash: slash::Slash::default(),
         panel: None,
-        overlay: [false; 3],
+        overlay: [false; 4],
         panel_closed: None,
         short_told: false,
         width: 80,
@@ -846,6 +873,13 @@ fn start_app(mode: &Mode, work: ledger::Reads) -> App {
         wire: None,
         startup_lines: None,
         unwire: None,
+        picker: None,
+        bin: String::new(),
+        start: None,
+        no_chat: false,
+        restart: None,
+        switching: None,
+        unanswered: Vec::new(),
     };
     app.live.work = work;
     app
@@ -942,12 +976,22 @@ fn unwired_row(why: &str) -> events::Logical {
 fn unwire(app: &mut App, mode: &Mode, why: &str) {
     app.flush_tools();
     let work = std::mem::take(&mut app.live.work);
-    let old = std::mem::replace(app, start_app(mode, work));
+    let lines = app.startup_lines.take();
+    carry(app, start_app(mode, work));
+    app.startup_lines = lines;
+    app.pending.push(unwired_row(why));
+}
+
+/// Takes the place of a session's state: what is on screen and typed stays.
+fn carry(app: &mut App, fresh: App) {
+    let old = std::mem::replace(app, fresh);
     app.live.grouped_tools = old.live.grouped_tools;
     app.live.last_output = old.live.last_output;
     app.live.last_collapsed_diff = old.live.last_collapsed_diff;
-    (app.pending, app.input, app.width, app.startup_lines) =
-        (old.pending, old.input, old.width, old.startup_lines);
+    let rows = std::mem::replace(&mut app.pending, old.pending);
+    app.pending.extend(rows);
+    (app.input, app.width) = (old.input, old.width);
+    (app.bin, app.start) = (old.bin, old.start);
     app.history = old.history;
     app.screen_size = old.screen_size;
     app.transcript = old.transcript;
@@ -958,7 +1002,73 @@ fn unwire(app: &mut App, mode: &Mode, why: &str) {
     app.scrolled = old.scrolled;
     app.last_write = old.last_write;
     app.last_change = old.last_change;
-    app.pending.push(unwired_row(why));
+}
+
+/// Where chela is asked to write the id of its session.
+fn session_id_file(log: &std::path::Path) -> PathBuf {
+    std::env::var_os("CHELA_SESSION_ID_FILE")
+        .map_or_else(|| log.with_extension("sid"), PathBuf::from)
+}
+
+/// chela#815: ends chela and starts it again on `model`, with the same session.
+fn restart(
+    app: &mut App,
+    (mode, bin): (&mut Mode, &str),
+    child: &mut Option<Spawned>,
+    rx: &mut Receiver<Msg>,
+    model: &str,
+) -> std::io::Result<()> {
+    let Mode::Live(extra) = mode else {
+        return Ok(());
+    };
+    let session = child
+        .as_ref()
+        .and_then(|(_, _, log)| std::fs::read_to_string(session_id_file(log)).ok())
+        .map(|id| id.trim().to_string())
+        .filter(|id| picker::plain_id(id));
+    let named = |a: &String| matches!(a.split('=').next(), Some("--resume" | "--continue"));
+    if session.is_none() && app.live.turn > 0 && !extra.iter().any(named) {
+        let why = "this chat is not saved, so it cannot move to that model";
+        notice(app, why);
+        return Ok(());
+    }
+    start::restart_args(extra, model, session.as_deref());
+    let first_chat = child.is_none();
+    // No child was ever counted when the start waited for a choice.
+    let _counted = child.is_some().then(claim_child);
+    if let Some((mut old, stdin, log)) = child.take() {
+        // Its input ending lets it free the session; a TERM would keep it held for minutes.
+        drop(stdin);
+        let end = Instant::now() + Duration::from_secs(5);
+        while matches!(old.try_wait(), Ok(None))
+            && Instant::now() < end
+            && signals::pending().is_none()
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        signals::end(old.id() as i32, || !matches!(old.try_wait(), Ok(None)));
+        let _ = old.kill();
+        let _ = old.wait();
+        // The next chela logs to the same name; what this one said is kept.
+        if std::fs::metadata(&log).is_ok_and(|m| m.len() > 0) {
+            let _ = std::fs::rename(&log, log.with_extension("log.old"));
+        } else {
+            let _ = std::fs::remove_file(&log);
+        }
+    }
+    let first = setup(mode, app.start, wire::Wire::open);
+    let (tx, next) = mpsc::channel();
+    *rx = next;
+    *child = first.spawn(bin, tx)?;
+    app.flush_tools();
+    let work = std::mem::take(&mut app.live.work);
+    let grouped = app.live.grouped_tools;
+    carry(app, first.app(work));
+    app.live.grouped_tools = grouped;
+    let verb = if first_chat { "starting" } else { "restarting" };
+    let row = format!("  {verb} on {model}");
+    app.push_row(events::closing_row(stderr_safe(&row)));
+    Ok(())
 }
 
 fn reap_refused((mut child, stdin, log): Spawned) {
@@ -1059,19 +1169,25 @@ fn sessions(
     rx: &mut Receiver<Msg>,
     mut step: impl FnMut(&mut App, &Receiver<Msg>, Option<&mut ChildStdin>) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
+    let mut mode = mode.clone();
     loop {
         let stdin = child.as_mut().map(|(_, stdin, _)| stdin);
         let result = guarded(|| step(app, rx, stdin));
-        if result.is_err() || app.unwire.is_none() || signals::pending().is_some() {
+        let again = app.unwire.is_some() || app.restart.is_some();
+        if result.is_err() || !again || signals::pending().is_some() {
             return result;
+        }
+        if let Some(model) = app.restart.take() {
+            restart(app, (&mut mode, bin), child, rx, &model)?;
+            continue;
         }
         let _counted = claim_child();
         let why = app.unwire.take().unwrap();
         reap_refused(child.take().expect("chela refused approvals"));
-        unwire(app, mode, &why);
+        unwire(app, &mode, &why);
         let (tx, next) = mpsc::channel();
         *rx = next;
-        *child = spawn_source(mode, bin, tx, None, None)?;
+        *child = spawn_source(&mode, bin, tx, None, None)?;
     }
 }
 
@@ -1157,11 +1273,16 @@ fn run(mode: Mode, answers: Option<bool>, grouped: bool) -> std::io::Result<()> 
         Mode::Live(extra) => start::choose(&bin, extra),
         Mode::Replay(..) => start::Told::Nothing,
     };
-    if let start::Told::Stop(lines) = &told {
-        for line in lines {
-            eprintln!("{}", stderr_safe(line));
+    // chela#815: a choice is made in the list; where it cannot be drawn, the text says how.
+    let pick = matches!(told, start::Told::Pick(_))
+        && terminal::size().is_ok_and(|(w, h)| w >= 20 && h >= VIEWPORT_ROWS);
+    if let start::Told::Stop(lines) | start::Told::Pick(lines) = &told {
+        if !pick {
+            for line in lines {
+                eprintln!("{}", stderr_safe(line));
+            }
+            std::process::exit(2);
         }
-        std::process::exit(2);
     }
     if let Some(signal) = signals::pending() {
         signals::die(signal);
@@ -1190,8 +1311,16 @@ fn run(mode: Mode, answers: Option<bool>, grouped: bool) -> std::io::Result<()> 
         guard.kbd = true;
     }
     let early = take_early_events();
-    let mut child = first.spawn(&bin, tx)?;
-    let mut app = first.app(work);
+    // With a choice to make, no chela starts: none may run on a model nobody chose.
+    let _open = pick.then(|| tx.clone());
+    let (mut child, mut app) = if pick {
+        let mut app = start_app(&mode, work);
+        (app.no_chat, app.awaiting_start) = (true, None);
+        (None, app)
+    } else {
+        (first.spawn(&bin, tx)?, first.app(work))
+    };
+    (app.bin, app.start) = (bin.clone(), approval_start(&mode, answers));
     app.live.grouped_tools = grouped;
     if let start::Told::Row(line) = told {
         app.push_row(events::closing_row(stderr_safe(&line)));
@@ -1207,6 +1336,9 @@ fn run(mode: Mode, answers: Option<bool>, grouped: bool) -> std::io::Result<()> 
                 for event in events {
                     let out = stdin.as_deref_mut().map(|w| w as &mut dyn Write);
                     on_event(event, app, || false, out)?;
+                }
+                if app.no_chat {
+                    app.picker = Some(picker::Picker::open(&app.bin, "", true));
                 }
             }
             event_loop(
@@ -1400,7 +1532,7 @@ fn drain(app: &mut App, rx: &Receiver<Msg>, width: u16, cap: Option<usize>) {
             Ok(msg) => apply_msg(app, msg, width),
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
-                if app.live_mode && !app.closed {
+                if app.live_mode && !app.closed && !app.no_chat {
                     on_closed(app, "chela output reader stopped".into());
                 }
                 return;
@@ -1774,7 +1906,10 @@ fn event_loop(
         };
         app.width = width;
         drain(app, rx, width, Some(500));
-        if app.unwire.is_some() {
+        if let Some(open) = app.picker.as_mut() {
+            open.poll();
+        }
+        if app.unwire.is_some() || app.restart.is_some() {
             return Ok(());
         }
         send_startup_lines(app, stdin.as_mut().map(|w| w as &mut dyn Write))?;
@@ -1880,6 +2015,9 @@ fn take_early_events() -> Vec<Event> {
     let mut events = Vec::new();
     while event::poll(Duration::ZERO).unwrap_or(false) {
         let Ok(event) = event::read() else { break };
+        if matches!(&event, Event::Key(k) if k.kind == KeyEventKind::Release) {
+            continue;
+        }
         events.push(match event {
             Event::Key(k)
                 if k.code == KeyCode::Char('j') && k.modifiers == KeyModifiers::CONTROL =>
@@ -1889,7 +2027,41 @@ fn take_early_events() -> Vec<Event> {
             other => other,
         });
     }
-    events
+    one_draft(events)
+}
+
+/// chela#815: lines typed or pasted while the start was being checked, with more text after
+/// an Enter, are one unsent draft, not one line sent and the rest left behind.
+fn one_draft(events: Vec<Event>) -> Vec<Event> {
+    let mut text = String::new();
+    let (mut entered, mut lines) = (false, false);
+    for event in &events {
+        match event {
+            Event::Paste(paste) => {
+                lines |= entered;
+                text.push_str(paste);
+            }
+            Event::Key(k) if k.code == KeyCode::Enter && k.modifiers.is_empty() => {
+                entered = true;
+                text.push('\n');
+            }
+            Event::Key(k) if k.code == KeyCode::Tab => text.push('\t'),
+            Event::Key(k) => {
+                let Some(typed) = key_text(k) else {
+                    return events;
+                };
+                lines |= entered;
+                text.push_str(&typed);
+            }
+            Event::Resize(..) | Event::FocusGained | Event::FocusLost => {}
+            _ => return events,
+        }
+    }
+    if lines {
+        vec![Event::Paste(text.trim_end_matches('\n').to_string())]
+    } else {
+        events
+    }
 }
 
 fn event_input<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
@@ -2056,7 +2228,8 @@ fn draw_frame<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<(
 /// #468 r1: true when the last frame's overlay (card, panel, slash list) was a new one.
 fn overlay_changed(app: &mut App) -> bool {
     let card = app.live.pending_approval.is_some();
-    let now = [card, app.panel.is_some(), app.slash.shown];
+    let list = app.picker.is_some();
+    let now = [card, app.panel.is_some(), app.slash.shown, list];
     std::mem::replace(&mut app.overlay, now) != now
 }
 
@@ -2167,6 +2340,16 @@ fn on_closed(app: &mut App, why: String) {
     }
     app.live.agents.clear(); // no helper outlives chela
     app.live.agent_runs.retain(|run| !run.running);
+    // chela#815: ended for want of a sign-in: the unsent text goes back in the box.
+    let code = app.live.exit_code;
+    let auth = code == Some(3) || code.is_none() && app.live.last_error_code == "provider_auth";
+    if auth && app.live_mode && !app.quit {
+        let mut draft = std::mem::take(&mut app.unanswered);
+        draft.extend(Some(app.input.take()).filter(|text| !text.is_empty()));
+        app.input.insert(&draft.join("\n"));
+        app.panel = None;
+        app.picker = Some(picker::Picker::open(&app.bin, &app.live.model, true));
+    }
     let rows = app.queue.closed("chela exited", true);
     app.pending.extend(rows);
     close_startup_lines(app, "chela exited");
@@ -2209,6 +2392,7 @@ fn on_line(app: &mut App, line: &str, width: u16) {
     }
     let lines = events::apply(line, &mut app.live, width);
     app.live.skip_duplicate_notice = false;
+    on_answer(app, line);
     let active = !app.live.process_ended();
     app.pending.extend(lines);
     if !started && app.live.started {
@@ -2246,6 +2430,25 @@ fn on_line(app: &mut App, line: &str, width: u16) {
         app.input.take();
         if let Some(draft) = app.live.interrupted_draft.take() {
             app.input.insert(&draft);
+        }
+    }
+}
+
+/// chela#815: a finished turn answers the oldest prompt; a switch chela cannot make in
+/// place is made by starting it again.
+fn on_answer(app: &mut App, line: &str) {
+    if app.unanswered.is_empty() && app.switching.is_none() {
+        return;
+    }
+    let event: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
+    if event["type"] == "turn_end" && event["stop_reason"] != "error" {
+        app.unanswered.drain(..app.unanswered.len().min(1));
+    }
+    if event["type"] == "model_switch_result" {
+        if let Some((_, model)) = app.switching.take_if(|(id, _)| event["id"] == id.as_str()) {
+            if event["code"] == "restart_required" {
+                app.restart = Some(model);
+            }
         }
     }
 }
@@ -2517,6 +2720,10 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io:
     if app.live.pending_approval.is_some() {
         return on_card_key(k, app, last, stdin);
     }
+    if app.picker.is_some() {
+        on_picker_key(k, app, stdin);
+        return Ok(());
+    }
     if on_panel_key(k, app) || on_slash_key(k, app) {
         return Ok(());
     }
@@ -2542,6 +2749,51 @@ fn on_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) -> std::io:
         _ => on_edit_key(k, app, false),
     }
     Ok(())
+}
+
+/// chela#815: a key for the open model list.
+fn on_picker_key(k: KeyEvent, app: &mut App, stdin: Option<&mut dyn Write>) {
+    let Some(open) = app.picker.as_mut() else {
+        return;
+    };
+    match open.key(k) {
+        picker::Act::Stay => {}
+        picker::Act::Close => {
+            app.picker = None;
+            if app.no_chat {
+                let how = "no chat yet: type /model to choose, or ctrl+c to quit";
+                notice(app, how);
+            }
+        }
+        picker::Act::Use(model) => use_model(app, stdin, model),
+    }
+}
+
+/// Moves this chat to `model`: in place where chela can, else by starting it again.
+fn use_model(app: &mut App, stdin: Option<&mut dyn Write>, model: String) {
+    let running = !app.no_chat && !app.closed && !app.live.process_ended();
+    let wait = match (running, app.live.started, app.live.busy) {
+        (true, false, _) => Some("chela is still starting. Try again in a moment."),
+        (true, true, true) => Some("A reply is running. Choose again when it ends."),
+        _ => None,
+    };
+    if let Some(wait) = wait {
+        app.picker.iter_mut().for_each(|open| open.say(wait));
+        return;
+    }
+    app.picker = None;
+    app.last_notice = None;
+    if running && model == app.live.model {
+        notice(app, "that model is already in use");
+    } else if !running || model.starts_with("agent/") {
+        app.restart = Some(model);
+    } else if send_line(app, stdin, &format!("/model {model}")) {
+        let id = app
+            .wire
+            .as_ref()
+            .map(|wire| format!("t{}", wire.last_number()));
+        app.switching = id.map(|id| (id, model));
+    }
 }
 
 fn on_edit_key(k: KeyEvent, app: &mut App, card: bool) {
@@ -3185,6 +3437,21 @@ fn submit(app: &mut App, stdin: Option<&mut dyn Write>) -> std::io::Result<()> {
         app.history.record(text);
         return Ok(());
     }
+    // chela#815: `/model` alone opens the list; so does a line with no chat to take it.
+    let list = app.live_mode && text.trim() == "/model";
+    if list || app.no_chat {
+        if list {
+            app.history.record(text);
+        } else {
+            app.input.insert(&text);
+        }
+        app.panel = None;
+        app.picker = Some(picker::Picker::open(&app.bin, &app.live.model, !list));
+        return Ok(());
+    }
+    if !text.starts_with('/') {
+        app.unanswered.push(text.clone());
+    }
     if let Some(lines) = app.startup_lines.as_mut().filter(|_| !app.closed) {
         lines.push(text);
         return Ok(());
@@ -3323,8 +3590,11 @@ fn draw(f: &mut Frame, app: &mut App) {
             notice(app, "the terminal is too short for the work panel");
         }
     }
+    if short && app.picker.take().is_some() {
+        notice(app, "the terminal is too short for the model list");
+    }
     app.short_told &= short;
-    let work = app.panel.is_some();
+    let work = app.panel.is_some() || app.picker.is_some();
     app.slash.hidden = card || short || work;
     let found = slash_items(app);
     app.slash.shown = !found.is_empty();
@@ -3542,6 +3812,18 @@ fn draw(f: &mut Frame, app: &mut App) {
     app.refusal = None;
     app.last_notice = None;
 
+    if let Some(open) = &app.picker {
+        let cursor = open.draw(f, input_area);
+        app.frame_cursor = Position::new(cursor.x, cursor.y - area.y);
+        f.set_cursor_position(cursor);
+        let hints = vec![
+            ("enter use in this chat", 1),
+            ("tab set as default", 2),
+            ("esc close", 0),
+        ];
+        draw_footer(f, status, hints);
+        return;
+    }
     if let Some(open) = app.panel.as_mut() {
         let count = panel::draw(f, open, &app.live, app.input.text(), input_area);
         let select = format!("{} select", events::glyph("↑↓", "up/down"));
@@ -4696,7 +4978,7 @@ mod approval_card_tests {
             unattended: false,
             slash: slash::Slash::default(),
             panel: None,
-            overlay: [false; 3],
+            overlay: [false; 4],
             panel_closed: None,
             short_told: false,
             width: 80,
@@ -4715,6 +4997,13 @@ mod approval_card_tests {
             wire: None,
             startup_lines: None,
             unwire: None,
+            picker: None,
+            bin: String::new(),
+            start: None,
+            no_chat: false,
+            restart: None,
+            switching: None,
+            unanswered: Vec::new(),
             card_shown: Some((
                 key,
                 Instant::now()
@@ -15894,6 +16183,100 @@ mod wire_tests {
         (app, out)
     }
 
+    // chela#815: the model picker's wiring.
+    #[test]
+    fn model_alone_opens_the_list_and_sends_nothing() {
+        let (mut app, mut out) = wired();
+        app.live_mode = true;
+        type_line(&mut app, "/model", &mut out);
+        assert!(app.picker.is_some() && frames(&out).is_empty());
+        key(&mut app, KeyCode::Esc, KeyModifiers::NONE, &mut out);
+        assert!(app.picker.is_none() && frames(&out).is_empty());
+    }
+
+    #[test]
+    fn a_picked_model_switches_in_place_or_asks_for_a_restart() {
+        let (mut app, mut out) = wired();
+        use_model(&mut app, Some(&mut out), "grok-sub/grok-4.7".into());
+        let sent = frames(&out);
+        assert_eq!(sent[0].1["model"], "grok-sub/grok-4.7");
+        assert_eq!(sent[0].1["type"], "set_model");
+        assert!(app.restart.is_none());
+        let id = sent[0].1["id"].clone();
+        let code = "restart_required";
+        feed(
+            &mut app,
+            json!({"type": "model_switch_result", "id": id, "code": code}),
+        );
+        assert_eq!(app.restart.take().as_deref(), Some("grok-sub/grok-4.7"));
+        use_model(&mut app, Some(&mut out), "agent/opus".into());
+        assert_eq!(app.restart.take().as_deref(), Some("agent/opus"));
+        assert_eq!(frames(&out).len(), 1, "agent/ is never sent");
+    }
+
+    #[test]
+    fn during_a_reply_a_pick_does_nothing_and_a_card_keeps_the_keys() {
+        let (mut app, mut out) = wired();
+        app.picker = Some(picker::Picker::open("/nonexistent", "", false));
+        app.live.busy = true;
+        use_model(&mut app, Some(&mut out), "agent/opus".into());
+        assert!(app.picker.is_some() && app.restart.is_none() && frames(&out).is_empty());
+        feed(&mut app, request("req-1", "ls"));
+        settle(&mut app);
+        press(&mut app, 'n', &mut out);
+        assert!(app.picker.is_some() && app.live.pending_approval.is_none());
+        assert_eq!(frames(&out)[0].0, FrameKind::ApprovalAnswer);
+    }
+
+    #[test]
+    fn a_chat_that_ends_for_want_of_a_sign_in_keeps_the_message_and_opens_the_list() {
+        for (code, lost) in [("provider_auth", false), ("config", true)] {
+            let (mut app, mut out) = wired();
+            app.live_mode = true;
+            type_line(&mut app, "first", &mut out);
+            feed(
+                &mut app,
+                json!({"type": "turn_end", "stop_reason": "end_turn"}),
+            );
+            type_line(&mut app, "do the thing", &mut out);
+            feed(
+                &mut app,
+                json!({"type": "error", "code": code, "message": "no"}),
+            );
+            feed(
+                &mut app,
+                json!({"type": "turn_end", "stop_reason": "error"}),
+            );
+            on_closed(&mut app, "gone".into());
+            assert_eq!(app.picker.is_none(), lost, "{code}");
+            let want = if lost { "" } else { "do the thing" };
+            assert_eq!(app.input.text(), want, "{code}");
+        }
+    }
+
+    #[test]
+    fn lines_typed_during_the_start_check_stay_one_draft() {
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let typed = |text: &str| -> Vec<Event> {
+            let code = |c| match c {
+                '\n' => KeyCode::Enter,
+                c => KeyCode::Char(c),
+            };
+            text.chars().map(|c| key(code(c))).collect()
+        };
+        assert_eq!(
+            one_draft(typed("one\ntwo\n")),
+            [Event::Paste("one\ntwo".into())]
+        );
+        assert_eq!(
+            one_draft(typed("one\n")),
+            typed("one\n"),
+            "one line is sent"
+        );
+        let arrows = [typed("a\nb"), vec![key(KeyCode::Up)]].concat();
+        assert_eq!(one_draft(arrows.clone()), arrows);
+    }
+
     #[test]
     fn typed_file_name_is_prompt_text_and_retry_is_a_command() {
         let _g = events::display_test_lock();
@@ -16084,8 +16467,8 @@ mod wire_tests {
         let sent = frames(&out);
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0].1["text"], "hello");
-        // What the user can still use or mend stays: a draft, a command with text, `/model`.
-        for line in ["/steer", "/model", "/exit now"] {
+        // What the user can still use or mend stays: a draft, a command with text.
+        for line in ["/steer", "/exit now"] {
             app.input = Default::default();
             type_line(&mut app, line, &mut out);
             assert_eq!(app.input.text(), line);
@@ -16535,7 +16918,7 @@ mod wire_tests {
         feed(&mut app, json!({"type": "process_start", "commands": all}));
         assert_eq!(app.live.commands, names, "only commands of the plain chat");
         app.pending.clear();
-        for line in ["/status", "/model", "/tasks approve 1"] {
+        for line in ["/status", "/model --list", "/tasks approve 1"] {
             type_line(&mut app, line, &mut out);
             assert!(app.input.is_empty() && !app.live.busy, "{line}");
         }
@@ -16546,7 +16929,7 @@ mod wire_tests {
             sent,
             [
                 (&json!("status"), &json!("")),
-                (&json!("model"), &json!("")),
+                (&json!("model"), &json!("--list")),
                 (&json!("tasks"), &json!("approve 1"))
             ]
         );
@@ -16839,7 +17222,7 @@ mod wire_tests {
         }
         // Until `process_start` it is not known what chela takes: said so, and the draft stays.
         app.live.started = false;
-        for line in ["/status", "/model", "/model --list", "/tasks list"] {
+        for line in ["/status", "/model --list", "/tasks list"] {
             app.pending.clear();
             type_line(&mut app, line, &mut out);
             assert!(text(&app).contains("chela is still starting"), "{line}");

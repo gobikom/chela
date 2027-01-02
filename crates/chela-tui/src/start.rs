@@ -22,6 +22,8 @@ const NOT_CHECKED: &str = "chela: could not check sign-ins; using your set model
 pub enum Told {
     Nothing,
     Row(String),
+    /// A person must choose: the list to pick from, or these lines where it cannot be drawn.
+    Pick(Vec<String>),
     /// No chat: these lines, then exit.
     Stop(Vec<String>),
 }
@@ -50,9 +52,8 @@ fn choose_with(extra: &mut Vec<String>, ask: impl FnOnce(&[String]) -> Option<Va
     };
     // A bare first word is a short name or chela's to refuse: never a reason to pick.
     if let Some((word, rest)) = extra.split_first().filter(|(w, _)| !w.starts_with('-')) {
-        let options = rest.chunks(2).all(|pair| {
-            matches!(pair[0].as_str(), "--cwd" | "--sandbox" | "--policy") && pair.len() == 2
-        });
+        let options =
+            rest.first().is_none_or(|next| next.starts_with('-')) && !has(rest, &["--model"]);
         if options {
             if let Some(model) = ask(&[]).and_then(|r| short_id(&r, word).map(str::to_owned)) {
                 extra.splice(..1, ["--model".to_string(), model]);
@@ -69,7 +70,11 @@ fn choose_with(extra: &mut Vec<String>, ask: impl FnOnce(&[String]) -> Option<Va
         let report = stored.then(|| ask(extra)).flatten().unwrap_or_default();
         return match (report["resume"].as_str(), report["notice"][0].as_str()) {
             (Some(model), Some(line)) => {
-                extra.extend(["--model".to_string(), model.to_string()]);
+                match report["held"].as_str() {
+                    // Named, so chela says it is in use rather than start another or ask a key.
+                    Some(held) => restart_args(extra, model, Some(held)),
+                    None => extra.extend(["--model".to_string(), model.to_string()]),
+                }
                 Told::Row(line.to_string())
             }
             _ => Told::Nothing,
@@ -108,8 +113,29 @@ fn choose_with(extra: &mut Vec<String>, ask: impl FnOnce(&[String]) -> Option<Va
             extra.extend(["--model".to_string(), model.to_string()]);
             row()
         }
-        (Some("ask" | "none"), _) => Told::Stop(lines),
+        (Some("ask" | "none"), _) => Told::Pick(lines),
         _ => Told::Row(NOT_CHECKED.into()),
+    }
+}
+
+/// `extra` for the same chat on `model`: with `session`, that one is continued.
+pub fn restart_args(extra: &mut Vec<String>, model: &str, session: Option<&str>) {
+    let mut old = std::mem::take(extra).into_iter().peekable();
+    while let Some(arg) = old.next() {
+        let (flag, joined) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), false), |a| (a.0, true));
+        if flag == "--model" {
+            old.next_if(|_| !joined);
+        } else if session.is_some() && matches!(flag, "--continue" | "--resume") {
+            old.next_if(|value| !joined && !value.starts_with('-'));
+        } else {
+            extra.push(arg);
+        }
+    }
+    extra.extend(["--model".to_string(), model.to_string()]);
+    if let Some(session) = session {
+        extra.extend(["--continue".to_string(), session.to_string()]);
     }
 }
 
@@ -158,6 +184,32 @@ mod tests {
             let kept = args(&["--resume"]);
             assert_eq!(run(&["--resume"], answer), (Told::Nothing, kept));
         }
+    }
+
+    #[test]
+    fn a_held_session_is_named_so_chela_says_it_is_in_use() {
+        let answer = json!({"resume": "agent/opus", "held": "s1", "notice": ["in use"]});
+        for list in [&["--resume"][..], &["--continue", "s1"], &["--resume=s1"]] {
+            let (told, extra) = run(list, Some(answer.clone()));
+            assert_eq!(told, Told::Row("in use".into()));
+            assert_eq!(extra, args(&["--model", "agent/opus", "--continue", "s1"]));
+        }
+    }
+
+    #[test]
+    fn a_restart_keeps_the_options_and_continues_the_session() {
+        let mut extra = args(&["--model", "a", "--cwd", "d", "--resume", "--model=b"]);
+        restart_args(&mut extra, "c", Some("s1"));
+        assert_eq!(
+            extra,
+            args(&["--cwd", "d", "--model", "c", "--continue", "s1"])
+        );
+        // With no session file, the chat named at start stays named.
+        restart_args(&mut extra, "d", None);
+        assert_eq!(
+            extra,
+            args(&["--cwd", "d", "--continue", "s1", "--model", "d"])
+        );
     }
 
     #[test]
@@ -219,12 +271,12 @@ mod tests {
 
     #[test]
     fn the_other_decisions_never_add_a_model() {
-        let stop = Told::Stop(args(&["first", "second"]));
+        let pick = Told::Pick(args(&["first", "second"]));
         for (kind, want) in [
             ("configured", Told::Nothing),
             ("paid_default", Told::Row("first".into())),
-            ("ask", stop),
-            ("none", Told::Stop(args(&["first", "second"]))),
+            ("ask", pick),
+            ("none", Told::Pick(args(&["first", "second"]))),
             ("later", Told::Row(NOT_CHECKED.into())),
         ] {
             assert_eq!(run(&[], Some(report(kind))), (want, vec![]), "{kind}");
@@ -240,6 +292,10 @@ mod tests {
             extra,
             args(&["--model", "agent/opus", "--sandbox", "read-only"])
         );
+        for option in ["--fallback", "--trusted-path", "--auth", "--max-iterations"] {
+            let (_, extra) = run(&["opus", option, "x"], Some(report("ask")));
+            assert_eq!(extra, args(&["--model", "agent/opus", option, "x"]));
+        }
         for kept in [&["word"][..], &["opus", "again"], &["opus", "--model", "m"]] {
             let got = run(kept, Some(report("one")));
             assert_eq!(got, (Told::Nothing, args(kept)), "{kept:?}");
