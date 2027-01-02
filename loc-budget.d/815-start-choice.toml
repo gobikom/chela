@@ -4,10 +4,10 @@
 # refresh of a lapsed Codex CLI import in chela-providers. A terminal resume under the built-in
 # default starts on the model in the session record, read by chela-context.
 # Measured production LOC against 339776f8 (scripts/loc-count.py, tests excluded):
-# chela +520, chela-tui +132, chela-providers +63, chela-context +16, chela-kernel +16.
+# chela +545, chela-tui +134, chela-providers +63, chela-context +16, chela-kernel +16.
 [budgets]
-chela = 520
-chela-tui = 132
+chela = 545
+chela-tui = 134
 chela-providers = 63
 chela-context = 16
 chela-kernel = 16

@@ -238,10 +238,19 @@ fn notice(
     config_at: &str,
     registry: Option<&Registry>,
 ) -> Vec<String> {
+    // A check that did not finish may hide another sign-in: a pick says which.
+    let unchecked = |row: &&Row| row.state == State::Unknown && row.source != "not_checked";
+    let unchecked: Vec<_> = (rows.iter().filter(unchecked))
+        .map(|row| row.provider.name)
+        .collect();
+    let unchecked = match unchecked.is_empty() {
+        true => String::new(),
+        false => format!("; {} could not be checked", unchecked.join(", ")),
+    };
     let using = |model: &str, why: String| {
         let short = model.rsplit('/').next().unwrap_or(model);
         vec![format!(
-            "chela: using {short} ({why}). Change it with /model."
+            "chela: using {short} ({why}){unchecked}. Change it with /model."
         )]
     };
     let mut lines = match choice {
@@ -249,17 +258,7 @@ fn notice(
         Choice::One(id) => {
             let name = rows.iter().find(|row| row.provider.id == *id);
             let name = name.map_or(*id, |row| row.provider.name);
-            let mut line = using(model, format!("{name} sign-in"));
-            // A check that did not finish may hide a second sign-in: say which.
-            let unchecked = |row: &&Row| row.state == State::Unknown && row.source != "not_checked";
-            let unchecked: Vec<_> = (rows.iter().filter(unchecked))
-                .map(|row| row.provider.name)
-                .collect();
-            if !unchecked.is_empty() {
-                let said = format!("); {} could not be checked.", unchecked.join(", "));
-                line[0] = line[0].replacen(").", &said, 1);
-            }
-            return line;
+            return using(model, format!("{name} sign-in"));
         }
         Choice::PaidDefault => {
             let id = chela_providers::provider_name_for_model(model);
@@ -452,15 +451,41 @@ fn recorded(
         Some(dir) => std::fs::canonicalize(dir),
         Option::None => std::env::current_dir(),
     };
-    let model = SessionStore::recorded_model(store, &cwd.ok()?.to_string_lossy(), named)?;
+    let record = SessionStore::recorded_model(store, &cwd.ok()?.to_string_lossy(), named)?;
+    // What the start would really run: aliases applied, and no second alias left to apply.
+    let resolved = crate::resolve_model_name(registry, &record);
+    let prefix = chela_providers::CHELA_MODEL_PREFIX;
+    let model = resolved
+        .strip_prefix(prefix)
+        .unwrap_or(&resolved)
+        .to_string();
     let id = model.strip_prefix("agent/").unwrap_or(&model);
-    let shaped = id != "(custom)" && terminal_ux::model_label(id) == id;
-    (shaped && model != built_in).then_some(model)
+    let last = id.rsplit('/').next().unwrap_or(id);
+    let shaped = id != "(custom)" && !last.starts_with('-') && terminal_ux::model_label(id) == id;
+    (shaped && crate::resolve_model_name(registry, &model) == model).then_some(model)
 }
 
-fn resuming(model: &str) -> String {
-    let short = model.rsplit('/').next().unwrap_or(model);
-    format!("chela: resuming on {short}. Change it with /model.")
+/// Whether `claude` reports a claude.ai sign-in: the only one known to be a subscription.
+fn claude_ai() -> bool {
+    let login = chela_providers::claude_login::claude_subscription(CLAUDE_LIMIT);
+    login == (ClaudeLogin::SignedIn, true)
+}
+
+/// The resume line, which also says when carrying on may cost money. The session record does
+/// not say how it was paid for, so only a subscription-only route goes without a word.
+fn resuming(model: &str, claude_ai: impl FnOnce() -> bool) -> String {
+    let note = if model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
+        match claude_ai() {
+            true => "",
+            false => " It may be billed: no claude.ai sign-in confirmed.",
+        }
+    } else {
+        match ProviderKind::detect(model) {
+            ProviderKind::ChatGptCodex | ProviderKind::Grok => "",
+            _ => " This may use a paid API key.",
+        }
+    };
+    format!("chela: resuming on {model}.{note} Change it with /model.")
 }
 
 /// A resume on a terminal, with no model chosen, starts on the session's own model.
@@ -480,7 +505,7 @@ pub(crate) fn resume_on_record(mut options: crate::CommonOptions) -> crate::Comm
     let store = SessionStore::default_path();
     let cwd = options.cwd.as_deref();
     if let Some(model) = recorded(&config, options.registry.as_ref(), &store, cwd, named) {
-        chela_transport::feprintln!("{}", resuming(&model));
+        chela_transport::feprintln!("{}", resuming(&model, claude_ai));
         options.model = Some(model);
     }
     options
@@ -492,6 +517,7 @@ fn resume_report(
     registry: Option<&Registry>,
     store: &std::path::Path,
     flags: &[String],
+    claude_ai: impl Fn() -> bool,
 ) -> serde_json::Value {
     let value = |name: &str| {
         let at = flags.iter().rposition(|flag| flag == name)?;
@@ -500,7 +526,7 @@ fn resume_report(
     };
     let named = value("--continue").filter(|_| !flags.iter().any(|f| f == "--resume"));
     let model = recorded(config, registry, store, value("--cwd"), named);
-    let lines: Vec<_> = model.iter().map(|model| resuming(model)).collect();
+    let lines: Vec<_> = model.iter().map(|m| resuming(m, &claude_ai)).collect();
     serde_json::json!({"schema": 1, "resume": model, "notice": lines})
 }
 
@@ -513,7 +539,7 @@ pub fn run(json: bool, resume: &[String]) -> i32 {
     let registry = registry();
     if !resume.is_empty() {
         let store = SessionStore::default_path();
-        let report = resume_report(&config, registry.as_ref(), &store, resume);
+        let report = resume_report(&config, registry.as_ref(), &store, resume, claude_ai);
         return crate::write_status_json(&report);
     }
     let model = crate::resolve_model_name(registry.as_ref(), config.model());
@@ -681,6 +707,12 @@ mod tests {
             lines,
             ["chela: using m (Codex sign-in); Claude Code could not be checked. Change it with /model."]
         );
+        let rows = table(&[("openai", State::Ready), ("claude_code", State::Unknown)]);
+        let lines = notice(&Choice::PaidDefault, "gpt-5.5", &rows, "c", Option::None);
+        assert_eq!(
+            lines,
+            ["chela: using gpt-5.5 (OpenAI, paid API key); Claude Code could not be checked. Change it with /model."]
+        );
         // A check nobody asked for is not one that failed.
         let mut rows = table(&[("codex", State::Ready), ("claude_code", State::Unknown)]);
         for row in &mut rows {
@@ -714,7 +746,9 @@ mod tests {
         for (record, taken) in [
             ("chatgpt-codex/gpt-6.2-sol", true),
             ("agent/sonnet", true),
-            (config.model(), false),
+            (config.model(), true),
+            ("claude-x/--help", false),
+            ("chela/agent/--help", false),
             ("--sandbox", false),
             ("gpt-5 x", false),
             ("(custom)", false),
@@ -728,16 +762,65 @@ mod tests {
                 Option::None
             );
         }
+        // The registry's alias decides what runs, so it decides what the line says.
+        let alias = |name: &str, to: &str| {
+            format!("  {name}: {{provider: anthropic, model: {to}, auth: subscription-oauth}}\n")
+        };
+        let aliases = |list: String| {
+            chela_providers::model_registry::parse(&format!(
+                "version: 1\naliases:\n{list}fallbacks: {{}}\nplatform_defaults: {{}}\n"
+            ))
+            .unwrap()
+        };
+        let once = aliases(alias("myalias", "claude-sonnet-5"));
+        let twice = aliases(alias("myalias", "gpt-5") + &alias("gpt-5", "claude-sonnet-5"));
+        for (record, registry, want) in [
+            ("chela/agent/opus", Option::None, Some("agent/opus")),
+            ("myalias", Some(&once), Some("claude-sonnet-5")),
+            ("myalias", Some(&twice), Option::None),
+        ] {
+            std::fs::remove_file(&store).ok();
+            drop(SessionStore::open_or_create(&store, record, cwd).unwrap());
+            let got = recorded(&config, registry, &store, Some(cwd), Option::None);
+            assert_eq!(got.as_deref(), want, "{record}");
+        }
         std::fs::remove_file(&store).ok();
         drop(SessionStore::open_or_create(&store, "agent/opus", cwd).unwrap());
         let flags = ["--cwd", cwd, "--continue"].map(String::from);
-        let report = resume_report(&config, Option::None, &store, &flags);
+        let report = resume_report(&config, Option::None, &store, &flags, || true);
         assert_eq!(report["resume"], "agent/opus");
         assert_eq!(
             report["notice"][0],
-            "chela: resuming on opus. Change it with /model."
+            "chela: resuming on agent/opus. Change it with /model."
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_resume_line_says_when_it_may_cost_money() {
+        let line = |model: &str, claude: bool| resuming(model, || claude);
+        for model in [
+            "gpt-5.5",
+            "claude-sonnet-5",
+            "glm-5.2",
+            "deepseek-chat",
+            "opencode/claude-opus-5",
+        ] {
+            let said = line(model, true);
+            let want = format!("on {model}. This may use a paid API key.");
+            assert!(said.contains(&want), "{said}");
+        }
+        for model in [
+            "chatgpt-codex/gpt-6.2-sol",
+            "grok-sub/grok-4.7",
+            "agent/opus",
+        ] {
+            assert_eq!(
+                line(model, true),
+                format!("chela: resuming on {model}. Change it with /model.")
+            );
+        }
+        assert!(line("agent/opus", false).contains("It may be billed"));
     }
 
     #[test]

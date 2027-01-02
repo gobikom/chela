@@ -65,7 +65,8 @@ fn choose_with(extra: &mut Vec<String>, ask: impl FnOnce(&[String]) -> Option<Va
     }
     if has(extra, &["--resume", "--continue"]) {
         // Anything but a recorded model leaves the resume as it was.
-        let report = ask(extra).unwrap_or_default();
+        let stored = !has(extra, &["--no-persist"]);
+        let report = stored.then(|| ask(extra)).flatten().unwrap_or_default();
         return match (report["resume"].as_str(), report["notice"][0].as_str()) {
             (Some(model), Some(line)) => {
                 extra.extend(["--model".to_string(), model.to_string()]);
@@ -83,11 +84,12 @@ fn choose_with(extra: &mut Vec<String>, ask: impl FnOnce(&[String]) -> Option<Va
         .flatten()
         .filter_map(|l| l.as_str().map(str::to_owned))
         .collect();
-    // A short name anywhere but first would reach chela as a stray word.
+    // A short name that is no option's value would reach chela as a stray word.
     let mut words = extra.iter().enumerate().filter(|(at, word)| {
-        let value = at.checked_sub(1).is_some_and(|before| {
-            matches!(extra[before].as_str(), "--cwd" | "--sandbox" | "--policy")
-        });
+        let option = |arg: &String| arg.starts_with('-') && !arg.contains('=');
+        let value = at
+            .checked_sub(1)
+            .is_some_and(|before| option(&extra[before]));
         !value && short_id(&report, word).is_some()
     });
     if let Some((_, word)) = words.next() {
@@ -159,6 +161,13 @@ mod tests {
     }
 
     #[test]
+    fn a_resume_without_a_store_asks_nothing() {
+        let mut extra = args(&["--continue", "--no-persist"]);
+        let told = choose_with(&mut extra, |_| panic!("asked"));
+        assert_eq!((told, extra.len()), (Told::Nothing, 2));
+    }
+
+    #[test]
     fn a_short_name_that_is_not_first_is_a_usage_error() {
         for kind in ["ask", "configured"] {
             let (told, _) = run(&["--sandbox", "read-only", "opus"], Some(report(kind)));
@@ -167,8 +176,21 @@ mod tests {
                 "{told:?}"
             );
         }
-        let (told, _) = run(&["--cwd", "opus"], Some(report("configured")));
-        assert_eq!(told, Told::Nothing);
+        // Another option's value is not a short name asked for.
+        for list in [
+            ["--cwd", "opus"],
+            ["--fallback", "opus"],
+            ["--fallback", "sonnet"],
+            ["--trusted-path", "haiku"],
+        ] {
+            let mut answer = report("configured");
+            answer["providers"][0]["models"] = json!([
+                {"id": "agent/opus", "short": "opus"},
+                {"id": "agent/sonnet", "short": "sonnet"},
+                {"id": "agent/haiku", "short": "haiku"},
+            ]);
+            assert_eq!(run(&list, Some(answer)).0, Told::Nothing, "{list:?}");
+        }
     }
 
     #[test]
