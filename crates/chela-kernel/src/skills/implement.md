@@ -22,19 +22,14 @@ For each step of the recorded plan, in order:
    - docs changed → build the docs if the project has a docs build
 5. **On failure: fix before advancing.** A broken intermediate state makes
    every later step harder to debug. Fix, re-run, only then continue.
-6. **Mark progress.** As each acceptance criterion becomes verifiably true,
-   call `update_task_ac` with its `id` and `"passed"` — with the evidence
-   (command + result) in your output, not just the claim.
+6. **Track progress** only alongside real work, never in a call of its own.
+   Keep the evidence (command + result) for each criterion in your output.
 
 ## When all steps are done
 
 1. Run the full validation suite (tests, lint, build) once, whole.
-2. Move phase: `task_phase` → `"verifying"`; confirm everything, then
-   `task_phase` → `"done"`. The done gate will refuse if any acceptance
-   criterion is still pending — that refusal is correct: go satisfy or
-   explicitly fail the criterion.
-3. Call `done` with an honest summary: what changed, what passed, what did
-   not.
+2. Call `done` once with an honest summary and `passed_acs` naming every
+   criterion that passed. A refusal means one is still open: satisfy it.
 
 ## Rules
 
