@@ -305,3 +305,18 @@ fn the_picker_asks_claude_even_with_a_model_set() {
     assert_eq!(row(&report, "claude_code")["state"], "signed_out");
     assert_eq!(row(&report, "claude_code")["fix"], "claude auth login");
 }
+
+#[test]
+fn with_a_model_set_a_typed_look_checks_claude_and_a_quick_one_does_not() {
+    let login = r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}"#;
+    let home = Home::new("look", login);
+    home.write(".chela/config.json", r#"{"model":"glm-5.2"}"#);
+    let quick = home.choices_with("--quick");
+    assert_eq!(row(&quick, "claude_code")["source"], "not_checked");
+    assert!(!home.0.join("asked").exists());
+    let all = home.choices_with("--all");
+    assert_eq!(row(&all, "claude_code")["state"], "ready");
+    let typed = home.run(&["models", "--choices"], &[]);
+    let text = String::from_utf8_lossy(&typed.stdout);
+    assert!(text.contains("claude_code: ready"), "{text}");
+}

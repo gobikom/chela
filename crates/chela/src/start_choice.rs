@@ -500,7 +500,10 @@ fn report(config: &ChelaConfig, registry: Option<&Registry>, rows: &[Row]) -> se
     // A configured model may be any string: only an id-shaped one is echoed.
     let shown = match &choice {
         Choice::One(_) => chosen,
-        _ => chosen.map(|model| terminal_ux::model_label(&model)),
+        _ => chosen.map(|model| match model.strip_prefix("agent/") {
+            Some(name) if terminal_ux::model_label(name) == name => model,
+            _ => terminal_ux::model_label(&model),
+        }),
     };
     serde_json::json!({
         "schema": 1,
@@ -640,16 +643,18 @@ pub fn run(json: bool, resume: &[String]) -> i32 {
         return 10;
     };
     let registry = registry();
-    // `--all`: the model picker wants every sign-in checked, whatever is configured.
-    let all = resume == ["--all"];
-    if !resume.is_empty() && !all {
+    // The model picker: `--quick` lists without asking `claude`, `--all` checks every sign-in.
+    let (all, quick) = (resume == ["--all"], resume == ["--quick"]);
+    if !resume.is_empty() && !all && !quick {
         let store = SessionStore::default_path();
         let report = resume_report(&config, registry.as_ref(), &store, resume, claude_ai);
         return crate::write_status_json(&report);
     }
     let model = crate::resolve_model_name(registry.as_ref(), config.model());
     let open = config.model_source() == ModelSource::Default && model == config.model();
-    let report = report(&config, registry.as_ref(), &rows(open || all));
+    // A person who types the command gets the real check; a start with a model set skips it.
+    let ask = !quick && (open || all || !json);
+    let report = report(&config, registry.as_ref(), &rows(ask));
     if json {
         return crate::write_status_json(&report);
     }
