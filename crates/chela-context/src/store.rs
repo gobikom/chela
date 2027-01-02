@@ -431,19 +431,32 @@ impl SessionStore {
     /// latest). Read only: nothing is created or claimed; `None` when it cannot be told.
     #[must_use]
     pub fn recorded_model(path: &Path, cwd: &str, named: Option<&str>) -> Option<String> {
+        let (_, model, free) = Self::resume_row(path, cwd, named)?;
+        free.then_some(model)
+    }
+
+    /// The id and model of that session, and whether it is free: `false` while another
+    /// process holds it. Read only, like `recorded_model`.
+    #[must_use]
+    pub fn resume_row(
+        path: &Path,
+        cwd: &str,
+        named: Option<&str>,
+    ) -> Option<(String, String, bool)> {
         let db = open_read_only(path).ok()?;
-        let row =
-            |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, Option<bool>>(1)?));
-        let select = |from| format!("SELECT model, {CLAIMABLE} {from}");
-        let (model, free) = match named {
+        let row = |r: &rusqlite::Row<'_>| {
+            let free = r.get::<_, Option<bool>>(2)?.unwrap_or(false);
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, free))
+        };
+        let select = |from| format!("SELECT id, model, {CLAIMABLE} {from}");
+        match named {
             Some(id) => {
                 validate_session_id(id).ok()?;
                 db.query_row(&select(NAMED_ROW), [id, cwd], row)
             }
             None => db.query_row(&select(LATEST_ROW), [cwd], row),
         }
-        .ok()?;
-        free.unwrap_or(false).then_some(model)
+        .ok()
     }
 
     /// Why a fresh session may NOT replace THIS (already claimed) session, or `None` when it

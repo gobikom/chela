@@ -65,6 +65,11 @@ impl Home {
         serde_json::from_slice(&out.stdout).unwrap()
     }
 
+    fn choices_with(&self, flag: &str) -> serde_json::Value {
+        let out = self.run(&["models", "--choices", "--json", flag], &[]);
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
     fn files(&self) -> Vec<PathBuf> {
         fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap() {
@@ -201,4 +206,102 @@ fn a_lapsed_codex_file_with_no_refresh_field_is_expired() {
     );
     let report = home.choices(&[]);
     assert_eq!(row(&report, "codex")["state"], "expired");
+}
+
+fn set_default(home: &Home, id: &str, env: &[(&str, &str)]) -> (Option<i32>, serde_json::Value) {
+    let out = home.run(&["models", "--set-default", id, "--json"], env);
+    let report = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(out.stderr.is_empty(), "{out:?}");
+    (out.status.code(), report)
+}
+
+fn config(home: &Home) -> String {
+    std::fs::read_to_string(home.0.join(".chela/config.json")).unwrap()
+}
+
+#[test]
+fn set_default_changes_only_the_model() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new("default", SIGNED_OUT);
+    let (code, report) = set_default(&home, "chatgpt-codex/gpt-6.2-sol", &[]);
+    assert_eq!(
+        (code, &report["saved"]),
+        (Some(0), &true.into()),
+        "{report}"
+    );
+    let path = home.0.join(".chela/config.json");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "a new file is private");
+    home.write(
+        ".chela/config.json",
+        r#"{"model":"glm-5.2","my_key":{"a":[1,2]}}"#,
+    );
+    let (_, report) = set_default(&home, "opencode/deepseek-v4.1-flash", &[]);
+    assert_eq!(
+        report["line"],
+        "chela: opencode/deepseek-v4.1-flash is now the default. This may use a paid API key."
+    );
+    let kept: serde_json::Value = serde_json::from_str(&config(&home)).unwrap();
+    assert_eq!(
+        kept,
+        serde_json::json!({"model": "opencode/deepseek-v4.1-flash", "my_key": {"a": [1, 2]}})
+    );
+    let (_, report) = set_default(&home, "grok-sub/grok-4.7", &[("CHELA_MODEL", "gpt-5.5")]);
+    assert_eq!(report["saved"], true);
+    let line = report["line"].as_str().unwrap();
+    assert!(line.contains("CHELA_MODEL is set, and it wins"), "{line}");
+    assert!(!line.contains("paid"), "{line}");
+}
+
+#[test]
+fn set_default_refuses_what_it_cannot_keep() {
+    let home = Home::new("refused", SIGNED_OUT);
+    let before = r#"{"model":"glm-5.2","secret":"do-not-print"#;
+    home.write(".chela/config.json", before);
+    let (code, report) = set_default(&home, "agent/opus", &[]);
+    assert_eq!((code, &report["saved"]), (Some(1), &false.into()));
+    assert!(!report.to_string().contains("do-not-print"), "{report}");
+    assert_eq!(config(&home), before);
+    let target = r#"{"model":"glm-5.2"}"#;
+    home.write("target.json", target);
+    let path = home.0.join(".chela/config.json");
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(home.0.join("target.json"), &path).unwrap();
+    let (code, report) = set_default(&home, "agent/opus", &[]);
+    assert_eq!((code, &report["saved"]), (Some(1), &false.into()));
+    assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+    assert_eq!(config(&home), target);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(set_default(&home, "agent/opus", &[]).0, Some(1));
+    assert!(path.is_dir());
+    std::fs::remove_dir(&path).unwrap();
+    assert_eq!(set_default(&home, "not a model", &[]).0, Some(1));
+    assert!(!path.exists());
+}
+
+#[test]
+fn two_writers_of_the_default_leave_one_whole_file() {
+    let home = Home::new("writers", SIGNED_OUT);
+    home.write(".chela/config.json", r#"{"my_key":1}"#);
+    let ids = ["agent/opus", "grok-sub/grok-4.7"];
+    std::thread::scope(|scope| {
+        for turn in 0..8 {
+            let (home, id) = (&home, ids[turn % 2]);
+            scope.spawn(move || assert_eq!(set_default(home, id, &[]).0, Some(0)));
+        }
+    });
+    let kept: serde_json::Value = serde_json::from_str(&config(&home)).unwrap();
+    assert_eq!(kept["my_key"], 1);
+    assert!(ids.contains(&kept["model"].as_str().unwrap()), "{kept}");
+}
+
+#[test]
+fn the_picker_asks_claude_even_with_a_model_set() {
+    let home = Home::new("all", SIGNED_OUT);
+    home.write(".chela/config.json", r#"{"model":"glm-5.2"}"#);
+    let report = home.choices_with("--all");
+    assert!(home.0.join("asked").exists());
+    assert_eq!(row(&report, "claude_code")["state"], "signed_out");
+    assert_eq!(row(&report, "claude_code")["fix"], "claude auth login");
 }

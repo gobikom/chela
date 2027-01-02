@@ -369,8 +369,10 @@ fn expand_with(
     let Some((first, rest)) = args.split_first() else {
         return args;
     };
-    let plain_rest = rest.is_empty()
-        || (terminal_ux::chat_options(rest) && rest.chunks(2).all(|pair| pair[0] != "--model"));
+    // Any option may follow, checked by the command as after `--model`; a second model or
+    // a stray word leaves the arguments to be refused as they are.
+    let plain_rest = rest.first().is_none_or(|next| next.starts_with('-'))
+        && !rest.iter().any(|a| a.split('=').next() == Some("--model"));
     if !terminal || !plain_rest || short_model(first, Option::None).is_none() {
         return args;
     }
@@ -378,6 +380,81 @@ fn expand_with(
         args.splice(..1, ["--model".to_string(), model]);
     }
     args
+}
+
+/// The exact thing to type or set so that `provider` can be used.
+fn fix(provider: &Provider, state: State) -> String {
+    match (provider.login, provider.key) {
+        (Some(login), _) => login.to_string(),
+        (_, Some(_)) if state == State::Ready => format!("/model {}", provider.shape),
+        (_, Some(kind)) => format!("set {}, then start again", kind.api_key_env()),
+        _ => String::new(),
+    }
+}
+
+/// `chela models --set-default <id> [--json]`: writes only `model` in config.json.
+pub fn set_default(id: &str, json: bool) -> i32 {
+    let (saved, line) = save_default(id);
+    let code = i32::from(!saved);
+    if json {
+        let report = serde_json::json!({"schema": 1, "saved": saved, "line": line});
+        return match crate::write_status_json(&report) {
+            0 => code,
+            failed => failed,
+        };
+    }
+    chela_transport::fprintln!("{line}");
+    code
+}
+
+/// A registry alias, a model of the table, or a string shaped like a model id.
+fn is_model_id(id: &str, registry: Option<&Registry>) -> bool {
+    let bare = id.strip_prefix(chela_providers::AGENT_MODEL_PREFIX);
+    let bare = bare.unwrap_or(id);
+    let shaped = bare != "(custom)" && terminal_ux::model_label(bare) == bare;
+    let last = bare.rsplit('/').next().unwrap_or(bare);
+    theirs(id, registry) || shaped && !last.is_empty() && !last.starts_with('-')
+}
+
+#[cfg(not(unix))]
+fn save_default(_: &str) -> (bool, String) {
+    let line = "chela: saving a default is not available on this system.";
+    (false, line.into())
+}
+
+#[cfg(unix)]
+fn save_default(id: &str) -> (bool, String) {
+    use crate::mcp_cli::{edit_config, CHANGED, LOCKED};
+    const REFUSED: &str = "chela: the default was not saved, and config.json is unchanged. It \
+                           must be a plain file (not a link) holding valid settings.";
+    let registry = registry();
+    if !is_model_id(id, registry.as_ref()) {
+        return (false, "chela: that is not a model name.".into());
+    }
+    let Ok(home) = chela_kernel::config::default_home() else {
+        return (false, REFUSED.into());
+    };
+    let written = edit_config(&home, |object| {
+        let old = object.insert("model".into(), id.into());
+        Ok(old.as_ref().and_then(|value| value.as_str()) != Some(id))
+    });
+    // The editor's other messages may quote the file: only its fixed ones pass.
+    match written {
+        Err((_, why)) if why == LOCKED || why == CHANGED => {
+            return (false, format!("chela: the default was not saved: {why}."));
+        }
+        Err((_, why)) if why.starts_with("config.json updated") => {}
+        Err(_) => return (false, REFUSED.into()),
+        Ok(_) => {}
+    }
+    let model = crate::resolve_model_name(registry.as_ref(), id);
+    let shown = chela_providers::sanitize_for_terminal(id);
+    let mut line = format!("chela: {shown} is now the default.");
+    line.push_str(billing(&model, claude_ai));
+    if ChelaConfig::load().is_ok_and(|c| c.model_source() == ModelSource::Env) {
+        line.push_str(" CHELA_MODEL is set, and it wins over the saved default.");
+    }
+    (true, line)
 }
 
 fn report(config: &ChelaConfig, registry: Option<&Registry>, rows: &[Row]) -> serde_json::Value {
@@ -416,6 +493,7 @@ fn report(config: &ChelaConfig, registry: Option<&Registry>, rows: &[Row]) -> se
             serde_json::json!({
                 "id": row.provider.id, "name": row.provider.name, "state": row.state.label(),
                 "source": row.source, "paid": row.paid, "models": models,
+                "fix": fix(row.provider, row.state),
             })
         })
         .collect();
@@ -433,14 +511,15 @@ fn report(config: &ChelaConfig, registry: Option<&Registry>, rows: &[Row]) -> se
 }
 
 /// The recorded model a resume in `cwd` should start on: only where the built-in default
-/// would be used, and only a string shaped like a model id.
+/// would be used, and only a string shaped like a model id. With it, the session's id when
+/// another process holds that session.
 fn recorded(
     config: &ChelaConfig,
     registry: Option<&Registry>,
     store: &std::path::Path,
     cwd: Option<&str>,
     named: Option<&str>,
-) -> Option<String> {
+) -> Option<(String, Option<String>)> {
     let built_in = config.model();
     if config.model_source() != ModelSource::Default
         || crate::resolve_model_name(registry, built_in) != built_in
@@ -451,7 +530,8 @@ fn recorded(
         Some(dir) => std::fs::canonicalize(dir),
         Option::None => std::env::current_dir(),
     };
-    let record = SessionStore::recorded_model(store, &cwd.ok()?.to_string_lossy(), named)?;
+    let (session, record, free) =
+        SessionStore::resume_row(store, &cwd.ok()?.to_string_lossy(), named)?;
     // What the start would really run: aliases applied, and no second alias left to apply.
     let resolved = crate::resolve_model_name(registry, &record);
     let prefix = chela_providers::CHELA_MODEL_PREFIX;
@@ -462,7 +542,8 @@ fn recorded(
     let id = model.strip_prefix("agent/").unwrap_or(&model);
     let last = id.rsplit('/').next().unwrap_or(id);
     let shaped = id != "(custom)" && !last.starts_with('-') && terminal_ux::model_label(id) == id;
-    (shaped && crate::resolve_model_name(registry, &model) == model).then_some(model)
+    let usable = shaped && crate::resolve_model_name(registry, &model) == model;
+    usable.then(|| (model, (!free).then_some(session)))
 }
 
 /// Whether `claude` reports a claude.ai sign-in: the only one known to be a subscription.
@@ -471,10 +552,13 @@ fn claude_ai() -> bool {
     login == (ClaudeLogin::SignedIn, true)
 }
 
-/// The resume line, which also says when carrying on may cost money. The session record does
-/// not say how it was paid for, so only a subscription-only route goes without a word.
-fn resuming(model: &str, claude_ai: impl FnOnce() -> bool) -> String {
-    let note = if model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
+const IN_USE: &str = "chela: that session is in use by another chela. After a forced quit, \
+                      try again in 2 minutes.";
+
+/// What to add when `model` may cost money. Only a subscription-only route goes without a
+/// word.
+fn billing(model: &str, claude_ai: impl FnOnce() -> bool) -> &'static str {
+    if model.starts_with(chela_providers::AGENT_MODEL_PREFIX) {
         match claude_ai() {
             true => "",
             false => " It may be billed: no claude.ai sign-in confirmed.",
@@ -484,7 +568,13 @@ fn resuming(model: &str, claude_ai: impl FnOnce() -> bool) -> String {
             ProviderKind::ChatGptCodex | ProviderKind::Grok => "",
             _ => " This may use a paid API key.",
         }
-    };
+    }
+}
+
+/// The resume line, which also says when carrying on may cost money: the session record
+/// does not say how it was paid for.
+fn resuming(model: &str, claude_ai: impl FnOnce() -> bool) -> String {
+    let note = billing(model, claude_ai);
     format!("chela: resuming on {model}.{note} Change it with /model.")
 }
 
@@ -504,8 +594,16 @@ pub(crate) fn resume_on_record(mut options: crate::CommonOptions) -> crate::Comm
     let named = options.continue_id.as_deref().filter(|_| !options.resume);
     let store = SessionStore::default_path();
     let cwd = options.cwd.as_deref();
-    if let Some(model) = recorded(&config, options.registry.as_ref(), &store, cwd, named) {
-        chela_transport::feprintln!("{}", resuming(&model, claude_ai));
+    if let Some((model, held)) = recorded(&config, options.registry.as_ref(), &store, cwd, named) {
+        match held {
+            // Named, the start is refused as "in use" before any model call.
+            Some(session) => {
+                chela_transport::feprintln!("{IN_USE}");
+                (options.resume, options.continue_id) = (false, Some(session));
+                options.continue_session = false;
+            }
+            Option::None => chela_transport::feprintln!("{}", resuming(&model, claude_ai)),
+        }
         options.model = Some(model);
     }
     options
@@ -525,9 +623,14 @@ fn resume_report(
         (!next.starts_with('-')).then_some(next.as_str())
     };
     let named = value("--continue").filter(|_| !flags.iter().any(|f| f == "--resume"));
-    let model = recorded(config, registry, store, value("--cwd"), named);
-    let lines: Vec<_> = model.iter().map(|m| resuming(m, &claude_ai)).collect();
-    serde_json::json!({"schema": 1, "resume": model, "notice": lines})
+    let found = recorded(config, registry, store, value("--cwd"), named);
+    let (model, held) = found.map_or((Option::None, Option::None), |(m, h)| (Some(m), h));
+    let line = |model: &String| match held {
+        Some(_) => IN_USE.to_string(),
+        Option::None => resuming(model, &claude_ai),
+    };
+    let lines: Vec<_> = model.iter().map(line).collect();
+    serde_json::json!({"schema": 1, "resume": model, "held": held, "notice": lines})
 }
 
 /// `chela models --choices [--json]`.
@@ -537,14 +640,16 @@ pub fn run(json: bool, resume: &[String]) -> i32 {
         return 10;
     };
     let registry = registry();
-    if !resume.is_empty() {
+    // `--all`: the model picker wants every sign-in checked, whatever is configured.
+    let all = resume == ["--all"];
+    if !resume.is_empty() && !all {
         let store = SessionStore::default_path();
         let report = resume_report(&config, registry.as_ref(), &store, resume, claude_ai);
         return crate::write_status_json(&report);
     }
     let model = crate::resolve_model_name(registry.as_ref(), config.model());
     let open = config.model_source() == ModelSource::Default && model == config.model();
-    let report = report(&config, registry.as_ref(), &rows(open));
+    let report = report(&config, registry.as_ref(), &rows(open || all));
     if json {
         return crate::write_status_json(&report);
     }
@@ -755,7 +860,7 @@ mod tests {
         ] {
             std::fs::remove_file(&store).ok();
             drop(SessionStore::open_or_create(&store, record, cwd).unwrap());
-            let got = recorded(&config, Option::None, &store, Some(cwd), Option::None);
+            let got = recorded(&config, Option::None, &store, Some(cwd), Option::None).map(|f| f.0);
             assert_eq!(got.as_deref(), taken.then_some(record), "{record}");
             assert_eq!(
                 recorded(&set, Option::None, &store, Some(cwd), Option::None),
@@ -781,7 +886,7 @@ mod tests {
         ] {
             std::fs::remove_file(&store).ok();
             drop(SessionStore::open_or_create(&store, record, cwd).unwrap());
-            let got = recorded(&config, registry, &store, Some(cwd), Option::None);
+            let got = recorded(&config, registry, &store, Some(cwd), Option::None).map(|f| f.0);
             assert_eq!(got.as_deref(), want, "{record}");
         }
         std::fs::remove_file(&store).ok();
@@ -793,6 +898,11 @@ mod tests {
             report["notice"][0],
             "chela: resuming on agent/opus. Change it with /model."
         );
+        // Held by another process (here: the store still open): said, with its id.
+        let held = SessionStore::open_or_create(&store, "agent/opus", cwd).unwrap();
+        let report = resume_report(&config, Option::None, &store, &flags, || true);
+        assert_eq!(report["held"], held.session_id());
+        assert_eq!(report["notice"], serde_json::json!([IN_USE]));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -849,6 +959,23 @@ mod tests {
     }
 
     #[test]
+    fn a_model_id_is_checked_and_each_way_out_is_named() {
+        for id in PROVIDERS.iter().flat_map(|p| p.models).map(|m| m.0) {
+            assert!(is_model_id(id, Option::None), "{id}");
+        }
+        for id in ["", "a b", "--help", "agent/--x", "(custom)", "m;rm", "sol"] {
+            assert!(!is_model_id(id, Option::None), "{id:?}");
+        }
+        let of = |id: &str| PROVIDERS.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(fix(of("codex"), State::Expired), "chela login codex");
+        assert_eq!(fix(of("openai"), State::Ready), "/model gpt-<name>");
+        assert_eq!(
+            fix(of("openai"), State::NeedsKey),
+            "set OPENAI_API_KEY, then start again"
+        );
+    }
+
+    #[test]
     fn piped_start_unchanged() {
         let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
         let unread = || -> Option<Registry> { panic!("the registry is not read") };
@@ -873,9 +1000,25 @@ mod tests {
             expand(&["opus", "--sandbox", "read-only"]),
             args(&["--model", "agent/opus", "--sandbox", "read-only"])
         );
+        for option in [
+            &["--fallback", "gpt-5.5"][..],
+            &["--trusted-path", "/tmp"],
+            &["--auth", "api-key"],
+            &["--max-iterations", "3"],
+            &["-p", "x"],
+        ] {
+            let given: Vec<_> = [&["sol"][..], option].concat();
+            let got = expand(&given);
+            assert_eq!(
+                got[..2],
+                args(&["--model", "chatgpt-codex/gpt-6.2-sol"]),
+                "{option:?}"
+            );
+            assert_eq!(got[2..], args(option), "{option:?}");
+        }
         for kept in [
             &["sol", "now"][..],
-            &["sol", "-p", "x"],
+            &["sol", "--model=m"],
             &["sol", "--model", "m"],
             &["-p", "sol"],
             &["doctor"],
