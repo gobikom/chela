@@ -26,6 +26,7 @@ pub mod openai;
 pub mod paid_send;
 pub mod process_group;
 pub mod provider;
+mod request_settings;
 pub mod responses_api;
 pub mod secret;
 pub mod sse;
