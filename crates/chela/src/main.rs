@@ -114,6 +114,7 @@ USAGE:
     chela logout <claude|codex|grok> [--json]  # Clear chela's stored login for one provider
     chela models [--model <id>] [--fallback <id[,id]>] [--json]  # Configured models and registry aliases
     chela models --choices [--json]  # Which sign-ins and keys a start can use (asks `claude`)
+    chela models --set-default <id> [--json]  # Save the model new chats start with
     chela models --pictures <model> [<model>...] --json        # Check 1–600 models for image input (offline)
     chela auth status [--json] # Sign-in status incl. Claude Code (asks `claude`); no credential values
     chela usage --json         # Usage status across providers
@@ -656,6 +657,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
         }) => status_exit(run_models_status(json, model, fallbacks)),
         Ok(Cli::ModelsPictures(names)) => status_exit(run_models_pictures(&names)),
         Ok(Cli::ModelsChoices { json, resume }) => status_exit(start_choice::run(json, &resume)),
+        Ok(Cli::ModelsSetDefault { id, json }) => status_exit(start_choice::set_default(&id, json)),
         Ok(Cli::AuthStatus { json }) => status_exit(run_auth_status(json)),
         Ok(Cli::UsageAll) => status_exit(run_usage_status(true)),
         Ok(Cli::UsageGrok { json: true }) => status_exit(run_usage_status(false)),
@@ -1282,6 +1284,10 @@ enum Cli {
         fallbacks: Vec<String>,
     },
     ModelsPictures(Vec<String>),
+    ModelsSetDefault {
+        id: String,
+        json: bool,
+    },
     ModelsChoices {
         json: bool,
         /// chela#815: chela-tui's arguments when it resumes a session.
@@ -2851,6 +2857,20 @@ fn parse_models_status(args: &[String]) -> Result<Cli, String> {
             _ => return Err("supported: `models --choices [--json]`".into()),
         };
         return Ok(Cli::ModelsChoices { json, resume });
+    }
+    if let Some((_, rest)) = args
+        .split_first()
+        .filter(|(flag, _)| *flag == "--set-default")
+    {
+        let (id, json) = match rest {
+            [id] => (id, false),
+            [id, flag] if flag == "--json" => (id, true),
+            _ => return Err("supported: `models --set-default <id> [--json]`".into()),
+        };
+        return Ok(Cli::ModelsSetDefault {
+            id: id.clone(),
+            json,
+        });
     }
     if let Some((_, rest)) = args.split_first().filter(|(flag, _)| *flag == "--pictures") {
         const PICTURES_USAGE: &str =

@@ -51,17 +51,27 @@ impl Tui {
         args: &[&str],
         stdout: Option<&OwnedFd>,
     ) -> Self {
+        let body = format!(
+            "{CONFIGURED}\necho $$ > \"$D/pid\"\nwhile IFS= read -r line; do printf '%s\\n' \"$line\" >> \"$D/lines\"; done\n"
+        );
+        Self::spawn_fake(tag, program, args, stdout, &body)
+    }
+
+    /// `body` is the script of the fake chela; `$D` is the test's folder.
+    fn spawn_fake(
+        tag: &str,
+        program: &str,
+        args: &[&str],
+        stdout: Option<&OwnedFd>,
+        body: &str,
+    ) -> Self {
         let dir = std::env::temp_dir().join(format!("chela-tui-is-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for sub in ["work", "home", "tmp"] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
         let fake = dir.join("chela");
-        let script = format!(
-            "#!/bin/sh\n{CONFIGURED}\necho $$ > '{}/pid'\nwhile IFS= read -r line; do printf '%s\\n' \"$line\" >> '{}/lines'; done\n",
-            dir.display(),
-            dir.display()
-        );
+        let script = format!("#!/bin/sh\nD='{}'\n{body}", dir.display());
         exec_support::write_executable(&fake, script);
         let (master, slave) = pty();
         let child = {
@@ -308,6 +318,128 @@ fn early_paste_with_line_breaks_is_sent_once_not_line_by_line() {
     let lines = tui.lines();
     assert_eq!(lines.lines().count(), 1, "{lines:?}");
     assert!(lines.contains("one") && lines.contains("two"), "{lines:?}");
+}
+
+/// chela#815: a fake chela with two subscriptions to choose from and one paid key. Its chat
+/// writes the session id it is asked for and logs each start and line; `$D/die` makes the
+/// next line end it for want of a sign-in.
+const CHOOSER: &str = r#"
+if [ "$1 $2" = "models --set-default" ]; then
+  echo "$3" >> "$D/defaults"
+  echo '{"schema":1,"saved":true,"line":"chela: saved as the default."}'; exit 0
+fi
+if [ "$1" = models ]; then
+  kind=$(cat "$D/kind" 2>/dev/null || echo ask)
+  printf '{"schema":1,"decision":{"kind":"%s"},"notice":["Choose one."],"providers":[' "$kind"
+  printf '{"name":"OpenCode","state":"ready","paid":true,"fix":"","models":[{"id":"opencode/deep","short":"deepseek"}]},'
+  printf '{"name":"Codex","state":"ready","paid":false,"fix":"","models":[{"id":"chatgpt-codex/sol","short":"sol"}]},'
+  printf '{"name":"Claude Code","state":"ready","paid":false,"fix":"","models":[{"id":"agent/opus","short":"opus"}]}]}\n'
+  exit 0
+fi
+echo "$*" >> "$D/starts"
+[ -e "$CHELA_SESSION_ID_FILE" ] || echo sess-1 > "$CHELA_SESSION_ID_FILE"
+echo '{"type":"process_start","model":"chatgpt-codex/sol","input_events":false}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$D/lines"
+  if [ -e "$D/die" ]; then
+    echo '{"type":"error","code":"provider_auth","message":"not signed in"}'
+    echo '{"type":"process_end","exit_code":3}'; exit 3
+  fi
+  echo '{"type":"turn_end","stop_reason":"end_turn","cost_usd":0}'
+done
+"#;
+
+impl Tui {
+    fn chooser(tag: &str) -> Self {
+        let program = env!("CARGO_BIN_EXE_chela-tui");
+        Self::spawn_fake(tag, program, &["--no-answer-approvals"], None, CHOOSER)
+    }
+
+    fn file(&self, name: &str) -> String {
+        std::fs::read_to_string(self.dir.join(name)).unwrap_or_default()
+    }
+
+    /// A key on a list that opened by itself, after the pause it asks for.
+    fn pause(&self) {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+#[test]
+fn a_start_with_a_choice_to_make_opens_the_list_and_tab_sets_the_default() {
+    let mut tui = Tui::chooser("ask");
+    until("the list", || tui.wrote("Claude Code"));
+    assert_eq!(tui.file("starts"), "", "no chat before a choice");
+    tui.pause();
+    tui.send(b"\t");
+    until("the default saved", || !tui.file("defaults").is_empty());
+    assert_eq!(
+        tui.file("defaults"),
+        "chatgpt-codex/sol\n",
+        "not the paid row"
+    );
+    until("the result", || tui.wrote("saved as the default"));
+    tui.send(b"\r");
+    until("the chat", || !tui.file("starts").is_empty());
+    let starts = tui.file("starts");
+    assert!(starts.ends_with("--model chatgpt-codex/sol\n"), "{starts}");
+    tui.send(b"\x03");
+    tui.exit();
+}
+
+#[test]
+fn model_moves_to_agent_by_restarting_on_the_same_session() {
+    let mut tui = Tui::chooser("restart");
+    std::fs::write(tui.dir.join("kind"), "configured").unwrap();
+    until("the first frame", || tui.wrote("ctrl+c quit"));
+    tui.send(b"hello\r");
+    until("the first turn", || tui.file("lines") == "hello\n");
+    std::thread::sleep(Duration::from_millis(300));
+    tui.send(b"/model\r");
+    until("the list", || tui.wrote("Claude Code"));
+    tui.send(b"opus\r");
+    until("the second start", || {
+        tui.file("starts").lines().count() == 2
+    });
+    let starts = tui.file("starts");
+    let second = starts.lines().nth(1).unwrap();
+    assert!(
+        second.ends_with("--model agent/opus --continue sess-1"),
+        "{starts}"
+    );
+    tui.send(b"\x03");
+    tui.exit();
+}
+
+#[test]
+fn a_sign_in_failure_puts_the_message_back_and_opens_the_list() {
+    let mut tui = Tui::chooser("auth");
+    std::fs::write(tui.dir.join("kind"), "configured").unwrap();
+    until("the first frame", || tui.wrote("ctrl+c quit"));
+    std::fs::write(tui.dir.join("die"), "").unwrap();
+    tui.send(b"do-the-thing\r");
+    until("the list", || tui.wrote("Claude Code"));
+    tui.pause();
+    std::fs::remove_file(tui.dir.join("die")).unwrap();
+    tui.send(b"\r");
+    until("the next chat", || tui.file("starts").lines().count() == 2);
+    // The message is still in the box: enter sends it to the new chat.
+    tui.pause();
+    tui.send(b"\r");
+    until("sent again", || {
+        tui.file("lines") == "do-the-thing\ndo-the-thing\n"
+    });
+    tui.send(b"\x03");
+    tui.exit();
+}
+
+#[test]
+fn early_lines_with_enters_between_them_stay_one_unsent_draft() {
+    let tui = Tui::spawn("early-lines", &["--no-answer-approvals"]);
+    tui.send(b"one\rtwo\rthree");
+    until("the draft", || tui.wrote("three"));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(tui.lines(), "", "nothing was sent");
 }
 
 fn state(pid: i32) -> String {

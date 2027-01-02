@@ -9,16 +9,34 @@ The draft box starts at one text row and grows to six, with fewer rows on short 
 When no model is set (no `--model`, no `CHELA_MODEL`, no `model` in `config.json`, and the run resumes nothing), a start of the terminal UI looks for your sign-ins first (the plain prompt that `chela` opens without `chela-tui` does not):
 
 - **One subscription sign-in** (Codex, Claude Code or Grok): chela starts on it and says so in one line. Change it with `/model`. If another provider's check did not finish (a slow `claude`, say), the same line names it; so does the paid-key line below.
-- **Several, or none:** chela starts nothing and lists the exact commands to use.
-- **A paid API key** is never picked for you. If your only keys are paid and one serves the built-in model, chela starts on the built-in model as before and says that it uses a paid key; otherwise it lists your choices.
+- **Several, or none:** chela starts nothing and opens the model list ([Choosing a model](#choosing-a-model)). On a terminal too small to draw it, it prints the exact commands to use and exits with status 2.
+- **A paid API key** is never picked for you. If your only keys are paid and one serves the built-in model, chela starts on the built-in model as before and says that it uses a paid key; otherwise you choose, as above.
 
 A Codex or Grok sign-in whose access token has lapsed still counts when it holds a refresh token, since a start renews it; without one (an empty or missing field) it is listed as expired. A Codex CLI login counts without being imported, and the look changes no file. A Claude Code login counts as a subscription only when `claude auth status` reports a claude.ai login with Anthropic itself. Any other way of signing in (a token, a gateway, an API key) is listed as signed in and is never started for you. Claude Code's own settings, such as a custom base URL or headers, still apply to `agent/...` models. If the look itself fails, chela starts as before, on your set model or else the built-in one, and says that it may use a paid API key.
 
 Short names pick a model as the only first word: `chela sol` (Codex), `chela grok`, `chela sonnet`, `chela opus`, `chela haiku`, `chela deepseek` (which goes through OpenCode with a paid API key). `chela-tui` answers a short name that is neither first nor the value of an option with a usage error. An alias of the same name in your model registry wins, and the list then shows `chela --model <id>` for the model it no longer names. `chela-tui sol` does the same.
 
-**Resuming** (`--continue`, `--continue <id>`, `--resume`): when no model is set, the session opens on the model it was created with and says so (`resuming on chatgpt-codex/gpt-6.2-sol`), so a session that started on a sign-in resumes on it. The record does not say how the session was paid for, so the line adds `This may use a paid API key.` for every model but `chatgpt-codex/...`, `grok-sub/...` and `agent/...`, and `may be billed` for an `agent/...` model unless `claude` reports a claude.ai sign-in. A later `/model` switch is not recorded. If the record cannot be used (no session, one another chela still holds, a model name that does not look like one), or with `--model-registry`, `--auth` or `--session-dir`, the resume starts as it did before. A held session includes the two minutes after a chela was killed.
+**Resuming** (`--continue`, `--continue <id>`, `--resume`): when no model is set, the session opens on the model it was created with and says so (`resuming on chatgpt-codex/gpt-6.2-sol`), so a session that started on a sign-in resumes on it. The record does not say how the session was paid for, so the line adds `This may use a paid API key.` for every model but `chatgpt-codex/...`, `grok-sub/...` and `agent/...`, and `may be billed` for an `agent/...` model unless `claude` reports a claude.ai sign-in. A later `/model` switch is not recorded. If the record cannot be used (no session, one another chela still holds, a model name that does not look like one), or with `--model-registry`, `--auth` or `--session-dir`, the resume starts as it did before. A held session includes the two minutes after a chela was killed; where the session would have resumed on its recorded model, chela says that the session is in use.
 
-All of this happens only when stdin and stdout are a terminal: a piped or scripted run behaves as before. `chela models --choices` (`--json` for machines) prints what a start would do and why.
+All of this happens only when stdin and stdout are a terminal: a piped or scripted run behaves as before. `chela models --choices` (`--json` for machines) prints what a start would do and why. Typed by hand it checks the Claude Code sign-in too, whatever model is set.
+
+Text typed or pasted in several lines while the sign-ins are being checked stays one unsent draft.
+
+## Choosing a model
+
+The model list opens in place of the input box:
+
+- when you send `/model` with nothing after it (`/model <name>` and `/model --list` work as before);
+- at a start with no model chosen, as described under [Start](#start);
+- when chela ends because a sign-in or key was refused. The messages that got no reply, and your draft, are put back in the input box, unsent.
+
+Type to filter, Up and Down to move, Enter to use the row in this chat, Tab to make it the default for new chats, Esc to close. The list marks the model in use and the default, and says `paid API key` on every row that may cost money. A list that opened by itself never selects a paid row for you.
+
+Each sign-in is shown as ready, sign-in expired, needs a key, signed out or not checked. Claude Code shows `checking` until `claude` answers. Enter or Tab on a row that is not ready starts and saves nothing: it shows the command that fixes it.
+
+Enter switches the chat in place where chela can. Moving to an `agent/...` model, or to one that needs it, restarts chela on the same saved session. During a reply nothing is switched; choose again when it ends.
+
+Tab writes only `model` in `config.json` and keeps every other setting. It refuses, and leaves the file as it was, when the file is a link, is not a plain file or does not hold valid settings. `CHELA_MODEL`, when set, still wins over the saved default. `chela models --set-default <id>` does the same from a shell.
 
 ## Keys in the input box
 
