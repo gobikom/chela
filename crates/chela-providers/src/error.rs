@@ -143,6 +143,12 @@ pub enum ApiError {
         header: &'static str,
         reason: String,
     },
+    /// chela#24: a request setting env var holds a value that is not allowed. Nothing
+    /// was sent; the value is not stored.
+    InvalidRequestSetting {
+        var: &'static str,
+        allowed: &'static str,
+    },
     BackoffOverflow {
         attempt: u32,
         base_delay: Duration,
@@ -299,6 +305,7 @@ impl ApiError {
             | Self::Io(_)
             | Self::Json(_)
             | Self::InvalidRequestHeader { .. }
+            | Self::InvalidRequestSetting { .. }
             | Self::BackoffOverflow { .. } => false,
         }
     }
@@ -779,6 +786,9 @@ impl Display for ApiError {
             Self::InvalidSseFrame(message) => write!(f, "invalid sse frame: {message}"),
             Self::InvalidRequestHeader { header, reason } => {
                 write!(f, "invalid request header {header}: {reason}")
+            }
+            Self::InvalidRequestSetting { var, allowed } => {
+                write!(f, "{var} rejected: use {allowed}")
             }
             Self::BackoffOverflow {
                 attempt,

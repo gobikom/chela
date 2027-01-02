@@ -7067,7 +7067,9 @@ mod unfinished_warning_tests {
         assert!(tools[0].get("function").is_none());
         assert!(tools.iter().all(|tool| tool["strict"] == false));
         for body in &bodies {
-            assert_eq!(body.as_object().unwrap().len(), 7);
+            assert_eq!(body.as_object().unwrap().len(), 9);
+            assert_eq!(body["reasoning"], json!({"effort": "low"}));
+            assert_eq!(body["text"], json!({"verbosity": "low"}));
         }
         let items = bodies[1]["input"].as_array().unwrap();
         assert!(!items.iter().any(|i| i["type"] == "reasoning"));
