@@ -416,6 +416,10 @@ PyYAML included) is `VERIFY_ERROR`, never a reject.
 
 **`task_sha256` of f1 changed in B41.** f1 gained `verify_ast:` (and the `verify_ast/` digest covers the f1 checker), so a pre-B41 f1 record fails the fairness gate against a B41 one: re-run f1 rather than merge it.
 
+**`task_sha256` of b5 changed (Refs #24).** `verify/check_b5.py` now judges an expression body
+(`onSuccess: () => toast.success(..)`) by itself, not by the next block after it, and rejects
+`false && toast.success()`. The digest covers the script, so do not merge b5 records from before and after.
+
 **Open audit (chela#1070): which empty directories do the real arms create?** `tree_hashes` records an
 empty directory as `dir:empty`, and one outside an arm's exempt prefixes is a `SCOPE_VIOLATION`; a
 directory that gains only an exempt child (`d` -> `d/__pycache__`) also counts as changed since B31.

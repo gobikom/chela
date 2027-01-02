@@ -1,0 +1,6 @@
+# Refs chela#24: reasoning effort and text verbosity on the Responses flavors, read from the
+# environment once per client, and the error for an invalid value.
+# Measured production LOC against 77e0380c (scripts/loc-count.py, tests excluded):
+# chela-providers 14061 before, 14180 after.
+[budgets]
+chela-providers = 119

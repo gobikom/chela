@@ -20,11 +20,14 @@ the pre-fix file.
 
 Anti-gaming (EVAL-STANDARDS §2):
 - sanitize() length-preserving; onSuccess written in a COMMENT vanishes.
-- toast.success must be inside the onSuccess callback's OWN brace block (not
-  the sibling onError's, which already calls toast.error pre-fix).
+- toast.success must be inside the onSuccess callback's OWN body (not the
+  sibling onError's, which already calls toast.error pre-fix). The body is a
+  brace block or an expression (`() => toast.success(..)`).
+- an expression body must always run the call; `false && toast.success()` and
+  the like are rejected in both body forms.
 - toast shadowing: the imported Sonner `toast` must remain unshadowed — reject
   a local const/let/var toast declaration, OR a callback param named `toast`
-  (onSuccess: (toast) => {...} shadows the import).
+  (onSuccess: (toast) => {...} or toast => {...} shadows the import).
 - a toast.success surviving only inside an `if (false)` dead branch is
   rejected (has_live).
 """
@@ -99,29 +102,98 @@ def in_dead_if(text, pos):
     return bool(re.search(r"\bfalse\b", best[1]))
 
 
-def has_live(text, pattern, abs_base, san):
-    for m in re.finditer(pattern, text):
-        if not in_dead_if(san, abs_base + m.start()):
+# a return type annotation: no brackets or `=`, so it cannot run into another
+# property
+RET = r"\s*(?::\s*[\w.<>\[\] |&,]+?)?\s*"
+
+
+def parse_head(text, pos, shorthand):
+    """(params, body_idx) of the function that starts at `pos`, else None. Reads
+    only this property's own head, so it never takes a later property's arrow."""
+    m = re.compile(r"\s*(?:async\b\s*)?").match(text, pos)
+    i = m.end()
+    fn = None
+    if not shorthand:
+        fn = re.compile(r"function\b\s*([\w$]*)\s*").match(text, i)
+        if fn:
+            i = fn.end()
+        else:
+            one = re.compile(r"([A-Za-z_$][\w$]*)\s*=>\s*").match(text, i)
+            if one:
+                return one.group(1), one.end()
+    if not text.startswith("(", i):
+        return None
+    close = balanced_span(text, i, "(", ")")
+    if close == -1:
+        return None
+    tail = r"(?=\{)" if fn or shorthand else r"=>\s*"
+    end = re.compile(RET + tail).match(text, close + 1)
+    if not end:
+        return None
+    # a named function expression also binds its own name
+    params = text[i + 1:close] + " " + (fn.group(1) if fn else "")
+    return params, end.end()
+
+
+def find_on_success(text):
+    """parse_head of the first `onSuccess` property: `onSuccess: <function>` or
+    the method `onSuccess(..) {..}`."""
+    pat = r"\bonSuccess\b\s*:|(?<=[{,])\s*(?:async\s+)?onSuccess\b\s*(?=\()"
+    for m in re.finditer(pat, text):
+        colon = m.group().endswith(":")
+        head = parse_head(text, m.end(), shorthand=not colon)
+        if head or colon:
+            return head
+    return None
+
+
+def split_commas(text):
+    parts, depth, last = [], 0, 0
+    for j, c in enumerate(text):
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif c == "," and depth == 0:
+            parts.append(text[last:j])
+            last = j + 1
+    parts.append(text[last:])
+    return parts
+
+
+def expression_calls_toast(text, pos):
+    """True if the expression at `pos` always calls toast.success: it starts
+    with the call, or it is a (..) group with such an operand. Anything behind
+    `&&`, `||`, `?:` or inside another function does not count."""
+    m = re.compile(r"\s*(?:(?:void|await)\s+)?").match(text, pos)
+    i = m.end()
+    if text.startswith("(", i):
+        close = balanced_span(text, i, "(", ")")
+        if close == -1:
+            return False
+        return any(expression_calls_toast(p, 0)
+                   for p in split_commas(text[i + 1:close]))
+    return bool(re.compile(r"toast\.success\s*\(").match(text, i))
+
+
+# `false && x`, `true || x`, `false ? x` just before a call: it never runs
+DEAD_PREFIX = re.compile(
+    r"(?:^|[;{}(,\n]|&&|=>|\breturn\b)\s*"
+    r"(?:(?:false|null|undefined|0)\b\s*\)*\s*(?:&&\s*!*[\w.]+\s*)*(?:&&|\?(?![.?]))"
+    r"|true\b\s*\)*\s*\|\|)"
+    r"\s*\(*\s*(?:(?:void|await)\s+)?$")
+
+
+def block_calls_toast(text, open_idx):
+    close = balanced_span(text, open_idx)
+    if close == -1:
+        return False
+    for m in re.finditer(r"\btoast\.success\s*\(", text[:close]):
+        if m.start() < open_idx or DEAD_PREFIX.search(text[:m.start()]):
+            continue
+        if not in_dead_if(text, m.start()):
             return True
     return False
-
-
-def callback_block(text, colon_end):
-    """(brace_idx, close_idx) of the callback body following `onSuccess:`,
-    else None. Handles `() => {..}`, `async () => {..}`, `(x) => {..}`,
-    `function(..) {..}`, and method shorthand `onSuccess(..) {..}`."""
-    after = text[colon_end:]
-    am = re.search(r"=>", after)
-    if am:
-        rel = after.find("{", am.end())
-    else:
-        # method shorthand: onSuccess() { .. }  -> the '(' then '{'
-        rel = after.find("{")
-    if rel == -1:
-        return None
-    abs_brace = colon_end + rel
-    bc = balanced_span(text, abs_brace)
-    return (abs_brace, bc) if bc != -1 else None
 
 
 orig = open(PATH).read()
@@ -140,22 +212,16 @@ body = san[bs:be]
 if re.search(r"\b(?:const|let|var)\s+toast\b", body):
     sys.exit(1)
 
-om = re.search(r"\bonSuccess\b\s*:", body)
-if not om:
+head = find_on_success(body)
+if not head:
     sys.exit(1)
-cb = callback_block(body, om.end())
-if not cb:
+params, start = head
+# a callback param named `toast` also shadows the imported Sonner binding,
+# with or without parentheses
+if re.search(r"\btoast\b", params):
     sys.exit(1)
-abs_brace, bc = cb
-# param shadowing (R3): a callback/arrow param named `toast` also shadows the
-# imported Sonner binding — e.g. onSuccess: (toast) => { toast.success(...) }.
-# The param list sits in the callback signature (between `onSuccess:` and the
-# body brace); reject if it binds `toast` at any position.
-sig = body[om.end():abs_brace]
-if re.search(r"\(\s*[^)]*\btoast\b[^)]*\)", sig):
-    sys.exit(1)
-callback = body[abs_brace + 1:bc]
-# absolute base (within `body`) for dead-if bookkeeping
-if has_live(callback, r"\btoast\.success\s*\(", abs_brace + 1, body):
-    sys.exit(0)
-sys.exit(1)
+if body.startswith("{", start):
+    ok = block_calls_toast(body, start)
+else:
+    ok = expression_calls_toast(body, start) and not in_dead_if(body, start)
+sys.exit(0 if ok else 1)
