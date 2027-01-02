@@ -4,6 +4,20 @@
 
 The draft box starts at one text row and grows to six, with fewer rows on short terminals. The status strip, draft box, and footer sit at the bottom of the inline viewport. Long lines wrap on screen without changing what Enter sends; `ctrl+j` inserts a real newline. In the draft, Tab inserts a tab unless a menu or panel takes the key. Tabs advance to the next four-column stop on screen, or fill the row if it is narrower than a stop; a tab that does not fit in the rest of a row moves to the next one. Prompts are trimmed at both ends, including spaces, newlines and tabs; tabs inside a prompt stay. If the draft is taller than the box, it scrolls to keep the cursor visible and shows the cursor row and total rows on the bottom border when there is room. With the slash list open, the box stays at one text row.
 
+## Start
+
+When no model is set (no `--model`, no `CHELA_MODEL`, no `model` in `config.json`, and the run resumes nothing), a start of the terminal UI looks for your sign-ins first (the plain prompt that `chela` opens without `chela-tui` does not):
+
+- **One subscription sign-in** (Codex, Claude Code or Grok): chela starts on it and says so in one line. Change it with `/model`.
+- **Several, or none:** chela starts nothing and lists the exact commands to use.
+- **A paid API key** is never picked for you. If your only keys are paid and one serves the built-in model, chela starts on the built-in model as before and says that it uses a paid key; otherwise it lists your choices.
+
+An expired sign-in does not count. A Codex CLI login counts without being imported, and the look changes no file. A Claude Code login counts as a subscription only when `claude auth status` names it as one; any other way of signing in is treated as a paid key. If the look itself fails, chela starts as before and says that no model was chosen.
+
+Short names pick a model as the only first word: `chela sol` (Codex), `chela grok`, `chela sonnet`, `chela opus`, `chela haiku`, `chela deepseek`. An alias of the same name in your model registry wins. `chela-tui sol` does the same.
+
+All of this happens only when stdin and stdout are a terminal: a piped or scripted run behaves as before. `chela models --choices` (`--json` for machines) prints what a start would do and why.
+
 ## Keys in the input box
 
 The transcript is written above the live viewport. After a size change, if the kept transcript (up to 500 saved rows) has at least as many rows as the screen, every visible row belongs to the TUI: it clears the visible screen and writes the tail again with the box at the bottom, without asking the terminal for the cursor. Otherwise, when shell text may still be on screen, it redraws the box in place when no smaller size was sampled, no row is unconfirmed, and the cursor is in the column it was left in. In every other case it clears from the cursor row down (or nothing if the cursor may be elsewhere or the terminal does not answer), scrolls the rows above that point into the scrollback, and writes the kept transcript again from the top with the box behind it. Old pieces of the box can so end up in the scrollback, but those of this run do not stay visible. Scrollback is never erased, so it can still contain copies of rows after a resize. If the TUI cannot write pending transcript rows before quitting, it prints them to stderr. Quitting with an unsent draft leaves it on screen when the terminal can still be drawn to. On SIGTSTP it puts the terminal back as at exit, stops the chela processes it started (not the commands that those run) and itself; on SIGCONT it sets raw mode and the other modes again and draws the box again in place, with an open approval question disarmed until it is drawn. After `bg` it stops again until `fg` brings it back; a TERM, HUP or INT sent while it is stopped ends it once it is continued, without drawing. When chela skips a repeated prompt within five minutes, one notice row says that the prompt was not sent, and to change it; skipped agent mail adds no row, except in a replay or with a chela that reports no input events, where nothing tells whose text it was.

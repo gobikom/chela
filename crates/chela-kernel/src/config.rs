@@ -52,6 +52,15 @@ const DEFAULT_MAX_ITERATIONS: usize = 10_000;
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 32_000;
 const DEFAULT_MAX_VERIFY_ATTEMPTS: u32 = 5;
 
+/// chela#815: who set the model. A start with no model chosen may pick one from a sign-in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModelSource {
+    #[default]
+    Default,
+    File,
+    Env,
+}
+
 pub enum ConfigError {
     Io(std::io::Error),
     Parse { path: PathBuf, message: String },
@@ -474,6 +483,7 @@ pub struct ChelaConfig {
     git_author: Option<GitAuthor>,
     home: PathBuf,
     model: String,
+    model_source: ModelSource,
     loop_config: LoopConfig,
     oauth: Option<OAuthConfig>,
     mcp_servers: HashMap<String, McpServerEntry>,
@@ -1100,6 +1110,7 @@ impl ChelaConfig {
             sandbox_tmux: SandboxTmux::default(),
             git_author: None,
             model: DEFAULT_MODEL.to_string(),
+            model_source: ModelSource::Default,
             loop_config: LoopConfig::default(),
             oauth: None,
             mcp_servers: HashMap::new(),
@@ -1216,6 +1227,7 @@ impl ChelaConfig {
                     message: "expected a string".to_string(),
                 })?
                 .to_string();
+            self.model_source = ModelSource::File;
         }
         if let Some(max_iterations) = object.get("max_iterations") {
             self.loop_config.max_iterations = positive_usize(
@@ -1485,6 +1497,7 @@ impl ChelaConfig {
     fn apply_env(&mut self) -> Result<(), ConfigError> {
         if let Some(model) = non_empty_env(MODEL_ENV) {
             self.model = model;
+            self.model_source = ModelSource::Env;
         }
         // Both integer env vars go through the SAME validators as the file path
         // (`positive_usize` / `positive_u32`). The two paths used to validate
@@ -1632,6 +1645,11 @@ impl ChelaConfig {
     #[must_use]
     pub fn home(&self) -> &PathBuf {
         &self.home
+    }
+
+    #[must_use]
+    pub fn model_source(&self) -> ModelSource {
+        self.model_source
     }
 
     #[must_use]
@@ -3268,6 +3286,22 @@ mod tests {
             }
         }
         outcome
+    }
+
+    #[test]
+    fn model_source_says_who_set_the_model() {
+        let mut config = ChelaConfig::defaults_in("/nonexistent");
+        assert_eq!(config.model_source(), crate::ModelSource::Default);
+        let path = std::path::Path::new("config.json");
+        config.apply_file(&serde_json::json!({}), path).unwrap();
+        assert_eq!(config.model_source(), crate::ModelSource::Default);
+        let file = serde_json::json!({"model": DEFAULT_MODEL});
+        config.apply_file(&file, path).unwrap();
+        assert_eq!(config.model_source(), crate::ModelSource::File);
+        with_env(&[(MODEL_ENV, Some(DEFAULT_MODEL))], || {
+            config.apply_env().expect("env should apply");
+        });
+        assert_eq!(config.model_source(), crate::ModelSource::Env);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! chela#574: whether Claude Code is signed in, asked of `claude auth status --json`.
 //!
-//! Only its `loggedIn` boolean is read; the rest (account, e-mail, plan, tokens) is never
+//! Only `loggedIn` and `authMethod` are read; the rest (account, e-mail, plan, tokens) is never
 //! deserialised, logged or forwarded, and a failure is a fixed reason code, never its output.
 
 use std::ffi::OsStr;
@@ -39,19 +39,29 @@ impl ClaudeLogin {
 struct Status {
     #[serde(rename = "loggedIn")]
     logged_in: bool,
+    /// chela#815: how it signed in. An API key or key helper also reads as signed in.
+    #[serde(rename = "authMethod", default)]
+    auth_method: Option<String>,
 }
 
 /// [`claude_login_with`] for the binary the `agent/` provider would spawn (`CLAUDE_BIN`, else
 /// `claude` on `PATH`) and the default timeout.
 #[must_use]
 pub fn claude_login() -> ClaudeLogin {
+    claude_subscription(STATUS_TIMEOUT).0
+}
+
+/// chela#815: [`claude_login`] under the caller's deadline, and whether that sign-in is a
+/// subscription. Anything the CLI does not name as one counts as paid.
+#[must_use]
+pub fn claude_subscription(timeout: Duration) -> (ClaudeLogin, bool) {
     let bin = std::env::var_os("CLAUDE_BIN").unwrap_or_else(|| "claude".into());
     match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
-        Ok(runtime) => runtime.block_on(claude_login_with(&bin, STATUS_TIMEOUT)),
-        Err(_) => ClaudeLogin::Unknown("claude_error"),
+        Ok(runtime) => runtime.block_on(claude_status(&bin, timeout)),
+        Err(_) => (ClaudeLogin::Unknown("claude_error"), false),
     }
 }
 
@@ -59,6 +69,10 @@ pub fn claude_login() -> ClaudeLogin {
 /// `agent/` spawn gives it (credential and `CLAUDE_*` variables removed), no stdin and no
 /// stderr, and is killed when the timeout ends the wait.
 pub async fn claude_login_with(bin: &OsStr, timeout: Duration) -> ClaudeLogin {
+    claude_status(bin, timeout).await.0
+}
+
+async fn claude_status(bin: &OsStr, timeout: Duration) -> (ClaudeLogin, bool) {
     let mut cmd = tokio::process::Command::new(bin);
     cmd.args(crate::agent_sdk::USER_SETTINGS_ONLY);
     cmd.args(["auth", "status", "--json"]);
@@ -72,12 +86,12 @@ pub async fn claude_login_with(bin: &OsStr, timeout: Duration) -> ClaudeLogin {
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return ClaudeLogin::Unknown("claude_missing")
+            return (ClaudeLogin::Unknown("claude_missing"), false)
         }
-        Err(_) => return ClaudeLogin::Unknown("claude_error"),
+        Err(_) => return (ClaudeLogin::Unknown("claude_error"), false),
     };
     let Some(stdout) = child.stdout.take() else {
-        return ClaudeLogin::Unknown("claude_error");
+        return (ClaudeLogin::Unknown("claude_error"), false);
     };
     // One deadline for the read and the exit. The bytes read so far survive it, so a valid
     // answer is still used when a descendant holds the pipe open after `claude` exited.
@@ -90,7 +104,7 @@ pub async fn claude_login_with(bin: &OsStr, timeout: Duration) -> ClaudeLogin {
     .await;
     let exit = match read {
         Ok(Ok(_)) => tokio::time::timeout_at(deadline, child.wait()).await.ok(),
-        Ok(Err(_)) => return ClaudeLogin::Unknown("claude_error"),
+        Ok(Err(_)) => return (ClaudeLogin::Unknown("claude_error"), false),
         Err(_) => child.try_wait().transpose(),
     };
     let Some(exit) = exit else {
@@ -98,8 +112,10 @@ pub async fn claude_login_with(bin: &OsStr, timeout: Duration) -> ClaudeLogin {
         let parsed = serde_json::from_slice::<Status>(&out);
         let _ = child.kill().await;
         return match parsed {
-            Ok(Status { logged_in: false }) => ClaudeLogin::SignedOut,
-            _ => ClaudeLogin::Unknown("claude_timeout"),
+            Ok(Status {
+                logged_in: false, ..
+            }) => (ClaudeLogin::SignedOut, false),
+            _ => (ClaudeLogin::Unknown("claude_timeout"), false),
         };
     };
     // A clean `loggedIn: false` counts whatever the exit status, a deliberate choice over the
@@ -109,10 +125,24 @@ pub async fn claude_login_with(bin: &OsStr, timeout: Duration) -> ClaudeLogin {
         serde_json::from_slice::<Status>(&out),
         exit.map(|e| e.success()),
     ) {
-        (Ok(Status { logged_in: true }), Ok(true)) => ClaudeLogin::SignedIn,
-        (Ok(Status { logged_in: false }), _) => ClaudeLogin::SignedOut,
-        (Err(_), Ok(true)) => ClaudeLogin::Unknown("claude_unparsable"),
-        _ => ClaudeLogin::Unknown("claude_error"),
+        (
+            Ok(Status {
+                logged_in: true,
+                auth_method,
+            }),
+            Ok(true),
+        ) => (
+            ClaudeLogin::SignedIn,
+            matches!(auth_method.as_deref(), Some("claude.ai" | "oauth_token")),
+        ),
+        (
+            Ok(Status {
+                logged_in: false, ..
+            }),
+            _,
+        ) => (ClaudeLogin::SignedOut, false),
+        (Err(_), Ok(true)) => (ClaudeLogin::Unknown("claude_unparsable"), false),
+        _ => (ClaudeLogin::Unknown("claude_error"), false),
     }
 }
 

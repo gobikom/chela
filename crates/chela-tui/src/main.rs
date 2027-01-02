@@ -18,6 +18,7 @@ mod scale_budget;
 mod scrub;
 mod signals;
 mod slash;
+mod start;
 mod thai;
 mod thai_words;
 mod tool_rows;
@@ -850,22 +851,29 @@ fn start_app(mode: &Mode, work: ledger::Reads) -> App {
     app
 }
 
-fn approval_sandbox_supported(bin: &str, timeout: Duration) -> bool {
+/// A short chela call: its exit code and at most `limit` bytes of stdout, or `None` when it
+/// did not finish in time.
+fn bounded_output(
+    bin: &str,
+    args: &[&str],
+    timeout: Duration,
+    limit: u64,
+) -> Option<(Option<i32>, Vec<u8>)> {
     use std::io::Read;
 
     let mut counted = signals::PanelChild::new();
     let Ok(mut child) = Command::new(bin)
-        .args(["doctor", "--json"])
+        .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
     else {
-        return false;
+        return None;
     };
     counted.track(child.id());
     let end = Instant::now() + timeout;
-    let mut pipe = child.stdout.take().unwrap().take(8192);
+    let mut pipe = child.stdout.take().unwrap().take(limit);
     let (tx, rx) = mpsc::channel();
     let _ = std::thread::Builder::new().spawn(move || {
         let mut out = Vec::new();
@@ -879,20 +887,22 @@ fn approval_sandbox_supported(bin: &str, timeout: Duration) -> bool {
             Ok(Some(status)) => break status.code(),
             _ => {
                 let _ = (child.kill(), child.wait());
-                return false;
+                return None;
             }
         }
     };
     drop(counted); // reaped: a signal must not reach a later process with its number
-                   // Doctor exits 1 when sign-in is missing, even when its JSON is valid.
-    matches!(status, Some(0 | 1))
-        && rx
-            .recv_timeout(end.saturating_duration_since(Instant::now()))
-            .is_ok_and(|out| {
-                out.ok()
-                    .and_then(|out| serde_json::from_slice::<serde_json::Value>(&out).ok())
-                    .is_some_and(|v| v["approval_chat_default_sandbox"] == true)
-            })
+    let out = rx.recv_timeout(end.saturating_duration_since(Instant::now()));
+    Some((status, out.ok()?.ok()?))
+}
+
+fn approval_sandbox_supported(bin: &str, timeout: Duration) -> bool {
+    // Doctor exits 1 when sign-in is missing, even when its JSON is valid.
+    bounded_output(bin, &["doctor", "--json"], timeout, 8192).is_some_and(|(status, out)| {
+        matches!(status, Some(0 | 1))
+            && serde_json::from_slice::<serde_json::Value>(&out)
+                .is_ok_and(|v| v["approval_chat_default_sandbox"] == true)
+    })
 }
 
 fn refusal_reason(reason: &str) -> bool {
@@ -1141,6 +1151,21 @@ fn run(mode: Mode, answers: Option<bool>, grouped: bool) -> std::io::Result<()> 
     if let Some(signal) = signals::pending() {
         signals::die(signal); // a signal before raw mode needs neither a child nor a restore
     }
+    // chela#815: before raw mode, so a list of ways to start is plain terminal output.
+    let mut mode = mode;
+    let told = match &mut mode {
+        Mode::Live(extra) => start::choose(&bin, extra),
+        Mode::Replay(..) => start::Told::Nothing,
+    };
+    if let start::Told::Stop(lines) = &told {
+        for line in lines {
+            eprintln!("{}", stderr_safe(line));
+        }
+        std::process::exit(2);
+    }
+    if let Some(signal) = signals::pending() {
+        signals::die(signal);
+    }
     let first = setup(&mode, approval_start(&mode, answers), wire::Wire::open);
     if let Some(signal) = signals::pending() {
         signals::die(signal);
@@ -1168,6 +1193,9 @@ fn run(mode: Mode, answers: Option<bool>, grouped: bool) -> std::io::Result<()> 
     let mut child = first.spawn(&bin, tx)?;
     let mut app = first.app(work);
     app.live.grouped_tools = grouped;
+    if let start::Told::Row(line) = told {
+        app.push_row(events::closing_row(stderr_safe(&line)));
+    }
     let mut early = Some(early);
     let result = sessions(
         &mut app,

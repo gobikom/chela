@@ -613,6 +613,18 @@ fn run_test_hook() {
 /// `~/.codex/auth.json` is a READ-ONLY import source — chela never writes
 /// there. Returns `Ok(None)` when the file does not exist.
 pub fn import_from_codex_cli(profile: &str) -> Result<Option<CodexAuth>, ApiError> {
+    let auth = peek_codex_cli()?;
+    if let Some(auth) = &auth {
+        save_for_profile(profile, auth)?;
+    }
+    Ok(auth)
+}
+
+/// chela#815: the Codex CLI's login as it stands, without importing or refreshing it.
+///
+/// # Errors
+/// The file exists but cannot be read or holds no subscription tokens.
+pub fn peek_codex_cli() -> Result<Option<CodexAuth>, ApiError> {
     let Some(home) = std::env::var_os("HOME") else {
         return Ok(None);
     };
@@ -634,14 +646,12 @@ pub fn import_from_codex_cli(profile: &str) -> Result<Option<CodexAuth>, ApiErro
     // (the refresh token is long-lived and the access token rotates anyway).
     let expires_at = extract_jwt_exp(&access_token).unwrap_or_else(|| now_unix() + 28 * 24 * 3600);
 
-    let auth = CodexAuth {
+    Ok(Some(CodexAuth {
         access_token,
         refresh_token,
         expires_at,
         account_id,
-    };
-    save_for_profile(profile, &auth)?;
-    Ok(Some(auth))
+    }))
 }
 
 fn string_field(value: &serde_json::Value, key: &str, source: &str) -> Result<String, ApiError> {

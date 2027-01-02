@@ -124,3 +124,14 @@ fn an_own_option_after_a_chela_option_is_refused_with_where_to_put_it() {
 mod exec_support {
     include!("../../../test-support/write_executable.rs");
 }
+
+/// chela#815: off a terminal no sign-in is looked up and a short name is not expanded.
+#[test]
+fn piped_start_unchanged() {
+    let out = run_with_fake_chela("piped", &["sol"], 0);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "ARGV:--interactive sol\n"
+    );
+    assert!(out.stderr.is_empty());
+}

@@ -20,6 +20,10 @@ const LIMIT: Duration = Duration::from_secs(20);
 /// One pty and its spawn at a time, so no other test's child is born holding a master.
 static SPAWN: Mutex<()> = Mutex::new(());
 
+/// chela#815: the start's question about sign-ins is answered, so the fake stands for the session.
+const CONFIGURED: &str =
+    r#"[ "$1" = models ] && echo '{"schema":1,"decision":{"kind":"configured"}}' && exit 0"#;
+
 fn until(what: &str, mut done: impl FnMut() -> bool) {
     let end = Instant::now() + LIMIT;
     while !done() {
@@ -97,7 +101,7 @@ impl Tui {
         exec_support::write_executable(
             &fake,
             format!(
-                "#!/bin/sh\ntrap '' HUP\nrole=session\n\
+                "#!/bin/sh\n{CONFIGURED}\ntrap '' HUP\nrole=session\n\
                  case \"$*\" in *stubborn) trap \"echo term >> '{at}'/terms\" TERM;; esac\n\
                  [ \"$1\" = tasks ] && role=panel\n\
                  case \"$*\" in *--approval-channel*refuse) echo 'chela: --approval-channel refused: test refusal' >&2; exit 10;; *--approval-channel*) role=wired;; esac\n\

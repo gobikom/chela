@@ -193,6 +193,7 @@ traceability.
 | crates/chela-tui/src/panel.rs | the work panel (ctrl+t): the Agents tab (sub-agents of the session and the agent definitions) and the Skills tab, their rows, the selection window and the panel frame (chela#468). Written fresh. No vendored source |
 | crates/chela-tui/src/ledger.rs | the work panel's Tasks and MCP tabs, read-only: runs `chela tasks list --json` and `chela mcp list --json` on a thread with a time and a size limit, and reads the rows out of the answer as untrusted text (chela#469). Written fresh. No vendored source |
 | crates/chela-tui/src/signals.rs | TERM and HUP handling: ends the child chela a panel read is waiting on through the same kill and reap as a quit, and restores the terminal when the client is blocked (chela#619). Written fresh. No vendored source |
+| crates/chela-tui/src/start.rs | a live start with no model chosen asks `chela models --choices --json` before raw mode and appends the model, or lists the choices and stops; short model names (chela#815). Written fresh. No vendored source |
 | crates/chela-tools/src/agent_defs.rs | agent definition discovery and frontmatter parsing for the agent tool (chela#750). No claw-code counterpart |
 | crates/chela-tools/src/subagent.rs | blocking subagent runner for the agent tool: child chela process, watchdog, lifecycle notes (chela#750). No claw-code counterpart |
 | crates/chela-tools/src/subagent_reap.rs | Single reap owner per subagent child: the one place that signals and reaps a subagent leader and its process group, shared by the wait loop, terminate, the panic guard and the exit sweeps (chela#59). Written fresh. No claw-code counterpart |
@@ -218,6 +219,8 @@ traceability.
 | crates/chela/tests/sessions_show_json.rs | CLI tests of chela sessions show --json over temp homes. Written fresh. No claw-code counterpart |
 | crates/chela/src/terminal_ux.rs | terminal ease-of-use: the short `--help` page, `chela help <topic>` sections cut from the help text, the did-you-mean candidates read from the same text, and the usage-error report for a terminal (chela#424, chela#426). Written fresh. No claw-code counterpart |
 | crates/chela/src/login_cli.rs | `chela logout` subcommand — clears chela's own stored login per provider (#50). Written fresh. No claw-code counterpart |
+| crates/chela/src/start_choice.rs | which model a start uses when none is set: the decision over the sign-in rows, `chela models --choices` and the short names (chela#815). Written fresh. No claw-code counterpart |
+| crates/chela/tests/start_choice_cli.rs | CLI tests of `models --choices` over a scratch home with fake sign-ins (chela#815). Written fresh. No claw-code counterpart |
 | crates/chela/src/mcp_cli.rs | `chela mcp` CLI subcommand — list, add, remove and offline check (#929). Written fresh. No claw-code counterpart |
 | crates/chela/src/skills_cli.rs | `chela skills` CLI subcommand — list, enable and disable a skill by name through the `disabled_skills` key of config.json (#45). Written fresh. No claw-code counterpart |
 | crates/chela/src/skills_cli/draft.rs | Tool names from the newest local session that used a tool, for `chela skills create --from-last-task` (chela#45). Written fresh. No claw-code counterpart |

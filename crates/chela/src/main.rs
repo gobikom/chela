@@ -75,6 +75,7 @@ mod orchestrate_repl;
 mod outcome;
 mod sessions;
 mod skills_cli;
+mod start_choice;
 mod supervisor_cli;
 mod supervisor_pool;
 mod tasks_cli;
@@ -112,6 +113,7 @@ USAGE:
     chela login grok          # xAI Grok subscription device-code login
     chela logout <claude|codex|grok> [--json]  # Clear chela's stored login for one provider
     chela models [--model <id>] [--fallback <id[,id]>] [--json]  # Configured models and registry aliases
+    chela models --choices [--json]  # Which sign-ins and keys a start can use (asks `claude`)
     chela models --pictures <model> [<model>...] --json        # Check 1–600 models for image input (offline)
     chela auth status [--json] # Sign-in status incl. Claude Code (asks `claude`); no credential values
     chela usage --json         # Usage status across providers
@@ -653,6 +655,7 @@ fn run_cli(args: &[String], recovery: &Recovery) -> ProcessExitCode {
             fallbacks,
         }) => status_exit(run_models_status(json, model, fallbacks)),
         Ok(Cli::ModelsPictures(names)) => status_exit(run_models_pictures(&names)),
+        Ok(Cli::ModelsChoices { json }) => status_exit(start_choice::run(json)),
         Ok(Cli::AuthStatus { json }) => status_exit(run_auth_status(json)),
         Ok(Cli::UsageAll) => status_exit(run_usage_status(true)),
         Ok(Cli::UsageGrok { json: true }) => status_exit(run_usage_status(false)),
@@ -1278,6 +1281,9 @@ enum Cli {
         fallbacks: Vec<String>,
     },
     ModelsPictures(Vec<String>),
+    ModelsChoices {
+        json: bool,
+    },
     AuthStatus {
         json: bool,
     },
@@ -2835,6 +2841,13 @@ fn run_login_grok_command() -> Result<(), ExitCode> {
 
 fn parse_models_status(args: &[String]) -> Result<Cli, String> {
     const USAGE: &str = "supported: `models [--model <id>] [--fallback <id[,id]>] [--json]`";
+    if let Some((_, rest)) = args.split_first().filter(|(flag, _)| *flag == "--choices") {
+        return match rest {
+            [] => Ok(Cli::ModelsChoices { json: false }),
+            [flag] if flag == "--json" => Ok(Cli::ModelsChoices { json: true }),
+            _ => Err("supported: `models --choices [--json]`".into()),
+        };
+    }
     if let Some((_, rest)) = args.split_first().filter(|(flag, _)| *flag == "--pictures") {
         const PICTURES_USAGE: &str =
             "supported: `models --pictures <model> [<model>...] --json` (1–600 names)";
