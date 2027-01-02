@@ -10090,7 +10090,10 @@ fn apply_task_done(
     *task_state = next;
     match refusal {
         Some(refusal) => (
-            format!("Cannot call done — {refusal}. Call done again with passed_acs."),
+            format!(
+                "Cannot call done — {refusal}. In passed_acs, name only criteria you \
+                 checked. If one cannot pass, say so in plain text and stop."
+            ),
             true,
             mutated,
         ),
@@ -32061,7 +32064,7 @@ mod rollback_after_compaction_tests {
     }
 }
 
-/// Refs #24: `done` with `passed_acs`, and the automatic end of planning.
+/// Refs #24: `done` with `passed_acs`, and the forward phase skips.
 #[cfg(test)]
 mod task_bookkeeping_tests {
     use super::*;
