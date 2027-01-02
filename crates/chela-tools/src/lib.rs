@@ -583,9 +583,9 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: SET_TASK_GOAL_TOOL.to_string(),
-            description: "Set the structured task goal, optional plan steps, and optional \
-                          acceptance criteria. Intercepted by the runtime; starts the task \
-                          in Planning phase.".to_string(),
+            description: "Set goal, plan and acceptance criteria for complex work. Starts \
+                          in planning (no edits or bash): send task_phase executing in the \
+                          same response.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -614,8 +614,8 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: UPDATE_TASK_AC_TOOL.to_string(),
-            description: "Update one structured task acceptance criterion status. \
-                          Intercepted by the runtime.".to_string(),
+            description: "Set one criterion's status. Never send it alone; done's \
+                          passed_acs can replace it.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -629,9 +629,8 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: TASK_PHASE_TOOL.to_string(),
-            description: "Transition the structured task phase. Done is allowed only when \
-                          all acceptance criteria are passed. Intercepted by the runtime."
-                .to_string(),
+            description: "Move the task phase. Never send it alone; done with passed_acs \
+                          ends the task.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -769,13 +768,14 @@ pub fn chela_tool_specs() -> Vec<ToolSpec> {
         // successful `done` call breaks the loop (`chela-kernel`'s `run_turn`).
         ToolSpec {
             name: DONE_TOOL.to_string(),
-            description: "Signal that you are finished with the task. Call this once, last, with a short summary of what changed. Set `success` to false if you are stopping without having accomplished the task; omit it or set it to true if you succeeded.".to_string(),
+            description: "Finish: call once, last, with a short summary. List every passed criterion in `passed_acs`. Set `success` to false if you did not accomplish the task.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "summary": { "type": "string" },
                     "success": { "type": "boolean" },
-                    "skip_verify": { "type": "boolean" }
+                    "skip_verify": { "type": "boolean" },
+                    "passed_acs": { "type": "array", "items": { "type": "string" } }
                 },
                 "required": ["summary"],
                 "additionalProperties": false
@@ -2087,6 +2087,10 @@ struct DoneInput {
     #[serde(default)]
     #[allow(dead_code)]
     skip_verify: Option<bool>,
+    /// Applied by the kernel's task-state rules before this runs.
+    #[serde(default)]
+    #[allow(dead_code)]
+    passed_acs: Option<Vec<String>>,
 }
 
 /// Deserialises a present `success` as a literal boolean, so `null` fails here rather than
@@ -4242,7 +4246,31 @@ impl PolicyAwareBridge {
         } else {
             None
         };
+        // `done` on an unfinished task follows the direct path's rules.
+        let mut done_from = None;
+        let mut done_refusal = None;
+        if internal_name == chela_kernel::DONE_TOOL
+            && matches!(decision, chela_policy::PolicyDecision::Allow)
+        {
+            let mut state = self.current_task_state();
+            let open = state.as_ref().map(|s| s.phase);
+            if let Some(phase) = open.filter(|phase| *phase != chela_context::TaskPhase::Done) {
+                let (output, is_error, mutated) =
+                    apply_task_tool_call(&mut state, &internal_name, input);
+                if is_error {
+                    done_refusal = Some(output);
+                } else {
+                    done_from = Some(phase);
+                }
+                if mutated {
+                    self.task_state_update = state;
+                }
+            }
+        }
         let result = match decision {
+            chela_policy::PolicyDecision::Allow if done_refusal.is_some() => {
+                chela_kernel::BridgeCallResult::ToolError(done_refusal.unwrap_or_default())
+            }
             chela_policy::PolicyDecision::Allow if is_task_tool => {
                 let mut state = self
                     .task_state_update
@@ -4309,6 +4337,11 @@ impl PolicyAwareBridge {
                         chela_kernel::BridgeCallResult::Ok(output)
                     }
                     Err(e) => {
+                        if let (Some(phase), Some(state)) =
+                            (done_from, self.task_state_update.as_mut())
+                        {
+                            state.phase = phase;
+                        }
                         let msg = self.redact_bridge_output(e.to_string());
                         chela_kernel::BridgeCallResult::ToolError(msg)
                     }
@@ -4328,6 +4361,13 @@ impl PolicyAwareBridge {
 }
 
 impl PolicyAwareBridge {
+    /// This turn's task state: a mutation not yet taken, else the runtime's.
+    fn current_task_state(&self) -> Option<chela_context::TaskState> {
+        self.task_state_update
+            .clone()
+            .or_else(|| self.task_state_context.clone())
+    }
+
     fn redact_bridge_output(&self, text: String) -> String {
         match &self.executor.redactor {
             Some(r) if !r.is_empty() => r.redact(&text),
@@ -11700,6 +11740,33 @@ mod tests {
             assert_eq!(state.goal, "ship it");
             assert_eq!(state.acceptance_criteria.len(), 1);
             assert_eq!(state.phase, TaskPhase::Planning);
+        }
+
+        /// Refs #24: the bridge's `done` follows the kernel's rules.
+        #[test]
+        fn bridge_done_takes_passed_acs() {
+            let mut bridge = bridge_with_planning_state();
+            bridge.call_tool(
+                "set_task_goal",
+                r#"{"goal":"g","acceptance_criteria":[{"id":"ac1","description":"d"}]}"#,
+            );
+            let result = bridge.call_tool("done", r#"{"summary":"s"}"#);
+            assert!(
+                matches!(&result, BridgeCallResult::ToolError(msg) if msg.contains("ac1")),
+                "{result:?}"
+            );
+            // A call the tool itself refuses leaves the phase where it was.
+            let result = bridge.call_tool("done", r#"{"passed_acs":["ac1"]}"#);
+            assert!(
+                matches!(&result, BridgeCallResult::ToolError(_)),
+                "{result:?}"
+            );
+            let state = bridge.task_state_update.as_ref().expect("state");
+            assert_eq!(state.phase, TaskPhase::Planning);
+            let result = bridge.call_tool("done", r#"{"summary":"s","passed_acs":["ac1"]}"#);
+            assert!(matches!(&result, BridgeCallResult::Ok(_)), "{result:?}");
+            let state = bridge.take_task_state_update().expect("state taken");
+            assert_eq!(state.phase, TaskPhase::Done);
         }
 
         #[test]

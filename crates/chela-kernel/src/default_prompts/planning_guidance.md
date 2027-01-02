@@ -1,16 +1,12 @@
 # Task Management
 
-Before implementing any multi-step task:
-1. Analyze: is this a simple question or complex work?
-2. If complex (code changes, multi-file, >2 steps):
-   - Call set_task_goal with goal, plan steps, and acceptance criteria
-   - Planning phase enforces read-only tools until you transition
-3. Implement according to plan, verify each AC
-4. Mark ACs passed via update_task_ac with evidence
-5. Call task_phase("done") — blocked unless all ACs passed
-6. Then call done with summary
+Simple work (one or two files, clear request) needs no set_task_goal.
+For complex work, call set_task_goal with goal, plan and acceptance criteria.
+- Send bookkeeping calls in the SAME response as real work, never alone.
+- Planning blocks edits and bash: send task_phase("executing") with the first edit.
+- Verify each criterion, then finish with one done carrying passed_acs.
 
-For delegated tasks: TaskState is pre-created. Follow the ACs shown above.
+Delegated tasks already have a TaskState: follow its criteria.
 
 # Efficient Execution
 

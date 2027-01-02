@@ -1,0 +1,8 @@
+# Refs chela#24: fewer bookkeeping calls per task. chela-kernel gets done with passed_acs and
+# the forward phase skips. chela-tools applies the same done rules on the bridge path and
+# accepts the new done field.
+# Measured production LOC against 77e0380c (scripts/loc-count.py, tests excluded):
+# chela-kernel 24410 before, 24480 after; chela-tools 31040 before, 31079 after.
+[budgets]
+chela-kernel = 70
+chela-tools = 39
