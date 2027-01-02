@@ -33,6 +33,7 @@ use serde_json::{json, Value};
 use chela_context::redactor::SecretRedactor;
 
 use crate::error::ApiError;
+use crate::request_settings::{InvalidSetting, RequestSettings};
 use crate::secret::Credential;
 use crate::types::ToolDefinition;
 
@@ -190,6 +191,9 @@ pub struct ResponsesApiClient {
     account_id: String,
     redactor: Option<SecretRedactor>,
     flavor: ResponsesFlavor,
+    /// chela#24: effort and verbosity for the Codex and OpenAI flavors. An invalid env
+    /// value is kept here and fails the request before it is sent.
+    settings: Result<RequestSettings, InvalidSetting>,
     paid_guard: Option<crate::paid_send::PaidGuard>,
     /// chela#1239: bounds `.send()` and a non-success error body. A success body stream is not cut.
     pub attempt_deadline: Option<Instant>,
@@ -234,6 +238,7 @@ impl ResponsesApiClient {
             account_id,
             redactor: None,
             flavor: ResponsesFlavor::Codex,
+            settings: RequestSettings::from_env(),
             paid_guard: None,
             attempt_deadline: None,
         }
@@ -352,6 +357,11 @@ impl ResponsesApiClient {
             )));
         }
 
+        // Never for Grok.
+        let settings = match self.flavor {
+            ResponsesFlavor::Grok { .. } => None,
+            ResponsesFlavor::Codex | ResponsesFlavor::OpenAI { .. } => Some(self.settings?),
+        };
         let headers = self.request_headers(request)?;
 
         let effective_request;
@@ -369,7 +379,7 @@ impl ResponsesApiClient {
         } else {
             request
         };
-        let mut body = build_body_for(req_ref, Some(prefix));
+        let mut body = build_body_for(req_ref, Some(prefix), settings);
         let max_output_tokens = match self.flavor {
             ResponsesFlavor::OpenAI { max_output_tokens } => {
                 body["max_output_tokens"] = json!(max_output_tokens);
@@ -707,10 +717,14 @@ fn strip_model_prefix<'a>(model: &'a str, prefix: Option<&str>) -> &'a str {
 /// endpoint; `max_output_tokens`/`previous_response_id` are never included.
 #[must_use]
 pub fn build_body(request: &ResponsesApiRequest) -> Value {
-    build_body_for(request, None)
+    build_body_for(request, None, None)
 }
 
-fn build_body_for(request: &ResponsesApiRequest, prefix: Option<&str>) -> Value {
+fn build_body_for(
+    request: &ResponsesApiRequest,
+    prefix: Option<&str>,
+    settings: Option<RequestSettings>,
+) -> Value {
     let mut body = json!({
         "model": strip_model_prefix(&request.model, prefix),
         "input": request.input,
@@ -721,6 +735,9 @@ fn build_body_for(request: &ResponsesApiRequest, prefix: Option<&str>) -> Value 
         body["tools"] = Value::Array(request.tools.clone());
     }
     body["prompt_cache_key"] = Value::String(request.prompt_cache_key.clone());
+    if let Some(settings) = settings {
+        settings.apply(&mut body);
+    }
     body
 }
 
