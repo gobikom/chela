@@ -28,23 +28,6 @@ chela routes by model-name prefix (`crates/chela-providers/src/provider.rs`,
 
 With an OpenAI API key, GPT-5.4 and later use Responses on OpenAI’s default base URL; other OpenAI requests use Chat Completions. As with ChatGPT login, chela does not send reasoning items back.
 
-### Reasoning effort and verbosity
-
-These apply to `chatgpt-codex/` models and to OpenAI models on Responses. They are never sent
-to Grok or on Chat Completions.
-
-| Variable | Values |
-|---|---|
-| `CHELA_REASONING_EFFORT` | `low`, `medium`, `high`, `xhigh`, `max`, `default` |
-| `CHELA_VERBOSITY` | `low`, `medium`, `high`, `default` |
-
-Unset, model ids starting `gpt-6.1-` or `gpt-6.2-` get effort `low` and verbosity `low`: the
-Codex CLI defaults, which take less time and fewer output tokens. Every other model gets neither
-field, so the API default applies. `default` leaves the field out for any model. A set value is
-sent for every such model; not every model accepts every value. Any other value is an error and
-no request is sent. chela reads them when it builds the client, so they stay the same for the
-session (a change would lose the prompt cache), and chela sub-agents inherit them.
-
 DeepSeek models (and `opencode/deepseek-*`) run with `thinking: {"type": "enabled"}`: each
 assistant turn's `reasoning_content` is kept with the message and sent back on every later
 request, as DeepSeek requires on tool loops. Reasoning is never printed, and never sent to other
@@ -54,7 +37,7 @@ earlier assistant turns are sent with an empty `reasoning_content`, which DeepSe
 The local token estimate counts reasoning only for these models. A session saved with
 reasoning cannot be loaded by a chela from before this feature (`unsupported block type:
 reasoning`): it starts a fresh session and leaves the old one on disk, or refuses `--resume`
-if the session holds a goal. The reasoning effort is left at the API default. Both are metered
+if the session holds a goal. Their reasoning effort is left at the API default. Both are metered
 by the paid-send guard, including OpenCode `-free` models, except OpenCode Go (below).
 
 OpenCode defaults to the Zen endpoint. For an OpenCode Go subscription, point it at the Go
@@ -132,6 +115,23 @@ large body) is cut after redaction to its first 3,500 characters, a count of wha
 and its last 500 characters, and a provider status with no name (`529`) or an empty body reads
 `... returned 529 (provider overloaded) — the provider sent no message`; a 403 on the final
 retry says access was refused rather than that authentication failed.
+
+### Reasoning effort and verbosity
+
+These apply to `chatgpt-codex/` models and to OpenAI models on Responses. They are never sent
+to Grok or on Chat Completions.
+
+| Variable | Values |
+|---|---|
+| `CHELA_REASONING_EFFORT` | `low`, `medium`, `high`, `xhigh`, `max`, `default` |
+| `CHELA_VERBOSITY` | `low`, `medium`, `high`, `default` |
+
+Unset, model ids starting `gpt-6.1-` or `gpt-6.2-` get effort `low` and verbosity `low`: the
+Codex CLI defaults, which take less time and fewer output tokens. Every other model gets neither
+field, so the API default applies. `default` leaves the field out for any model. A set value is
+sent for every such model; not every model accepts every value. Any other value is an error and
+no request is sent. chela reads them when it builds the client, so they stay the same for the
+session (a change would lose the prompt cache), and chela sub-agents inherit them.
 
 ## Rate-limit retries and concurrency (chela#882, chela#907)
 
