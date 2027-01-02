@@ -4330,9 +4330,6 @@ impl PolicyAwareBridge {
                                 );
                             }
                         }
-                        if matches!(internal_name.as_str(), "edit_file" | "write_file") {
-                            self.end_planning();
-                        }
                         let mut output = self.redact_bridge_output(output);
                         if input != original {
                             output.push_str(&chela_kernel::approval::edited_call_note(input));
@@ -4369,18 +4366,6 @@ impl PolicyAwareBridge {
         self.task_state_update
             .clone()
             .or_else(|| self.task_state_context.clone())
-    }
-
-    /// The first successful write ends planning.
-    fn end_planning(&mut self) {
-        let mut state = self.current_task_state();
-        if state
-            .as_ref()
-            .is_some_and(|s| s.phase == chela_context::TaskPhase::Planning)
-        {
-            apply_task_tool_call(&mut state, TASK_PHASE_TOOL, r#"{"phase":"executing"}"#);
-            self.task_state_update = state;
-        }
     }
 
     fn redact_bridge_output(&self, text: String) -> String {
@@ -11780,18 +11765,6 @@ mod tests {
             assert!(matches!(&result, BridgeCallResult::Ok(_)), "{result:?}");
             let state = bridge.take_task_state_update().expect("state taken");
             assert_eq!(state.phase, TaskPhase::Done);
-        }
-
-        #[test]
-        fn bridge_first_write_ends_planning() {
-            let mut bridge = bridge_with_planning_state();
-            let dir = tempfile::tempdir_in(std::env::current_dir().expect("cwd")).expect("dir");
-            let path = dir.path().join("f");
-            let input = serde_json::json!({"path": path, "content": "x"}).to_string();
-            let result = bridge.call_tool("write_file", &input);
-            assert!(matches!(&result, BridgeCallResult::Ok(_)), "{result:?}");
-            let state = bridge.take_task_state_update().expect("state taken");
-            assert_eq!(state.phase, TaskPhase::Executing);
         }
 
         #[test]

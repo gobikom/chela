@@ -9070,18 +9070,6 @@ where
                 } else {
                     None
                 };
-                // The first successful write ends planning.
-                if matches!(
-                    tool_name_for_annotation.as_str(),
-                    "edit_file" | "write_file"
-                ) && !result_is_error(&result_message)
-                    && self
-                        .task_state
-                        .as_ref()
-                        .is_some_and(|s| s.phase == TaskPhase::Planning)
-                {
-                    self.handle_task_tool(TASK_PHASE_TOOL, r#"{"phase":"executing"}"#);
-                }
                 // chela#287 AC9: auto-test hook after edit/write (informational, not blocking)
                 if (tool_name_for_annotation == "edit_file"
                     || tool_name_for_annotation == "write_file")
@@ -32164,13 +32152,7 @@ mod task_bookkeeping_tests {
     ) -> ConversationRuntime<Script, StaticToolExecutor> {
         let tools = StaticToolExecutor::new()
             .register(DONE_TOOL, |_| Ok("finished".to_string()))
-            .register("write_file", |input| {
-                if input.contains("fail") {
-                    Err(ToolError::new("no"))
-                } else {
-                    Ok("written".to_string())
-                }
-            });
+            .register("write_file", |_| Ok("written".to_string()));
         let mut session = Session::new();
         session.task_state = Some(task);
         ConversationRuntime::new(
@@ -32344,27 +32326,6 @@ mod task_bookkeeping_tests {
         assert_eq!(rt.run_turn("go").expect("turn").ended, TurnEnd::Done);
     }
 
-    #[test]
-    fn the_first_successful_write_ends_planning_once() {
-        let seen = Rc::new(RefCell::new(Vec::new()));
-        let mut rt = runtime(
-            state(TaskPhase::Planning, &["a"]),
-            vec![
-                vec![("write_file", r#"{"path":"fail"}"#)],
-                vec![],
-                vec![("write_file", "{}"), ("write_file", "{}")],
-            ],
-            Box::new(chela_policy::AllowAllPolicy),
-        )
-        .with_observer(Box::new(Phases(seen.clone())));
-        rt.run_turn("go").expect("turn");
-        assert_eq!(rt.task_state.as_ref().unwrap().phase, TaskPhase::Planning);
-        rt.run_turn("again").expect("turn");
-        assert_eq!(rt.task_state.as_ref().unwrap().phase, TaskPhase::Executing);
-        assert_eq!(rt.session.task_state, rt.task_state);
-        assert_eq!(*seen.borrow(), [TaskPhase::Executing]);
-    }
-
     /// The shipped policy stack still blocks a write while planning.
     #[test]
     fn a_denied_write_does_not_end_planning() {
@@ -32378,5 +32339,24 @@ mod task_bookkeeping_tests {
         let summary = rt.run_turn("go").expect("turn");
         assert!(results(&summary)[0].1);
         assert_eq!(rt.task_state.as_ref().unwrap().phase, TaskPhase::Planning);
+    }
+
+    /// The texts rely on this: leaving planning unlocks a write in the same response.
+    #[test]
+    fn task_phase_and_write_work_in_one_batch() {
+        let policy = chela_policy::PhasePolicyLayer::new(Box::new(chela_policy::AllowAllPolicy));
+        let mut rt = runtime(
+            state(TaskPhase::Planning, &["a"]),
+            vec![vec![
+                ("task_phase", r#"{"phase":"executing"}"#),
+                ("write_file", "{}"),
+            ]],
+            Box::new(policy),
+        )
+        .with_policy_context(PolicyContext::default());
+        let summary = rt.run_turn("go").expect("turn");
+        let results = results(&summary);
+        assert!(results.len() == 2 && !results[1].1, "{results:?}");
+        assert_eq!(rt.task_state.as_ref().unwrap().phase, TaskPhase::Executing);
     }
 }
