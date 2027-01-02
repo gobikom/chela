@@ -1,11 +1,13 @@
 # Refs chela#815: a terminal start with no model chosen picks the one subscription sign-in or
 # lists the choices. The decision and `models --choices` are in chela, the question before raw
 # mode in chela-tui, the read-only look at the two logins and the
-# refresh of a lapsed Codex CLI import in chela-providers.
-# Measured production LOC against cd24c0dd (scripts/loc-count.py, tests excluded):
-# chela +433, chela-tui +110, chela-providers +51, chela-kernel +16.
+# refresh of a lapsed Codex CLI import in chela-providers. A terminal resume under the built-in
+# default starts on the model in the session record, read by chela-context.
+# Measured production LOC against 339776f8 (scripts/loc-count.py, tests excluded):
+# chela +520, chela-tui +132, chela-providers +63, chela-context +16, chela-kernel +16.
 [budgets]
-chela = 433
-chela-tui = 110
-chela-providers = 51
+chela = 520
+chela-tui = 132
+chela-providers = 63
+chela-context = 16
 chela-kernel = 16

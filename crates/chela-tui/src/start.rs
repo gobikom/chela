@@ -5,13 +5,11 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-/// The person already chose what runs, or resumes a session whose model stays as it is.
-const CHOSEN: [&str; 8] = [
+/// The person already chose what runs.
+const CHOSEN: [&str; 6] = [
     "--model",
     "--model-registry",
     "--auth",
-    "--resume",
-    "--continue",
     "--attach",
     "--session-dir",
     "--sessions",
@@ -29,8 +27,9 @@ pub enum Told {
 }
 
 pub fn choose(bin: &str, extra: &mut Vec<String>) -> Told {
-    choose_with(extra, || {
-        let args = ["models", "--choices", "--json"];
+    choose_with(extra, |resume| {
+        let mut args = vec!["models", "--choices", "--json"];
+        args.extend(resume.iter().map(String::as_str));
         let (status, out) = crate::bounded_output(bin, &args, Duration::from_secs(3), 16 * 1024)?;
         let report: Value = serde_json::from_slice(&out).ok()?;
         (status == Some(0) && report["schema"] == 1).then_some(report)
@@ -44,7 +43,7 @@ fn short_id<'a>(report: &'a Value, word: &str) -> Option<&'a str> {
     found["id"].as_str()
 }
 
-fn choose_with(extra: &mut Vec<String>, ask: impl FnOnce() -> Option<Value>) -> Told {
+fn choose_with(extra: &mut Vec<String>, ask: impl FnOnce(&[String]) -> Option<Value>) -> Told {
     let has = |args: &[String], flags: &[&str]| {
         args.iter()
             .any(|a| flags.contains(&a.split('=').next().unwrap_or(a)))
@@ -55,7 +54,7 @@ fn choose_with(extra: &mut Vec<String>, ask: impl FnOnce() -> Option<Value>) -> 
             matches!(pair[0].as_str(), "--cwd" | "--sandbox" | "--policy") && pair.len() == 2
         });
         if options {
-            if let Some(model) = ask().and_then(|r| short_id(&r, word).map(str::to_owned)) {
+            if let Some(model) = ask(&[]).and_then(|r| short_id(&r, word).map(str::to_owned)) {
                 extra.splice(..1, ["--model".to_string(), model]);
             }
         }
@@ -64,7 +63,18 @@ fn choose_with(extra: &mut Vec<String>, ask: impl FnOnce() -> Option<Value>) -> 
     if has(extra, &CHOSEN) {
         return Told::Nothing;
     }
-    let Some(report) = ask() else {
+    if has(extra, &["--resume", "--continue"]) {
+        // Anything but a recorded model leaves the resume as it was.
+        let report = ask(extra).unwrap_or_default();
+        return match (report["resume"].as_str(), report["notice"][0].as_str()) {
+            (Some(model), Some(line)) => {
+                extra.extend(["--model".to_string(), model.to_string()]);
+                Told::Row(line.to_string())
+            }
+            _ => Told::Nothing,
+        };
+    }
+    let Some(report) = ask(&[]) else {
         return Told::Row(NOT_CHECKED.into());
     };
     let lines: Vec<String> = report["notice"]
@@ -73,6 +83,18 @@ fn choose_with(extra: &mut Vec<String>, ask: impl FnOnce() -> Option<Value>) -> 
         .flatten()
         .filter_map(|l| l.as_str().map(str::to_owned))
         .collect();
+    // A short name anywhere but first would reach chela as a stray word.
+    let mut words = extra.iter().enumerate().filter(|(at, word)| {
+        let value = at.checked_sub(1).is_some_and(|before| {
+            matches!(extra[before].as_str(), "--cwd" | "--sandbox" | "--policy")
+        });
+        !value && short_id(&report, word).is_some()
+    });
+    if let Some((_, word)) = words.next() {
+        return Told::Stop(vec![format!(
+            "chela-tui: the model name must be the first word: chela-tui {word} [options]"
+        )]);
+    }
     let row = || lines.first().cloned().map_or(Told::Nothing, Told::Row);
     match (
         report["decision"]["kind"].as_str(),
@@ -109,8 +131,44 @@ mod tests {
 
     fn run(list: &[&str], answer: Option<Value>) -> (Told, Vec<String>) {
         let mut extra = args(list);
-        let told = choose_with(&mut extra, || answer);
+        let told = choose_with(&mut extra, |_| answer);
         (told, extra)
+    }
+
+    #[test]
+    fn a_resume_takes_the_recorded_model_or_changes_nothing() {
+        let answer = json!({
+            "schema": 1,
+            "resume": "agent/opus",
+            "notice": ["resuming"],
+        });
+        let mut extra = args(&["--cwd", "d", "--continue", "abc"]);
+        let told = choose_with(&mut extra, |flags| {
+            assert_eq!(flags, args(&["--cwd", "d", "--continue", "abc"]));
+            Some(answer)
+        });
+        assert_eq!(told, Told::Row("resuming".into()));
+        assert_eq!(
+            extra,
+            args(&["--cwd", "d", "--continue", "abc", "--model", "agent/opus"])
+        );
+        for answer in [None, Some(report("configured")), Some(report("ask"))] {
+            let kept = args(&["--resume"]);
+            assert_eq!(run(&["--resume"], answer), (Told::Nothing, kept));
+        }
+    }
+
+    #[test]
+    fn a_short_name_that_is_not_first_is_a_usage_error() {
+        for kind in ["ask", "configured"] {
+            let (told, _) = run(&["--sandbox", "read-only", "opus"], Some(report(kind)));
+            assert!(
+                matches!(&told, Told::Stop(l) if l[0].contains("must be the first word")),
+                "{told:?}"
+            );
+        }
+        let (told, _) = run(&["--cwd", "opus"], Some(report("configured")));
+        assert_eq!(told, Told::Nothing);
     }
 
     #[test]
@@ -119,12 +177,10 @@ mod tests {
             &["--model", "X"][..],
             &["--model=X"],
             &["--cwd", "d", "--model", "X"],
-            &["--resume"],
-            &["--continue", "abc"],
             &["--auth", "subscription"],
         ] {
             let mut extra = args(chosen);
-            let told = choose_with(&mut extra, || panic!("asked for {chosen:?}"));
+            let told = choose_with(&mut extra, |_| panic!("asked for {chosen:?}"));
             assert_eq!((told, extra), (Told::Nothing, args(chosen)));
         }
     }

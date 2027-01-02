@@ -191,3 +191,14 @@ fn piped_start_unchanged() {
     );
     assert!(!home.0.join("asked").exists());
 }
+
+#[test]
+fn a_lapsed_codex_file_with_no_refresh_field_is_expired() {
+    let home = Home::new("norefresh", SIGNED_OUT);
+    home.write(
+        ".codex/auth.json",
+        &format!(r#"{{"tokens":{{"access_token":"h.{PAST}.s","account_id":"fake"}}}}"#),
+    );
+    let report = home.choices(&[]);
+    assert_eq!(row(&report, "codex")["state"], "expired");
+}

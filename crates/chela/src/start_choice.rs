@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use chela_context::store::SessionStore;
 use chela_kernel::{ChelaConfig, ModelSource};
 use chela_providers::claude_login::ClaudeLogin;
 use chela_providers::codex_auth_store::{load_in, peek_codex_cli, AuthStore};
@@ -248,7 +249,17 @@ fn notice(
         Choice::One(id) => {
             let name = rows.iter().find(|row| row.provider.id == *id);
             let name = name.map_or(*id, |row| row.provider.name);
-            return using(model, format!("{name} sign-in"));
+            let mut line = using(model, format!("{name} sign-in"));
+            // A check that did not finish may hide a second sign-in: say which.
+            let unchecked = |row: &&Row| row.state == State::Unknown && row.source != "not_checked";
+            let unchecked: Vec<_> = (rows.iter().filter(unchecked))
+                .map(|row| row.provider.name)
+                .collect();
+            if !unchecked.is_empty() {
+                let said = format!("); {} could not be checked.", unchecked.join(", "));
+                line[0] = line[0].replacen(").", &said, 1);
+            }
+            return line;
         }
         Choice::PaidDefault => {
             let id = chela_providers::provider_name_for_model(model);
@@ -422,13 +433,89 @@ fn report(config: &ChelaConfig, registry: Option<&Registry>, rows: &[Row]) -> se
     })
 }
 
+/// The recorded model a resume in `cwd` should start on: only where the built-in default
+/// would be used, and only a string shaped like a model id.
+fn recorded(
+    config: &ChelaConfig,
+    registry: Option<&Registry>,
+    store: &std::path::Path,
+    cwd: Option<&str>,
+    named: Option<&str>,
+) -> Option<String> {
+    let built_in = config.model();
+    if config.model_source() != ModelSource::Default
+        || crate::resolve_model_name(registry, built_in) != built_in
+    {
+        return None;
+    }
+    let cwd = match cwd {
+        Some(dir) => std::fs::canonicalize(dir),
+        Option::None => std::env::current_dir(),
+    };
+    let model = SessionStore::recorded_model(store, &cwd.ok()?.to_string_lossy(), named)?;
+    let id = model.strip_prefix("agent/").unwrap_or(&model);
+    let shaped = id != "(custom)" && terminal_ux::model_label(id) == id;
+    (shaped && model != built_in).then_some(model)
+}
+
+fn resuming(model: &str) -> String {
+    let short = model.rsplit('/').next().unwrap_or(model);
+    format!("chela: resuming on {short}. Change it with /model.")
+}
+
+/// A resume on a terminal, with no model chosen, starts on the session's own model.
+pub(crate) fn resume_on_record(mut options: crate::CommonOptions) -> crate::CommonOptions {
+    use std::io::IsTerminal;
+    let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let resumes = options.resume || options.continue_session;
+    let chosen =
+        options.model.is_some() || options.model_registry_path.is_some() || options.auth.is_some();
+    if !terminal || !resumes || !options.persist || chosen || options.input_format.is_some() {
+        return options;
+    }
+    let Ok(config) = ChelaConfig::load() else {
+        return options;
+    };
+    let named = options.continue_id.as_deref().filter(|_| !options.resume);
+    let store = SessionStore::default_path();
+    let cwd = options.cwd.as_deref();
+    if let Some(model) = recorded(&config, options.registry.as_ref(), &store, cwd, named) {
+        chela_transport::feprintln!("{}", resuming(&model));
+        options.model = Some(model);
+    }
+    options
+}
+
+/// The answer to chela-tui's question about a resume, from the arguments it was given.
+fn resume_report(
+    config: &ChelaConfig,
+    registry: Option<&Registry>,
+    store: &std::path::Path,
+    flags: &[String],
+) -> serde_json::Value {
+    let value = |name: &str| {
+        let at = flags.iter().rposition(|flag| flag == name)?;
+        let next = flags.get(at + 1)?;
+        (!next.starts_with('-')).then_some(next.as_str())
+    };
+    let named = value("--continue").filter(|_| !flags.iter().any(|f| f == "--resume"));
+    let model = recorded(config, registry, store, value("--cwd"), named);
+    let lines: Vec<_> = model.iter().map(|model| resuming(model)).collect();
+    serde_json::json!({"schema": 1, "resume": model, "notice": lines})
+}
+
 /// `chela models --choices [--json]`.
-pub fn run(json: bool) -> i32 {
+pub fn run(json: bool, resume: &[String]) -> i32 {
     let Ok(config) = ChelaConfig::load() else {
         chela_transport::feprintln!("chela: could not load model configuration");
         return 10;
     };
     let registry = registry();
+    if !resume.is_empty() {
+        let store = SessionStore::default_path();
+        let report = resume_report(&config, registry.as_ref(), &store, resume);
+        return crate::write_status_json(&report);
+    }
     let model = crate::resolve_model_name(registry.as_ref(), config.model());
     let open = config.model_source() == ModelSource::Default && model == config.model();
     let report = report(&config, registry.as_ref(), &rows(open));
@@ -584,6 +671,73 @@ mod tests {
         ] {
             assert!(lines.contains(needed), "{needed}: {lines}");
         }
+    }
+
+    #[test]
+    fn an_unfinished_check_is_named_beside_the_picked_signin() {
+        let rows = table(&[("codex", State::Ready), ("claude_code", State::Unknown)]);
+        let lines = notice(&Choice::One("codex"), "x/m", &rows, "c", Option::None);
+        assert_eq!(
+            lines,
+            ["chela: using m (Codex sign-in); Claude Code could not be checked. Change it with /model."]
+        );
+        // A check nobody asked for is not one that failed.
+        let mut rows = table(&[("codex", State::Ready), ("claude_code", State::Unknown)]);
+        for row in &mut rows {
+            if row.state == State::Unknown {
+                row.source = "not_checked";
+            }
+        }
+        let lines = notice(&Choice::One("codex"), "x/m", &rows, "c", Option::None);
+        assert!(!lines[0].contains("could not"), "{lines:?}");
+        // Not installed reads as signed out, and says nothing.
+        let rows = table(&[("codex", State::Ready), ("claude_code", State::SignedOut)]);
+        let lines = notice(&Choice::One("codex"), "x/m", &rows, "c", Option::None);
+        assert_eq!(
+            lines,
+            ["chela: using m (Codex sign-in). Change it with /model."]
+        );
+    }
+
+    #[test]
+    fn a_resume_takes_only_a_model_shaped_record_under_the_default() {
+        let dir = std::env::temp_dir().join(format!("chela-815-res-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("sessions.db");
+        let cwd = dir.canonicalize().unwrap();
+        let cwd = cwd.to_str().unwrap();
+        let config = ChelaConfig::defaults_in("/nonexistent");
+        let mut set = ChelaConfig::defaults_in("/nonexistent");
+        let file = serde_json::json!({"model": config.model()});
+        set.apply_file(&file, std::path::Path::new("config.json"))
+            .unwrap();
+        for (record, taken) in [
+            ("chatgpt-codex/gpt-6.2-sol", true),
+            ("agent/sonnet", true),
+            (config.model(), false),
+            ("--sandbox", false),
+            ("gpt-5 x", false),
+            ("(custom)", false),
+        ] {
+            std::fs::remove_file(&store).ok();
+            drop(SessionStore::open_or_create(&store, record, cwd).unwrap());
+            let got = recorded(&config, Option::None, &store, Some(cwd), Option::None);
+            assert_eq!(got.as_deref(), taken.then_some(record), "{record}");
+            assert_eq!(
+                recorded(&set, Option::None, &store, Some(cwd), Option::None),
+                Option::None
+            );
+        }
+        std::fs::remove_file(&store).ok();
+        drop(SessionStore::open_or_create(&store, "agent/opus", cwd).unwrap());
+        let flags = ["--cwd", cwd, "--continue"].map(String::from);
+        let report = resume_report(&config, Option::None, &store, &flags);
+        assert_eq!(report["resume"], "agent/opus");
+        assert_eq!(
+            report["notice"][0],
+            "chela: resuming on opus. Change it with /model."
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

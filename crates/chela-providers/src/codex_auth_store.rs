@@ -614,6 +614,13 @@ fn run_test_hook() {
 /// there. Returns `Ok(None)` when the file does not exist.
 pub fn import_from_codex_cli(profile: &str) -> Result<Option<CodexAuth>, ApiError> {
     let auth = peek_codex_cli()?;
+    // Lapsed with nothing to renew it: not worth storing.
+    let dead = |auth: &CodexAuth| auth.refresh_token.is_empty() && auth.is_expired(0);
+    if auth.as_ref().is_some_and(dead) {
+        return Err(ApiError::Auth(
+            "~/.codex/auth.json has expired and holds no refresh token; sign in again".into(),
+        ));
+    }
     if let Some(auth) = &auth {
         save_for_profile(profile, auth)?;
     }
@@ -639,12 +646,17 @@ pub fn peek_codex_cli() -> Result<Option<CodexAuth>, ApiError> {
         .get("tokens")
         .ok_or_else(|| ApiError::Auth("~/.codex/auth.json missing 'tokens' object".to_string()))?;
     let access_token = string_field(tokens, "access_token", "~/.codex/auth.json tokens")?;
-    let refresh_token = string_field(tokens, "refresh_token", "~/.codex/auth.json tokens")?;
+    let refresh_token = string_field(tokens, "refresh_token", "~/.codex/auth.json tokens");
     let account_id = string_field(tokens, "account_id", "~/.codex/auth.json tokens")?;
 
     // Derive expires_at from the JWT exp claim; fall back to now + 28 days
     // (the refresh token is long-lived and the access token rotates anyway).
     let expires_at = extract_jwt_exp(&access_token).unwrap_or_else(|| now_unix() + 28 * 24 * 3600);
+    // A lapsed login with no refresh token is an expired one, not an unreadable file.
+    let refresh_token = match refresh_token {
+        Err(_) if expires_at <= now_unix() => String::new(),
+        read => read?,
+    };
 
     Ok(Some(CodexAuth {
         access_token,
