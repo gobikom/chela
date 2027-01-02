@@ -252,6 +252,13 @@ pub enum Selected {
     Refused(String),
 }
 
+/// A session row nobody holds live: what a resume may claim.
+const CLAIMABLE: &str =
+    "(owner_token IS NULL OR heartbeat_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-120 seconds'))";
+/// The row `--continue <id>` (`?1`, cwd `?2`) and a resume of the latest (cwd `?1`) select.
+const NAMED_ROW: &str = "FROM sessions WHERE id = ?1 AND cwd = ?2";
+const LATEST_ROW: &str = "FROM sessions WHERE cwd = ?1 ORDER BY updated_at DESC, id DESC LIMIT 1";
+
 /// Where [`SessionStore::default_path`] points when `CHELA_HOME` is refused (chela#157). The name
 /// says why, for a caller that prints the path itself.
 pub const REFUSED_HOME: &str = "/dev/null/chela-home-must-be-an-absolute-path";
@@ -379,21 +386,13 @@ impl SessionStore {
         let (id, resumed) = {
             let tx = write_transaction(&mut db)?;
             let row: Option<String> = match named {
-                Some(n) => tx.query_row(
-                    "SELECT id FROM sessions WHERE id = ?1 AND cwd = ?2",
-                    [n, cwd],
-                    |r| r.get(0),
-                ),
-                None => tx.query_row(
-                    "SELECT id FROM sessions WHERE cwd = ?1 ORDER BY updated_at DESC, id DESC LIMIT 1",
-                    [cwd],
-                    |r| r.get(0),
-                ),
+                Some(n) => tx.query_row(&format!("SELECT id {NAMED_ROW}"), [n, cwd], |r| r.get(0)),
+                None => tx.query_row(&format!("SELECT id {LATEST_ROW}"), [cwd], |r| r.get(0)),
             }
             .optional()?;
             if let Some(id) = &row {
                 tx.execute(
-                    "UPDATE sessions SET status='active', owner_token=?1, heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?2 AND (owner_token IS NULL OR heartbeat_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-120 seconds'))",
+                    &format!("UPDATE sessions SET status='active', owner_token=?1, heartbeat_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?2 AND {CLAIMABLE}"),
                     params![owner_token, id],
                 )?;
                 if tx.changes() == 1 {
@@ -426,6 +425,25 @@ impl SessionStore {
         } else {
             Selected::Fresh(store)
         })
+    }
+
+    /// chela#815: the model of the session a resume in `cwd` would claim (`named`, else the
+    /// latest). Read only: nothing is created or claimed; `None` when it cannot be told.
+    #[must_use]
+    pub fn recorded_model(path: &Path, cwd: &str, named: Option<&str>) -> Option<String> {
+        let db = open_read_only(path).ok()?;
+        let row =
+            |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, Option<bool>>(1)?));
+        let select = |from| format!("SELECT model, {CLAIMABLE} {from}");
+        let (model, free) = match named {
+            Some(id) => {
+                validate_session_id(id).ok()?;
+                db.query_row(&select(NAMED_ROW), [id, cwd], row)
+            }
+            None => db.query_row(&select(LATEST_ROW), [cwd], row),
+        }
+        .ok()?;
+        free.unwrap_or(false).then_some(model)
     }
 
     /// Why a fresh session may NOT replace THIS (already claimed) session, or `None` when it
@@ -5186,6 +5204,25 @@ mod tests {
             book.transition(pid, "executed", "failed", None),
             Err(StoreError::OwnershipLost)
         ));
+    }
+
+    #[test]
+    fn recorded_model_is_the_one_a_resume_would_claim() {
+        let dir = std::env::temp_dir().join(format!("chela-815-rec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sessions.db");
+        let read = |cwd: &str, id| SessionStore::recorded_model(&path, cwd, id);
+        assert_eq!(read("/w", None), None);
+        assert!(!path.exists(), "a look creates no store");
+        let first = SessionStore::open_or_create(&path, "model-a", "/w").unwrap();
+        let first_id = first.session_id().to_string();
+        assert_eq!(read("/w", None), None, "held by a live process");
+        drop(first);
+        assert_eq!(read("/w", None).as_deref(), Some("model-a"));
+        assert_eq!(read("/w", Some(&first_id)).as_deref(), Some("model-a"));
+        assert_eq!(read("/other", Some(&first_id)), None);
+        assert_eq!(read("/w", Some("no-such")), None);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

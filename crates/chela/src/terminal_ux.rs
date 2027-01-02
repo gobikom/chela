@@ -254,6 +254,7 @@ pub fn launch_args() -> Vec<String> {
         std::io::stdin().is_terminal(),
         std::io::stdout().is_terminal(),
     );
+    let args = crate::start_choice::expand_short(args, stdin_tty, stdout_tty);
     let sibling = if stdin_tty && stdout_tty && (args.is_empty() || chat_options(&args)) {
         sibling_tui()
     } else {

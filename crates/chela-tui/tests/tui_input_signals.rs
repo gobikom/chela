@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 
 const LIMIT: Duration = Duration::from_secs(20);
 
+/// chela#815: the start's question about sign-ins is answered, so the fake stands for the session.
+const CONFIGURED: &str =
+    r#"[ "$1" = models ] && echo '{"schema":1,"decision":{"kind":"configured"}}' && exit 0"#;
+
 fn until(what: &str, mut done: impl FnMut() -> bool) {
     let end = Instant::now() + LIMIT;
     while !done() {
@@ -54,7 +58,7 @@ impl Tui {
         }
         let fake = dir.join("chela");
         let script = format!(
-            "#!/bin/sh\necho $$ > '{}/pid'\nwhile IFS= read -r line; do printf '%s\\n' \"$line\" >> '{}/lines'; done\n",
+            "#!/bin/sh\n{CONFIGURED}\necho $$ > '{}/pid'\nwhile IFS= read -r line; do printf '%s\\n' \"$line\" >> '{}/lines'; done\n",
             dir.display(),
             dir.display()
         );

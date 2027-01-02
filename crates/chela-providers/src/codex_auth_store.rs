@@ -613,6 +613,25 @@ fn run_test_hook() {
 /// `~/.codex/auth.json` is a READ-ONLY import source — chela never writes
 /// there. Returns `Ok(None)` when the file does not exist.
 pub fn import_from_codex_cli(profile: &str) -> Result<Option<CodexAuth>, ApiError> {
+    let auth = peek_codex_cli()?;
+    // Lapsed with nothing to renew it: not worth storing.
+    let dead = |auth: &CodexAuth| auth.refresh_token.is_empty() && auth.is_expired(0);
+    if auth.as_ref().is_some_and(dead) {
+        return Err(ApiError::Auth(
+            "~/.codex/auth.json has expired and holds no refresh token; sign in again".into(),
+        ));
+    }
+    if let Some(auth) = &auth {
+        save_for_profile(profile, auth)?;
+    }
+    Ok(auth)
+}
+
+/// chela#815: the Codex CLI's login as it stands, without importing or refreshing it.
+///
+/// # Errors
+/// The file exists but cannot be read or holds no subscription tokens.
+pub fn peek_codex_cli() -> Result<Option<CodexAuth>, ApiError> {
     let Some(home) = std::env::var_os("HOME") else {
         return Ok(None);
     };
@@ -627,21 +646,24 @@ pub fn import_from_codex_cli(profile: &str) -> Result<Option<CodexAuth>, ApiErro
         .get("tokens")
         .ok_or_else(|| ApiError::Auth("~/.codex/auth.json missing 'tokens' object".to_string()))?;
     let access_token = string_field(tokens, "access_token", "~/.codex/auth.json tokens")?;
-    let refresh_token = string_field(tokens, "refresh_token", "~/.codex/auth.json tokens")?;
+    let refresh_token = string_field(tokens, "refresh_token", "~/.codex/auth.json tokens");
     let account_id = string_field(tokens, "account_id", "~/.codex/auth.json tokens")?;
 
     // Derive expires_at from the JWT exp claim; fall back to now + 28 days
     // (the refresh token is long-lived and the access token rotates anyway).
     let expires_at = extract_jwt_exp(&access_token).unwrap_or_else(|| now_unix() + 28 * 24 * 3600);
+    // A lapsed login with no refresh token is an expired one, not an unreadable file.
+    let refresh_token = match refresh_token {
+        Err(_) if expires_at <= now_unix() => String::new(),
+        read => read?,
+    };
 
-    let auth = CodexAuth {
+    Ok(Some(CodexAuth {
         access_token,
         refresh_token,
         expires_at,
         account_id,
-    };
-    save_for_profile(profile, &auth)?;
-    Ok(Some(auth))
+    }))
 }
 
 fn string_field(value: &serde_json::Value, key: &str, source: &str) -> Result<String, ApiError> {
@@ -831,13 +853,23 @@ fn resolve_account_id(access_token: &str, kept: &str) -> (String, Option<String>
 /// If the resolved auth is expired (with refresh skew) and has a refresh
 /// token, it is refreshed and persisted before returning.
 pub async fn resolve_for_profile(profile: &str) -> Result<Option<CodexAuth>, ApiError> {
-    let mut auth = match load_for_profile(profile)? {
-        Some(auth) => auth,
-        None => return import_from_codex_cli(profile),
+    resolve_at(CODEX_ISSUER, profile).await
+}
+
+/// Issuer-injectable body of [`resolve_for_profile`].
+async fn resolve_at(issuer: &str, profile: &str) -> Result<Option<CodexAuth>, ApiError> {
+    // chela#815: a freshly imported login is refreshed like a stored one.
+    let found = match load_for_profile(profile)? {
+        Some(auth) => Some(auth),
+        None => import_from_codex_cli(profile)?,
+    };
+    let Some(mut auth) = found else {
+        return Ok(None);
     };
     if auth.is_expired(REFRESH_SKEW_SECS) && !auth.refresh_token.is_empty() {
         let sent = auth.refresh_token.clone();
-        auth = refresh_access_token(profile, &auth).await?;
+        let http = refresh_http_client(REFRESH_TOTAL_TIMEOUT)?;
+        auth = refresh_with(&http, issuer, profile, &auth).await?;
         save_refreshed(profile, &sent, &auth)?;
     }
     Ok(Some(auth))
@@ -1950,6 +1982,34 @@ mod tests {
 
         clear_for_profile("default").expect("clear");
         assert!(load_for_profile("default").unwrap().is_none());
+        std::fs::remove_dir_all(&tmp).ok();
+        drop(guard);
+    }
+
+    #[test]
+    fn a_lapsed_codex_cli_login_is_refreshed_as_it_is_imported() {
+        let guard = crate::test_env_lock();
+        let tmp = std::env::temp_dir().join(format!("chela-codex-lapsed-{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join(".codex")).unwrap();
+        std::env::set_var("CHELA_HOME", &tmp);
+        std::env::set_var("HOME", &tmp);
+        let jwt = jwt_with_payload(&serde_json::json!({ "exp": 1 }));
+        let tokens = serde_json::json!({
+            "tokens": {"access_token": jwt, "refresh_token": "fake-rt", "account_id": "fake"}
+        });
+        std::fs::write(tmp.join(".codex/auth.json"), tokens.to_string()).unwrap();
+        let issuer = serve_once(
+            "200 OK",
+            r#"{"access_token":"fake-new-at","refresh_token":"fake-new-rt","expires_in":3600}"#,
+        );
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let auth = runtime
+            .block_on(resolve_at(&issuer, "default"))
+            .unwrap()
+            .expect("imported");
+        assert_eq!(auth.access_token, "fake-new-at");
+        let stored = load_for_profile("default").unwrap().expect("saved");
+        assert_eq!(stored.refresh_token, "fake-new-rt");
         std::fs::remove_dir_all(&tmp).ok();
         drop(guard);
     }
