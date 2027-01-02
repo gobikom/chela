@@ -1,6 +1,6 @@
 //! chela#574: whether Claude Code is signed in, asked of `claude auth status --json`.
 //!
-//! Only `loggedIn` and `authMethod` are read; the rest (account, e-mail, plan, tokens) is never
+//! Only `loggedIn`, `authMethod` and `apiProvider` are read; the rest (account, e-mail, plan, tokens) is never
 //! deserialised, logged or forwarded, and a failure is a fixed reason code, never its output.
 
 use std::ffi::OsStr;
@@ -34,7 +34,7 @@ impl ClaudeLogin {
     }
 }
 
-/// The one field read from the CLI's JSON; serde skips every other one unread.
+/// The fields read from the CLI's JSON; serde skips every other one unread.
 #[derive(serde::Deserialize)]
 struct Status {
     #[serde(rename = "loggedIn")]
@@ -42,6 +42,8 @@ struct Status {
     /// chela#815: how it signed in. An API key or key helper also reads as signed in.
     #[serde(rename = "authMethod", default)]
     auth_method: Option<String>,
+    #[serde(rename = "apiProvider", default)]
+    api_provider: Option<String>,
 }
 
 /// [`claude_login_with`] for the binary the `agent/` provider would spawn (`CLAUDE_BIN`, else
@@ -129,11 +131,14 @@ async fn claude_status(bin: &OsStr, timeout: Duration) -> (ClaudeLogin, bool) {
             Ok(Status {
                 logged_in: true,
                 auth_method,
+                api_provider,
             }),
             Ok(true),
         ) => (
             ClaudeLogin::SignedIn,
-            matches!(auth_method.as_deref(), Some("claude.ai" | "oauth_token")),
+            // `oauth_token` is also a gateway token from the settings' env block: paid.
+            matches!(auth_method.as_deref(), Some("claude.ai"))
+                && matches!(api_provider.as_deref(), None | Some("firstParty")),
         ),
         (
             Ok(Status {
@@ -185,6 +190,40 @@ mod tests {
         assert_eq!(login("out", &signed(false)), ClaudeLogin::SignedOut);
         assert_eq!(ClaudeLogin::SignedIn.row(), (Some(true), "claude_cli"));
         assert_eq!(ClaudeLogin::SignedOut.row(), (Some(false), "claude_cli"));
+    }
+
+    /// Only a claude.ai login with Anthropic itself is a subscription.
+    #[test]
+    fn only_a_first_party_claude_ai_login_is_a_subscription() {
+        for (name, fields, subscription) in [
+            (
+                "sub",
+                r#""authMethod":"claude.ai","apiProvider":"firstParty""#,
+                true,
+            ),
+            ("sub-bare", r#""authMethod":"claude.ai""#, true),
+            (
+                "sub-other",
+                r#""authMethod":"claude.ai","apiProvider":"bedrock""#,
+                false,
+            ),
+            (
+                "gateway",
+                r#""authMethod":"oauth_token","apiProvider":"firstParty""#,
+                false,
+            ),
+            ("key", r#""authMethod":"api_key""#, false),
+            ("unnamed", r#""apiProvider":"firstParty""#, false),
+        ] {
+            let bin = stub(name, &format!(r#"echo '{{"loggedIn":true,{fields}}}'"#));
+            let got = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(claude_status(bin.as_os_str(), Duration::from_secs(30)));
+            std::fs::remove_dir_all(bin.parent().unwrap()).ok();
+            assert_eq!(got, (ClaudeLogin::SignedIn, subscription), "{name}");
+        }
     }
 
     /// The CLI is asked for exactly `auth status --json`, with user settings only.

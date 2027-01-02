@@ -12,9 +12,9 @@ When no model is set (no `--model`, no `CHELA_MODEL`, no `model` in `config.json
 - **Several, or none:** chela starts nothing and lists the exact commands to use.
 - **A paid API key** is never picked for you. If your only keys are paid and one serves the built-in model, chela starts on the built-in model as before and says that it uses a paid key; otherwise it lists your choices.
 
-An expired sign-in does not count. A Codex CLI login counts without being imported, and the look changes no file. A Claude Code login counts as a subscription only when `claude auth status` names it as one; any other way of signing in is treated as a paid key. If the look itself fails, chela starts as before and says that no model was chosen.
+A Codex or Grok sign-in whose access token has lapsed still counts when it holds a refresh token, since a start renews it; without one it is listed as expired. A Codex CLI login counts without being imported, and the look changes no file. A Claude Code login counts as a subscription only when `claude auth status` reports a claude.ai login with Anthropic itself. Any other way of signing in (a token, a gateway, an API key) is listed as signed in and is never started for you. If the look itself fails, chela starts as before and says that no model was chosen.
 
-Short names pick a model as the only first word: `chela sol` (Codex), `chela grok`, `chela sonnet`, `chela opus`, `chela haiku`, `chela deepseek`. An alias of the same name in your model registry wins. `chela-tui sol` does the same.
+Short names pick a model as the only first word: `chela sol` (Codex), `chela grok`, `chela sonnet`, `chela opus`, `chela haiku`, `chela deepseek` (which goes through OpenCode with a paid API key). An alias of the same name in your model registry wins. `chela-tui sol` does the same.
 
 All of this happens only when stdin and stdout are a terminal: a piped or scripted run behaves as before. `chela models --choices` (`--json` for machines) prints what a start would do and why.
 

@@ -14,8 +14,16 @@ case $dest in /*) ;; *) dest=$PWD/$dest ;; esac
 repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$repo"
 
-cargo build --release --locked -p chela -p chela-tui
-built=${CARGO_TARGET_DIR:-$repo/target}/release
+target=${CARGO_TARGET_DIR:-$repo/target}
+built=$target/release
+# Removed first, so that what is copied can only come from this build: CARGO_BUILD_TARGET or
+# build.target would put the output elsewhere and leave older binaries here.
+rm -f -- "$built/chela" "$built/chela-tui"
+cargo build --release --locked --target-dir "$target" -p chela -p chela-tui
+for bin in chela chela-tui; do
+    [ -f "$built/$bin" ] ||
+        fail "the build did not write $built/$bin (is CARGO_BUILD_TARGET or build.target set?); nothing was installed"
+done
 
 mkdir -p -- "$dest"
 # Staged in the destination, so that each rename is atomic.

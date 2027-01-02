@@ -841,13 +841,23 @@ fn resolve_account_id(access_token: &str, kept: &str) -> (String, Option<String>
 /// If the resolved auth is expired (with refresh skew) and has a refresh
 /// token, it is refreshed and persisted before returning.
 pub async fn resolve_for_profile(profile: &str) -> Result<Option<CodexAuth>, ApiError> {
-    let mut auth = match load_for_profile(profile)? {
-        Some(auth) => auth,
-        None => return import_from_codex_cli(profile),
+    resolve_at(CODEX_ISSUER, profile).await
+}
+
+/// Issuer-injectable body of [`resolve_for_profile`].
+async fn resolve_at(issuer: &str, profile: &str) -> Result<Option<CodexAuth>, ApiError> {
+    // chela#815: a freshly imported login is refreshed like a stored one.
+    let found = match load_for_profile(profile)? {
+        Some(auth) => Some(auth),
+        None => import_from_codex_cli(profile)?,
+    };
+    let Some(mut auth) = found else {
+        return Ok(None);
     };
     if auth.is_expired(REFRESH_SKEW_SECS) && !auth.refresh_token.is_empty() {
         let sent = auth.refresh_token.clone();
-        auth = refresh_access_token(profile, &auth).await?;
+        let http = refresh_http_client(REFRESH_TOTAL_TIMEOUT)?;
+        auth = refresh_with(&http, issuer, profile, &auth).await?;
         save_refreshed(profile, &sent, &auth)?;
     }
     Ok(Some(auth))
@@ -1960,6 +1970,34 @@ mod tests {
 
         clear_for_profile("default").expect("clear");
         assert!(load_for_profile("default").unwrap().is_none());
+        std::fs::remove_dir_all(&tmp).ok();
+        drop(guard);
+    }
+
+    #[test]
+    fn a_lapsed_codex_cli_login_is_refreshed_as_it_is_imported() {
+        let guard = crate::test_env_lock();
+        let tmp = std::env::temp_dir().join(format!("chela-codex-lapsed-{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join(".codex")).unwrap();
+        std::env::set_var("CHELA_HOME", &tmp);
+        std::env::set_var("HOME", &tmp);
+        let jwt = jwt_with_payload(&serde_json::json!({ "exp": 1 }));
+        let tokens = serde_json::json!({
+            "tokens": {"access_token": jwt, "refresh_token": "fake-rt", "account_id": "fake"}
+        });
+        std::fs::write(tmp.join(".codex/auth.json"), tokens.to_string()).unwrap();
+        let issuer = serve_once(
+            "200 OK",
+            r#"{"access_token":"fake-new-at","refresh_token":"fake-new-rt","expires_in":3600}"#,
+        );
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let auth = runtime
+            .block_on(resolve_at(&issuer, "default"))
+            .unwrap()
+            .expect("imported");
+        assert_eq!(auth.access_token, "fake-new-at");
+        let stored = load_for_profile("default").unwrap().expect("saved");
+        assert_eq!(stored.refresh_token, "fake-new-rt");
         std::fs::remove_dir_all(&tmp).ok();
         drop(guard);
     }

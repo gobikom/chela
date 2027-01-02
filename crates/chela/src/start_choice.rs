@@ -172,7 +172,10 @@ fn decide(source: ModelSource, built_in: &str, model: &str, rows: &[Row]) -> Cho
 
 fn store_state(loaded: Result<Option<CodexAuth>, ApiError>) -> (State, &'static str) {
     match loaded {
-        Ok(Some(auth)) if auth.is_expired(30) => (State::Expired, "device_auth"),
+        // A lapsed access token is routine: a start refreshes it. Only one it cannot is dead.
+        Ok(Some(auth)) if auth.is_expired(30) && auth.refresh_token.is_empty() => {
+            (State::Expired, "device_auth")
+        }
         Ok(Some(_)) => (State::Ready, "device_auth"),
         Ok(Option::None) => (State::SignedOut, "none"),
         Err(_) => (State::Unknown, "unknown"),
@@ -272,7 +275,12 @@ fn notice(choice: &Choice, model: &str, rows: &[Row], config_at: &str) -> Vec<St
         }
     };
     for row in rows.iter().filter(|row| row.state == State::Ready) {
-        let kind = if row.paid { "paid API key" } else { "sign-in" };
+        // A Claude Code login that is no claude.ai one may be a key or a gateway.
+        let kind = match (row.paid, row.provider.login) {
+            (false, _) => "sign-in",
+            (true, Some(_)) => "signed in, not with claude.ai: may be billed",
+            (true, None) => "paid API key",
+        };
         let command = match row.provider.models.first() {
             Some((_, short)) => format!("chela {short}"),
             Option::None => format!("chela --model {}", row.provider.shape),
@@ -520,12 +528,15 @@ mod tests {
         for id in ["opencode", "anthropic", "zai", "deepseek"] {
             assert_eq!(unset(&table(&[(id, State::Ready)])), Choice::Ask, "{id}");
         }
-        // A Claude Code login by API key is paid like any key.
+        // A Claude Code login by anything but claude.ai is paid like any key.
         let mut rows = table(&[("claude_code", State::Ready)]);
         rows.iter_mut().for_each(|row| row.paid = true);
         assert_eq!(unset(&rows), Choice::Ask);
         let lines = notice(&Choice::Ask, "", &rows, "c").join("\n");
-        assert!(lines.contains("Claude Code, paid API key"), "{lines}");
+        assert!(
+            lines.contains("Claude Code, signed in, not with claude.ai: may be billed"),
+            "{lines}"
+        );
     }
 
     #[test]
@@ -546,13 +557,17 @@ mod tests {
 
     #[test]
     fn choice_expired_not_used() {
-        let expired = CodexAuth {
+        let lapsed = |refresh_token: &str| CodexAuth {
             access_token: "fake".into(),
-            refresh_token: "fake".into(),
+            refresh_token: refresh_token.into(),
             expires_at: 1,
             account_id: "fake".into(),
         };
-        assert_eq!(store_state(Ok(Some(expired))).0, State::Expired);
+        // Codex and grok both read their store through this.
+        assert_eq!(store_state(Ok(Some(lapsed("")))).0, State::Expired);
+        assert_eq!(store_state(Ok(Some(lapsed("fake")))).0, State::Ready);
+        let unreadable = ApiError::Auth("fake".into());
+        assert_eq!(store_state(Err(unreadable)).0, State::Unknown);
         for state in [State::Expired, State::Unknown] {
             let rows = table(&[("codex", state)]);
             assert_eq!(unset(&rows), Choice::None, "{state:?}");

@@ -30,11 +30,19 @@ impl Home {
     }
 
     /// A Codex CLI login whose token carries `exp`.
-    fn codex_cli(&self, exp: &str) {
+    fn codex_cli(&self, exp: &str, refresh: &str) {
         let tokens = format!(
-            r#"{{"tokens":{{"access_token":"x.{exp}.y","refresh_token":"fake","account_id":"fake"}}}}"#
+            r#"{{"tokens":{{"access_token":"x.{exp}.y","refresh_token":"{refresh}","account_id":"fake"}}}}"#
         );
         self.write(".codex/auth.json", &tokens);
+    }
+
+    /// chela's own `codex` or `grok` store, long expired.
+    fn lapsed_store(&self, id: &str, refresh: &str) {
+        let auth = format!(
+            r#"{{"access_token":"fake","refresh_token":"{refresh}","expires_at":1,"account_id":"fake"}}"#
+        );
+        self.write(&format!(".chela/{id}-auth/default.json"), &auth);
     }
 
     fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
@@ -93,7 +101,7 @@ const PAST: &str = "eyJleHAiOjF9";
 #[test]
 fn a_codex_cli_login_is_ready_and_nothing_is_written() {
     let home = Home::new("codex", SIGNED_OUT);
-    home.codex_cli(LIVE);
+    home.codex_cli(LIVE, "fake");
     let mut before = home.files();
     let report = home.choices(&[]);
     assert_eq!(report["schema"], 1);
@@ -108,24 +116,39 @@ fn a_codex_cli_login_is_ready_and_nothing_is_written() {
 }
 
 #[test]
-fn an_expired_codex_login_is_listed_and_not_used() {
-    let home = Home::new("expired", SIGNED_OUT);
-    home.codex_cli(PAST);
-    let report = home.choices(&[]);
-    assert_eq!(report["decision"]["kind"], "none");
-    assert_eq!(row(&report, "codex")["state"], "expired");
+fn a_lapsed_token_counts_only_with_a_refresh_token() {
+    for (refresh, state, kind) in [("fake", "ready", "one"), ("", "expired", "none")] {
+        for id in ["codex_cli", "codex", "grok"] {
+            let home = Home::new(&format!("lapsed-{id}-{state}"), SIGNED_OUT);
+            match id {
+                "codex_cli" => home.codex_cli(PAST, refresh),
+                _ => home.lapsed_store(id, refresh),
+            }
+            let before = home.files();
+            let report = home.choices(&[]);
+            let provider = id.trim_end_matches("_cli");
+            assert_eq!(row(&report, provider)["state"], state, "{id}");
+            assert_eq!(report["decision"]["kind"], kind, "{id}");
+            // Nothing refreshed or imported: only the stub's mark is new.
+            let mut after = home.files();
+            after.retain(|path| !path.ends_with("asked"));
+            assert_eq!(after, before, "{id}");
+        }
+    }
 }
 
 #[test]
 fn only_a_claude_subscription_is_picked() {
-    for (method, kind, paid) in [
-        ("claude.ai", "one", false),
-        ("api_key_helper", "ask", true),
-        ("api_key", "ask", true),
+    for (method, api, kind, paid) in [
+        ("claude.ai", "firstParty", "one", false),
+        ("claude.ai", "bedrock", "ask", true),
+        ("oauth_token", "firstParty", "ask", true),
+        ("api_key_helper", "firstParty", "ask", true),
+        ("api_key", "firstParty", "ask", true),
     ] {
         let home = Home::new(
-            method,
-            &format!(r#"{{"loggedIn":true,"authMethod":"{method}"}}"#),
+            &format!("{method}-{api}"),
+            &format!(r#"{{"loggedIn":true,"authMethod":"{method}","apiProvider":"{api}"}}"#),
         );
         let report = home.choices(&[]);
         assert_eq!(report["decision"]["kind"], kind, "{method}");
@@ -158,7 +181,7 @@ fn a_configured_model_does_not_ask_claude() {
 #[test]
 fn piped_start_unchanged() {
     let home = Home::new("piped", SIGNED_OUT);
-    home.codex_cli(LIVE);
+    home.codex_cli(LIVE, "fake");
     let out = home.run(&["sol"], &[]);
     assert_eq!(out.status.code(), Some(10));
     let err = String::from_utf8_lossy(&out.stderr);
