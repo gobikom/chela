@@ -353,7 +353,7 @@ fn report(config: &ChelaConfig, registry: Option<&Registry>, rows: &[Row]) -> se
         Choice::Ask => ("ask", "several_or_paid_only", Option::None),
         Choice::None => ("none", "no_signin", Option::None),
     };
-    let chela_home_set = std::env::var_os("CHELA_HOME").is_some_and(|v| !v.is_empty());
+    let chela_home_set = matches!(chela_transport::home::explicit_chela_home(), Ok(Some(_)));
     let lines = notice(
         &choice,
         chosen.as_deref().unwrap_or(""),
