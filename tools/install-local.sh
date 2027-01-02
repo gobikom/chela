@@ -16,9 +16,24 @@ cd "$repo"
 
 target=${CARGO_TARGET_DIR:-$repo/target}
 built=$target/release
-# Removed first, so that what is copied can only come from this build: CARGO_BUILD_TARGET or
-# build.target would put the output elsewhere and leave older binaries here.
-rm -f -- "$built/chela" "$built/chela-tui"
+# Moved aside first, so that what is copied can only come from this build: CARGO_BUILD_TARGET
+# or build.target would put the output elsewhere and leave older binaries here.
+aside= stage=
+cleanup() {
+    for bin in chela chela-tui; do
+        if [ -n "$aside" ] && [ -f "$aside/$bin" ] && [ ! -f "$built/$bin" ]; then
+            mv -- "$aside/$bin" "$built/$bin"
+        fi
+    done
+    rm -rf -- ${aside:+"$aside"} ${stage:+"$stage"}
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+mkdir -p -- "$built"
+aside=$(mktemp -d "$built/.install-local.XXXXXX")
+for bin in chela chela-tui; do
+    [ ! -f "$built/$bin" ] || mv -- "$built/$bin" "$aside/$bin"
+done
 cargo build --release --locked --target-dir "$target" -p chela -p chela-tui
 for bin in chela chela-tui; do
     [ -f "$built/$bin" ] ||
@@ -28,8 +43,6 @@ done
 mkdir -p -- "$dest"
 # Staged in the destination, so that each rename is atomic.
 stage=$(mktemp -d "$dest/.install-local.XXXXXX")
-trap 'rm -rf "$stage"' EXIT
-trap 'exit 1' HUP INT TERM
 
 for bin in chela chela-tui; do
     cp "$built/$bin" "$stage/$bin"

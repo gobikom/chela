@@ -16,7 +16,8 @@ const CHOSEN: [&str; 8] = [
     "--session-dir",
     "--sessions",
 ];
-const NOT_CHECKED: &str = "chela: could not check sign-ins; no model was chosen.";
+const NOT_CHECKED: &str = "chela: could not check sign-ins; using your set model, else the \
+                           built-in one, which may use a paid API key.";
 
 /// What the person is told before or as the chat starts.
 #[derive(Debug, PartialEq)]

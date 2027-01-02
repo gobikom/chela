@@ -230,7 +230,13 @@ fn rows(ask_claude: bool) -> Vec<Row> {
 }
 
 /// The lines a person is told about the decision; none for a configured model.
-fn notice(choice: &Choice, model: &str, rows: &[Row], config_at: &str) -> Vec<String> {
+fn notice(
+    choice: &Choice,
+    model: &str,
+    rows: &[Row],
+    config_at: &str,
+    registry: Option<&Registry>,
+) -> Vec<String> {
     let using = |model: &str, why: String| {
         let short = model.rsplit('/').next().unwrap_or(model);
         vec![format!(
@@ -281,12 +287,19 @@ fn notice(choice: &Choice, model: &str, rows: &[Row], config_at: &str) -> Vec<St
             (true, Some(_)) => "signed in, not with claude.ai: may be billed",
             (true, None) => "paid API key",
         };
+        // A short name the person's registry has means their model, maybe a paid one: this
+        // row is then started by its full id.
+        let by_id = |(model, short): &(&str, &str)| {
+            theirs(short, registry).then(|| format!("chela --model {model}"))
+        };
         let command = match row.provider.models.first() {
-            Some((_, short)) => format!("chela {short}"),
+            Some(first) => by_id(first).unwrap_or_else(|| format!("chela {}", first.1)),
             Option::None => format!("chela --model {}", row.provider.shape),
         };
         let mut line = format!("  {command:<32} {}, {kind}", row.provider.name);
-        let also: Vec<_> = row.provider.models.iter().skip(1).map(|m| m.1).collect();
+        let also: Vec<_> = (row.provider.models.iter().skip(1))
+            .map(|m| by_id(m).unwrap_or_else(|| m.1.to_string()))
+            .collect();
         if !also.is_empty() {
             line.push_str(&format!(" (also: {})", also.join(", ")));
         }
@@ -318,8 +331,18 @@ fn registry() -> Option<Registry> {
 fn short_model(short: &str, registry: Option<&Registry>) -> Option<String> {
     let mut models = PROVIDERS.iter().flat_map(|provider| provider.models);
     let (model, _) = models.find(|(_, known)| *known == short)?;
-    let theirs = registry.is_some_and(|r| r.aliases.contains_key(short));
-    Some(if theirs { short } else { model }.to_string())
+    Some(
+        if theirs(short, registry) {
+            short
+        } else {
+            model
+        }
+        .to_string(),
+    )
+}
+
+fn theirs(short: &str, registry: Option<&Registry>) -> bool {
+    registry.is_some_and(|r| r.aliases.contains_key(short))
 }
 
 /// `chela sol` is `chela --model <id>`: only with both streams terminals, only as the first
@@ -367,6 +390,7 @@ fn report(config: &ChelaConfig, registry: Option<&Registry>, rows: &[Row]) -> se
         chosen.as_deref().unwrap_or(""),
         rows,
         terminal_ux::config_label(chela_home_set),
+        registry,
     );
     let providers: Vec<_> = rows
         .iter()
@@ -503,7 +527,14 @@ mod tests {
     fn choice_many_asks() {
         let rows = table(&[("codex", State::Ready), ("grok", State::Ready)]);
         assert_eq!(unset(&rows), Choice::Ask);
-        let lines = notice(&Choice::Ask, "", &rows, "~/.chela/config.json").join("\n");
+        let lines = notice(
+            &Choice::Ask,
+            "",
+            &rows,
+            "~/.chela/config.json",
+            Option::None,
+        )
+        .join("\n");
         assert!(lines.contains("chela sol "), "{lines}");
         assert!(lines.contains("chela grok "), "{lines}");
     }
@@ -532,7 +563,7 @@ mod tests {
         let mut rows = table(&[("claude_code", State::Ready)]);
         rows.iter_mut().for_each(|row| row.paid = true);
         assert_eq!(unset(&rows), Choice::Ask);
-        let lines = notice(&Choice::Ask, "", &rows, "c").join("\n");
+        let lines = notice(&Choice::Ask, "", &rows, "c", Option::None).join("\n");
         assert!(
             lines.contains("Claude Code, signed in, not with claude.ai: may be billed"),
             "{lines}"
@@ -543,7 +574,7 @@ mod tests {
     fn choice_none() {
         let rows = table(&[]);
         assert_eq!(unset(&rows), Choice::None);
-        let lines = notice(&Choice::None, "", &rows, "c").join("\n");
+        let lines = notice(&Choice::None, "", &rows, "c", Option::None).join("\n");
         for needed in [
             "chela login codex",
             "chela login grok",
@@ -571,7 +602,7 @@ mod tests {
         for state in [State::Expired, State::Unknown] {
             let rows = table(&[("codex", state)]);
             assert_eq!(unset(&rows), Choice::None, "{state:?}");
-            let lines = notice(&Choice::None, "", &rows, "c").join("\n");
+            let lines = notice(&Choice::None, "", &rows, "c", Option::None).join("\n");
             assert!(lines.contains("Codex: sign-in "), "{lines}");
             assert!(lines.contains("no usable sign-in"), "{lines}");
             // It does not make a second sign-in of the one that works.
@@ -615,6 +646,32 @@ mod tests {
         ] {
             assert_eq!(expand(kept), args(kept), "{kept:?}");
         }
+    }
+
+    #[test]
+    fn an_aliased_short_name_is_listed_by_its_model_id() {
+        let alias = "{provider: openai-codex, model: gpt-5.4-mini, auth: subscription-oauth}";
+        let yaml = format!(
+            "version: 1\naliases:\n  sol: {alias}\n  opus: {alias}\nfallbacks: {{}}\nplatform_defaults: {{}}\n"
+        );
+        let path = std::env::temp_dir().join(format!("chela-815-list-{}.yaml", std::process::id()));
+        std::fs::write(&path, yaml).unwrap();
+        let registry = model_registry::load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let rows = table(&[("codex", State::Ready), ("claude_code", State::Ready)]);
+        let config = ChelaConfig::defaults_in("/nonexistent");
+        let report = report(&config, Some(&registry), &rows);
+        let lines = report["notice"].to_string();
+        assert!(
+            lines.contains("chela --model chatgpt-codex/gpt-6.2-sol "),
+            "{lines}"
+        );
+        assert!(!lines.contains("chela sol"), "{lines}");
+        assert!(lines.contains("chela sonnet "), "{lines}");
+        assert!(
+            lines.contains("(also: chela --model agent/opus, haiku)"),
+            "{lines}"
+        );
     }
 
     #[test]

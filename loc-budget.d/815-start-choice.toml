@@ -3,9 +3,9 @@
 # mode in chela-tui, the read-only look at the two logins and the
 # refresh of a lapsed Codex CLI import in chela-providers.
 # Measured production LOC against cd24c0dd (scripts/loc-count.py, tests excluded):
-# chela +410, chela-tui +109, chela-providers +51, chela-kernel +16.
+# chela +433, chela-tui +110, chela-providers +51, chela-kernel +16.
 [budgets]
-chela = 410
-chela-tui = 109
+chela = 433
+chela-tui = 110
 chela-providers = 51
 chela-kernel = 16
