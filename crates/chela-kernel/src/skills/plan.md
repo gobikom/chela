@@ -24,8 +24,8 @@ skip planning and just answer (Tier 3: no gate, no tracking needed).
    - `plan`: your ordered steps
    - `acceptance_criteria`: array of `{ "id": "ac1-short-name",
      "description": "checkable statement" }`
-6. **Start executing** with `task_phase` → `"executing"` when you begin step 1
-   of the plan.
+6. **Start executing** with `task_phase` → `"executing"` in the same response
+   as the first edit.
 
 ## Rules
 

@@ -5357,6 +5357,11 @@ where
         self.session.task_state = self.task_state.clone();
     }
 
+    fn publish_task_state(&mut self) {
+        self.sync_task_state_to_session();
+        self.notify_task_state();
+    }
+
     /// chela#348: push the current task-state snapshot to the observer (the
     /// text renderer's persistent status block). Fire-and-forget: render
     /// failures are display-only, never turn failures.
@@ -8825,29 +8830,34 @@ where
                         );
                     }
                 }
-                // chela#347 R6: intercept done when task_state exists
-                // and phase != Done. MUST happen BEFORE executor dispatch
-                // to avoid double tool_result (the bug that caused 400).
-                let done_blocked_by_task_state = is_done_tool
-                    && self
-                        .task_state
-                        .as_ref()
-                        .is_some_and(|s| s.phase != chela_context::TaskPhase::Done);
+                // chela#347 R6: done on an unfinished task. It MUST be decided BEFORE
+                // executor dispatch, to avoid a double tool_result (that caused a 400).
+                // After the policy decision, so a denied done changes nothing.
+                let mut done_from = None;
+                let mut done_refusal = None;
+                if is_done_tool && matches!(decision, PolicyDecision::Allow) {
+                    let open = self.task_state.as_ref().map(|s| s.phase);
+                    if let Some(phase) = open.filter(|phase| *phase != TaskPhase::Done) {
+                        let (output, is_error, updated) =
+                            apply_task_tool_call(&mut self.task_state, DONE_TOOL, &input);
+                        if is_error {
+                            done_refusal = Some(output);
+                        } else {
+                            done_from = Some(phase);
+                        }
+                        // A finished task is published once its result is known (below).
+                        if is_error && updated {
+                            self.publish_task_state();
+                        }
+                    }
+                }
 
-                let result_message = match decision {
-                    PolicyDecision::Allow if done_blocked_by_task_state => {
-                        let phase = self
-                            .task_state
-                            .as_ref()
-                            .map_or("unknown", |s| s.phase.as_str());
+                let mut result_message = match decision {
+                    PolicyDecision::Allow if done_refusal.is_some() => {
                         ConversationMessage::tool_result(
                             tool_use_id,
                             tool_name,
-                            format!(
-                                "Cannot call done while task phase is '{phase}'. \
-                                 Call task_phase({{\"phase\":\"done\"}}) first — \
-                                 it verifies all acceptance criteria are passed."
-                            ),
+                            done_refusal.take().unwrap_or_default(),
                             true,
                         )
                     }
@@ -9044,7 +9054,6 @@ where
                 // Both are advisory — a warning, never a block. Mutated in
                 // place so session history, the model's next request and hooks
                 // carry it; the observer gets it stripped plus on_kernel_note (K4).
-                let mut result_message = result_message;
                 // chela#651 P1b: the transcript keeps the model's original call, so
                 // the result says what was evaluated instead.
                 if edited_by_user {
@@ -9061,6 +9070,18 @@ where
                 } else {
                     None
                 };
+                // The first successful write ends planning.
+                if matches!(
+                    tool_name_for_annotation.as_str(),
+                    "edit_file" | "write_file"
+                ) && !result_is_error(&result_message)
+                    && self
+                        .task_state
+                        .as_ref()
+                        .is_some_and(|s| s.phase == TaskPhase::Planning)
+                {
+                    self.handle_task_tool(TASK_PHASE_TOOL, r#"{"phase":"executing"}"#);
+                }
                 // chela#287 AC9: auto-test hook after edit/write (informational, not blocking)
                 if (tool_name_for_annotation == "edit_file"
                     || tool_name_for_annotation == "write_file")
@@ -9224,7 +9245,9 @@ where
                                         if let Some(ref mut ts) = self.task_state {
                                             ts.phase = TaskPhase::Executing;
                                         }
-                                        if let Some(state) = self.task_state.clone() {
+                                        if done_from.is_some() {
+                                            self.publish_task_state();
+                                        } else if let Some(state) = self.task_state.clone() {
                                             self.observer.on_task_phase_reopened(&state);
                                         }
                                         let error_msg = format!(
@@ -9246,7 +9269,9 @@ where
                                         if let Some(ref mut ts) = self.task_state {
                                             ts.phase = TaskPhase::Executing;
                                         }
-                                        if let Some(state) = self.task_state.clone() {
+                                        if done_from.is_some() {
+                                            self.publish_task_state();
+                                        } else if let Some(state) = self.task_state.clone() {
                                             self.observer.on_task_phase_reopened(&state);
                                         }
                                         let error_msg = format!(
@@ -9291,6 +9316,16 @@ where
                             }
                         }
                     }
+                }
+
+                // A done that moved the task: a failed call puts the phase back.
+                if let Some(phase) = done_from {
+                    if result_is_error(&result_message) {
+                        if let Some(state) = self.task_state.as_mut() {
+                            state.phase = phase;
+                        }
+                    }
+                    self.publish_task_state();
                 }
 
                 // chela#10: only the images of this result's own tracked call; anything else
@@ -9493,8 +9528,8 @@ pub trait BridgeToolHandler {
 /// otherwise repeat the same note in every result (review R1).
 const NUDGE_TURN_THRESHOLD: u32 = 3;
 /// chela#347 AC5 edit-before-plan warning (kernel note code `unplanned_edit_warning`).
-const UNPLANNED_EDIT_NOTE: &str = "[chela] Warning: implementing without a plan. Call \
-set_task_goal with goal and acceptance criteria before editing files, then task_phase to executing.";
+const UNPLANNED_EDIT_NOTE: &str = "[chela] Note: editing without a task goal. That is fine \
+for a small change.";
 /// chela#347 AC4 turn-based nudge (kernel note code `goal_nudge`).
 const GOAL_NUDGE_NOTE: &str = "[chela] Several turns without a task goal. If this is multi-step \
 work, call set_task_goal to track it; if it is a simple question, continue and ignore this note.";
@@ -9771,15 +9806,17 @@ fn valid_task_phase_transition(current: TaskPhase, target: TaskPhase) -> bool {
     matches!(
         (current, target),
         (TaskPhase::Idle, TaskPhase::Planning)
-            | (TaskPhase::Planning, TaskPhase::Executing)
-            | (TaskPhase::Executing, TaskPhase::Verifying)
-            | (TaskPhase::Verifying, TaskPhase::Executing)
-            | (TaskPhase::Verifying, TaskPhase::Done)
+            | (
+                TaskPhase::Planning,
+                TaskPhase::Executing | TaskPhase::Verifying | TaskPhase::Done
+            )
+            | (TaskPhase::Executing, TaskPhase::Verifying | TaskPhase::Done)
+            | (TaskPhase::Verifying, TaskPhase::Executing | TaskPhase::Done)
     )
 }
 
-/// Apply one task-state tool call (set_task_goal / update_task_ac / task_phase)
-/// to `task_state`, returning (model-facing output, is_error, state_mutated).
+/// Apply one task-state tool call (set_task_goal / update_task_ac / task_phase, or `done`
+/// on an unfinished task) to `task_state`, returning (model-facing output, is_error, state_mutated).
 ///
 /// chela#285 review: the direct-API path and the agent/subprocess bridge must
 /// mutate the SAME task state through the SAME rules — duplicated parsers in
@@ -9807,6 +9844,7 @@ pub fn apply_task_tool_call(
         SET_TASK_GOAL_TOOL => apply_set_task_goal(task_state, object),
         UPDATE_TASK_AC_TOOL => apply_update_task_ac(task_state, object),
         TASK_PHASE_TOOL => apply_task_phase(task_state, object),
+        DONE_TOOL => apply_task_done(task_state, object),
         _ => (format!("unknown task state tool: {tool_name}"), true, false),
     }
 }
@@ -9922,10 +9960,8 @@ fn apply_set_task_goal(
     }
     *task_state = Some(state);
     (
-        "Task goal set. Phase: planning. Acceptance criteria start pending. \
-After completing work for each acceptance criterion, call \
-update_task_ac(id=\"<ac_id>\", status=\"passed\") to update the status bar — \
-or include mark_ac=\"<ac_id>\" in your report_phase call."
+        "Task goal set. Phase: planning (no edits or bash): send task_phase executing in the \
+same response as the first edit. Finish with one done carrying passed_acs."
             .to_string(),
         false,
         true,
@@ -10004,6 +10040,76 @@ fn apply_update_task_ac(
     )
 }
 
+/// Why this task may not be done yet. The system-managed `callback` criterion does not
+/// count: the model cannot self-certify it, and the binary's safety net owns delivery.
+fn open_criteria(state: &TaskState) -> Option<String> {
+    let mut declared = state
+        .acceptance_criteria
+        .iter()
+        .filter(|ac| ac.id != "callback")
+        .peekable();
+    if declared.peek().is_none() {
+        return Some(
+            "no acceptance criteria declared. Call set_task_goal with acceptance_criteria first"
+                .to_string(),
+        );
+    }
+    let open = declared
+        .filter(|ac| ac.status != AcStatus::Passed)
+        .map(|ac| format!("{}: {:?}", ac.id, ac.status))
+        .collect::<Vec<_>>();
+    (!open.is_empty()).then(|| format!("{} AC(s) not passed: {}", open.len(), open.join(", ")))
+}
+
+/// `done` on an unfinished task: mark `passed_acs` (all or nothing), then move to Done if
+/// nothing is open. A refusal for open criteria keeps the marks.
+fn apply_task_done(
+    task_state: &mut Option<TaskState>,
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> (String, bool, bool) {
+    let ids = match object.get("passed_acs") {
+        None => Some(Vec::new()),
+        Some(value) => value
+            .as_array()
+            .and_then(|ids| ids.iter().map(|id| id.as_str()).collect::<Option<Vec<_>>>()),
+    };
+    let Some(ids) = ids else {
+        return (
+            "done passed_acs must be an array of criterion ids".to_string(),
+            true,
+            false,
+        );
+    };
+    let mut next = task_state.clone();
+    for id in ids {
+        let mark = serde_json::Map::from_iter([
+            ("id".to_string(), id.into()),
+            ("status".to_string(), "passed".into()),
+        ]);
+        let (output, is_error, _) = apply_update_task_ac(&mut next, &mark);
+        if is_error {
+            return (format!("done refused: {output}"), true, false);
+        }
+    }
+    let Some(state) = next.as_mut() else {
+        return ("No task state exists.".to_string(), true, false);
+    };
+    let refusal = open_criteria(state);
+    if refusal.is_none() {
+        state.phase = TaskPhase::Done;
+    }
+    let mutated = next != *task_state;
+    *task_state = next;
+    match refusal {
+        Some(refusal) => (
+            format!("Cannot call done — {refusal}. Call done again with passed_acs."),
+            true,
+            mutated,
+        ),
+        None => (String::new(), false, mutated),
+    }
+}
+
 fn apply_task_phase(
     task_state: &mut Option<TaskState>,
     object: &serde_json::Map<String, serde_json::Value>,
@@ -10030,36 +10136,12 @@ fn apply_task_phase(
         );
     };
     if target == TaskPhase::Done {
-        if let Some(state) = task_state.as_ref() {
-            if state.acceptance_criteria.is_empty() {
-                return (
-                    "Cannot transition to done — no acceptance criteria declared. \
-                     Call set_task_goal with acceptance_criteria first."
-                        .to_string(),
-                    true,
-                    false,
-                );
-            }
-            // The system-managed callback AC is excluded from the done-gate:
-            // the model cannot (and must not) self-certify it (review R3);
-            // the binary's safety net owns delivery.
-            let incomplete = state
-                .acceptance_criteria
-                .iter()
-                .filter(|ac| ac.id != "callback" && ac.status != AcStatus::Passed)
-                .map(|ac| format!("{}: {:?}", ac.id, ac.status))
-                .collect::<Vec<_>>();
-            if !incomplete.is_empty() {
-                return (
-                    format!(
-                        "Cannot transition to done — {} AC(s) not passed: {}",
-                        incomplete.len(),
-                        incomplete.join(", ")
-                    ),
-                    true,
-                    false,
-                );
-            }
+        if let Some(refusal) = task_state.as_ref().and_then(open_criteria) {
+            return (
+                format!("Cannot transition to done — {refusal}"),
+                true,
+                false,
+            );
         }
     }
     if !valid_task_phase_transition(current, target) {
@@ -22118,15 +22200,14 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn set_task_goal_response_mentions_update_task_ac() {
+    fn set_task_goal_response_mentions_passed_acs() {
         let (mut runtime, _obs) = subprocess_runtime(vec![AssistantEvent::MessageStop]);
         let (output, is_error) = runtime.handle_task_tool(
             "set_task_goal",
             r#"{"goal":"g","acceptance_criteria":[{"id":"ac1","description":"one"}]}"#,
         );
         assert!(!is_error, "{output}");
-        assert!(output.contains("update_task_ac"), "{output}");
-        assert!(output.contains("mark_ac"), "{output}");
+        assert!(output.contains("passed_acs"), "{output}");
     }
 
     #[test]
@@ -23725,23 +23806,21 @@ for line in sys.stdin:
         assert_eq!(state.as_ref().unwrap().phase, TaskPhase::Executing);
     }
 
-    /// chela#608: Planning → Done skipping Executing+Verifying is invalid.
-    /// ACs are marked passed so the AC-gate doesn't reject first — this tests
-    /// the transition-table check specifically.
+    /// Refs #24: a forward skip is allowed; the criteria check is the gate.
     #[test]
-    fn task_phase_planning_to_done_rejected() {
-        let mut ts = sample_task_state(TaskPhase::Planning);
-        ts.acceptance_criteria[0].status = AcStatus::Passed;
-        let mut state = Some(ts);
-        let (output, is_error, mutated) =
-            apply_task_tool_call(&mut state, "task_phase", r#"{"phase":"done"}"#);
-        assert!(is_error, "skip to done must be rejected: {output}");
-        assert!(
-            output.contains("Invalid task phase transition"),
-            "must be rejected by transition table, not AC gate: {output}"
-        );
-        assert!(!mutated);
-        assert_eq!(state.as_ref().unwrap().phase, TaskPhase::Planning);
+    fn task_phase_forward_skips_are_allowed() {
+        for (from, to) in [
+            (TaskPhase::Planning, "verifying"),
+            (TaskPhase::Planning, "done"),
+            (TaskPhase::Executing, "done"),
+        ] {
+            let mut ts = sample_task_state(from);
+            ts.acceptance_criteria[0].status = AcStatus::Passed;
+            let mut state = Some(ts);
+            let input = format!(r#"{{"phase":"{to}"}}"#);
+            let (output, is_error, _) = apply_task_tool_call(&mut state, "task_phase", &input);
+            assert!(!is_error, "{output}");
+        }
     }
 
     /// chela#352 Finding 1: regression test for the R7 done-gate. A direct
@@ -24913,7 +24992,7 @@ INSTRUCTIONS:
             let session = runtime.session();
             let has_warning = session.messages.iter().any(|m| {
             m.blocks.iter().any(|b| {
-                matches!(b, ContentBlock::ToolResult { output, .. } if output.contains("implementing without a plan"))
+                matches!(b, ContentBlock::ToolResult { output, .. } if output.contains("editing without a task goal"))
             })
         });
             assert!(has_warning, "edit_file tool result must carry the warning");
@@ -24949,10 +25028,10 @@ INSTRUCTIONS:
             );
             let warned = results
                 .iter()
-                .filter(|o| o.contains("implementing without a plan"))
+                .filter(|o| o.contains("editing without a task goal"))
                 .count();
             assert_eq!(warned, 1, "warning must appear once, got {results:?}");
-            assert!(results[0].contains("implementing without a plan"));
+            assert!(results[0].contains("editing without a task goal"));
         }
 
         /// chela#792: a turn that warned, failed and was rolled back loses the warned
@@ -24988,7 +25067,7 @@ INSTRUCTIONS:
             runtime.run_turn("fix the bug").expect("the retry answers");
             let warned = runtime.session().messages.iter().any(|m| {
                 m.blocks.iter().any(|b| {
-                    matches!(b, ContentBlock::ToolResult { output, .. } if output.contains("implementing without a plan"))
+                    matches!(b, ContentBlock::ToolResult { output, .. } if output.contains("editing without a task goal"))
                 })
             });
             assert!(warned, "the retried edit must carry the warning");
@@ -31991,5 +32070,313 @@ mod rollback_after_compaction_tests {
         assert!(!has_tool_id(messages, "c2"));
         assert!(messages.iter().all(|m| m.plain_text() != PROMPT));
         assert_fresh_ids(runtime.session());
+    }
+}
+
+/// Refs #24: `done` with `passed_acs`, and the automatic end of planning.
+#[cfg(test)]
+mod task_bookkeeping_tests {
+    use super::*;
+    use crate::config::VerifyConfig;
+    use chela_context::AcStatus::{Failed, Passed, Pending};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    type Calls = Vec<(&'static str, &'static str)>;
+
+    /// One batch of tool calls per request, then plain text.
+    struct Script(Vec<Calls>, usize);
+
+    impl ApiClient for Script {
+        fn stream(&mut self, _request: ApiRequest) -> Result<StreamOutcome, RuntimeError> {
+            let batch = self.0.get(self.1).cloned().unwrap_or_default();
+            self.1 += 1;
+            let mut events: Vec<_> = batch
+                .into_iter()
+                .enumerate()
+                .map(|(i, (name, input))| AssistantEvent::ToolUse {
+                    id: format!("t{}-{i}", self.1),
+                    name: name.to_string(),
+                    input: input.to_string(),
+                })
+                .collect();
+            if events.is_empty() {
+                events.push(AssistantEvent::TextDelta("ok".to_string()));
+            }
+            events.push(AssistantEvent::MessageStop);
+            Ok(StreamOutcome {
+                events,
+                provider_finished: true,
+            })
+        }
+    }
+
+    struct Phases(Rc<RefCell<Vec<TaskPhase>>>);
+
+    impl TurnObserver for Phases {
+        fn on_task_state(&mut self, state: &TaskState) {
+            self.0.borrow_mut().push(state.phase);
+        }
+    }
+
+    struct DenyDone;
+
+    impl PolicyEngine for DenyDone {
+        fn check(
+            &self,
+            tool_name: &str,
+            _input: &serde_json::Value,
+            _ctx: Option<&PolicyContext>,
+        ) -> PolicyDecision {
+            if tool_name == DONE_TOOL {
+                PolicyDecision::Deny {
+                    policy_id: "test".to_string(),
+                    reason: "no".to_string(),
+                }
+            } else {
+                PolicyDecision::Allow
+            }
+        }
+
+        fn policy_id(&self) -> &'static str {
+            "test"
+        }
+    }
+
+    fn state(phase: TaskPhase, ids: &[&str]) -> TaskState {
+        let mut state = TaskState::new("goal");
+        state.phase = phase;
+        state.acceptance_criteria = ids
+            .iter()
+            .map(|id| AcceptanceCriterion {
+                id: (*id).to_string(),
+                description: "d".to_string(),
+                status: Pending,
+            })
+            .collect();
+        state
+    }
+
+    fn runtime(
+        task: TaskState,
+        batches: Vec<Calls>,
+        policy: Box<dyn PolicyEngine>,
+    ) -> ConversationRuntime<Script, StaticToolExecutor> {
+        let tools = StaticToolExecutor::new()
+            .register(DONE_TOOL, |_| Ok("finished".to_string()))
+            .register("write_file", |input| {
+                if input.contains("fail") {
+                    Err(ToolError::new("no"))
+                } else {
+                    Ok("written".to_string())
+                }
+            });
+        let mut session = Session::new();
+        session.task_state = Some(task);
+        ConversationRuntime::new(
+            session,
+            Script(batches, 0),
+            tools,
+            policy,
+            vec!["base".to_string()],
+        )
+    }
+
+    fn results(summary: &TurnSummary) -> Vec<(String, bool)> {
+        summary
+            .tool_results
+            .iter()
+            .filter_map(|m| match m.blocks.first() {
+                Some(ContentBlock::ToolResult {
+                    output, is_error, ..
+                }) => Some((output.clone(), *is_error)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn statuses(task: &TaskState) -> Vec<chela_context::AcStatus> {
+        task.acceptance_criteria
+            .iter()
+            .map(|ac| ac.status)
+            .collect()
+    }
+
+    fn done(task: TaskState, input: &'static str) -> (TurnSummary, TaskState) {
+        let mut rt = runtime(
+            task,
+            vec![vec![("done", input)]],
+            Box::new(chela_policy::AllowAllPolicy),
+        );
+        let summary = rt.run_turn("go").expect("turn");
+        assert_eq!(rt.session.task_state, rt.task_state);
+        (summary, rt.task_state.expect("state"))
+    }
+
+    const BOTH: &str = r#"{"summary":"s","passed_acs":["a","b"]}"#;
+
+    #[test]
+    fn done_with_passed_acs_ends_the_turn_in_one_call() {
+        for phase in [TaskPhase::Planning, TaskPhase::Executing] {
+            let (summary, task) = done(state(phase, &["a", "b", "callback"]), BOTH);
+            assert_eq!(summary.ended, TurnEnd::Done);
+            assert_eq!(summary.iterations, 1);
+            assert_eq!(task.phase, TaskPhase::Done);
+            assert_eq!(statuses(&task), [Passed, Passed, Pending]);
+        }
+    }
+
+    #[test]
+    fn done_refuses_and_names_a_missing_criterion() {
+        let input = r#"{"summary":"s","passed_acs":["a"]}"#;
+        let (summary, task) = done(state(TaskPhase::Executing, &["a", "b"]), input);
+        let (output, is_error) = &results(&summary)[0];
+        assert!(*is_error && output.contains("b: Pending"), "{output}");
+        assert!(output.contains("passed_acs"), "{output}");
+        assert_eq!(
+            results(&summary).len(),
+            1,
+            "one tool_result, no executor call"
+        );
+        assert_eq!(task.phase, TaskPhase::Executing);
+        assert_eq!(statuses(&task), [Passed, Pending]);
+    }
+
+    #[test]
+    fn done_changes_nothing_for_a_bad_passed_acs() {
+        for input in [
+            r#"{"summary":"s","passed_acs":["a","zz"]}"#,
+            r#"{"summary":"s","passed_acs":["a",1]}"#,
+            r#"{"summary":"s","passed_acs":"a"}"#,
+            r#"{"summary":"s","passed_acs":null}"#,
+            r#"{"summary":"s","passed_acs":["a","callback"]}"#,
+        ] {
+            let before = state(TaskPhase::Executing, &["a", "callback"]);
+            let (summary, task) = done(before.clone(), input);
+            assert!(results(&summary)[0].1, "{input}");
+            assert_eq!(task, before, "{input}");
+        }
+    }
+
+    #[test]
+    fn a_failed_criterion_must_be_named_and_success_false_names_nothing() {
+        let mut task = state(TaskPhase::Executing, &["a", "b"]);
+        task.acceptance_criteria[1].status = Failed;
+        for input in [
+            r#"{"summary":"s","passed_acs":["a"]}"#,
+            r#"{"summary":"s","success":false}"#,
+        ] {
+            let (summary, after) = done(task.clone(), input);
+            assert!(results(&summary)[0].1, "{input}");
+            assert_eq!(after.acceptance_criteria[1].status, Failed);
+        }
+        assert_eq!(done(task, BOTH).0.ended, TurnEnd::Done);
+    }
+
+    #[test]
+    fn done_needs_a_declared_criterion() {
+        let (summary, task) = done(
+            state(TaskPhase::Executing, &["callback"]),
+            r#"{"summary":"s"}"#,
+        );
+        assert!(results(&summary)[0].1);
+        assert_eq!(task.phase, TaskPhase::Executing);
+    }
+
+    #[test]
+    fn a_denied_done_changes_nothing() {
+        let before = state(TaskPhase::Executing, &["a", "b"]);
+        let mut rt = runtime(
+            before.clone(),
+            vec![vec![("done", BOTH)]],
+            Box::new(DenyDone),
+        );
+        rt.run_turn("go").expect("turn");
+        assert_eq!(rt.task_state, Some(before));
+    }
+
+    #[test]
+    fn a_failed_verify_or_done_call_leaves_the_task_open() {
+        for verify_fails in [true, false] {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let mut rt = runtime(
+                state(TaskPhase::Planning, &["a", "b"]),
+                vec![vec![("done", BOTH)]],
+                Box::new(chela_policy::AllowAllPolicy),
+            )
+            .with_observer(Box::new(Phases(seen.clone())));
+            if verify_fails {
+                rt = rt.with_verify_config(VerifyConfig {
+                    verify_before_done: true,
+                    verify_commands: vec!["false".to_string()],
+                    verify_require_all_acs: true,
+                    max_verify_attempts: 5,
+                    test_after_edit: None,
+                });
+            } else {
+                rt.tool_executor = StaticToolExecutor::new()
+                    .register(DONE_TOOL, |_| Err(ToolError::new("malformed")));
+            }
+            let summary = rt.run_turn("go").expect("turn");
+            assert_eq!(summary.ended, TurnEnd::AssistantStopped);
+            let open = if verify_fails {
+                TaskPhase::Executing
+            } else {
+                TaskPhase::Planning
+            };
+            assert_eq!(rt.task_state.as_ref().unwrap().phase, open);
+            assert_eq!(rt.session.task_state, rt.task_state);
+            assert_eq!(seen.borrow().last(), Some(&open));
+            assert!(!seen.borrow().contains(&TaskPhase::Done));
+        }
+    }
+
+    #[test]
+    fn update_task_ac_and_done_work_in_one_batch() {
+        let mut rt = runtime(
+            state(TaskPhase::Executing, &["a"]),
+            vec![vec![
+                ("update_task_ac", r#"{"id":"a","status":"passed"}"#),
+                ("done", r#"{"summary":"s"}"#),
+            ]],
+            Box::new(chela_policy::AllowAllPolicy),
+        );
+        assert_eq!(rt.run_turn("go").expect("turn").ended, TurnEnd::Done);
+    }
+
+    #[test]
+    fn the_first_successful_write_ends_planning_once() {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut rt = runtime(
+            state(TaskPhase::Planning, &["a"]),
+            vec![
+                vec![("write_file", r#"{"path":"fail"}"#)],
+                vec![],
+                vec![("write_file", "{}"), ("write_file", "{}")],
+            ],
+            Box::new(chela_policy::AllowAllPolicy),
+        )
+        .with_observer(Box::new(Phases(seen.clone())));
+        rt.run_turn("go").expect("turn");
+        assert_eq!(rt.task_state.as_ref().unwrap().phase, TaskPhase::Planning);
+        rt.run_turn("again").expect("turn");
+        assert_eq!(rt.task_state.as_ref().unwrap().phase, TaskPhase::Executing);
+        assert_eq!(rt.session.task_state, rt.task_state);
+        assert_eq!(*seen.borrow(), [TaskPhase::Executing]);
+    }
+
+    /// The shipped policy stack still blocks a write while planning.
+    #[test]
+    fn a_denied_write_does_not_end_planning() {
+        let policy = chela_policy::PhasePolicyLayer::new(Box::new(chela_policy::AllowAllPolicy));
+        let mut rt = runtime(
+            state(TaskPhase::Planning, &["a"]),
+            vec![vec![("write_file", "{}")]],
+            Box::new(policy),
+        )
+        .with_policy_context(PolicyContext::default());
+        let summary = rt.run_turn("go").expect("turn");
+        assert!(results(&summary)[0].1);
+        assert_eq!(rt.task_state.as_ref().unwrap().phase, TaskPhase::Planning);
     }
 }
